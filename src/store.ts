@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { packDir } from "./paths.ts";
-import { discoverSkills, packAuthor } from "./skills.ts";
+import { packDir, skillLinkName } from "./paths.ts";
+import { discoverSkills } from "./skills.ts";
 import type { Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export class PackdeckError extends Error {
@@ -144,9 +144,35 @@ function describePack(
   subpath: string | null,
 ): PackRecord {
   const folders = foldersFor(skillFolders, subpath);
-  const { author, pluginNames } = folders.length > 0 ? authorFromFolders(directory, fallback, folders) : packAuthor(directory, fallback);
-  const skills = folders.length === 0 ? discoverSkills(directory, id, author) : readNamedSkillFolders(directory, id, author, folders);
+  if (folders.length > 0) {
+    const { author, pluginNames } = authorFromFolders(directory, fallback, folders);
+    return { id, source, author, commit, skills: readNamedSkillFolders(directory, id, author, folders), installedPluginNames: pluginNames };
+  }
+  const discovered = discoverSkills(directory, id, fallback);
+  const { author, pluginNames, skills } = authorsFromSkills(directory, fallback, discovered);
   return { id, source, author, commit, skills, installedPluginNames: pluginNames };
+}
+
+function authorsFromSkills(
+  directory: string,
+  fallback: string,
+  skills: SkillRecord[],
+): { author: string; pluginNames: string[]; skills: SkillRecord[] } {
+  const names: string[] = [];
+  let author = fallback;
+  const next = skills.map((skill) => {
+    const manifest = nearestManifest(directory, path.relative(directory, skill.directory));
+    if (!manifest) return skill;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifest, "utf8")) as { name?: string; author?: { name?: string } };
+      if (parsed.name) names.push(parsed.name);
+      if (parsed.author?.name && author === fallback) author = parsed.author.name;
+      return { ...skill, author: parsed.author?.name ?? fallback };
+    } catch {
+      return skill;
+    }
+  });
+  return { author, pluginNames: [...new Set(names)], skills: next };
 }
 
 function keepsHeldSkills(home: string, packId: string, names: string[]): void {
@@ -229,20 +255,43 @@ export function profileSkills(profile: Profile, packs: PackRecord[]): SkillRecor
     const pack = packs.find((item) => item.id === member.packId);
     if (!pack) throw new PackdeckError(`unknown pack ${member.packId}`);
     // A named skill keeps one copy when the pack has two folders with that name.
-    const skills = member.skillName ? pack.skills.filter((skill) => skill.name === member.skillName).slice(0, 1) : pack.skills;
-    if (member.skillName && skills.length === 0) throw new PackdeckError(`no skill ${member.skillName} in ${pack.id}`);
+    const skills = member.skillName ? copiesOf(pack, member.skillName) : pack.skills;
     chosen.push(...skills);
   }
   return chosen;
 }
 
+function copiesOf(pack: PackRecord, skillName: string): SkillRecord[] {
+  const matches = pack.skills.filter((skill) => skill.name === skillName);
+  if (matches.length === 0) throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
+  if (matches.length === 1 || sameSkillText(matches)) return [matches[0]];
+  const folders = matches.map((skill) => skill.directory.split(path.sep).slice(-3).join("/"));
+  throw new PackdeckError(`${skillName} is in ${folders.join(" and ")}; name the folder with --skills`);
+}
+
+function sameSkillText(skills: SkillRecord[]): boolean {
+  const first = path.join(skills[0].directory, "SKILL.md");
+  const text = fs.existsSync(first) ? fs.readFileSync(first, "utf8") : "";
+  return skills.every((skill) => {
+    const file = path.join(skill.directory, "SKILL.md");
+    return (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "") === text;
+  });
+}
+
 export function assertUniqueNames(skills: SkillRecord[], profileName: string): void {
-  const seen = new Set<string>();
+  const seen = new Map<string, string>();
   for (const skill of skills) {
-    if (seen.has(skill.name)) {
-      throw new PackdeckError(`${profileName} already holds a skill named ${skill.name}`);
+    const link = skillLinkName(skill.name);
+    const earlier = seen.get(link);
+    if (earlier !== undefined) {
+      const named = earlier === skill.name ? skill.name : link;
+      throw new PackdeckError(
+        earlier === skill.name
+          ? `${profileName} already holds a skill named ${named}`
+          : `${profileName} already holds a skill that links as ${link}`,
+      );
     }
-    seen.add(skill.name);
+    seen.set(link, skill.name);
   }
 }
 
