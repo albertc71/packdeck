@@ -160,7 +160,8 @@ export function profileSkills(profile: Profile, packs: PackRecord[]): SkillRecor
   for (const member of profile.members) {
     const pack = packs.find((item) => item.id === member.packId);
     if (!pack) throw new PackdeckError(`unknown pack ${member.packId}`);
-    const skills = member.skillName ? pack.skills.filter((skill) => skill.name === member.skillName) : pack.skills;
+    // A named skill keeps one copy when the pack has two folders with that name.
+    const skills = member.skillName ? pack.skills.filter((skill) => skill.name === member.skillName).slice(0, 1) : pack.skills;
     if (member.skillName && skills.length === 0) throw new PackdeckError(`no skill ${member.skillName} in ${pack.id}`);
     chosen.push(...skills);
   }

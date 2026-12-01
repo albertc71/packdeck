@@ -324,6 +324,47 @@ test("add accepts a GitHub link and reads only the named skill folder", () => {
   assert.throws(() => engine.add(path.join(fixtures, "ub"), ["../outside"]), /outside the pack/);
 });
 
+test("a named skill keeps one copy when the pack has two folders with that name", () => {
+  const { engine } = engineFor();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-two-"));
+  for (const folder of ["skills/ponytail", ".claude/skills/ponytail"]) {
+    fs.mkdirSync(path.join(root, folder), { recursive: true });
+    fs.writeFileSync(path.join(root, folder, "SKILL.md"), "---\nname: ponytail\ndescription: keep one\n---\n\n# Ponytail\n");
+  }
+  const pack = engine.add(root);
+  engine.createProfile("Daily mix");
+  const added = engine.addToProfile("Daily mix", pack.id, "ponytail");
+  assert.equal(added.profile.members.length, 1);
+});
+
+test("a skill name with a colon can be linked on Windows", () => {
+  const { engine, homes } = engineFor();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-colon-"));
+  fs.mkdirSync(path.join(root, "skills", "ak-advise"), { recursive: true });
+  fs.writeFileSync(path.join(root, "skills", "ak-advise", "SKILL.md"), "---\nname: ak:advise\ndescription: colon\n---\n\n# Advise\n");
+  const pack = engine.add(root);
+  engine.createProfile("Existing");
+  engine.addToProfile("Existing", pack.id, "ak:advise");
+  engine.on("Existing");
+  const link = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-existing", "skills", "ak-advise");
+  assert.equal(fs.existsSync(link), true);
+  engine.off("Existing");
+});
+
+test("restore keeps a blank line at the end of a settings file", () => {
+  const { engine, homes } = engineFor();
+  const file = path.join(homes.codex, "config.toml");
+  const before = fs.readFileSync(file, "utf8") + "\n";
+  fs.writeFileSync(file, before);
+  engine.add(path.join(fixtures, "matt"));
+  engine.createProfile("Matt Pocock");
+  engine.addToProfile("Matt Pocock", "matt");
+  engine.on("Matt Pocock");
+  engine.off("Matt Pocock");
+  engine.restore();
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
 test("Claude settings use a directory marketplace and do not rewrite the plugin registry", () => {
   const { engine, homes } = engineFor();
   engine.add(path.join(fixtures, "ub"));
