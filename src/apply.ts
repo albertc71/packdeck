@@ -566,7 +566,8 @@ function undoEntry(text: string, pointer: string, before: string, wrote?: string
   }
   if (pointer.startsWith("tarray:")) {
     const body = pointer.slice("tarray:".length);
-    const slash = body.lastIndexOf("/");
+    // Only the item can contain slashes, such as a POSIX plugin directory.
+    const slash = body.indexOf("/");
     const [section, key] = body.slice(0, slash).split(".");
     const item = body.slice(slash + 1);
     if (before === "absent") {
