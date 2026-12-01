@@ -43,4 +43,4 @@ The command uses the signed-in user's agent folders. These variables point it at
 - `PACKDECK_CODEX_SKILLS`
 - `PACKDECK_GEMINI_SKILLS`
 
-Turning a profile on or off also asks each agent's own install command to enable or disable the profile plugin. Set `PACKDECK_REGISTER_CLI=0` to edit the settings files only.
+Once a pack is in any profile, Packdeck switches that pack's plugin already installed in Claude Code and Codex. It stays off unless a whole-pack profile of that pack is on. Turning a profile on or off, adding a skill to a profile that is on, and switching a skill also ask each agent's own command to enable or disable those plugins. Set `PACKDECK_REGISTER_CLI=0` to edit the settings files only.

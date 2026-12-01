@@ -84,8 +84,9 @@ test("a profile can mix skills from different authors or hold a whole pack, and 
   engine.addToProfile("Daily mix", "ponytail", "ponytail");
   engine.createProfile("Uncle Bob");
   const whole = engine.addToProfile("Uncle Bob", "ub");
-  assert.equal(whole.members.length, 1);
-  assert.equal(whole.members[0].skillName, undefined);
+  assert.equal(whole.profile.members.length, 1);
+  assert.equal(whole.profile.members[0].skillName, undefined);
+  assert.equal(whole.report, null);
   assert.throws(() => engine.addToProfile("Daily mix", "pstack", "tdd"), /already holds a skill named tdd/);
   const saved = engine.status().profiles.find((profile) => profile.name === "Daily mix");
   assert.equal(saved?.members.some((member) => member.skillName === "tdd" && member.packId === "pstack"), false);
@@ -226,6 +227,7 @@ test("restore returns only Packdeck entries and leaves unrelated settings", () =
   engine.createProfile("Matt Pocock");
   engine.addToProfile("Matt Pocock", "matt");
   engine.on("Matt Pocock");
+  engine.off("Matt Pocock");
   engine.scan();
   const notes = path.join(homes.skillRoots[0].path, "notes");
   fs.mkdirSync(notes, { recursive: true });
@@ -402,7 +404,8 @@ test("adding a skill to a profile that is on writes that skill into the plugin",
   engine.createProfile("Daily mix");
   engine.addToProfile("Daily mix", "matt", "tdd");
   engine.on("Daily mix");
-  engine.addToProfile("Daily mix", "ponytail", "ponytail");
+  const added = engine.addToProfile("Daily mix", "ponytail", "ponytail");
+  assert.equal(added.report?.effects.includes("Claude Code: run /reload-plugins"), true);
   const linked = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily-mix", "skills", "ponytail", "SKILL.md");
   assert.equal(fs.readFileSync(linked, "utf8").includes("Keep the change small"), true);
 });

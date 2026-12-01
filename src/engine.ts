@@ -46,15 +46,15 @@ export function openEngine(options: EngineOptions) {
       saveProfiles(options.home, profiles);
       return profile;
     },
-    addToProfile(name: string, packId: string, skillName?: string): Profile {
+    addToProfile(name: string, packId: string, skillName?: string): { profile: Profile; report: ApplyReport | null } {
       const profiles = loadProfiles(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
       profile.members.push({ packId, skillName });
       assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
-      if (profile.on) apply(options.home, options, { profiles });
+      const report = profile.on ? apply(options.home, options, { profiles }) : null;
       saveProfiles(options.home, profiles);
-      return profile;
+      return { profile, report };
     },
     on(name: string): ApplyReport {
       return setProfile(options, name, true);
