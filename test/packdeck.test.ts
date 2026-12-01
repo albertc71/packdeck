@@ -148,8 +148,9 @@ test("two on profiles write both plugins and leave an off profile and unmanaged 
   const codex = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
   assert.match(codex, /# keep this comment/);
   assert.match(codex, /model = "kept"/);
-  assert.match(codex, /\[plugins\."pd-daily-mix@packdeck"\][\s\S]*enabled = true/);
-  assert.match(codex, /\[plugins\."browser@openai-bundled"\]\nenabled = true/);
+  const codexEol = fs.readFileSync(path.join(fixtures, "settings", "codex-config.toml"), "utf8").includes("\r\n") ? "\r\n" : "\n";
+  assert.ok(codex.includes(`[plugins."pd-daily-mix@packdeck"]${codexEol}enabled = true${codexEol}`));
+  assert.ok(codex.includes(`[plugins."browser@openai-bundled"]${codexEol}enabled = true${codexEol}`));
   const gemini = JSON.parse(fs.readFileSync(path.join(homes.gemini, "config.json"), "utf8")) as {
     plugins: Record<string, { enabled: boolean }>;
     userSettings: { permissionPreset: string };
@@ -182,7 +183,7 @@ test("a whole-pack profile switches the existing plugin on and off", () => {
   assert.equal(claude.enabledPlugins["pstack@cursor-plugins"], true);
   assert.equal(claude.enabledPlugins["pd-lauren-tan@packdeck"], false);
   const codex = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
-  assert.match(codex, /\[plugins\."pstack@pstack-claude"\]\nenabled = true/);
+  assert.match(codex, /\[plugins\."pstack@pstack-claude"\]\r?\nenabled = true\r?\n(?![ \t]*enabled[ \t]*=)/);
   const joined = calls.join("\n");
   assert.match(joined, /claude plugin enable pstack@cursor-plugins/);
   assert.match(joined, /claude plugin disable pd-lauren-tan@packdeck/);
@@ -689,7 +690,7 @@ test("turning single-skill-switch off restores the installed plugin's original s
   const claude = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as { enabledPlugins: Record<string, boolean> };
   assert.equal(claude.enabledPlugins["pstack@cursor-plugins"], true);
   const codex = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
-  assert.match(codex, /\[plugins\."pstack@pstack-claude"\]\nenabled = true/);
+  assert.match(codex, /\[plugins\."pstack@pstack-claude"\]\r?\nenabled = true\r?\n(?![ \t]*enabled[ \t]*=)/);
   assert.deepEqual(JSON.parse(fs.readFileSync(geminiPath, "utf8")).plugins.pstack, { enabled: true, note: "kept" });
   assert.match(calls.join("\n"), /claude plugin enable pstack@cursor-plugins/);
   assert.match(calls.join("\n"), /agy plugin enable pstack/);

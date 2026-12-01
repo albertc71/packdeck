@@ -4,67 +4,55 @@
  */
 
 export function upsertTable(text: string, header: string, assignments: Record<string, string> | null): string {
-  const normalized = text.endsWith("\n") || text === "" ? text : text + "\n";
+  const newline = lineEnding(text);
+  const normalized = terminate(text, newline);
   const block = findTable(normalized, header);
-  if (assignments === null) {
-    if (!block) return normalized;
-    const start = block.start === 0 ? 0 : block.start - (normalized[block.start - 1] === "\n" ? 1 : 0);
-    return normalized.slice(0, start) + normalized.slice(block.end);
-  }
+  if (assignments === null) return block ? removeBlock(normalized, block) : text;
   if (!block) {
-    const prefix = normalized === "" || normalized.endsWith("\n\n") || normalized === "\n" ? "" : "\n";
-    const lines = [header, ...Object.entries(assignments).map(([key, value]) => `${key} = ${value}`), ""];
-    return normalized + prefix + lines.join("\n");
+    return appendBlock(normalized, [header, ...Object.entries(assignments).map(([key, value]) => `${key} = ${value}`)], newline);
   }
+  const blockNewline = lineEnding(normalized.slice(block.start, block.headerEnd));
   let body = normalized.slice(block.headerEnd, block.end);
   for (const [key, value] of Object.entries(assignments)) {
-    const line = new RegExp(`(^|\\n)([ \\t]*)${key}[ \\t]*=.*(?:\\n|$)`);
-    if (line.test(body)) {
-      body = body.replace(line, `$1$2${key} = ${value}\n`);
-    } else {
-      body = `${key} = ${value}\n` + body;
-    }
+    body = upsertAssignment(body, key, value, blockNewline);
   }
   return normalized.slice(0, block.headerEnd) + body + normalized.slice(block.end);
 }
 
 export function removeAssignment(text: string, header: string, key: string): string {
-  const normalized = text.endsWith("\n") || text === "" ? text : text + "\n";
-  const block = findTable(normalized, header);
-  if (!block) return normalized;
-  const body = normalized.slice(block.headerEnd, block.end);
+  const block = findTable(text, header);
+  if (!block) return text;
+  const body = text.slice(block.headerEnd, block.end);
   const assignment = findAssignment(body, key);
-  if (!assignment) return normalized;
-  let end = assignment.end;
-  if (body[end] === "\n") end += 1;
-  return normalized.slice(0, block.headerEnd) + body.slice(0, assignment.start) + body.slice(end) + normalized.slice(block.end);
+  if (!assignment) return text;
+  const ending = /^[ \t]*\r?\n/.exec(body.slice(assignment.end))?.[0] ?? "";
+  const end = assignment.end + ending.length;
+  return text.slice(0, block.headerEnd) + body.slice(0, assignment.start) + body.slice(end) + text.slice(block.end);
 }
 
 export function assignmentValue(text: string, header: string, key: string): string {
-  const normalized = text.endsWith("\n") || text === "" ? text : text + "\n";
-  const block = findTable(normalized, header);
+  const block = findTable(text, header);
   if (!block) return "absent";
-  const assignment = findAssignment(normalized.slice(block.headerEnd, block.end), key);
+  const assignment = findAssignment(text.slice(block.headerEnd, block.end), key);
   return assignment ? assignment.raw.trim() : "absent";
 }
 
 export function tableIsEmpty(text: string, header: string): boolean {
-  const normalized = text.endsWith("\n") || text === "" ? text : text + "\n";
-  const block = findTable(normalized, header);
+  const block = findTable(text, header);
   if (!block) return true;
-  return !normalized
+  return !text
     .slice(block.headerEnd, block.end)
     .split("\n")
     .some((line) => line.trim() !== "" && !line.trim().startsWith("#"));
 }
 
 export function editTomlStringArray(text: string, section: string, key: string, add: string[], remove: string[]): string {
-  const normalized = text.endsWith("\n") || text === "" ? text : text + "\n";
+  const newline = lineEnding(text);
   const header = `[${section}]`;
-  let block = findTable(normalized, header);
-  let working = normalized;
+  let working = terminate(text, newline);
+  let block = findTable(working, header);
   if (!block) {
-    working = normalized + (normalized.endsWith("\n\n") || normalized === "" ? "" : "\n") + `${header}\n`;
+    working = appendBlock(working, [header], newline);
     block = findTable(working, header);
   }
   if (!block) throw new Error(`missing [${section}]`);
@@ -73,7 +61,7 @@ export function editTomlStringArray(text: string, section: string, key: string, 
   const removeSet = new Set(remove);
   if (!assignment) {
     if (add.length === 0) return working;
-    const inserted = `${key} = ${formatArray(add)}\n`;
+    const inserted = `${key} = ${formatArray(add)}${lineEnding(working.slice(block.start, block.headerEnd))}`;
     return working.slice(0, block.headerEnd) + inserted + working.slice(block.headerEnd);
   }
   const current = parseStringArray(assignment.raw);
@@ -86,26 +74,40 @@ export function editTomlStringArray(text: string, section: string, key: string, 
 }
 
 export function upsertSkillsConfig(text: string, skillPath: string, enabled: boolean | null): string {
-  const normalized = text.endsWith("\n") || text === "" ? text : text + "\n";
-  const blocks = skillBlocks(normalized);
-  const match = blocks.find((block) => pathsEqual(block.path, skillPath));
-  if (enabled === null) {
-    if (!match) return normalized;
-    const start = match.start > 0 && normalized[match.start - 1] === "\n" ? match.start - 1 : match.start;
-    return normalized.slice(0, start) + normalized.slice(match.end);
-  }
+  const newline = lineEnding(text);
+  const normalized = terminate(text, newline);
+  const match = skillBlocks(normalized).find((block) => pathsEqual(block.path, skillPath));
+  if (enabled === null) return match ? removeBlock(normalized, match) : text;
   if (!match) {
-    const literal = quoteToml(skillPath);
-    return normalized + `\n[[skills.config]]\npath = ${literal}\nenabled = ${enabled}\n`;
+    return appendBlock(normalized, ["[[skills.config]]", `path = ${quoteToml(skillPath)}`, `enabled = ${enabled}`], newline);
   }
-  if (/^[ \t]*enabled[ \t]*=.*$/m.test(normalized.slice(match.start, match.end))) {
-    const body = normalized.slice(match.start, match.end).replace(
-      /^([ \t]*)enabled[ \t]*=.*$/m,
-      `$1enabled = ${enabled}`,
-    );
-    return normalized.slice(0, match.start) + body + normalized.slice(match.end);
-  }
-  return normalized.slice(0, match.end) + `enabled = ${enabled}\n` + normalized.slice(match.end);
+  const blockNewline = lineEnding(normalized.slice(match.start, match.headerEnd));
+  const body = upsertAssignment(normalized.slice(match.headerEnd, match.end), "enabled", String(enabled), blockNewline);
+  return normalized.slice(0, match.headerEnd) + body + normalized.slice(match.end);
+}
+
+function lineEnding(text: string): string {
+  return text.match(/\r?\n/)?.[0] ?? "\n";
+}
+
+function terminate(text: string, newline: string): string {
+  return text.endsWith("\n") || text === "" ? text : text + newline;
+}
+
+function appendBlock(text: string, lines: string[], newline: string): string {
+  // Give each appended block its own separator so undo does not consume a pre-existing blank line.
+  return text + (text === "" ? "" : newline) + lines.join(newline) + newline;
+}
+
+function removeBlock(text: string, block: { start: number; end: number }): string {
+  const prefix = text.slice(0, block.start).replace(/(\r?\n)\r?\n$/, "$1");
+  return prefix + text.slice(block.end);
+}
+
+function upsertAssignment(body: string, key: string, value: string, newline: string): string {
+  const assignment = findAssignment(body, key);
+  if (!assignment) return `${key} = ${value}${newline}` + body;
+  return body.slice(0, assignment.start) + `${assignment.indent}${key} = ${value}` + body.slice(assignment.end);
 }
 
 function findTable(text: string, header: string): { start: number; headerEnd: number; end: number } | null {
@@ -170,22 +172,21 @@ function formatArray(items: string[]): string {
   return `[${items.map((item) => JSON.stringify(item)).join(", ")}]`;
 }
 
-function skillBlocks(text: string): { start: number; end: number; path: string }[] {
+function skillBlocks(text: string): { start: number; headerEnd: number; end: number; path: string }[] {
   const lines = text.split("\n");
-  const blocks: { start: number; end: number; path: string }[] = [];
+  const blocks: { start: number; headerEnd: number; end: number; path: string }[] = [];
   let offset = 0;
   for (let index = 0; index < lines.length; index += 1) {
     if (lines[index].trim() === "[[skills.config]]") {
       const start = offset;
-      let end = offset + lines[index].length + 1;
-      let skillPath = "";
+      const headerEnd = offset + lines[index].length + 1;
+      let end = headerEnd;
       for (let next = index + 1; next < lines.length; next += 1) {
         if (/^\s*\[/.test(lines[next])) break;
-        const pathLine = lines[next].match(/^[ \t]*path[ \t]*=[ \t]*(.+)$/);
-        if (pathLine) skillPath = unquote(pathLine[1].trim());
         end += lines[next].length + 1;
       }
-      if (skillPath) blocks.push({ start, end, path: skillPath });
+      const assignment = findAssignment(text.slice(headerEnd, end), "path");
+      if (assignment) blocks.push({ start, headerEnd, end, path: unquote(assignment.raw) });
     }
     offset += lines[index].length + 1;
   }
