@@ -33,7 +33,7 @@ function withEngine(t: TestContext) {
   return { homes, config, baseline, commands, engine };
 }
 
-test("approved Codex profile switching installs active profiles and restores only Packdeck installs", (t) => {
+test("Codex profile switching installs active profiles and restores only Packdeck installs", (t) => {
   const { homes, config, baseline, commands, engine } = withEngine(t);
   const pack = engine.add(path.join(fixtures, "matt"));
   engine.createProfile("Daily mix");
