@@ -1,0 +1,135 @@
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { pluginSlug, skillLinkName } from "./paths.ts";
+import { listSkillFiles } from "./skills.ts";
+import { assertUniqueNames, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
+import { atomicWrite } from "./transaction.ts";
+import type { ProfileMember } from "./types.ts";
+
+interface MixDraft {
+  kind: "mix";
+  id: string;
+  name: string;
+  expires: number;
+  revision: string;
+  choices: { code: string; member: ProfileMember }[];
+  selection: string[] | null;
+}
+
+function revision(home: string, choices: MixDraft["choices"]): string {
+  const hash = createHash("sha256");
+  const profiles = path.join(home, "profiles.json");
+  hash.update(fs.existsSync(profiles) ? fs.readFileSync(profiles) : "");
+  const selectedPacks = new Set(choices.map((choice) => choice.member.packId));
+  for (const pack of loadPacks(home).filter((item) => selectedPacks.has(item.id))) {
+    hash.update(JSON.stringify(pack));
+    for (const skill of pack.skills) {
+      const file = path.join(skill.directory, "SKILL.md");
+      if (!fs.existsSync(file)) throw new PackdeckError("a source skill is missing");
+      for (const relative of listSkillFiles(skill.directory)) {
+        const contents = fs.readFileSync(path.join(skill.directory, relative));
+        hash.update(`${relative}\0${contents.length}\0`);
+        hash.update(contents);
+      }
+    }
+  }
+  return hash.digest("hex");
+}
+
+function draftPath(home: string, id: string): string {
+  if (!/^[0-9a-f-]{36}$/.test(id)) throw new PackdeckError("invalid draft id");
+  return path.join(home, "drafts", `${id}.json`);
+}
+
+function read(home: string, id: string): MixDraft {
+  try {
+    return JSON.parse(fs.readFileSync(draftPath(home, id), "utf8")) as MixDraft;
+  } catch {
+    throw new PackdeckError("no such draft");
+  }
+}
+
+function save(home: string, draft: MixDraft): void {
+  fs.mkdirSync(path.join(home, "drafts"), { recursive: true });
+  atomicWrite(draftPath(home, draft.id), JSON.stringify(draft));
+}
+
+export function stageMix(home: string, name: string, sources: string[]) {
+  if (!name.trim() || sources.length === 0) throw new PackdeckError("mix needs a name and source profiles");
+  const profiles = loadProfiles(home);
+  const choices: MixDraft["choices"] = [];
+  const seen = new Set<string>();
+  for (const source of sources) {
+    const profile = profiles.find((item) => item.name === source);
+    if (!profile) throw new PackdeckError(`no profile ${source}`);
+    for (const member of profile.members) {
+      const candidates: ProfileMember[] = [member];
+      if (!member.skillName) {
+        const skills = profileSkills({ name: profile.name, members: [member], on: false }, loadPacks(home));
+        candidates.push(...skills.map((skill) => ({ packId: member.packId, skillName: skill.name })));
+      }
+      for (const candidate of candidates) {
+        const key = JSON.stringify([candidate.packId, candidate.skillName ?? null]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        choices.push({ code: `S${choices.length + 1}`, member: candidate });
+      }
+    }
+  }
+  if (choices.length > 500) throw new PackdeckError("too many mix choices");
+  const draft: MixDraft = { kind: "mix", id: randomUUID(), name, expires: Date.now() + 24 * 60 * 60 * 1000, revision: revision(home, choices), choices, selection: null };
+  save(home, draft);
+  return draft;
+}
+
+export function inspectMix(home: string, id: string) {
+  return read(home, id);
+}
+
+export function validateMix(home: string, id: string, value: unknown) {
+  const draft = read(home, id);
+  if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
+  if (draft.revision !== revision(home, draft.choices)) throw new PackdeckError("preview changed; stage again");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new PackdeckError("invalid draft");
+  const input = value as Record<string, unknown>;
+  if (Object.keys(input).some((key) => key !== "selection" && key !== "name") || !Array.isArray(input.selection) || input.selection.length > 500 || input.selection.some((code) => typeof code !== "string") || (input.name !== undefined && (typeof input.name !== "string" || input.name.length > 100))) throw new PackdeckError("invalid draft");
+  const selection = [...new Set(input.selection as string[])];
+  if (typeof input.name === "string") draft.name = input.name;
+  if (selection.some((code) => !draft.choices.some((choice) => choice.code === code))) throw new PackdeckError("invalid selection");
+  const chosen = draft.choices.filter((choice) => selection.includes(choice.code));
+  const wholePacks = new Set(chosen.filter((choice) => !choice.member.skillName).map((choice) => choice.member.packId));
+  const normalized = chosen.filter((choice) => !choice.member.skillName || !wholePacks.has(choice.member.packId));
+  const members = normalized.map((choice) => choice.member);
+  const profiles = loadProfiles(home);
+  if (!draft.name.trim() || draft.name.length > 100 || /[\u0000-\u001f\u007f]/.test(draft.name)) throw new PackdeckError("invalid profile name");
+  if (profiles.some((profile) => profile.name === draft.name || pluginSlug(profile.name) === pluginSlug(draft.name))) throw new PackdeckError("profile name is already used");
+  const skills = profileSkills({ name: draft.name, members, on: false }, loadPacks(home));
+  assertUniqueNames(skills, draft.name);
+  const links = skills.map((skill) => skillLinkName(skill.name).toLowerCase());
+  if (new Set(links).size !== links.length) throw new PackdeckError("selected skills have conflicting names");
+  draft.selection = normalized.map((choice) => choice.code);
+  save(home, draft);
+  return draft;
+}
+
+export function confirmMix(home: string, id: string) {
+  const draft = read(home, id);
+  if (!draft.selection) throw new PackdeckError("validate the draft first");
+  const valid = validateMix(home, id, { selection: draft.selection });
+  const profile = { name: valid.name, members: valid.choices.filter((choice) => valid.selection!.includes(choice.code)).map((choice) => choice.member), on: false };
+  const profiles = loadProfiles(home);
+  profiles.push(profile);
+  saveProfiles(home, profiles);
+  try {
+    fs.rmSync(draftPath(home, id));
+    return profile;
+  } catch {
+    return { ...profile, cleanupWarning: `Saved; cancel draft ${id} to remove its scratch` };
+  }
+}
+
+export function cancelMix(home: string, id: string) {
+  fs.rmSync(draftPath(home, id), { force: true });
+  return { cancelled: true };
+}

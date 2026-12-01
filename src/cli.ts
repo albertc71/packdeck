@@ -1,13 +1,50 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import { PackdeckError } from "./store.ts";
 import { engineFromEnv } from "./engine.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
 const asJson = process.argv.includes("--json");
 
-function main(): void {
+async function main(): Promise<void> {
   const engine = engineFromEnv();
   const [command, ...rest] = args;
+  if (command === "stage" && rest[0] === "import") {
+    const imported = await engine.stageImport(required(rest[1], "import needs a GitHub link"), (id) => console.error(`draft ${id} is running`));
+    emit(imported);
+    return;
+  }
+  if (command === "stage" && rest[0] === "folder") {
+    emit(engine.stageFolder(required(rest[1], "folder import needs a folder")));
+    return;
+  }
+  if (command === "stage" && rest[0] === "mix") {
+    emit(engine.stageMix(required(flag(rest, "--name"), "mix needs --name"), flags(rest, "--profile")));
+    return;
+  }
+  if (command === "inspect") {
+    emit(engine.inspectDraft(required(rest[0], "inspect needs a draft id")));
+    return;
+  }
+  if (command === "request") {
+    emit(engine.draftRequest(required(rest[0], "request needs a draft id"), required(flag(rest, "--text"), "request needs --text")));
+    return;
+  }
+  if (command === "validate") {
+    const id = required(rest[0], "validate needs a draft id");
+    const draft = required(flag(rest, "--draft"), "validate needs --draft");
+    if (fs.statSync(draft).size > 65536) throw new PackdeckError("draft is too large");
+    emit(engine.validateDraft(id, JSON.parse(fs.readFileSync(draft, "utf8"))));
+    return;
+  }
+  if (command === "confirm") {
+    emit(engine.confirmDraft(required(rest[0], "confirm needs a draft id")));
+    return;
+  }
+  if (command === "cancel") {
+    emit(engine.cancelDraft(required(rest[0], "cancel needs a draft id")));
+    return;
+  }
   if (command === "add") {
     const pack = engine.add(required(rest[0], "add needs a GitHub link or a folder"), flags(rest, "--skills"));
     emit({ id: pack.id, author: pack.author, skills: pack.skills.map(brief) });
@@ -85,7 +122,7 @@ function main(): void {
     emit({ restored: true });
     return;
   }
-  throw new PackdeckError("commands: add, list, scan, profile create, profile add, on, off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: add, stage import, stage folder, stage mix, inspect, request, validate, confirm, cancel, list, scan, profile create, profile add, on, off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
 }
 
 function brief(skill: { name: string; author: string; packId: string }): { name: string; author: string; packId: string } {
@@ -123,10 +160,8 @@ function emit(value: unknown): void {
   else console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
 }
 
-try {
-  main();
-} catch (error) {
+main().catch((error) => {
   const message = error instanceof PackdeckError ? error.message : error instanceof Error ? error.message : String(error);
   console.error(message);
   process.exitCode = 1;
-}
+});
