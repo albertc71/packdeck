@@ -51,7 +51,15 @@ export function openEngine(options: EngineOptions) {
       const draft = isImport(options.home, id) ? inspectImport(options.home, id) : inspectMix(options.home, id);
       if (!("choices" in draft)) throw new PackdeckError("import is still running");
       const publicSource = draft.kind === "import" && "publicSource" in draft && draft.publicSource;
-      return { request: text, choices: draft.choices.map((choice) => ({ code: choice.code, label: "name" in choice ? (publicSource ? choice.name : `Skill ${choice.code}`) : `${choice.member.skillName ? "Single skill" : "Whole pack"} ${choice.code}` })), response: { selection: ["selection codes"] } };
+      const packs = new Map(loadPacks(options.home).map((pack) => [pack.id, pack]));
+      return { request: text, choices: draft.choices.map((choice) => {
+        if ("name" in choice) return { code: choice.code, label: publicSource ? choice.name : `Skill ${choice.code}` };
+        const pack = packs.get(choice.member.packId);
+        const source = pack?.source.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "") ?? "";
+        const github = pack && typeof pack.commit === "string" && pack.commit.length > 0 && (/github\.com[:/][^/]+\/[^/]+(?:\/(?:tree|blob)\/.+)?$/i.test(source) || /^[^/\\]+\/[^/\\]+$/.test(source));
+        const label = choice.member.skillName ? "Single skill" : "Whole pack";
+        return { code: choice.code, label: github ? `${label} ${choice.member.skillName ? `${choice.member.skillName} (${pack.id})` : pack.id}` : `${label} ${choice.code}` };
+      }), response: { selection: ["selection codes"] } };
     },
     validateDraft(id: string, draft: unknown) {
       return isImport(options.home, id) ? validateImport(options.home, id, draft) : validateMix(options.home, id, draft);

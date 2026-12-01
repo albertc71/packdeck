@@ -5,8 +5,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancelImport, inspectImport, stageImport } from "../src/import-draft.ts";
+import { engineFromEnv } from "../src/engine.ts";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.resolve(root, "../src/cli.ts");
@@ -22,12 +23,121 @@ function run(env: NodeJS.ProcessEnv, ...args: string[]) {
   return spawnSync(process.execPath, ["--experimental-strip-types", cli, ...args, "--json"], { encoding: "utf8", env });
 }
 
+function localGithubFixture(dir: string) {
+  const repo = path.join(dir, "repository");
+  fs.cpSync(fixture, repo, { recursive: true });
+  const git = (args: string[], input?: string) => {
+    const result = spawnSync("git", ["-C", repo, "-c", `core.hooksPath=${path.join(dir, "no-hooks")}`, ...args], { encoding: "utf8", input });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git(["init", "--quiet"]);
+  git(["add", "."]);
+  for (const [name, target] of [["CLAUDE.md", "AGENTS.md"], ["skills/tdd/reference.md", "SKILL.md"]]) {
+    const blob = git(["hash-object", "-w", "--stdin"], target);
+    git(["update-index", "--add", "--cacheinfo", `120000,${blob},${name}`]);
+  }
+  git(["commit", "--quiet", "-m", "Fixture"]);
+  return repo;
+}
+
+async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string) {
+  let config = "";
+  try {
+    return await stageImport(env.PACKDECK_HOME!, "https://github.com/example/skills", (id) => {
+      config = path.join(env.PACKDECK_HOME!, "drafts", id, ".gitconfig");
+      const result = spawnSync("git", ["config", "--file", config, `url.${pathToFileURL(repo).href}.insteadOf`, "https://github.com/example/skills.git"], { encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+    });
+  } catch (error) {
+    throw new Error(`local Git fixture failed: ${String((error as { stderr?: string }).stderr)}; config ${config}`, { cause: error });
+  }
+}
+
 function setup(env: NodeJS.ProcessEnv) {
   for (const args of [["add", fixture], ["profile", "create", "Source"], ["profile", "add", "Source", "--pack", "matt"]]) {
     const result = run(env, ...args);
     assert.equal(result.status, 0, result.stderr);
   }
 }
+
+test("captain choice allows repository shortcuts outside saved skills but rejects them inside", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir);
+  const preview = await stageLocalGithub(env, repo);
+  const engine = engineFromEnv(env);
+  const unsafe = preview.choices.find((choice) => choice.name === "tdd")!;
+  const safe = preview.choices.find((choice) => choice.name === "grill-with-docs")!;
+  assert.throws(() => engine.validateDraft(preview.id, { selection: [unsafe.code] }), /links.*selected skill/i);
+  engine.validateDraft(preview.id, { selection: [safe.code] });
+  const saved = engine.confirmDraft(preview.id);
+  assert.deepEqual(saved.skills.map((skill) => skill.name), ["grill-with-docs"]);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", preview.id)), false);
+});
+
+test("captain choice requires older GitHub previews to be staged again for shortcut checks", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const preview = await stageLocalGithub(env, localGithubFixture(dir));
+  const file = path.join(env.PACKDECK_HOME, "drafts", preview.id, "draft.json");
+  const oldDraft = JSON.parse(fs.readFileSync(file, "utf8"));
+  delete oldDraft.links;
+  fs.writeFileSync(file, JSON.stringify(oldDraft));
+  const engine = engineFromEnv(env);
+  assert.throws(() => engine.validateDraft(preview.id, { selection: [preview.choices[0].code] }), /stage again/);
+});
+
+test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir);
+  const preview = await stageLocalGithub(env, repo);
+  const engine = engineFromEnv(env);
+  const safe = preview.choices.find((choice) => choice.name === "grill-with-docs")!;
+  engine.validateDraft(preview.id, { selection: [safe.code] });
+  engine.confirmDraft(preview.id);
+  const privateSource = path.join(dir, "private-pack");
+  fs.cpSync(fixture, privateSource, { recursive: true });
+  fs.rmSync(path.join(privateSource, "skills", "grill-with-docs"), { recursive: true });
+  engine.add(privateSource);
+  engine.createProfile("Sources");
+  engine.addToProfile("Sources", "example/skills");
+  engine.addToProfile("Sources", "private-pack");
+  const mix = engine.stageMix("Combined", ["Sources"]);
+  const request = engine.draftRequest(mix.id, "Choose a useful skill");
+  const labels = new Map(request.choices.map((choice) => [choice.code, choice.label]));
+  for (const choice of mix.choices) {
+    if (choice.member.packId === "example/skills") {
+      assert.match(labels.get(choice.code)!, choice.member.skillName ? /grill-with-docs/ : /example\/skills/);
+    } else {
+      assert.equal(labels.get(choice.code), `${choice.member.skillName ? "Single skill" : "Whole pack"} ${choice.code}`);
+    }
+  }
+  assert.doesNotMatch(JSON.stringify(request), /private-pack|tdd/);
+});
+
+test("captain choice includes names from GitHub packs added before staged imports", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir);
+  const gitHome = path.join(dir, "git-home");
+  fs.mkdirSync(gitHome);
+  const config = spawnSync("git", ["config", "--file", path.join(gitHome, ".gitconfig"), `url.${pathToFileURL(repo).href}.insteadOf`, "https://github.com/example/skills.git"], { encoding: "utf8" });
+  assert.equal(config.status, 0, config.stderr);
+  env.HOME = gitHome;
+  env.USERPROFILE = gitHome;
+  const added = run(env, "add", "example/skills");
+  assert.equal(added.status, 0, added.stderr);
+  assert.equal(run(env, "profile", "create", "Existing").status, 0);
+  assert.equal(run(env, "profile", "add", "Existing", "--pack", "example/skills").status, 0);
+  const staged = run(env, "stage", "mix", "--name", "Combined", "--profile", "Existing");
+  assert.equal(staged.status, 0, staged.stderr);
+  const request = run(env, "request", JSON.parse(staged.stdout).id, "--text", "Choose a skill");
+  assert.equal(request.status, 0, request.stderr);
+  assert.match(request.stdout, /example\/skills/);
+  assert.match(request.stdout, /grill-with-docs/);
+});
 
 test("approved folder import publishes only reviewed skills and exposes aliases to drafts", (t) => {
   const { dir, env } = workspace();

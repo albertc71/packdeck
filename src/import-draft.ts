@@ -24,6 +24,7 @@ interface ImportDraft {
   licenseExcerpt: string | null;
   ignored: string[];
   manifests: string[];
+  links?: string[];
   hash: string;
   choices: { code: string; name: string; folder: string; author: string }[];
   selection: string[] | null;
@@ -145,9 +146,9 @@ export async function stageImport(home: string, source: string, started?: (id: s
     if (fs.existsSync(path.join(dir, "cancel"))) controller.abort();
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
     const options = { encoding: "utf8" as const, env, timeout: 120000, maxBuffer: 1024 * 1024, windowsHide: true, detached: process.platform !== "win32" };
-    const git = (args: string[], cwd?: string) => new Promise<string>((resolve, reject) => {
+    const git = (args: string[], cwd?: string, maxBuffer?: number) => new Promise<string>((resolve, reject) => {
       if (controller.signal.aborted) return reject(new PackdeckError("import cancelled"));
-      const child = execFile("git", args, { ...options, cwd }, (error, stdout) => {
+      const child = execFile("git", args, { ...options, cwd, maxBuffer: maxBuffer ?? options.maxBuffer }, (error, stdout) => {
         controller.signal.removeEventListener("abort", stop);
         if (controller.signal.aborted) reject(new PackdeckError("import cancelled"));
         else if (error) reject(error);
@@ -206,11 +207,14 @@ export async function stageImport(home: string, source: string, started?: (id: s
     fs.mkdirSync(files);
     await git(["init", "--quiet"], files);
     await git(["-c", "credential.helper=", "-c", "core.hooksPath=", "fetch", "--no-tags", "--depth", "1", remote, ref], files);
-    await git(["-c", "core.hooksPath=", "checkout", "--detach", "FETCH_HEAD"], files);
+    await git(["-c", "core.hooksPath=", "-c", "core.symlinks=false", "checkout", "--detach", "FETCH_HEAD"], files);
     const commit = (await git(["rev-parse", "HEAD"], files)).trim();
+    const tree = await git(["ls-tree", "-r", "-z", "HEAD"], files, 16 * 1024 * 1024);
+    const links = tree.split("\0").filter((entry) => entry.startsWith("120000 ")).map((entry) => entry.slice(entry.indexOf("\t") + 1));
     fs.rmSync(path.join(files, ".git"), { recursive: true, force: true });
     const branch = ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
     const draft = describeTree(home, id, source, true, null, packId, match[1], commit, branch, defaultBranch, subpath);
+    draft.links = links;
     if (controller.signal.aborted || fs.existsSync(path.join(dir, "cancel"))) throw new PackdeckError("import cancelled");
     save(home, draft);
     fs.rmSync(path.join(dir, "running"), { force: true });
@@ -282,7 +286,19 @@ export function validateImport(home: string, id: string, value: unknown) {
   const selection = input.selection as string[];
   if (new Set(selection).size !== selection.length || selection.some((code) => !draft.choices.some((choice) => choice.code === code))) throw new PackdeckError("invalid selection");
   if (draft.choices.length > 0 && selection.length === 0) throw new PackdeckError("select at least one skill");
-  const names = draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => skillLinkName(choice.name).toLowerCase());
+  const selected = draft.choices.filter((choice) => selection.includes(choice.code));
+  if (draft.publicSource && !Array.isArray(draft.links)) throw new PackdeckError("preview predates link checks; stage again");
+  const files = path.join(directory(home, id), "files");
+  const canonical = (relative: string) => {
+    const resolved = fs.realpathSync(path.join(files, relative));
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  const links = (draft.links ?? []).map(canonical);
+  if (selected.some((choice) => {
+    const folder = canonical(choice.folder);
+    return links.some((link) => link === folder || link.startsWith(folder + path.sep));
+  })) throw new PackdeckError("links are not allowed inside selected skills");
+  const names = selected.map((choice) => skillLinkName(choice.name).toLowerCase());
   if (new Set(names).size !== names.length) throw new PackdeckError("selected skills have conflicting names");
   if (loadPacks(home).some((pack) => pack.id === draft.packId)) throw new PackdeckError("pack already exists");
   draft.selection = selection;
