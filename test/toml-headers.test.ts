@@ -34,7 +34,7 @@ for (const [variant, header] of [
   ["a comment", '[plugins."pstack@pstack-claude"] # Installed from the author’s marketplace'],
   ["extra spaces", '  [ plugins .\t"pstack@pstack-claude" ]  '],
 ]) {
-  test(`SCR-113: Codex switches and restores the installed plugin under a header with ${variant}`, (t) => {
+  test(`Codex switches and restores the installed plugin under a header with ${variant}`, (t) => {
     const { engine, homes, pack } = setup(t);
     const before = settingsFixture("codex-config.toml", "\r\n").replace('[plugins."pstack@pstack-claude"]', header);
     const file = writeConfig(homes.codex, before);
@@ -52,7 +52,7 @@ for (const [variant, header] of [
   });
 }
 
-test("SCR-113: a commented header example in Codex instructions is not a table", () => {
+test("A commented header example in Codex instructions is not a table", () => {
   const header = '[plugins."pstack@pstack-claude"]';
   const before = settingsFixture("codex-config.toml", "\n");
   for (const quote of ['"""', "'''"]) {
@@ -62,7 +62,7 @@ test("SCR-113: a commented header example in Codex instructions is not a table",
   }
 });
 
-test("SCR-113: Codex switches the selected skill under a spaced, commented array header", (t) => {
+test("Codex switches the selected skill under a spaced, commented array header", (t) => {
   const { engine, homes, pack } = setup(t);
   const skill = pack.skills.find(({ name }) => name === "tdd");
   const neighbour = pack.skills.find(({ name }) => name === "blast-radius");
@@ -84,18 +84,18 @@ test("SCR-113: Codex switches the selected skill under a spaced, commented array
   assert.equal(fs.readFileSync(file, "utf8"), before);
 });
 
-test("SCR-113: Grok edits decorated tables and keeps the user's empty skills table on restore", (t) => {
+test("Grok edits decorated tables and restores both original headers", (t) => {
   const { engine, homes, pack } = setup(t);
   const fixture = settingsFixture("grok-config.toml", "\n");
-  const plugins = "[plugins ] # Local plugins";
+  const plugins = "\uFEFF[plugins ] # Local plugins";
   const skills = "  [ skills ]\t# Per-skill overrides";
-  const before = `${fixture}\n${plugins}\n\n${skills}\n`;
+  const before = `${plugins}\n\n${skills}\n\n${fixture}`;
   const file = writeConfig(homes.grok, before);
 
   engine.skillSwitch("tdd", false, pack.id);
   const pluginsDir = JSON.stringify(path.join(homes.packdeck, "generated", "marketplace", "plugins"));
-  assert.equal(fs.readFileSync(file, "utf8"), `${fixture}\n${plugins}\npaths = [${pluginsDir}]\n\n${skills}\ndisabled = ["tdd"]\n`);
+  assert.equal(fs.readFileSync(file, "utf8"), `${plugins}\npaths = [${pluginsDir}]\n\n${skills}\ndisabled = ["tdd"]\n\n${fixture}`);
 
   engine.restore();
-  assert.ok(fs.readFileSync(file, "utf8").endsWith(`\n${skills}\n`));
+  assert.equal(fs.readFileSync(file, "utf8"), before);
 });
