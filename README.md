@@ -24,7 +24,7 @@ packdeck fingerprint
 packdeck restore
 ```
 
-`--json` prints the same result as JSON. After `on` or `off`, Packdeck says when each agent needs a reload or a new session.
+`--json` prints the same result as JSON. After turning a profile on or off, adding a skill to a profile that is on, or switching a skill, Packdeck says when each agent needs a reload or a new session.
 
 A profile cannot hold two skills with the same name. If two profiles that are on hold the same name, `status` names both profiles.
 
@@ -43,4 +43,4 @@ The command uses the signed-in user's agent folders. These variables point it at
 - `PACKDECK_CODEX_SKILLS`
 - `PACKDECK_GEMINI_SKILLS`
 
-Once a pack is in any profile, Packdeck switches that pack's plugin already installed in Claude Code and Codex. It stays off unless a whole-pack profile of that pack is on. Turning a profile on or off, adding a skill to a profile that is on, and switching a skill also ask each agent's own command to enable or disable those plugins. Set `PACKDECK_REGISTER_CLI=0` to edit the settings files only.
+Once a pack is in any profile, Packdeck switches that pack's plugin already installed in Claude Code, Codex, and Antigravity. It stays off unless a whole-pack profile of that pack is on. Turning a profile on or off, adding a skill to a profile that is on, and switching a skill also ask Claude Code, Antigravity, and Grok Build to enable or disable those plugins. Codex is switched in its settings file only. Set `PACKDECK_REGISTER_CLI=0` to edit the settings files only.
