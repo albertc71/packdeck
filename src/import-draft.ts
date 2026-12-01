@@ -3,9 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { packDir, skillLinkName } from "./paths.ts";
-import { discoverSkills } from "./skills.ts";
-import { loadPacks, PackdeckError } from "./store.ts";
+import { describePack, loadPacks, PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
+import { cleanExpiredDrafts, runningAlive } from "./draft-lifecycle.ts";
 
 interface ImportDraft {
   kind: "import";
@@ -16,13 +16,15 @@ interface ImportDraft {
   packId: string;
   author: string;
   commit: string | null;
+  branch: string | null;
+  defaultBranch: string | null;
+  subpath: string;
   expires: number;
   license: string | null;
   licenseExcerpt: string | null;
   ignored: string[];
   manifests: string[];
   hash: string;
-  libraryRevision: string;
   choices: { code: string; name: string; folder: string; author: string }[];
   selection: string[] | null;
 }
@@ -44,24 +46,26 @@ function save(home: string, draft: ImportDraft): void {
   atomicWrite(path.join(directory(home, draft.id), "draft.json"), JSON.stringify(draft));
 }
 
-function libraryRevision(home: string): string {
-  const profiles = path.join(home, "profiles.json");
-  const hash = createHash("sha256").update(JSON.stringify(loadPacks(home)));
-  if (fs.existsSync(profiles)) hash.update(fs.readFileSync(profiles));
-  return hash.digest("hex");
-}
-
 function findManifests(root: string, selected: string): string[] {
   const found: string[] = [];
   function visit(folder: string) {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      if (entry.name === ".git") continue;
       const file = path.join(folder, entry.name);
       if (entry.isDirectory()) visit(file);
       else if (entry.isFile() && entry.name === "plugin.json") found.push(path.relative(root, file));
     }
   }
   visit(selected);
-  return found.sort();
+  let current = selected;
+  while (current !== root) {
+    current = path.dirname(current);
+    for (const relative of ["plugin.json", ".claude-plugin/plugin.json", ".cursor-plugin/plugin.json", ".codex-plugin/plugin.json"]) {
+      const file = path.join(current, relative);
+      if (fs.existsSync(file) && fs.statSync(file).isFile()) found.push(path.relative(root, file));
+    }
+  }
+  return [...new Set(found)].sort();
 }
 
 function treeHash(root: string): string {
@@ -70,6 +74,7 @@ function treeHash(root: string): string {
   let count = 0;
   function walk(folder: string) {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name === ".git") continue;
       const file = path.join(folder, entry.name);
       if (entry.isSymbolicLink()) throw new PackdeckError("links are not allowed in an imported source");
       if (entry.isDirectory()) walk(file);
@@ -87,50 +92,48 @@ function treeHash(root: string): string {
   return hash.digest("hex");
 }
 
-function describeTree(home: string, id: string, source: string, publicSource: boolean, originalHash: string | null, packId: string, fallback: string, commit: string | null, subpath: string): ImportDraft {
+function describeTree(home: string, id: string, source: string, publicSource: boolean, originalHash: string | null, packId: string, fallback: string, commit: string | null, branch: string | null, defaultBranch: string | null, subpath: string): ImportDraft {
   const files = path.join(directory(home, id), "files");
   const hash = treeHash(files);
   const selectedRoot = path.resolve(files, subpath);
   if (selectedRoot !== files && !selectedRoot.startsWith(files + path.sep)) throw new PackdeckError("source is outside the repository");
   if (!fs.existsSync(selectedRoot) || !fs.statSync(selectedRoot).isDirectory()) throw new PackdeckError("no such source folder");
-  const skills = discoverSkills(selectedRoot, packId, fallback);
+  const described = describePack(files, packId, source, fallback, commit, branch, defaultBranch, [], subpath || null);
+  const skills = described.skills;
   if (skills.length > 500 || skills.some((skill) => !skill.name.trim() || skill.name.length > 120 || /[\u0000-\u001f\u007f]/.test(skill.name))) throw new PackdeckError("source has invalid or too many skill names");
-  const manifests = findManifests(files, selectedRoot);
-  if (skills.length === 0 && manifests.length === 0) throw new PackdeckError("source has no skills or recognised plugin manifest");
+  const manifests: string[] = [];
   const ignored = new Set<string>();
-  const pluginAuthors: { root: string; author: string }[] = [];
-  let author = fallback;
-  for (const manifest of manifests) {
+  for (const manifest of findManifests(files, selectedRoot)) {
     let parsed: Record<string, unknown>;
-    try { parsed = JSON.parse(fs.readFileSync(path.join(files, manifest), "utf8")); } catch { throw new PackdeckError("invalid plugin manifest"); }
-    if (!parsed || Array.isArray(parsed) || typeof parsed !== "object" || typeof parsed.name !== "string" || !parsed.name.trim()) throw new PackdeckError("invalid plugin manifest");
+    try { parsed = JSON.parse(fs.readFileSync(path.join(files, manifest), "utf8")); } catch { continue; }
+    if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") continue;
+    manifests.push(manifest);
     const parent = path.dirname(manifest);
     const pluginRoot = path.basename(parent).startsWith(".") ? path.dirname(parent) : parent;
-    if (parsed.author && typeof parsed.author === "object" && "name" in parsed.author && typeof parsed.author.name === "string") {
-      pluginAuthors.push({ root: path.resolve(files, pluginRoot), author: parsed.author.name });
-      if (author === fallback) author = parsed.author.name;
-    }
     for (const name of ["commands", "agents", "hooks", "mcpServers", "lspServers"]) if (parsed[name]) ignored.add(name);
     for (const [relative, label] of [["commands", "commands"], ["agents", "agents"], ["hooks", "hooks"], [".mcp.json", "mcpServers"], [".lsp.json", "lspServers"]]) {
       if (fs.existsSync(path.join(files, pluginRoot, relative))) ignored.add(label);
     }
   }
-  if ([author, ...pluginAuthors.map((item) => item.author), ...skills.map((skill) => skill.author)].some((label) => label.length > 120 || /[\u0000-\u001f\u007f]/.test(label))) throw new PackdeckError("source has invalid author labels");
+  if (skills.length === 0 && manifests.length === 0) throw new PackdeckError("source has no skills or recognised plugin manifest");
+  const author = described.author;
+  if ([author, ...skills.map((skill) => skill.author)].some((label) => label.length > 120 || /[\u0000-\u001f\u007f]/.test(label))) throw new PackdeckError("source has invalid author labels");
   const license = fs.readdirSync(files).find((name) => /^licen[cs]e(?:\..*)?$/i.test(name) && fs.statSync(path.join(files, name)).isFile()) ?? null;
   const licenseExcerpt = license ? fs.readFileSync(path.join(files, license)).subarray(0, 1024).toString("utf8") : null;
-  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, expires: Date.now() + 24 * 60 * 60 * 1000, license, licenseExcerpt, ignored: [...ignored], manifests, hash, libraryRevision: libraryRevision(home), choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author === fallback ? (pluginAuthors.filter((item) => skill.directory === item.root || skill.directory.startsWith(item.root + path.sep)).sort((a, b) => b.root.length - a.root.length)[0]?.author ?? author) : skill.author })), selection: null };
+  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + 24 * 60 * 60 * 1000, license, licenseExcerpt, ignored: [...ignored], manifests, hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null };
 }
 
 export async function stageImport(home: string, source: string, started?: (id: string) => void) {
   const match = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/(tree|blob)\/(.+))?\/?$/.exec(source);
   if (!match || match[1] === "." || match[1] === ".." || match[2] === "." || match[2] === "..") throw new PackdeckError("enter a public GitHub repository link");
+  cleanExpiredDrafts(home);
   const repository = `${match[1]}/${match[2]}`;
   const remote = `https://github.com/${repository}.git`;
   const id = randomUUID();
   const dir = directory(home, id);
   const files = path.join(dir, "files");
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, "running"), "");
+  fs.writeFileSync(path.join(dir, "running"), JSON.stringify({ pid: process.pid }));
   const controller = new AbortController();
   let watcher: fs.FSWatcher | undefined;
   try {
@@ -163,6 +166,8 @@ export async function stageImport(home: string, source: string, started?: (id: s
       controller.signal.addEventListener("abort", stop, { once: true });
       child.stdin?.end();
     });
+    const head = await git(["-c", "credential.helper=", "ls-remote", "--symref", remote, "HEAD"]);
+    const defaultBranch = head.match(/ref: refs\/heads\/([^\s]+)\s+HEAD/)?.[1] ?? null;
     let ref = "HEAD";
     let subpath = "";
     if (match[3]) {
@@ -203,7 +208,8 @@ export async function stageImport(home: string, source: string, started?: (id: s
     await git(["-c", "core.hooksPath=", "checkout", "--detach", "FETCH_HEAD"], files);
     const commit = (await git(["rev-parse", "HEAD"], files)).trim();
     fs.rmSync(path.join(files, ".git"), { recursive: true, force: true });
-    const draft = describeTree(home, id, source, true, null, packId, match[1], commit, subpath);
+    const branch = ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
+    const draft = describeTree(home, id, source, true, null, packId, match[1], commit, branch, defaultBranch, subpath);
     if (controller.signal.aborted || fs.existsSync(path.join(dir, "cancel"))) throw new PackdeckError("import cancelled");
     save(home, draft);
     fs.rmSync(path.join(dir, "running"), { force: true });
@@ -219,6 +225,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
 }
 
 export function stageFolder(home: string, source: string) {
+  cleanExpiredDrafts(home);
   const original = fs.realpathSync(source);
   if (!fs.statSync(original).isDirectory()) throw new PackdeckError("choose a folder");
   const homePath = fs.realpathSync(home);
@@ -230,9 +237,9 @@ export function stageFolder(home: string, source: string) {
   fs.mkdirSync(dir, { recursive: true });
   try {
     const before = treeHash(original);
-    fs.cpSync(original, path.join(dir, "files"), { recursive: true });
+    fs.cpSync(original, path.join(dir, "files"), { recursive: true, filter: (entry) => path.basename(entry) !== ".git" });
     if (treeHash(original) !== before) throw new PackdeckError("source changed; stage again");
-    const draft = describeTree(home, id, original, false, before, packId, packId, null, "");
+    const draft = describeTree(home, id, original, false, before, packId, packId, null, null, null, "");
     if (draft.hash !== before) throw new PackdeckError("source changed; stage again");
     save(home, draft);
     return draft;
@@ -244,15 +251,25 @@ export function stageFolder(home: string, source: string) {
 
 export function inspectImport(home: string, id: string) {
   const dir = directory(home, id);
-  if (fs.existsSync(path.join(dir, "running"))) return { kind: "import" as const, id, state: fs.existsSync(path.join(dir, "cancel")) ? "cancelling" : "running" };
+  if (fs.existsSync(path.join(dir, "running"))) {
+    if (!runningAlive(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return { kind: "import" as const, id, state: "failed" };
+    }
+    return { kind: "import" as const, id, state: fs.existsSync(path.join(dir, "cancel")) ? "cancelling" : "running" };
+  }
   return read(home, id);
 }
 
 export function validateImport(home: string, id: string, value: unknown) {
-  if (fs.existsSync(path.join(directory(home, id), "running"))) throw new PackdeckError("import is still running");
+  const dir = directory(home, id);
+  if (fs.existsSync(path.join(dir, "running"))) {
+    if (runningAlive(dir)) throw new PackdeckError("import is still running");
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw new PackdeckError("import was interrupted; stage again");
+  }
   const draft = read(home, id);
   if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
-  if (libraryRevision(home) !== draft.libraryRevision) throw new PackdeckError("library changed; stage again");
   if (draft.originalHash !== null && treeHash(draft.source) !== draft.originalHash) throw new PackdeckError("source changed; stage again");
   if (treeHash(path.join(directory(home, id), "files")) !== draft.hash) throw new PackdeckError("preview changed; stage again");
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new PackdeckError("invalid draft");
@@ -278,7 +295,10 @@ export function confirmImport(home: string, id: string) {
   const target = packDir(home, valid.packId);
   const files = path.join(target, "files");
   const selected = valid.choices.filter((choice) => valid.selection!.includes(choice.code));
-  const pack = { id: valid.packId, source: valid.source, author: valid.author, commit: valid.commit, branch: null, defaultBranch: null, skills: selected.map((choice) => ({ packId: valid.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), installedPluginNames: [], libraryOnly: valid.choices.length === 0 };
+  const selectedRoot = path.resolve(sourceFiles, valid.subpath);
+  const folders = selected.map((choice) => path.relative(selectedRoot, path.resolve(sourceFiles, choice.folder)));
+  const described = describePack(sourceFiles, valid.packId, valid.source, valid.publicSource ? valid.packId.split("/")[0] : valid.packId, valid.commit, valid.branch, valid.defaultBranch, folders, valid.subpath || null);
+  const pack = { ...described, skills: selected.map((choice) => ({ packId: valid.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: valid.choices.length === 0 };
   const temporary = fs.mkdtempSync(path.join(home, ".publish-"));
   try {
     const output = path.join(temporary, "files");
@@ -318,6 +338,10 @@ export function confirmImport(home: string, id: string) {
 export function cancelImport(home: string, id: string) {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
+    if (!runningAlive(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return { cancelled: true };
+    }
     try {
       fs.writeFileSync(path.join(dir, "cancel"), "");
     } catch (error) {

@@ -214,7 +214,7 @@ function foldersFor(skillFolders: string[], subpath: string | null): string[] {
   return subpath ? skillFolders.map((folder) => `${subpath}/${folder}`.replace(/\/+$/, "")) : skillFolders;
 }
 
-function describePack(
+export function describePack(
   directory: string,
   id: string,
   source: string,
@@ -355,12 +355,12 @@ function checkedOut(directory: string, fallback: string | null, commit: boolean,
   return { branch: commit ? fallback : checked ?? fallback, defaultBranch };
 }
 
-export function addPack(home: string, source: string, skillFolders: string[] = []): PackRecord {
+export function addPack(home: string, source: string, skillFolders: string[] = [], resolved?: ReturnType<typeof located>): PackRecord {
   ensureHome(home);
   const parsed = parseSource(source);
   const sameSource = loadPacks(home).find((pack) => pack.source === source);
   if (sameSource) return reopen(home, sameSource, skillFolders, storedSubpath(parsed, sameSource.branch));
-  const locatedSource = parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed);
+  const locatedSource = resolved ?? (parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed));
   const existing = loadPacks(home).find((pack) => pack.id === locatedSource.id);
   if (existing && locatedSource.git && !sameVersion(existing, parsed, locatedSource.branch, locatedSource.commit)) {
     throw new PackdeckError(`${existing.id} is already added`);
@@ -398,10 +398,14 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
 }
 
 export function addPackAtomic(home: string, source: string, skillFolders: string[] = []): PackRecord {
-  if (loadPacks(home).some((pack) => pack.source === source)) return addPack(home, source, skillFolders);
+  const parsed = parseSource(source);
+  const packs = loadPacks(home);
+  if (packs.some((pack) => pack.source === source)) return addPack(home, source, skillFolders);
+  const locatedSource = parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed);
+  if (packs.some((pack) => pack.id === locatedSource.id)) return addPack(home, source, skillFolders, locatedSource);
   const staging = fs.mkdtempSync(path.join(home, ".import-"));
   try {
-    const candidate = addPack(staging, source, skillFolders);
+    const candidate = addPack(staging, source, skillFolders, locatedSource);
     const existing = loadPacks(home).find((pack) => pack.id === candidate.id || pack.source === source);
     if (existing) return addPack(home, source, skillFolders);
     const from = packDir(staging, candidate.id);

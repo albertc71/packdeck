@@ -53,6 +53,46 @@ test("approved folder import publishes only reviewed skills and exposes aliases 
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "library", "private-pack", "files", "skills", "grill-with-docs")), false);
 });
 
+test("approved folder import ignores Git metadata changes", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  const initialized = spawnSync("git", ["init", "--quiet", source], { encoding: "utf8" });
+  assert.equal(initialized.status, 0, initialized.stderr);
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [preview.choices[0].code] }));
+  assert.equal(run(env, "validate", preview.id, "--draft", draft).status, 0);
+  fs.writeFileSync(path.join(source, ".git", "FETCH_HEAD"), "");
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "library", "private-pack", "files", ".git")), false);
+});
+
+test("approved staged import keeps existing importer author and plugin provenance", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "dotplugin");
+  fs.cpSync(path.join(root, "fixtures", "dotplugin"), source, { recursive: true });
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  assert.equal(preview.author, "Parent Author");
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: preview.choices.map((choice: { code: string }) => choice.code) }));
+  const validated = run(env, "validate", preview.id, "--draft", draft);
+  assert.equal(validated.status, 0, validated.stderr);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  const pack = JSON.parse(confirmed.stdout);
+  assert.deepEqual(pack.installedPluginNames, ["pstack"]);
+  assert.equal(pack.skills.find((skill: { name: string }) => skill.name === "from-file").author, "File Author");
+  assert.equal(pack.skills.find((skill: { name: string }) => skill.name === "from-manifest").author, "Parent Author");
+});
+
 test("approved manifest-only import stays in the library and cannot be added to a profile", (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -74,6 +114,39 @@ test("approved manifest-only import stays in the library and cannot be added to 
   assert.notEqual(add.status, 0);
   assert.match(add.stderr, /library-only/);
   assert.equal(JSON.parse(run(env, "status").stdout).profiles[0].on, false);
+});
+
+test("approved folder import survives unrelated profile changes", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  assert.equal(run(env, "profile", "create", "Unrelated").status, 0);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [preview.choices[0].code] }));
+  const validated = run(env, "validate", preview.id, "--draft", draft);
+  assert.equal(validated.status, 0, validated.stderr);
+  assert.equal(run(env, "confirm", preview.id).status, 0);
+});
+
+test("approved staging removes expired drafts", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const id = JSON.parse(staged.stdout).id;
+  const metadata = path.join(env.PACKDECK_HOME, "drafts", id, "draft.json");
+  const draft = JSON.parse(fs.readFileSync(metadata, "utf8"));
+  draft.expires = 1;
+  fs.writeFileSync(metadata, JSON.stringify(draft));
+  const next = run(env, "stage", "folder", source);
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(fs.existsSync(path.dirname(metadata)), false);
 });
 
 test("approved folder import rejects a changed source without publishing", (t) => {
@@ -104,6 +177,27 @@ test("approved import cancellation before fetching removes its scratch", async (
     assert.deepEqual(cancelImport(env.PACKDECK_HOME, started), { cancelling: true });
   }), /import cancelled/);
   assert.ok(id);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), false);
+});
+
+test("approved import cleans scratch after its staging process dies", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const module = new URL("../src/import-draft.ts", import.meta.url).href;
+  const script = `import fs from 'node:fs'; import {stageImport} from ${JSON.stringify(module)}; await stageImport(process.env.PACKDECK_HOME,'https://github.com/anthropics/skills',(id)=>{process.stdout.write(id+'\\n');fs.readSync(0,Buffer.alloc(1),0,1,null)});`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], { env, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  const id = await new Promise<string>((resolve, reject) => {
+    child.stdout.once("data", (data) => resolve(String(data).trim()));
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`stager exited early: ${code}`)));
+  });
+  const stopped = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  child.kill();
+  await stopped;
+  const inspected = run(env, "inspect", id);
+  assert.equal(inspected.status, 0, inspected.stderr);
+  assert.equal(JSON.parse(inspected.stdout).state, "failed");
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), false);
 });
 
@@ -228,12 +322,10 @@ test("approved mix rejects invalid draft without a partial profile", (t) => {
   assert.equal(fs.readFileSync(file, "utf8"), before);
 });
 
-test("interrupted profile save leaves its previous state and releases the library", async (t) => {
+test("approved interrupted writer lock is recovered", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   setup(env);
-  const file = path.join(env.PACKDECK_HOME, "profiles.json");
-  const before = fs.readFileSync(file, "utf8");
   const transaction = new URL("../src/transaction.ts", import.meta.url).href;
   const script = `import fs from 'node:fs'; import {withWriteLock} from ${JSON.stringify(transaction)}; withWriteLock(process.env.PACKDECK_HOME,()=>{process.stdout.write('ready\\n'); fs.readSync(0,Buffer.alloc(1),0,1,null)});`;
   const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], { env, stdio: ["pipe", "pipe", "pipe"] });
@@ -246,7 +338,6 @@ test("interrupted profile save leaves its previous state and releases the librar
   const stopped = new Promise<void>((resolve) => child.once("exit", () => resolve()));
   child.kill();
   await stopped;
-  assert.equal(fs.readFileSync(file, "utf8"), before);
   const result = run(env, "profile", "create", "After interruption");
   assert.equal(result.status, 0, result.stderr);
 });

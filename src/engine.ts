@@ -142,14 +142,23 @@ export function openEngine(options: EngineOptions) {
       restore(options.home, options);
     },
   };
-  const writes = new Set(["add", "scan", "createProfile", "addToProfile", "on", "off", "skillSwitch", "setSingleSkillSwitch", "restore", "stageMix", "stageFolder", "validateDraft", "confirmDraft", "cancelDraft"]);
-  return new Proxy(engine, {
-    get(target, key, receiver) {
-      const value = Reflect.get(target, key, receiver);
-      if (typeof key !== "string" || !writes.has(key)) return value;
-      return (...args: unknown[]) => withWriteLock(options.home, () => Reflect.apply(value, target, args));
-    },
-  });
+  return {
+    ...engine,
+    add: (...args: Parameters<typeof engine.add>) => withWriteLock(options.home, () => engine.add(...args)),
+    scan: () => withWriteLock(options.home, () => engine.scan()),
+    createProfile: (...args: Parameters<typeof engine.createProfile>) => withWriteLock(options.home, () => engine.createProfile(...args)),
+    addToProfile: (...args: Parameters<typeof engine.addToProfile>) => withWriteLock(options.home, () => engine.addToProfile(...args)),
+    on: (...args: Parameters<typeof engine.on>) => withWriteLock(options.home, () => engine.on(...args)),
+    off: (...args: Parameters<typeof engine.off>) => withWriteLock(options.home, () => engine.off(...args)),
+    skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => withWriteLock(options.home, () => engine.skillSwitch(...args)),
+    setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => withWriteLock(options.home, () => engine.setSingleSkillSwitch(...args)),
+    restore: () => withWriteLock(options.home, () => engine.restore()),
+    stageMix: (...args: Parameters<typeof engine.stageMix>) => withWriteLock(options.home, () => engine.stageMix(...args)),
+    stageFolder: (...args: Parameters<typeof engine.stageFolder>) => withWriteLock(options.home, () => engine.stageFolder(...args)),
+    validateDraft: (...args: Parameters<typeof engine.validateDraft>) => withWriteLock(options.home, () => engine.validateDraft(...args)),
+    confirmDraft: (...args: Parameters<typeof engine.confirmDraft>) => withWriteLock(options.home, () => engine.confirmDraft(...args)),
+    cancelDraft: (...args: Parameters<typeof engine.cancelDraft>) => withWriteLock(options.home, () => engine.cancelDraft(...args)),
+  };
 }
 
 function isImport(home: string, id: string): boolean {
