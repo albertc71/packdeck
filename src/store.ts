@@ -82,7 +82,17 @@ export function parseSource(source: string): { id: string; git: string | null; l
   throw new PackdeckError(`cannot add ${source}: not a GitHub pack or a folder`);
 }
 
-export function addPack(home: string, source: string): PackRecord {
+function readNamedSkillFolders(directory: string, packId: string, author: string, folders: string[]): ReturnType<typeof discoverSkills> {
+  const base = path.resolve(directory);
+  return folders.flatMap((folder) => {
+    const root = path.resolve(directory, folder);
+    if (root !== base && !root.startsWith(base + path.sep)) throw new PackdeckError(`${folder} is outside the pack`);
+    if (!fs.existsSync(root)) throw new PackdeckError(`no skill folder ${folder}`);
+    return discoverSkills(root, packId, author);
+  });
+}
+
+export function addPack(home: string, source: string, skillFolders: string[] = []): PackRecord {
   ensureHome(home);
   const parsed = parseSource(source);
   const existing = loadPacks(home).find((pack) => pack.id === parsed.id || pack.source === source);
@@ -105,18 +115,23 @@ export function addPack(home: string, source: string): PackRecord {
     fs.cpSync(parsed.local, directory, { recursive: true });
   }
   const fallback = parsed.id.split("/")[0] ?? parsed.id;
-  const { author, pluginNames } = packAuthor(directory, fallback);
-  const skills = discoverSkills(directory, parsed.id, author);
-  const pack: PackRecord = {
-    id: parsed.id,
-    source,
-    author,
-    commit,
-    skills,
-    installedPluginNames: pluginNames,
-  };
-  savePack(home, pack);
-  return pack;
+  try {
+    const { author, pluginNames } = packAuthor(directory, fallback);
+    const skills = skillFolders.length === 0 ? discoverSkills(directory, parsed.id, author) : readNamedSkillFolders(directory, parsed.id, author, skillFolders);
+    const pack: PackRecord = {
+      id: parsed.id,
+      source,
+      author,
+      commit,
+      skills,
+      installedPluginNames: pluginNames,
+    };
+    savePack(home, pack);
+    return pack;
+  } catch (error) {
+    fs.rmSync(path.join(packDir(home, parsed.id)), { recursive: true, force: true });
+    throw error;
+  }
 }
 
 export function scanInstalled(homes: Homes, home: string): SkillRecord[] {

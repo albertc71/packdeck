@@ -26,8 +26,8 @@ export interface EngineOptions extends ApplyOptions {
 export function openEngine(options: EngineOptions) {
   ensureHome(options.home);
   return {
-    add(source: string) {
-      return addPack(options.home, source);
+    add(source: string, skillFolders: string[] = []) {
+      return addPack(options.home, source, skillFolders);
     },
     list() {
       const packs = loadPacks(options.home);
