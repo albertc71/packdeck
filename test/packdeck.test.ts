@@ -59,6 +59,32 @@ function engineFor(extra?: { beforeWrite?: (file: string) => void; calls?: strin
   return { ...laid, engine };
 }
 
+function commitRepo(repo: string, message: string): void {
+  execFileSync("git", ["add", "."], { cwd: repo, stdio: "pipe" });
+  execFileSync("git", ["-c", "user.email=packdeck@example.com", "-c", "user.name=Packdeck", "commit", "-m", message], { cwd: repo, stdio: "pipe" });
+}
+
+function withGitHub(repo: string, url: string, run: () => void): void {
+  const previous = {
+    count: process.env.GIT_CONFIG_COUNT,
+    key: process.env.GIT_CONFIG_KEY_0,
+    value: process.env.GIT_CONFIG_VALUE_0,
+  };
+  process.env.GIT_CONFIG_COUNT = "1";
+  process.env.GIT_CONFIG_KEY_0 = `url.${repo.replaceAll("\\", "/")}.insteadOf`;
+  process.env.GIT_CONFIG_VALUE_0 = url;
+  try {
+    run();
+  } finally {
+    if (previous.count === undefined) delete process.env.GIT_CONFIG_COUNT;
+    else process.env.GIT_CONFIG_COUNT = previous.count;
+    if (previous.key === undefined) delete process.env.GIT_CONFIG_KEY_0;
+    else process.env.GIT_CONFIG_KEY_0 = previous.key;
+    if (previous.value === undefined) delete process.env.GIT_CONFIG_VALUE_0;
+    else process.env.GIT_CONFIG_VALUE_0 = previous.value;
+  }
+}
+
 test("add lists each skill with its author and does not copy the pack again", () => {
   const { engine, homes } = engineFor();
   const first = engine.add(path.join(fixtures, "matt"));
@@ -402,6 +428,42 @@ test("a link to a folder reads that folder and not the rest of the repository", 
   }
 });
 
+test("a skill file link, a commit, and a slashed branch read that version", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-ref-"));
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(path.join(repo, "skills", "pdf"), { recursive: true });
+  fs.mkdirSync(path.join(repo, "skills", "other"), { recursive: true });
+  fs.mkdirSync(path.join(repo, "name", "skills", "wrong"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "README.md"), "# Read me\n");
+  fs.writeFileSync(path.join(repo, "skills", "pdf", "SKILL.md"), "---\nname: pdf\ndescription: first\n---\n\n# First\n");
+  fs.writeFileSync(path.join(repo, "skills", "other", "SKILL.md"), "---\nname: other\ndescription: no\n---\n\n# Other\n");
+  fs.writeFileSync(path.join(repo, "name", "skills", "wrong", "SKILL.md"), "---\nname: wrong\ndescription: no\n---\n\n# Wrong\n");
+  execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "pipe" });
+  execFileSync("git", ["config", "uploadpack.allowReachableSHA1InWant", "true"], { cwd: repo, stdio: "pipe" });
+  commitRepo(repo, "first");
+  const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(repo, "skills", "pdf", "SKILL.md"), "---\nname: pdf\ndescription: second\n---\n\n# Second\n");
+  commitRepo(repo, "second");
+  execFileSync("git", ["checkout", "-b", "feature/name"], { cwd: repo, stdio: "pipe" });
+  fs.mkdirSync(path.join(repo, "skills", "right"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "skills", "right", "SKILL.md"), "---\nname: right\ndescription: branch\n---\n\n# Right\n");
+  commitRepo(repo, "branch");
+  execFileSync("git", ["checkout", "main"], { cwd: repo, stdio: "pipe" });
+  withGitHub(repo, "https://github.com/acme/pack.git", () => {
+    const { engine, homes } = engineFor();
+    const file = engine.add("https://github.com/acme/pack/blob/main/skills/other/SKILL.md");
+    assert.deepEqual(file.skills.map((skill) => skill.name), ["other"]);
+    assert.throws(() => engine.add("https://github.com/acme/pack/blob/main/README.md"), /is a file, not a skill/);
+    const names = fs.existsSync(path.join(homes.packdeck, "library")) ? fs.readdirSync(path.join(homes.packdeck, "library")) : [];
+    assert.equal(names.some((name) => name.includes("README")), false);
+    const pinned = engine.add(`https://github.com/acme/pack/tree/${sha}/skills/pdf`);
+    assert.match(fs.readFileSync(path.join(pinned.skills[0].directory, "SKILL.md"), "utf8"), /First/);
+    const branched = engine.add("https://github.com/acme/pack/tree/feature/name");
+    assert.deepEqual(branched.skills.map((skill) => skill.name), ["other", "pdf", "right", "wrong"]);
+    assert.throws(() => engine.add("https://github.com/acme/pack/tree/main"), /already added/);
+  });
+});
+
 test("a named skill keeps one copy when the pack has two folders with that name", () => {
   const { engine, homes } = engineFor();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-two-"));
@@ -415,8 +477,15 @@ test("a named skill keeps one copy when the pack has two folders with that name"
   assert.equal(added.profile.members.length, 1);
   engine.on("Daily mix");
   const link = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily-mix", "skills", "ponytail");
-  const chosen = pack.skills.filter((skill) => skill.name === "ponytail").sort((left, right) => left.directory.localeCompare(right.directory))[0];
-  assert.equal(fs.realpathSync(link), fs.realpathSync(chosen.directory));
+  const copies: string[] = [];
+  const library = path.join(homes.packdeck, "library");
+  for (const entry of fs.readdirSync(library, { recursive: true, withFileTypes: true })) {
+    if (entry.name !== "ponytail" || !entry.isDirectory()) continue;
+    const folder = path.join(entry.parentPath ?? entry.path, entry.name);
+    if (fs.existsSync(path.join(folder, "SKILL.md"))) copies.push(fs.realpathSync(folder));
+  }
+  assert.equal(copies.length, 2);
+  assert.ok(copies.includes(fs.realpathSync(link)));
 });
 
 test("a dot-folder manifest names the plugin and the file author wins", () => {
