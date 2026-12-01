@@ -73,10 +73,17 @@ export function editTomlStringArray(text: string, section: string, key: string, 
   return working.slice(0, block.headerEnd + assignment.start) + rendered + working.slice(block.headerEnd + assignment.end);
 }
 
+export function skillsConfigValue(text: string, skillPath: string): string {
+  const match = findSkillConfig(text, skillPath);
+  if (!match) return "absent";
+  const assignment = findAssignment(text.slice(match.headerEnd, match.end), "enabled");
+  return assignment?.raw.match(/^(true|false)(?=[ \t#]|$)/)?.[1] ?? "true";
+}
+
 export function upsertSkillsConfig(text: string, skillPath: string, enabled: boolean | null): string {
   const newline = lineEnding(text);
   const normalized = terminate(text, newline);
-  const match = skillBlocks(normalized).find((block) => pathsEqual(block.path, skillPath));
+  const match = findSkillConfig(normalized, skillPath);
   if (enabled === null) return match ? removeBlock(normalized, match) : text;
   if (!match) {
     return appendBlock(normalized, ["[[skills.config]]", `path = ${quoteToml(skillPath)}`, `enabled = ${enabled}`], newline);
@@ -172,9 +179,8 @@ function formatArray(items: string[]): string {
   return `[${items.map((item) => JSON.stringify(item)).join(", ")}]`;
 }
 
-function skillBlocks(text: string): { start: number; headerEnd: number; end: number; path: string }[] {
+function findSkillConfig(text: string, skillPath: string): { start: number; headerEnd: number; end: number } | null {
   const lines = text.split("\n");
-  const blocks: { start: number; headerEnd: number; end: number; path: string }[] = [];
   let offset = 0;
   for (let index = 0; index < lines.length; index += 1) {
     if (lines[index].trim() === "[[skills.config]]") {
@@ -186,11 +192,11 @@ function skillBlocks(text: string): { start: number; headerEnd: number; end: num
         end += lines[next].length + 1;
       }
       const assignment = findAssignment(text.slice(headerEnd, end), "path");
-      if (assignment) blocks.push({ start, headerEnd, end, path: unquote(assignment.raw) });
+      if (assignment && pathsEqual(unquote(assignment.raw), skillPath)) return { start, headerEnd, end };
     }
     offset += lines[index].length + 1;
   }
-  return blocks;
+  return null;
 }
 
 function unquote(literal: string): string {

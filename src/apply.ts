@@ -5,7 +5,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { insideRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { listSkillFiles } from "./skills.ts";
 import { PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, saveState } from "./store.ts";
-import { assignmentValue, editTomlStringArray, removeAssignment, tableIsEmpty, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
+import { assignmentValue, editTomlStringArray, removeAssignment, skillsConfigValue, tableIsEmpty, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, Homes, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
 
 const EFFECTS = [
@@ -91,7 +91,7 @@ export function restore(home: string, options: ApplyOptions): void {
     }
     if (journal.backup && fs.existsSync(journal.backup)) {
       const original = fs.readFileSync(journal.backup, "utf8");
-      // Undo can drop a blank line at the end. The backup is the exact file from before Packdeck.
+      // Edits can add a missing final line ending; restore the backup bytes if only trailing endings differ.
       if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
     }
     commitWrite(journal.path, next, options);
@@ -531,7 +531,7 @@ function rememberTomlArray(
 }
 
 function rememberSkillsConfig(state: StateFile, file: string, text: string, skillPath: string, enabled: boolean): string {
-  remember(state, file, `skill:${skillPath}`, skillsBefore(text, skillPath));
+  remember(state, file, `skill:${skillPath}`, skillsConfigValue(text, skillPath));
   return upsertSkillsConfig(text, skillPath, enabled);
 }
 
@@ -614,19 +614,6 @@ function jsonArray(text: string, keyPath: string[], key: string): string[] {
   if (raw === "absent") return [];
   const value = JSON.parse(raw) as unknown;
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
-
-function skillsBefore(text: string, skillPath: string): string {
-  const needle = skillPath.replaceAll("\\", "/").toLowerCase();
-  for (const block of text.split("[[skills.config]]").slice(1)) {
-    const pathLine = block.match(/path\s*=\s*(.+)/);
-    if (!pathLine) continue;
-    const value = pathLine[1].trim().replace(/^['"]|['"]$/g, "").replaceAll("\\", "/").toLowerCase();
-    if (value !== needle) continue;
-    const enabled = block.match(/enabled\s*=\s*(true|false)/);
-    return enabled ? enabled[1] : "true";
-  }
-  return "absent";
 }
 
 function tomlArrayHas(text: string, section: string, key: string, item: string): boolean {

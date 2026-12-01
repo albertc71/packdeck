@@ -50,7 +50,8 @@ test("Codex profile switching installs active profiles and restores only Packdec
 
   engine.off("Daily mix");
   assert.deepEqual(commands, []);
-  assert.match(fs.readFileSync(config, "utf8"), /\[plugins\."pd-daily-mix@packdeck"\]\nenabled = false/);
+  const newline = baseline.includes("\r\n") ? "\r\n" : "\n";
+  assert.ok(fs.readFileSync(config, "utf8").includes(`[plugins."pd-daily-mix@packdeck"]${newline}enabled = false${newline}`));
   const version = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
   fs.mkdirSync(version, { recursive: true });
   fs.copyFileSync(path.join(fixtures, "matt", "plugin.json"), path.join(version, "plugin.json"));
