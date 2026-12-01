@@ -79,6 +79,46 @@ test("Codex restore skips uninstall when the recorded plugin version was removed
   assert.equal(fs.readFileSync(config, "utf8"), baseline);
 });
 
+function installDailyMix({ homes, engine, commands }: ReturnType<typeof withEngine>): void {
+  const pack = engine.add(path.join(fixtures, "matt"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", pack.id, "tdd");
+  engine.on("Daily mix");
+  commands.length = 0;
+  const version = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
+  fs.mkdirSync(version, { recursive: true });
+  fs.copyFileSync(path.join(fixtures, "matt", "plugin.json"), path.join(version, "plugin.json"));
+}
+
+for (const [kind, settings] of [
+  ["table", '  [ plugins . "pd-daily-mix@packdeck" . mcp_servers . review ] # My settings\ncommand = "node"\n'],
+  ["array of tables", '  [[ plugins . "pd-daily-mix@packdeck" . hooks ]] # My settings\nevent = "PostToolUse"\n'],
+]) {
+  test(`Codex restore protects an installed plugin's settings under a spaced ${kind} header`, (t) => {
+    const context = withEngine(t);
+    const { config, commands, engine } = context;
+    installDailyMix(context);
+    const current = fs.readFileSync(config, "utf8") + `\n${settings}`;
+    fs.writeFileSync(config, current);
+
+    assert.throws(() => engine.restore(), /restore would remove other Codex settings/);
+    assert.deepEqual(commands, []);
+    assert.equal(fs.readFileSync(config, "utf8"), current);
+  });
+}
+
+test("Codex restore does not treat a plugin sub-table example in instructions as settings", (t) => {
+  const context = withEngine(t);
+  const { config, baseline, commands, engine } = context;
+  const instructions = 'developer_instructions = """\nShow an example with:\n[plugins."pd-daily-mix@packdeck".mcp_servers]\n"""\n\n';
+  fs.writeFileSync(config, instructions + baseline);
+  installDailyMix(context);
+
+  engine.restore();
+  assert.deepEqual(commands, [["plugin", "remove", "pd-daily-mix@packdeck"]]);
+  assert.equal(fs.readFileSync(config, "utf8"), instructions + baseline);
+});
+
 test("Codex profile switching refuses a same-name install not owned by this Packdeck library", (t) => {
   const { homes, config, baseline, commands, engine } = withEngine(t);
   const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
