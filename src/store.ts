@@ -65,38 +65,115 @@ export function saveState(home: string, state: StateFile): void {
   fs.writeFileSync(path.join(home, "state.json"), JSON.stringify(state, null, 2) + "\n");
 }
 
-export function parseSource(source: string): { id: string; git: string | null; local: string | null } {
+export function parseSource(source: string): { id: string; git: string | null; local: string | null; subpath: string | null } {
   const trimmed = source.trim().replace(/\.git$/, "");
-  const github = trimmed.match(/github\.com[:/]([^/]+)\/([^/#]+)/);
+  const github = trimmed.match(/github\.com[:/]([^/]+)\/([^/#?]+)(?:\/(?:tree|blob)\/[^/]+\/(.+))?$/);
   if (github) {
-    const id = `${github[1]}/${github[2]}`;
-    return { id, git: `https://github.com/${id}.git`, local: null };
+    const repo = github[2].replace(/\.git$/, "");
+    const subpath = github[3] ? decodeURIComponent(github[3]).replace(/\/+$/, "") : null;
+    const id = subpath ? `${github[1]}/${repo}/${subpath}` : `${github[1]}/${repo}`;
+    return { id, git: `https://github.com/${github[1]}/${repo}.git`, local: null, subpath };
   }
   if (/^[^/\\]+\/[^/\\]+$/.test(trimmed) && !fs.existsSync(trimmed)) {
-    return { id: trimmed, git: `https://github.com/${trimmed}.git`, local: null };
+    return { id: trimmed, git: `https://github.com/${trimmed}.git`, local: null, subpath: null };
   }
   if (fs.existsSync(source)) {
     const resolved = path.resolve(source);
-    return { id: path.basename(resolved), git: null, local: resolved };
+    return { id: path.basename(resolved), git: null, local: resolved, subpath: null };
   }
   throw new PackdeckError(`cannot add ${source}: not a GitHub pack or a folder`);
 }
 
-function readNamedSkillFolders(directory: string, packId: string, author: string, folders: string[]): ReturnType<typeof discoverSkills> {
+function insidePack(directory: string, folder: string): string {
   const base = path.resolve(directory);
+  const root = path.resolve(directory, folder);
+  if (root !== base && !root.startsWith(base + path.sep)) throw new PackdeckError(`${folder} is outside the pack`);
+  return root;
+}
+
+function readNamedSkillFolders(directory: string, packId: string, author: string, folders: string[]): ReturnType<typeof discoverSkills> {
   return folders.flatMap((folder) => {
-    const root = path.resolve(directory, folder);
-    if (root !== base && !root.startsWith(base + path.sep)) throw new PackdeckError(`${folder} is outside the pack`);
+    const root = insidePack(directory, folder);
     if (!fs.existsSync(root)) throw new PackdeckError(`no skill folder ${folder}`);
     return discoverSkills(root, packId, author);
   });
+}
+
+function nearestManifest(directory: string, folder: string): string | null {
+  const base = path.resolve(directory);
+  let current = insidePack(directory, folder);
+  while (true) {
+    const candidate = path.join(current, "plugin.json");
+    if (fs.existsSync(candidate)) return candidate;
+    if (current === base) return null;
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+function authorFromFolders(directory: string, fallback: string, folders: string[]): { author: string; pluginNames: string[] } {
+  const names: string[] = [];
+  let author = fallback;
+  for (const folder of folders) {
+    const manifest = nearestManifest(directory, folder);
+    if (!manifest) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifest, "utf8")) as { name?: string; author?: { name?: string } };
+      if (parsed.name) names.push(parsed.name);
+      if (parsed.author?.name && author === fallback) author = parsed.author.name;
+    } catch {
+      continue;
+    }
+  }
+  return { author, pluginNames: [...new Set(names)] };
+}
+
+function foldersFor(skillFolders: string[], subpath: string | null): string[] {
+  if (skillFolders.length > 0) return skillFolders;
+  return subpath ? [subpath] : [];
+}
+
+function describePack(
+  directory: string,
+  id: string,
+  source: string,
+  fallback: string,
+  commit: string | null,
+  skillFolders: string[],
+  subpath: string | null,
+): PackRecord {
+  const folders = foldersFor(skillFolders, subpath);
+  const { author, pluginNames } = folders.length > 0 ? authorFromFolders(directory, fallback, folders) : packAuthor(directory, fallback);
+  const skills = folders.length === 0 ? discoverSkills(directory, id, author) : readNamedSkillFolders(directory, id, author, folders);
+  return { id, source, author, commit, skills, installedPluginNames: pluginNames };
+}
+
+function keepsHeldSkills(home: string, packId: string, names: string[]): void {
+  for (const profile of loadProfiles(home)) {
+    for (const member of profile.members) {
+      if (member.packId !== packId) continue;
+      if (!member.skillName || !names.includes(member.skillName)) {
+        throw new PackdeckError(`${profile.name} holds ${member.skillName ?? "the whole pack"}`);
+      }
+    }
+  }
 }
 
 export function addPack(home: string, source: string, skillFolders: string[] = []): PackRecord {
   ensureHome(home);
   const parsed = parseSource(source);
   const existing = loadPacks(home).find((pack) => pack.id === parsed.id || pack.source === source);
-  if (existing) return existing;
+  const folders = foldersFor(skillFolders, parsed.subpath);
+  if (existing && folders.length === 0) return existing;
+  if (existing) {
+    const directory = path.join(packDir(home, existing.id), "files");
+    const fallback = existing.id.split("/")[0] ?? existing.id;
+    const pack = describePack(directory, existing.id, existing.source, fallback, existing.commit, skillFolders, parsed.subpath);
+    keepsHeldSkills(home, existing.id, pack.skills.map((skill) => skill.name));
+    savePack(home, pack);
+    return pack;
+  }
   const directory = path.join(packDir(home, parsed.id), "files");
   fs.mkdirSync(directory, { recursive: true });
   let commit: string | null = null;
@@ -116,16 +193,7 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
   }
   const fallback = parsed.id.split("/")[0] ?? parsed.id;
   try {
-    const { author, pluginNames } = packAuthor(directory, fallback);
-    const skills = skillFolders.length === 0 ? discoverSkills(directory, parsed.id, author) : readNamedSkillFolders(directory, parsed.id, author, skillFolders);
-    const pack: PackRecord = {
-      id: parsed.id,
-      source,
-      author,
-      commit,
-      skills,
-      installedPluginNames: pluginNames,
-    };
+    const pack = describePack(directory, parsed.id, source, fallback, commit, skillFolders, parsed.subpath);
     savePack(home, pack);
     return pack;
   } catch (error) {

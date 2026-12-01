@@ -26,7 +26,7 @@ packdeck restore
 
 `--json` prints the same result as JSON. After turning a profile on or off, adding a skill to a profile that is on, or switching a skill, Packdeck says when each agent needs a reload or a new session.
 
-`--skills` names a folder inside the pack when its skills are not in the usual place. Repeat it for more than one folder. A profile cannot hold two skills with the same name. If two profiles that are on hold the same name, `status` names both profiles.
+`--skills` limits an add to named folders inside the pack. Repeat it for more than one folder. A link to a folder in a repository reads that folder. Adding the same pack again with `--skills` reads those folders from the copy already on this computer, and refuses if a profile still holds a skill those folders drop. A profile cannot hold two skills with the same name. If two profiles that are on hold the same name, `status` names both profiles.
 
 ## Homes
 
