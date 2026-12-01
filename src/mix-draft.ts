@@ -5,6 +5,7 @@ import { pluginSlug, skillLinkName } from "./paths.ts";
 import { listSkillFiles } from "./skills.ts";
 import { assertUniqueNames, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
+import { cleanExpiredDrafts } from "./draft-lifecycle.ts";
 import type { ProfileMember } from "./types.ts";
 
 interface MixDraft {
@@ -56,6 +57,7 @@ function save(home: string, draft: MixDraft): void {
 }
 
 export function stageMix(home: string, name: string, sources: string[]) {
+  cleanExpiredDrafts(home);
   if (!name.trim() || sources.length === 0) throw new PackdeckError("mix needs a name and source profiles");
   const profiles = loadProfiles(home);
   const choices: MixDraft["choices"] = [];

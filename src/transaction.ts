@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-function busy(): never {
-  throw new Error("Packdeck is writing this library; try again");
+function busy(lock: string): never {
+  throw new Error(`Packdeck is writing this library; try again. If no Packdeck process is running, inspect ${lock}`);
 }
 
 function recoverDeadWriter(home: string, lock: string): void {
@@ -12,18 +12,18 @@ function recoverDeadWriter(home: string, lock: string): void {
   try {
     fd = fs.openSync(claim, "wx");
   } catch {
-    return busy();
+    return busy(lock);
   }
   let moved = false;
   let closed = false;
   try {
     const owner = JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")) as { pid: number };
-    if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return busy();
+    if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return busy(lock);
     try {
       process.kill(owner.pid, 0);
-      return busy();
+      return busy(lock);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") return busy();
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") return busy(lock);
     }
     const retired = path.join(home, `.retired-lock-${randomUUID()}`);
     fs.closeSync(fd);
@@ -52,14 +52,16 @@ export function withWriteLock<T>(home: string, operation: () => T): T {
       try {
         fs.renameSync(candidate, lock);
       } catch (next) {
-        if (fs.existsSync(lock)) return busy();
+        if (fs.existsSync(lock)) return busy(lock);
         throw next;
       }
     }
     try {
       return operation();
     } finally {
-      fs.rmSync(lock, { recursive: true, force: true });
+      const retired = path.join(home, `.retired-lock-${randomUUID()}`);
+      fs.renameSync(lock, retired);
+      fs.rmSync(retired, { recursive: true, force: true });
     }
   } finally {
     fs.rmSync(candidate, { recursive: true, force: true });
