@@ -8,7 +8,7 @@ import { PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSw
 import { assignmentValue, editTomlStringArray, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlStringArrayItemStyle, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, Homes, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
 
-const EFFECTS = [
+export const EFFECTS = [
   "Claude Code: run /reload-plugins",
   "Codex: start a new session",
   "Antigravity: start a new conversation",

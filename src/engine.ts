@@ -1,8 +1,8 @@
 import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { apply, clashes, restore } from "./apply.ts";
-import { homesFromEnv, pluginSlug } from "./paths.ts";
+import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
+import { homesFromEnv, packDir, pluginSlug } from "./paths.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
   PackdeckError,
@@ -97,6 +97,27 @@ export function openEngine(options: EngineOptions) {
       saveProfiles(options.home, profiles);
       return { profile, report };
     },
+    removeFromProfile(name: string, packId: string, skillName?: string): { profile: Profile; report: ApplyReport | null } {
+      const profiles = loadProfiles(options.home);
+      const profile = profiles.find((item) => item.name === name);
+      if (!profile) throw new PackdeckError(`no profile ${name}`);
+      const index = profile.members.findIndex((member) => member.packId === packId && member.skillName === skillName);
+      if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
+      profile.members.splice(index, 1);
+      const report = profile.on ? apply(options.home, options, { profiles }) : null;
+      saveProfiles(options.home, profiles);
+      return { profile, report };
+    },
+    removePack(packId: string): void {
+      const pack = loadPacks(options.home).find((item) => item.id === packId);
+      if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
+      const used = loadProfiles(options.home).find((profile) => profile.members.some((member) => member.packId === packId));
+      if (used) throw new PackdeckError(`remove ${packId} from profile ${used.name} first`);
+      if (loadSwitches(options.home).some((item) => item.packId === packId)) throw new PackdeckError(`restore settings before removing ${packId}`);
+      const target = path.resolve(packDir(options.home, packId));
+      if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
+      fs.rmSync(target, { recursive: true });
+    },
     on(name: string): ApplyReport {
       return setProfile(options, name, true);
     },
@@ -148,6 +169,8 @@ export function openEngine(options: EngineOptions) {
     },
     restore() {
       restore(options.home, options);
+      saveProfiles(options.home, loadProfiles(options.home).map((profile) => ({ ...profile, on: false })));
+      saveSwitches(options.home, []);
     },
   };
   return {
@@ -156,6 +179,8 @@ export function openEngine(options: EngineOptions) {
     scan: () => withWriteLock(options.home, () => engine.scan()),
     createProfile: (...args: Parameters<typeof engine.createProfile>) => withWriteLock(options.home, () => engine.createProfile(...args)),
     addToProfile: (...args: Parameters<typeof engine.addToProfile>) => withWriteLock(options.home, () => engine.addToProfile(...args)),
+    removeFromProfile: (...args: Parameters<typeof engine.removeFromProfile>) => withWriteLock(options.home, () => engine.removeFromProfile(...args)),
+    removePack: (...args: Parameters<typeof engine.removePack>) => withWriteLock(options.home, () => engine.removePack(...args)),
     on: (...args: Parameters<typeof engine.on>) => withWriteLock(options.home, () => engine.on(...args)),
     off: (...args: Parameters<typeof engine.off>) => withWriteLock(options.home, () => engine.off(...args)),
     skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => withWriteLock(options.home, () => engine.skillSwitch(...args)),

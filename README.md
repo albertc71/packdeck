@@ -2,9 +2,13 @@
 
 Packdeck switches skill and plugin profiles on this computer for Claude Code, Codex, Antigravity and Grok Build. Profiles stack: each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack.
 
-This is the engine and the `packdeck` command. The Orca panel and the desktop window are separate pieces.
+The `packdeck` command and the Orca sidebar share the same engine. The desktop window is a separate piece.
 
-Packdeck keeps a library under `~/.packdeck`. It packages each profile with local copies of its skill files so agents can install it. It does not edit skill files you already have. It backs up each settings file before the first change, changes only its own entries, and re-reads each file just before writing. Packdeck keeps Windows line endings when it edits Claude Code and Codex settings. `packdeck restore` puts those entries back.
+Packdeck keeps a library under `~/.packdeck`. It packages each profile with local copies of its skill files so agents can install it. It does not edit skill files you already have. It backs up each settings file before the first change, changes only its own entries, and re-reads each file just before writing. Packdeck keeps Windows line endings when it edits Claude Code and Codex settings. `packdeck restore` puts those entries back, turns saved profiles off, and releases individual skill switches.
+
+## Orca panel
+
+Build the plugin with `npm install` and `npm run build:orca`, then install the `orca-plugin` folder in Orca. The panel can add and remove packs, scan existing skills, build and switch profiles, read skill files, and restore Packdeck's settings changes. Remove a pack's members from profiles before removing the pack. If Packdeck manages an individual skill switch from that pack, restore settings before removing it. Orca asks for trusted-worker access because the plugin runs the engine on this computer.
 
 ## Commands
 
@@ -18,10 +22,12 @@ packdeck request <draft-id> --text <request>
 packdeck validate <draft-id> --draft <json-file>
 packdeck confirm <draft-id>
 packdeck cancel <draft-id>
+packdeck remove <pack>
 packdeck list
 packdeck scan
 packdeck profile create <name>
 packdeck profile add <name> --pack <pack> [--skill <skill>]
+packdeck profile remove <name> --pack <pack> [--skill <skill>]
 packdeck on <name>
 packdeck off <name>
 packdeck skill on <skill> [--pack <pack>]
