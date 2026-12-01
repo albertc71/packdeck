@@ -5,7 +5,7 @@ import path from "node:path";
 import { packDir, skillLinkName } from "./paths.ts";
 import { describePack, loadPacks, PackdeckError } from "./store.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
-import { cleanExpiredDrafts, runningAlive } from "./draft-lifecycle.ts";
+import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive } from "./draft-lifecycle.ts";
 
 interface ImportDraft {
   kind: "import";
@@ -120,7 +120,7 @@ function describeTree(home: string, id: string, source: string, publicSource: bo
   if ([author, ...skills.map((skill) => skill.author)].some((label) => label.length > 120 || /[\u0000-\u001f\u007f]/.test(label))) throw new PackdeckError("source has invalid author labels");
   const license = fs.readdirSync(files).find((name) => /^licen[cs]e(?:\..*)?$/i.test(name) && fs.statSync(path.join(files, name)).isFile()) ?? null;
   const licenseExcerpt = license ? fs.readFileSync(path.join(files, license)).subarray(0, 1024).toString("utf8") : null;
-  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + 24 * 60 * 60 * 1000, license, licenseExcerpt, ignored: [...ignored], manifests, hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null };
+  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + DRAFT_LIFETIME_MS, license, licenseExcerpt, ignored: [...ignored], manifests, hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null };
 }
 
 export async function stageImport(home: string, source: string, started?: (id: string) => void) {
@@ -134,7 +134,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
   const dir = directory(home, id);
   const files = path.join(dir, "files");
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, "running"), JSON.stringify({ pid: process.pid }));
+  fs.writeFileSync(path.join(dir, "running"), JSON.stringify({ pid: process.pid, started: Date.now() }));
   const controller = new AbortController();
   let watcher: fs.FSWatcher | undefined;
   try {
@@ -225,7 +225,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
   }
 }
 
-export function stageFolder(home: string, source: string) {
+export function stageFolder(home: string, source: string, started?: (id: string) => void) {
   cleanExpiredDrafts(home);
   const original = fs.realpathSync(source);
   if (!fs.statSync(original).isDirectory()) throw new PackdeckError("choose a folder");
@@ -237,12 +237,15 @@ export function stageFolder(home: string, source: string) {
   const dir = directory(home, id);
   fs.mkdirSync(dir, { recursive: true });
   try {
+    fs.writeFileSync(path.join(dir, "running"), JSON.stringify({ pid: process.pid, started: Date.now() }));
+    started?.(id);
     const before = treeHash(original);
     fs.cpSync(original, path.join(dir, "files"), { recursive: true, filter: (entry) => path.basename(entry) !== ".git" });
     if (treeHash(original) !== before) throw new PackdeckError("source changed; stage again");
     const draft = describeTree(home, id, original, false, before, packId, packId, null, null, null, "");
     if (draft.hash !== before) throw new PackdeckError("source changed; stage again");
     save(home, draft);
+    fs.rmSync(path.join(dir, "running"));
     return draft;
   } catch (error) {
     fs.rmSync(dir, { recursive: true, force: true });

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -132,6 +133,20 @@ test("approved folder import survives unrelated profile changes", (t) => {
   assert.equal(run(env, "confirm", preview.id).status, 0);
 });
 
+test("approved staging removes an old incomplete draft", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  const incomplete = path.join(env.PACKDECK_HOME, "drafts", randomUUID());
+  fs.mkdirSync(incomplete, { recursive: true });
+  fs.cpSync(fixture, path.join(incomplete, "files"), { recursive: true });
+  fs.utimesSync(incomplete, new Date(1), new Date(1));
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  assert.equal(fs.existsSync(incomplete), false);
+});
+
 test("approved staging removes expired drafts", (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -180,6 +195,30 @@ test("approved import cancellation before fetching removes its scratch", async (
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), false);
 });
 
+test("approved folder staging removes scratch after its process dies", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  fs.mkdirSync(env.PACKDECK_HOME, { recursive: true });
+  const module = new URL("../src/engine.ts", import.meta.url).href;
+  const script = `import fs from 'node:fs'; import {engineFromEnv} from ${JSON.stringify(module)}; engineFromEnv().stageFolder(process.argv[1],(id)=>{process.stdout.write(id+'\\n');fs.readSync(0,Buffer.alloc(1),0,1,null)});`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script, source], { env, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  const id = await new Promise<string>((resolve, reject) => {
+    child.stdout.once("data", (data) => resolve(String(data).trim()));
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`stager exited early: ${code}`)));
+  });
+  const stopped = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  child.kill();
+  await stopped;
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), true);
+  const next = run(env, "stage", "folder", source);
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), false);
+});
+
 test("approved import cleans scratch after its staging process dies", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -215,6 +254,31 @@ test("approved import cleans scratch after its staging process dies", async (t) 
   assert.equal(inspected.status, 0, inspected.stderr);
   assert.equal(JSON.parse(inspected.stdout).state, "failed");
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), false);
+});
+
+test("approved stale staging marker expires even when its process number is live", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const module = new URL("../src/import-draft.ts", import.meta.url).href;
+  const script = `import fs from 'node:fs'; import {stageImport} from ${JSON.stringify(module)}; await stageImport(process.env.PACKDECK_HOME,'https://github.com/anthropics/skills',(id)=>{process.stdout.write(id+'\\n');fs.readSync(0,Buffer.alloc(1),0,1,null)});`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], { env, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  const id = await new Promise<string>((resolve, reject) => {
+    child.stdout.once("data", (data) => resolve(String(data).trim()));
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`stager exited early: ${code}`)));
+  });
+  const marker = path.join(env.PACKDECK_HOME, "drafts", id, "running");
+  const record = JSON.parse(fs.readFileSync(marker, "utf8"));
+  record.started = 1;
+  fs.writeFileSync(marker, JSON.stringify(record));
+  const inspected = run(env, "inspect", id);
+  assert.equal(inspected.status, 0, inspected.stderr);
+  assert.equal(JSON.parse(inspected.stdout).state, "failed");
+  assert.equal(fs.existsSync(path.dirname(marker)), false);
+  const stopped = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  child.kill();
+  await stopped;
 });
 
 test("approved import rejects a non-GitHub source without a partial library entry", (t) => {
@@ -336,6 +400,20 @@ test("approved mix rejects invalid draft without a partial profile", (t) => {
   assert.notEqual(oversized.status, 0);
   assert.match(oversized.stderr, /draft is too large/);
   assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
+test("approved next writer removes abandoned import and publish scratch", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const imported = fs.mkdtempSync(path.join(env.PACKDECK_HOME, ".import-"));
+  const published = fs.mkdtempSync(path.join(env.PACKDECK_HOME, ".publish-"));
+  fs.cpSync(fixture, path.join(imported, "files"), { recursive: true });
+  fs.cpSync(fixture, path.join(published, "files"), { recursive: true });
+  const result = run(env, "profile", "create", "After interruption");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.existsSync(imported), false);
+  assert.equal(fs.existsSync(published), false);
 });
 
 test("approved interrupted writer lock is recovered", async (t) => {

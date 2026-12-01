@@ -57,6 +57,9 @@ export function withWriteLock<T>(home: string, operation: () => T): T {
       }
     }
     try {
+      for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
+        if (entry.isDirectory() && /^\.(?:import|publish)-[A-Za-z0-9]{6}$/.test(entry.name)) fs.rmSync(path.join(home, entry.name), { recursive: true, force: true });
+      }
       return operation();
     } finally {
       const retired = path.join(home, `.retired-lock-${randomUUID()}`);
