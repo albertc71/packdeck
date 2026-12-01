@@ -40,7 +40,7 @@ export function clashes(home: string, profiles = loadProfiles(home)): Clash[] {
 export function apply(
   home: string,
   options: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[] },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; previousSingleSkillSwitch?: boolean },
 ): ApplyReport {
   const profiles = pending?.profiles ?? loadProfiles(home);
   const switches = pending?.switches ?? loadSwitches(home);
@@ -50,11 +50,17 @@ export function apply(
   state.takeovers = discoverTakeovers(options.homes, packs);
   for (const profile of profiles) writeProfilePlugin(home, profile, packs);
   const singleSkillSwitch = loadSettings(home).singleSkillSwitch === "on";
+  const released = pending?.previousSingleSkillSwitch && !singleSkillSwitch
+    ? releasePlugins(home, options, state, profiles, state.takeovers)
+    : [];
   writeAgentSettings(home, options, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch);
   saveState(home, state);
   const commands =
     options.registerWithCli && options.runner
-      ? registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch)
+      ? [...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch), ...released.map(({ command, id, enabled }) => {
+          const args = ["plugin", enabled ? "enable" : "disable", id];
+          return { command: [command, ...args].join(" "), ...options.runner!.run(command, args) };
+        })]
       : [];
   return { clashes: clashes(home, profiles), effects: EFFECTS, commands };
 }
@@ -140,6 +146,56 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[])
       throw new PackdeckError(`${name} was not written: ${message}`);
     }
   }
+}
+
+function releasePlugins(
+  home: string,
+  options: ApplyOptions,
+  state: StateFile,
+  profiles: Profile[],
+  takeovers: StateFile["takeovers"],
+): { command: string; id: string; enabled: boolean }[] {
+  const commands: { command: string; id: string; enabled: boolean }[] = [];
+  for (const taken of takeovers) {
+    const before = desiredPlugins(taken.agent, profiles, takeovers, true);
+    const after = desiredPlugins(taken.agent, profiles, takeovers, false);
+    if (!before.has(taken.pluginId) || after.has(taken.pluginId)) continue;
+    const file = taken.agent === "claude" ? path.join(options.homes.claude, "settings.json")
+      : taken.agent === "codex" ? path.join(options.homes.codex, "config.toml")
+      : taken.agent === "antigravity" ? path.join(options.homes.gemini, "config.json") : null;
+    if (!file) continue;
+    const id = taken.agent === "antigravity" ? taken.pluginId.split("@")[0] : taken.pluginId;
+    const pointer = taken.agent === "claude" ? `json:enabledPlugins/${id}`
+      : taken.agent === "codex" ? `toml-key:[plugins."${id}"]/enabled` : `json:plugins/${id}`;
+    const book = state.files[file];
+    const entry = book?.entries.find((item) => item.pointer === pointer);
+    if (!entry) continue;
+    let restored = false;
+    editOwned(home, state, file, options, (text) => {
+      if (pointer.startsWith("json:") && entry.wrote !== undefined) {
+        const parts = pointer.slice(5).split("/");
+        const key = parts.pop()!;
+        if (jsonBefore(text, parts, key) !== entry.wrote) return text;
+      }
+      restored = true;
+      return undoEntry(text, entry.pointer, entry.before, entry.wrote);
+    });
+    if (!restored) continue;
+    book.entries = book.entries.filter((item) => item !== entry);
+    if (taken.agent === "codex") {
+      const table = book.entries.find((item) => item.pointer === `toml-present:[plugins."${id}"]`);
+      if (table && table.before === "absent") {
+        editOwned(home, state, file, options, (text) => undoEntry(text, table.pointer, table.before));
+        book.entries = book.entries.filter((item) => item !== table);
+      }
+    }
+    if (taken.agent !== "codex" && entry.before !== "absent") {
+      const value = JSON.parse(entry.before) as boolean | { enabled?: boolean };
+      const enabled = typeof value === "boolean" ? value : value.enabled;
+      if (typeof enabled === "boolean") commands.push({ command: taken.agent === "claude" ? "claude" : "agy", id, enabled });
+    }
+  }
+  return commands;
 }
 
 function writeAgentSettings(
