@@ -103,10 +103,11 @@ function findKey(text: string, object: Span, key: string): KeySpan | null {
 }
 
 function insertProperty(text: string, object: Span, key: string, rendered: string): string {
-  const line = `\n  ${JSON.stringify(key)}: ${rendered}`;
+  const newline = text.match(/\r?\n/)?.[0] ?? "\n";
+  const line = `${newline}  ${JSON.stringify(key)}: ${rendered}`;
   const inner = text.slice(object.open + 1, object.close);
   if (inner.trim() === "") {
-    return text.slice(0, object.open + 1) + line + "\n" + text.slice(object.close);
+    return text.slice(0, object.open + 1) + line + newline + text.slice(object.close);
   }
   return text.slice(0, object.open + 1) + line + "," + text.slice(object.open + 1);
 }
@@ -116,7 +117,7 @@ function deleteProperty(text: string, keySpan: KeySpan): string {
   let end = keySpan.valueEnd;
   let before = start - 1;
   while (before >= 0 && /[ \t]/.test(text[before])) before -= 1;
-  if (text[before] === "\n") start = before;
+  if (text[before] === "\n") start = text[before - 1] === "\r" ? before - 1 : before;
   const after = skipSpace(text, end);
   if (text[after] === ",") {
     end = after + 1;

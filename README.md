@@ -4,7 +4,7 @@ Packdeck switches skill and plugin profiles on this computer for Claude Code, Co
 
 This is the engine and the `packdeck` command. The Orca panel and the desktop window are separate pieces.
 
-Packdeck keeps a library under `~/.packdeck`. It packages each profile with local copies of its skill files so agents can install it. It does not edit skill files you already have. It backs up each settings file before the first change, changes only its own entries, and re-reads each file just before writing. Packdeck keeps Windows line endings when it edits Codex settings. `packdeck restore` puts those entries back.
+Packdeck keeps a library under `~/.packdeck`. It packages each profile with local copies of its skill files so agents can install it. It does not edit skill files you already have. It backs up each settings file before the first change, changes only its own entries, and re-reads each file just before writing. Packdeck keeps Windows line endings when it edits Claude Code and Codex settings. `packdeck restore` puts those entries back.
 
 ## Commands
 
