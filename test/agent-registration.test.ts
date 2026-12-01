@@ -28,14 +28,18 @@ test("profile switches report only genuine Claude Code failures", (t) => {
   const id = '"pd-matt-pocock@packdeck"';
   const denied = `✘ Failed to enable plugin ${id}: permission denied`;
   let permissionDenied = false;
+  let marker = "×";
   const { open } = prepare(t, {
     run(agent, [resource, action]) {
       if (agent === "grok" && action === "list") return { ...success, stdout: "[]" };
       if (agent !== "claude" || resource !== "plugin" || (action !== "enable" && action !== "disable")) return success;
-      const stderr = permissionDenied ? denied : `✘ Failed to ${action} plugin ${id}: Plugin ${id} is already ${action}d\n`;
+      const stderr = permissionDenied ? denied : `${marker} Failed to ${action} plugin ${id}: Plugin ${id} is already ${action}d\n`;
       return { code: 1, stdout: "", stderr };
     },
   });
+  assert.deepEqual(failures(open().on("Matt Pocock")), []);
+  assert.deepEqual(failures(open().off("Matt Pocock")), []);
+  marker = "✘";
   assert.deepEqual(failures(open().on("Matt Pocock")), []);
   assert.deepEqual(failures(open().off("Matt Pocock")), []);
   permissionDenied = true;

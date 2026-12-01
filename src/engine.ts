@@ -15,6 +15,7 @@ import {
   loadSwitches,
   saveSettings,
   profileSkills,
+  removeTree,
   saveProfiles,
   saveSwitches,
   scanInstalled,
@@ -117,7 +118,7 @@ export function openEngine(options: EngineOptions) {
       if (loadSwitches(options.home).some((item) => item.packId === packId)) throw new PackdeckError(`restore settings before removing ${packId}`);
       const target = path.resolve(packDir(options.home, packId));
       if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
-      fs.rmSync(target, { recursive: true });
+      removeTree(target);
     },
     on(name: string): ApplyReport {
       return setProfile(options, name, true);

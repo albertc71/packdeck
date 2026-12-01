@@ -4,7 +4,7 @@ import path from "node:path";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { insideRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { listSkillFiles } from "./skills.ts";
-import { PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, saveState } from "./store.ts";
+import { PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
 import { assignmentValue, editTomlStringArray, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlStringArrayItemStyle, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, Homes, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
 
@@ -146,7 +146,7 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
 function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[]): void {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
-  fs.rmSync(directory, { recursive: true, force: true });
+  removeTree(directory, true);
   fs.mkdirSync(path.join(directory, "skills"), { recursive: true });
   const manifest = { name, version: "0.0.0", description: describe(profile, packs), skills: "./skills/" };
   fs.mkdirSync(path.join(directory, ".claude-plugin"), { recursive: true });
@@ -760,8 +760,8 @@ function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): 
   const [resource, action, id] = args;
   if (agent === "claude" && resource === "plugin" && result.code === 1 && (action === "enable" || action === "disable")) {
     const message = `Plugin ${JSON.stringify(id)} is already ${action}d`;
-    const detailed = `✘ Failed to ${action} plugin ${JSON.stringify(id)}: ${message}`;
-    const diagnostic = (result.stderr || result.stdout).trim();
+    const detailed = `Failed to ${action} plugin ${JSON.stringify(id)}: ${message}`;
+    const diagnostic = (result.stderr || result.stdout).trim().replace(/^[^\p{L}\p{N}]*/u, "");
     // Claude exits 1 when the settings write immediately before this command already set the requested state.
     if (diagnostic === message || diagnostic === detailed) result.code = 0;
   }
