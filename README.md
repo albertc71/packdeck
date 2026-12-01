@@ -16,8 +16,8 @@ packdeck profile create <name>
 packdeck profile add <name> --pack <pack> [--skill <skill>]
 packdeck on <name>
 packdeck off <name>
-packdeck skill on <skill>
-packdeck skill off <skill>
+packdeck skill on <skill> [--pack <pack>]
+packdeck skill off <skill> [--pack <pack>]
 packdeck read --pack <pack> --skill <skill> [--file <path>]
 packdeck status
 packdeck fingerprint

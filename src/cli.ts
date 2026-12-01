@@ -10,7 +10,7 @@ function main(): void {
   const [command, ...rest] = args;
   if (command === "add") {
     const pack = engine.add(required(rest[0], "add needs a GitHub link or a folder"));
-    emit({ id: pack.id, author: pack.author, fetches: pack.fetches, skills: pack.skills.map(brief) });
+    emit({ id: pack.id, author: pack.author, skills: pack.skills.map(brief) });
     return;
   }
   if (command === "list") {
@@ -48,7 +48,7 @@ function main(): void {
   if (command === "skill") {
     const which = rest[0];
     if (which !== "on" && which !== "off") throw new PackdeckError("skill needs on or off");
-    const report = engine.skillSwitch(required(rest[1], "skill needs a name"), which === "on");
+    const report = engine.skillSwitch(required(rest[1], "skill needs a name"), which === "on", flag(rest, "--pack"));
     emit(report);
     for (const command of report.commands.filter((item) => item.code !== 0)) {
       console.error(`${command.command} failed: ${command.stderr || command.stdout}`);
@@ -81,7 +81,7 @@ function main(): void {
     emit({ restored: true });
     return;
   }
-  throw new PackdeckError("commands: add, list, scan, profile create, profile add, on, off, skill on, skill off, read, status, fingerprint, restore");
+  throw new PackdeckError("commands: add, list, scan, profile create, profile add, on, off, skill on, skill off, read, status, fingerprint, restore. skill on and skill off take --pack when the name is shared");
 }
 
 function brief(skill: { name: string; author: string; packId: string }): { name: string; author: string; packId: string } {
