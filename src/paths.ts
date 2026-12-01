@@ -21,18 +21,20 @@ export function defaultHomes(home = os.homedir()): Homes {
 
 export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): Homes {
   const base = defaultHomes(fallback);
-  const root = env.PACKDECK_HOME;
+  const claude = env.PACKDECK_CLAUDE_HOME || env.CLAUDE_CONFIG_DIR || base.claude;
+  const codex = env.PACKDECK_CODEX_HOME || env.CODEX_HOME || base.codex;
+  const grok = env.PACKDECK_GROK_HOME || env.GROK_HOME || base.grok;
   return {
-    packdeck: root ?? base.packdeck,
-    claude: env.PACKDECK_CLAUDE_HOME ?? base.claude,
-    codex: env.PACKDECK_CODEX_HOME ?? base.codex,
+    packdeck: env.PACKDECK_HOME ?? base.packdeck,
+    claude,
+    codex,
     gemini: env.PACKDECK_GEMINI_HOME ?? base.gemini,
-    grok: env.PACKDECK_GROK_HOME ?? base.grok,
+    grok,
     skillRoots: [
-      { id: "claude", path: env.PACKDECK_CLAUDE_SKILLS ?? base.skillRoots[0].path },
+      { id: "claude", path: env.PACKDECK_CLAUDE_SKILLS ?? path.join(claude, "skills") },
       { id: "agents", path: env.PACKDECK_AGENTS_SKILLS ?? base.skillRoots[1].path },
-      { id: "grok", path: env.PACKDECK_GROK_SKILLS ?? base.skillRoots[2].path },
-      { id: "codex", path: env.PACKDECK_CODEX_SKILLS ?? base.skillRoots[3].path },
+      { id: "grok", path: env.PACKDECK_GROK_SKILLS ?? path.join(grok, "skills") },
+      { id: "codex", path: env.PACKDECK_CODEX_SKILLS ?? path.join(codex, "skills") },
       { id: "gemini", path: env.PACKDECK_GEMINI_SKILLS ?? base.skillRoots[4].path },
     ],
   };

@@ -32,7 +32,7 @@ packdeck restore
 
 ## Homes
 
-The command defaults to the user's agent folders. These variables point Packdeck at other folders:
+Packdeck follows `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `GROK_HOME` when set, and otherwise uses the agents' default folders. For those three agents, Packdeck finds skills in the selected home's `skills` folder unless you set a skills override. These variables point Packdeck at other folders:
 
 - `PACKDECK_HOME`
 - `PACKDECK_CLAUDE_HOME`
@@ -45,6 +45,6 @@ The command defaults to the user's agent folders. These variables point Packdeck
 - `PACKDECK_CODEX_SKILLS`
 - `PACKDECK_GEMINI_SKILLS`
 
-Claude Code, Codex, and Grok Build commands use the settings home selected by Packdeck. `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits, not the `agy` executable’s home. Use `PACKDECK_REGISTER_CLI=0` to apply settings without invoking the agents.
+Packdeck changes the home passed to Claude Code, Codex, or Grok Build commands only when you set the matching `PACKDECK_*_HOME` override. `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits, not the `agy` executable’s home. Use `PACKDECK_REGISTER_CLI=0` to apply settings without invoking the agents.
 
 Packdeck switches an installed plugin in Claude Code, Codex, and Antigravity when a profile holds that pack as a whole pack, even beside other members. The installed plugin is on only when a profile that holds only that pack is on. `single-skill-switch` is off by default, so a profile that holds single skills from the pack does not switch the installed plugin. `packdeck setting single-skill-switch on` turns it on: an installed plugin stays off once any profile holds a skill from that pack, unless a profile that holds only that pack is on. `status` shows the setting. Turning it off restores the previous installed-plugin setting in Claude Code, Codex, and Antigravity when no whole-pack profile still manages it; a JSON setting changed since Packdeck wrote it is left alone. Turning a profile on or off, adding a skill to a profile that is on, switching a skill, and setting `single-skill-switch` also ask Claude Code, Antigravity, and Grok Build to enable or disable plugins. For Codex, Packdeck installs enabled profile plugins from its local marketplace and switches them in Codex settings. `packdeck restore` also uninstalls the Codex profile plugins this Packdeck library installed. Grok Build reuses profile plugins it already installed from this Packdeck library instead of reinstalling them on every switch. Restoring Codex installs requires agent commands.

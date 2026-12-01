@@ -8,39 +8,62 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { engineFromEnv } from "../src/engine.ts";
 
-const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
+const fixtures = fileURLToPath(new URL("fixtures/", import.meta.url));
+const agents = [
+  { name: "claude", native: "CLAUDE_CONFIG_DIR", override: "PACKDECK_CLAUDE_HOME", file: "settings.json", skill: "tdd", pack: "matt" },
+  { name: "codex", native: "CODEX_HOME", override: "PACKDECK_CODEX_HOME", file: "config.toml", skill: "ponytail", pack: "ponytail" },
+  { name: "grok", native: "GROK_HOME", override: "PACKDECK_GROK_HOME", file: "config.toml", skill: "ub-mode", pack: "ub" },
+] as const;
 
-test("Claude plugin commands use the same selected home as profile settings", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-agent-home-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const selected = path.relative(process.cwd(), path.join(root, "claude-selected"));
-  const inherited = path.join(root, "claude-inherited");
-  const seen: Array<{ action: string; home: string | undefined }> = [];
-  const launch = t.mock.method(childProcess, "execFileSync", (agent: string, args: string[], options: ExecFileSyncOptions) => {
-    if (agent === "claude") seen.push({ action: args[1], home: options.env?.CLAUDE_CONFIG_DIR });
-    return agent === "grok" && args[1] === "list" ? "[]" : "";
-  });
-  syncBuiltinESMExports();
-  t.after(() => {
-    launch.mock.restore();
+for (const mode of ["default", "native", "override"] as const) {
+  test(`profile settings, commands and installed skills agree in ${mode} agent homes`, (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-agent-home-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    t.mock.method(os, "homedir", () => root);
+    const env: NodeJS.ProcessEnv = { PACKDECK_GEMINI_HOME: path.join(root, "gemini") };
+    const selected = agents.map(({ name, native, override, skill, pack }) => {
+      const home = path.join(root, mode === "default" ? `.${name}` : `${name}-${mode}`);
+      if (mode !== "default") env[native] = path.join(root, `${name}-native`);
+      if (mode === "override") env[override] = path.relative(process.cwd(), home);
+      fs.mkdirSync(path.join(home, "skills"), { recursive: true });
+      fs.cpSync(path.join(fixtures, pack, "skills", skill), path.join(home, "skills", skill), { recursive: true });
+      return home;
+    });
+    const launches: Array<{ agent: string; action: string; env: NodeJS.ProcessEnv | undefined }> = [];
+    const launch = t.mock.method(childProcess, "execFileSync", (agent: string, args: string[], options: ExecFileSyncOptions) => {
+      launches.push({ agent, action: args[1], env: options.env });
+      return agent === "grok" && args[1] === "list" ? "[]" : "";
+    });
     syncBuiltinESMExports();
-  });
-  const engine = engineFromEnv({
-    PACKDECK_HOME: path.join(root, "packdeck"),
-    PACKDECK_CLAUDE_HOME: selected,
-    CLAUDE_CONFIG_DIR: inherited,
-    PACKDECK_CODEX_HOME: path.join(root, "codex"),
-    PACKDECK_GEMINI_HOME: path.join(root, "gemini"),
-    PACKDECK_GROK_HOME: path.join(root, "grok"),
-  });
-  const pack = engine.add(matt);
-  engine.createProfile("Matt Pocock");
-  engine.addToProfile("Matt Pocock", pack.id, "tdd");
-  engine.on("Matt Pocock");
-  engine.off("Matt Pocock");
+    t.after(() => {
+      launch.mock.restore();
+      syncBuiltinESMExports();
+    });
 
-  assert.deepEqual(seen.map(({ action }) => action), ["marketplace", "install", "enable", "marketplace", "install", "disable"]);
-  assert.deepEqual([...new Set(seen.map(({ home }) => home))], [path.resolve(selected)]);
-  const settings = JSON.parse(fs.readFileSync(path.join(selected, "settings.json"), "utf8"));
-  assert.equal(settings.enabledPlugins["pd-matt-pocock@packdeck"], false);
-});
+    const engine = engineFromEnv(env);
+    const pack = engine.add(path.join(fixtures, "matt"));
+    engine.createProfile("Matt Pocock");
+    engine.addToProfile("Matt Pocock", pack.id, "tdd");
+    engine.on("Matt Pocock");
+    engine.off("Matt Pocock");
+
+    assert.deepEqual(launches.filter(({ agent }) => agent === "claude").map(({ action }) => action), ["marketplace", "install", "enable", "marketplace", "install", "disable"]);
+    const files = agents.map(({ file }, index) => path.join(selected[index], file));
+    assert.deepEqual(agents.map(({ name, native }, index) => ({
+      agent: name,
+      homes: [...new Set(launches.filter(({ agent }) => agent === name).map((call) => call.env?.[native]))],
+      settingsWritten: fs.existsSync(files[index]),
+    })), agents.map(({ name, native }, index) => ({
+      agent: name,
+      homes: [mode === "override" ? selected[index] : env[native]],
+      settingsWritten: true,
+    })));
+    const settings = JSON.parse(fs.readFileSync(files[0], "utf8"));
+    assert.equal(settings.enabledPlugins["pd-matt-pocock@packdeck"], false);
+    assert.match(fs.readFileSync(files[1], "utf8"), /\[plugins\."pd-matt-pocock@packdeck"\]\nenabled = false/);
+    assert.match(fs.readFileSync(files[2], "utf8"), /disabled = \["pd-matt-pocock"\]/);
+    assert.deepEqual(engine.scan().map(({ packId, name }) => `${packId}/${name}`).sort(), [
+      "installed:claude/tdd", "installed:codex/ponytail", "installed:grok/ub-mode",
+    ]);
+  });
+}
