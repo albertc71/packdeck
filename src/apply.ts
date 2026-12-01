@@ -92,7 +92,7 @@ export function restore(home: string, options: ApplyOptions): void {
     if (journal.backup && fs.existsSync(journal.backup)) {
       const original = fs.readFileSync(journal.backup, "utf8");
       // Undo can drop a blank line at the end. The backup is the exact file from before Packdeck.
-      if (next.replace(/\n+$/, "") === original.replace(/\n+$/, "")) next = original;
+      if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
     }
     commitWrite(journal.path, next, options);
     if (journal.created && (jsonFileEmpty(next) || (journal.path === path.join(options.homes.codex, "config.toml") && !next.trim()))) {
@@ -630,14 +630,7 @@ function skillsBefore(text: string, skillPath: string): string {
 }
 
 function tomlArrayHas(text: string, section: string, key: string, item: string): boolean {
-  const header = `[${section}]`;
-  const start = text.indexOf(`${header}\n`);
-  if (start < 0) return false;
-  const rest = text.slice(start + header.length);
-  const end = rest.search(/\n\[/);
-  const body = rest.slice(0, end < 0 ? undefined : end);
-  const assignment = body.match(new RegExp(`${key}\\s*=\\s*(\\[[\\s\\S]*?\\])`));
-  return assignment ? assignment[1].includes(JSON.stringify(item)) : false;
+  return assignmentValue(text, `[${section}]`, key).includes(JSON.stringify(item));
 }
 
 function hasCodexVersion(home: string, slug: string): boolean {
