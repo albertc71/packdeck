@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { apply, clashes, restore } from "./apply.ts";
@@ -121,22 +121,36 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
     homes,
     allowRoots,
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
-    runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(),
+    runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes.codex),
   });
 }
 
-function commandRunner() {
+function commandRunner(env: NodeJS.ProcessEnv, codexHome: string) {
   return {
     run(command: string, args: string[]) {
+      const options: ExecFileSyncOptionsWithStringEncoding = {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        env: command === "codex" ? { ...env, CODEX_HOME: path.resolve(codexHome) } : undefined,
+      };
       try {
-        const stdout = execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+        let stdout: string;
+        try {
+          stdout = execFileSync(command, args, options);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (command !== "codex" || process.platform !== "win32" || code !== "ENOENT") throw error;
+          // The npm Windows launcher is a command script, not an executable. Only fixed plugin arguments reach it.
+          if (!args.every((arg) => /^[a-z0-9@-]+$/.test(arg))) throw error;
+          stdout = execFileSync("cmd.exe", ["/d", "/c", "codex.cmd", ...args], options);
+        }
         return { code: 0, stdout, stderr: "" };
       } catch (error) {
-        const failed = error as { status?: number; stdout?: string; stderr?: string };
+        const failed = error as { status?: number; stdout?: string; stderr?: string; message?: string };
         return {
           code: typeof failed.status === "number" ? failed.status : 1,
           stdout: String(failed.stdout ?? ""),
-          stderr: String(failed.stderr ?? ""),
+          stderr: String(failed.stderr || failed.message || ""),
         };
       }
     },

@@ -44,6 +44,7 @@ export interface FileJournal {
   backup: string | null;
   created: boolean;
   entries: JournalEntry[];
+  codexInstalls?: string[];
 }
 
 export interface StateFile {
