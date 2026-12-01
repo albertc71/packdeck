@@ -1,0 +1,8 @@
+# keep this comment
+model = "kept"
+
+[plugins."pstack@pstack-claude"]
+enabled = true
+
+[plugins."browser@openai-bundled"]
+enabled = true

@@ -1,0 +1,7 @@
+{
+  "theme": "dark",
+  "enabledPlugins": {
+    "pstack@cursor-plugins": true,
+    "typesafe@typesafe-ai": true
+  }
+}

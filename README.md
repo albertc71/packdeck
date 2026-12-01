@@ -1,0 +1,46 @@
+# Packdeck
+
+Packdeck switches skill and plugin profiles on this computer for Claude Code, Codex, Antigravity and Grok Build. Profiles stack: each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack.
+
+This is the engine and the `packdeck` command. The Orca panel and the desktop window are separate pieces.
+
+Packdeck keeps a library under `~/.packdeck`. It does not edit skill files you already have. It backs up each settings file before the first change, changes only its own entries, and re-reads each file just before writing. `packdeck restore` puts those entries back.
+
+## Commands
+
+```text
+packdeck add <github-link-or-folder>
+packdeck list
+packdeck scan
+packdeck profile create <name>
+packdeck profile add <name> --pack <pack> [--skill <skill>]
+packdeck on <name>
+packdeck off <name>
+packdeck skill on <skill>
+packdeck skill off <skill>
+packdeck read --pack <pack> --skill <skill> [--file <path>]
+packdeck status
+packdeck fingerprint
+packdeck restore
+```
+
+`--json` prints the same result as JSON. After `on` or `off`, Packdeck says when each agent needs a reload or a new session.
+
+A profile cannot hold two skills with the same name. If two profiles that are on hold the same name, `status` names both profiles.
+
+## Homes
+
+The command uses the signed-in user's agent folders. These variables point it at other folders, which is how the tests stay off the real settings files:
+
+- `PACKDECK_HOME`
+- `PACKDECK_CLAUDE_HOME`
+- `PACKDECK_CODEX_HOME`
+- `PACKDECK_GEMINI_HOME`
+- `PACKDECK_GROK_HOME`
+- `PACKDECK_CLAUDE_SKILLS`
+- `PACKDECK_AGENTS_SKILLS`
+- `PACKDECK_GROK_SKILLS`
+- `PACKDECK_CODEX_SKILLS`
+- `PACKDECK_GEMINI_SKILLS`
+
+Turning a profile on or off also asks each agent's own install command to enable or disable the profile plugin. Set `PACKDECK_REGISTER_CLI=0` to edit the settings files only.
