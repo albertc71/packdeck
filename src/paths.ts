@@ -42,6 +42,12 @@ export function packDir(home: string, packId: string): string {
   return path.join(home, "library", encodePackId(packId));
 }
 
+export function skillLinkName(name: string): string {
+  // Windows rejects a colon in a folder name, and some installed skills use one.
+  const safe = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").replace(/[. ]+$/g, "");
+  return safe || "skill";
+}
+
 export function encodePackId(packId: string): string {
   return packId.replaceAll(":", "--").replaceAll("/", "__");
 }

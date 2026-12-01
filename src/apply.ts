@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
-import { insideRoot, pluginSlug } from "./paths.ts";
+import { insideRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { PackdeckError, loadPacks, loadProfiles, loadState, loadSwitches, profileSkills, saveState } from "./store.ts";
 import { assignmentValue, editTomlStringArray, removeAssignment, tableIsEmpty, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, Homes, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
@@ -72,7 +72,7 @@ export function restore(home: string, options: ApplyOptions): void {
       if (next.replace(/\n+$/, "") === original.replace(/\n+$/, "")) next = original;
     }
     commitWrite(journal.path, next, options);
-    if (journal.created && next.trim() === "{}") fs.rmSync(journal.path, { force: true });
+    if (journal.created && jsonFileEmpty(next)) fs.rmSync(journal.path, { force: true });
   }
   state.files = {};
   saveState(home, state);
@@ -116,12 +116,6 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
     ) + "\n",
   );
   return directory;
-}
-
-function skillLinkName(name: string): string {
-  // Windows rejects a colon in a folder name, and some installed skills use one.
-  const safe = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").replace(/[. ]+$/g, "");
-  return safe || "skill";
 }
 
 function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[]): void {
@@ -252,9 +246,7 @@ function desiredPlugins(
   }
   // A taken-over plugin follows a whole-pack profile only. A single skill from that pack must not turn the installed plugin off.
   const wholePackIds = new Set(
-    profiles
-      .filter((profile) => profile.members.length === 1 && profile.members[0].skillName === undefined)
-      .map((profile) => profile.members[0].packId),
+    profiles.flatMap((profile) => profile.members.filter((member) => member.skillName === undefined).map((member) => member.packId)),
   );
   for (const taken of takeovers) {
     if (taken.agent !== agent || !wholePackIds.has(taken.packId)) continue;
@@ -625,6 +617,15 @@ function jsonValue(text: string, keyPath: string[], key: string): unknown {
   }
   if (!isRecord(cursor) || !(key in cursor)) return undefined;
   return cursor[key];
+}
+
+function jsonFileEmpty(text: string): boolean {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return isRecord(parsed) && Object.keys(parsed).length === 0;
+  } catch {
+    return false;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -348,7 +348,8 @@ test("add accepts a GitHub link and reads only the named skill folder", () => {
   const root = path.join(fixtures, "lauren");
   const wide = engine.add(root);
   assert.ok(wide.installedPluginNames.includes("github"));
-  assert.ok(wide.skills.some((skill) => skill.name === "not-this"));
+  assert.equal(wide.skills.find((skill) => skill.name === "blast-radius")?.author, "Lauren Tan");
+  assert.equal(wide.skills.find((skill) => skill.name === "not-this")?.author, "Cursor");
   const pack = engine.add(root, ["pstack/skills"]);
   assert.equal(pack.author, "Lauren Tan");
   assert.deepEqual(pack.installedPluginNames, ["pstack"]);
@@ -406,6 +407,19 @@ test("a named skill keeps one copy when the pack has two folders with that name"
   engine.createProfile("Daily mix");
   const added = engine.addToProfile("Daily mix", pack.id, "ponytail");
   assert.equal(added.profile.members.length, 1);
+  assert.equal(fs.readFileSync(path.join(added.profile ? pack.skills.find((skill) => skill.name === "ponytail")!.directory : "", "SKILL.md"), "utf8"), "---\nname: ponytail\ndescription: keep one\n---\n\n# Ponytail\n");
+});
+
+test("a named skill is refused when its copies differ", () => {
+  const { engine } = engineFor();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-differ-"));
+  fs.mkdirSync(path.join(root, "skills", "ponytail"), { recursive: true });
+  fs.mkdirSync(path.join(root, ".openclaw", "skills", "ponytail"), { recursive: true });
+  fs.writeFileSync(path.join(root, "skills", "ponytail", "SKILL.md"), "---\nname: ponytail\ndescription: generic\n---\n\n# Generic\n");
+  fs.writeFileSync(path.join(root, ".openclaw", "skills", "ponytail", "SKILL.md"), "---\nname: ponytail\ndescription: openclaw\n---\n\n# OpenClaw\n");
+  const pack = engine.add(root);
+  engine.createProfile("Daily mix");
+  assert.throws(() => engine.addToProfile("Daily mix", pack.id, "ponytail"), /skills\/ponytail/);
 });
 
 test("a skill name with a colon can be linked on Windows", () => {
@@ -420,6 +434,51 @@ test("a skill name with a colon can be linked on Windows", () => {
   const link = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-existing", "skills", "ak-advise");
   assert.equal(fs.existsSync(link), true);
   engine.off("Existing");
+});
+
+test("two skills that link to the same folder cannot share a profile", () => {
+  const { engine } = engineFor();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-linkname-"));
+  for (const name of ["ak:advise", "ak-advise"]) {
+    const folder = path.join(root, "skills", name.replace(":", "-") + (name.includes(":") ? "-colon" : ""));
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name}\n---\n\n# ${name}\n`);
+  }
+  const pack = engine.add(root);
+  engine.createProfile("Existing");
+  assert.throws(() => engine.addToProfile("Existing", pack.id), /ak-advise/);
+});
+
+test("restore removes a settings file Packdeck created", () => {
+  const { engine, homes } = engineFor();
+  const skills = path.join(homes.gemini, "skills.json");
+  fs.rmSync(skills);
+  engine.add(path.join(fixtures, "matt"));
+  engine.skillSwitch("tdd", false, "matt");
+  assert.equal(fs.existsSync(skills), true);
+  engine.restore();
+  assert.equal(fs.existsSync(skills), false);
+});
+
+test("a profile that holds a whole pack beside another member switches the installed plugin", () => {
+  const { engine, homes } = engineFor({ calls: [] });
+  engine.add(path.join(fixtures, "pstack"));
+  engine.add(path.join(fixtures, "matt"));
+  engine.createProfile("Both");
+  engine.addToProfile("Both", "pstack");
+  engine.addToProfile("Both", "matt", "grill-with-docs");
+  engine.on("Both");
+  const on = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as {
+    enabledPlugins: Record<string, boolean>;
+  };
+  assert.equal(on.enabledPlugins["pstack@cursor-plugins"], false);
+  assert.equal(on.enabledPlugins["pd-both@packdeck"], true);
+  engine.off("Both");
+  const off = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as {
+    enabledPlugins: Record<string, boolean>;
+  };
+  assert.equal(off.enabledPlugins["pstack@cursor-plugins"], false);
+  assert.equal(off.enabledPlugins["pd-both@packdeck"], false);
 });
 
 test("restore keeps a blank line at the end of a settings file", () => {
