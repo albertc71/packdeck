@@ -15,7 +15,11 @@ export const EFFECTS = [
   "Grok Build: reload plugins in the session",
 ];
 
+const writes = Symbol("agent settings writes");
+type SettingsWrite = { file: string; before: string | null; after: string | null };
+
 export interface ApplyOptions {
+  [writes]?: SettingsWrite[];
   homes: Homes;
   allowRoots: string[];
   beforeWrite?: (file: string) => void;
@@ -59,14 +63,17 @@ export function apply(
     }
   }
   const marketplace = writeMarketplace(home, profiles, packs);
-  state.takeovers = discoverTakeovers(options.homes, packs);
   for (const profile of profiles) writeProfilePlugin(home, profile, packs);
   const singleSkillSwitch = loadSettings(home).singleSkillSwitch === "on";
-  const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
-    ? releasePlugins(home, options, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch)
-    : [];
-  writeAgentSettings(home, options, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch);
-  saveState(home, state);
+  const released = settingsTransaction(home, options, (writeOptions) => {
+    state.takeovers = discoverTakeovers(options.homes, packs);
+    const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
+      ? releasePlugins(home, writeOptions, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch)
+      : [];
+    writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch);
+    saveState(home, state);
+    return released;
+  });
   const commands =
     options.registerWithCli && options.runner
       ? [
@@ -82,25 +89,53 @@ export function apply(
 
 export function restore(home: string, options: ApplyOptions): void {
   const state = loadState(home);
-  for (const journal of Object.values(state.files)) {
-    if (journal.codexInstalls?.length) restoreCodex(home, options, state, journal);
-    if (!fs.existsSync(journal.path)) continue;
-    let next = fs.readFileSync(journal.path, "utf8");
-    for (const entry of [...journal.entries].reverse()) {
-      next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
+  settingsTransaction(home, options, (writeOptions) => {
+    for (const journal of Object.values(state.files)) {
+      if (journal.codexInstalls?.length) restoreCodex(home, writeOptions, state, journal);
+      if (!fs.existsSync(journal.path)) continue;
+      let next = fs.readFileSync(journal.path, "utf8");
+      for (const entry of [...journal.entries].reverse()) {
+        next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
+      }
+      if (journal.backup && fs.existsSync(journal.backup)) {
+        const original = fs.readFileSync(journal.backup, "utf8");
+        // Edits can add a missing final line ending; restore the backup bytes if only trailing endings differ.
+        if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
+      }
+      commitWrite(journal.path, next, writeOptions);
+      if (journal.created && (jsonFileEmpty(next) || (journal.path === path.join(options.homes.codex, "config.toml") && !next.trim()))) {
+        fs.rmSync(journal.path, { force: true });
+        writeOptions[writes]?.push({ file: journal.path, before: next, after: null });
+      }
     }
-    if (journal.backup && fs.existsSync(journal.backup)) {
-      const original = fs.readFileSync(journal.backup, "utf8");
-      // Edits can add a missing final line ending; restore the backup bytes if only trailing endings differ.
-      if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
+    state.files = {};
+    saveState(home, state);
+  });
+}
+
+function settingsTransaction<T>(home: string, options: ApplyOptions, action: (writeOptions: ApplyOptions) => T): T {
+  const journal = path.join(home, "state.json");
+  const previousState = fs.existsSync(journal) ? fs.readFileSync(journal, "utf8") : null;
+  const transaction: SettingsWrite[] = [];
+  try {
+    return action({ ...options, [writes]: transaction });
+  } catch (error) {
+    const failures: unknown[] = [];
+    for (const write of transaction.reverse()) {
+      try {
+        const current = fs.existsSync(write.file) ? fs.readFileSync(write.file, "utf8") : null;
+        if (current !== write.after) throw new PackdeckError(`${path.basename(write.file)} changed before rollback`);
+        if (write.before === null) fs.rmSync(write.file);
+        else fs.writeFileSync(write.file, write.before);
+      } catch (rollbackError) {
+        failures.push(rollbackError);
+      }
     }
-    commitWrite(journal.path, next, options);
-    if (journal.created && (jsonFileEmpty(next) || (journal.path === path.join(options.homes.codex, "config.toml") && !next.trim()))) {
-      fs.rmSync(journal.path, { force: true });
-    }
+    if (failures.length) throw new AggregateError([error, ...failures], "Agent settings could not be fully rolled back");
+    if (previousState === null) fs.rmSync(journal, { force: true });
+    else fs.writeFileSync(journal, previousState);
+    throw error;
   }
-  state.files = {};
-  saveState(home, state);
 }
 
 function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]): string {
@@ -426,7 +461,11 @@ function backupFirst(home: string, state: StateFile, file: string, original: str
 function commitWrite(file: string, text: string, options: ApplyOptions): void {
   if (!insideRoot(file, options.allowRoots)) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== text) fs.writeFileSync(file, text);
+  const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+  if (before !== text) {
+    fs.writeFileSync(file, text);
+    options[writes]?.push({ file, before, after: text });
+  }
 }
 
 function markCreated(state: StateFile, file: string): void {
@@ -687,6 +726,8 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
         throw new PackdeckError(`restore would remove other Codex settings for ${id}`);
       }
       const result = options.runner.run("codex", ["plugin", "remove", id]);
+      const after = fs.existsSync(book.path) ? fs.readFileSync(book.path, "utf8") : null;
+      if (after !== current) options[writes]?.push({ file: book.path, before: current, after });
       if (result.code !== 0) throw new PackdeckError(`Codex could not remove ${id}: ${result.stderr || result.stdout}`);
     }
     book.codexInstalls = book.codexInstalls?.filter((item) => item !== id);
