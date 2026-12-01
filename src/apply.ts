@@ -5,7 +5,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { insideRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { listSkillFiles } from "./skills.ts";
 import { PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
-import { assignmentValue, editTomlStringArray, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlStringArrayItemStyle, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
+import { assignmentValue, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, Homes, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
 
 export const EFFECTS = [
@@ -382,7 +382,7 @@ function desiredPlugins(
   singleSkillSwitch: boolean,
 ): Map<string, boolean> {
   const desired = new Map<string, boolean>();
-  const qualified = (slug: string) => (agent === "antigravity" || agent === "grok" ? slug : `${slug}@packdeck`);
+  const qualified = (slug: string) => (agent === "antigravity" ? slug : `${slug}@packdeck`);
   const wholeOn = new Set(
     profiles
       .filter((profile) => profile.on && profile.members.length === 1 && profile.members[0].skillName === undefined)
@@ -595,11 +595,6 @@ function rememberSkillsConfig(state: StateFile, file: string, text: string, skil
 }
 
 function undoEntry(text: string, pointer: string, before: string, wrote?: string): string {
-  if (pointer.startsWith("toml-section:")) {
-    const header = pointer.slice("toml-section:".length);
-    if (before === "absent" && tableIsEmpty(text, header)) return upsertTable(text, header, null);
-    return text;
-  }
   if (pointer.startsWith("toml-present:")) {
     const header = pointer.slice("toml-present:".length);
     if (before === "absent" && tableIsEmpty(text, header)) return upsertTable(text, header, null);
@@ -622,19 +617,6 @@ function undoEntry(text: string, pointer: string, before: string, wrote?: string
     const skillPath = pointer.slice("skill:".length);
     if (before === "absent") return upsertSkillsConfig(text, skillPath, null);
     return upsertSkillsConfig(text, skillPath, before === "true");
-  }
-  if (pointer.startsWith("tarray:")) {
-    const body = pointer.slice("tarray:".length);
-    // Only the item can contain slashes, such as a POSIX plugin directory.
-    const slash = body.indexOf("/");
-    const [section, key] = body.slice(0, slash).split(".");
-    const item = body.slice(slash + 1);
-    if (before === "absent") {
-      const removed = editTomlStringArray(text, section, key, [], [item]);
-      if (assignmentValue(removed, `[${section}]`, key) === "[]") return removeAssignment(removed, `[${section}]`, key);
-      return removed;
-    }
-    return editTomlStringArray(text, section, key, [{ value: item, literal: before === "literal" }], []);
   }
   if (pointer.startsWith("jarray:")) {
     const body = pointer.slice("jarray:".length);

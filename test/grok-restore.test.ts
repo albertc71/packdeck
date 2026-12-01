@@ -7,7 +7,7 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import type { StateFile } from "../src/types.ts";
 
-test("captain's settings protection choice refuses a legacy Grok restore without altering it", (t) => {
+test("Grok settings protection refuses a legacy restore without altering it", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-restore-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
