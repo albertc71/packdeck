@@ -9,7 +9,7 @@ Packdeck keeps a library under `~/.packdeck`. It does not edit skill files you a
 ## Commands
 
 ```text
-packdeck add <github-link-or-folder>
+packdeck add <github-link-or-folder> [--skills <folder>]
 packdeck list
 packdeck scan
 packdeck profile create <name>
@@ -26,7 +26,7 @@ packdeck restore
 
 `--json` prints the same result as JSON. After turning a profile on or off, adding a skill to a profile that is on, or switching a skill, Packdeck says when each agent needs a reload or a new session.
 
-A profile cannot hold two skills with the same name. If two profiles that are on hold the same name, `status` names both profiles.
+`--skills` names a folder inside the pack when its skills are not in the usual place. Repeat it for more than one folder. A profile cannot hold two skills with the same name. If two profiles that are on hold the same name, `status` names both profiles.
 
 ## Homes
 

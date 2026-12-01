@@ -9,7 +9,7 @@ function main(): void {
   const engine = engineFromEnv();
   const [command, ...rest] = args;
   if (command === "add") {
-    const pack = engine.add(required(rest[0], "add needs a GitHub link or a folder"));
+    const pack = engine.add(required(rest[0], "add needs a GitHub link or a folder"), flags(rest, "--skills"));
     emit({ id: pack.id, author: pack.author, skills: pack.skills.map(brief) });
     return;
   }
@@ -100,6 +100,14 @@ function printReport(report: { effects: string[]; clashes: { name: string; profi
 function flag(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(name);
   return index >= 0 ? argv[index + 1] : undefined;
+}
+
+function flags(argv: string[], name: string): string[] {
+  const values: string[] = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    if (argv[index] === name && argv[index + 1]) values.push(argv[index + 1]);
+  }
+  return values;
 }
 
 function emit(value: unknown): void {

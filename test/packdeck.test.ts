@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
+import { parseSource } from "../src/store.ts";
 import type { Homes } from "../src/types.ts";
 
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
@@ -311,6 +312,16 @@ test("the command line add prints the author", () => {
   const parsed = JSON.parse(output) as { author: string; skills: { name: string }[] };
   assert.equal(parsed.author, "Robert C. Martin");
   assert.deepEqual(parsed.skills.map((skill) => skill.name), ["ub-mode"]);
+});
+
+test("add accepts a GitHub link and reads only the named skill folder", () => {
+  assert.equal(parseSource("https://github.com/cursor/plugins/tree/main/pstack").id, "cursor/plugins");
+  assert.equal(parseSource("git@github.com:mattpocock/skills.git").id, "mattpocock/skills");
+  const { engine } = engineFor();
+  const pack = engine.add(path.join(fixtures, "lauren"), ["skills"]);
+  assert.equal(pack.author, "Lauren Tan");
+  assert.deepEqual(pack.skills.map((skill) => skill.name), ["blast-radius"]);
+  assert.throws(() => engine.add(path.join(fixtures, "ub"), ["../outside"]), /outside the pack/);
 });
 
 test("Claude settings use a directory marketplace and do not rewrite the plugin registry", () => {
