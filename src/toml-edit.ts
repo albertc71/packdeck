@@ -127,7 +127,7 @@ function upsertAssignment(body: string, key: string, value: string, newline: str
 
 const headerKey = /(?:[A-Za-z0-9_-]+|"(?:\\.|[^"\\])*"|'[^']*')/g;
 const headerPath = String.raw`[ \t]*${headerKey.source}(?:[ \t]*\.[ \t]*${headerKey.source})*[ \t]*`;
-const headerLine = new RegExp(String.raw`^[ \t]*(?:\[\[(${headerPath})\]\]|\[(${headerPath})\])[ \t]*(?:#[^\r]*)?\r?$`);
+const headerLine = new RegExp(String.raw`^\uFEFF?[ \t]*(?:\[\[(${headerPath})\]\]|\[(${headerPath})\])[ \t]*(?:#[^\r]*)?\r?$`);
 
 function normalizedHeader(line: string): string | null {
   const match = headerLine.exec(line);

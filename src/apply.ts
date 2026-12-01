@@ -676,8 +676,10 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       }
       const header = `[plugins."${id}"]`;
       const current = readIf(book.path);
+      const childPrefix = `${header.slice(0, -1)}.`;
+      const hasChildTable = [...tomlTableHeaders(current)].some((name) => name.startsWith(childPrefix) || name.startsWith(`[${childPrefix}`));
       // Codex's uninstall removes the entire plugin table, not just Packdeck's enabled flag.
-      if (!tableIsEmpty(removeAssignment(current, header, "enabled"), header) || current.includes(`${header.slice(0, -1)}.`)) {
+      if (hasChildTable || !tableIsEmpty(removeAssignment(current, header, "enabled"), header)) {
         throw new PackdeckError(`restore would remove other Codex settings for ${id}`);
       }
       const result = options.runner.run("codex", ["plugin", "remove", id]);
