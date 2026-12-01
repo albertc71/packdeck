@@ -66,6 +66,11 @@ export function restore(home: string, options: ApplyOptions): void {
     for (const entry of [...journal.entries].reverse()) {
       next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
     }
+    if (journal.backup && fs.existsSync(journal.backup)) {
+      const original = fs.readFileSync(journal.backup, "utf8");
+      // Undo can drop a blank line at the end. The backup is the exact file from before Packdeck.
+      if (next.replace(/\n+$/, "") === original.replace(/\n+$/, "")) next = original;
+    }
     commitWrite(journal.path, next, options);
     if (journal.created && next.trim() === "{}") fs.rmSync(journal.path, { force: true });
   }
@@ -113,6 +118,12 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
   return directory;
 }
 
+function skillLinkName(name: string): string {
+  // Windows rejects a colon in a folder name, and some installed skills use one.
+  const safe = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").replace(/[. ]+$/g, "");
+  return safe || "skill";
+}
+
 function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[]): void {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
@@ -128,7 +139,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[])
   // A copy in the shared skills folder would turn the skill on in Codex, Grok and Antigravity together.
   for (const skill of profileSkills(profile, packs)) {
     try {
-      fs.symlinkSync(skill.directory, path.join(directory, "skills", skill.name), "junction");
+      fs.symlinkSync(skill.directory, path.join(directory, "skills", skillLinkName(skill.name)), "junction");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new PackdeckError(`${name} was not written: ${message}`);
