@@ -121,17 +121,19 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
     homes,
     allowRoots,
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
-    runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes.codex),
+    runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes),
   });
 }
 
-function commandRunner(env: NodeJS.ProcessEnv, codexHome: string) {
+function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   return {
     run(command: string, args: string[]) {
       const options: ExecFileSyncOptionsWithStringEncoding = {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
-        env: command === "codex" ? { ...env, CODEX_HOME: path.resolve(codexHome) } : undefined,
+        env: command === "codex" ? { ...env, CODEX_HOME: path.resolve(homes.codex) }
+          : command === "grok" ? { ...env, GROK_HOME: path.resolve(homes.grok) }
+          : undefined,
       };
       try {
         let stdout: string;
