@@ -65,21 +65,22 @@ export function saveState(home: string, state: StateFile): void {
   fs.writeFileSync(path.join(home, "state.json"), JSON.stringify(state, null, 2) + "\n");
 }
 
-export function parseSource(source: string): { id: string; git: string | null; local: string | null; subpath: string | null } {
-  const trimmed = source.trim().replace(/\.git$/, "");
-  const github = trimmed.match(/github\.com[:/]([^/]+)\/([^/#?]+)(?:\/(?:tree|blob)\/[^/]+\/(.+))?$/);
+export function parseSource(source: string): { id: string; git: string | null; local: string | null; subpath: string | null; branch: string | null } {
+  const trimmed = source.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "");
+  const github = trimmed.match(/github\.com[:/]([^/]+)\/([^/]+)(?:\/(?:tree|blob)\/([^/]+)(?:\/(.+))?)?$/);
   if (github) {
     const repo = github[2].replace(/\.git$/, "");
-    const subpath = github[3] ? decodeURIComponent(github[3]).replace(/\/+$/, "") : null;
+    const branch = github[3] ? decodeURIComponent(github[3]) : null;
+    const subpath = github[4] ? decodeURIComponent(github[4]).replace(/\/+$/, "") : null;
     const id = subpath ? `${github[1]}/${repo}/${subpath}` : `${github[1]}/${repo}`;
-    return { id, git: `https://github.com/${github[1]}/${repo}.git`, local: null, subpath };
+    return { id, git: `https://github.com/${github[1]}/${repo}.git`, local: null, subpath, branch };
   }
   if (/^[^/\\]+\/[^/\\]+$/.test(trimmed) && !fs.existsSync(trimmed)) {
-    return { id: trimmed, git: `https://github.com/${trimmed}.git`, local: null, subpath: null };
+    return { id: trimmed, git: `https://github.com/${trimmed}.git`, local: null, subpath: null, branch: null };
   }
   if (fs.existsSync(source)) {
     const resolved = path.resolve(source);
-    return { id: path.basename(resolved), git: null, local: resolved, subpath: null };
+    return { id: path.basename(resolved), git: null, local: resolved, subpath: null, branch: null };
   }
   throw new PackdeckError(`cannot add ${source}: not a GitHub pack or a folder`);
 }
@@ -99,15 +100,27 @@ function readNamedSkillFolders(directory: string, packId: string, author: string
   });
 }
 
-function nearestManifest(directory: string, folder: string): string | null {
+const manifestFiles = ["plugin.json", path.join(".claude-plugin", "plugin.json"), path.join(".cursor-plugin", "plugin.json"), path.join(".codex-plugin", "plugin.json")];
+
+function pluginAt(directory: string, folder: string): { name?: string; author?: string } | null {
   const base = path.resolve(directory);
   let current = insidePack(directory, folder);
+  let name: string | undefined;
   while (true) {
-    const candidate = path.join(current, "plugin.json");
-    if (fs.existsSync(candidate)) return candidate;
-    if (current === base) return null;
+    for (const relative of manifestFiles) {
+      const file = path.join(current, relative);
+      if (!fs.existsSync(file)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { name?: string; author?: { name?: string } };
+        if (!name && parsed.name) name = parsed.name;
+        if (parsed.author?.name) return { name: name ?? parsed.name, author: parsed.author.name };
+      } catch {
+        continue;
+      }
+    }
+    if (current === base) return name ? { name } : null;
     const parent = path.dirname(current);
-    if (parent === current) return null;
+    if (parent === current) return name ? { name } : null;
     current = parent;
   }
 }
@@ -116,22 +129,17 @@ function authorFromFolders(directory: string, fallback: string, folders: string[
   const names: string[] = [];
   let author = fallback;
   for (const folder of folders) {
-    const manifest = nearestManifest(directory, folder);
-    if (!manifest) continue;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(manifest, "utf8")) as { name?: string; author?: { name?: string } };
-      if (parsed.name) names.push(parsed.name);
-      if (parsed.author?.name && author === fallback) author = parsed.author.name;
-    } catch {
-      continue;
-    }
+    const plugin = pluginAt(directory, folder);
+    if (!plugin) continue;
+    if (plugin.name) names.push(plugin.name);
+    if (plugin.author && author === fallback) author = plugin.author;
   }
   return { author, pluginNames: [...new Set(names)] };
 }
 
 function foldersFor(skillFolders: string[], subpath: string | null): string[] {
-  if (skillFolders.length > 0) return skillFolders;
-  return subpath ? [subpath] : [];
+  if (skillFolders.length === 0) return subpath ? [subpath] : [];
+  return subpath ? skillFolders.map((folder) => `${subpath}/${folder}`.replace(/\/+$/, "")) : skillFolders;
 }
 
 function describePack(
@@ -161,16 +169,11 @@ function authorsFromSkills(
   const names: string[] = [];
   let author = fallback;
   const next = skills.map((skill) => {
-    const manifest = nearestManifest(directory, path.relative(directory, skill.directory));
-    if (!manifest) return skill;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(manifest, "utf8")) as { name?: string; author?: { name?: string } };
-      if (parsed.name) names.push(parsed.name);
-      if (parsed.author?.name && author === fallback) author = parsed.author.name;
-      return { ...skill, author: parsed.author?.name ?? fallback };
-    } catch {
-      return skill;
-    }
+    const plugin = pluginAt(directory, path.relative(directory, skill.directory));
+    if (!plugin) return skill;
+    if (plugin.name) names.push(plugin.name);
+    if (plugin.author && author === fallback) author = plugin.author;
+    return { ...skill, author: skill.author !== fallback ? skill.author : plugin.author ?? fallback };
   });
   return { author, pluginNames: [...new Set(names)], skills: next };
 }
@@ -205,7 +208,10 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
   let commit: string | null = null;
   if (parsed.git) {
     try {
-      execFileSync("git", ["clone", "--depth", "1", parsed.git, directory], {
+      const args = ["clone", "--depth", "1"];
+      if (parsed.branch) args.push("--branch", parsed.branch);
+      args.push(parsed.git, directory);
+      execFileSync("git", args, {
         stdio: "pipe",
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" },
       });
@@ -288,7 +294,7 @@ export function assertUniqueNames(skills: SkillRecord[], profileName: string): v
       throw new PackdeckError(
         earlier === skill.name
           ? `${profileName} already holds a skill named ${named}`
-          : `${profileName} already holds a skill that links as ${link}`,
+          : `${profileName} already holds ${earlier}, which links as ${link}`,
       );
     }
     seen.set(link, skill.name);

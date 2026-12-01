@@ -343,6 +343,12 @@ test("add accepts a GitHub link and reads only the named skill folder", () => {
   const link = parseSource("https://github.com/cursor/plugins/tree/main/pstack");
   assert.equal(link.id, "cursor/plugins/pstack");
   assert.equal(link.subpath, "pstack");
+  assert.equal(link.branch, "main");
+  assert.equal(parseSource("https://github.com/cursor/plugins/").id, "cursor/plugins");
+  assert.equal(parseSource("https://github.com/cursor/plugins?tab=readme-ov-file").id, "cursor/plugins");
+  assert.equal(parseSource("https://github.com/cursor/plugins#readme").id, "cursor/plugins");
+  assert.equal(parseSource("https://github.com/cursor/plugins/tree/main").branch, "main");
+  assert.equal(parseSource("https://github.com/cursor/plugins/tree/main").subpath, null);
   assert.equal(parseSource("git@github.com:mattpocock/skills.git").id, "mattpocock/skills");
   const { engine } = engineFor();
   const root = path.join(fixtures, "lauren");
@@ -369,7 +375,7 @@ test("a link to a folder reads that folder and not the rest of the repository", 
   fs.writeFileSync(path.join(repo, "pstack", "plugin.json"), JSON.stringify({ name: "pstack", author: { name: "Lauren Tan" } }));
   fs.writeFileSync(path.join(repo, "pstack", "skills", "blast-radius", "SKILL.md"), "---\nname: blast-radius\ndescription: one\n---\n\n# Blast\n");
   fs.writeFileSync(path.join(repo, "other", "SKILL.md"), "---\nname: other\ndescription: no\n---\n\n# Other\n");
-  execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+  execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "pipe" });
   execFileSync("git", ["add", "."], { cwd: repo, stdio: "pipe" });
   execFileSync("git", ["-c", "user.email=packdeck@example.com", "-c", "user.name=Packdeck", "commit", "-m", "init"], { cwd: repo, stdio: "pipe" });
   const previous = {
@@ -397,7 +403,7 @@ test("a link to a folder reads that folder and not the rest of the repository", 
 });
 
 test("a named skill keeps one copy when the pack has two folders with that name", () => {
-  const { engine } = engineFor();
+  const { engine, homes } = engineFor();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-two-"));
   for (const folder of ["skills/ponytail", ".claude/skills/ponytail"]) {
     fs.mkdirSync(path.join(root, folder), { recursive: true });
@@ -407,7 +413,59 @@ test("a named skill keeps one copy when the pack has two folders with that name"
   engine.createProfile("Daily mix");
   const added = engine.addToProfile("Daily mix", pack.id, "ponytail");
   assert.equal(added.profile.members.length, 1);
-  assert.equal(fs.readFileSync(path.join(added.profile ? pack.skills.find((skill) => skill.name === "ponytail")!.directory : "", "SKILL.md"), "utf8"), "---\nname: ponytail\ndescription: keep one\n---\n\n# Ponytail\n");
+  engine.on("Daily mix");
+  const link = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily-mix", "skills", "ponytail");
+  const chosen = pack.skills.filter((skill) => skill.name === "ponytail").sort((left, right) => left.directory.localeCompare(right.directory))[0];
+  assert.equal(fs.realpathSync(link), fs.realpathSync(chosen.directory));
+});
+
+test("a dot-folder manifest names the plugin and the file author wins", () => {
+  const { engine } = engineFor();
+  const pack = engine.add(path.join(fixtures, "dotplugin"));
+  assert.deepEqual(pack.installedPluginNames, ["pstack"]);
+  assert.equal(pack.skills.find((skill) => skill.name === "from-file")?.author, "File Author");
+  assert.equal(pack.skills.find((skill) => skill.name === "from-manifest")?.author, "Parent Author");
+});
+
+test("a folder link reads the named branch and a skill folder inside that folder", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-branch-"));
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(path.join(repo, "pstack", "skills", "blast-radius"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "pstack", "plugin.json"), JSON.stringify({ name: "pstack", author: { name: "Lauren Tan" } }));
+  fs.writeFileSync(path.join(repo, "pstack", "skills", "blast-radius", "SKILL.md"), "---\nname: blast-radius\ndescription: main\n---\n\n# Main\n");
+  fs.mkdirSync(path.join(repo, "other"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "other", "SKILL.md"), "---\nname: other\ndescription: no\n---\n\n# Other\n");
+  execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+  execFileSync("git", ["add", "."], { cwd: repo, stdio: "pipe" });
+  execFileSync("git", ["-c", "user.email=packdeck@example.com", "-c", "user.name=Packdeck", "commit", "-m", "main"], { cwd: repo, stdio: "pipe" });
+  const first = execFileSync("git", ["branch", "--show-current"], { cwd: repo, encoding: "utf8" }).trim();
+  execFileSync("git", ["checkout", "-b", "other"], { cwd: repo, stdio: "pipe" });
+  fs.writeFileSync(path.join(repo, "pstack", "skills", "blast-radius", "SKILL.md"), "---\nname: blast-radius\ndescription: other\n---\n\n# Other branch\n");
+  execFileSync("git", ["add", "."], { cwd: repo, stdio: "pipe" });
+  execFileSync("git", ["-c", "user.email=packdeck@example.com", "-c", "user.name=Packdeck", "commit", "-m", "other"], { cwd: repo, stdio: "pipe" });
+  execFileSync("git", ["checkout", first], { cwd: repo, stdio: "pipe" });
+  const previous = {
+    count: process.env.GIT_CONFIG_COUNT,
+    key: process.env.GIT_CONFIG_KEY_0,
+    value: process.env.GIT_CONFIG_VALUE_0,
+  };
+  process.env.GIT_CONFIG_COUNT = "1";
+  process.env.GIT_CONFIG_KEY_0 = `url.${repo.replaceAll("\\", "/")}.insteadOf`;
+  process.env.GIT_CONFIG_VALUE_0 = "https://github.com/cursor/plugins.git";
+  try {
+    const { engine } = engineFor();
+    const pack = engine.add("https://github.com/cursor/plugins/tree/other/pstack", ["skills"]);
+    assert.equal(pack.author, "Lauren Tan");
+    assert.deepEqual(pack.skills.map((skill) => skill.name), ["blast-radius"]);
+    assert.match(fs.readFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "utf8"), /Other branch/);
+  } finally {
+    if (previous.count === undefined) delete process.env.GIT_CONFIG_COUNT;
+    else process.env.GIT_CONFIG_COUNT = previous.count;
+    if (previous.key === undefined) delete process.env.GIT_CONFIG_KEY_0;
+    else process.env.GIT_CONFIG_KEY_0 = previous.key;
+    if (previous.value === undefined) delete process.env.GIT_CONFIG_VALUE_0;
+    else process.env.GIT_CONFIG_VALUE_0 = previous.value;
+  }
 });
 
 test("a named skill is refused when its copies differ", () => {
