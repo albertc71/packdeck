@@ -98,7 +98,7 @@ export function openEngine(options: EngineOptions) {
       const next = enabled ? "on" : "off";
       saveSettings(options.home, { singleSkillSwitch: next });
       try {
-        return apply(options.home, options);
+        return apply(options.home, options, { previousSingleSkillSwitch: before.singleSkillSwitch === "on" });
       } catch (error) {
         saveSettings(options.home, before);
         throw error;

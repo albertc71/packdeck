@@ -675,6 +675,31 @@ test("single-skill-switch on turns an installed plugin off unless a whole-pack p
   assert.equal(off.enabledPlugins["pstack@cursor-plugins"], false);
 });
 
+test("turning single-skill-switch off restores the installed plugin's original state", () => {
+  const calls: string[] = [];
+  const { engine, homes } = engineFor({ calls });
+  const geminiPath = path.join(homes.gemini, "config.json");
+  const geminiBefore = JSON.parse(fs.readFileSync(geminiPath, "utf8"));
+  geminiBefore.plugins.pstack = { enabled: true, note: "kept" };
+  fs.writeFileSync(geminiPath, JSON.stringify(geminiBefore));
+  engine.add(path.join(fixtures, "pstack"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", "pstack", "blast-radius");
+  engine.on("Daily mix");
+  engine.setSingleSkillSwitch(true);
+  const disabled = JSON.parse(fs.readFileSync(geminiPath, "utf8"));
+  assert.equal(disabled.plugins.pstack.enabled, false);
+  calls.length = 0;
+  engine.setSingleSkillSwitch(false);
+  const claude = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as { enabledPlugins: Record<string, boolean> };
+  assert.equal(claude.enabledPlugins["pstack@cursor-plugins"], true);
+  const codex = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
+  assert.match(codex, /\[plugins\."pstack@pstack-claude"\]\nenabled = true/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(geminiPath, "utf8")).plugins.pstack, { enabled: true, note: "kept" });
+  assert.match(calls.join("\n"), /claude plugin enable pstack@cursor-plugins/);
+  assert.match(calls.join("\n"), /agy plugin enable pstack/);
+});
+
 test("restore keeps a blank line at the end of a settings file", () => {
   const { engine, homes } = engineFor();
   const file = path.join(homes.codex, "config.toml");
