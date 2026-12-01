@@ -340,7 +340,13 @@ function journal(state: StateFile, file: string): StateFile["files"][string] {
 
 function remember(state: StateFile, file: string, pointer: string, before: string, wrote?: string): void {
   const book = journal(state, file);
-  if (!book.entries.some((entry) => entry.pointer === pointer)) book.entries.push({ pointer, before, wrote });
+  const existing = book.entries.find((entry) => entry.pointer === pointer);
+  if (!existing) {
+    book.entries.push({ pointer, before, wrote });
+    return;
+  }
+  // The first value is the one from before Packdeck. Later switches only replace what Packdeck last wrote.
+  if (wrote !== undefined) existing.wrote = wrote;
 }
 
 function rememberJsonKey(
@@ -361,7 +367,7 @@ function rememberJsonKey(
     built.push(segment);
   }
   const before = jsonBefore(next, keyPath, key);
-  remember(state, file, `json:${[...keyPath, key].join("/")}`, before, before === "absent" && value !== undefined ? JSON.stringify(value) : undefined);
+  remember(state, file, `json:${[...keyPath, key].join("/")}`, before, value === undefined ? undefined : JSON.stringify(value));
   return setJsonKey(next, keyPath, key, value);
 }
 

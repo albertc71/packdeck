@@ -30,7 +30,9 @@ function main(): void {
     const pack = flag(rest, "--pack");
     const skill = flag(rest, "--skill");
     if (!pack) throw new PackdeckError("profile add needs --pack");
-    emit(engine.addToProfile(name, pack, skill));
+    const added = engine.addToProfile(name, pack, skill);
+    emit(added.profile);
+    if (added.report) printReport(added.report);
     return;
   }
   if (command === "on" || command === "off") {
@@ -38,11 +40,7 @@ function main(): void {
       ? engine.on(required(rest[0], "on needs a profile name"))
       : engine.off(required(rest[0], "off needs a profile name"));
     emit(report);
-    for (const line of report.effects) console.error(line);
-    for (const clash of report.clashes) console.error(`same name ${clash.name} is in ${clash.profiles.join(" and ")}`);
-    for (const command of report.commands.filter((item) => item.code !== 0)) {
-      console.error(`${command.command} failed: ${command.stderr || command.stdout}`);
-    }
+    printReport(report);
     return;
   }
   if (command === "skill") {
@@ -50,9 +48,7 @@ function main(): void {
     if (which !== "on" && which !== "off") throw new PackdeckError("skill needs on or off");
     const report = engine.skillSwitch(required(rest[1], "skill needs a name"), which === "on", flag(rest, "--pack"));
     emit(report);
-    for (const command of report.commands.filter((item) => item.code !== 0)) {
-      console.error(`${command.command} failed: ${command.stderr || command.stdout}`);
-    }
+    printReport(report);
     return;
   }
   if (command === "read") {
@@ -91,6 +87,14 @@ function brief(skill: { name: string; author: string; packId: string }): { name:
 function required(value: string | undefined, message: string): string {
   if (!value) throw new PackdeckError(message);
   return value;
+}
+
+function printReport(report: { effects: string[]; clashes: { name: string; profiles: string[] }[]; commands: { code: number; command: string; stderr: string; stdout: string }[] }): void {
+  for (const line of report.effects) console.error(line);
+  for (const clash of report.clashes) console.error(`same name ${clash.name} is in ${clash.profiles.join(" and ")}`);
+  for (const command of report.commands.filter((item) => item.code !== 0)) {
+    console.error(`${command.command} failed: ${command.stderr || command.stdout}`);
+  }
 }
 
 function flag(argv: string[], name: string): string | undefined {
