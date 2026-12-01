@@ -7,9 +7,15 @@
     "packdeck": "./src/cli.ts"
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test --test-concurrency=1 test/*.test.ts"
+    "test": "node --experimental-strip-types --test --test-concurrency=1 test/*.test.ts",
+    "build:orca": "esbuild orca-plugin/src/worker.ts --bundle --platform=node --format=esm --target=node22 --outfile=orca-plugin/dist/worker.mjs"
   },
   "engines": {
     "node": ">=22"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
   }
 }
