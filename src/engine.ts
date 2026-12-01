@@ -135,6 +135,7 @@ export function openEngine(options: EngineOptions) {
         throw new PackdeckError(`${name} names more than one skill; pass --pack`);
       }
       const chosen = new Set(skills.map((skill) => skill.packId));
+      if (chosen.has("installed:grok")) throw new PackdeckError("Grok skill switching is unavailable to protect existing settings");
       const switches = loadSwitches(options.home).filter((item) => item.name !== name || !chosen.has(item.packId));
       for (const id of chosen) switches.push({ name, packId: id, enabled });
       const report = apply(options.home, options, { switches });
@@ -221,7 +222,6 @@ function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   const agentEnvs = new Map([
     ["claude", homeEnv("PACKDECK_CLAUDE_HOME", "CLAUDE_CONFIG_DIR", homes.claude)],
     ["codex", homeEnv("PACKDECK_CODEX_HOME", "CODEX_HOME", homes.codex)],
-    ["grok", homeEnv("PACKDECK_GROK_HOME", "GROK_HOME", homes.grok)],
   ]);
   return {
     run(command: string, args: string[]) {

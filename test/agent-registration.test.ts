@@ -45,7 +45,7 @@ test("profile switches report only genuine Claude Code failures", (t) => {
   assert.deepEqual(failures(open().on("Matt Pocock")), [{ command: "claude plugin enable pd-matt-pocock@packdeck", code: 1, stdout: "", stderr: denied }]);
 });
 
-test("captain's settings protection choice invokes no Grok plugin commands", (t) => {
+test("Grok settings protection invokes no Grok plugin commands", (t) => {
   const commands: string[] = [];
   const { open } = prepare(t, {
     run(agent, args) {

@@ -84,7 +84,7 @@ test("Codex switches the selected skill under a spaced, commented array header",
   assert.equal(fs.readFileSync(file, "utf8"), before);
 });
 
-test("captain's settings protection choice leaves Grok decorated tables unchanged", (t) => {
+test("Grok settings protection leaves decorated tables unchanged", (t) => {
   const { engine, homes, pack } = setup(t);
   const fixture = settingsFixture("grok-config.toml", "\n");
   const plugins = "\uFEFF[plugins ] # Local plugins";

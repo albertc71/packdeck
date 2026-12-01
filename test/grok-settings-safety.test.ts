@@ -10,7 +10,7 @@ import { defaultHomes } from "../src/paths.ts";
 const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
 const original = "# keep this Grok comment\r\n[plugins]\r\npaths = ['/user/skills'] # keep this path\r\n";
 
-test("captain's protection choice leaves Grok settings untouched during profile and skill switches", () => {
+test("Grok settings protection leaves settings untouched during profile and skill switches", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-protected-"));
   const homes = defaultHomes(root);
   const config = path.join(homes.grok, "config.toml");
@@ -35,7 +35,7 @@ test("captain's protection choice leaves Grok settings untouched during profile 
   }
 });
 
-test("captain's protection choice rejects another agent sharing Grok's settings file", () => {
+test("Grok settings protection rejects another agent sharing its settings file", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-shared-config-"));
   const homes = defaultHomes(root);
   homes.codex = homes.grok;

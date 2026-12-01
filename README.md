@@ -1,6 +1,6 @@
 # Packdeck
 
-Packdeck switches skill and plugin profiles on this computer for Claude Code, Codex and Antigravity. Profiles stack: each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack. Grok Build profile and skill switching is unavailable until Packdeck can change its settings without risking concurrent edits.
+Packdeck switches skill and plugin profiles on this computer for Claude Code, Codex and Antigravity. Profiles stack: each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack. Grok Build profile and skill switching is unavailable until Packdeck can change its settings without risking concurrent edits. Packdeck refuses switches for skills found only in Grok Build's skills folder.
 
 The `packdeck` command and the Orca sidebar share the same engine. The desktop window is a separate piece.
 
