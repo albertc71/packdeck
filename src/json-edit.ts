@@ -120,8 +120,9 @@ function deleteProperty(text: string, keySpan: KeySpan): string {
   const after = skipSpace(text, end);
   if (text[after] === ",") {
     end = after + 1;
-  } else if (text[before] === ",") {
-    start = before;
+  } else {
+    while (before >= 0 && /\s/.test(text[before])) before -= 1;
+    if (text[before] === ",") start = before;
   }
   return text.slice(0, start) + text.slice(end);
 }
