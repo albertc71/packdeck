@@ -118,7 +118,7 @@ test("two on profiles write both plugins and leave an off profile and unmanaged 
   assert.equal(claude.enabledPlugins["pd-matt-pocock@packdeck"], true);
   assert.equal(claude.enabledPlugins["pd-parked@packdeck"], false);
   assert.equal(claude.enabledPlugins["typesafe@typesafe-ai"], true);
-  assert.equal(claude.enabledPlugins["pstack@cursor-plugins"], false);
+  assert.equal(claude.enabledPlugins["pstack@cursor-plugins"], true);
   const codex = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
   assert.match(codex, /# keep this comment/);
   assert.match(codex, /model = "kept"/);
@@ -167,6 +167,31 @@ test("a whole-pack profile switches the existing plugin on and off", () => {
   };
   assert.equal(off.enabledPlugins["pstack@cursor-plugins"], false);
   assert.equal(engine.status().profiles.find((profile) => profile.name === "Lauren Tan")?.on, false);
+});
+
+test("a marketplace pack does not steal the switch from the plugin's own pack", () => {
+  const { engine, homes } = engineFor();
+  const marketplace = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-market-"));
+  fs.mkdirSync(path.join(marketplace, "pstack"), { recursive: true });
+  fs.copyFileSync(path.join(fixtures, "pstack", "plugin.json"), path.join(marketplace, "pstack", "plugin.json"));
+  fs.cpSync(path.join(fixtures, "pstack", "skills"), path.join(marketplace, "pstack", "skills"), { recursive: true });
+  const market = engine.add(marketplace, ["pstack/skills"]);
+  engine.add(path.join(fixtures, "pstack"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", market.id, "blast-radius");
+  engine.on("Daily mix");
+  const mixed = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as {
+    enabledPlugins: Record<string, boolean>;
+  };
+  assert.equal(mixed.enabledPlugins["pstack@cursor-plugins"], true);
+  engine.createProfile("pstack");
+  engine.addToProfile("pstack", "pstack");
+  engine.on("pstack");
+  const on = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as {
+    enabledPlugins: Record<string, boolean>;
+  };
+  assert.equal(on.enabledPlugins["pstack@cursor-plugins"], true);
+  assert.equal(on.enabledPlugins["pd-pstack@packdeck"], false);
 });
 
 test("turning one profile off leaves the other on and does not fetch the pack again", () => {
