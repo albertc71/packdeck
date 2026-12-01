@@ -10,6 +10,8 @@ export interface PackRecord {
   source: string;
   author: string;
   commit: string | null;
+  branch: string | null;
+  defaultBranch: string | null;
   skills: SkillRecord[];
   installedPluginNames: string[];
 }

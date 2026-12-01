@@ -464,6 +464,34 @@ test("a skill file link, a commit, and a slashed branch read that version", () =
   });
 });
 
+test("a plain link and the default branch are the same pack", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-same-"));
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(path.join(repo, "skills", "pdf"), { recursive: true });
+  fs.mkdirSync(path.join(repo, "skills", "other"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "skills", "pdf", "SKILL.md"), "---\nname: pdf\ndescription: one\n---\n\n# Pdf\n");
+  fs.writeFileSync(path.join(repo, "skills", "other", "SKILL.md"), "---\nname: other\ndescription: no\n---\n\n# Other\n");
+  execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "pipe" });
+  commitRepo(repo, "init");
+  withGitHub(repo, "https://github.com/acme/same.git", () => {
+    const { engine } = engineFor();
+    engine.add("https://github.com/acme/same");
+    const narrowed = engine.add("https://github.com/acme/same/tree/main", ["skills"]);
+    assert.deepEqual(narrowed.skills.map((skill) => skill.name), ["other", "pdf"]);
+    delete process.env.GIT_CONFIG_COUNT;
+    delete process.env.GIT_CONFIG_KEY_0;
+    delete process.env.GIT_CONFIG_VALUE_0;
+    const again = engine.add("https://github.com/acme/same");
+    assert.equal(again.id, "acme/same");
+  });
+  withGitHub(repo, "https://github.com/acme/same.git", () => {
+    const { engine } = engineFor();
+    engine.add("https://github.com/acme/same/tree/main");
+    const plain = engine.add("https://github.com/acme/same", ["skills"]);
+    assert.deepEqual(plain.skills.map((skill) => skill.name), ["other", "pdf"]);
+  });
+});
+
 test("a named skill keeps one copy when the pack has two folders with that name", () => {
   const { engine, homes } = engineFor();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-two-"));
