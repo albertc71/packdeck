@@ -1,0 +1,277 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { cancelImport, inspectImport, stageImport } from "../src/import-draft.ts";
+
+const root = path.dirname(fileURLToPath(import.meta.url));
+const cli = path.resolve(root, "../src/cli.ts");
+const fixture = path.join(root, "fixtures", "matt");
+
+function workspace() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-staged-"));
+  const env = { ...process.env, PACKDECK_HOME: path.join(dir, "library"), PACKDECK_CLAUDE_HOME: path.join(dir, "claude"), PACKDECK_CODEX_HOME: path.join(dir, "codex"), PACKDECK_GEMINI_HOME: path.join(dir, "gemini"), PACKDECK_GROK_HOME: path.join(dir, "grok"), PACKDECK_AGENTS_SKILLS: path.join(dir, "agents"), PACKDECK_REGISTER_CLI: "0" };
+  return { dir, env };
+}
+
+function run(env: NodeJS.ProcessEnv, ...args: string[]) {
+  return spawnSync(process.execPath, ["--experimental-strip-types", cli, ...args, "--json"], { encoding: "utf8", env });
+}
+
+function setup(env: NodeJS.ProcessEnv) {
+  for (const args of [["add", fixture], ["profile", "create", "Source"], ["profile", "add", "Source", "--pack", "matt"]]) {
+    const result = run(env, ...args);
+    assert.equal(result.status, 0, result.stderr);
+  }
+}
+
+test("approved folder import publishes only reviewed skills and exposes aliases to drafts", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const chosen = preview.choices.find((choice: { name: string }) => choice.name === "tdd");
+  assert.ok(chosen);
+  const request = run(env, "request", preview.id, "--text", "Keep the first choice");
+  assert.equal(request.status, 0, request.stderr);
+  assert.doesNotMatch(request.stdout, /private-pack|grill-with-docs|tdd|SKILL\.md/);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [chosen.code] }));
+  const validated = run(env, "validate", preview.id, "--draft", draft);
+  assert.equal(validated.status, 0, validated.stderr);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  const pack = JSON.parse(confirmed.stdout);
+  assert.deepEqual(pack.skills.map((skill: { name: string }) => skill.name), ["tdd"]);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "library", "private-pack", "files", "skills", "tdd", "SKILL.md")), true);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "library", "private-pack", "files", "skills", "grill-with-docs")), false);
+});
+
+test("approved manifest-only import stays in the library and cannot be added to a profile", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "manifest-only");
+  fs.mkdirSync(source);
+  fs.copyFileSync(path.join(fixture, "plugin.json"), path.join(source, "plugin.json"));
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  assert.deepEqual(preview.choices, []);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [] }));
+  assert.equal(run(env, "validate", preview.id, "--draft", draft).status, 0);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal(JSON.parse(confirmed.stdout).libraryOnly, true);
+  assert.equal(run(env, "profile", "create", "Inactive").status, 0);
+  const add = run(env, "profile", "add", "Inactive", "--pack", "manifest-only");
+  assert.notEqual(add.status, 0);
+  assert.match(add.stderr, /library-only/);
+  assert.equal(JSON.parse(run(env, "status").stdout).profiles[0].on, false);
+});
+
+test("approved folder import rejects a changed source without publishing", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [preview.choices[0].code] }));
+  assert.equal(run(env, "validate", preview.id, "--draft", draft).status, 0);
+  fs.appendFileSync(path.join(source, "skills", "tdd", "SKILL.md"), "\nChanged after review.\n");
+  const confirmed = run(env, "confirm", preview.id);
+  assert.notEqual(confirmed.status, 0);
+  assert.match(confirmed.stderr, /source changed/);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "library")), []);
+});
+
+test("approved import cancellation before fetching removes its scratch", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let id = "";
+  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://github.com/anthropics/skills", (started) => {
+    id = started;
+    assert.deepEqual(inspectImport(env.PACKDECK_HOME, started), { kind: "import", id: started, state: "running" });
+    assert.deepEqual(cancelImport(env.PACKDECK_HOME, started), { cancelling: true });
+  }), /import cancelled/);
+  assert.ok(id);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), false);
+});
+
+test("approved import rejects a non-GitHub source without a partial library entry", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const result = run(env, "stage", "import", "https://example.com/owner/pack");
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /public GitHub repository link/);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "library")), []);
+});
+
+test("approved mix keeps its source and saves one new off profile after review", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const file = path.join(env.PACKDECK_HOME, "profiles.json");
+  const source = JSON.parse(fs.readFileSync(file, "utf8"))[0];
+  const staged = run(env, "stage", "mix", "--name", "Combined", "--profile", "Source");
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const request = run(env, "request", preview.id, "--text", "Keep the whole pack");
+  assert.equal(request.status, 0, request.stderr);
+  assert.doesNotMatch(request.stdout, /matt|Source|SKILL\.md|profiles\.json/);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [preview.choices[0].code] }));
+  const validated = run(env, "validate", preview.id, "--draft", draft);
+  assert.equal(validated.status, 0, validated.stderr);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  const profiles = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.deepEqual(profiles[0], source);
+  assert.deepEqual(profiles[1], { name: "Combined", members: [{ packId: "matt" }], on: false });
+  assert.equal(fs.existsSync(env.PACKDECK_GEMINI_HOME), false);
+});
+
+test("approved mix resolves same-name skills and keeps partial packs as individual skills", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  assert.equal(run(env, "add", path.join(root, "fixtures", "pstack")).status, 0);
+  assert.equal(run(env, "profile", "create", "Other").status, 0);
+  assert.equal(run(env, "profile", "add", "Other", "--pack", "pstack").status, 0);
+  const staged = run(env, "stage", "mix", "--name", "Combined", "--profile", "Source", "--profile", "Other");
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const choices = preview.choices as { code: string; member: { packId: string; skillName?: string } }[];
+  const code = (pack: string, skill: string) => {
+    const choice = choices.find((item) => item.member.packId === pack && item.member.skillName === skill);
+    assert.ok(choice);
+    return choice.code;
+  };
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [code("matt", "tdd"), code("pstack", "tdd")] }));
+  const conflict = run(env, "validate", preview.id, "--draft", draft);
+  assert.notEqual(conflict.status, 0);
+  assert.match(conflict.stderr, /already holds a skill named tdd/);
+  fs.writeFileSync(draft, JSON.stringify({ selection: [code("matt", "tdd"), code("matt", "tdd"), code("pstack", "blast-radius")] }));
+  assert.equal(run(env, "validate", preview.id, "--draft", draft).status, 0);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.deepEqual(JSON.parse(confirmed.stdout), { name: "Combined", members: [{ packId: "matt", skillName: "tdd" }, { packId: "pstack", skillName: "blast-radius" }], on: false });
+});
+
+test("approved mix rejects a stale preview without changing profiles", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const staged = run(env, "stage", "mix", "--name", "Combined", "--profile", "Source");
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const id = preview.id;
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [preview.choices[0].code] }));
+  const validated = run(env, "validate", id, "--draft", draft);
+  assert.equal(validated.status, 0, validated.stderr);
+  assert.equal(run(env, "profile", "create", "Concurrent").status, 0);
+  const file = path.join(env.PACKDECK_HOME, "profiles.json");
+  const before = fs.readFileSync(file, "utf8");
+  const result = run(env, "confirm", id);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /preview changed/);
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
+test("approved mix cancellation removes its draft without changing profiles", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const file = path.join(env.PACKDECK_HOME, "profiles.json");
+  const before = fs.readFileSync(file, "utf8");
+  const staged = run(env, "stage", "mix", "--name", "Combined", "--profile", "Source");
+  assert.equal(staged.status, 0, staged.stderr);
+  const id = JSON.parse(staged.stdout).id;
+  assert.equal(run(env, "cancel", id).status, 0);
+  assert.notEqual(run(env, "inspect", id).status, 0);
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
+test("approved mix rejects invalid draft without a partial profile", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const staged = run(env, "stage", "mix", "--name", "Combined", "--profile", "Source");
+  assert.equal(staged.status, 0, staged.stderr);
+  const id = JSON.parse(staged.stdout).id;
+  const file = path.join(env.PACKDECK_HOME, "profiles.json");
+  const before = fs.readFileSync(file, "utf8");
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, '{"selection":["not-a-selection"]}');
+  const result = run(env, "validate", id, "--draft", draft);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /invalid selection/);
+  fs.writeFileSync(draft, JSON.stringify({ selection: [], command: "delete files" }));
+  const operation = run(env, "validate", id, "--draft", draft);
+  assert.notEqual(operation.status, 0);
+  assert.match(operation.stderr, /invalid draft/);
+  fs.writeFileSync(draft, " ".repeat(65537));
+  const oversized = run(env, "validate", id, "--draft", draft);
+  assert.notEqual(oversized.status, 0);
+  assert.match(oversized.stderr, /draft is too large/);
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
+test("interrupted profile save leaves its previous state and releases the library", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const file = path.join(env.PACKDECK_HOME, "profiles.json");
+  const before = fs.readFileSync(file, "utf8");
+  const transaction = new URL("../src/transaction.ts", import.meta.url).href;
+  const script = `import fs from 'node:fs'; import {withWriteLock} from ${JSON.stringify(transaction)}; withWriteLock(process.env.PACKDECK_HOME,()=>{process.stdout.write('ready\\n'); fs.readSync(0,Buffer.alloc(1),0,1,null)});`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], { env, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  await new Promise<void>((resolve, reject) => {
+    child.stdout.once("data", () => resolve());
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`writer exited early: ${code}`)));
+  });
+  const stopped = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  child.kill();
+  await stopped;
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+  const result = run(env, "profile", "create", "After interruption");
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test("concurrent profile saves refuse a competing writer without losing either save", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const transaction = new URL("../src/transaction.ts", import.meta.url).href;
+  const store = new URL("../src/store.ts", import.meta.url).href;
+  const script = `import fs from 'node:fs'; import {withWriteLock} from ${JSON.stringify(transaction)}; import {loadProfiles,saveProfiles} from ${JSON.stringify(store)}; withWriteLock(process.env.PACKDECK_HOME,()=>{const profiles=loadProfiles(process.env.PACKDECK_HOME); process.stdout.write('ready\\n'); fs.readSync(0,Buffer.alloc(1),0,1,null); profiles.push({name:'First',members:[],on:false}); saveProfiles(process.env.PACKDECK_HOME,profiles)});`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], { env, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  await new Promise<void>((resolve, reject) => {
+    child.stdout.once("data", () => resolve());
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`writer exited early: ${code}`)));
+  });
+  const rejected = run(env, "profile", "create", "Second");
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /writing this library/);
+  const finished = new Promise<number | null>((resolve) => child.once("exit", resolve));
+  child.stdin.end("x");
+  assert.equal(await finished, 0);
+  assert.equal(run(env, "profile", "create", "Second").status, 0);
+  const profiles = JSON.parse(fs.readFileSync(path.join(env.PACKDECK_HOME, "profiles.json"), "utf8"));
+  assert.deepEqual(profiles.map((profile: { name: string }) => profile.name).sort(), ["First", "Second", "Source"]);
+});
