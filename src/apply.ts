@@ -53,7 +53,7 @@ export function apply(
     for (const profile of profiles) {
       const slug = pluginSlug(profile.name);
       const id = `${slug}@packdeck`;
-      if (!installed.includes(id) && fs.existsSync(codexCache(options.homes.codex, slug))) {
+      if (!installed.includes(id) && hasCodexVersion(options.homes.codex, slug)) {
         throw new PackdeckError(`Codex plugin ${id} is already installed outside this Packdeck library`);
       }
     }
@@ -647,8 +647,16 @@ function tomlArrayHas(text: string, section: string, key: string, item: string):
   return assignment ? assignment[1].includes(JSON.stringify(item)) : false;
 }
 
-function codexCache(home: string, slug: string): string {
-  return path.join(home, "plugins", "cache", "packdeck", slug);
+function hasCodexVersion(home: string, slug: string): boolean {
+  const cache = path.join(home, "plugins", "cache", "packdeck", slug);
+  try {
+    // Codex may leave the profile directory after removing its version directory.
+    return fs.readdirSync(cache, { withFileTypes: true }).some((entry) => entry.isDirectory());
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw error;
+  }
 }
 
 function registerCodex(
@@ -670,7 +678,7 @@ function registerCodex(
     const args = ["plugin", "add", id];
     const result = runner.run("codex", args);
     commands.push({ command: ["codex", ...args].join(" "), ...result });
-    if (result.code === 0 || fs.existsSync(codexCache(codex, slug))) {
+    if (result.code === 0 || hasCodexVersion(codex, slug)) {
       book.codexInstalls ??= [];
       if (!book.codexInstalls.includes(id)) {
         book.codexInstalls.push(id);
@@ -682,18 +690,23 @@ function registerCodex(
 }
 
 function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string]): void {
-  if (!options.registerWithCli || !options.runner || book.path !== path.join(options.homes.codex, "config.toml") || !insideRoot(book.path, options.allowRoots)) {
-    throw new PackdeckError("restore needs plugin commands in the Codex home Packdeck installed into");
+  if (book.path !== path.join(options.homes.codex, "config.toml") || !insideRoot(book.path, options.allowRoots)) {
+    throw new PackdeckError("restore needs the Codex home Packdeck installed into");
   }
   for (const id of book.codexInstalls ?? []) {
-    const header = `[plugins."${id}"]`;
-    const current = readIf(book.path);
-    // Codex's uninstall removes the entire plugin table, not just Packdeck's enabled flag.
-    if (!tableIsEmpty(removeAssignment(current, header, "enabled"), header) || current.includes(`${header.slice(0, -1)}.`)) {
-      throw new PackdeckError(`restore would remove other Codex settings for ${id}`);
+    if (hasCodexVersion(options.homes.codex, id.split("@")[0])) {
+      if (!options.registerWithCli || !options.runner) {
+        throw new PackdeckError("restore needs plugin commands to remove installed Codex plugins");
+      }
+      const header = `[plugins."${id}"]`;
+      const current = readIf(book.path);
+      // Codex's uninstall removes the entire plugin table, not just Packdeck's enabled flag.
+      if (!tableIsEmpty(removeAssignment(current, header, "enabled"), header) || current.includes(`${header.slice(0, -1)}.`)) {
+        throw new PackdeckError(`restore would remove other Codex settings for ${id}`);
+      }
+      const result = options.runner.run("codex", ["plugin", "remove", id]);
+      if (result.code !== 0) throw new PackdeckError(`Codex could not remove ${id}: ${result.stderr || result.stdout}`);
     }
-    const result = options.runner.run("codex", ["plugin", "remove", id]);
-    if (result.code !== 0) throw new PackdeckError(`Codex could not remove ${id}: ${result.stderr || result.stdout}`);
     book.codexInstalls = book.codexInstalls?.filter((item) => item !== id);
     saveState(home, state);
   }

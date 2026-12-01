@@ -51,8 +51,30 @@ test("approved Codex profile switching installs active profiles and restores onl
   engine.off("Daily mix");
   assert.deepEqual(commands, []);
   assert.match(fs.readFileSync(config, "utf8"), /\[plugins\."pd-daily-mix@packdeck"\]\nenabled = false/);
+  const version = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
+  fs.mkdirSync(version, { recursive: true });
+  fs.copyFileSync(path.join(fixtures, "matt", "plugin.json"), path.join(version, "plugin.json"));
   engine.restore();
-  assert.deepEqual(commands, [["plugin", "remove", "pd-daily-mix@packdeck"]]);
+  assert.deepEqual(commands.splice(0), [["plugin", "remove", "pd-daily-mix@packdeck"]]);
+  assert.equal(fs.readFileSync(config, "utf8"), baseline);
+
+  fs.rmSync(version, { recursive: true });
+  engine.on("Daily mix");
+  assert.deepEqual(commands, [["plugin", "add", "pd-daily-mix@packdeck"]]);
+});
+
+test("Codex restore skips uninstall when the recorded plugin version was removed elsewhere", (t) => {
+  const { homes, config, baseline, commands, engine } = withEngine(t);
+  const pack = engine.add(path.join(fixtures, "matt"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", pack.id, "tdd");
+  engine.on("Daily mix");
+  assert.deepEqual(commands.splice(0), [["plugin", "add", "pd-daily-mix@packdeck"]]);
+
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix");
+  fs.mkdirSync(cache, { recursive: true });
+  engine.restore();
+  assert.deepEqual(commands, []);
   assert.equal(fs.readFileSync(config, "utf8"), baseline);
 });
 
