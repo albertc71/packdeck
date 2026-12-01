@@ -250,10 +250,14 @@ function desiredPlugins(
       : undefined;
     desired.set(generated, profile.on && !takeover);
   }
-  // A taken-over plugin follows whether a whole-pack profile of that pack is on, including off.
-  const packIds = new Set(profiles.flatMap((profile) => profile.members.map((member) => member.packId)));
+  // A taken-over plugin follows a whole-pack profile only. A single skill from that pack must not turn the installed plugin off.
+  const wholePackIds = new Set(
+    profiles
+      .filter((profile) => profile.members.length === 1 && profile.members[0].skillName === undefined)
+      .map((profile) => profile.members[0].packId),
+  );
   for (const taken of takeovers) {
-    if (taken.agent !== agent || !packIds.has(taken.packId)) continue;
+    if (taken.agent !== agent || !wholePackIds.has(taken.packId)) continue;
     desired.set(taken.pluginId, wholeOn.has(taken.packId));
   }
   return desired;
@@ -262,7 +266,10 @@ function desiredPlugins(
 export function discoverTakeovers(homes: Homes, packs: PackRecord[]): StateFile["takeovers"] {
   const found: StateFile["takeovers"] = [];
   const add = (agent: AgentId, pluginId: string) => {
-    const pack = packs.find((item) => !item.id.startsWith("installed:") && pluginMatches(item, pluginId));
+    const name = pluginId.split("@")[0];
+    const matches = packs.filter((item) => !item.id.startsWith("installed:") && pluginMatches(item, pluginId));
+    // A pack whose id is the plugin name wins over a repository that merely contains that plugin.
+    const pack = matches.find((item) => item.id === name || item.id.endsWith(`/${name}`)) ?? matches[0];
     if (!pack || found.some((item) => item.agent === agent && item.pluginId === pluginId)) return;
     found.push({ agent, pluginId, packId: pack.id });
   };
