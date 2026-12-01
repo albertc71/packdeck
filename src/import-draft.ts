@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { packDir, skillLinkName } from "./paths.ts";
 import { describePack, loadPacks, PackdeckError } from "./store.ts";
-import { atomicWrite } from "./transaction.ts";
+import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { cleanExpiredDrafts, runningAlive } from "./draft-lifecycle.ts";
 
 interface ImportDraft {
@@ -126,7 +126,8 @@ function describeTree(home: string, id: string, source: string, publicSource: bo
 export async function stageImport(home: string, source: string, started?: (id: string) => void) {
   const match = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/(tree|blob)\/(.+))?\/?$/.exec(source);
   if (!match || match[1] === "." || match[1] === ".." || match[2] === "." || match[2] === "..") throw new PackdeckError("enter a public GitHub repository link");
-  cleanExpiredDrafts(home);
+  fs.mkdirSync(home, { recursive: true });
+  withWriteLock(home, () => cleanExpiredDrafts(home));
   const repository = `${match[1]}/${match[2]}`;
   const remote = `https://github.com/${repository}.git`;
   const id = randomUUID();
