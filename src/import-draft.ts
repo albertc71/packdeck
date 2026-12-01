@@ -207,7 +207,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
     fs.mkdirSync(files);
     await git(["init", "--quiet"], files);
     await git(["-c", "credential.helper=", "-c", "core.hooksPath=", "fetch", "--no-tags", "--depth", "1", remote, ref], files);
-    await git(["-c", "core.hooksPath=", "-c", "core.symlinks=false", "checkout", "--detach", "FETCH_HEAD"], files);
+    await git(["-c", "core.hooksPath=", "-c", "core.symlinks=false", "-c", "core.longpaths=true", "checkout", "--detach", "FETCH_HEAD"], files);
     const commit = (await git(["rev-parse", "HEAD"], files)).trim();
     const tree = await git(["ls-tree", "-r", "-z", "HEAD"], files, 16 * 1024 * 1024);
     const links = tree.split("\0").filter((entry) => entry.startsWith("120000 ")).map((entry) => entry.slice(entry.indexOf("\t") + 1));
