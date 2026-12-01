@@ -5,7 +5,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { insideRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { listSkillFiles } from "./skills.ts";
 import { PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, saveState } from "./store.ts";
-import { assignmentValue, editTomlStringArray, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
+import { assignmentValue, editTomlStringArray, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlStringArrayItemStyle, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, Homes, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
 
 const EFFECTS = [
@@ -528,7 +528,8 @@ function rememberTomlArray(
     remember(state, file, `toml-section:[${section}]`, "absent");
   }
   for (const item of [...add, ...remove]) {
-    remember(state, file, `tarray:${section}.${key}/${item}`, tomlArrayHas(text, section, key, item) ? "present" : "absent");
+    const style = tomlStringArrayItemStyle(text, section, key, item);
+    remember(state, file, `tarray:${section}.${key}/${item}`, style === "basic" ? "present" : style ?? "absent");
   }
   return editTomlStringArray(text, section, key, add, remove);
 }
@@ -578,7 +579,7 @@ function undoEntry(text: string, pointer: string, before: string, wrote?: string
       if (assignmentValue(removed, `[${section}]`, key) === "[]") return removeAssignment(removed, `[${section}]`, key);
       return removed;
     }
-    return editTomlStringArray(text, section, key, [item], []);
+    return editTomlStringArray(text, section, key, [item], [], before === "literal" ? "literal" : "basic");
   }
   if (pointer.startsWith("jarray:")) {
     const body = pointer.slice("jarray:".length);
@@ -618,10 +619,6 @@ function jsonArray(text: string, keyPath: string[], key: string): string[] {
   if (raw === "absent") return [];
   const value = JSON.parse(raw) as unknown;
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
-
-function tomlArrayHas(text: string, section: string, key: string, item: string): boolean {
-  return assignmentValue(text, `[${section}]`, key).includes(JSON.stringify(item));
 }
 
 function hasCodexVersion(home: string, slug: string): boolean {

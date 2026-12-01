@@ -54,7 +54,18 @@ export function tableIsEmpty(text: string, header: string): boolean {
     .some((line) => line.trim() !== "" && !line.trim().startsWith("#"));
 }
 
-export function editTomlStringArray(text: string, section: string, key: string, add: string[], remove: string[]): string {
+type TomlStringStyle = "basic" | "literal";
+
+export function tomlStringArrayItemStyle(text: string, section: string, key: string, item: string): TomlStringStyle | undefined {
+  const raw = assignmentValue(text, `[${section}]`, key);
+  const match = parseStringArray(raw).find(({ value }) => value === item);
+  if (!match) return undefined;
+  return match.spelling.startsWith("'") ? "literal" : "basic";
+}
+
+export function editTomlStringArray(
+  text: string, section: string, key: string, add: string[], remove: string[], addStyle: TomlStringStyle = "basic",
+): string {
   const newline = lineEnding(text);
   const header = `[${section}]`;
   let working = terminate(text, newline);
@@ -66,18 +77,18 @@ export function editTomlStringArray(text: string, section: string, key: string, 
   if (!block) throw new Error(`missing [${section}]`);
   const body = working.slice(block.headerEnd, block.end);
   const assignment = findAssignment(body, key);
-  const removeSet = new Set(remove);
+  const spell = addStyle === "literal" ? quoteToml : JSON.stringify;
   if (!assignment) {
     if (add.length === 0) return working;
-    const inserted = `${key} = ${formatArray(add)}${lineEnding(working.slice(block.start, block.headerEnd))}`;
+    const inserted = `${key} = [${add.map((item) => spell(item)).join(", ")}]${lineEnding(working.slice(block.start, block.headerEnd))}`;
     return working.slice(0, block.headerEnd) + inserted + working.slice(block.headerEnd);
   }
-  const current = parseStringArray(assignment.raw);
-  const next = current.filter((item) => !removeSet.has(item));
-  for (const item of add) {
-    if (!next.includes(item)) next.push(item);
+  const removeSet = new Set(remove);
+  const next = parseStringArray(assignment.raw).filter(({ value }) => !removeSet.has(value));
+  for (const value of add) {
+    if (!next.some((item) => item.value === value)) next.push({ value, spelling: spell(value) });
   }
-  const rendered = `${assignment.indent}${key} = ${formatArray(next)}`;
+  const rendered = `${assignment.indent}${key} = [${next.map(({ spelling }) => spelling).join(", ")}]`;
   return working.slice(0, block.headerEnd + assignment.start) + rendered + working.slice(block.headerEnd + assignment.end);
 }
 
@@ -192,36 +203,26 @@ function findAssignment(body: string, key: string): { start: number; end: number
   return { start, end: valueStart + raw.length, indent: found[2], raw };
 }
 
+// The array boundary and item reader must agree on which brackets and quotes are data.
+const arrayToken = /"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*|\[|\]/g;
+
 function readTomlValue(text: string, start: number): string {
-  if (text[start] === "[") {
+  const rest = text.slice(start);
+  if (rest.startsWith("[")) {
     let depth = 0;
-    let inString = false;
-    for (let index = start; index < text.length; index += 1) {
-      const char = text[index];
-      if (char === '"' && text[index - 1] !== "\\") inString = !inString;
-      if (inString) continue;
-      if (char === "[") depth += 1;
-      if (char === "]") {
-        depth -= 1;
-        if (depth === 0) return text.slice(start, index + 1);
-      }
+    for (const { 0: token, index } of rest.matchAll(arrayToken)) {
+      if (token === "[") depth += 1;
+      if (token === "]" && --depth === 0) return rest.slice(0, index + 1);
     }
     throw new Error("unclosed TOML array");
   }
-  const line = text.slice(start).split("\n")[0];
-  return line.trimEnd();
+  return rest.split("\n")[0].trimEnd();
 }
 
-function parseStringArray(raw: string): string[] {
-  const trimmed = raw.trim();
-  if (trimmed === "[]") return [];
-  const matches = trimmed.matchAll(/"((?:\\.|[^"\\])*)"/g);
-  return [...matches].map((match) => JSON.parse(`"${match[1]}"`) as string);
-}
-
-function formatArray(items: string[]): string {
-  if (items.length === 0) return "[]";
-  return `[${items.map((item) => JSON.stringify(item)).join(", ")}]`;
+function parseStringArray(raw: string): { value: string; spelling: string }[] {
+  return Array.from(raw.matchAll(arrayToken), ([token]) => token)
+    .filter((token) => token.startsWith('"') || token.startsWith("'"))
+    .map((spelling) => ({ value: unquote(spelling), spelling }));
 }
 
 function findSkillConfig(text: string, skillPath: string): TableBlock | null {
