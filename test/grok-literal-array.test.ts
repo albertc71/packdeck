@@ -54,3 +54,27 @@ test("Grok restore returns a previously literal profile plugin after a switch re
   engine.restore();
   assert.equal(read(), original);
 });
+
+test("Grok re-adds a removed plugin in its original literal spelling before restore (SCR-119)", (t) => {
+  const enabled = `enabled = ['workspace "preview"', 'pd-daily-mix']`;
+  const original = `${fixture}\n[plugins]\n${enabled}\n`;
+  const { engine, read } = withGrokConfig(t, original);
+
+  engine.on(profile);
+  engine.off(profile);
+  engine.on(profile);
+  assert.equal(read().split("\n").find((line) => line.startsWith("enabled = ")), enabled);
+
+  engine.restore();
+  assert.equal(read(), original);
+});
+
+for (const delimiter of ['"""', "'''"]) {
+  test(`Grok refuses to rewrite an unsupported ${delimiter} path (SCR-124)`, (t) => {
+    const original = `${fixture}\n[plugins]\npaths = [${delimiter}\n/home/me/plugins\n${delimiter}]\n`;
+    const { engine, read } = withGrokConfig(t, original);
+
+    assert.throws(() => engine.on(profile), /multiline TOML strings in arrays are not supported/);
+    assert.equal(read(), original);
+  });
+}
