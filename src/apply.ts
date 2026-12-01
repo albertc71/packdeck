@@ -72,10 +72,9 @@ export function apply(
       ? [
           ...registerCodex(home, options.homes.codex, state, options.runner, profiles, singleSkillSwitch),
           ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch),
-          ...released.map(({ command, id, enabled }) => {
-            const args = ["plugin", enabled ? "enable" : "disable", id];
-            return { command: [command, ...args].join(" "), ...options.runner!.run(command, args) };
-          }),
+          ...released.map(({ command, id, enabled }) =>
+            runAgentCommand(options.runner!, command, ["plugin", enabled ? "enable" : "disable", id]),
+          ),
         ]
       : [];
   return { clashes: clashes(home, profiles), effects: EFFECTS, commands };
@@ -720,14 +719,28 @@ function registerWithAgents(
   singleSkillSwitch: boolean,
 ): Array<CommandResult & { command: string }> {
   const calls: Array<[string, string[]]> = [["claude", ["plugin", "marketplace", "add", marketplace, "--scope", "user"]]];
+  const report: ApplyReport["commands"] = [];
+  let installed: Map<string, string> | undefined;
+  if (profiles.length) {
+    const list = runAgentCommand(runner, "grok", ["plugin", "list", "--json"]);
+    if (list.code === 0) {
+      // Grok's own install record survives restore and reflects uninstalling a profile outside Packdeck.
+      installed = grokInstalledSources(list.stdout);
+      if (!installed) report.push({ ...list, code: 1, stderr: "Grok did not return a plugin inventory" });
+    } else {
+      report.push(list);
+    }
+  }
   for (const profile of profiles) {
     const name = pluginSlug(profile.name);
     const directory = path.join(marketplace, "plugins", name);
     calls.push(
       ["claude", ["plugin", "install", name, "--marketplace", marketplace, "--scope", "user", "-y"]],
       ["agy", ["plugin", "install", directory]],
-      ["grok", ["plugin", "install", directory, "--trust"]],
     );
+    if (installed && installed.get(path.resolve(directory)) !== name) {
+      calls.push(["grok", ["plugin", "install", directory, "--trust"]]);
+    }
   }
   const commands: Array<[string, AgentId]> = [
     ["claude", "claude"],
@@ -739,7 +752,37 @@ function registerWithAgents(
       calls.push([command, ["plugin", enabled ? "enable" : "disable", id]]);
     }
   }
-  return calls.map(([command, args]) => ({ command: [command, ...args].join(" "), ...runner.run(command, args) }));
+  return [...report, ...calls.map(([command, args]) => runAgentCommand(runner, command, args))];
+}
+
+function grokInstalledSources(stdout: string): Map<string, string> | undefined {
+  try {
+    const plugins: unknown = JSON.parse(stdout);
+    if (!Array.isArray(plugins)) return;
+    const installed = new Map<string, string>();
+    for (const item of plugins as unknown[]) {
+      if (!isRecord(item) || typeof item.name !== "string") return;
+      if (typeof item.source === "string" && path.isAbsolute(item.source)) {
+        installed.set(path.resolve(item.source), item.name);
+      }
+    }
+    return installed;
+  } catch {
+    return;
+  }
+}
+
+function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): ApplyReport["commands"][number] {
+  const result = { command: [agent, ...args].join(" "), ...runner.run(agent, args) };
+  const [resource, action, id] = args;
+  if (agent === "claude" && resource === "plugin" && result.code === 1 && (action === "enable" || action === "disable")) {
+    const message = `Plugin ${JSON.stringify(id)} is already ${action}d`;
+    const detailed = `✘ Failed to ${action} plugin ${JSON.stringify(id)}: ${message}`;
+    const diagnostic = (result.stderr || result.stdout).trim();
+    // Claude exits 1 when the settings write immediately before this command already set the requested state.
+    if (diagnostic === message || diagnostic === detailed) result.code = 0;
+  }
+  return result;
 }
 
 function switchedNames(switches: SkillSwitch[]): { off: string[]; on: string[] } {
