@@ -65,24 +65,82 @@ export function saveState(home: string, state: StateFile): void {
   fs.writeFileSync(path.join(home, "state.json"), JSON.stringify(state, null, 2) + "\n");
 }
 
-export function parseSource(source: string): { id: string; git: string | null; local: string | null; subpath: string | null; branch: string | null } {
+export function parseSource(source: string): {
+  id: string;
+  git: string | null;
+  local: string | null;
+  subpath: string | null;
+  branch: string | null;
+  kind: "tree" | "blob" | null;
+  refpath: string | null;
+} {
   const trimmed = source.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "");
-  const github = trimmed.match(/github\.com[:/]([^/]+)\/([^/]+)(?:\/(?:tree|blob)\/([^/]+)(?:\/(.+))?)?$/);
+  const github = trimmed.match(/github\.com[:/]([^/]+)\/([^/]+)(?:\/(tree|blob)\/(.+))?$/);
   if (github) {
     const repo = github[2].replace(/\.git$/, "");
-    const branch = github[3] ? decodeURIComponent(github[3]) : null;
-    const subpath = github[4] ? decodeURIComponent(github[4]).replace(/\/+$/, "") : null;
+    const kind = github[3] === "blob" ? "blob" : github[3] === "tree" ? "tree" : null;
+    const refpath = github[4] ? decodeURIComponent(github[4]).replace(/\/+$/, "") : null;
+    const naive = refpath?.match(/^([^/]+)(?:\/(.+))?$/);
+    const branch = naive?.[1] ?? null;
+    const subpath = naive?.[2] ?? null;
     const id = subpath ? `${github[1]}/${repo}/${subpath}` : `${github[1]}/${repo}`;
-    return { id, git: `https://github.com/${github[1]}/${repo}.git`, local: null, subpath, branch };
+    return { id, git: `https://github.com/${github[1]}/${repo}.git`, local: null, subpath, branch, kind, refpath };
   }
   if (/^[^/\\]+\/[^/\\]+$/.test(trimmed) && !fs.existsSync(trimmed)) {
-    return { id: trimmed, git: `https://github.com/${trimmed}.git`, local: null, subpath: null, branch: null };
+    return { id: trimmed, git: `https://github.com/${trimmed}.git`, local: null, subpath: null, branch: null, kind: null, refpath: null };
   }
   if (fs.existsSync(source)) {
     const resolved = path.resolve(source);
-    return { id: path.basename(resolved), git: null, local: resolved, subpath: null, branch: null };
+    return { id: path.basename(resolved), git: null, local: resolved, subpath: null, branch: null, kind: null, refpath: null };
   }
   throw new PackdeckError(`cannot add ${source}: not a GitHub pack or a folder`);
+}
+
+function gitEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
+}
+
+function repoIdOf(git: string): string {
+  return git.slice("https://github.com/".length, -".git".length);
+}
+
+function listedRefs(git: string): string[] {
+  let text = "";
+  try {
+    text = execFileSync("git", ["ls-remote", "--heads", "--tags", git], { encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "pipe"] });
+  } catch {
+    throw new PackdeckError(`cannot read branches for ${git}`);
+  }
+  const names: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const ref = line.split("\t")[1];
+    if (!ref || ref.endsWith("^{}")) continue;
+    const name = ref.replace(/^refs\/(?:heads|tags)\//, "");
+    if (name !== ref) names.push(name);
+  }
+  return names;
+}
+
+function resolveRef(git: string, refpath: string): { ref: string; subpath: string | null; commit: boolean } {
+  const names = listedRefs(git);
+  const parts = refpath.split("/").filter(Boolean);
+  for (let length = parts.length; length >= 1; length -= 1) {
+    const ref = parts.slice(0, length).join("/");
+    if (!names.includes(ref)) continue;
+    const rest = parts.slice(length).join("/");
+    return { ref, subpath: rest || null, commit: false };
+  }
+  if (/^[0-9a-f]{7,40}$/i.test(parts[0] ?? "")) {
+    const rest = parts.slice(1).join("/");
+    return { ref: parts[0], subpath: rest || null, commit: true };
+  }
+  throw new PackdeckError(`no branch ${refpath}`);
+}
+
+function skillFolder(subpath: string | null): string | null {
+  if (!subpath) return null;
+  const parent = path.posix.dirname(subpath);
+  return parent === "." ? null : parent;
 }
 
 function insidePack(directory: string, folder: string): string {
@@ -189,47 +247,84 @@ function keepsHeldSkills(home: string, packId: string, names: string[]): void {
   }
 }
 
+function located(source: string): { id: string; git: string | null; subpath: string | null; branch: string | null; commit: boolean } {
+  const parsed = parseSource(source);
+  if (!parsed.git || !parsed.refpath) {
+    return { id: parsed.id, git: parsed.git, subpath: parsed.subpath, branch: parsed.branch, commit: false };
+  }
+  const resolved = resolveRef(parsed.git, parsed.refpath);
+  let subpath = resolved.subpath;
+  if (parsed.kind === "blob" || (subpath && path.posix.basename(subpath).toLowerCase() === "skill.md")) {
+    const name = path.posix.basename(subpath ?? "");
+    if (name.toLowerCase() !== "skill.md") throw new PackdeckError(`${source} is a file, not a skill`);
+    subpath = skillFolder(subpath);
+  }
+  const repoId = repoIdOf(parsed.git);
+  return { id: subpath ? `${repoId}/${subpath}` : repoId, git: parsed.git, subpath, branch: resolved.ref, commit: resolved.commit };
+}
+
+function cloneGit(git: string, directory: string, branch: string | null, commit: boolean): void {
+  const env = gitEnv();
+  if (commit && branch) {
+    execFileSync("git", ["init"], { cwd: directory, env, stdio: "pipe" });
+    execFileSync("git", ["remote", "add", "origin", git], { cwd: directory, env, stdio: "pipe" });
+    execFileSync("git", ["fetch", "--depth", "1", "origin", branch], { cwd: directory, env, stdio: "pipe" });
+    execFileSync("git", ["checkout", "FETCH_HEAD"], { cwd: directory, env, stdio: "pipe" });
+    return;
+  }
+  const args = ["clone", "--depth", "1"];
+  if (branch) args.push("--branch", branch);
+  args.push(git, directory);
+  execFileSync("git", args, { env, stdio: "pipe" });
+}
+
 export function addPack(home: string, source: string, skillFolders: string[] = []): PackRecord {
   ensureHome(home);
   const parsed = parseSource(source);
-  const existing = loadPacks(home).find((pack) => pack.id === parsed.id || pack.source === source);
-  const folders = foldersFor(skillFolders, parsed.subpath);
+  const locatedSource = parsed.git ? located(source) : { id: parsed.id, git: null, subpath: parsed.subpath, branch: parsed.branch, commit: false };
+  const existing = loadPacks(home).find((pack) => pack.id === locatedSource.id || pack.source === source);
+  const folders = foldersFor(skillFolders, locatedSource.subpath);
+  if (existing && locatedSource.git) {
+    const earlier = located(existing.source);
+    if (earlier.git === locatedSource.git && earlier.branch !== locatedSource.branch) {
+      throw new PackdeckError(`${existing.id} is already added`);
+    }
+  }
   if (existing && folders.length === 0) return existing;
   if (existing) {
     const directory = path.join(packDir(home, existing.id), "files");
     const fallback = existing.id.split("/")[0] ?? existing.id;
-    const pack = describePack(directory, existing.id, existing.source, fallback, existing.commit, skillFolders, parsed.subpath);
+    const pack = describePack(directory, existing.id, existing.source, fallback, existing.commit, skillFolders, locatedSource.subpath);
     keepsHeldSkills(home, existing.id, pack.skills.map((skill) => skill.name));
     savePack(home, pack);
     return pack;
   }
-  const directory = path.join(packDir(home, parsed.id), "files");
+  const directory = path.join(packDir(home, locatedSource.id), "files");
   fs.mkdirSync(directory, { recursive: true });
   let commit: string | null = null;
-  if (parsed.git) {
+  if (locatedSource.git) {
     try {
-      const args = ["clone", "--depth", "1"];
-      if (parsed.branch) args.push("--branch", parsed.branch);
-      args.push(parsed.git, directory);
-      execFileSync("git", args, {
-        stdio: "pipe",
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" },
-      });
+      cloneGit(locatedSource.git, directory, locatedSource.branch, locatedSource.commit);
+      const linked = locatedSource.subpath ? path.join(directory, locatedSource.subpath) : directory;
+      if (fs.existsSync(linked) && fs.statSync(linked).isFile()) {
+        throw new PackdeckError(`${source} is a file, not a skill`);
+      }
     } catch (error) {
-      fs.rmSync(path.join(packDir(home, parsed.id)), { recursive: true, force: true });
-      throw error;
+      fs.rmSync(path.join(packDir(home, locatedSource.id)), { recursive: true, force: true });
+      if (error instanceof PackdeckError) throw error;
+      throw new PackdeckError(`cannot add ${source}`);
     }
     commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: directory, encoding: "utf8" }).trim();
   } else if (parsed.local) {
     fs.cpSync(parsed.local, directory, { recursive: true });
   }
-  const fallback = parsed.id.split("/")[0] ?? parsed.id;
+  const fallback = locatedSource.id.split("/")[0] ?? locatedSource.id;
   try {
-    const pack = describePack(directory, parsed.id, source, fallback, commit, skillFolders, parsed.subpath);
+    const pack = describePack(directory, locatedSource.id, source, fallback, commit, skillFolders, locatedSource.subpath);
     savePack(home, pack);
     return pack;
   } catch (error) {
-    fs.rmSync(path.join(packDir(home, parsed.id)), { recursive: true, force: true });
+    fs.rmSync(path.join(packDir(home, locatedSource.id)), { recursive: true, force: true });
     throw error;
   }
 }
