@@ -5,7 +5,7 @@ import { pluginSlug, skillLinkName } from "./paths.ts";
 import { listSkillFiles } from "./skills.ts";
 import { assertUniqueNames, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
-import { cleanExpiredDrafts } from "./draft-lifecycle.ts";
+import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
 import type { ProfileMember } from "./types.ts";
 
 interface MixDraft {
@@ -80,7 +80,7 @@ export function stageMix(home: string, name: string, sources: string[]) {
     }
   }
   if (choices.length > 500) throw new PackdeckError("too many mix choices");
-  const draft: MixDraft = { kind: "mix", id: randomUUID(), name, expires: Date.now() + 24 * 60 * 60 * 1000, revision: revision(home, choices), choices, selection: null };
+  const draft: MixDraft = { kind: "mix", id: randomUUID(), name, expires: Date.now() + DRAFT_LIFETIME_MS, revision: revision(home, choices), choices, selection: null };
   save(home, draft);
   return draft;
 }

@@ -40,8 +40,8 @@ export function openEngine(options: EngineOptions) {
     stageImport(source: string, started?: (id: string) => void) {
       return stageImport(options.home, source, started);
     },
-    stageFolder(source: string) {
-      return stageFolder(options.home, source);
+    stageFolder(source: string, started?: (id: string) => void) {
+      return stageFolder(options.home, source, started);
     },
     inspectDraft(id: string) {
       return isImport(options.home, id) ? inspectImport(options.home, id) : inspectMix(options.home, id);

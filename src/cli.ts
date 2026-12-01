@@ -15,7 +15,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "stage" && rest[0] === "folder") {
-    emit(engine.stageFolder(required(rest[1], "folder import needs a folder")));
+    emit(engine.stageFolder(required(rest[1], "folder import needs a folder"), (id) => console.error(`draft ${id} is running`)));
     return;
   }
   if (command === "stage" && rest[0] === "mix") {
