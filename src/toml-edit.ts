@@ -30,6 +30,14 @@ export function removeAssignment(text: string, header: string, key: string): str
   return text.slice(0, block.headerEnd) + body.slice(0, assignment.start) + body.slice(end) + text.slice(block.end);
 }
 
+export function tableExists(text: string, header: string): boolean {
+  return findTable(text, header) !== null;
+}
+
+export function* tomlTableHeaders(text: string): IterableIterator<string> {
+  for (const { header } of tableBlocks(text)) yield header;
+}
+
 export function assignmentValue(text: string, header: string, key: string): string {
   const block = findTable(text, header);
   if (!block) return "absent";
@@ -117,22 +125,59 @@ function upsertAssignment(body: string, key: string, value: string, newline: str
   return body.slice(0, assignment.start) + `${assignment.indent}${key} = ${value}` + body.slice(assignment.end);
 }
 
-function findTable(text: string, header: string): { start: number; headerEnd: number; end: number } | null {
-  const lines = text.split("\n");
-  let offset = 0;
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
-    if (line.trim() === header) {
-      const start = offset;
-      const headerEnd = offset + line.length + 1;
-      let end = headerEnd;
-      for (let next = index + 1; next < lines.length; next += 1) {
-        if (/^\s*\[/.test(lines[next])) break;
-        end += lines[next].length + 1;
-      }
-      return { start, headerEnd, end };
+const headerKey = /(?:[A-Za-z0-9_-]+|"(?:\\.|[^"\\])*"|'[^']*')/g;
+const headerPath = String.raw`[ \t]*${headerKey.source}(?:[ \t]*\.[ \t]*${headerKey.source})*[ \t]*`;
+const headerLine = new RegExp(String.raw`^[ \t]*(?:\[\[(${headerPath})\]\]|\[(${headerPath})\])[ \t]*(?:#[^\r]*)?\r?$`);
+
+function normalizedHeader(line: string): string | null {
+  const match = headerLine.exec(line);
+  if (!match) return null;
+  const keys = Array.from((match[1] ?? match[2]).matchAll(headerKey), ([key]) => key).join(".");
+  return match[1] ? `[[${keys}]]` : `[${keys}]`;
+}
+
+const multilineEnd = { '"""': /\\.|"{3,5}/, "'''": /'{3,5}/ };
+const lineQuoteToken = /#|"""|'''|"(?:\\.|[^"\\])*"|'[^']*'/;
+type MultilineQuote = keyof typeof multilineEnd | null;
+
+function multilineQuoteAfter(line: string, quote: MultilineQuote): MultilineQuote {
+  while (line.length > 0) {
+    const token = (quote ? multilineEnd[quote] : lineQuoteToken).exec(line);
+    if (!token || token[0] === "#") break;
+    line = line.slice(token.index + token[0].length);
+    if (quote) {
+      if (!token[0].startsWith("\\")) quote = null;
+    } else if (token[0] === '"""' || token[0] === "'''") {
+      quote = token[0];
     }
-    offset += line.length + 1;
+  }
+  return quote;
+}
+
+type TableBlock = { header: string; start: number; headerEnd: number; end: number };
+
+function* tableBlocks(text: string): IterableIterator<TableBlock> {
+  let block: Omit<TableBlock, "end"> | undefined;
+  let quote: MultilineQuote = null;
+  let start = 0;
+  for (const line of text.split("\n")) {
+    const headerEnd = Math.min(start + line.length + 1, text.length);
+    // Multiline settings such as Codex instructions can contain examples of these same headers.
+    const header = quote === null ? normalizedHeader(line) : null;
+    if (header !== null) {
+      if (block) yield { ...block, end: start };
+      block = { header, start, headerEnd };
+    } else {
+      quote = multilineQuoteAfter(line, quote);
+    }
+    start = headerEnd;
+  }
+  if (block) yield { ...block, end: text.length };
+}
+
+function findTable(text: string, header: string): TableBlock | null {
+  for (const block of tableBlocks(text)) {
+    if (block.header === header) return block;
   }
   return null;
 }
@@ -179,22 +224,11 @@ function formatArray(items: string[]): string {
   return `[${items.map((item) => JSON.stringify(item)).join(", ")}]`;
 }
 
-function findSkillConfig(text: string, skillPath: string): { start: number; headerEnd: number; end: number } | null {
-  const lines = text.split("\n");
-  let offset = 0;
-  for (let index = 0; index < lines.length; index += 1) {
-    if (lines[index].trim() === "[[skills.config]]") {
-      const start = offset;
-      const headerEnd = offset + lines[index].length + 1;
-      let end = headerEnd;
-      for (let next = index + 1; next < lines.length; next += 1) {
-        if (/^\s*\[/.test(lines[next])) break;
-        end += lines[next].length + 1;
-      }
-      const assignment = findAssignment(text.slice(headerEnd, end), "path");
-      if (assignment && pathsEqual(unquote(assignment.raw), skillPath)) return { start, headerEnd, end };
-    }
-    offset += lines[index].length + 1;
+function findSkillConfig(text: string, skillPath: string): TableBlock | null {
+  for (const block of tableBlocks(text)) {
+    if (block.header !== "[[skills.config]]") continue;
+    const assignment = findAssignment(text.slice(block.headerEnd, block.end), "path");
+    if (assignment && pathsEqual(unquote(assignment.raw), skillPath)) return block;
   }
   return null;
 }

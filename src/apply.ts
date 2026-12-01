@@ -5,7 +5,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { insideRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { listSkillFiles } from "./skills.ts";
 import { PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, saveState } from "./store.ts";
-import { assignmentValue, editTomlStringArray, removeAssignment, skillsConfigValue, tableIsEmpty, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
+import { assignmentValue, editTomlStringArray, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, Homes, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
 
 const EFFECTS = [
@@ -362,7 +362,10 @@ export function discoverTakeovers(homes: Homes, packs: PackRecord[]): StateFile[
     const parsed = JSON.parse(installed) as { plugins?: Record<string, unknown> };
     for (const id of Object.keys(parsed.plugins ?? {})) add("claude", id);
   }
-  for (const match of readIf(path.join(homes.codex, "config.toml")).matchAll(/^\[plugins\."([^"]+)"\]/gm)) add("codex", match[1]);
+  for (const header of tomlTableHeaders(readIf(path.join(homes.codex, "config.toml")))) {
+    const match = /^\[plugins\."([^"]+)"\]$/.exec(header);
+    if (match) add("codex", match[1]);
+  }
   const gemini = readIf(path.join(homes.gemini, "config.json"));
   if (gemini.trim()) {
     const parsed = JSON.parse(gemini) as { plugins?: Record<string, unknown> };
@@ -504,7 +507,7 @@ function rememberTomlTable(
   header: string,
   assignments: Record<string, string>,
 ): string {
-  const present = text.split("\n").some((line) => line.trim() === header);
+  const present = tableExists(text, header);
   remember(state, file, `toml-present:${header}`, present ? "present" : "absent");
   for (const key of Object.keys(assignments)) {
     remember(state, file, `toml-key:${header}/${key}`, present ? assignmentValue(text, header, key) : "absent");
@@ -521,7 +524,7 @@ function rememberTomlArray(
   add: string[],
   remove: string[],
 ): string {
-  if (!new RegExp(`^\\[${section}\\]\\s*$`, "m").test(text)) {
+  if (!tableExists(text, `[${section}]`)) {
     remember(state, file, `toml-section:[${section}]`, "absent");
   }
   for (const item of [...add, ...remove]) {
