@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { apply, clashes, restore } from "./apply.ts";
-import { homesFromEnv } from "./paths.ts";
+import { homesFromEnv, pluginSlug } from "./paths.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
   PackdeckError,
@@ -39,6 +39,8 @@ export function openEngine(options: EngineOptions) {
     createProfile(name: string): Profile {
       const profiles = loadProfiles(options.home);
       if (profiles.some((profile) => profile.name === name)) throw new PackdeckError(`${name} already exists`);
+      const taken = profiles.find((profile) => pluginSlug(profile.name) === pluginSlug(name));
+      if (taken) throw new PackdeckError(`${name} uses the same plugin as ${taken.name}`);
       const profile = { name, members: [], on: false };
       profiles.push(profile);
       saveProfiles(options.home, profiles);
@@ -50,6 +52,7 @@ export function openEngine(options: EngineOptions) {
       if (!profile) throw new PackdeckError(`no profile ${name}`);
       profile.members.push({ packId, skillName });
       assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
+      if (profile.on) apply(options.home, options, { profiles });
       saveProfiles(options.home, profiles);
       return profile;
     },
@@ -59,16 +62,20 @@ export function openEngine(options: EngineOptions) {
     off(name: string): ApplyReport {
       return setProfile(options, name, false);
     },
-    skillSwitch(name: string, enabled: boolean): ApplyReport {
-      const skills = loadPacks(options.home).flatMap((pack) => pack.skills).filter((skill) => skill.name === name);
-      if (skills.length === 0) throw new PackdeckError(`no skill ${name}`);
-      if (new Set(skills.map((skill) => skill.directory)).size > 1 && new Set(skills.map((skill) => fileHash(skill))).size > 1) {
-        throw new PackdeckError(`${name} names more than one skill; say the pack and the skill`);
+    skillSwitch(name: string, enabled: boolean, packId?: string): ApplyReport {
+      const skills = loadPacks(options.home)
+        .flatMap((pack) => pack.skills)
+        .filter((skill) => skill.name === name && (!packId || skill.packId === packId));
+      if (skills.length === 0) throw new PackdeckError(packId ? `no skill ${name} in ${packId}` : `no skill ${name}`);
+      if (!packId && new Set(skills.map((skill) => skill.directory)).size > 1 && new Set(skills.map((skill) => fileHash(skill))).size > 1) {
+        throw new PackdeckError(`${name} names more than one skill; pass --pack`);
       }
-      const switches = loadSwitches(options.home).filter((item) => item.name !== name);
-      switches.push({ name, packId: skills[0].packId, enabled });
+      const chosen = new Set(skills.map((skill) => skill.packId));
+      const switches = loadSwitches(options.home).filter((item) => item.name !== name || !chosen.has(item.packId));
+      for (const id of chosen) switches.push({ name, packId: id, enabled });
+      const report = apply(options.home, options, { switches });
       saveSwitches(options.home, switches);
-      return apply(options.home, options);
+      return report;
     },
     read(packId: string, skillName: string, file?: string): { files: string[]; text?: string } {
       const skill = findSkill(options.home, packId, skillName);
@@ -127,8 +134,9 @@ function setProfile(options: EngineOptions, name: string, on: boolean): ApplyRep
   const profile = profiles.find((item) => item.name === name);
   if (!profile) throw new PackdeckError(`no profile ${name}`);
   profile.on = on;
+  const report = apply(options.home, options, { profiles });
   saveProfiles(options.home, profiles);
-  return apply(options.home, options);
+  return report;
 }
 
 function findSkill(home: string, packId: string, skillName: string): SkillRecord {

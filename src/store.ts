@@ -91,7 +91,15 @@ export function addPack(home: string, source: string): PackRecord {
   fs.mkdirSync(directory, { recursive: true });
   let commit: string | null = null;
   if (parsed.git) {
-    execFileSync("git", ["clone", "--depth", "1", parsed.git, directory], { stdio: "pipe" });
+    try {
+      execFileSync("git", ["clone", "--depth", "1", parsed.git, directory], {
+        stdio: "pipe",
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" },
+      });
+    } catch (error) {
+      fs.rmSync(path.join(packDir(home, parsed.id)), { recursive: true, force: true });
+      throw error;
+    }
     commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: directory, encoding: "utf8" }).trim();
   } else if (parsed.local) {
     fs.cpSync(parsed.local, directory, { recursive: true });
@@ -104,7 +112,6 @@ export function addPack(home: string, source: string): PackRecord {
     source,
     author,
     commit,
-    fetches: 1,
     skills,
     installedPluginNames: pluginNames,
   };
@@ -117,7 +124,7 @@ export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
   const found: SkillRecord[] = [];
   for (const root of homes.skillRoots) {
     const packId = `installed:${root.id}`;
-    const skills = discoverSkills(root.path, packId, "already on this computer");
+    const skills = discoverSkills(root.path, packId, "already on this computer", true);
     found.push(...skills);
     if (skills.length === 0) continue;
     const pack: PackRecord = {
@@ -125,7 +132,6 @@ export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
       source: root.path,
       author: "already on this computer",
       commit: null,
-      fetches: 0,
       skills,
       installedPluginNames: [],
     };

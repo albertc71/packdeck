@@ -28,6 +28,36 @@ export function upsertTable(text: string, header: string, assignments: Record<st
   return normalized.slice(0, block.headerEnd) + body + normalized.slice(block.end);
 }
 
+export function removeAssignment(text: string, header: string, key: string): string {
+  const normalized = text.endsWith("\n") || text === "" ? text : text + "\n";
+  const block = findTable(normalized, header);
+  if (!block) return normalized;
+  const body = normalized.slice(block.headerEnd, block.end);
+  const assignment = findAssignment(body, key);
+  if (!assignment) return normalized;
+  let end = assignment.end;
+  if (body[end] === "\n") end += 1;
+  return normalized.slice(0, block.headerEnd) + body.slice(0, assignment.start) + body.slice(end) + normalized.slice(block.end);
+}
+
+export function assignmentValue(text: string, header: string, key: string): string {
+  const normalized = text.endsWith("\n") || text === "" ? text : text + "\n";
+  const block = findTable(normalized, header);
+  if (!block) return "absent";
+  const assignment = findAssignment(normalized.slice(block.headerEnd, block.end), key);
+  return assignment ? assignment.raw.trim() : "absent";
+}
+
+export function tableIsEmpty(text: string, header: string): boolean {
+  const normalized = text.endsWith("\n") || text === "" ? text : text + "\n";
+  const block = findTable(normalized, header);
+  if (!block) return true;
+  return !normalized
+    .slice(block.headerEnd, block.end)
+    .split("\n")
+    .some((line) => line.trim() !== "" && !line.trim().startsWith("#"));
+}
+
 export function editTomlStringArray(text: string, section: string, key: string, add: string[], remove: string[]): string {
   const normalized = text.endsWith("\n") || text === "" ? text : text + "\n";
   const header = `[${section}]`;

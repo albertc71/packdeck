@@ -5,10 +5,10 @@ import type { SkillRecord } from "./types.ts";
 
 const SKIP = new Set([".git", "node_modules"]);
 
-export function discoverSkills(root: string, packId: string, author: string): SkillRecord[] {
+export function discoverSkills(root: string, packId: string, author: string, followLinks = false): SkillRecord[] {
   const skills: SkillRecord[] = [];
   if (!fs.existsSync(root)) return skills;
-  for (const file of walk(root)) {
+  for (const file of walk(root, followLinks)) {
     if (path.basename(file) !== "SKILL.md") continue;
     const directory = path.dirname(file);
     const text = fs.readFileSync(file, "utf8");
@@ -56,7 +56,7 @@ export function fingerprint(roots: string[]): { hash: string; files: number } {
   const lines: string[] = [];
   for (const root of roots) {
     if (!fs.existsSync(root)) continue;
-    for (const file of walk(root)) {
+    for (const file of walk(root, true)) {
       const hash = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
       lines.push(`${hash}  ${path.relative(root, file).replaceAll("\\", "/")}`);
     }
@@ -77,14 +77,39 @@ export function frontmatter(text: string, key: string): string | null {
   return match ? match[1].trim().replace(/^["']|["']$/g, "") : null;
 }
 
-function walk(root: string): string[] {
+function walk(root: string, followLinks = false): string[] {
   const files: string[] = [];
+  const visited = new Set<string>();
   const visit = (directory: string) => {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    let real = directory;
+    try {
+      real = fs.realpathSync(directory);
+    } catch {
+      return;
+    }
+    if (visited.has(real)) return;
+    visited.add(real);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(directory, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
       if (SKIP.has(entry.name)) continue;
       const full = path.join(directory, entry.name);
       if (entry.isDirectory()) visit(full);
       else if (entry.isFile()) files.push(full);
+      else if (followLinks && entry.isSymbolicLink()) {
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(full);
+        } catch {
+          continue;
+        }
+        if (stat.isDirectory()) visit(full);
+        else if (stat.isFile()) files.push(full);
+      }
     }
   };
   visit(root);

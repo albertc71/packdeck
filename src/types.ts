@@ -10,7 +10,6 @@ export interface PackRecord {
   source: string;
   author: string;
   commit: string | null;
-  fetches: number;
   skills: SkillRecord[];
   installedPluginNames: string[];
 }
@@ -35,6 +34,7 @@ export interface SkillSwitch {
 export interface JournalEntry {
   pointer: string;
   before: string;
+  wrote?: string;
 }
 
 export interface FileJournal {

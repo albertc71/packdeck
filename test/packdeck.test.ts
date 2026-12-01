@@ -68,8 +68,7 @@ test("add lists each skill with its author and does not copy the pack again", ()
   );
   const librarySkill = path.join(homes.packdeck, "library", "matt", "files", "skills", "tdd", "SKILL.md");
   fs.writeFileSync(librarySkill, "SENTINEL\n");
-  const second = engine.add(path.join(fixtures, "matt"));
-  assert.equal(second.fetches, 1);
+  engine.add(path.join(fixtures, "matt"));
   assert.equal(fs.readFileSync(librarySkill, "utf8"), "SENTINEL\n");
 });
 
@@ -142,8 +141,9 @@ test("two on profiles write both plugins and leave an off profile and unmanaged 
   assert.match(calls.join("\n"), /grok plugin enable pd-daily-mix/);
 });
 
-test("a whole-pack profile switches the existing plugin on", () => {
-  const { engine, homes } = engineFor();
+test("a whole-pack profile switches the existing plugin on and off", () => {
+  const calls: string[] = [];
+  const { engine, homes } = engineFor({ calls });
   engine.add(path.join(fixtures, "pstack"));
   engine.createProfile("Lauren Tan");
   engine.addToProfile("Lauren Tan", "pstack");
@@ -155,27 +155,40 @@ test("a whole-pack profile switches the existing plugin on", () => {
   assert.equal(claude.enabledPlugins["pd-lauren-tan@packdeck"], false);
   const codex = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
   assert.match(codex, /\[plugins\."pstack@pstack-claude"\]\nenabled = true/);
+  const joined = calls.join("\n");
+  assert.match(joined, /claude plugin enable pstack@cursor-plugins/);
+  assert.match(joined, /claude plugin disable pd-lauren-tan@packdeck/);
+  assert.equal(joined.includes("claude plugin enable pd-lauren-tan@packdeck"), false);
+  engine.off("Lauren Tan");
+  const off = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as {
+    enabledPlugins: Record<string, boolean>;
+  };
+  assert.equal(off.enabledPlugins["pstack@cursor-plugins"], false);
+  assert.equal(engine.status().profiles.find((profile) => profile.name === "Lauren Tan")?.on, false);
 });
 
 test("turning one profile off leaves the other on and does not fetch the pack again", () => {
   const { engine, homes } = engineFor();
-  const added = engine.add(path.join(fixtures, "matt"));
+  engine.add(path.join(fixtures, "matt"));
   engine.createProfile("Matt Pocock");
   engine.addToProfile("Matt Pocock", "matt");
   engine.createProfile("Daily mix");
   engine.addToProfile("Daily mix", "matt", "grill-with-docs");
   engine.on("Matt Pocock");
   engine.on("Daily mix");
+  const librarySkill = path.join(homes.packdeck, "library", "matt", "files", "skills", "tdd", "SKILL.md");
+  const before = fs.readFileSync(librarySkill, "utf8");
   engine.off("Matt Pocock");
   const claude = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as {
     enabledPlugins: Record<string, boolean>;
   };
   assert.equal(claude.enabledPlugins["pd-matt-pocock@packdeck"], false);
   assert.equal(claude.enabledPlugins["pd-daily-mix@packdeck"], true);
-  assert.equal(fs.existsSync(path.join(homes.packdeck, "library", "matt", "files")), true);
+  assert.equal(fs.readFileSync(librarySkill, "utf8"), before);
   engine.on("Matt Pocock");
-  assert.equal(added.fetches, 1);
-  assert.equal(engine.list().packs.find((pack) => pack.id === "matt")?.fetches, 1);
+  assert.equal(fs.readFileSync(librarySkill, "utf8"), before);
+  const linked = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-matt-pocock", "skills", "tdd", "SKILL.md");
+  assert.equal(fs.readFileSync(linked, "utf8"), before);
 });
 
 test("an existing skill can be switched off without changing its files", () => {
@@ -241,10 +254,11 @@ test("a settings file changed before the write is left untouched", () => {
   engine.add(path.join(fixtures, "matt"));
   engine.createProfile("Matt Pocock");
   engine.addToProfile("Matt Pocock", "matt");
-  assert.throws(() => engine.on("Matt Pocock"), /nothing written/);
+  assert.throws(() => engine.on("Matt Pocock"), /settings.json was not written/);
   const text = fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8");
   assert.equal(text.includes("pd-matt-pocock"), false);
   assert.equal(text.includes('"theme": "dark"'), true);
+  assert.equal(engine.status().profiles.find((profile) => profile.name === "Matt Pocock")?.on, false);
 });
 
 test("same-name skills in two on profiles are flagged", () => {
@@ -295,4 +309,100 @@ test("the command line add prints the author", () => {
   const parsed = JSON.parse(output) as { author: string; skills: { name: string }[] };
   assert.equal(parsed.author, "Robert C. Martin");
   assert.deepEqual(parsed.skills.map((skill) => skill.name), ["ub-mode"]);
+});
+
+test("Claude settings use a directory marketplace and do not rewrite the plugin registry", () => {
+  const { engine, homes } = engineFor();
+  engine.add(path.join(fixtures, "ub"));
+  engine.createProfile("Uncle Bob");
+  engine.addToProfile("Uncle Bob", "ub");
+  engine.on("Uncle Bob");
+  const settings = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as {
+    extraKnownMarketplaces: { packdeck: { source: { source: string; path: string } } };
+  };
+  assert.equal(settings.extraKnownMarketplaces.packdeck.source.source, "directory");
+  assert.equal(fs.existsSync(path.join(homes.claude, "plugins", "installed_plugins.json")), false);
+  assert.equal(fs.existsSync(path.join(homes.claude, "plugins", "known_marketplaces.json")), false);
+  const backups = fs.readdirSync(path.join(homes.packdeck, "backups")).filter((name) => name.startsWith("config.toml."));
+  assert.equal(backups.length, 2);
+  assert.notEqual(backups[0], backups[1]);
+});
+
+test("restore keeps a later entry in a section Packdeck created and a plugin note that was already there", () => {
+  const { engine, homes } = engineFor();
+  const codexPath = path.join(homes.codex, "config.toml");
+  fs.writeFileSync(codexPath, "# keep this comment\nmodel = \"kept\"\n\n[plugins.\"pstack@pstack-claude\"]\nnote = \"kept\"\n");
+  engine.add(path.join(fixtures, "pstack"));
+  engine.createProfile("Lauren Tan");
+  engine.addToProfile("Lauren Tan", "pstack");
+  engine.on("Lauren Tan");
+  const settingsPath = path.join(homes.claude, "settings.json");
+  const settings = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
+    extraKnownMarketplaces: Record<string, unknown>;
+  };
+  settings.extraKnownMarketplaces.kept = { source: { source: "github", repo: "kept/kept" } };
+  fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n");
+  fs.writeFileSync(codexPath, fs.readFileSync(codexPath, "utf8").replace('note = "kept"\n', 'note = "kept"\nowner = "user"\n'));
+  engine.restore();
+  const restored = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
+    extraKnownMarketplaces?: Record<string, unknown>;
+    theme: string;
+  };
+  assert.equal(restored.theme, "dark");
+  assert.equal(restored.extraKnownMarketplaces?.packdeck, undefined);
+  assert.deepEqual(restored.extraKnownMarketplaces?.kept, { source: { source: "github", repo: "kept/kept" } });
+  const codex = fs.readFileSync(codexPath, "utf8");
+  assert.match(codex, /note = "kept"/);
+  assert.match(codex, /owner = "user"/);
+  assert.equal(codex.includes("[marketplaces.packdeck]"), false);
+});
+
+test("scan and fingerprint follow a linked skill folder", () => {
+  const { engine, homes, root } = engineFor();
+  const real = path.join(root, "real-notes");
+  fs.mkdirSync(path.join(homes.skillRoots[0].path), { recursive: true });
+  fs.mkdirSync(real, { recursive: true });
+  fs.writeFileSync(path.join(real, "SKILL.md"), "---\nname: linked-notes\ndescription: A linked skill.\n---\n\nkeep\n");
+  fs.symlinkSync(real, path.join(homes.skillRoots[0].path, "linked-notes"), "junction");
+  assert.equal(engine.scan().some((skill) => skill.name === "linked-notes"), true);
+  assert.equal(engine.fingerprint().files, 1);
+});
+
+test("skill off can name the pack, and identical copies each get a Codex entry", () => {
+  const { engine, homes } = engineFor();
+  engine.add(path.join(fixtures, "matt"));
+  engine.add(path.join(fixtures, "pstack"));
+  assert.throws(() => engine.skillSwitch("tdd", false), /--pack/);
+  engine.skillSwitch("tdd", false, "pstack");
+  const codex = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
+  assert.match(codex, /library\\pstack\\files\\skills\\tdd\\SKILL.md|library\/pstack\/files\/skills\/tdd\/SKILL.md/);
+  assert.equal(codex.includes("library\\matt\\") || codex.includes("library/matt/"), false);
+  const same = "---\nname: notes\ndescription: same\n---\n\nkeep\n";
+  for (const root of [homes.skillRoots[0], homes.skillRoots[1]]) {
+    fs.mkdirSync(path.join(root.path, "notes"), { recursive: true });
+    fs.writeFileSync(path.join(root.path, "notes", "SKILL.md"), same);
+  }
+  engine.scan();
+  engine.skillSwitch("notes", false);
+  const after = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
+  assert.match(after, /skills\\notes\\SKILL.md|skills\/notes\/SKILL.md/);
+  assert.equal(after.split("[[skills.config]]").length - 1, 3);
+});
+
+test("two profile names that share a plugin slug are refused", () => {
+  const { engine } = engineFor();
+  engine.createProfile("Daily mix");
+  assert.throws(() => engine.createProfile("daily-mix"), /same plugin as Daily mix/);
+});
+
+test("adding a skill to a profile that is on writes that skill into the plugin", () => {
+  const { engine, homes } = engineFor();
+  engine.add(path.join(fixtures, "matt"));
+  engine.add(path.join(fixtures, "ponytail"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", "matt", "tdd");
+  engine.on("Daily mix");
+  engine.addToProfile("Daily mix", "ponytail", "ponytail");
+  const linked = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily-mix", "skills", "ponytail", "SKILL.md");
+  assert.equal(fs.readFileSync(linked, "utf8").includes("Keep the change small"), true);
 });
