@@ -1,0 +1,112 @@
+#!/usr/bin/env node
+import { PackdeckError } from "./store.ts";
+import { engineFromEnv } from "./engine.ts";
+
+const args = process.argv.slice(2).filter((arg) => arg !== "--json");
+const asJson = process.argv.includes("--json");
+
+function main(): void {
+  const engine = engineFromEnv();
+  const [command, ...rest] = args;
+  if (command === "add") {
+    const pack = engine.add(required(rest[0], "add needs a GitHub link or a folder"));
+    emit({ id: pack.id, author: pack.author, fetches: pack.fetches, skills: pack.skills.map(brief) });
+    return;
+  }
+  if (command === "list") {
+    emit(engine.list().skills.map(brief));
+    return;
+  }
+  if (command === "scan") {
+    emit(engine.scan().map(brief));
+    return;
+  }
+  if (command === "profile" && rest[0] === "create") {
+    emit(engine.createProfile(required(rest[1], "profile create needs a name")));
+    return;
+  }
+  if (command === "profile" && rest[0] === "add") {
+    const name = required(rest[1], "profile add needs a profile name");
+    const pack = flag(rest, "--pack");
+    const skill = flag(rest, "--skill");
+    if (!pack) throw new PackdeckError("profile add needs --pack");
+    emit(engine.addToProfile(name, pack, skill));
+    return;
+  }
+  if (command === "on" || command === "off") {
+    const report = command === "on"
+      ? engine.on(required(rest[0], "on needs a profile name"))
+      : engine.off(required(rest[0], "off needs a profile name"));
+    emit(report);
+    for (const line of report.effects) console.error(line);
+    for (const clash of report.clashes) console.error(`same name ${clash.name} is in ${clash.profiles.join(" and ")}`);
+    for (const command of report.commands.filter((item) => item.code !== 0)) {
+      console.error(`${command.command} failed: ${command.stderr || command.stdout}`);
+    }
+    return;
+  }
+  if (command === "skill") {
+    const which = rest[0];
+    if (which !== "on" && which !== "off") throw new PackdeckError("skill needs on or off");
+    const report = engine.skillSwitch(required(rest[1], "skill needs a name"), which === "on");
+    emit(report);
+    for (const command of report.commands.filter((item) => item.code !== 0)) {
+      console.error(`${command.command} failed: ${command.stderr || command.stdout}`);
+    }
+    return;
+  }
+  if (command === "read") {
+    const pack = flag(rest, "--pack") ?? rest[0]?.split(":")[0];
+    const skill = flag(rest, "--skill") ?? rest[0]?.split(":")[1];
+    const file = flag(rest, "--file");
+    if (!pack || !skill) throw new PackdeckError("read needs a pack and a skill");
+    const result = engine.read(pack, skill, file);
+    if (file && result.text !== undefined) {
+      process.stdout.write(result.text);
+      return;
+    }
+    emit(result.files);
+    return;
+  }
+  if (command === "status") {
+    emit(engine.status());
+    return;
+  }
+  if (command === "fingerprint") {
+    emit(engine.fingerprint());
+    return;
+  }
+  if (command === "restore") {
+    engine.restore();
+    emit({ restored: true });
+    return;
+  }
+  throw new PackdeckError("commands: add, list, scan, profile create, profile add, on, off, skill on, skill off, read, status, fingerprint, restore");
+}
+
+function brief(skill: { name: string; author: string; packId: string }): { name: string; author: string; packId: string } {
+  return { name: skill.name, author: skill.author, packId: skill.packId };
+}
+
+function required(value: string | undefined, message: string): string {
+  if (!value) throw new PackdeckError(message);
+  return value;
+}
+
+function flag(argv: string[], name: string): string | undefined {
+  const index = argv.indexOf(name);
+  return index >= 0 ? argv[index + 1] : undefined;
+}
+
+function emit(value: unknown): void {
+  if (asJson) console.log(JSON.stringify(value, null, 2));
+  else console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
+}
+
+try {
+  main();
+} catch (error) {
+  const message = error instanceof PackdeckError ? error.message : error instanceof Error ? error.message : String(error);
+  console.error(message);
+  process.exitCode = 1;
+}
