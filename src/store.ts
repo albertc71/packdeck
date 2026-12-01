@@ -206,17 +206,19 @@ function describePack(
   source: string,
   fallback: string,
   commit: string | null,
+  branch: string | null,
+  defaultBranch: string | null,
   skillFolders: string[],
   subpath: string | null,
 ): PackRecord {
   const folders = foldersFor(skillFolders, subpath);
   if (folders.length > 0) {
     const { author, pluginNames } = authorFromFolders(directory, fallback, folders);
-    return { id, source, author, commit, skills: readNamedSkillFolders(directory, id, author, folders), installedPluginNames: pluginNames };
+    return { id, source, author, commit, branch, defaultBranch, skills: readNamedSkillFolders(directory, id, author, folders), installedPluginNames: pluginNames };
   }
   const discovered = discoverSkills(directory, id, fallback);
   const { author, pluginNames, skills } = authorsFromSkills(directory, fallback, discovered);
-  return { id, source, author, commit, skills, installedPluginNames: pluginNames };
+  return { id, source, author, commit, branch, defaultBranch, skills, installedPluginNames: pluginNames };
 }
 
 function authorsFromSkills(
@@ -278,27 +280,78 @@ function cloneGit(git: string, directory: string, branch: string | null, commit:
   execFileSync("git", args, { env, stdio: "pipe" });
 }
 
+function ambiguousRef(parsed: ReturnType<typeof parseSource>): boolean {
+  return Boolean(parsed.refpath && (parsed.refpath.includes("/") || /^[0-9a-f]{7,40}$/i.test(parsed.refpath.split("/")[0] ?? "")));
+}
+
+function withoutLookup(parsed: ReturnType<typeof parseSource>): { id: string; git: string | null; subpath: string | null; branch: string | null; commit: boolean } {
+  if (!parsed.git) return { id: parsed.id, git: null, subpath: parsed.subpath, branch: parsed.branch, commit: false };
+  let subpath = parsed.subpath;
+  if (parsed.kind === "blob" || (subpath && path.posix.basename(subpath).toLowerCase() === "skill.md")) {
+    const name = path.posix.basename(subpath ?? "");
+    if (name.toLowerCase() !== "skill.md") throw new PackdeckError(`${parsed.refpath ?? parsed.id} is a file, not a skill`);
+    subpath = skillFolder(subpath);
+  }
+  const repoId = repoIdOf(parsed.git);
+  return { id: subpath ? `${repoId}/${subpath}` : repoId, git: parsed.git, subpath, branch: parsed.branch, commit: false };
+}
+
+function storedSubpath(parsed: ReturnType<typeof parseSource>, branch: string | null): string | null {
+  if (!parsed.refpath || !branch || (parsed.refpath !== branch && !parsed.refpath.startsWith(`${branch}/`))) return parsed.subpath;
+  const rest = parsed.refpath.slice(branch.length).replace(/^\//, "");
+  let subpath = rest || null;
+  if (parsed.kind === "blob" || (subpath && path.posix.basename(subpath).toLowerCase() === "skill.md")) subpath = skillFolder(subpath);
+  return subpath;
+}
+
+function sameVersion(existing: PackRecord, parsed: ReturnType<typeof parseSource>, branch: string | null, commit: boolean): boolean {
+  if (!existing.branch) return true;
+  if (commit) return existing.branch === branch;
+  if (!parsed.refpath) return existing.branch === existing.defaultBranch;
+  return existing.branch === branch;
+}
+
+function reopen(home: string, existing: PackRecord, skillFolders: string[], subpath: string | null): PackRecord {
+  const folders = foldersFor(skillFolders, subpath);
+  if (folders.length === 0) return existing;
+  const directory = path.join(packDir(home, existing.id), "files");
+  const fallback = existing.id.split("/")[0] ?? existing.id;
+  const pack = describePack(directory, existing.id, existing.source, fallback, existing.commit, existing.branch, existing.defaultBranch, skillFolders, subpath);
+  keepsHeldSkills(home, existing.id, pack.skills.map((skill) => skill.name));
+  savePack(home, pack);
+  return pack;
+}
+
+function checkedOut(directory: string, fallback: string | null, commit: boolean, named: boolean): { branch: string | null; defaultBranch: string | null } {
+  let checked: string | null = null;
+  try {
+    const name = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: directory, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    if (name && name !== "HEAD") checked = name;
+  } catch {
+    checked = null;
+  }
+  let defaultBranch: string | null = null;
+  try {
+    const text = execFileSync("git", ["ls-remote", "--symref", "origin", "HEAD"], { cwd: directory, encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "pipe"] });
+    defaultBranch = text.match(/ref: refs\/heads\/([^\s]+)\tHEAD/)?.[1] ?? null;
+  } catch {
+    defaultBranch = null;
+  }
+  if (!defaultBranch && !commit && !named) defaultBranch = checked;
+  return { branch: commit ? fallback : checked ?? fallback, defaultBranch };
+}
+
 export function addPack(home: string, source: string, skillFolders: string[] = []): PackRecord {
   ensureHome(home);
   const parsed = parseSource(source);
-  const locatedSource = parsed.git ? located(source) : { id: parsed.id, git: null, subpath: parsed.subpath, branch: parsed.branch, commit: false };
-  const existing = loadPacks(home).find((pack) => pack.id === locatedSource.id || pack.source === source);
-  const folders = foldersFor(skillFolders, locatedSource.subpath);
-  if (existing && locatedSource.git) {
-    const earlier = located(existing.source);
-    if (earlier.git === locatedSource.git && earlier.branch !== locatedSource.branch) {
-      throw new PackdeckError(`${existing.id} is already added`);
-    }
+  const sameSource = loadPacks(home).find((pack) => pack.source === source);
+  if (sameSource) return reopen(home, sameSource, skillFolders, storedSubpath(parsed, sameSource.branch));
+  const locatedSource = parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed);
+  const existing = loadPacks(home).find((pack) => pack.id === locatedSource.id);
+  if (existing && locatedSource.git && !sameVersion(existing, parsed, locatedSource.branch, locatedSource.commit)) {
+    throw new PackdeckError(`${existing.id} is already added`);
   }
-  if (existing && folders.length === 0) return existing;
-  if (existing) {
-    const directory = path.join(packDir(home, existing.id), "files");
-    const fallback = existing.id.split("/")[0] ?? existing.id;
-    const pack = describePack(directory, existing.id, existing.source, fallback, existing.commit, skillFolders, locatedSource.subpath);
-    keepsHeldSkills(home, existing.id, pack.skills.map((skill) => skill.name));
-    savePack(home, pack);
-    return pack;
-  }
+  if (existing) return reopen(home, existing, skillFolders, locatedSource.subpath);
   const directory = path.join(packDir(home, locatedSource.id), "files");
   fs.mkdirSync(directory, { recursive: true });
   let commit: string | null = null;
@@ -318,9 +371,10 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
   } else if (parsed.local) {
     fs.cpSync(parsed.local, directory, { recursive: true });
   }
+  const refs = locatedSource.git ? checkedOut(directory, locatedSource.branch, locatedSource.commit, Boolean(locatedSource.branch)) : { branch: null, defaultBranch: null };
   const fallback = locatedSource.id.split("/")[0] ?? locatedSource.id;
   try {
-    const pack = describePack(directory, locatedSource.id, source, fallback, commit, skillFolders, locatedSource.subpath);
+    const pack = describePack(directory, locatedSource.id, source, fallback, commit, refs.branch, refs.defaultBranch, skillFolders, locatedSource.subpath);
     savePack(home, pack);
     return pack;
   } catch (error) {
@@ -342,6 +396,8 @@ export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
       source: root.path,
       author: "already on this computer",
       commit: null,
+      branch: null,
+      defaultBranch: null,
       skills,
       installedPluginNames: [],
     };
