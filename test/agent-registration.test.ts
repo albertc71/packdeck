@@ -24,7 +24,7 @@ function prepare(t: TestContext, runner: CommandRunner) {
   return { open, plugin: path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-matt-pocock") };
 }
 
-test("reviewed profile switches report only genuine Claude Code failures", (t) => {
+test("profile switches report only genuine Claude Code failures", (t) => {
   const id = '"pd-matt-pocock@packdeck"';
   const denied = `✘ Failed to enable plugin ${id}: permission denied`;
   let permissionDenied = false;
@@ -42,7 +42,7 @@ test("reviewed profile switches report only genuine Claude Code failures", (t) =
   assert.deepEqual(failures(open().on("Matt Pocock")), [{ command: "claude plugin enable pd-matt-pocock@packdeck", code: 1, stdout: "", stderr: denied }]);
 });
 
-test("reviewed Grok Build registration reuses native install records and reinstalls a removed profile", (t) => {
+test("Grok Build registration reuses native install records and reinstalls a removed profile", (t) => {
   const installed = new Map<string, string>();
   const installCalls: string[] = [];
   const { open, plugin } = prepare(t, {

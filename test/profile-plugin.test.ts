@@ -9,7 +9,7 @@ import { defaultHomes } from "../src/paths.ts";
 
 const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
 
-test("approved profile installs share one plugin with regular skill files", (t) => {
+test("profile installs share one plugin with regular skill files", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-profile-plugin-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);

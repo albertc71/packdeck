@@ -126,14 +126,18 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
 }
 
 function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
+  const agentHomes = new Map<string, NodeJS.ProcessEnv>([
+    ["claude", { CLAUDE_CONFIG_DIR: path.resolve(homes.claude) }],
+    ["codex", { CODEX_HOME: path.resolve(homes.codex) }],
+    ["grok", { GROK_HOME: path.resolve(homes.grok) }],
+  ]);
   return {
     run(command: string, args: string[]) {
+      const home = agentHomes.get(command);
       const options: ExecFileSyncOptionsWithStringEncoding = {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
-        env: command === "codex" ? { ...env, CODEX_HOME: path.resolve(homes.codex) }
-          : command === "grok" ? { ...env, GROK_HOME: path.resolve(homes.grok) }
-          : undefined,
+        env: home ? { ...env, ...home } : undefined,
       };
       try {
         let stdout: string;
