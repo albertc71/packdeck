@@ -65,15 +65,27 @@ export function apply(
   const marketplace = writeMarketplace(home, profiles, packs);
   for (const profile of profiles) writeProfilePlugin(home, profile, packs);
   const singleSkillSwitch = loadSettings(home).singleSkillSwitch === "on";
-  const released = settingsTransaction(home, options, (writeOptions) => {
-    state.takeovers = discoverTakeovers(options.homes, packs);
-    const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
-      ? releasePlugins(home, writeOptions, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch)
-      : [];
-    writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch);
-    saveState(home, state);
-    return released;
-  });
+  let released: ReturnType<typeof releasePlugins>;
+  try {
+    released = settingsTransaction(home, options, (writeOptions) => {
+      state.takeovers = discoverTakeovers(options.homes, packs);
+      const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
+        ? releasePlugins(home, writeOptions, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch)
+        : [];
+      writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch);
+      saveState(home, state);
+      return released;
+    });
+  } catch (error) {
+    try {
+      const saved = loadProfiles(home);
+      writeMarketplace(home, saved, packs);
+      for (const profile of saved) writeProfilePlugin(home, profile, packs);
+    } catch (rebuildError) {
+      throw new AggregateError([error, rebuildError], `Could not restore generated profiles: ${errorMessage(error)}; ${errorMessage(rebuildError)}`);
+    }
+    throw error;
+  }
   const commands =
     options.registerWithCli && options.runner
       ? [
@@ -131,11 +143,17 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
         failures.push(rollbackError);
       }
     }
-    if (failures.length) throw new AggregateError([error, ...failures], "Agent settings could not be fully rolled back");
+    if (failures.length) {
+      throw new AggregateError([error, ...failures], `Agent settings could not be fully rolled back: ${[error, ...failures].map(errorMessage).join("; ")}`);
+    }
     if (previousState === null) fs.rmSync(journal, { force: true });
     else fs.writeFileSync(journal, previousState);
     throw error;
   }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]): string {
