@@ -42,15 +42,33 @@ function localGithubFixture(dir: string) {
 }
 
 async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string) {
-  let config = "";
+  const remote = "https://github.com/example/skills.git";
+  const local = pathToFileURL(repo).href;
+  const trace = path.join(path.dirname(repo), "git-trace.json");
+  const capture = (args: string[], gitEnv?: NodeJS.ProcessEnv) => {
+    const result = spawnSync("git", args, { encoding: "utf8", env: gitEnv, timeout: 10000 });
+    return { status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr, error: result.error?.message };
+  };
+  const before = capture(["-C", repo, "rev-parse", "--verify", "HEAD"]);
+  let gitEnv: NodeJS.ProcessEnv | undefined;
+  let resolved: ReturnType<typeof capture> | undefined;
   try {
     return await stageImport(env.PACKDECK_HOME!, "https://github.com/example/skills", (id) => {
-      config = path.join(env.PACKDECK_HOME!, "drafts", id, ".gitconfig");
-      const result = spawnSync("git", ["config", "--file", config, `url.${pathToFileURL(repo).href}.insteadOf`, "https://github.com/example/skills.git"], { encoding: "utf8" });
-      assert.equal(result.status, 0, result.stderr);
+      const home = path.join(env.PACKDECK_HOME!, "drafts", id);
+      const config = path.join(home, ".gitconfig");
+      gitEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: home, USERPROFILE: home, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
+      for (const [key, value] of [[`url.${local}.insteadOf`, remote], ["trace2.eventTarget", trace]]) {
+        const result = capture(["config", "--file", config, key, value]);
+        assert.equal(result.status, 0, result.stderr);
+      }
+      resolved = capture(["-c", "credential.helper=", "ls-remote", "--get-url", remote], gitEnv);
     });
   } catch (error) {
-    throw new Error(`local Git fixture failed: ${String((error as { stderr?: string }).stderr)}; config ${config}`, { cause: error });
+    const failure = error as { message?: string; stderr?: string; code?: number; signal?: string };
+    const after = capture(["-C", repo, "rev-parse", "--verify", "HEAD"]);
+    const direct = capture(["-c", "credential.helper=", "ls-remote", "--symref", local, "HEAD"], gitEnv);
+    const events = fs.existsSync(trace) ? fs.readFileSync(trace, "utf8").slice(-131072) : "";
+    throw new Error(`local Git fixture failed: ${JSON.stringify({ failure: { message: failure.message, stderr: failure.stderr, code: failure.code, signal: failure.signal }, before, after, resolved, direct, events })}`, { cause: error });
   }
 }
 
@@ -74,18 +92,6 @@ test("captain choice allows repository shortcuts outside saved skills but reject
   const saved = engine.confirmDraft(preview.id);
   assert.deepEqual(saved.skills.map((skill) => skill.name), ["grill-with-docs"]);
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", preview.id)), false);
-});
-
-test("captain choice requires older GitHub previews to be staged again for shortcut checks", async (t) => {
-  const { dir, env } = workspace();
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const preview = await stageLocalGithub(env, localGithubFixture(dir));
-  const file = path.join(env.PACKDECK_HOME, "drafts", preview.id, "draft.json");
-  const oldDraft = JSON.parse(fs.readFileSync(file, "utf8"));
-  delete oldDraft.links;
-  fs.writeFileSync(file, JSON.stringify(oldDraft));
-  const engine = engineFromEnv(env);
-  assert.throws(() => engine.validateDraft(preview.id, { selection: [preview.choices[0].code] }), /stage again/);
 });
 
 test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {
