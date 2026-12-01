@@ -55,13 +55,13 @@ for (const mode of ["default", "native", "override"] as const) {
       settingsWritten: fs.existsSync(files[index]),
     })), agents.map(({ name, native }, index) => ({
       agent: name,
-      homes: [mode === "override" ? selected[index] : env[native]],
-      settingsWritten: true,
+      homes: name === "grok" ? [] : [mode === "override" ? selected[index] : env[native]],
+      settingsWritten: name !== "grok",
     })));
     const settings = JSON.parse(fs.readFileSync(files[0], "utf8"));
     assert.equal(settings.enabledPlugins["pd-matt-pocock@packdeck"], false);
     assert.match(fs.readFileSync(files[1], "utf8"), /\[plugins\."pd-matt-pocock@packdeck"\]\nenabled = false/);
-    assert.match(fs.readFileSync(files[2], "utf8"), /disabled = \["pd-matt-pocock"\]/);
+    assert.equal(fs.existsSync(files[2]), false);
     assert.deepEqual(engine.scan().map(({ packId, name }) => `${packId}/${name}`).sort(), [
       "installed:claude/tdd", "installed:codex/ponytail", "installed:grok/ub-mode",
     ]);

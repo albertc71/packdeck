@@ -12,7 +12,7 @@ export const EFFECTS = [
   "Claude Code: run /reload-plugins",
   "Codex: start a new session",
   "Antigravity: start a new conversation",
-  "Grok Build: reload plugins in the session",
+  "Grok Build: profile and skill switches are unavailable to protect existing settings",
 ];
 
 const writes = Symbol("agent settings writes");
@@ -51,6 +51,12 @@ export function apply(
   const switches = pending?.switches ?? loadSwitches(home);
   const packs = loadPacks(home);
   const state = loadState(home);
+  assertGrokSettingsProtected(options, [
+    path.join(options.homes.claude, "settings.json"),
+    path.join(options.homes.codex, "config.toml"),
+    path.join(options.homes.gemini, "config.json"),
+    path.join(options.homes.gemini, "skills.json"),
+  ]);
   const codex = path.join(options.homes.codex, "config.toml");
   if (options.registerWithCli && options.runner) {
     const installed = state.files[codex]?.codexInstalls ?? [];
@@ -101,6 +107,10 @@ export function apply(
 
 export function restore(home: string, options: ApplyOptions): void {
   const state = loadState(home);
+  if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
+    throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored");
+  }
+  assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path));
   settingsTransaction(home, options, (writeOptions) => {
     for (const journal of Object.values(state.files)) {
       if (journal.codexInstalls?.length) restoreCodex(home, writeOptions, state, journal);
@@ -123,6 +133,28 @@ export function restore(home: string, options: ApplyOptions): void {
     state.files = {};
     saveState(home, state);
   });
+}
+
+function assertGrokSettingsProtected(options: ApplyOptions, files: string[]): void {
+  const identity = (file: string): string => {
+    let current = path.resolve(file);
+    const rest: string[] = [];
+    while (true) {
+      try {
+        const resolved = path.join(fs.realpathSync(current), ...rest);
+        return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        if (fs.existsSync(current) || path.dirname(current) === current) throw error;
+        rest.unshift(path.basename(current));
+        current = path.dirname(current);
+      }
+    }
+  };
+  const grok = identity(path.join(options.homes.grok, "config.toml"));
+  if (files.some((file) => identity(file) === grok)) {
+    throw new PackdeckError("Grok settings are protected; another agent uses the same settings file");
+  }
 }
 
 function settingsTransaction<T>(home: string, options: ApplyOptions, action: (writeOptions: ApplyOptions) => T): T {
@@ -292,7 +324,6 @@ function writeAgentSettings(
   const codex = path.join(options.homes.codex, "config.toml");
   const gemini = path.join(options.homes.gemini, "config.json");
   const geminiSkills = path.join(options.homes.gemini, "skills.json");
-  const grok = path.join(options.homes.grok, "config.toml");
   const names = switchedNames(switches);
 
   editOwned(home, state, claudeSettings, options, (text) => {
@@ -342,24 +373,6 @@ function writeAgentSettings(
     return rememberJsonArray(state, geminiSkills, next, [], "exclude", names.off, names.on);
   });
 
-  editOwned(home, state, grok, options, (text) => {
-    const pluginsDir = path.join(home, "generated", "marketplace", "plugins");
-    let next = rememberTomlArray(state, grok, text, "plugins", "paths", [pluginsDir], []);
-    for (const [id, enabled] of desiredPlugins("grok", profiles, takeovers, singleSkillSwitch)) {
-      const name = id.split("@")[0];
-      if (enabled) {
-        next = rememberTomlArray(state, grok, next, "plugins", "enabled", [name], []);
-        next = rememberTomlArray(state, grok, next, "plugins", "disabled", [], [name]);
-      } else {
-        next = rememberTomlArray(state, grok, next, "plugins", "disabled", [name], []);
-        next = rememberTomlArray(state, grok, next, "plugins", "enabled", [], [name]);
-      }
-    }
-    if (names.off.length || names.on.length) {
-      next = rememberTomlArray(state, grok, next, "skills", "disabled", names.off, names.on);
-    }
-    return next;
-  });
 }
 
 function desiredPlugins(
@@ -576,27 +589,6 @@ function rememberTomlTable(
   return upsertTable(text, header, assignments);
 }
 
-function rememberTomlArray(
-  state: StateFile,
-  file: string,
-  text: string,
-  section: string,
-  key: string,
-  add: string[],
-  remove: string[],
-): string {
-  if (!tableExists(text, `[${section}]`)) {
-    remember(state, file, `toml-section:[${section}]`, "absent");
-  }
-  const rememberItem = (item: string) => {
-    const style = tomlStringArrayItemStyle(text, section, key, item);
-    return remember(state, file, `tarray:${section}.${key}/${item}`, style === "basic" ? "present" : style ?? "absent");
-  };
-  const additions = add.map((value) => ({ value, literal: rememberItem(value) === "literal" }));
-  for (const item of remove) rememberItem(item);
-  return editTomlStringArray(text, section, key, additions, remove);
-}
-
 function rememberSkillsConfig(state: StateFile, file: string, text: string, skillPath: string, enabled: boolean): string {
   remember(state, file, `skill:${skillPath}`, skillsConfigValue(text, skillPath));
   return upsertSkillsConfig(text, skillPath, enabled);
@@ -761,18 +753,6 @@ function registerWithAgents(
   singleSkillSwitch: boolean,
 ): Array<CommandResult & { command: string }> {
   const calls: Array<[string, string[]]> = [["claude", ["plugin", "marketplace", "add", marketplace, "--scope", "user"]]];
-  const report: ApplyReport["commands"] = [];
-  let installed: Map<string, string> | undefined;
-  if (profiles.length) {
-    const list = runAgentCommand(runner, "grok", ["plugin", "list", "--json"]);
-    if (list.code === 0) {
-      // Grok's own install record survives restore and reflects uninstalling a profile outside Packdeck.
-      installed = grokInstalledSources(list.stdout);
-      if (!installed) report.push({ ...list, code: 1, stderr: "Grok did not return a plugin inventory" });
-    } else {
-      report.push(list);
-    }
-  }
   for (const profile of profiles) {
     const name = pluginSlug(profile.name);
     const directory = path.join(marketplace, "plugins", name);
@@ -780,38 +760,17 @@ function registerWithAgents(
       ["claude", ["plugin", "install", name, "--marketplace", marketplace, "--scope", "user", "-y"]],
       ["agy", ["plugin", "install", directory]],
     );
-    if (installed && installed.get(path.resolve(directory)) !== name) {
-      calls.push(["grok", ["plugin", "install", directory, "--trust"]]);
-    }
   }
   const commands: Array<[string, AgentId]> = [
     ["claude", "claude"],
     ["agy", "antigravity"],
-    ["grok", "grok"],
   ];
   for (const [command, agent] of commands) {
     for (const [id, enabled] of desiredPlugins(agent, profiles, takeovers, singleSkillSwitch)) {
       calls.push([command, ["plugin", enabled ? "enable" : "disable", id]]);
     }
   }
-  return [...report, ...calls.map(([command, args]) => runAgentCommand(runner, command, args))];
-}
-
-function grokInstalledSources(stdout: string): Map<string, string> | undefined {
-  try {
-    const plugins: unknown = JSON.parse(stdout);
-    if (!Array.isArray(plugins)) return;
-    const installed = new Map<string, string>();
-    for (const item of plugins as unknown[]) {
-      if (!isRecord(item) || typeof item.name !== "string") return;
-      if (typeof item.source === "string" && path.isAbsolute(item.source)) {
-        installed.set(path.resolve(item.source), item.name);
-      }
-    }
-    return installed;
-  } catch {
-    return;
-  }
+  return calls.map(([command, args]) => runAgentCommand(runner, command, args));
 }
 
 function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): ApplyReport["commands"][number] {

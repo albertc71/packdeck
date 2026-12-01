@@ -163,11 +163,10 @@ test("two on profiles write both plugins and leave an off profile and unmanaged 
   const grok = fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8");
   assert.match(grok, /# grok comment stays/);
   assert.match(grok, /installer = "internal"/);
-  assert.match(grok, /enabled = \[[^\]]*pd-daily-mix/);
-  assert.match(grok, /enabled = \[[^\]]*pd-matt-pocock/);
+  assert.doesNotMatch(grok, /pd-daily-mix|pd-matt-pocock/);
   assert.match(calls.join("\n"), /claude plugin enable pd-matt-pocock@packdeck/);
   assert.match(calls.join("\n"), /agy plugin enable pd-daily-mix/);
-  assert.match(calls.join("\n"), /grok plugin enable pd-daily-mix/);
+  assert.doesNotMatch(calls.join("\n"), /grok plugin/);
 });
 
 test("a whole-pack profile switches the existing plugin on and off", () => {
@@ -267,7 +266,7 @@ test("an existing skill can be switched off without changing its files", () => {
   const geminiSkills = JSON.parse(fs.readFileSync(path.join(homes.gemini, "skills.json"), "utf8")) as { exclude: string[] };
   assert.deepEqual(geminiSkills.exclude, ["kept-out", "notes"]);
   const grok = fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8");
-  assert.match(grok, /disabled = \["notes"\]/);
+  assert.doesNotMatch(grok, /disabled = \["notes"\]/);
 });
 
 test("restore returns only Packdeck entries and leaves unrelated settings", () => {
@@ -722,9 +721,10 @@ test("Claude settings use a directory marketplace and do not rewrite the plugin 
   assert.equal(settings.extraKnownMarketplaces.packdeck.source.source, "directory");
   assert.equal(fs.existsSync(path.join(homes.claude, "plugins", "installed_plugins.json")), false);
   assert.equal(fs.existsSync(path.join(homes.claude, "plugins", "known_marketplaces.json")), false);
-  const backups = fs.readdirSync(path.join(homes.packdeck, "backups")).filter((name) => name.startsWith("config.toml."));
-  assert.equal(backups.length, 2);
-  assert.notEqual(backups[0], backups[1]);
+  const state = JSON.parse(fs.readFileSync(path.join(homes.packdeck, "state.json"), "utf8"));
+  const codexBackup = state.files[path.join(homes.codex, "config.toml")].backup;
+  assert.equal(fs.readFileSync(codexBackup, "utf8"), fs.readFileSync(path.join(fixtures, "settings", "codex-config.toml"), "utf8"));
+  assert.equal(state.files[path.join(homes.grok, "config.toml")], undefined);
 });
 
 test("restore keeps a later entry in a section Packdeck created and a plugin note that was already there", () => {
