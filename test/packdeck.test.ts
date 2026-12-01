@@ -492,28 +492,23 @@ test("a plain link and the default branch are the same pack", () => {
   });
 });
 
-test("a named skill keeps one copy when the pack has two folders with that name", () => {
-  const { engine, homes } = engineFor();
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-two-"));
+test("a named skill with identical copies is packaged once", (t) => {
+  const { engine, homes, root } = engineFor();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "ponytail-pack");
+  const fixture = path.join(fixtures, "ponytail", "skills", "ponytail", "SKILL.md");
   for (const folder of ["skills/ponytail", ".claude/skills/ponytail"]) {
-    fs.mkdirSync(path.join(root, folder), { recursive: true });
-    fs.writeFileSync(path.join(root, folder, "SKILL.md"), "---\nname: ponytail\ndescription: keep one\n---\n\n# Ponytail\n");
+    const directory = path.join(source, folder);
+    fs.mkdirSync(directory, { recursive: true });
+    fs.copyFileSync(fixture, path.join(directory, "SKILL.md"));
   }
-  const pack = engine.add(root);
+  const pack = engine.add(source);
   engine.createProfile("Daily mix");
-  const added = engine.addToProfile("Daily mix", pack.id, "ponytail");
-  assert.equal(added.profile.members.length, 1);
+  engine.addToProfile("Daily mix", pack.id, "ponytail");
   engine.on("Daily mix");
-  const link = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily-mix", "skills", "ponytail");
-  const copies: string[] = [];
-  const library = path.join(homes.packdeck, "library");
-  for (const entry of fs.readdirSync(library, { recursive: true, withFileTypes: true })) {
-    if (entry.name !== "ponytail" || !entry.isDirectory()) continue;
-    const folder = path.join(entry.parentPath ?? entry.path, entry.name);
-    if (fs.existsSync(path.join(folder, "SKILL.md"))) copies.push(fs.realpathSync(folder));
-  }
-  assert.equal(copies.length, 2);
-  assert.ok(copies.includes(fs.realpathSync(link)));
+  const skills = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily-mix", "skills");
+  assert.deepEqual(fs.readdirSync(skills), ["ponytail"]);
+  assert.deepEqual(fs.readFileSync(path.join(skills, "ponytail", "SKILL.md")), fs.readFileSync(fixture));
 });
 
 test("a dot-folder manifest names the plugin and the file author wins", () => {

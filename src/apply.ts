@@ -131,7 +131,7 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
         interface: { displayName: "Packdeck" },
         plugins: plugins.map((item) => ({
           name: item.name,
-          source: { source: "local", path: `./codex-plugins/${item.name}` },
+          source: { source: "local", path: `./plugins/${item.name}` },
           policy: { installation: "AVAILABLE", authentication: "ON_INSTALL", products: ["CODEX"] },
           category: "Developer Tools",
         })),
@@ -155,18 +155,12 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[])
   fs.writeFileSync(path.join(directory, ".claude-plugin", "plugin.json"), text);
   fs.writeFileSync(path.join(directory, ".codex-plugin", "plugin.json"), text);
   fs.writeFileSync(path.join(directory, "plugin.json"), text);
-  const codex = path.join(home, "generated", "marketplace", "codex-plugins", name);
-  fs.rmSync(codex, { recursive: true, force: true });
-  fs.mkdirSync(path.join(codex, ".codex-plugin"), { recursive: true });
-  fs.mkdirSync(path.join(codex, "skills"), { recursive: true });
-  fs.writeFileSync(path.join(codex, ".codex-plugin", "plugin.json"), text);
-  // Codex's installer skips linked directories when it copies a plugin into its cache.
+  // Agent installers and skill discovery can skip junctions, even when the source directory is readable.
   for (const skill of profileSkills(profile, packs)) {
-    const link = skillLinkName(skill.name);
+    const folder = skillLinkName(skill.name);
     try {
-      fs.symlinkSync(skill.directory, path.join(directory, "skills", link), "junction");
       for (const file of listSkillFiles(skill.directory)) {
-        const target = path.join(codex, "skills", link, file);
+        const target = path.join(directory, "skills", folder, file);
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.copyFileSync(path.join(skill.directory, file), target);
       }
