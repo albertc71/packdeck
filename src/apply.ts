@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { insideRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { listSkillFiles } from "./skills.ts";
 import { PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, saveState } from "./store.ts";
 import { assignmentValue, editTomlStringArray, removeAssignment, tableIsEmpty, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, Homes, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
@@ -46,6 +47,17 @@ export function apply(
   const switches = pending?.switches ?? loadSwitches(home);
   const packs = loadPacks(home);
   const state = loadState(home);
+  const codex = path.join(options.homes.codex, "config.toml");
+  if (options.registerWithCli && options.runner) {
+    const installed = state.files[codex]?.codexInstalls ?? [];
+    for (const profile of profiles) {
+      const slug = pluginSlug(profile.name);
+      const id = `${slug}@packdeck`;
+      if (!installed.includes(id) && fs.existsSync(codexCache(options.homes.codex, slug))) {
+        throw new PackdeckError(`Codex plugin ${id} is already installed outside this Packdeck library`);
+      }
+    }
+  }
   const marketplace = writeMarketplace(home, profiles, packs);
   state.takeovers = discoverTakeovers(options.homes, packs);
   for (const profile of profiles) writeProfilePlugin(home, profile, packs);
@@ -57,10 +69,14 @@ export function apply(
   saveState(home, state);
   const commands =
     options.registerWithCli && options.runner
-      ? [...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch), ...released.map(({ command, id, enabled }) => {
-          const args = ["plugin", enabled ? "enable" : "disable", id];
-          return { command: [command, ...args].join(" "), ...options.runner!.run(command, args) };
-        })]
+      ? [
+          ...registerCodex(home, options.homes.codex, state, options.runner, profiles, singleSkillSwitch),
+          ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch),
+          ...released.map(({ command, id, enabled }) => {
+            const args = ["plugin", enabled ? "enable" : "disable", id];
+            return { command: [command, ...args].join(" "), ...options.runner!.run(command, args) };
+          }),
+        ]
       : [];
   return { clashes: clashes(home, profiles), effects: EFFECTS, commands };
 }
@@ -68,6 +84,7 @@ export function apply(
 export function restore(home: string, options: ApplyOptions): void {
   const state = loadState(home);
   for (const journal of Object.values(state.files)) {
+    if (journal.codexInstalls?.length) restoreCodex(home, options, state, journal);
     if (!fs.existsSync(journal.path)) continue;
     let next = fs.readFileSync(journal.path, "utf8");
     for (const entry of [...journal.entries].reverse()) {
@@ -79,7 +96,9 @@ export function restore(home: string, options: ApplyOptions): void {
       if (next.replace(/\n+$/, "") === original.replace(/\n+$/, "")) next = original;
     }
     commitWrite(journal.path, next, options);
-    if (journal.created && jsonFileEmpty(next)) fs.rmSync(journal.path, { force: true });
+    if (journal.created && (jsonFileEmpty(next) || (journal.path === path.join(options.homes.codex, "config.toml") && !next.trim()))) {
+      fs.rmSync(journal.path, { force: true });
+    }
   }
   state.files = {};
   saveState(home, state);
@@ -113,7 +132,7 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
         interface: { displayName: "Packdeck" },
         plugins: plugins.map((item) => ({
           name: item.name,
-          source: { source: "local", path: `./plugins/${item.name}` },
+          source: { source: "local", path: `./codex-plugins/${item.name}` },
           policy: { installation: "AVAILABLE", authentication: "ON_INSTALL", products: ["CODEX"] },
           category: "Developer Tools",
         })),
@@ -137,10 +156,21 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[])
   fs.writeFileSync(path.join(directory, ".claude-plugin", "plugin.json"), text);
   fs.writeFileSync(path.join(directory, ".codex-plugin", "plugin.json"), text);
   fs.writeFileSync(path.join(directory, "plugin.json"), text);
-  // A copy in the shared skills folder would turn the skill on in Codex, Grok and Antigravity together.
+  const codex = path.join(home, "generated", "marketplace", "codex-plugins", name);
+  fs.rmSync(codex, { recursive: true, force: true });
+  fs.mkdirSync(path.join(codex, ".codex-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(codex, "skills"), { recursive: true });
+  fs.writeFileSync(path.join(codex, ".codex-plugin", "plugin.json"), text);
+  // Codex's installer skips linked directories when it copies a plugin into its cache.
   for (const skill of profileSkills(profile, packs)) {
+    const link = skillLinkName(skill.name);
     try {
-      fs.symlinkSync(skill.directory, path.join(directory, "skills", skillLinkName(skill.name)), "junction");
+      fs.symlinkSync(skill.directory, path.join(directory, "skills", link), "junction");
+      for (const file of listSkillFiles(skill.directory)) {
+        const target = path.join(codex, "skills", link, file);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.copyFileSync(path.join(skill.directory, file), target);
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new PackdeckError(`${name} was not written: ${message}`);
@@ -231,9 +261,10 @@ function writeAgentSettings(
   });
 
   editOwned(home, state, codex, options, (text) => {
+    if (!fs.existsSync(codex)) markCreated(state, codex);
     let next = rememberTomlTable(state, codex, text, "[marketplaces.packdeck]", {
       source_type: '"local"',
-      source: `'${marketplace.replaceAll("'", "")}'`,
+      source: JSON.stringify(path.resolve(marketplace).replaceAll("\\", "/")),
     });
     for (const [id, enabled] of desiredPlugins("codex", profiles, takeovers, singleSkillSwitch)) {
       next = rememberTomlTable(state, codex, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
@@ -614,6 +645,58 @@ function tomlArrayHas(text: string, section: string, key: string, item: string):
   const body = rest.slice(0, end < 0 ? undefined : end);
   const assignment = body.match(new RegExp(`${key}\\s*=\\s*(\\[[\\s\\S]*?\\])`));
   return assignment ? assignment[1].includes(JSON.stringify(item)) : false;
+}
+
+function codexCache(home: string, slug: string): string {
+  return path.join(home, "plugins", "cache", "packdeck", slug);
+}
+
+function registerCodex(
+  home: string,
+  codex: string,
+  state: StateFile,
+  runner: CommandRunner,
+  profiles: Profile[],
+  singleSkillSwitch: boolean,
+): ApplyReport["commands"] {
+  const desired = desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch);
+  const book = journal(state, path.join(codex, "config.toml"));
+  const commands: ApplyReport["commands"] = [];
+  for (const profile of profiles) {
+    const slug = pluginSlug(profile.name);
+    const id = `${slug}@packdeck`;
+    // Codex enables a plugin on install. Off profiles use the settings switch without reinstalling.
+    if (desired.get(id) !== true) continue;
+    const args = ["plugin", "add", id];
+    const result = runner.run("codex", args);
+    commands.push({ command: ["codex", ...args].join(" "), ...result });
+    if (result.code === 0 || fs.existsSync(codexCache(codex, slug))) {
+      book.codexInstalls ??= [];
+      if (!book.codexInstalls.includes(id)) {
+        book.codexInstalls.push(id);
+        saveState(home, state);
+      }
+    }
+  }
+  return commands;
+}
+
+function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string]): void {
+  if (!options.registerWithCli || !options.runner || book.path !== path.join(options.homes.codex, "config.toml") || !insideRoot(book.path, options.allowRoots)) {
+    throw new PackdeckError("restore needs plugin commands in the Codex home Packdeck installed into");
+  }
+  for (const id of book.codexInstalls ?? []) {
+    const header = `[plugins."${id}"]`;
+    const current = readIf(book.path);
+    // Codex's uninstall removes the entire plugin table, not just Packdeck's enabled flag.
+    if (!tableIsEmpty(removeAssignment(current, header, "enabled"), header) || current.includes(`${header.slice(0, -1)}.`)) {
+      throw new PackdeckError(`restore would remove other Codex settings for ${id}`);
+    }
+    const result = options.runner.run("codex", ["plugin", "remove", id]);
+    if (result.code !== 0) throw new PackdeckError(`Codex could not remove ${id}: ${result.stderr || result.stdout}`);
+    book.codexInstalls = book.codexInstalls?.filter((item) => item !== id);
+    saveState(home, state);
+  }
 }
 
 function registerWithAgents(
