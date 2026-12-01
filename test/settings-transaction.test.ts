@@ -9,7 +9,7 @@ import type { Homes } from "../src/types.ts";
 
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
 
-for (const [operation, blockedAgent] of [["setting", "codex"], ["setting", "gemini"], ["restore", "codex"], ["restore", "grok"]] as const) test(`a failed ${blockedAgent} write during ${operation} leaves every agent consistent with the saved control`, () => {
+for (const [operation, blockedAgent] of [["setting", "codex"], ["setting", "gemini"], ["restore", "codex"], ["restore", "gemini"]] as const) test(`a failed ${blockedAgent} write during ${operation} leaves every agent consistent with the saved control`, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-settings-"));
   const homes: Homes = {
     packdeck: path.join(root, ".packdeck"),
