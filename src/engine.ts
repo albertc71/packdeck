@@ -11,7 +11,9 @@ import {
   ensureHome,
   loadPacks,
   loadProfiles,
+  loadSettings,
   loadSwitches,
+  saveSettings,
   profileSkills,
   saveProfiles,
   saveSwitches,
@@ -88,7 +90,19 @@ export function openEngine(options: EngineOptions) {
         profiles: loadProfiles(options.home),
         clashes: clashes(options.home),
         switches: loadSwitches(options.home),
+        singleSkillSwitch: loadSettings(options.home).singleSkillSwitch,
       };
+    },
+    setSingleSkillSwitch(enabled: boolean): ApplyReport {
+      const before = loadSettings(options.home);
+      const next = enabled ? "on" : "off";
+      saveSettings(options.home, { singleSkillSwitch: next });
+      try {
+        return apply(options.home, options);
+      } catch (error) {
+        saveSettings(options.home, before);
+        throw error;
+      }
     },
     fingerprint() {
       return fingerprint(options.homes.skillRoots.map((root) => root.path));

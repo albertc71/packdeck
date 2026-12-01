@@ -68,6 +68,14 @@ function main(): void {
     emit(engine.status());
     return;
   }
+  if (command === "setting" && rest[0] === "single-skill-switch") {
+    const value = rest[1];
+    if (value !== "on" && value !== "off") throw new PackdeckError("single-skill-switch needs on or off");
+    const report = engine.setSingleSkillSwitch(value === "on");
+    emit({ singleSkillSwitch: value });
+    printReport(report);
+    return;
+  }
   if (command === "fingerprint") {
     emit(engine.fingerprint());
     return;
@@ -77,7 +85,7 @@ function main(): void {
     emit({ restored: true });
     return;
   }
-  throw new PackdeckError("commands: add, list, scan, profile create, profile add, on, off, skill on, skill off, read, status, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: add, list, scan, profile create, profile add, on, off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
 }
 
 function brief(skill: { name: string; author: string; packId: string }): { name: string; author: string; packId: string } {

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { insideRoot, pluginSlug, skillLinkName } from "./paths.ts";
-import { PackdeckError, loadPacks, loadProfiles, loadState, loadSwitches, profileSkills, saveState } from "./store.ts";
+import { PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, saveState } from "./store.ts";
 import { assignmentValue, editTomlStringArray, removeAssignment, tableIsEmpty, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, Homes, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
 
@@ -49,11 +49,12 @@ export function apply(
   const marketplace = writeMarketplace(home, profiles, packs);
   state.takeovers = discoverTakeovers(options.homes, packs);
   for (const profile of profiles) writeProfilePlugin(home, profile, packs);
-  writeAgentSettings(home, options, state, profiles, packs, marketplace, state.takeovers, switches);
+  const singleSkillSwitch = loadSettings(home).singleSkillSwitch === "on";
+  writeAgentSettings(home, options, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch);
   saveState(home, state);
   const commands =
     options.registerWithCli && options.runner
-      ? registerWithAgents(options.runner, marketplace, profiles, state.takeovers)
+      ? registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch)
       : [];
   return { clashes: clashes(home, profiles), effects: EFFECTS, commands };
 }
@@ -150,6 +151,7 @@ function writeAgentSettings(
   marketplace: string,
   takeovers: StateFile["takeovers"],
   switches: SkillSwitch[],
+  singleSkillSwitch: boolean,
 ): void {
   const claudeSettings = path.join(options.homes.claude, "settings.json");
   const codex = path.join(options.homes.codex, "config.toml");
@@ -163,7 +165,7 @@ function writeAgentSettings(
     next = rememberJsonKey(state, claudeSettings, next, ["extraKnownMarketplaces"], "packdeck", {
       source: { source: "directory", path: marketplace },
     });
-    for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers)) {
+    for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers, singleSkillSwitch)) {
       next = rememberJsonKey(state, claudeSettings, next, ["enabledPlugins"], id, enabled);
     }
     // Claude's skillOverrides key is the skill name, so copies of one name switch together.
@@ -177,7 +179,7 @@ function writeAgentSettings(
       source_type: '"local"',
       source: `'${marketplace.replaceAll("'", "")}'`,
     });
-    for (const [id, enabled] of desiredPlugins("codex", profiles, takeovers)) {
+    for (const [id, enabled] of desiredPlugins("codex", profiles, takeovers, singleSkillSwitch)) {
       next = rememberTomlTable(state, codex, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
     }
     for (const skill of switches) {
@@ -191,7 +193,7 @@ function writeAgentSettings(
 
   editOwned(home, state, gemini, options, (text) => {
     let next = text.trim() === "" ? "{}\n" : text;
-    for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers)) {
+    for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
       next = rememberJsonKey(state, gemini, next, ["plugins"], id.split("@")[0], { enabled });
     }
     return next;
@@ -207,7 +209,7 @@ function writeAgentSettings(
   editOwned(home, state, grok, options, (text) => {
     const pluginsDir = path.join(home, "generated", "marketplace", "plugins");
     let next = rememberTomlArray(state, grok, text, "plugins", "paths", [pluginsDir], []);
-    for (const [id, enabled] of desiredPlugins("grok", profiles, takeovers)) {
+    for (const [id, enabled] of desiredPlugins("grok", profiles, takeovers, singleSkillSwitch)) {
       const name = id.split("@")[0];
       if (enabled) {
         next = rememberTomlArray(state, grok, next, "plugins", "enabled", [name], []);
@@ -228,6 +230,7 @@ function desiredPlugins(
   agent: AgentId,
   profiles: Profile[],
   takeovers: StateFile["takeovers"],
+  singleSkillSwitch: boolean,
 ): Map<string, boolean> {
   const desired = new Map<string, boolean>();
   const qualified = (slug: string) => (agent === "antigravity" || agent === "grok" ? slug : `${slug}@packdeck`);
@@ -244,12 +247,16 @@ function desiredPlugins(
       : undefined;
     desired.set(generated, profile.on && !takeover);
   }
-  // A taken-over plugin follows a whole-pack profile only. A single skill from that pack must not turn the installed plugin off.
-  const wholePackIds = new Set(
-    profiles.flatMap((profile) => profile.members.filter((member) => member.skillName === undefined).map((member) => member.packId)),
+  // single-skill-switch chooses this. Off, the default, switches an installed plugin only for a whole-pack member. On, any skill from that pack does, and the plugin stays off unless a whole-pack profile is on.
+  const switchedPackIds = new Set(
+    profiles.flatMap((profile) =>
+      profile.members
+        .filter((member) => singleSkillSwitch || member.skillName === undefined)
+        .map((member) => member.packId),
+    ),
   );
   for (const taken of takeovers) {
-    if (taken.agent !== agent || !wholePackIds.has(taken.packId)) continue;
+    if (taken.agent !== agent || !switchedPackIds.has(taken.packId)) continue;
     desired.set(taken.pluginId, wholeOn.has(taken.packId));
   }
   return desired;
@@ -558,6 +565,7 @@ function registerWithAgents(
   marketplace: string,
   profiles: Profile[],
   takeovers: StateFile["takeovers"],
+  singleSkillSwitch: boolean,
 ): Array<CommandResult & { command: string }> {
   const calls: Array<[string, string[]]> = [["claude", ["plugin", "marketplace", "add", marketplace, "--scope", "user"]]];
   for (const profile of profiles) {
@@ -575,7 +583,7 @@ function registerWithAgents(
     ["grok", "grok"],
   ];
   for (const [command, agent] of commands) {
-    for (const [id, enabled] of desiredPlugins(agent, profiles, takeovers)) {
+    for (const [id, enabled] of desiredPlugins(agent, profiles, takeovers, singleSkillSwitch)) {
       calls.push([command, ["plugin", enabled ? "enable" : "disable", id]]);
     }
   }
