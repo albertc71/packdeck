@@ -195,6 +195,22 @@ test("approved import cleans scratch after its staging process dies", async (t) 
   const stopped = new Promise<void>((resolve) => child.once("exit", () => resolve()));
   child.kill();
   await stopped;
+  const transaction = new URL("../src/transaction.ts", import.meta.url).href;
+  const holdScript = `import fs from 'node:fs'; import {withWriteLock} from ${JSON.stringify(transaction)}; withWriteLock(process.env.PACKDECK_HOME,()=>{process.stdout.write('ready\\n'); fs.readSync(0,Buffer.alloc(1),0,1,null)});`;
+  const holder = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", holdScript], { env, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { if (holder.exitCode === null && holder.signalCode === null) holder.kill(); });
+  await new Promise<void>((resolve, reject) => {
+    holder.stdout.once("data", () => resolve());
+    holder.once("error", reject);
+    holder.once("exit", (code) => reject(new Error(`holder exited early: ${code}`)));
+  });
+  const blocked = run(env, "inspect", id);
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /writing this library/);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), true);
+  const released = new Promise<number | null>((resolve) => holder.once("exit", resolve));
+  holder.stdin.end("x");
+  assert.equal(await released, 0);
   const inspected = run(env, "inspect", id);
   assert.equal(inspected.status, 0, inspected.stderr);
   assert.equal(JSON.parse(inspected.stdout).state, "failed");
