@@ -438,15 +438,16 @@ function journal(state: StateFile, file: string): StateFile["files"][string] {
   return current;
 }
 
-function remember(state: StateFile, file: string, pointer: string, before: string, wrote?: string): void {
+function remember(state: StateFile, file: string, pointer: string, before: string, wrote?: string): string {
   const book = journal(state, file);
   const existing = book.entries.find((entry) => entry.pointer === pointer);
   if (!existing) {
     book.entries.push({ pointer, before, wrote });
-    return;
+    return before;
   }
   // The first value is the one from before Packdeck. Later switches only replace what Packdeck last wrote.
   if (wrote !== undefined) existing.wrote = wrote;
+  return existing.before;
 }
 
 function rememberJsonKey(
@@ -527,11 +528,13 @@ function rememberTomlArray(
   if (!tableExists(text, `[${section}]`)) {
     remember(state, file, `toml-section:[${section}]`, "absent");
   }
-  for (const item of [...add, ...remove]) {
+  const rememberItem = (item: string) => {
     const style = tomlStringArrayItemStyle(text, section, key, item);
-    remember(state, file, `tarray:${section}.${key}/${item}`, style === "basic" ? "present" : style ?? "absent");
-  }
-  return editTomlStringArray(text, section, key, add, remove);
+    return remember(state, file, `tarray:${section}.${key}/${item}`, style === "basic" ? "present" : style ?? "absent");
+  };
+  const additions = add.map((value) => ({ value, literal: rememberItem(value) === "literal" }));
+  for (const item of remove) rememberItem(item);
+  return editTomlStringArray(text, section, key, additions, remove);
 }
 
 function rememberSkillsConfig(state: StateFile, file: string, text: string, skillPath: string, enabled: boolean): string {
@@ -579,7 +582,7 @@ function undoEntry(text: string, pointer: string, before: string, wrote?: string
       if (assignmentValue(removed, `[${section}]`, key) === "[]") return removeAssignment(removed, `[${section}]`, key);
       return removed;
     }
-    return editTomlStringArray(text, section, key, [item], [], before === "literal" ? "literal" : "basic");
+    return editTomlStringArray(text, section, key, [{ value: item, literal: before === "literal" }], []);
   }
   if (pointer.startsWith("jarray:")) {
     const body = pointer.slice("jarray:".length);
