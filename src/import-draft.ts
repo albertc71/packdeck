@@ -24,7 +24,7 @@ interface ImportDraft {
   licenseExcerpt: string | null;
   ignored: string[];
   manifests: string[];
-  links?: string[];
+  links: string[];
   hash: string;
   choices: { code: string; name: string; folder: string; author: string }[];
   selection: string[] | null;
@@ -121,7 +121,7 @@ function describeTree(home: string, id: string, source: string, publicSource: bo
   if ([author, ...skills.map((skill) => skill.author)].some((label) => label.length > 120 || /[\u0000-\u001f\u007f]/.test(label))) throw new PackdeckError("source has invalid author labels");
   const license = fs.readdirSync(files).find((name) => /^licen[cs]e(?:\..*)?$/i.test(name) && fs.statSync(path.join(files, name)).isFile()) ?? null;
   const licenseExcerpt = license ? fs.readFileSync(path.join(files, license)).subarray(0, 1024).toString("utf8") : null;
-  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + DRAFT_LIFETIME_MS, license, licenseExcerpt, ignored: [...ignored], manifests, hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null };
+  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + DRAFT_LIFETIME_MS, license, licenseExcerpt, ignored: [...ignored], manifests, links: [], hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null };
 }
 
 export async function stageImport(home: string, source: string, started?: (id: string) => void) {
@@ -287,13 +287,12 @@ export function validateImport(home: string, id: string, value: unknown) {
   if (new Set(selection).size !== selection.length || selection.some((code) => !draft.choices.some((choice) => choice.code === code))) throw new PackdeckError("invalid selection");
   if (draft.choices.length > 0 && selection.length === 0) throw new PackdeckError("select at least one skill");
   const selected = draft.choices.filter((choice) => selection.includes(choice.code));
-  if (draft.publicSource && !Array.isArray(draft.links)) throw new PackdeckError("preview predates link checks; stage again");
   const files = path.join(directory(home, id), "files");
   const canonical = (relative: string) => {
     const resolved = fs.realpathSync(path.join(files, relative));
     return process.platform === "win32" ? resolved.toLowerCase() : resolved;
   };
-  const links = (draft.links ?? []).map(canonical);
+  const links = draft.links.map(canonical);
   if (selected.some((choice) => {
     const folder = canonical(choice.folder);
     return links.some((link) => link === folder || link.startsWith(folder + path.sep));
