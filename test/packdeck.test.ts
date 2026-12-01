@@ -636,6 +636,45 @@ test("a profile that holds a whole pack beside another member switches the insta
   assert.equal(off.enabledPlugins["pd-both@packdeck"], false);
 });
 
+test("single-skill-switch off leaves an installed plugin as it was", () => {
+  const { engine, homes } = engineFor();
+  engine.add(path.join(fixtures, "pstack"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", "pstack", "blast-radius");
+  engine.on("Daily mix");
+  assert.equal(engine.status().singleSkillSwitch, "off");
+  const claude = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as {
+    enabledPlugins: Record<string, boolean>;
+  };
+  assert.equal(claude.enabledPlugins["pstack@cursor-plugins"], true);
+});
+
+test("single-skill-switch on turns an installed plugin off unless a whole-pack profile is on", () => {
+  const { engine, homes } = engineFor();
+  engine.add(path.join(fixtures, "pstack"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", "pstack", "blast-radius");
+  engine.on("Daily mix");
+  engine.setSingleSkillSwitch(true);
+  assert.equal(engine.status().singleSkillSwitch, "on");
+  const switched = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as {
+    enabledPlugins: Record<string, boolean>;
+  };
+  assert.equal(switched.enabledPlugins["pstack@cursor-plugins"], false);
+  engine.createProfile("pstack");
+  engine.addToProfile("pstack", "pstack");
+  engine.on("pstack");
+  const on = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as {
+    enabledPlugins: Record<string, boolean>;
+  };
+  assert.equal(on.enabledPlugins["pstack@cursor-plugins"], true);
+  engine.off("pstack");
+  const off = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as {
+    enabledPlugins: Record<string, boolean>;
+  };
+  assert.equal(off.enabledPlugins["pstack@cursor-plugins"], false);
+});
+
 test("restore keeps a blank line at the end of a settings file", () => {
   const { engine, homes } = engineFor();
   const file = path.join(homes.codex, "config.toml");

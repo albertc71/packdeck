@@ -65,6 +65,19 @@ export function saveState(home: string, state: StateFile): void {
   fs.writeFileSync(path.join(home, "state.json"), JSON.stringify(state, null, 2) + "\n");
 }
 
+export interface PackdeckSettings {
+  singleSkillSwitch: "off" | "on";
+}
+
+export function loadSettings(home: string): PackdeckSettings {
+  const saved = readJson<Partial<PackdeckSettings>>(path.join(home, "settings.json"));
+  return { singleSkillSwitch: saved?.singleSkillSwitch === "on" ? "on" : "off" };
+}
+
+export function saveSettings(home: string, settings: PackdeckSettings): void {
+  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(settings, null, 2) + "\n");
+}
+
 export function parseSource(source: string): {
   id: string;
   git: string | null;
