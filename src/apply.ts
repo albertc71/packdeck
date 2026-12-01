@@ -41,7 +41,7 @@ export function clashes(home: string, profiles = loadProfiles(home)): Clash[] {
 export function apply(
   home: string,
   options: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; previousSingleSkillSwitch?: boolean },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean },
 ): ApplyReport {
   const profiles = pending?.profiles ?? loadProfiles(home);
   const switches = pending?.switches ?? loadSwitches(home);
@@ -62,8 +62,8 @@ export function apply(
   state.takeovers = discoverTakeovers(options.homes, packs);
   for (const profile of profiles) writeProfilePlugin(home, profile, packs);
   const singleSkillSwitch = loadSettings(home).singleSkillSwitch === "on";
-  const released = pending?.previousSingleSkillSwitch && !singleSkillSwitch
-    ? releasePlugins(home, options, state, profiles, state.takeovers)
+  const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
+    ? releasePlugins(home, options, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch)
     : [];
   writeAgentSettings(home, options, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch);
   saveState(home, state);
@@ -175,13 +175,16 @@ function releasePlugins(
   home: string,
   options: ApplyOptions,
   state: StateFile,
+  previousProfiles: Profile[],
   profiles: Profile[],
   takeovers: StateFile["takeovers"],
+  previousSingleSkillSwitch: boolean,
+  singleSkillSwitch: boolean,
 ): { command: string; id: string; enabled: boolean }[] {
   const commands: { command: string; id: string; enabled: boolean }[] = [];
   for (const taken of takeovers) {
-    const before = desiredPlugins(taken.agent, profiles, takeovers, true);
-    const after = desiredPlugins(taken.agent, profiles, takeovers, false);
+    const before = desiredPlugins(taken.agent, previousProfiles, takeovers, previousSingleSkillSwitch);
+    const after = desiredPlugins(taken.agent, profiles, takeovers, singleSkillSwitch);
     if (!before.has(taken.pluginId) || after.has(taken.pluginId)) continue;
     const file = taken.agent === "claude" ? path.join(options.homes.claude, "settings.json")
       : taken.agent === "codex" ? path.join(options.homes.codex, "config.toml")

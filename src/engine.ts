@@ -103,8 +103,9 @@ export function openEngine(options: EngineOptions) {
       if (!profile) throw new PackdeckError(`no profile ${name}`);
       const index = profile.members.findIndex((member) => member.packId === packId && member.skillName === skillName);
       if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
+      const previousProfiles = structuredClone(profiles);
       profile.members.splice(index, 1);
-      const report = profile.on ? apply(options.home, options, { profiles }) : null;
+      const report = apply(options.home, options, { profiles, previousProfiles });
       saveProfiles(options.home, profiles);
       return { profile, report };
     },
