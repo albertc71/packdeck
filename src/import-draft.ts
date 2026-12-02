@@ -5,6 +5,7 @@ import path from "node:path";
 import { packDir, skillLinkName } from "./paths.ts";
 import { describePack, loadPacks, PackdeckError } from "./store.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
+import { removeTree } from "./remove-tree.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive } from "./draft-lifecycle.ts";
 
 interface ImportDraft {
@@ -211,7 +212,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
     const commit = (await git(["rev-parse", "HEAD"], files)).trim();
     const tree = await git(["ls-tree", "-r", "-z", "HEAD"], files, 16 * 1024 * 1024);
     const links = tree.split("\0").filter((entry) => entry.startsWith("120000 ")).map((entry) => entry.slice(entry.indexOf("\t") + 1));
-    fs.rmSync(path.join(files, ".git"), { recursive: true, force: true });
+    removeTree(path.join(files, ".git"), true);
     const branch = ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
     const draft = describeTree(home, id, source, true, null, packId, match[1], commit, branch, defaultBranch, subpath);
     draft.links = links;
@@ -221,7 +222,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
     if (!fs.existsSync(dir) || fs.existsSync(path.join(dir, "cancel"))) throw new PackdeckError("import cancelled");
     return draft;
   } catch (error) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTree(dir, true);
     if (controller.signal.aborted) throw new PackdeckError("import cancelled");
     throw error;
   } finally {
@@ -252,7 +253,7 @@ export function stageFolder(home: string, source: string, started?: (id: string)
     fs.rmSync(path.join(dir, "running"));
     return draft;
   } catch (error) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTree(dir, true);
     throw error;
   }
 }
@@ -261,7 +262,7 @@ export function inspectImport(home: string, id: string) {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
     if (!runningAlive(dir)) {
-      fs.rmSync(dir, { recursive: true, force: true });
+      removeTree(dir, true);
       return { kind: "import" as const, id, state: "failed" };
     }
     return { kind: "import" as const, id, state: fs.existsSync(path.join(dir, "cancel")) ? "cancelling" : "running" };
@@ -273,7 +274,7 @@ export function validateImport(home: string, id: string, value: unknown) {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
     if (runningAlive(dir)) throw new PackdeckError("import is still running");
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTree(dir, true);
     throw new PackdeckError("import was interrupted; stage again");
   }
   const draft = read(home, id);
@@ -344,10 +345,10 @@ export function confirmImport(home: string, id: string) {
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
     fs.renameSync(temporary, target);
   } finally {
-    fs.rmSync(temporary, { recursive: true, force: true });
+    removeTree(temporary, true);
   }
   try {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTree(dir, true);
     return pack;
   } catch {
     return { ...pack, cleanupWarning: `Saved; cancel draft ${id} to remove its scratch` };
@@ -358,7 +359,7 @@ export function cancelImport(home: string, id: string) {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
     if (!runningAlive(dir)) {
-      fs.rmSync(dir, { recursive: true, force: true });
+      removeTree(dir, true);
       return { cancelled: true };
     }
     try {
@@ -369,6 +370,6 @@ export function cancelImport(home: string, id: string) {
     }
     if (fs.existsSync(path.join(dir, "running"))) return { cancelling: true };
   }
-  fs.rmSync(dir, { recursive: true, force: true });
+  removeTree(dir, true);
   return { cancelled: true };
 }

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { removeTree } from "./remove-tree.ts";
 
 export const DRAFT_LIFETIME_MS = 24 * 60 * 60 * 1000;
 
@@ -33,7 +34,7 @@ export function cleanExpiredDrafts(home: string): void {
     const target = path.join(root, entry.name);
     const running = entry.isDirectory() && fs.existsSync(path.join(target, "running"));
     if (running) {
-      if (!runningAlive(target)) fs.rmSync(target, { recursive: true, force: true });
+      if (!runningAlive(target)) removeTree(target, true);
       continue;
     }
     const file = entry.isDirectory() ? path.join(target, "draft.json") : target;
@@ -41,9 +42,9 @@ export function cleanExpiredDrafts(home: string): void {
     try {
       expires = JSON.parse(fs.readFileSync(file, "utf8")).expires;
     } catch {
-      if (entry.isDirectory() && Date.now() - fs.statSync(target).mtimeMs > DRAFT_LIFETIME_MS) fs.rmSync(target, { recursive: true, force: true });
+      if (entry.isDirectory() && Date.now() - fs.statSync(target).mtimeMs > DRAFT_LIFETIME_MS) removeTree(target, true);
       continue;
     }
-    if (typeof expires === "number" && Date.now() > expires) fs.rmSync(target, { recursive: true, force: true });
+    if (typeof expires === "number" && Date.now() > expires) removeTree(target, true);
   }
 }

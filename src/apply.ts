@@ -145,7 +145,14 @@ function assertGrokSettingsProtected(options: ApplyOptions, files: string[]): vo
         return process.platform === "win32" ? resolved.toLowerCase() : resolved;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        if (fs.existsSync(current) || path.dirname(current) === current) throw error;
+        let existing: fs.Stats | undefined;
+        try {
+          existing = fs.lstatSync(current);
+        } catch (linkError) {
+          if ((linkError as NodeJS.ErrnoException).code !== "ENOENT") throw linkError;
+        }
+        if (existing?.isSymbolicLink()) throw new PackdeckError("Grok settings are protected; an agent settings link cannot be resolved");
+        if (existing || path.dirname(current) === current) throw error;
         rest.unshift(path.basename(current));
         current = path.dirname(current);
       }

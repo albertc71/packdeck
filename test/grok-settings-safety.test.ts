@@ -74,3 +74,18 @@ test("Grok settings protection refuses hard-linked agent settings on apply and r
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Grok settings protection rejects an unresolved settings-directory link", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-dangling-"));
+  const homes = defaultHomes(root);
+  try {
+    fs.symlinkSync(homes.grok, homes.codex, process.platform === "win32" ? "junction" : "dir");
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+    engine.createProfile("Daily mix");
+    assert.throws(() => engine.on("Daily mix"), /Grok.*settings.*protected/i);
+    assert.equal(fs.existsSync(path.join(homes.grok, "config.toml")), false);
+    assert.equal(engine.status().profiles[0].on, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

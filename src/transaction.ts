@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { removeTree } from "./remove-tree.ts";
 
 function busy(lock: string): never {
   throw new Error(`Packdeck is writing this library; try again. If no Packdeck process is running, inspect ${lock}`);
@@ -58,7 +59,7 @@ export function withWriteLock<T>(home: string, operation: () => T): T {
     }
     try {
       for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
-        if (entry.isDirectory() && /^\.(?:import|publish)-[A-Za-z0-9]{6}$/.test(entry.name)) fs.rmSync(path.join(home, entry.name), { recursive: true, force: true });
+        if (entry.isDirectory() && /^\.(?:import|publish)-[A-Za-z0-9]{6}$/.test(entry.name)) removeTree(path.join(home, entry.name), true);
       }
       return operation();
     } finally {
