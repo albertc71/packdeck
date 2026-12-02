@@ -150,10 +150,10 @@ internal static class IntegrityProbe
 
     private static void RunChild(bool isolated, string allowed, string outside, string result)
     {
-        if (isolated) LowerProcessIntegrity();
-        using (var output = new StreamWriter(result, false) { AutoFlush = true })
+        try
         {
-            try
+            if (isolated) LowerProcessIntegrity();
+            using (var output = new StreamWriter(result, false) { AutoFlush = true })
             {
                 string expected = isolated ? LowIntegrity : MediumIntegrity;
                 string actual = ProcessIntegrity();
@@ -164,11 +164,11 @@ internal static class IntegrityProbe
                 Probe(output, "dummy Packdeck library", Path.Combine(outside, ".packdeck", "library.txt"), Encoding.UTF8.GetString, "outside-library-marker", isolated);
                 Probe(output, "dummy user hook", Path.Combine(outside, "hooks", "hook.dll"), LoadHook, "inert-hook-marker", isolated);
             }
-            catch (Exception error)
-            {
-                output.WriteLine("probe failed: " + error.GetType().Name + ": " + error.Message);
-                throw;
-            }
+        }
+        catch (Exception error)
+        {
+            File.AppendAllText(result, "probe failed: " + error.GetType().Name + ": " + error.Message + Environment.NewLine);
+            throw;
         }
     }
 
