@@ -19,6 +19,7 @@ internal static class AppContainerProbe
     private const int TokenAppContainerSid = 31;
     private const int ErrorInsufficientBuffer = 122;
     private const int AccessDenied = unchecked((int)0x80070005);
+    private const uint LabelSecurityInformation = 0x00000010;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Capabilities
@@ -55,6 +56,8 @@ internal static class AppContainerProbe
     private static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
     [DllImport("advapi32.dll")]
     private static extern IntPtr FreeSid(IntPtr sid);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern bool SetFileSecurityW(string path, uint securityInformation, byte[] descriptor);
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr buffer, int size, out int required);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -253,6 +256,15 @@ internal static class AppContainerProbe
         Directory.SetAccessControl(directory, acl);
     }
 
+    private static void AllowLowIntegrityWrites(string directory)
+    {
+        // Discretionary grants cannot override the AppContainer token's no-write-up check.
+        var label = new RawSecurityDescriptor("S:(ML;OICI;NW;;;LW)");
+        byte[] descriptor = new byte[label.BinaryLength];
+        label.GetBinaryForm(descriptor, 0);
+        CheckWin32(SetFileSecurityW(directory, LabelSecurityInformation, descriptor), "Set the disposable results integrity label");
+    }
+
     private static void WriteInertHook(string directory)
     {
         var name = new AssemblyName("PackdeckInertHook");
@@ -307,6 +319,7 @@ internal static class AppContainerProbe
             GrantDirectory(scratch, sid, FileSystemRights.Traverse, InheritanceFlags.None);
             GrantDirectory(allowed, sid, FileSystemRights.ReadAndExecute, Inherit);
             GrantDirectory(results, sid, FileSystemRights.Modify, Inherit);
+            AllowLowIntegrityWrites(results);
 
             Console.WriteLine("Launcher: not elevated; derived identity only, no registered profile.");
             Launch(application, null, allowed, outside, results);
