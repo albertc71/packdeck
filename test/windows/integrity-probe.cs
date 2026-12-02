@@ -8,24 +8,25 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 
-internal static class AppContainerProbe
+internal static class IntegrityProbe
 {
-    private const uint ExtendedStartupInfoPresent = 0x00080000;
     private const uint CreateUnicodeEnvironment = 0x00000400;
     private const uint CreateNoWindow = 0x08000000;
-    private const int SecurityCapabilitiesAttribute = 0x00020009;
-    private const int TokenIsAppContainer = 29;
-    private const int TokenCapabilities = 30;
-    private const int TokenAppContainerSid = 31;
+    private const uint TokenAdjustDefault = 0x0080;
+    private const uint TokenQuery = 0x0008;
+    private const uint GroupIntegrity = 0x0020;
+    private const int TokenIntegrityLevel = 25;
     private const int ErrorInsufficientBuffer = 122;
     private const int AccessDenied = unchecked((int)0x80070005);
     private const uint LabelSecurityInformation = 0x00000010;
+    private const string LowIntegrity = "S-1-16-4096";
+    private const string MediumIntegrity = "S-1-16-8192";
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct Capabilities
+    private struct MandatoryLabel
     {
-        public IntPtr Sid, Groups;
-        public uint Count, Reserved;
+        public IntPtr Sid;
+        public uint Attributes;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -39,35 +40,24 @@ internal static class AppContainerProbe
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct StartupInfoEx
-    {
-        public StartupInfo Info;
-        public IntPtr Attributes;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     private struct ProcessInfo
     {
         public IntPtr Process, Thread;
         public uint ProcessId, ThreadId;
     }
 
-    [DllImport("userenv.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
-    [DllImport("advapi32.dll")]
-    private static extern IntPtr FreeSid(IntPtr sid);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool SetTokenInformation(IntPtr token, int kind, IntPtr buffer, int size);
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern bool SetFileSecurityW(string path, uint securityInformation, byte[] descriptor);
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr buffer, int size, out int required);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr value, IntPtr size, IntPtr previous, IntPtr returned);
-    [DllImport("kernel32.dll")]
-    private static extern void DeleteProcThreadAttributeList(IntPtr list);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern bool CreateProcessW(string application, StringBuilder commandLine, IntPtr processSecurity, IntPtr threadSecurity, bool inheritHandles, uint flags, IntPtr environment, string cwd, ref StartupInfoEx startup, out ProcessInfo process);
+    private static extern bool CreateProcessW(string application, StringBuilder commandLine, IntPtr processSecurity, IntPtr threadSecurity, bool inheritHandles, uint flags, IntPtr environment, string cwd, ref StartupInfo startup, out ProcessInfo process);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -76,14 +66,6 @@ internal static class AppContainerProbe
     private static extern bool TerminateProcess(IntPtr process, uint code);
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr handle);
-
-    private static SecurityIdentifier DeriveSid(string name)
-    {
-        IntPtr sid;
-        Marshal.ThrowExceptionForHR(DeriveAppContainerSidFromAppContainerName(name, out sid));
-        try { return new SecurityIdentifier(sid); }
-        finally { FreeSid(sid); }
-    }
 
     private static void Require(bool condition, string failure)
     {
@@ -99,35 +81,48 @@ internal static class AppContainerProbe
         }
     }
 
-    private static T ReadToken<T>(IntPtr token, int kind, Func<IntPtr, T> read)
+    private static void LowerProcessIntegrity()
     {
-        int size;
-        GetTokenInformation(token, kind, IntPtr.Zero, 0, out size);
-        CheckWin32(Marshal.GetLastWin32Error() == ErrorInsufficientBuffer && size > 0, "Size token information");
+        var sid = new SecurityIdentifier(LowIntegrity);
+        var bytes = new byte[sid.BinaryLength];
+        sid.GetBinaryForm(bytes, 0);
+        int headerSize = Marshal.SizeOf(typeof(MandatoryLabel));
+        int size = headerSize + bytes.Length;
         IntPtr buffer = Marshal.AllocHGlobal(size);
+        IntPtr token = IntPtr.Zero;
         try
         {
-            CheckWin32(GetTokenInformation(token, kind, buffer, size, out size), "Read token information");
-            return read(buffer);
+            IntPtr sidBuffer = IntPtr.Add(buffer, headerSize);
+            Marshal.Copy(bytes, 0, sidBuffer, bytes.Length);
+            Marshal.StructureToPtr(new MandatoryLabel { Sid = sidBuffer, Attributes = GroupIntegrity }, buffer, false);
+            CheckWin32(OpenProcessToken(GetCurrentProcess(), TokenAdjustDefault, out token), "Open the child process token for adjustment");
+            CheckWin32(SetTokenInformation(token, TokenIntegrityLevel, buffer, size), "Lower the child process token to Low integrity");
         }
-        finally { Marshal.FreeHGlobal(buffer); }
+        finally
+        {
+            if (token != IntPtr.Zero) CloseHandle(token);
+            Marshal.FreeHGlobal(buffer);
+        }
     }
 
-    private static void ProbeToken(string expectedSid, TextWriter output)
+    private static string ProcessIntegrity()
     {
-        using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+        IntPtr token;
+        CheckWin32(OpenProcessToken(GetCurrentProcess(), TokenQuery, out token), "Open the child process token for verification");
+        IntPtr buffer = IntPtr.Zero;
+        try
         {
-            bool isolated = ReadToken(identity.Token, TokenIsAppContainer, p => Marshal.ReadInt32(p)) != 0;
-            Require(isolated == (expectedSid != "control"), "The child has the wrong token type.");
-            if (!isolated)
-            {
-                output.WriteLine("token: ordinary process");
-                return;
-            }
-            var sid = ReadToken(identity.Token, TokenAppContainerSid, p => new SecurityIdentifier(Marshal.ReadIntPtr(p)));
-            Require(sid.Value == expectedSid, "The child has the wrong AppContainer identity.");
-            Require(ReadToken(identity.Token, TokenCapabilities, p => Marshal.ReadInt32(p)) == 0, "The AppContainer has capabilities.");
-            output.WriteLine("token: AppContainer, expected SID, zero capabilities");
+            int size;
+            GetTokenInformation(token, TokenIntegrityLevel, IntPtr.Zero, 0, out size);
+            CheckWin32(Marshal.GetLastWin32Error() == ErrorInsufficientBuffer && size > 0, "Size the process integrity label");
+            buffer = Marshal.AllocHGlobal(size);
+            CheckWin32(GetTokenInformation(token, TokenIntegrityLevel, buffer, size, out size), "Read the process integrity label");
+            return new SecurityIdentifier(Marshal.ReadIntPtr(buffer)).Value;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+            CloseHandle(token);
         }
     }
 
@@ -141,7 +136,7 @@ internal static class AppContainerProbe
             output.WriteLine(label + ": access denied (0x80070005)");
             return;
         }
-        Require(!denied, label + ": the AppContainer accessed the outside fixture.");
+        Require(!denied, label + ": the Low-integrity process accessed the protected fixture.");
         string result = consume(bytes);
         Require(result == marker, label + ": wrong fixture marker.");
         output.WriteLine(label + ": " + result);
@@ -153,18 +148,21 @@ internal static class AppContainerProbe
         return (string)assembly.GetType("InertHook", true).GetMethod("Marker").Invoke(null, null);
     }
 
-    private static void RunChild(string expectedSid, string allowed, string outside, string result)
+    private static void RunChild(bool isolated, string allowed, string outside, string result)
     {
+        if (isolated) LowerProcessIntegrity();
         using (var output = new StreamWriter(result, false) { AutoFlush = true })
         {
             try
             {
-                ProbeToken(expectedSid, output);
+                string expected = isolated ? LowIntegrity : MediumIntegrity;
+                string actual = ProcessIntegrity();
+                Require(actual == expected, "The child has an unexpected process integrity level: " + actual + ".");
+                output.WriteLine("process token: " + (isolated ? "Low" : "Medium") + " integrity (" + actual + ")");
                 Probe(output, "scratch library", Path.Combine(allowed, "library.txt"), Encoding.UTF8.GetString, "allowed-library-marker", false);
                 Probe(output, "scratch hook", Path.Combine(allowed, "hook.dll"), LoadHook, "inert-hook-marker", false);
-                bool denied = expectedSid != "control";
-                Probe(output, "dummy Packdeck library", Path.Combine(outside, ".packdeck", "library.txt"), Encoding.UTF8.GetString, "outside-library-marker", denied);
-                Probe(output, "dummy user hook", Path.Combine(outside, "hooks", "hook.dll"), LoadHook, "inert-hook-marker", denied);
+                Probe(output, "dummy Packdeck library", Path.Combine(outside, ".packdeck", "library.txt"), Encoding.UTF8.GetString, "outside-library-marker", isolated);
+                Probe(output, "dummy user hook", Path.Combine(outside, "hooks", "hook.dll"), LoadHook, "inert-hook-marker", isolated);
             }
             catch (Exception error)
             {
@@ -174,43 +172,18 @@ internal static class AppContainerProbe
         }
     }
 
-    private static void Launch(string application, SecurityIdentifier sid, string allowed, string outside, string results)
+    private static void Launch(string application, bool isolated, string allowed, string outside, string results)
     {
-        var startup = new StartupInfoEx();
+        var startup = new StartupInfo { Size = (uint)Marshal.SizeOf(typeof(StartupInfo)) };
         var process = new ProcessInfo();
-        IntPtr list = IntPtr.Zero, capabilities = IntPtr.Zero, sidBuffer = IntPtr.Zero;
-        bool initialized = false;
         IntPtr environment = IntPtr.Zero;
-        bool isolated = sid != null;
         string label = isolated ? "isolated" : "control";
         string log = Path.Combine(results, label + ".txt");
         Console.WriteLine("[" + label + "]");
         try
         {
             uint flags = CreateUnicodeEnvironment | CreateNoWindow;
-            startup.Info.Size = (uint)Marshal.SizeOf(typeof(StartupInfo));
-            if (isolated)
-            {
-                IntPtr size = IntPtr.Zero;
-                InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
-                CheckWin32(Marshal.GetLastWin32Error() == ErrorInsufficientBuffer && size != IntPtr.Zero, "Size process attribute list");
-                list = Marshal.AllocHGlobal(size);
-                CheckWin32(InitializeProcThreadAttributeList(list, 1, 0, ref size), "Initialize process attribute list");
-                initialized = true;
-                var sidBytes = new byte[sid.BinaryLength];
-                sid.GetBinaryForm(sidBytes, 0);
-                sidBuffer = Marshal.AllocHGlobal(sidBytes.Length);
-                Marshal.Copy(sidBytes, 0, sidBuffer, sidBytes.Length);
-                int capabilitiesSize = Marshal.SizeOf(typeof(Capabilities));
-                capabilities = Marshal.AllocHGlobal(capabilitiesSize);
-                Marshal.StructureToPtr(new Capabilities { Sid = sidBuffer }, capabilities, false);
-                CheckWin32(UpdateProcThreadAttribute(list, 0, (IntPtr)SecurityCapabilitiesAttribute, capabilities, (IntPtr)capabilitiesSize, IntPtr.Zero, IntPtr.Zero), "Set AppContainer capabilities");
-                startup.Info.Size = (uint)Marshal.SizeOf(typeof(StartupInfoEx));
-                startup.Attributes = list;
-                flags |= ExtendedStartupInfoPresent;
-            }
-
-            var command = new StringBuilder("\"" + application + "\" child " + (isolated ? sid.Value : "control") +
+            var command = new StringBuilder("\"" + application + "\" child " + label +
                 " \"" + allowed + "\" \"" + outside + "\" \"" + log + "\"");
             string windows = Path.GetDirectoryName(Environment.SystemDirectory);
             environment = Marshal.StringToHGlobalUni("APPDATA=" + allowed + "\0HOME=" + allowed + "\0LOCALAPPDATA=" + allowed +
@@ -234,10 +207,6 @@ internal static class AppContainerProbe
         {
             if (process.Thread != IntPtr.Zero) CloseHandle(process.Thread);
             if (process.Process != IntPtr.Zero) CloseHandle(process.Process);
-            if (initialized) DeleteProcThreadAttributeList(list);
-            Marshal.FreeHGlobal(list);
-            Marshal.FreeHGlobal(capabilities);
-            Marshal.FreeHGlobal(sidBuffer);
             Marshal.FreeHGlobal(environment);
         }
     }
@@ -249,20 +218,12 @@ internal static class AppContainerProbe
         return new FileSystemAccessRule(sid, rights, inheritance, PropagationFlags.None, AccessControlType.Allow);
     }
 
-    private static void GrantDirectory(string directory, SecurityIdentifier sid, FileSystemRights rights, InheritanceFlags inheritance)
+    private static void SetIntegrityLabel(string path, string sddl, string operation)
     {
-        var acl = Directory.GetAccessControl(directory);
-        acl.AddAccessRule(Grant(sid, rights, inheritance));
-        Directory.SetAccessControl(directory, acl);
-    }
-
-    private static void AllowLowIntegrityWrites(string directory)
-    {
-        // Discretionary grants cannot override the AppContainer token's no-write-up check.
-        var label = new RawSecurityDescriptor("S:(ML;OICI;NW;;;LW)");
+        var label = new RawSecurityDescriptor(sddl);
         byte[] descriptor = new byte[label.BinaryLength];
         label.GetBinaryForm(descriptor, 0);
-        CheckWin32(SetFileSecurityW(directory, LabelSecurityInformation, descriptor), "Set the disposable results integrity label");
+        CheckWin32(SetFileSecurityW(path, LabelSecurityInformation, descriptor), operation);
     }
 
     private static void WriteInertHook(string directory)
@@ -297,7 +258,7 @@ internal static class AppContainerProbe
         string hooks = Path.Combine(outside, "hooks");
         string results = Path.Combine(scratch, "results");
 
-        // An inherited grant to all app packages would invalidate the outside-file control.
+        // Both children use the same discretionary permissions so only the mandatory label differs.
         var acl = new DirectorySecurity();
         acl.SetAccessRuleProtection(true, false);
         acl.AddAccessRule(Grant(user, FileSystemRights.FullControl, Inherit));
@@ -308,22 +269,24 @@ internal static class AppContainerProbe
             Directory.CreateDirectory(library);
             Directory.CreateDirectory(hooks);
             Directory.CreateDirectory(results);
-            string application = Path.Combine(allowed, "appcontainer-probe.exe");
+            string application = Path.Combine(allowed, "integrity-probe.exe");
             File.Copy(Assembly.GetExecutingAssembly().Location, application);
             WriteInertHook(allowed);
-            File.Copy(Path.Combine(allowed, "hook.dll"), Path.Combine(hooks, "hook.dll"));
+            string outsideHook = Path.Combine(hooks, "hook.dll");
+            File.Copy(Path.Combine(allowed, "hook.dll"), outsideHook);
             File.WriteAllText(Path.Combine(allowed, "library.txt"), "allowed-library-marker");
-            File.WriteAllText(Path.Combine(library, "library.txt"), "outside-library-marker");
+            string outsideLibrary = Path.Combine(library, "library.txt");
+            File.WriteAllText(outsideLibrary, "outside-library-marker");
 
-            SecurityIdentifier sid = DeriveSid(name);
-            GrantDirectory(scratch, sid, FileSystemRights.Traverse, InheritanceFlags.None);
-            GrantDirectory(allowed, sid, FileSystemRights.ReadAndExecute, Inherit);
-            GrantDirectory(results, sid, FileSystemRights.Modify, Inherit);
-            AllowLowIntegrityWrites(results);
+            // Windows defaults to no-write-up, so denying reads requires an explicit NR label.
+            const string noReadUp = "S:(ML;;NWNR;;;ME)";
+            SetIntegrityLabel(outsideLibrary, noReadUp, "Protect the dummy Packdeck library");
+            SetIntegrityLabel(outsideHook, noReadUp, "Protect the dummy hook");
+            SetIntegrityLabel(results, "S:(ML;OICI;NW;;;LW)", "Allow Low-integrity writes to disposable results");
 
-            Console.WriteLine("Launcher: not elevated; derived identity only, no registered profile.");
-            Launch(application, null, allowed, outside, results);
-            Launch(application, sid, allowed, outside, results);
+            Console.WriteLine("Launcher: not elevated; labels applied to two dummy files and disposable results only.");
+            Launch(application, false, allowed, outside, results);
+            Launch(application, true, allowed, outside, results);
         }
         finally
         {
@@ -336,7 +299,8 @@ internal static class AppContainerProbe
     {
         try
         {
-            if (args.Length == 5 && args[0] == "child") RunChild(args[1], args[2], args[3], args[4]);
+            if (args.Length == 5 && args[0] == "child" && (args[1] == "control" || args[1] == "isolated"))
+                RunChild(args[1] == "isolated", args[2], args[3], args[4]);
             else if (args.Length == 1) Run(args[0]);
             else throw new ArgumentException("Pass an existing disposable scratch directory.");
             return 0;

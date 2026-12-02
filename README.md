@@ -61,7 +61,7 @@ Packdeck switches an installed plugin in Claude Code, Codex, and Antigravity whe
 
 ## Windows isolation probe
 
-The optional [AppContainer probe](test/windows/appcontainer-probe.cs) checks Windows access controls with a dummy Packdeck library and an inert hook. It registers no profile and does not need a provider or an account.
+The optional [Windows integrity probe](test/windows/integrity-probe.cs) checks whether a Low-integrity child can read a dummy Packdeck library or load an inert hook when both files have explicit Windows no-read-up labels. It does not need a provider, a registered profile, or an account.
 
 Run these commands from the project root in non-elevated, 64-bit Windows PowerShell. Replace `<scratch-directory>` with an existing disposable directory:
 
@@ -70,8 +70,8 @@ $scratch = '<scratch-directory>'
 $build = Join-Path $scratch ('probe-build-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($build)
 try {
-    $exe = Join-Path $build 'appcontainer-probe.exe'
-    & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /noconfig /r:System.dll /target:exe "/out:$exe" .\test\windows\appcontainer-probe.cs
+    $exe = Join-Path $build 'integrity-probe.exe'
+    & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /noconfig /r:System.dll /target:exe "/out:$exe" .\test\windows\integrity-probe.cs
     if ($LASTEXITCODE -ne 0) { throw 'The probe did not compile.' }
     & $exe $scratch
     if ($LASTEXITCODE -ne 0) { throw 'The probe did not pass.' }
@@ -80,4 +80,4 @@ try {
 }
 ```
 
-This checks the two disposable paths, not a provider's hook discovery or files with different permissions. A passing probe does not qualify a subscription connection.
+The child lowers its own process integrity before reading either fixture. Windows does not deny reads by default, so this check says nothing about unlabeled files, provider startup, or provider hook discovery. A passing probe does not qualify a subscription connection.
