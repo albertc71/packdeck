@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { packDir, skillLinkName } from "./paths.ts";
 import { discoverSkills } from "./skills.ts";
+import { atomicWrite } from "./transaction.ts";
 import type { Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export class PackdeckError extends Error {
@@ -32,7 +33,7 @@ export function loadPacks(home: string): PackRecord[] {
 export function savePack(home: string, pack: PackRecord): void {
   const directory = packDir(home, pack.id);
   fs.mkdirSync(directory, { recursive: true });
-  fs.writeFileSync(path.join(directory, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
+  atomicWrite(path.join(directory, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
 }
 
 export function loadProfiles(home: string): Profile[] {
@@ -40,7 +41,7 @@ export function loadProfiles(home: string): Profile[] {
 }
 
 export function saveProfiles(home: string, profiles: Profile[]): void {
-  fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n");
+  atomicWrite(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n");
 }
 
 export function loadSwitches(home: string): SkillSwitch[] {
@@ -213,7 +214,7 @@ function foldersFor(skillFolders: string[], subpath: string | null): string[] {
   return subpath ? skillFolders.map((folder) => `${subpath}/${folder}`.replace(/\/+$/, "")) : skillFolders;
 }
 
-function describePack(
+export function describePack(
   directory: string,
   id: string,
   source: string,
@@ -354,12 +355,12 @@ function checkedOut(directory: string, fallback: string | null, commit: boolean,
   return { branch: commit ? fallback : checked ?? fallback, defaultBranch };
 }
 
-export function addPack(home: string, source: string, skillFolders: string[] = []): PackRecord {
+export function addPack(home: string, source: string, skillFolders: string[] = [], resolved?: ReturnType<typeof located>): PackRecord {
   ensureHome(home);
   const parsed = parseSource(source);
   const sameSource = loadPacks(home).find((pack) => pack.source === source);
   if (sameSource) return reopen(home, sameSource, skillFolders, storedSubpath(parsed, sameSource.branch));
-  const locatedSource = parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed);
+  const locatedSource = resolved ?? (parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed));
   const existing = loadPacks(home).find((pack) => pack.id === locatedSource.id);
   if (existing && locatedSource.git && !sameVersion(existing, parsed, locatedSource.branch, locatedSource.commit)) {
     throw new PackdeckError(`${existing.id} is already added`);
@@ -396,6 +397,28 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
   }
 }
 
+export function addPackAtomic(home: string, source: string, skillFolders: string[] = []): PackRecord {
+  const parsed = parseSource(source);
+  const packs = loadPacks(home);
+  if (packs.some((pack) => pack.source === source)) return addPack(home, source, skillFolders);
+  const locatedSource = parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed);
+  if (packs.some((pack) => pack.id === locatedSource.id)) return addPack(home, source, skillFolders, locatedSource);
+  const staging = fs.mkdtempSync(path.join(home, ".import-"));
+  try {
+    const candidate = addPack(staging, source, skillFolders, locatedSource);
+    const existing = loadPacks(home).find((pack) => pack.id === candidate.id || pack.source === source);
+    if (existing) return addPack(home, source, skillFolders);
+    const from = packDir(staging, candidate.id);
+    const to = packDir(home, candidate.id);
+    const pack = { ...candidate, skills: candidate.skills.map((skill) => ({ ...skill, directory: path.join(to, path.relative(from, skill.directory)) })) };
+    atomicWrite(path.join(from, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
+    fs.renameSync(from, to);
+    return pack;
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
 export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
   ensureHome(home);
   const found: SkillRecord[] = [];
@@ -424,6 +447,7 @@ export function profileSkills(profile: Profile, packs: PackRecord[]): SkillRecor
   for (const member of profile.members) {
     const pack = packs.find((item) => item.id === member.packId);
     if (!pack) throw new PackdeckError(`unknown pack ${member.packId}`);
+    if (pack.libraryOnly) throw new PackdeckError(`${pack.id} is library-only and cannot be switched on`);
     // A named skill keeps one copy when the pack has two folders with that name.
     const skills = member.skillName ? copiesOf(pack, member.skillName) : pack.skills;
     chosen.push(...skills);

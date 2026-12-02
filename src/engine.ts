@@ -6,7 +6,7 @@ import { homesFromEnv, pluginSlug } from "./paths.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
   PackdeckError,
-  addPack,
+  addPackAtomic,
   assertUniqueNames,
   ensureHome,
   loadPacks,
@@ -20,6 +20,9 @@ import {
   scanInstalled,
 } from "./store.ts";
 import type { ApplyOptions, ApplyReport, Homes, Profile, SkillRecord } from "./types.ts";
+import { withWriteLock } from "./transaction.ts";
+import { cancelMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
+import { cancelImport, confirmImport, inspectImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
@@ -27,9 +30,45 @@ export interface EngineOptions extends ApplyOptions {
 
 export function openEngine(options: EngineOptions) {
   ensureHome(options.home);
-  return {
+  const engine = {
     add(source: string, skillFolders: string[] = []) {
-      return addPack(options.home, source, skillFolders);
+      return addPackAtomic(options.home, source, skillFolders);
+    },
+    stageMix(name: string, profiles: string[]) {
+      return stageMix(options.home, name, profiles);
+    },
+    stageImport(source: string, started?: (id: string) => void) {
+      return stageImport(options.home, source, started);
+    },
+    stageFolder(source: string, started?: (id: string) => void) {
+      return stageFolder(options.home, source, started);
+    },
+    inspectDraft(id: string) {
+      return isImport(options.home, id) ? inspectImport(options.home, id) : inspectMix(options.home, id);
+    },
+    draftRequest(id: string, text: string) {
+      if (text.length > 4096) throw new PackdeckError("request is too long");
+      const draft = isImport(options.home, id) ? inspectImport(options.home, id) : inspectMix(options.home, id);
+      if (!("choices" in draft)) throw new PackdeckError("import is still running");
+      const publicSource = draft.kind === "import" && "publicSource" in draft && draft.publicSource;
+      const packs = new Map(loadPacks(options.home).map((pack) => [pack.id, pack]));
+      return { request: text, choices: draft.choices.map((choice) => {
+        if ("name" in choice) return { code: choice.code, label: publicSource ? choice.name : `Skill ${choice.code}` };
+        const pack = packs.get(choice.member.packId);
+        const source = pack?.source.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "") ?? "";
+        const github = pack && typeof pack.commit === "string" && pack.commit.length > 0 && (/github\.com[:/][^/]+\/[^/]+(?:\/(?:tree|blob)\/.+)?$/i.test(source) || /^[^/\\]+\/[^/\\]+$/.test(source));
+        const label = choice.member.skillName ? "Single skill" : "Whole pack";
+        return { code: choice.code, label: github ? `${label} ${choice.member.skillName ? `${choice.member.skillName} (${pack.id})` : pack.id}` : `${label} ${choice.code}` };
+      }), response: { selection: ["selection codes"] } };
+    },
+    validateDraft(id: string, draft: unknown) {
+      return isImport(options.home, id) ? validateImport(options.home, id, draft) : validateMix(options.home, id, draft);
+    },
+    confirmDraft(id: string) {
+      return isImport(options.home, id) ? confirmImport(options.home, id) : confirmMix(options.home, id);
+    },
+    cancelDraft(id: string) {
+      return isImport(options.home, id) ? cancelImport(options.home, id) : cancelMix(options.home, id);
     },
     list() {
       const packs = loadPacks(options.home);
@@ -111,6 +150,30 @@ export function openEngine(options: EngineOptions) {
       restore(options.home, options);
     },
   };
+  return {
+    ...engine,
+    add: (...args: Parameters<typeof engine.add>) => withWriteLock(options.home, () => engine.add(...args)),
+    scan: () => withWriteLock(options.home, () => engine.scan()),
+    createProfile: (...args: Parameters<typeof engine.createProfile>) => withWriteLock(options.home, () => engine.createProfile(...args)),
+    addToProfile: (...args: Parameters<typeof engine.addToProfile>) => withWriteLock(options.home, () => engine.addToProfile(...args)),
+    on: (...args: Parameters<typeof engine.on>) => withWriteLock(options.home, () => engine.on(...args)),
+    off: (...args: Parameters<typeof engine.off>) => withWriteLock(options.home, () => engine.off(...args)),
+    skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => withWriteLock(options.home, () => engine.skillSwitch(...args)),
+    setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => withWriteLock(options.home, () => engine.setSingleSkillSwitch(...args)),
+    restore: () => withWriteLock(options.home, () => engine.restore()),
+    stageMix: (...args: Parameters<typeof engine.stageMix>) => withWriteLock(options.home, () => engine.stageMix(...args)),
+    stageFolder: (...args: Parameters<typeof engine.stageFolder>) => withWriteLock(options.home, () => engine.stageFolder(...args)),
+    inspectDraft: (...args: Parameters<typeof engine.inspectDraft>) => withWriteLock(options.home, () => engine.inspectDraft(...args)),
+    draftRequest: (...args: Parameters<typeof engine.draftRequest>) => withWriteLock(options.home, () => engine.draftRequest(...args)),
+    validateDraft: (...args: Parameters<typeof engine.validateDraft>) => withWriteLock(options.home, () => engine.validateDraft(...args)),
+    confirmDraft: (...args: Parameters<typeof engine.confirmDraft>) => withWriteLock(options.home, () => engine.confirmDraft(...args)),
+    cancelDraft: (...args: Parameters<typeof engine.cancelDraft>) => withWriteLock(options.home, () => engine.cancelDraft(...args)),
+  };
+}
+
+function isImport(home: string, id: string): boolean {
+  if (!/^[0-9a-f-]{36}$/.test(id)) throw new PackdeckError("invalid draft id");
+  return fs.existsSync(path.join(home, "drafts", id, "draft.json")) || fs.existsSync(path.join(home, "drafts", id, "running"));
 }
 
 export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
