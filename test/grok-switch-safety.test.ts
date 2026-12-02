@@ -46,3 +46,23 @@ test("a linked agent home cannot bypass Grok settings protection", () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("shared Grok skill names explain how to select the supported copy", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-shared-skill-"));
+  const homes = defaultHomes(root);
+  try {
+    for (const home of [homes.grok, homes.claude]) {
+      const folder = path.join(home, "skills", "tdd");
+      fs.mkdirSync(path.dirname(folder), { recursive: true });
+      fs.cpSync(fixture, folder, { recursive: true });
+    }
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+    engine.scan();
+    assert.throws(() => engine.skillSwitch("tdd", false), /Grok.*unavailable.*--pack/i);
+    assert.deepEqual(engine.status().switches, []);
+    engine.skillSwitch("tdd", false, "installed:claude");
+    assert.equal(engine.status().switches[0].packId, "installed:claude");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
