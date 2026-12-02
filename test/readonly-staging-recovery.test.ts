@@ -50,8 +50,7 @@ test("a failed publication removes read-only staging before the next write", (t)
   assert.equal(fs.readFileSync(path.join(blocked, "occupied"), "utf8"), "keep");
 });
 
-test("an interrupted read-only draft can be cancelled", async (t) => {
-  const { cancelImport } = await import("../src/import-draft.ts");
+test("an interrupted read-only import can be cancelled through the engine", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-draft-recovery-"));
   const homes = defaultHomes(root);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
@@ -61,11 +60,12 @@ test("an interrupted read-only draft can be cancelled", async (t) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.copyFileSync(path.join(fixture, "skills", "tdd", "SKILL.md"), file);
   fs.chmodSync(file, 0o444);
+  fs.writeFileSync(path.join(draft, "running"), JSON.stringify({ pid: process.pid, started: 0 }));
   t.after(() => {
     if (fs.existsSync(file)) fs.chmodSync(file, 0o644);
     removeTree(root, true);
   });
-  assert.deepEqual(cancelImport(homes.packdeck, id), { cancelled: true });
+  assert.deepEqual(engine.cancelDraft(id), { cancelled: true });
   assert.equal(fs.existsSync(draft), false);
   engine.createProfile("Recovered");
   assert.equal(engine.status().profiles[0].name, "Recovered");
