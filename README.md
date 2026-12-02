@@ -58,3 +58,26 @@ Packdeck follows `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `GROK_HOME` when set, an
 Packdeck changes the home passed to Claude Code, Codex, or Grok Build commands only when you set the matching `PACKDECK_*_HOME` override. `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits, not the `agy` executable’s home. Use `PACKDECK_REGISTER_CLI=0` to apply settings without invoking the agents.
 
 Packdeck switches an installed plugin in Claude Code, Codex, and Antigravity when a profile holds that pack as a whole pack, even beside other members. The installed plugin is on only when a profile that holds only that pack is on. `single-skill-switch` is off by default, so a profile that holds single skills from the pack does not switch the installed plugin. `packdeck setting single-skill-switch on` turns it on: an installed plugin stays off once any profile holds a skill from that pack, unless a profile that holds only that pack is on. `status` shows the setting. Turning it off restores the previous installed-plugin setting in Claude Code, Codex, and Antigravity when no whole-pack profile still manages it; a JSON setting changed since Packdeck wrote it is left alone. Turning a profile on or off, adding a skill to a profile that is on, switching a skill, and setting `single-skill-switch` also ask Claude Code, Antigravity, and Grok Build to enable or disable plugins. For Codex, Packdeck installs enabled profile plugins from its local marketplace and switches them in Codex settings. `packdeck restore` also uninstalls the Codex profile plugins this Packdeck library installed. Grok Build reuses profile plugins it already installed from this Packdeck library instead of reinstalling them on every switch. Restoring Codex installs requires agent commands.
+
+## Windows isolation probe
+
+The optional [AppContainer probe](test/windows/appcontainer-probe.cs) checks Windows access controls with a dummy Packdeck library and an inert hook. It registers no profile and does not need a provider or an account.
+
+Run these commands from the project root in non-elevated, 64-bit Windows PowerShell. Replace `<scratch-directory>` with an existing disposable directory:
+
+```powershell
+$scratch = '<scratch-directory>'
+$build = Join-Path $scratch ('probe-build-' + [Guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($build)
+try {
+    $exe = Join-Path $build 'appcontainer-probe.exe'
+    & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /noconfig /r:System.dll /target:exe "/out:$exe" .\test\windows\appcontainer-probe.cs
+    if ($LASTEXITCODE -ne 0) { throw 'The probe did not compile.' }
+    & $exe $scratch
+    if ($LASTEXITCODE -ne 0) { throw 'The probe did not pass.' }
+} finally {
+    [IO.Directory]::Delete($build, $true)
+}
+```
+
+This checks the two disposable paths, not a provider's hook discovery or files with different permissions. A passing probe does not qualify a subscription connection.
