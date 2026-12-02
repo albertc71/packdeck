@@ -7,7 +7,7 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import type { StateFile } from "../src/types.ts";
 
-test("Grok settings protection refuses a legacy restore without altering it", (t) => {
+test("Grok Build restore removes Packdeck's forward-slash plugins folder without removing another folder", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-restore-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
@@ -16,10 +16,11 @@ test("Grok settings protection refuses a legacy restore without altering it", (t
   const fixture = fs.readFileSync(new URL("fixtures/settings/grok-config.toml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const otherFolder = "/home/developer/local-plugins";
   const packdeckFolder = "/home/developer/.packdeck/generated/marketplace/plugins";
-  const original = `${fixture}\n[plugins]\npaths = ["${otherFolder}", "${packdeckFolder}"]\n`;
+  const original = `${fixture}\n[plugins]\npaths = ["${otherFolder}"]\n`;
   fs.mkdirSync(homes.grok, { recursive: true });
-  fs.writeFileSync(config, original);
+  fs.writeFileSync(config, `${fixture}\n[plugins]\npaths = ["${otherFolder}", "${packdeckFolder}"]\n`);
 
+  // Replay the Linux journal on every host, including Windows where apply records backslashes.
   const saved: StateFile = {
     version: 1,
     files: {
@@ -34,8 +35,6 @@ test("Grok settings protection refuses a legacy restore without altering it", (t
   };
   fs.writeFileSync(path.join(homes.packdeck, "state.json"), JSON.stringify(saved));
 
-  const journal = fs.readFileSync(path.join(homes.packdeck, "state.json"), "utf8");
-  assert.throws(() => engine.restore(), /Grok.*restore.*unavailable/i);
+  engine.restore();
   assert.equal(fs.readFileSync(config, "utf8"), original);
-  assert.equal(fs.readFileSync(path.join(homes.packdeck, "state.json"), "utf8"), journal);
 });
