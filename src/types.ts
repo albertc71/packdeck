@@ -14,6 +14,7 @@ export interface PackRecord {
   defaultBranch: string | null;
   skills: SkillRecord[];
   installedPluginNames: string[];
+  libraryOnly?: boolean;
 }
 
 export interface ProfileMember {
