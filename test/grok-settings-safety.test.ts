@@ -52,3 +52,25 @@ test("Grok settings protection rejects another agent sharing its settings file",
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Grok settings protection refuses hard-linked agent settings on apply and restore", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-hardlink-"));
+  const homes = defaultHomes(root);
+  try {
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+    engine.createProfile("Daily mix");
+    engine.on("Daily mix");
+    const codex = path.join(homes.codex, "config.toml");
+    const grok = path.join(homes.grok, "config.toml");
+    fs.mkdirSync(homes.grok, { recursive: true });
+    fs.linkSync(codex, grok);
+    const before = fs.readFileSync(grok, "utf8");
+    assert.throws(() => engine.off("Daily mix"), /Grok.*settings.*protected/i);
+    assert.equal(fs.readFileSync(grok, "utf8"), before);
+    assert.throws(() => engine.restore(), /Grok.*settings.*protected/i);
+    assert.equal(fs.readFileSync(grok, "utf8"), before);
+    assert.equal(engine.status().profiles[0].on, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -135,7 +135,10 @@ export function openEngine(options: EngineOptions) {
         throw new PackdeckError(`${name} names more than one skill; pass --pack`);
       }
       const chosen = new Set(skills.map((skill) => skill.packId));
-      if (chosen.has("installed:grok")) throw new PackdeckError("Grok skill switching is unavailable to protect existing settings");
+      if (chosen.has("installed:grok")) {
+        const guidance = !packId && chosen.size > 1 ? "; use --pack to select a supported copy" : "";
+        throw new PackdeckError(`Grok skill switching is unavailable to protect existing settings${guidance}`);
+      }
       const switches = loadSwitches(options.home).filter((item) => item.name !== name || !chosen.has(item.packId));
       for (const id of chosen) switches.push({ name, packId: id, enabled });
       const report = apply(options.home, options, { switches });

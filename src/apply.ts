@@ -151,8 +151,24 @@ function assertGrokSettingsProtected(options: ApplyOptions, files: string[]): vo
       }
     }
   };
-  const grok = identity(path.join(options.homes.grok, "config.toml"));
-  if (files.some((file) => identity(file) === grok)) {
+  const grokFile = path.join(options.homes.grok, "config.toml");
+  const grok = identity(grokFile);
+  const stat = (file: string) => {
+    try {
+      return fs.statSync(file, { bigint: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  };
+  const grokStat = stat(grokFile);
+  if (files.some((file) => {
+    if (identity(file) === grok) return true;
+    const other = stat(file);
+    if (!grokStat || !other) return false;
+    if (grokStat.ino === 0n || other.ino === 0n) throw new PackdeckError("Cannot verify Grok settings file identity");
+    return grokStat.dev === other.dev && grokStat.ino === other.ino;
+  })) {
     throw new PackdeckError("Grok settings are protected; another agent uses the same settings file");
   }
 }
