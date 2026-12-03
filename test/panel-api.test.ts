@@ -46,6 +46,15 @@ test("approved panel plan mixes profiles and reads the chosen skill through the 
   assert.throws(() => requests["packdeck.profile.add"]({ name: "Daily mix", pack: "pstack", skill: "tdd" }), /already holds a skill named tdd/);
 });
 
+test("sidebar whole-pack addition returns a JSON-compatible profile member", (t) => {
+  const { requests } = setup(t);
+  requests["packdeck.add"]({ source: path.join(fixtures, "pstack"), folders: [] });
+  requests["packdeck.profile.create"]({ name: "Daily mix" });
+  const result = requests["packdeck.profile.add"]({ name: "Daily mix", pack: "pstack" });
+  assert.deepEqual(result.profile.members, [{ packId: "pstack" }]);
+  assert.deepEqual(requests["packdeck.snapshot"]().profiles[0].members, [{ packId: "pstack" }]);
+});
+
 test("approved plan removes a pack only after removing its profile members", (t) => {
   const { requests } = setup(t);
   requests["packdeck.add"]({ source: path.join(fixtures, "matt"), folders: [] });

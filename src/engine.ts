@@ -92,7 +92,7 @@ export function openEngine(options: EngineOptions) {
       const profiles = loadProfiles(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
-      profile.members.push({ packId, skillName });
+      profile.members.push(skillName === undefined ? { packId } : { packId, skillName });
       assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
       const report = profile.on ? apply(options.home, options, { profiles }) : null;
       saveProfiles(options.home, profiles);
