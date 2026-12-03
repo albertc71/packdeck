@@ -26,7 +26,7 @@ function withGrokConfig(t: TestContext, original: string) {
 }
 
 test("disabled Grok writes preserve literal plugin paths through profile switches and restore", (t) => {
-  const paths = "'/home/me/plugins', 'C:\Tools\plugins] local\'";
+  const paths = "'/home/me/plugins', 'C:\\Tools\\plugins] local\\'";
   const original = `${fixture}
 [plugins]
 paths = [${paths}] # keep this comment
