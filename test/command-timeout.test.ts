@@ -298,37 +298,134 @@ test("a Windows record whose job exists before its command starts keeps settings
   assert.deepEqual(fs.readdirSync(path.join(homes.packdeck, "commands")), []);
 });
 
-// The real launcher names its job in the record and takes a moment to create it before it lets the command run. A
-// Packdeck stopped outright in that moment leaves its write lock and the record; a later Packdeck takes over the lock,
-// moves the record and goes ahead once no job runs, so the launcher cannot let its command run.
-test("a Windows command whose record a later Packdeck removed before its launcher let it run never runs", { skip: !windows && "the job launcher runs only on Windows" }, async (t) => {
+// Finds the job launcher a Packdeck process starts and holds it by its process handle, so the test sees that very
+// launcher alive and then waits for its exit. Once the launcher's job exists it suspends the launcher at once, before
+// the launcher can write "started" and let the command run; the class is compiled before Packdeck starts, since the
+// launcher compiles its own in about a second. It reads Packdeck's process id, then one word per line: check or
+// wait.
+const launcherHold = String.raw`$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+public static class LauncherHold {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct Entry {
+    public int size; public int usage; public int id; public IntPtr heap; public int module; public int threads; public int parent; public int priority; public int flags;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string file;
+  }
+  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(int flags, int id);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr snapshot, ref Entry entry);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr snapshot, ref Entry entry);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr OpenJobObject(int access, bool inherit, string name);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr process);
+  [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr process);
+  public static Process Launcher;
+  // The process id of the PowerShell that the given process started, or 0.
+  static int Child(int parent) {
+    IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);
+    Entry entry = new Entry();
+    entry.size = Marshal.SizeOf(typeof(Entry));
+    int found = 0;
+    for (bool more = Process32FirstW(snapshot, ref entry); more; more = Process32NextW(snapshot, ref entry)) {
+      if (entry.parent == parent && string.Equals(entry.file, "powershell.exe", StringComparison.OrdinalIgnoreCase)) found = entry.id;
+    }
+    CloseHandle(snapshot);
+    return found;
+  }
+  public static string Hold(int packdeck, string records) {
+    Stopwatch clock = Stopwatch.StartNew();
+    while (Launcher == null) {
+      if (clock.ElapsedMilliseconds > 20000) return "no launcher";
+      int id = Child(packdeck);
+      if (id == 0) continue;
+      Process found = Process.GetProcessById(id);
+      IntPtr held = found.Handle;
+      // The id named this launcher while its handle was opened only if Packdeck is still its parent.
+      if (Child(packdeck) == id) Launcher = found;
+    }
+    string record = null;
+    foreach (string folder in Directory.GetDirectories(records)) if (File.Exists(Path.Combine(folder, "job"))) record = folder;
+    if (record == null) return "no record";
+    string job = File.ReadAllText(Path.Combine(record, "job"));
+    while (true) {
+      if (Launcher.HasExited) return "launcher ended";
+      if (File.Exists(Path.Combine(record, "started"))) return "missed";
+      // JOB_OBJECT_QUERY. The handle is closed at once, so the job still ends with the launcher.
+      IntPtr probe = OpenJobObject(4, false, job);
+      if (probe == IntPtr.Zero) continue;
+      CloseHandle(probe);
+      NtSuspendProcess(Launcher.Handle);
+      return File.Exists(Path.Combine(record, "started")) ? "missed" : "held";
+    }
+  }
+  public static void Resume() { NtResumeProcess(Launcher.Handle); }
+}
+'@
+[Console]::Out.WriteLine('ready')
+$packdeck = [int][Console]::In.ReadLine()
+[Console]::Out.WriteLine([LauncherHold]::Hold($packdeck, $env:PACKDECK_TEST_RECORDS))
+$launcher = [LauncherHold]::Launcher
+while ($null -ne ($word = [Console]::In.ReadLine())) {
+  if ($word -eq 'check') { [Console]::Out.WriteLine($(if ($launcher.HasExited) { 'ended' } else { 'alive' })) }
+  if ($word -eq 'wait') { [Console]::Out.WriteLine($(if ($launcher.WaitForExit(30000)) { 'ended' } else { 'alive' })) }
+}
+# The test ended: a launcher still there is resumed and stopped, so nothing it holds outlives the test.
+if ($launcher -and -not $launcher.HasExited) { [LauncherHold]::Resume(); $launcher.Kill(); $null = $launcher.WaitForExit(10000) }
+`;
+
+// The real launcher names its job in the record and creates the job before it lets the command run. A Packdeck
+// stopped outright in that moment leaves its write lock and the record. Node keeps the programs it starts on Windows
+// in a job that ends them when Node stops, so the launcher ends with it, and its own job ends the command it had not
+// yet let run. A later Packdeck takes over the lock and goes ahead once no job runs; the command never runs.
+test("a Windows command whose Packdeck was stopped before its launcher let it run never runs", { skip: !windows && "the job launcher runs only on Windows" }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-prelaunch-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const { env, homes, settings } = slowCodex(root);
   const claude = libraryWithProfileOn(root, homes);
   const before = claude();
+  const records = path.join(homes.packdeck, "commands");
+  const hold = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", launcherHold], { env: { ...process.env, PACKDECK_TEST_RECORDS: records }, stdio: ["pipe", "pipe", "inherit"] });
+  const holdEnded = once(hold, "exit");
+  // Closing its input stops a launcher the test leaves behind; the scratch folder is removed after that.
+  t.after(async () => {
+    hold.stdin!.end();
+    await holdEnded;
+  });
+  const lines: string[] = [];
+  let buffered = "";
+  hold.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+    buffered += chunk;
+    for (let end = buffered.indexOf("\n"); end >= 0; end = buffered.indexOf("\n")) {
+      lines.push(buffered.slice(0, end).trim());
+      buffered = buffered.slice(end + 1);
+    }
+  });
+  const answer = async (word?: string) => {
+    if (word) hold.stdin!.write(`${word}\n`);
+    await until(() => lines.length > 0, `the launcher hold answered ${word ?? "at start"}`);
+    return lines.shift();
+  };
+  assert.equal(await answer(), "ready");
   const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" }, false, true);
   const exited = once(packdeck, "exit");
-  const records = path.join(homes.packdeck, "commands");
-  const named = () => fs.readdirSync(records).map((record) => path.join(records, record)).find((record) => fs.existsSync(path.join(record, "job")));
-  await until(() => fs.existsSync(records) && named() !== undefined, "Packdeck named the command's job");
+  hold.stdin!.write(`${packdeck.pid}\n`);
+  assert.equal(await answer(), "held", "the launcher was held once its job existed, before it let the command run");
+  assert.equal(await answer("check"), "alive", "the launcher was running");
+  const record = fs.readdirSync(records).map((name) => path.join(records, name));
+  assert.equal(record.length, 1);
+  assert.equal(fs.existsSync(path.join(record[0], "started")), false, "the launcher had not let the command run");
   packdeck.kill();
   await exited;
+  assert.equal(await answer("wait"), "ended", "the launcher ended with the stopped Packdeck");
   assert.ok(fs.existsSync(path.join(homes.packdeck, ".write-lock")), "the stopped Packdeck left its write lock");
-  assert.equal(fs.existsSync(path.join(named()!, "started")), false, "the stopped Packdeck's launcher had not let the command run");
-  const later = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
-  for (const deadline = Date.now() + 30_000; ; await new Promise((resolve) => setTimeout(resolve, 20))) {
-    try {
-      later.restore();
-      break;
-    } catch (error) {
-      assert.match((error as Error).message, /may still be running/);
-      assert.equal(claude(), before, "settings stayed as they were while the launcher's job ran");
-      assert.ok(Date.now() < deadline, "the launcher's job ended");
-    }
-  }
-  assert.notEqual(claude(), before, "the later Packdeck went ahead");
-  await new Promise((resolve) => setTimeout(resolve, 2000));
+  assert.equal(fs.existsSync(path.join(record[0], "started")), false, "the launcher never let the command run");
+  assert.equal(fs.existsSync(`${settings}.started`), false, "the command never ran");
+
+  openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
+  assert.notEqual(claude(), before, "with the launcher and its job gone, the later Packdeck went ahead");
   assert.equal(fs.existsSync(`${settings}.started`), false, "the command never ran");
   assert.deepEqual(fs.readdirSync(records), []);
 });
