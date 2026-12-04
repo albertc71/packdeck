@@ -298,24 +298,36 @@ test("a Windows record whose job exists before its command starts keeps settings
   assert.deepEqual(fs.readdirSync(path.join(homes.packdeck, "commands")), []);
 });
 
-// The real launcher names its job in the record and takes a moment to create it. A later Packdeck that finds no job
-// then goes ahead and removes the record, so the launcher cannot let its command run.
+// The real launcher names its job in the record and takes a moment to create it before it lets the command run. A
+// Packdeck stopped outright in that moment leaves its write lock and the record; a later Packdeck takes over the lock,
+// moves the record and goes ahead once no job runs, so the launcher cannot let its command run.
 test("a Windows command whose record a later Packdeck removed before its launcher let it run never runs", { skip: !windows && "the job launcher runs only on Windows" }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-prelaunch-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const { env, homes, settings } = slowCodex(root);
   const claude = libraryWithProfileOn(root, homes);
   const before = claude();
-  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" }, true);
-  let output = "";
-  packdeck.stdout!.on("data", (chunk) => (output += chunk));
+  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" }, false, true);
   const exited = once(packdeck, "exit");
   const records = path.join(homes.packdeck, "commands");
-  await until(() => fs.existsSync(records) && fs.readdirSync(records).some((record) => fs.existsSync(path.join(records, record, "job"))), "Packdeck named the command's job");
-  openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
-  assert.notEqual(claude(), before, "the later Packdeck went ahead");
+  const named = () => fs.readdirSync(records).map((record) => path.join(records, record)).find((record) => fs.existsSync(path.join(record, "job")));
+  await until(() => fs.existsSync(records) && named() !== undefined, "Packdeck named the command's job");
+  packdeck.kill();
   await exited;
-  assert.equal(output.trim(), "CommandStillRunning", "the earlier Packdeck could not confirm its command");
+  assert.ok(fs.existsSync(path.join(homes.packdeck, ".write-lock")), "the stopped Packdeck left its write lock");
+  assert.equal(fs.existsSync(path.join(named()!, "started")), false, "the stopped Packdeck's launcher had not let the command run");
+  const later = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  for (const deadline = Date.now() + 30_000; ; await new Promise((resolve) => setTimeout(resolve, 20))) {
+    try {
+      later.restore();
+      break;
+    } catch (error) {
+      assert.match((error as Error).message, /may still be running/);
+      assert.equal(claude(), before, "settings stayed as they were while the launcher's job ran");
+      assert.ok(Date.now() < deadline, "the launcher's job ended");
+    }
+  }
+  assert.notEqual(claude(), before, "the later Packdeck went ahead");
   await new Promise((resolve) => setTimeout(resolve, 2000));
   assert.equal(fs.existsSync(`${settings}.started`), false, "the command never ran");
   assert.deepEqual(fs.readdirSync(records), []);
@@ -516,13 +528,16 @@ test("a Windows launcher that ends before it confirms its command stopped leaves
 });
 
 // Runs codex's plugin add in a Packdeck process of its own; with report, it prints the error the add ended with.
-function runCodexAdd(root: string, env: NodeJS.ProcessEnv, report = false): ChildProcess {
+// locked runs the command holding the library's write lock, as packdeck on does.
+function runCodexAdd(root: string, env: NodeJS.ProcessEnv, report = false, locked = false): ChildProcess {
   const script = path.join(root, "run.mts");
   const imports = (file: string) => JSON.stringify(pathToFileURL(path.join(import.meta.dirname, "..", file)).href);
-  const add = `commandRunner(process.env, defaultHomes(${JSON.stringify(root)})).run("codex", ["plugin", "add", "pd-daily@packdeck"]);`;
+  const run = `commandRunner(process.env, defaultHomes(${JSON.stringify(root)})).run("codex", ["plugin", "add", "pd-daily@packdeck"])`;
+  const add = locked ? `withWriteLock(defaultHomes(${JSON.stringify(root)}).packdeck, () => ${run});` : `${run};`;
   fs.writeFileSync(script, [
     `import { commandRunner } from ${imports("src/engine.ts")};`,
     `import { defaultHomes } from ${imports("src/paths.ts")};`,
+    `import { withWriteLock } from ${imports("src/transaction.ts")};`,
     report ? `try { ${add} console.log("returned"); } catch (error) { console.log(error.constructor.name); }` : add,
   ].join("\n"));
   return spawn(process.execPath, [script], { env, stdio: ["ignore", report ? "pipe" : "ignore", "ignore"] });
