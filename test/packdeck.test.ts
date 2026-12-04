@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { parseSource } from "../src/store.ts";
 import type { Homes } from "../src/types.ts";
+import { localGitTransport } from "./local-git-transport.ts";
 
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
 
@@ -65,17 +66,22 @@ function commitRepo(repo: string, message: string): void {
 }
 
 function withGitHub(repo: string, url: string, run: () => void): void {
+  const transport = localGitTransport(repo);
   const previous = {
+    protocol: process.env.GIT_ALLOW_PROTOCOL,
     count: process.env.GIT_CONFIG_COUNT,
     key: process.env.GIT_CONFIG_KEY_0,
     value: process.env.GIT_CONFIG_VALUE_0,
   };
+  process.env.GIT_ALLOW_PROTOCOL = transport.protocol;
   process.env.GIT_CONFIG_COUNT = "1";
-  process.env.GIT_CONFIG_KEY_0 = `url.${repo.replaceAll("\\", "/")}.insteadOf`;
+  process.env.GIT_CONFIG_KEY_0 = `url.${transport.url}.insteadOf`;
   process.env.GIT_CONFIG_VALUE_0 = url;
   try {
     run();
   } finally {
+    if (previous.protocol === undefined) delete process.env.GIT_ALLOW_PROTOCOL;
+    else process.env.GIT_ALLOW_PROTOCOL = previous.protocol;
     if (previous.count === undefined) delete process.env.GIT_CONFIG_COUNT;
     else process.env.GIT_CONFIG_COUNT = previous.count;
     if (previous.key === undefined) delete process.env.GIT_CONFIG_KEY_0;
@@ -405,28 +411,13 @@ test("a link to a folder reads that folder and not the rest of the repository", 
   execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "pipe" });
   execFileSync("git", ["add", "."], { cwd: repo, stdio: "pipe" });
   execFileSync("git", ["-c", "user.email=packdeck@example.com", "-c", "user.name=Packdeck", "commit", "-m", "init"], { cwd: repo, stdio: "pipe" });
-  const previous = {
-    count: process.env.GIT_CONFIG_COUNT,
-    key: process.env.GIT_CONFIG_KEY_0,
-    value: process.env.GIT_CONFIG_VALUE_0,
-  };
-  process.env.GIT_CONFIG_COUNT = "1";
-  process.env.GIT_CONFIG_KEY_0 = `url.${repo.replaceAll("\\", "/")}.insteadOf`;
-  process.env.GIT_CONFIG_VALUE_0 = "https://github.com/cursor/plugins.git";
-  try {
+  withGitHub(repo, "https://github.com/cursor/plugins.git", () => {
     const { engine } = engineFor();
     const pack = engine.add("https://github.com/cursor/plugins/tree/main/pstack");
     assert.equal(pack.author, "Lauren Tan");
     assert.deepEqual(pack.installedPluginNames, ["pstack"]);
     assert.deepEqual(pack.skills.map((skill) => skill.name), ["blast-radius"]);
-  } finally {
-    if (previous.count === undefined) delete process.env.GIT_CONFIG_COUNT;
-    else process.env.GIT_CONFIG_COUNT = previous.count;
-    if (previous.key === undefined) delete process.env.GIT_CONFIG_KEY_0;
-    else process.env.GIT_CONFIG_KEY_0 = previous.key;
-    if (previous.value === undefined) delete process.env.GIT_CONFIG_VALUE_0;
-    else process.env.GIT_CONFIG_VALUE_0 = previous.value;
-  }
+  });
 });
 
 test("a skill file link, a commit, and a slashed branch read that version", () => {
@@ -537,28 +528,13 @@ test("a folder link reads the named branch and a skill folder inside that folder
   execFileSync("git", ["add", "."], { cwd: repo, stdio: "pipe" });
   execFileSync("git", ["-c", "user.email=packdeck@example.com", "-c", "user.name=Packdeck", "commit", "-m", "other"], { cwd: repo, stdio: "pipe" });
   execFileSync("git", ["checkout", first], { cwd: repo, stdio: "pipe" });
-  const previous = {
-    count: process.env.GIT_CONFIG_COUNT,
-    key: process.env.GIT_CONFIG_KEY_0,
-    value: process.env.GIT_CONFIG_VALUE_0,
-  };
-  process.env.GIT_CONFIG_COUNT = "1";
-  process.env.GIT_CONFIG_KEY_0 = `url.${repo.replaceAll("\\", "/")}.insteadOf`;
-  process.env.GIT_CONFIG_VALUE_0 = "https://github.com/cursor/plugins.git";
-  try {
+  withGitHub(repo, "https://github.com/cursor/plugins.git", () => {
     const { engine } = engineFor();
     const pack = engine.add("https://github.com/cursor/plugins/tree/other/pstack", ["skills"]);
     assert.equal(pack.author, "Lauren Tan");
     assert.deepEqual(pack.skills.map((skill) => skill.name), ["blast-radius"]);
     assert.match(fs.readFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "utf8"), /Other branch/);
-  } finally {
-    if (previous.count === undefined) delete process.env.GIT_CONFIG_COUNT;
-    else process.env.GIT_CONFIG_COUNT = previous.count;
-    if (previous.key === undefined) delete process.env.GIT_CONFIG_KEY_0;
-    else process.env.GIT_CONFIG_KEY_0 = previous.key;
-    if (previous.value === undefined) delete process.env.GIT_CONFIG_VALUE_0;
-    else process.env.GIT_CONFIG_VALUE_0 = previous.value;
-  }
+  });
 });
 
 test("a named skill is refused when its copies differ", () => {

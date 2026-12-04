@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancelImport, inspectImport, stageImport } from "../src/import-draft.ts";
 import { engineFromEnv } from "../src/engine.ts";
+import { localGitTransport } from "./local-git-transport.ts";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.resolve(root, "../src/cli.ts");
@@ -43,7 +44,7 @@ function localGithubFixture(dir: string) {
 
 async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string) {
   const remote = "https://github.com/example/skills.git";
-  const local = pathToFileURL(repo).href;
+  const { url: local, protocol } = localGitTransport(repo, pathToFileURL(repo).href);
   const trace = path.join(path.dirname(repo), "git-trace.json");
   const capture = (args: string[], gitEnv?: NodeJS.ProcessEnv) => {
     const result = spawnSync("git", args, { encoding: "utf8", env: gitEnv, timeout: 10000 });
@@ -56,8 +57,8 @@ async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string) {
     return await stageImport(env.PACKDECK_HOME!, "https://github.com/example/skills", (id) => {
       const home = path.join(env.PACKDECK_HOME!, "drafts", id);
       const config = path.join(home, ".gitconfig");
-      gitEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: home, USERPROFILE: home, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
-      for (const [key, value] of [[`url.${local}.insteadOf`, remote], ["trace2.eventTarget", trace]]) {
+      gitEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: home, USERPROFILE: home, GIT_ALLOW_PROTOCOL: protocol, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
+      for (const [key, value] of [[`url.${local}.insteadOf`, remote], ["protocol.allow", "never"], [`protocol.${protocol}.allow`, "always"], ["trace2.eventTarget", trace]]) {
         const result = capture(["config", "--file", config, key, value]);
         assert.equal(result.status, 0, result.stderr);
       }
