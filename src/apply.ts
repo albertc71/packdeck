@@ -212,7 +212,17 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
       throw new AggregateError([error, ...failures], `Agent settings could not be fully rolled back: ${[error, ...failures].map(errorMessage).join("; ")}`);
     }
     if (previousState === null) fs.rmSync(journal, { force: true });
-    else fs.writeFileSync(journal, previousState);
+    else {
+      // A Codex plugin restore already removed, or found gone, stays no longer Packdeck's: a copy in Codex's cache
+      // later is not one Packdeck installed.
+      const now = loadState(home);
+      fs.writeFileSync(journal, previousState);
+      const restored = loadState(home);
+      for (const [file, book] of Object.entries(restored.files)) {
+        if (book.codexInstalls) book.codexInstalls = book.codexInstalls.filter((id) => now.files[file]?.codexInstalls?.includes(id));
+      }
+      saveState(home, restored);
+    }
     if (left.length) error.message += `; Packdeck did not roll back ${left.join(", ")}`;
     throw error;
   }
