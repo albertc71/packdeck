@@ -156,6 +156,8 @@ export function stopReason(signal: AbortSignal): PackdeckError {
 
 export interface Tunnel {
   url: string;
+  // The bytes the source has sent through every tunnel so far.
+  readonly received: number;
   close(): void;
 }
 
@@ -231,7 +233,7 @@ export function openTunnel(authority: string, address: ResolvedAddress, port: nu
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
       const { port: local } = server.address() as net.AddressInfo;
-      resolve({ url: `http://packdeck:${password}@127.0.0.1:${local}`, close() { server.close(); closeAll(); } });
+      resolve({ url: `http://packdeck:${password}@127.0.0.1:${local}`, get received() { return received; }, close() { server.close(); closeAll(); } });
     });
   });
 }

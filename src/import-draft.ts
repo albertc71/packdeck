@@ -11,7 +11,7 @@ import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, t
 import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
 import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS, resolvePublic, stopReason, type NetworkOptions, type ResolvedAddress } from "./net-guard.ts";
-import { ARCHIVE_MAX_BYTES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
+import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
 import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
 
@@ -141,6 +141,7 @@ function describeTree(home: string, id: string, source: string, publicSource: bo
   const manifests: string[] = [];
   const ignored = new Set<string>();
   for (const manifest of findManifests(files, selectedRoot, totals)) {
+    if (totals) inTime(totals);
     let parsed: Record<string, unknown>;
     try { parsed = JSON.parse(fs.readFileSync(path.join(files, manifest), "utf8")); } catch { continue; }
     if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") continue;
@@ -181,8 +182,20 @@ interface StageContext {
   signal: AbortSignal;
   abort: (reason: PackdeckError) => void;
   totals: SourceTotals;
-  git: (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv) => Promise<string>;
+  // Bytes this source has downloaded so far, over every hop; all of them share one allowance.
+  received: number;
+  git: (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv, onStderr?: (text: string) => void) => Promise<string>;
   cleanups: (() => void)[];
+}
+
+// Every download for one source, including each hop a marketplace entry takes, draws on one
+// 100 MB allowance.
+async function fetchFor(context: StageContext, link: string | URL, options: { maxBytes?: number; sameOrigin?: string; discardBody?: boolean } = {}) {
+  const left = FETCH_LIMIT_BYTES - context.received;
+  if (left <= 0) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+  const fetched = await fetchPublic(link, context.network, { ...options, signal: context.signal, maxBytes: Math.min(options.maxBytes ?? FETCH_LIMIT_BYTES, left) });
+  context.received += fetched.bytes.length;
+  return fetched;
 }
 
 const SMALL_FILE_BYTES = 1024 * 1024;
@@ -253,7 +266,7 @@ async function requireGitPinning(context: StageContext): Promise<void> {
 // Git's own redirect following stays off. The guarded download asks the remote for its refs and
 // checks every redirect on the way; Git then talks only to the repository where that ended.
 async function publicRemote(context: StageContext, remote: string): Promise<URL> {
-  const probe = await fetchPublic(`${remote.replace(/\/+$/, "")}/info/refs?service=git-upload-pack`, context.network, { signal: context.signal, discardBody: true });
+  const probe = await fetchFor(context, `${remote.replace(/\/+$/, "")}/info/refs?service=git-upload-pack`, { discardBody: true });
   const final = new URL(probe.url);
   if (!final.pathname.endsWith("/info/refs")) throw new PackdeckError("the Git host redirected to something that is not a repository");
   final.pathname = final.pathname.slice(0, -"/info/refs".length);
@@ -271,6 +284,13 @@ function folderBytes(folder: string): number {
   return total;
 }
 
+// A depth-1 fetch within the 10,000-entry limit holds at most that many files and folders, plus
+// the commit, its top folder and an annotated tag. Git's index of what it fetched, written once
+// everything has arrived, takes at most 36 bytes an object, so that much of the allowance is
+// kept back from the tunnel for it.
+const GIT_MAX_OBJECTS = ARCHIVE_MAX_FILES + 3;
+const GIT_INDEX_RESERVE_BYTES = 64 * 1024 + 36 * GIT_MAX_OBJECTS;
+
 async function stageGit(context: StageContext, target: GitSource): Promise<ImportDraft> {
   await requireGitPinning(context);
   const remoteUrl = await publicRemote(context, target.remote);
@@ -279,15 +299,15 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   const noHooks = path.join(context.dir, "no-hooks");
   fs.mkdirSync(noHooks, { recursive: true });
   const port = Number(remoteUrl.port || 443);
-  const tunnel = await openTunnel(`${remoteUrl.hostname}:${port}`, address, port, ARCHIVE_MAX_BYTES - context.totals.bytes, () => context.abort(new PackdeckError(SOURCE_LIMIT_MESSAGE)));
+  const tunnel = await openTunnel(`${remoteUrl.hostname}:${port}`, address, port, FETCH_LIMIT_BYTES - context.received - GIT_INDEX_RESERVE_BYTES, () => context.abort(new PackdeckError(SOURCE_LIMIT_MESSAGE)));
   context.cleanups.push(() => tunnel.close());
   context.signal.addEventListener("abort", () => tunnel.close(), { once: true });
   const hardened = hardenedGit(remoteUrl, address, noHooks);
   const proxy = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.proxy", GIT_CONFIG_VALUE_0: tunnel.url };
-  const git = async (args: string[], cwd?: string, maxBuffer?: number) => {
+  const git = async (args: string[], cwd?: string, maxBuffer?: number, onStderr?: (text: string) => void) => {
     // Commands without a checkout run in the draft folder, so Git never reads the configuration
     // of whatever repository Packdeck was started in.
-    try { return await context.git([...hardened, ...args], cwd ?? context.dir, maxBuffer, proxy); } catch (error) { throw gitFailure(error); }
+    try { return await context.git([...hardened, ...args], cwd ?? context.dir, maxBuffer, proxy, onStderr); } catch (error) { throw gitFailure(error); }
   };
   const head = await git(["ls-remote", "--symref", remote, "HEAD"]);
   const defaultBranch = head.match(/ref: refs\/heads\/([^\s]+)\s+HEAD/)?.[1] ?? null;
@@ -296,7 +316,8 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
     names ??= (await git(["ls-remote", "--heads", "--tags", remote])).split(/\r?\n/).map((line) => line.split("\t")[1]).filter((name): name is string => Boolean(name) && !name.endsWith("^{}"));
     return names;
   };
-  const fullRefFor = (listed: string[], name: string) => [`refs/heads/${name}`, `refs/tags/${name}`].find((full) => listed.includes(full));
+  // A name already qualified, as raw GitHub links can carry, must be advertised exactly as given.
+  const fullRefFor = (listed: string[], name: string) => (/^refs\/(heads|tags)\//.test(name) ? [name] : [`refs/heads/${name}`, `refs/tags/${name}`]).find((full) => listed.includes(full));
   const commitId = /^[0-9a-f]{40}$/i;
   let ref = "HEAD";
   let pathParts: string[] = [];
@@ -356,7 +377,20 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   if (!target.catalog) assertNewPack(context.home, packIdFor(subpath));
   fs.mkdirSync(context.files);
   await git(["init", "--quiet", "--template="], context.files);
-  await git(["fetch", "--no-tags", "--no-recurse-submodules", "--depth", "1", remote, wanted], context.files);
+  // Git reports how many objects the pack holds as soon as the first arrives, long before it
+  // writes the index sized by that count; a count no source within the limits has stops it there.
+  let objects: number | null = null;
+  let progress = "";
+  const countObjects = (text: string) => {
+    if (objects !== null) return;
+    progress = (progress + text).slice(-512);
+    const found = /Receiving objects:\s+\d+% \(\d+\/(\d+)\)/.exec(progress);
+    if (!found) return;
+    objects = Number(found[1]);
+    if (objects > GIT_MAX_OBJECTS) context.abort(new PackdeckError(`Git is sending ${objects} objects, more than a source within the 10,000-file limit holds`));
+  };
+  await git(["fetch", "--progress", "--no-tags", "--no-recurse-submodules", "--depth", "1", remote, wanted], context.files, undefined, countObjects);
+  if (objects === null) throw new PackdeckError("Git did not report how many objects it fetched");
   // The tunnel bounds what arrives over the network and Git keeps it as one pack; this measures
   // what Git kept, with its index.
   if (folderBytes(path.join(context.files, ".git")) > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
@@ -379,6 +413,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
       // An entry kept elsewhere is staged from its own source with its own pins; nothing
       // fetched here stays.
       tunnel.close();
+      context.received += tunnel.received;
       fs.rmSync(context.files, { recursive: true, force: true });
       return resolveStage(context, found.stage, undefined);
     }
@@ -389,7 +424,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   // The tree's file count and sizes are checked before anything is written out of Git's store.
   let tree: string;
   try {
-    tree = await git(["ls-tree", "-r", "-l", "-z", "FETCH_HEAD"], context.files, 16 * 1024 * 1024);
+    tree = await git(["ls-tree", "-r", "-t", "-l", "-z", "FETCH_HEAD"], context.files, 16 * 1024 * 1024);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
     throw error;
@@ -398,6 +433,8 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   for (const entry of tree.split("\0").filter(Boolean)) {
     const tab = entry.indexOf("\t");
     const [mode, type, , size] = entry.slice(0, tab).split(/ +/);
+    // Folders count toward the 10,000 entries, as an archive's do.
+    if (type === "tree") countFile(context.totals, 0);
     if (type !== "blob") continue;
     countFile(context.totals, Number(size));
     if (mode === "120000") links.push(entry.slice(tab + 1));
@@ -415,7 +452,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
 async function stageArchive(context: StageContext, target: Extract<LinkSource, { kind: "archive" }>): Promise<ImportDraft> {
   const packId = archivePackId(target.url);
   assertNewPack(context.home, packId);
-  const fetched = await fetchPublic(target.url, context.network, { signal: context.signal });
+  const fetched = await fetchFor(context, target.url);
   const digest = sha256(fetched.bytes);
   if (target.sha256 && digest !== target.sha256) throw new PackdeckError(`archive SHA-256 is ${digest}, not the pinned ${target.sha256}`);
   await extractArchive(fetched.bytes, context.files, context.totals);
@@ -442,7 +479,7 @@ function skillFolderName(text: string, fallback: string): string {
 async function stageSkillFile(context: StageContext, target: Extract<LinkSource, { kind: "skill-file" }>): Promise<ImportDraft> {
   const packId = fileFolderPackId(target.url);
   assertNewPack(context.home, packId);
-  const fetched = await fetchPublic(target.url, context.network, { signal: context.signal, maxBytes: SMALL_FILE_BYTES });
+  const fetched = await fetchFor(context, target.url, { maxBytes: SMALL_FILE_BYTES });
   const text = skillText(fetched.bytes);
   countFile(context.totals, fetched.bytes.length);
   const parts = target.url.pathname.split("/").filter(Boolean);
@@ -459,17 +496,14 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
   const prefix = target.url.pathname.replace(/\/\.well-known\/(agent-)?skills\/index\.json$/, "");
   const packId = `${target.url.hostname.toLowerCase()}${prefix}`;
   assertNewPack(context.home, packId);
-  const index = await fetchPublic(target.url, context.network, { signal: context.signal, maxBytes: SMALL_FILE_BYTES });
+  const index = await fetchFor(context, target.url, { maxBytes: SMALL_FILE_BYTES });
   const parsed = json(index.bytes, "the skills index") as { skills?: unknown };
   if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.skills) || parsed.skills.length > 500) throw new PackdeckError("invalid skills index");
-  let total = 0;
   // Files resolve against where the index was actually read, and every hop must stay on that site.
   const site = index.url.origin;
   const download = async (link: URL) => {
     if (link.origin !== site) throw new PackdeckError("a skills index may only name files on its own site");
-    const fetched = await fetchPublic(link, context.network, { signal: context.signal, maxBytes: FETCH_LIMIT_BYTES - total, sameOrigin: site });
-    total += fetched.bytes.length;
-    return fetched.bytes;
+    return (await fetchFor(context, link, { sameOrigin: site })).bytes;
   };
   const entries = (parsed.skills as Record<string, unknown>[]).filter((entry) => !target.skill || entry?.name === target.skill);
   if (target.skill && entries.length === 0) throw new PackdeckError(`no skill named ${target.skill} in this index`);
@@ -497,11 +531,20 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
       if (!files.includes("SKILL.md")) throw new PackdeckError(`${name} does not list SKILL.md`);
       const base = new URL(`${encodeURIComponent(name)}/`, index.url);
       const written = new Set<string>();
+      // Each folder a listed path creates counts once toward the entry limit. Known folders' own
+      // parents are known too, so the walk up stops at the first one already counted.
+      const folders = new Set<string>();
       for (const file of files) {
         const segments = safeSegments(file);
         const key = segments.join("/").normalize("NFC").toLowerCase();
         if (written.has(key)) throw new PackdeckError(`${name} lists ${file} twice`);
         written.add(key);
+        for (let depth = segments.length - 1; depth > 0; depth--) {
+          const parent = segments.slice(0, depth).join("/").normalize("NFC").toLowerCase();
+          if (folders.has(parent)) break;
+          folders.add(parent);
+          countFile(context.totals, 0);
+        }
         const bytes = await download(new URL(segments.map(encodeURIComponent).join("/"), base));
         countFile(context.totals, bytes.length);
         const destination = path.join(folder, ...segments);
@@ -520,9 +563,8 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
   return keepOnlySkill(draft, target.skill);
 }
 
-async function marketplace(url: URL, network: NetworkOptions, signal?: AbortSignal) {
-  const fetched = await fetchPublic(rawGithubFile(url), network, { signal, maxBytes: SMALL_FILE_BYTES });
-  return marketplaceEntries(url, json(fetched.bytes, "the marketplace file"));
+function marketplace(url: URL, bytes: Buffer) {
+  return marketplaceEntries(url, json(bytes, "the marketplace file"));
 }
 
 async function resolveStage(context: StageContext, parsed: LinkSource, entry: string | undefined): Promise<ImportDraft> {
@@ -533,7 +575,7 @@ async function resolveStage(context: StageContext, parsed: LinkSource, entry: st
     let draft: ImportDraft;
     if (repository) draft = await stageGit(context, repository);
     else {
-      const found = (await marketplace(parsed.url, context.network, context.signal)).find((item) => item.name === entry);
+      const found = marketplace(parsed.url, (await fetchFor(context, rawGithubFile(parsed.url), { maxBytes: SMALL_FILE_BYTES })).bytes).find((item) => item.name === entry);
       if (!found) throw new PackdeckError(`the marketplace has no entry named ${entry}`);
       if (!found.stage) throw new PackdeckError(`${found.name}: ${found.refused}`);
       draft = await resolveStage(context, found.stage, undefined);
@@ -542,7 +584,7 @@ async function resolveStage(context: StageContext, parsed: LinkSource, entry: st
   }
   if (entry !== undefined) throw new PackdeckError("--entry is only for marketplace links");
   if (parsed.kind === "skills-sh") {
-    const page = await fetchPublic(parsed.url, context.network, { signal: context.signal, maxBytes: 4 * SMALL_FILE_BYTES });
+    const page = await fetchFor(context, parsed.url, { maxBytes: 4 * SMALL_FILE_BYTES });
     const listed = skillsShRepository(page.bytes.toString("utf8"), parsed.owner, parsed.repo, parsed.skill);
     const draft = await stageGit(context, githubRepo(listed.owner, listed.repo, { skill: listed.skill }));
     return { ...draft, sourceKind: "skills.sh git" };
@@ -557,7 +599,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
   const parsed = parseLink(source);
   const network = options.network ?? {};
   if (parsed.kind === "marketplace" && options.entry === undefined) {
-    const entries = await marketplace(parsed.url, network);
+    const entries = marketplace(parsed.url, (await fetchPublic(rawGithubFile(parsed.url), network, { maxBytes: SMALL_FILE_BYTES })).bytes);
     return { kind: "catalog", source, entries: entries.map(({ stage, ...entry }) => ({ ...entry, stageable: stage !== null })) };
   }
   fs.mkdirSync(home, { recursive: true });
@@ -582,9 +624,9 @@ export async function stageImport(home: string, source: string, started?: (id: s
     // Git never reads the person's own configuration or credentials: HOME points at the draft
     // folder, the system configuration is skipped, repository discovery stops at the draft
     // folder, and nothing may prompt.
-    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GCM_INTERACTIVE: "never", GIT_LFS_SKIP_SMUDGE: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_PROTOCOL_FROM_USER: "0", GIT_CEILING_DIRECTORIES: path.dirname(dir) };
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GCM_INTERACTIVE: "never", GIT_LFS_SKIP_SMUDGE: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_PROTOCOL_FROM_USER: "0", GIT_CEILING_DIRECTORIES: path.dirname(dir), LC_ALL: "C" };
     const execOptions = { encoding: "utf8" as const, env, timeout: FETCH_TIMEOUT_MS, maxBuffer: 1024 * 1024, windowsHide: true, detached: process.platform !== "win32" };
-    const git = (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv) => new Promise<string>((resolve, reject) => {
+    const git = (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv, onStderr?: (text: string) => void) => new Promise<string>((resolve, reject) => {
       if (controller.signal.aborted) return reject(stopReason(controller.signal));
       const child = execFile("git", args, { ...execOptions, env: { ...env, ...extraEnv }, cwd, maxBuffer: maxBuffer ?? execOptions.maxBuffer }, (error, stdout, stderr) => {
         controller.signal.removeEventListener("abort", stop);
@@ -604,9 +646,10 @@ export async function stageImport(home: string, source: string, started?: (id: s
         }
       };
       controller.signal.addEventListener("abort", stop, { once: true });
+      if (onStderr) child.stderr?.on("data", (chunk: Buffer | string) => onStderr(String(chunk)));
       child.stdin?.end();
     });
-    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal }, git, cleanups };
+    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile: path.join(dir, "cancel") }, received: 0, git, cleanups };
     const draft = await resolveStage(context, parsed, options.entry);
     draft.checks = runChecks(home, draft);
     cancelled();
