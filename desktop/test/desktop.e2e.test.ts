@@ -81,18 +81,24 @@ function scratch(root: string): NodeJS.ProcessEnv {
 // An app opened from the Finder or a menu gets a short PATH; the login shell has the user's.
 // This login shell prints a greeting, as startup files can, and puts a logging git and
 // disposable agent commands first on PATH. The git sleeps while the slow marker exists so the test can quit during a request.
-// While the hang marker exists it never finishes and ignores SIGTERM, as a stuck command can.
+// While the hang marker exists it does not finish and ignores SIGTERM, as a stuck command can.
+// It ends by itself once the marker is gone, so the test's teardown stops it without signalling a recorded process id.
+function stuckWhile(marker: string, pidFile: string): string {
+  return `if [ -e '${marker}' ]; then echo $$ > '${pidFile}'; trap '' TERM; n=0; while [ -e '${marker}' ] && [ $n -lt 3000 ]; do sleep 0.2; n=$((n+1)); done; exit 1; fi`;
+}
+
 function loginShell(root: string): NodeJS.ProcessEnv {
   const tools = path.join(root, "tools");
   fs.mkdirSync(tools);
   const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
-  fs.writeFileSync(path.join(tools, "git"), `#!/bin/sh\necho "$1" >> '${root}/git.log'\nif [ -e '${root}/hang' ]; then echo $$ > '${root}/git.pid'; trap '' TERM; exec sleep 600; fi\n[ -e '${root}/slow' ] && sleep 3\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  const stuckGit = stuckWhile(path.join(root, "hang"), path.join(root, "git.pid"));
+  fs.writeFileSync(path.join(tools, "git"), `#!/bin/sh\necho "$1" >> '${root}/git.log'\n${stuckGit}\n[ -e '${root}/slow' ] && sleep 3\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
   for (const agent of ["claude", "codex", "agy"]) {
     fs.writeFileSync(path.join(tools, agent), `#!/bin/sh\necho "${agent} $*" >> '${root}/agents.log'\n`, { mode: 0o755 });
   }
   const shell = path.join(root, "login-shell");
-  // While the stalled-shell marker exists, startup never finishes and ignores SIGTERM.
-  const stall = `if [ -e '${root}/stall-shell' ]; then echo $$ > '${root}/shell.pid'; trap '' TERM; exec sleep 600; fi`;
+  // While the stalled-shell marker exists, startup does not finish and ignores SIGTERM.
+  const stall = stuckWhile(path.join(root, "stall-shell"), path.join(root, "shell.pid"));
   fs.writeFileSync(shell, `#!/bin/sh\n${stall}\necho "Welcome back"\nPATH='${tools}':"$PATH" exec /bin/sh -c "$2"\n`, { mode: 0o755 });
   return { SHELL: shell };
 }
@@ -122,17 +128,14 @@ async function launch(t: import("node:test").TestContext, root: string, env: Nod
   const exited = child.exitCode === null ? once(child, "exit") : Promise.resolve();
   let browser: Browser | undefined;
   t.after(async () => {
+    // A stuck git or stalled login shell ignores SIGTERM; without its marker it ends by itself, even when the test failed.
+    for (const marker of ["hang", "stall-shell"]) fs.rmSync(path.join(root, marker), { force: true });
     await browser?.close().catch(() => undefined);
     if (child.exitCode === null && child.signalCode === null) {
       if (windows) child.kill();
       else process.kill(-child.pid!);
     }
     await exited;
-    // A stuck git or stalled login shell ignores SIGTERM; stop it even when the test failed before the app could.
-    for (const file of ["git.pid", "shell.pid"]) {
-      const pidFile = path.join(root, file);
-      if (fs.existsSync(pidFile)) try { process.kill(Number(fs.readFileSync(pidFile, "utf8")), "SIGKILL"); } catch { /* already gone */ }
-    }
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
   });
   const endpoint = `http://127.0.0.1:${port}`;
@@ -352,6 +355,13 @@ async function until(what: string, deadline: number, done: () => boolean): Promi
   }
 }
 
+// A fixture's process id, refused unless whole: process.kill treats 0 and negative numbers as process groups.
+function recordedPid(root: string, file: string): number {
+  const text = fs.readFileSync(path.join(root, file), "utf8").trim();
+  assert.match(text, /^[1-9][0-9]*$/, `${file} holds a process id`);
+  return Number(text);
+}
+
 function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
@@ -393,8 +403,7 @@ test("quitting waits for a request already sent", { skip: windows && "the slow g
 // the request fails, and the app then quits.
 test("quitting during a stuck git command ends at the command's time limit", { skip: windows && "the stuck git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
   const root = await quitDuringGit(t, "hang", { PACKDECK_COMMAND_TIMEOUT_MS: "3000" });
-  const stuck = Number(fs.readFileSync(path.join(root, "git.pid"), "utf8"));
-  assert.equal(alive(stuck), false, "the stuck git was killed");
+  assert.equal(alive(recordedPid(root, "git.pid")), false, "the stuck git was killed");
   assert.equal(savedPonytail(root), false, "the failed add saved nothing");
 });
 
@@ -407,8 +416,7 @@ test("a stalled login shell gives way at its deadline and the app still quits", 
   await addPack(app.page, path.join(root, "matt"));
   assert.equal(await app.page.locator("#messages .error").count(), 0, await app.page.locator("#messages").innerText());
   assert.match(await app.page.locator("#content").innerText(), /[›⌄] matt\n/);
-  const shell = Number(fs.readFileSync(path.join(root, "shell.pid"), "utf8"));
-  assert.equal(alive(shell), false, "the stalled shell was stopped at the deadline");
+  assert.equal(alive(recordedPid(root, "shell.pid")), false, "the stalled shell was stopped at the deadline");
   const main = await mainPid(app);
   process.kill(main, "SIGTERM");
   await until("the app to quit", Date.now() + 30_000, () => !alive(main));
