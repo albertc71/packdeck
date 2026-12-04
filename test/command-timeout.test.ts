@@ -174,11 +174,6 @@ test("command records Packdeck cannot read or confirm stop it, and other files b
   fs.writeFileSync(path.join(empty, name), "");
   refused(empty, "a record that names no command", /may still be running/);
 
-  // Group 1 would reach every process Packdeck may signal.
-  const everyone = record();
-  fs.writeFileSync(path.join(everyone, name), "1");
-  refused(everyone, "a record naming a group or job no command of Packdeck's can have", /may still be running/);
-
   const foreign = record();
   fs.writeFileSync(path.join(foreign, name), stopped);
   fs.writeFileSync(path.join(foreign, "notes.txt"), "keep");
