@@ -774,12 +774,17 @@ test("Git keeps a fetched pack as received instead of unpacking it into loose ob
   assert.equal(commands.includes("unpack-objects"), false);
 });
 
-test("a Git download over the size limit is refused before Git's tree is read", async (t) => {
+test("a Git download over the size limit stops while it is still arriving", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  // Random bytes do not compress, so Git's own store passes 100 MB during the fetch.
-  const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), randomBytes(101 * 1024 * 1024)));
-  await assert.rejects(stageLocalGithub(env, repo), /10,000-file or 100 MB limit/);
+  // Random bytes do not compress, so the pack is about 150 MB; Packdeck's check of what Git
+  // stored would refuse it too, but only after all of it had arrived.
+  const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), randomBytes(150 * 1024 * 1024)));
+  const seen = { sent: 0 };
+  await assert.rejects(stageLocalGithub(env, repo, undefined, {}, [], seen), /10,000-file or 100 MB limit/);
+  // The fixture's server stops once the tunnel closes at 100 MB, with at most a few megabytes
+  // already in flight.
+  assert.ok(seen.sent < 110 * 1024 * 1024, `the server sent ${seen.sent} bytes`);
   const { commands } = gitTrace(dir);
   assert.ok(commands.includes("fetch"));
   assert.equal(commands.includes("ls-tree"), false);
@@ -837,6 +842,22 @@ test("submodule placeholders in a Git source count toward the 10,000 entries wit
   assert.ok("choices" in draft);
 });
 
+test("a Git source whose list of refs is larger than the counting allowance stages", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir);
+  // 8,000 branches list as about 550 KB, past the 256 KB Packdeck lets through to read the
+  // pack's object count. A server speaking version 0 of Git's protocol sends every ref before the pack.
+  const head = runGit(repo, ["rev-parse", "HEAD"]);
+  runGit(repo, ["update-ref", "--stdin"], Array.from({ length: 8000 }, (_, index) => `create refs/heads/topic/branch-number-${String(index).padStart(5, "0")} ${head}\n`).join(""));
+  runGit(repo, ["pack-refs", "--all"]);
+  for (const oldProtocol of [true, false]) {
+    const draft = await stageLocalGithub(env, repo, undefined, {}, [], { sent: 0, oldProtocol });
+    assert.ok("choices" in draft, oldProtocol ? "protocol version 0" : "protocol version 2");
+    fs.rmSync(path.join(env.PACKDECK_HOME, "drafts", draft.id), { recursive: true, force: true });
+  }
+});
+
 test("Git's tunnel reaches only the named site at the checked address and closes past the byte limit", async (t) => {
   // A stand-in for the Git host on this computer, sending 3,000 bytes to whoever connects.
   let connections = 0;
@@ -881,8 +902,22 @@ test("Git's tunnel reaches only the named site at the checked address and closes
 });
 
 test("Git's tunnel holds what the source sends past the counting allowance until released", async (t) => {
-  // Each wait fails with its phase named instead of hanging the run.
-  const within = <T>(promise: Promise<T>, what: string) => Promise.race([promise, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), 5000))]);
+  // Each wait fails with its phase named instead of hanging the run, and clears its timer either way.
+  const within = async <T>(promise: Promise<T>, what: string) => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), 5000); })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const until = async (ready: () => boolean, what: string) => {
+    const deadline = Date.now() + 5000;
+    while (!ready()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
   // A stand-in for the Git host on this computer: 3,000 bytes, then it closes, as a source whose
   // whole pack is sent before the pack's object count is read.
   let hostClosed!: Promise<unknown>;
@@ -894,7 +929,7 @@ test("Git's tunnel holds what the source sends past the counting allowance until
   t.after(() => host.close());
   const tunnel = await openTunnel("github.com:443", { address: "127.0.0.1", family: 4 }, (host.address() as net.AddressInfo).port, 5000, () => {});
   t.after(() => tunnel.close());
-  tunnel.holdAfter(1000);
+  tunnel.holdAfter(1000, 5000);
   const url = new URL(tunnel.url);
   const client = net.connect(Number(url.port), url.hostname);
   const connected = new Promise((resolve) => host.once("connection", resolve));
@@ -910,7 +945,7 @@ test("Git's tunnel holds what the source sends past the counting allowance until
   await within(connected, "the tunnel to reach the host");
   await within(hostClosed, "the host to send everything and close");
   // The read that crosses the allowance is the one held, however the 3,000 bytes were split.
-  await within((async () => { while (tunnel.received <= 1000) await new Promise((resolve) => setTimeout(resolve, 5)); })(), "the tunnel to read past the allowance");
+  await until(() => tunnel.received > 1000, "the tunnel to read past the allowance");
   // Fifty turns of the event loop give anything the tunnel wrote time to reach the client.
   for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setTimeout(resolve, 1));
   assert.ok(body() <= 1000, `${body()} bytes passed before release`);
