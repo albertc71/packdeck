@@ -4,7 +4,7 @@
 // hooks, filters, LFS, submodules and credential helpers off; nothing from a source executes.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -318,6 +318,7 @@ test("lists marketplace entries, stages one entry as its own draft and refuses n
     { name: "subdir-no-path", source: { source: "git-subdir", url: "https://example.com/skills.git" } },
     { name: "archive-ref", source: { source: "archive", url: "https://example.com/skills.tar.gz", ref: "main" } },
     { name: "path-number", source: { source: "github", repo: "example/skills", path: 7 } },
+    { name: "local-ref", source: { source: "local", path: "./skills/tdd", ref: "main" } },
   ] });
   // The repository holds the catalog it is read from, so relative entries can be checked against it.
   const repo = localGithubFixture(dir, (folder) => {
@@ -328,7 +329,7 @@ test("lists marketplace entries, stages one entry as its own draft and refuses n
   const { network } = stubNetwork({ [link]: { body: marketplace } });
   const listing = await stageLocalGithub(env, repo, link, { network });
   assert.equal(listing.kind, "catalog");
-  assert.deepEqual((listing as { entries: { name: string; stageable: boolean }[] }).entries.map((entry) => [entry.name, entry.stageable]), [["tdd-plugin", true], ["from-npm", false], ["from-command", false], ["plain-http", false], ["subdir-no-path", false], ["archive-ref", false], ["path-number", false]]);
+  assert.deepEqual((listing as { entries: { name: string; stageable: boolean }[] }).entries.map((entry) => [entry.name, entry.stageable]), [["tdd-plugin", true], ["from-npm", false], ["from-command", false], ["plain-http", false], ["subdir-no-path", false], ["archive-ref", false], ["path-number", false], ["local-ref", false]]);
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts")), false);
   const draft = await stageLocalGithub(env, repo, link, { network, entry: "tdd-plugin" });
   assert.ok("choices" in draft);
@@ -337,10 +338,10 @@ test("lists marketplace entries, stages one entry as its own draft and refuses n
   for (const entry of ["from-npm", "from-command"]) {
     await assert.rejects(stageLocalGithub(env, repo, link, { network, entry }), /never runs/);
   }
-  // A catalog served with other bytes than the repository holds at the fetched commit names
-  // entries from another revision, so its relative entries are refused.
-  const served = stubNetwork({ [link]: { body: marketplace.replace("Grill with docs", "Grill with other docs") } });
-  await assert.rejects(stageLocalGithub(env, repo, link, { network: served.network, entry: "tdd-plugin" }), /marketplace file differs/);
+  // The served catalog came from another revision than the commit fetched: there the entry names
+  // another folder, so the entry is refused rather than staged from a mix of the two.
+  const served = stubNetwork({ [link]: { body: marketplace.replace("./skills/grill-with-docs", "./skills/tdd") } });
+  await assert.rejects(stageLocalGithub(env, repo, link, { network: served.network, entry: "tdd-plugin" }), /marketplace entry differs/);
 });
 
 test("source@skill and skills.sh pages stage only the named skill, and @ref pins a branch", async (t) => {
@@ -585,4 +586,33 @@ test("Git's settings clear a credential helper that the person's Git configurati
   // Without those settings the same configuration runs the helper, so the check above can fail.
   ask([]);
   assert.equal(fs.existsSync(marker), true);
+});
+
+test("work that runs without yielding stops at the two-minute limit and leaves no scratch", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bytes = gitArchive(plainRepository(dir), "tar.gz");
+  const now = Date.now;
+  const network: NetworkOptions = {
+    lookup: async () => [{ address: "140.82.112.3", family: 4 }],
+    // The download finishes just as the limit passes, so the timer has not fired by the time the
+    // archive is read.
+    transport: async () => answer(200, bytes, {}, () => t.mock.method(Date, "now", () => now() + 3 * 60 * 1000)),
+  };
+  const writes = t.mock.method(fs, "writeFileSync");
+  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", undefined, { network }), /took too long/);
+  assert.equal(writes.mock.calls.filter((call) => String(call.arguments[0]).includes(`${path.sep}files${path.sep}`)).length, 0);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+});
+
+test("a Git download over the size limit is stopped before Git's tree is read", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Random bytes do not compress, so Git's own store passes 100 MB during the fetch.
+  const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), randomBytes(101 * 1024 * 1024)));
+  await assert.rejects(stageLocalGithub(env, repo), /10,000-file or 100 MB limit/);
+  const commands = fs.readFileSync(path.join(dir, "git-trace.json"), "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((event) => event.event === "cmd_name").map((event) => event.name);
+  assert.ok(commands.includes("fetch"));
+  assert.equal(commands.includes("ls-tree"), false);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });

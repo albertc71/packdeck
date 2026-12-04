@@ -50,12 +50,20 @@ function crc32(data: Buffer): number {
 }
 
 // The file and byte totals one staged source may write, shared by every archive and file it reads.
+// deadline is the time, in Date.now() milliseconds, by which the whole staging must finish. Work
+// that runs without yielding to the timer, such as reading an archive, checks it per file.
 export interface SourceTotals {
   files: number;
   bytes: number;
+  deadline?: number;
+}
+
+export function inTime(totals: SourceTotals): void {
+  if (totals.deadline !== undefined && Date.now() > totals.deadline) throw new PackdeckError("import took too long");
 }
 
 export function countFile(totals: SourceTotals, size: number): void {
+  inTime(totals);
   totals.bytes += size;
   if (++totals.files > ARCHIVE_MAX_FILES || totals.bytes > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
 }
@@ -246,6 +254,7 @@ export function extractArchive(bytes: Buffer, target: string, totals: SourceTota
   }
   fs.mkdirSync(target, { recursive: true });
   for (const entry of parsed) {
+    inTime(totals);
     const segments = entry.segments.slice(strip);
     if (segments.length === 0) continue;
     const file = path.join(target, ...segments);

@@ -12,9 +12,9 @@ export type LinkSource =
 
 // refpath is a link's "<ref>/<path>" tail, split once the remote's refs are known; fileDepth drops
 // that many trailing segments from the path it names (a marketplace file's own folder) before
-// subpath is joined on. sha pins the exact commit and is checked after the fetch. catalog is the
-// SHA-256 of the marketplace file that named this entry, which must match that file at the commit
-// fetched, so the entry comes from the same revision as the catalog.
+// subpath is joined on. sha pins the exact commit and is checked after the fetch. catalog names
+// the marketplace file and entry this source was listed from: the entry is read again from that
+// file at the fetched commit and must name the same folder, so catalog and files share one commit.
 export interface GitSource {
   kind: "git";
   remote: string;
@@ -28,7 +28,7 @@ export interface GitSource {
   sha?: string;
   subpath?: string;
   skill?: string;
-  catalog?: string;
+  catalog?: { link: string; entry: string };
 }
 
 const segment = /^[A-Za-z0-9_.-]+$/;
@@ -177,7 +177,7 @@ function marketplaceRoot(url: URL): { owner: string; repo: string; filePath: str
   return { owner, repo, filePath: rest.join("/"), fileDepth: dropped };
 }
 
-export function marketplaceEntries(url: URL, value: unknown, digest?: string): MarketplaceEntry[] {
+export function marketplaceEntries(url: URL, value: unknown): MarketplaceEntry[] {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new PackdeckError("invalid marketplace file");
   const data = value as { plugins?: unknown; metadata?: { pluginRoot?: unknown } };
   if (!Array.isArray(data.plugins) || data.plugins.length > 1000) throw new PackdeckError("invalid marketplace file");
@@ -197,14 +197,17 @@ export function marketplaceEntries(url: URL, value: unknown, digest?: string): M
     if (typeof sourceValue === "string") relative = sourceValue.startsWith("./") || sourceValue === "." ? sourceValue : pluginRoot ? `${pluginRoot.replace(/\/+$/, "")}/${sourceValue}` : null;
     const object = sourceValue && typeof sourceValue === "object" && !Array.isArray(sourceValue) ? sourceValue as Record<string, unknown> : null;
     const type = typeof object?.source === "string" ? object.source : typeof object?.type === "string" ? object.type : null;
-    if (object && type === "local" && typeof object.path === "string") relative = object.path;
+    if (object && type === "local") {
+      if (object.ref !== undefined || object.sha !== undefined) return refuse("local", "a local entry is read at the marketplace's own revision and takes no ref or sha");
+      if (typeof object.path === "string") relative = object.path;
+    }
     if (relative !== null) {
       const cleaned = relative.replace(/^\.\/?/, "");
       if (cleaned) {
         try { safeSegments(cleaned); } catch { return refuse(relative, "entry path leaves the marketplace"); }
       }
       if (!root) return refuse(relative, "a relative entry needs a GitHub link to the marketplace file");
-      return { name, description, source: relative, stage: githubRepo(root.owner, root.repo, { refpath: root.filePath, fileDepth: root.fileDepth, ...(cleaned ? { subpath: cleaned } : {}), ...(digest ? { catalog: digest } : {}) }), refused: null };
+      return { name, description, source: relative, stage: githubRepo(root.owner, root.repo, { refpath: root.filePath, fileDepth: root.fileDepth, ...(cleaned ? { subpath: cleaned } : {}), catalog: { link: url.href, entry: name } }), refused: null };
     }
     if (!object || !type) return refuse(String(sourceValue ?? ""), "entry source is not recognised");
     if (type === "npm") return refuse("npm", "npm entries are refused; Packdeck never runs a package manager");

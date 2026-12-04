@@ -35,9 +35,10 @@ export function localGithubFixture(dir: string, prepare?: (repo: string) => void
   return repo;
 }
 
-export function answer(status: number, body: Buffer | string = "", headers: Record<string, string> = {}): TransportResponse {
+// read runs once the body has been read whole, before the reader goes on.
+export function answer(status: number, body: Buffer | string = "", headers: Record<string, string> = {}, read?: () => void): TransportResponse {
   const bytes = Buffer.from(body);
-  return { status, headers: { "content-length": String(bytes.length), ...headers }, body: (async function* () { yield bytes; })(), close() {} };
+  return { status, headers: { "content-length": String(bytes.length), ...headers }, body: (async function* () { yield bytes; read?.(); })(), close() {} };
 }
 
 // The ref-list request Packdeck makes through its guarded download before Git connects.

@@ -153,8 +153,9 @@ export function stopReason(signal: AbortSignal): PackdeckError {
   return signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError("download took too long");
 }
 
-// sameOrigin keeps every hop, the first link and each redirect, on that one site.
-export async function fetchPublic(link: string | URL, network: NetworkOptions = {}, options: { maxBytes?: number; signal?: AbortSignal; sameOrigin?: string } = {}): Promise<FetchedFile> {
+// sameOrigin keeps every hop, the first link and each redirect, on that one site. discardBody
+// returns as soon as the final answer succeeds, reading none of it.
+export async function fetchPublic(link: string | URL, network: NetworkOptions = {}, options: { maxBytes?: number; signal?: AbortSignal; sameOrigin?: string; discardBody?: boolean } = {}): Promise<FetchedFile> {
   const maxBytes = options.maxBytes ?? FETCH_LIMIT_BYTES;
   const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
@@ -186,6 +187,10 @@ export async function fetchPublic(link: string | URL, network: NetworkOptions = 
     if (response.status < 200 || response.status >= 300) {
       response.close();
       throw new PackdeckError(`${url.host} answered ${response.status}`);
+    }
+    if (options.discardBody) {
+      response.close();
+      return { url, bytes: Buffer.alloc(0) };
     }
     const declared = Number(response.headers["content-length"]);
     if (Number.isFinite(declared) && declared > maxBytes) {
