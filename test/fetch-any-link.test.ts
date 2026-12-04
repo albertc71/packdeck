@@ -842,15 +842,18 @@ test("submodule placeholders in a Git source count toward the 10,000 entries wit
   assert.ok("choices" in draft);
 });
 
-test("a Git source whose list of refs is larger than the counting allowance stages", async (t) => {
+test("a Git source with more than a megabyte of refs stages its default branch", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const repo = localGithubFixture(dir);
-  // 8,000 branches list as about 550 KB, past the 256 KB Packdeck lets through to read the
-  // pack's object count. A server speaking version 0 of Git's protocol sends every ref before the pack.
+  // 16,000 branches list as about 1.2 MB, more than Git's output may be when Packdeck reads it.
+  // A server speaking version 0 of Git's protocol sends every ref before the pack, in the fetch's
+  // own negotiation as well as in each listing.
   const head = runGit(repo, ["rev-parse", "HEAD"]);
-  runGit(repo, ["update-ref", "--stdin"], Array.from({ length: 8000 }, (_, index) => `create refs/heads/topic/branch-number-${String(index).padStart(5, "0")} ${head}\n`).join(""));
-  runGit(repo, ["pack-refs", "--all"]);
+  const refs = Array.from({ length: 16000 }, (_, index) => `${head} refs/heads/topic/branch-number-${String(index).padStart(5, "0")}\n`);
+  fs.appendFileSync(path.join(repo, ".git", "packed-refs"), refs.join(""));
+  assert.ok(refs.join("").length > 1024 * 1024);
+  assert.equal(runGit(repo, ["rev-parse", "--verify", "refs/heads/topic/branch-number-15999"]), head);
   for (const oldProtocol of [true, false]) {
     const draft = await stageLocalGithub(env, repo, undefined, {}, [], { sent: 0, oldProtocol });
     assert.ok("choices" in draft, oldProtocol ? "protocol version 0" : "protocol version 2");
@@ -868,10 +871,10 @@ test("Git's tunnel reaches only the named site at the checked address and closes
   await new Promise<void>((resolve) => host.listen(0, "127.0.0.1", resolve));
   t.after(() => host.close());
   const port = (host.address() as net.AddressInfo).port;
-  const through = async (maxBytes: number, authority: string, signedIn = true, holdLimit?: number) => {
+  const through = async (maxBytes: number, authority: string, signedIn = true, laterLimit?: number) => {
     let over = false;
     const tunnel = await openTunnel("github.com:443", { address: "127.0.0.1", family: 4 }, port, maxBytes, () => { over = true; });
-    if (holdLimit !== undefined) tunnel.holdAfter(Infinity, holdLimit);
+    if (laterLimit !== undefined) tunnel.setLimit(laterLimit);
     try {
       const url = new URL(tunnel.url);
       const client = net.connect(Number(url.port), url.hostname);
@@ -892,10 +895,12 @@ test("Git's tunnel reaches only the named site at the checked address and closes
   const cut = await through(1000, "github.com:443");
   assert.equal(cut.over, true);
   assert.ok(cut.body <= 1000, String(cut.body));
-  // The limit given when Git's counting hold starts replaces the one the tunnel opened with.
+  // A limit set later replaces the one the tunnel opened with, either way.
   const lowered = await through(5000, "github.com:443", true, 1000);
   assert.equal(lowered.over, true);
   assert.ok(lowered.body <= 1000, String(lowered.body));
+  const raised = await through(1000, "github.com:443", true, 5000);
+  assert.deepEqual(raised, whole);
   const before = connections;
   const elsewhere = await through(5000, "example.com:443");
   assert.equal(elsewhere.status, "HTTP/1.1 403 Forbidden");
@@ -904,57 +909,4 @@ test("Git's tunnel reaches only the named site at the checked address and closes
   const stranger = await through(5000, "github.com:443", false);
   assert.equal(stranger.status, "HTTP/1.1 407 Proxy Authentication Required");
   assert.equal(connections, before);
-});
-
-test("Git's tunnel holds what the source sends past the counting allowance until released", async (t) => {
-  // Each wait fails with its phase named instead of hanging the run, and clears its timer either way.
-  const within = async <T>(promise: Promise<T>, what: string) => {
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), 5000); })]);
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-  const until = async (ready: () => boolean, what: string) => {
-    const deadline = Date.now() + 5000;
-    while (!ready()) {
-      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-  };
-  // A stand-in for the Git host on this computer: 3,000 bytes, then it closes, as a source whose
-  // whole pack is sent before the pack's object count is read.
-  let hostClosed!: Promise<unknown>;
-  const host = net.createServer((socket) => {
-    hostClosed = new Promise((resolve) => socket.on("close", resolve));
-    socket.end(Buffer.alloc(3000, 7));
-  });
-  await new Promise<void>((resolve) => host.listen(0, "127.0.0.1", resolve));
-  t.after(() => host.close());
-  const tunnel = await openTunnel("github.com:443", { address: "127.0.0.1", family: 4 }, (host.address() as net.AddressInfo).port, 5000, () => {});
-  t.after(() => tunnel.close());
-  tunnel.holdAfter(1000, 5000);
-  const url = new URL(tunnel.url);
-  const client = net.connect(Number(url.port), url.hostname);
-  const connected = new Promise((resolve) => host.once("connection", resolve));
-  client.write(`CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\nProxy-Authorization: Basic ${Buffer.from(`${url.username}:${url.password}`).toString("base64")}\r\n\r\n`);
-  const chunks: Buffer[] = [];
-  client.on("data", (chunk) => chunks.push(chunk));
-  const closed = new Promise((resolve) => client.on("close", resolve));
-  const body = () => {
-    const answer = Buffer.concat(chunks);
-    const split = answer.indexOf("\r\n\r\n");
-    return split < 0 ? 0 : answer.length - split - 4;
-  };
-  await within(connected, "the tunnel to reach the host");
-  await within(hostClosed, "the host to send everything and close");
-  // The read that crosses the allowance is the one held, however the 3,000 bytes were split.
-  await until(() => tunnel.received > 1000, "the tunnel to read past the allowance");
-  // Fifty turns of the event loop give anything the tunnel wrote time to reach the client.
-  for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setTimeout(resolve, 1));
-  assert.ok(body() <= 1000, `${body()} bytes passed before release`);
-  tunnel.release();
-  await within(closed, "the client to receive everything after release");
-  assert.equal(body(), 3000);
 });

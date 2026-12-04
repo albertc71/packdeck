@@ -161,11 +161,8 @@ export interface Tunnel {
   url: string;
   // The bytes the source has sent through every tunnel so far.
   readonly received: number;
-  // Holds what the source sends once `bytes` more have arrived, until release, so Git can finish
-  // nothing past that point before the caller has read what it needs from Git first. From then on
-  // the tunnel closes once the source has sent maxBytes in all.
-  holdAfter(bytes: number, maxBytes: number): void;
-  release(): void;
+  // Replaces maxBytes; a limit the source has already passed closes the tunnel at once.
+  setLimit(maxBytes: number): void;
   close(): void;
 }
 
@@ -177,8 +174,6 @@ export interface Tunnel {
 // is handed to Git alone.
 export function openTunnel(authority: string, address: ResolvedAddress, port: number, maxBytes: number, overLimit: () => void, connect = (to: ResolvedAddress, toPort: number) => net.connect({ host: to.address, port: toPort, family: to.family })): Promise<Tunnel> {
   let received = 0;
-  let holdAt: number | null = null;
-  const held: (() => void)[] = [];
   const password = randomBytes(32).toString("hex");
   const expected = Buffer.from(`packdeck:${password}`);
   const authorized = (head: string) => {
@@ -216,13 +211,9 @@ export function openTunnel(authority: string, address: ResolvedAddress, port: nu
       client.pause();
       const upstream = connect(address, port);
       track(upstream);
-      // What the source sent before it closed still reaches Git once a hold on it is released.
-      let waiting = false;
-      let ended = false;
-      upstream.on("close", () => {
-        ended = true;
-        if (!waiting) client.destroy();
-      });
+      // The source's end reaches Git after everything it sent; a reset or the limit destroys both.
+      upstream.on("end", () => client.end());
+      upstream.on("close", () => { if (!client.writableEnded) client.destroy(); });
       client.on("close", () => upstream.destroy());
       upstream.once("connect", () => {
         client.write("HTTP/1.1 200 Connection established\r\n\r\n");
@@ -237,17 +228,10 @@ export function openTunnel(authority: string, address: ResolvedAddress, port: nu
           overLimit();
           return;
         }
-        const send = () => {
-          waiting = false;
-          if (ended) client.end(data);
-          else if (client.write(data)) upstream.resume();
-          else client.once("drain", () => upstream.resume());
-        };
-        upstream.pause();
-        if (holdAt !== null && received > holdAt) {
-          waiting = true;
-          held.push(send);
-        } else send();
+        if (!client.write(data)) {
+          upstream.pause();
+          client.once("drain", () => upstream.resume());
+        }
       });
     };
     client.on("data", request);
@@ -259,13 +243,12 @@ export function openTunnel(authority: string, address: ResolvedAddress, port: nu
       resolve({
         url: `http://packdeck:${password}@127.0.0.1:${local}`,
         get received() { return received; },
-        holdAfter(bytes, limit) {
-          holdAt = received + bytes;
+        setLimit(limit) {
           maxBytes = limit;
-        },
-        release() {
-          holdAt = null;
-          for (const send of held.splice(0)) send();
+          if (received > maxBytes) {
+            closeAll();
+            overLimit();
+          }
         },
         close() { server.close(); closeAll(); },
       });
