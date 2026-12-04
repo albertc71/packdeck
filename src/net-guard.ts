@@ -1,0 +1,196 @@
+import dns from "node:dns";
+import https from "node:https";
+import net from "node:net";
+import { PackdeckError } from "./store.ts";
+
+export interface ResolvedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export interface TransportResponse {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: AsyncIterable<Buffer>;
+  close(): void;
+}
+
+// The transport receives an address that has already passed the public-address check, and must
+// connect to exactly that address so a second DNS answer cannot point the request elsewhere.
+export type Transport = (url: URL, address: ResolvedAddress, signal: AbortSignal) => Promise<TransportResponse>;
+
+export interface NetworkOptions {
+  lookup?: (host: string) => Promise<ResolvedAddress[]>;
+  transport?: Transport;
+}
+
+export const FETCH_LIMIT_BYTES = 100 * 1024 * 1024;
+export const FETCH_TIMEOUT_MS = 120000;
+const MAX_REDIRECTS = 5;
+
+function ipv4Number(address: string): number {
+  return address.split(".").reduce((total, part) => total * 256 + Number(part), 0);
+}
+
+function inV4(address: string, base: string, bits: number): boolean {
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+  return ((ipv4Number(address) & mask) >>> 0) === ((ipv4Number(base) & mask) >>> 0);
+}
+
+const privateV4: [string, number][] = [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12],
+  ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24],
+  ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4],
+];
+
+function expandV6(address: string): number[] | null {
+  let text = address.toLowerCase().replace(/%.*$/, "");
+  const v4 = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (v4) {
+    if (!net.isIPv4(v4[1])) return null;
+    const value = ipv4Number(v4[1]);
+    text = text.slice(0, -v4[1].length) + `${(value >>> 16).toString(16)}:${(value & 0xffff).toString(16)}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 0) return null;
+  const groups = [...head, ...Array(halves.length === 2 ? missing : 0).fill("0"), ...tail].map((group) => parseInt(group, 16));
+  return groups.length === 8 && groups.every((group) => Number.isInteger(group) && group >= 0 && group <= 0xffff) ? groups : null;
+}
+
+export function isPublicAddress(address: string): boolean {
+  if (net.isIPv4(address)) return !privateV4.some(([base, bits]) => inV4(address, base, bits));
+  if (!net.isIPv6(address)) return false;
+  const groups = expandV6(address);
+  if (!groups) return false;
+  const embedded = (high: number, low: number) => `${high >>> 8}.${high & 255}.${low >>> 8}.${low & 255}`;
+  if (groups.slice(0, 5).every((group) => group === 0) && (groups[5] === 0xffff || groups[5] === 0)) {
+    // ::ffff:a.b.c.d and the deprecated ::a.b.c.d both reach an IPv4 address; :: and ::1 fall in 0.0.0.0/8.
+    return isPublicAddress(embedded(groups[6], groups[7]));
+  }
+  if (groups[0] === 0x64 && groups[1] === 0xff9b) return isPublicAddress(embedded(groups[6], groups[7]));
+  if (groups[0] === 0x2002) return isPublicAddress(embedded(groups[1], groups[2]));
+  if (groups[0] === 0x2001 && groups[1] === 0) return false;
+  if ((groups[0] & 0xfe00) === 0xfc00) return false;
+  if ((groups[0] & 0xffc0) === 0xfe80 || (groups[0] & 0xffc0) === 0xfec0) return false;
+  if ((groups[0] & 0xff00) === 0xff00) return false;
+  if (groups[0] === 0x2001 && groups[1] === 0x0db8) return false;
+  if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return false;
+  return (groups[0] & 0xe000) === 0x2000;
+}
+
+export function checkLink(value: string | URL): URL {
+  let url: URL;
+  try {
+    url = typeof value === "string" ? new URL(value) : value;
+  } catch {
+    throw new PackdeckError("enter a public https link");
+  }
+  if (url.protocol !== "https:") throw new PackdeckError(`${url.protocol.replace(/:$/, "")} links are refused; use a public https link`);
+  if (url.username || url.password) throw new PackdeckError("links with credentials are refused");
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) throw new PackdeckError("private and loopback addresses are refused");
+  if (net.isIP(host) && !isPublicAddress(host)) throw new PackdeckError("private and loopback addresses are refused");
+  return url;
+}
+
+async function systemLookup(host: string): Promise<ResolvedAddress[]> {
+  const found = await dns.promises.lookup(host, { all: true, verbatim: true });
+  return found.map((entry) => ({ address: entry.address, family: entry.family === 6 ? 6 : 4 }));
+}
+
+export async function resolvePublic(url: URL, network: NetworkOptions = {}): Promise<ResolvedAddress> {
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (net.isIP(host)) return { address: host, family: net.isIPv6(host) ? 6 : 4 };
+  let addresses: ResolvedAddress[];
+  try {
+    addresses = await (network.lookup ?? systemLookup)(host);
+  } catch {
+    throw new PackdeckError(`${host} could not be found`);
+  }
+  if (addresses.length === 0) throw new PackdeckError(`${host} could not be found`);
+  // Every answer must be public: a name that also points at a private address is refused outright.
+  if (addresses.some((entry) => !isPublicAddress(entry.address))) throw new PackdeckError(`${host} points at a private or loopback address`);
+  return addresses[0];
+}
+
+const defaultTransport: Transport = (url, address, signal) => new Promise((resolve, reject) => {
+  const request = https.request(url, {
+    method: "GET",
+    signal,
+    agent: false,
+    servername: net.isIP(url.hostname.replace(/^\[|\]$/g, "")) ? undefined : url.hostname,
+    lookup: (_host, options, callback) => {
+      if ((options as { all?: boolean }).all) (callback as unknown as (error: null, addresses: { address: string; family: number }[]) => void)(null, [address]);
+      else callback(null, address.address, address.family);
+    },
+    headers: { "user-agent": "packdeck", accept: "*/*", "accept-encoding": "identity" },
+  }, (response) => resolve({ status: response.statusCode ?? 0, headers: response.headers, body: response, close: () => response.destroy() }));
+  request.on("error", reject);
+  request.end();
+});
+
+export interface FetchedFile {
+  url: URL;
+  bytes: Buffer;
+  contentType: string;
+}
+
+export async function fetchPublic(link: string | URL, network: NetworkOptions = {}, options: { maxBytes?: number; signal?: AbortSignal } = {}): Promise<FetchedFile> {
+  const maxBytes = options.maxBytes ?? FETCH_LIMIT_BYTES;
+  const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  let url = checkLink(link);
+  for (let hop = 0; ; hop++) {
+    const address = await resolvePublic(url, network);
+    if (signal.aborted) throw new PackdeckError(options.signal?.aborted ? "import cancelled" : "download took too long");
+    let response: TransportResponse;
+    try {
+      response = await (network.transport ?? defaultTransport)(url, address, signal);
+    } catch (error) {
+      if (signal.aborted) throw new PackdeckError(options.signal?.aborted ? "import cancelled" : "download took too long");
+      throw new PackdeckError(`could not download ${url.host}: ${(error as Error).message}`);
+    }
+    if (response.status >= 300 && response.status < 400 && response.headers.location) {
+      response.close();
+      if (hop >= MAX_REDIRECTS) throw new PackdeckError("too many redirects");
+      const location = Array.isArray(response.headers.location) ? response.headers.location[0] : response.headers.location;
+      let next: URL;
+      try { next = new URL(location, url); } catch { throw new PackdeckError("invalid redirect"); }
+      url = checkLink(next);
+      continue;
+    }
+    if (response.status === 401 || response.status === 407 || (response.status === 403 && response.headers["www-authenticate"])) {
+      response.close();
+      throw new PackdeckError("this link needs a sign-in; only public links are supported");
+    }
+    if (response.status < 200 || response.status >= 300) {
+      response.close();
+      throw new PackdeckError(`${url.host} answered ${response.status}`);
+    }
+    const declared = Number(response.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      response.close();
+      throw new PackdeckError("download is too large");
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    try {
+      for await (const chunk of response.body) {
+        size += chunk.length;
+        if (size > maxBytes) throw new PackdeckError("download is too large");
+        chunks.push(chunk);
+      }
+    } catch (error) {
+      response.close();
+      if (error instanceof PackdeckError) throw error;
+      if (signal.aborted) throw new PackdeckError(options.signal?.aborted ? "import cancelled" : "download took too long");
+      throw new PackdeckError(`download from ${url.host} failed`);
+    }
+    const type = response.headers["content-type"];
+    return { url, bytes: Buffer.concat(chunks), contentType: (Array.isArray(type) ? type[0] : type) ?? "" };
+  }
+}

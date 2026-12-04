@@ -10,6 +10,9 @@ import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive } from "./draft-lif
 import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
+import { checkLink, fetchPublic, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS, resolvePublic, type NetworkOptions, type ResolvedAddress } from "./net-guard.ts";
+import { extractArchive, safeSegments } from "./archive-reader.ts";
+import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, parseLink, skillsShRepository, type LinkSource } from "./link-source.ts";
 
 interface ImportDraft {
   kind: "import";
@@ -34,6 +37,8 @@ interface ImportDraft {
   selection: string[] | null;
   prompts: Record<string, number>;
   checks: CheckReport | null;
+  sourceKind?: string;
+  version?: string | null;
 }
 
 function runChecks(home: string, draft: ImportDraft): CheckReport {
@@ -150,13 +155,288 @@ function describeTree(home: string, id: string, source: string, publicSource: bo
   return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + DRAFT_LIFETIME_MS, license, licenseExcerpt, ignored: [...ignored], manifests, links: [], hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null, prompts: promptVersions(["security-review", "compatibility-review"]), checks: null };
 }
 
-export async function stageImport(home: string, source: string, started?: (id: string) => void) {
-  const match = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/(tree|blob)\/(.+))?\/?$/.exec(source);
-  if (!match || match[1] === "." || match[1] === ".." || match[2] === "." || match[2] === "..") throw new PackdeckError("enter a public GitHub repository link");
+export interface StageOptions {
+  network?: NetworkOptions;
+  entry?: string;
+}
+
+export interface CatalogListing {
+  kind: "catalog";
+  source: string;
+  entries: { name: string; description: string; source: string; stageable: boolean; refused: string | null }[];
+}
+
+interface StageContext {
+  home: string;
+  id: string;
+  dir: string;
+  files: string;
+  source: string;
+  network: NetworkOptions;
+  signal: AbortSignal;
+  git: (args: string[], cwd?: string, maxBuffer?: number) => Promise<string>;
+}
+
+const SMALL_FILE_BYTES = 1024 * 1024;
+
+function sha256(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function json(bytes: Buffer, what: string): unknown {
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    throw new PackdeckError(`${what} is not valid JSON`);
+  }
+}
+
+function keepOnlySkill(draft: ImportDraft, skill: string | undefined): ImportDraft {
+  if (!skill) return draft;
+  const chosen = draft.choices.filter((choice) => choice.name === skill || path.posix.basename(choice.folder) === skill);
+  if (chosen.length !== 1) throw new PackdeckError(chosen.length ? `${skill} names more than one skill in this source` : `no skill named ${skill} in this source`);
+  return { ...draft, choices: [{ ...chosen[0], code: "S1" }] };
+}
+
+function assertNewPack(home: string, packId: string): void {
+  if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("pack already exists");
+}
+
+// Every Git command runs with these settings. They allow only https, stop redirects so the
+// address checked before the command is the only one Git talks to, and switch off everything
+// that could run a program or reach other places: hooks, credential helpers, LFS and other
+// filters, submodules and file-system monitors. Links are checked out as plain files.
+function hardenedGit(remote: URL, address: ResolvedAddress, noHooks: string): string[] {
+  const host = remote.hostname.replace(/^\[|\]$/g, "");
+  const pinned = address.family === 6 ? `[${address.address}]` : address.address;
+  const settings = [
+    "protocol.allow=never", "protocol.https.allow=always", "protocol.ext.allow=never",
+    "http.followRedirects=false", `http.curloptResolve=${host}:${remote.port || 443}:${pinned}`,
+    "credential.helper=", "core.askPass=", `core.hooksPath=${noHooks}`,
+    "core.symlinks=false", "core.longpaths=true", "core.fsmonitor=false",
+    "filter.lfs.required=false", "filter.lfs.smudge=", "filter.lfs.clean=", "filter.lfs.process=",
+    "submodule.recurse=false", "fetch.recurseSubmodules=false", "protocol.version=2",
+  ];
+  return settings.flatMap((setting) => ["-c", setting]);
+}
+
+function gitFailure(error: unknown): Error {
+  const text = `${(error as { stderr?: string }).stderr ?? ""} ${(error as Error).message ?? ""}`;
+  if (/Authentication failed|could not read Username|could not read Password|terminal prompts disabled|returned error: 40[13]/i.test(text)) {
+    return new PackdeckError("this link needs a sign-in; only public links are supported");
+  }
+  return error as Error;
+}
+
+async function stageGit(context: StageContext, target: Extract<LinkSource, { kind: "git" }>): Promise<ImportDraft> {
+  const remoteUrl = checkLink(target.remote);
+  const address = await resolvePublic(remoteUrl, context.network);
+  const noHooks = path.join(context.dir, "no-hooks");
+  fs.mkdirSync(noHooks);
+  const hardened = hardenedGit(remoteUrl, address, noHooks);
+  const git = async (args: string[], cwd?: string, maxBuffer?: number) => {
+    try { return await context.git([...hardened, ...args], cwd, maxBuffer); } catch (error) { throw gitFailure(error); }
+  };
+  const remote = target.remote;
+  const head = await git(["ls-remote", "--symref", remote, "HEAD"]);
+  const defaultBranch = head.match(/ref: refs\/heads\/([^\s]+)\s+HEAD/)?.[1] ?? null;
+  let names: string[] | null = null;
+  const refNames = async () => {
+    names ??= (await git(["ls-remote", "--heads", "--tags", remote])).split(/\r?\n/).map((line) => line.split("\t")[1]).filter((name): name is string => Boolean(name) && !name.endsWith("^{}"));
+    return names;
+  };
+  let ref = "HEAD";
+  let subpath = target.subpath ?? "";
+  let skill = target.skill;
+  if (target.refpath !== undefined) {
+    const parts = target.refpath.replace(/\/+$/, "").split("/");
+    if (parts.some((part) => !part || part === "." || part === ".." || part.includes("\\") || part.includes("\0"))) throw new PackdeckError("invalid link path");
+    const listed = await refNames();
+    let found = false;
+    for (let length = parts.length; length > 0; length--) {
+      const candidate = parts.slice(0, length).join("/");
+      const fullRef = [`refs/heads/${candidate}`, `refs/tags/${candidate}`].find((name) => listed.includes(name));
+      if (fullRef) {
+        ref = fullRef;
+        subpath = parts.slice(length).join("/");
+        found = true;
+        break;
+      }
+    }
+    if (!found && /^[0-9a-f]{7,40}$/i.test(parts[0])) {
+      ref = parts[0];
+      subpath = parts.slice(1).join("/");
+      found = true;
+    }
+    if (!found || ref.startsWith("-")) throw new PackdeckError("no such revision");
+    if (target.blob) {
+      if (path.posix.basename(subpath).toLowerCase() !== "skill.md") throw new PackdeckError("a file link must name SKILL.md");
+      subpath = path.posix.dirname(subpath);
+      if (subpath === ".") subpath = "";
+    }
+  }
+  const named = target.ref ?? target.at;
+  if (named !== undefined) {
+    const listed = await refNames();
+    const fullRef = [`refs/heads/${named}`, `refs/tags/${named}`].find((name) => listed.includes(name));
+    if (fullRef) ref = fullRef;
+    else if (/^[0-9a-f]{40}$/i.test(named)) ref = named.toLowerCase();
+    else if (target.ref !== undefined) throw new PackdeckError("no such revision");
+    else skill = named;
+  }
+  if (ref.startsWith("-")) throw new PackdeckError("no such revision");
+  const packId = subpath ? `${target.packBase}/${subpath}` : target.packBase;
+  assertNewPack(context.home, packId);
+  fs.mkdirSync(context.files);
+  await git(["init", "--quiet", "--template="], context.files);
+  await git(["fetch", "--no-tags", "--no-recurse-submodules", "--depth", "1", remote, ref], context.files);
+  await git(["checkout", "--detach", "FETCH_HEAD"], context.files);
+  const commit = (await git(["rev-parse", "HEAD"], context.files)).trim();
+  const tree = await git(["ls-tree", "-r", "-z", "HEAD"], context.files, 16 * 1024 * 1024);
+  const links = tree.split("\0").filter((entry) => entry.startsWith("120000 ")).map((entry) => entry.slice(entry.indexOf("\t") + 1));
+  removeTree(path.join(context.files, ".git"), true);
+  const branch = ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
+  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.author, commit, branch, defaultBranch, subpath);
+  draft.links = links;
+  draft.sourceKind = "git";
+  draft.version = commit;
+  return keepOnlySkill(draft, skill);
+}
+
+async function stageArchive(context: StageContext, target: Extract<LinkSource, { kind: "archive" }>): Promise<ImportDraft> {
+  const packId = archivePackId(target.url);
+  assertNewPack(context.home, packId);
+  const fetched = await fetchPublic(target.url, context.network, { signal: context.signal });
+  const digest = sha256(fetched.bytes);
+  if (target.sha256 && digest !== target.sha256) throw new PackdeckError(`archive SHA-256 is ${digest}, not the pinned ${target.sha256}`);
+  extractArchive(fetched.bytes, context.files);
+  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "");
+  draft.sourceKind = "archive";
+  draft.version = `sha256:${digest}`;
+  return keepOnlySkill(draft, target.skill);
+}
+
+function skillText(bytes: Buffer): string {
+  let text: string;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { throw new PackdeckError("SKILL.md is not UTF-8 text"); }
+  if (!/^﻿?---\r?\n/.test(text)) throw new PackdeckError("SKILL.md must start with --- frontmatter");
+  return text;
+}
+
+function skillFolderName(text: string, fallback: string): string {
+  const name = /^name:\s*["']?([^"'\r\n]+?)["']?\s*$/m.exec(text.split(/^---\s*$/m)[1] ?? "")?.[1];
+  if (name && isSkillName(name)) return name;
+  return isSkillName(fallback) ? fallback : "skill";
+}
+
+async function stageSkillFile(context: StageContext, target: Extract<LinkSource, { kind: "skill-file" }>): Promise<ImportDraft> {
+  const packId = fileFolderPackId(target.url);
+  assertNewPack(context.home, packId);
+  const fetched = await fetchPublic(target.url, context.network, { signal: context.signal, maxBytes: SMALL_FILE_BYTES });
+  const text = skillText(fetched.bytes);
+  const parts = target.url.pathname.split("/").filter(Boolean);
+  const folder = skillFolderName(text, decodeURIComponent(parts.at(-2) ?? "skill"));
+  fs.mkdirSync(path.join(context.files, folder), { recursive: true });
+  fs.writeFileSync(path.join(context.files, folder, "SKILL.md"), fetched.bytes);
+  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "");
+  draft.sourceKind = "skill-file";
+  draft.version = `sha256:${sha256(fetched.bytes)}`;
+  return draft;
+}
+
+async function stageWellKnown(context: StageContext, target: Extract<LinkSource, { kind: "well-known" }>): Promise<ImportDraft> {
+  const prefix = target.url.pathname.replace(/\/\.well-known\/(agent-)?skills\/index\.json$/, "");
+  const packId = `${target.url.hostname.toLowerCase()}${prefix}`;
+  assertNewPack(context.home, packId);
+  const index = await fetchPublic(target.url, context.network, { signal: context.signal, maxBytes: SMALL_FILE_BYTES });
+  const parsed = json(index.bytes, "the skills index") as { skills?: unknown };
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.skills) || parsed.skills.length > 500) throw new PackdeckError("invalid skills index");
+  let total = 0;
+  const download = async (link: URL) => {
+    if (link.origin !== target.url.origin) throw new PackdeckError("a skills index may only name files on its own site");
+    const fetched = await fetchPublic(link, context.network, { signal: context.signal, maxBytes: FETCH_LIMIT_BYTES - total });
+    total += fetched.bytes.length;
+    return fetched.bytes;
+  };
+  const entries = (parsed.skills as Record<string, unknown>[]).filter((entry) => !target.skill || entry?.name === target.skill);
+  if (target.skill && entries.length === 0) throw new PackdeckError(`no skill named ${target.skill} in this index`);
+  fs.mkdirSync(context.files, { recursive: true });
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const name = entry && typeof entry === "object" && typeof entry.name === "string" ? entry.name : "";
+    if (!isSkillName(name) || seen.has(name.toLowerCase())) throw new PackdeckError(`invalid or repeated skill name in the index: ${JSON.stringify(name)}`);
+    seen.add(name.toLowerCase());
+    const folder = path.join(context.files, name);
+    if (typeof entry.url === "string") {
+      const digest = typeof entry.digest === "string" ? /^sha256:([0-9a-f]{64})$/.exec(entry.digest)?.[1] : undefined;
+      if (!digest) throw new PackdeckError(`${name} has no sha256 digest in the index`);
+      const bytes = await download(checkLink(new URL(entry.url, target.url)));
+      if (sha256(bytes) !== digest) throw new PackdeckError(`${name} does not match its digest in the index`);
+      if (entry.type === "skill-md") {
+        skillText(bytes);
+        fs.mkdirSync(folder);
+        fs.writeFileSync(path.join(folder, "SKILL.md"), bytes);
+      } else if (entry.type === "archive") extractArchive(bytes, folder);
+      else throw new PackdeckError(`${name} has an unknown artifact type`);
+    } else if (Array.isArray(entry.files) && entry.files.length <= 10000 && entry.files.every((file) => typeof file === "string")) {
+      const files = entry.files as string[];
+      if (!files.includes("SKILL.md")) throw new PackdeckError(`${name} does not list SKILL.md`);
+      const base = new URL(`${encodeURIComponent(name)}/`, target.url);
+      const written = new Set<string>();
+      for (const file of files) {
+        const segments = safeSegments(file);
+        const key = segments.join("/").normalize("NFC").toLowerCase();
+        if (written.has(key)) throw new PackdeckError(`${name} lists ${file} twice`);
+        written.add(key);
+        const bytes = await download(new URL(segments.map(encodeURIComponent).join("/"), base));
+        const destination = path.join(folder, ...segments);
+        fs.mkdirSync(path.dirname(destination), { recursive: true });
+        fs.writeFileSync(destination, bytes, { flag: "wx" });
+      }
+      skillText(fs.readFileSync(path.join(folder, "SKILL.md")));
+    } else throw new PackdeckError(`${name} has no files or artifact in the index`);
+  }
+  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "");
+  draft.sourceKind = "well-known";
+  draft.version = `sha256:${sha256(index.bytes)}`;
+  return draft;
+}
+
+async function marketplace(url: URL, network: NetworkOptions, signal?: AbortSignal) {
+  const fetched = await fetchPublic(url, network, { signal, maxBytes: SMALL_FILE_BYTES });
+  return marketplaceEntries(url, json(fetched.bytes, "the marketplace file"));
+}
+
+async function resolveStage(context: StageContext, parsed: LinkSource, entry: string | undefined): Promise<ImportDraft> {
+  if (parsed.kind === "marketplace") {
+    const found = (await marketplace(parsed.url, context.network, context.signal)).find((item) => item.name === entry);
+    if (!found) throw new PackdeckError(`the marketplace has no entry named ${entry}`);
+    if (!found.stage) throw new PackdeckError(`${found.name}: ${found.refused}`);
+    const draft = await resolveStage(context, found.stage, undefined);
+    return { ...draft, sourceKind: `marketplace ${draft.sourceKind}` };
+  }
+  if (entry !== undefined) throw new PackdeckError("--entry is only for marketplace links");
+  if (parsed.kind === "skills-sh") {
+    const page = await fetchPublic(parsed.url, context.network, { signal: context.signal, maxBytes: 4 * SMALL_FILE_BYTES });
+    const listed = skillsShRepository(page.bytes.toString("utf8"), parsed.owner, parsed.repo, parsed.skill);
+    const draft = await stageGit(context, githubRepo(listed.owner, listed.repo, { skill: listed.skill }) as Extract<LinkSource, { kind: "git" }>);
+    return { ...draft, sourceKind: "skills.sh git" };
+  }
+  if (parsed.kind === "git") return stageGit(context, parsed);
+  if (parsed.kind === "archive") return stageArchive(context, parsed);
+  if (parsed.kind === "skill-file") return stageSkillFile(context, parsed);
+  return stageWellKnown(context, parsed);
+}
+
+export async function stageImport(home: string, source: string, started?: (id: string) => void, options: StageOptions = {}): Promise<ImportDraft | CatalogListing> {
+  const parsed = parseLink(source);
+  const network = options.network ?? {};
+  if (parsed.kind === "marketplace" && options.entry === undefined) {
+    const entries = await marketplace(parsed.url, network);
+    return { kind: "catalog", source, entries: entries.map(({ stage, ...entry }) => ({ ...entry, stageable: stage !== null })) };
+  }
   fs.mkdirSync(home, { recursive: true });
   withWriteLock(home, () => cleanExpiredDrafts(home));
-  const repository = `${match[1]}/${match[2]}`;
-  const remote = `https://github.com/${repository}.git`;
   const id = randomUUID();
   const dir = directory(home, id);
   const files = path.join(dir, "files");
@@ -170,14 +450,16 @@ export async function stageImport(home: string, source: string, started?: (id: s
     });
     started?.(id);
     if (fs.existsSync(path.join(dir, "cancel"))) controller.abort();
-    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
-    const options = { encoding: "utf8" as const, env, timeout: 120000, maxBuffer: 1024 * 1024, windowsHide: true, detached: process.platform !== "win32" };
+    // Git never reads the person's own configuration or credentials: HOME points at the draft
+    // folder, the system configuration is skipped, and nothing may prompt.
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GCM_INTERACTIVE: "never", GIT_LFS_SKIP_SMUDGE: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_PROTOCOL_FROM_USER: "0" };
+    const execOptions = { encoding: "utf8" as const, env, timeout: FETCH_TIMEOUT_MS, maxBuffer: 1024 * 1024, windowsHide: true, detached: process.platform !== "win32" };
     const git = (args: string[], cwd?: string, maxBuffer?: number) => new Promise<string>((resolve, reject) => {
       if (controller.signal.aborted) return reject(new PackdeckError("import cancelled"));
-      const child = execFile("git", args, { ...options, cwd, maxBuffer: maxBuffer ?? options.maxBuffer }, (error, stdout) => {
+      const child = execFile("git", args, { ...execOptions, cwd, maxBuffer: maxBuffer ?? execOptions.maxBuffer }, (error, stdout, stderr) => {
         controller.signal.removeEventListener("abort", stop);
         if (controller.signal.aborted) reject(new PackdeckError("import cancelled"));
-        else if (error) reject(error);
+        else if (error) reject(Object.assign(error, { stderr }));
         else resolve(stdout);
       });
       const stop = () => {
@@ -194,53 +476,8 @@ export async function stageImport(home: string, source: string, started?: (id: s
       controller.signal.addEventListener("abort", stop, { once: true });
       child.stdin?.end();
     });
-    const head = await git(["-c", "credential.helper=", "ls-remote", "--symref", remote, "HEAD"]);
-    const defaultBranch = head.match(/ref: refs\/heads\/([^\s]+)\s+HEAD/)?.[1] ?? null;
-    let ref = "HEAD";
-    let subpath = "";
-    if (match[3]) {
-      let requested: string;
-      try { requested = decodeURIComponent(match[4]).replace(/\/+$/, ""); } catch { throw new PackdeckError("invalid GitHub link"); }
-      const parts = requested.split("/");
-      if (parts.some((part) => !part || part === "." || part === ".." || part.includes("\\") || part.includes("\0"))) throw new PackdeckError("invalid GitHub link path");
-      const refs = await git(["-c", "credential.helper=", "ls-remote", "--heads", "--tags", remote]);
-      const names = refs.split(/\r?\n/).map((line) => line.split("\t")[1]).filter((name): name is string => Boolean(name) && !name.endsWith("^{}"));
-      let found = false;
-      for (let length = parts.length; length > 0; length--) {
-        const candidate = parts.slice(0, length).join("/");
-        const fullRef = [`refs/heads/${candidate}`, `refs/tags/${candidate}`].find((name) => names.includes(name));
-        if (fullRef) {
-          ref = fullRef;
-          subpath = parts.slice(length).join("/");
-          found = true;
-          break;
-        }
-      }
-      if (!found && /^[0-9a-f]{7,40}$/i.test(parts[0])) {
-        ref = parts[0];
-        subpath = parts.slice(1).join("/");
-        found = true;
-      }
-      if (!found || ref.startsWith("-")) throw new PackdeckError("no such GitHub revision");
-      if (match[3] === "blob") {
-        if (path.posix.basename(subpath).toLowerCase() !== "skill.md") throw new PackdeckError("a file link must name SKILL.md");
-        subpath = path.posix.dirname(subpath);
-        if (subpath === ".") subpath = "";
-      }
-    }
-    const packId = subpath ? `${repository}/${subpath}` : repository;
-    if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("pack already exists");
-    fs.mkdirSync(files);
-    await git(["init", "--quiet"], files);
-    await git(["-c", "credential.helper=", "-c", "core.hooksPath=", "fetch", "--no-tags", "--depth", "1", remote, ref], files);
-    await git(["-c", "core.hooksPath=", "-c", "core.symlinks=false", "-c", "core.longpaths=true", "checkout", "--detach", "FETCH_HEAD"], files);
-    const commit = (await git(["rev-parse", "HEAD"], files)).trim();
-    const tree = await git(["ls-tree", "-r", "-z", "HEAD"], files, 16 * 1024 * 1024);
-    const links = tree.split("\0").filter((entry) => entry.startsWith("120000 ")).map((entry) => entry.slice(entry.indexOf("\t") + 1));
-    removeTree(path.join(files, ".git"), true);
-    const branch = ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
-    const draft = describeTree(home, id, source, true, null, packId, match[1], commit, branch, defaultBranch, subpath);
-    draft.links = links;
+    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, git };
+    const draft = await resolveStage(context, parsed, options.entry);
     draft.checks = runChecks(home, draft);
     if (controller.signal.aborted || fs.existsSync(path.join(dir, "cancel"))) throw new PackdeckError("import cancelled");
     save(home, draft);
@@ -364,7 +601,7 @@ export function confirmImport(home: string, id: string) {
   const selectedRoot = path.resolve(sourceFiles, valid.subpath);
   const folders = selected.map((choice) => path.relative(selectedRoot, path.resolve(sourceFiles, choice.folder)));
   const described = describePack(sourceFiles, valid.packId, valid.source, valid.publicSource ? valid.packId.split("/")[0] : valid.packId, valid.commit, valid.branch, valid.defaultBranch, folders, valid.subpath || null);
-  const pack = { ...described, skills: selected.map((choice) => ({ packId: valid.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: valid.choices.length === 0 };
+  const pack = { ...described, ...(valid.version && valid.version !== valid.commit ? { version: valid.version } : {}), skills: selected.map((choice) => ({ packId: valid.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: valid.choices.length === 0 };
   const temporary = fs.mkdtempSync(path.join(home, ".publish-"));
   try {
     const output = path.join(temporary, "files");
