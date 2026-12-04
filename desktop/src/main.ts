@@ -18,10 +18,17 @@ const pending = new Map<number, (answer: Answer) => void>();
 // so git and the agents' commands would not be found. The login shell has the user's PATH.
 // Its startup files may print text of their own, so the value travels between markers,
 // and the shell runs asynchronously so a slow startup does not hold the window.
+// Requests wait for this lookup, and quitting waits for requests, so it gives up at its own deadline:
+// a shell that ignores signals, or leaves a program holding its output open, never ends the lookup by itself.
 const mark = "__PACKDECK_PATH__";
 const workerEnv = new Promise<NodeJS.ProcessEnv>((resolve) => {
   if (process.platform === "win32") return resolve(process.env);
-  execFile(process.env.SHELL || "/bin/sh", ["-ilc", `printf '${mark}%s${mark}' "$PATH"`], { encoding: "utf8", timeout: 5000 }, (_error, stdout) => {
+  const deadline = setTimeout(() => {
+    shell.kill("SIGKILL");
+    resolve(process.env);
+  }, 5000);
+  const shell = execFile(process.env.SHELL || "/bin/sh", ["-ilc", `printf '${mark}%s${mark}' "$PATH"`], { encoding: "utf8" }, (_error, stdout) => {
+    clearTimeout(deadline);
     const found = new RegExp(`${mark}(.*?)${mark}`, "s").exec(stdout ?? "")?.[1];
     resolve(found ? { ...process.env, PATH: found } : process.env);
   });
