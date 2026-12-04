@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { insideRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { listSkillFiles } from "./skills.ts";
@@ -47,6 +48,7 @@ export function apply(
   options: ApplyOptions,
   pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean },
 ): ApplyReport {
+  assertCommandsStopped(home);
   const profiles = pending?.profiles ?? loadProfiles(home);
   const switches = pending?.switches ?? loadSwitches(home);
   const packs = loadPacks(home);
@@ -106,6 +108,7 @@ export function apply(
 }
 
 export function restore(home: string, options: ApplyOptions): void {
+  assertCommandsStopped(home);
   const state = loadState(home);
   if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
     throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored");
@@ -718,23 +721,20 @@ function registerCodex(
     // Codex enables a plugin on install. Off profiles use the settings switch without reinstalling.
     if (desired.get(id) !== true) continue;
     const args = ["plugin", "add", id];
-    const recordInstall = () => {
-      book.codexInstalls ??= [];
-      if (!book.codexInstalls.includes(id)) {
-        book.codexInstalls.push(id);
-        saveState(home, state);
-      }
-    };
-    let result: CommandResult;
-    try {
-      result = runner.run("codex", args);
-    } catch (error) {
-      // An install that may still be running is Packdeck's own, so restore can remove it once it has stopped.
-      if (error instanceof CommandStillRunning) recordInstall();
-      throw error;
+    // The install is recorded as Packdeck's before it starts: Packdeck may be stopped, or fail to confirm the
+    // install stopped, after Codex has created its cache, and restore then still removes it.
+    book.codexInstalls ??= [];
+    const known = book.codexInstalls.includes(id);
+    if (!known) {
+      book.codexInstalls.push(id);
+      saveState(home, state);
     }
+    const result = runner.run("codex", args);
     commands.push({ command: ["codex", ...args].join(" "), ...result });
-    if (result.code === 0 || hasCodexVersion(codex, slug)) recordInstall();
+    if (!known && result.code !== 0 && !hasCodexVersion(codex, slug)) {
+      book.codexInstalls = book.codexInstalls.filter((item) => item !== id);
+      saveState(home, state);
+    }
   }
   return commands;
 }
