@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancelImport, inspectImport, stageImport } from "../src/import-draft.ts";
 import { engineFromEnv } from "../src/engine.ts";
 import { localGitTransport } from "./local-git-transport.ts";
+import { localGithubFixture, stageLocalGithub } from "./local-git.ts";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.resolve(root, "../src/cli.ts");
@@ -22,55 +23,6 @@ function workspace() {
 
 function run(env: NodeJS.ProcessEnv, ...args: string[]) {
   return spawnSync(process.execPath, ["--experimental-strip-types", cli, ...args, "--json"], { encoding: "utf8", env });
-}
-
-function localGithubFixture(dir: string) {
-  const repo = path.join(dir, "repository");
-  fs.cpSync(fixture, repo, { recursive: true });
-  const git = (args: string[], input?: string) => {
-    const result = spawnSync("git", ["-C", repo, "-c", `core.hooksPath=${path.join(dir, "no-hooks")}`, ...args], { encoding: "utf8", input });
-    assert.equal(result.status, 0, result.stderr);
-    return result.stdout.trim();
-  };
-  git(["init", "--quiet"]);
-  git(["add", "."]);
-  for (const [name, target] of [["CLAUDE.md", "AGENTS.md"], ["skills/tdd/reference.md", "SKILL.md"]]) {
-    const blob = git(["hash-object", "-w", "--stdin"], target);
-    git(["update-index", "--add", "--cacheinfo", `120000,${blob},${name}`]);
-  }
-  git(["commit", "--quiet", "-m", "Fixture"]);
-  return repo;
-}
-
-async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string) {
-  const remote = "https://github.com/example/skills.git";
-  const { url: local, protocol } = localGitTransport(repo, pathToFileURL(repo).href);
-  const trace = path.join(path.dirname(repo), "git-trace.json");
-  const capture = (args: string[], gitEnv?: NodeJS.ProcessEnv) => {
-    const result = spawnSync("git", args, { encoding: "utf8", env: gitEnv, timeout: 10000 });
-    return { status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr, error: result.error?.message };
-  };
-  const before = capture(["-C", repo, "rev-parse", "--verify", "HEAD"]);
-  let gitEnv: NodeJS.ProcessEnv | undefined;
-  let resolved: ReturnType<typeof capture> | undefined;
-  try {
-    return await stageImport(env.PACKDECK_HOME!, "https://github.com/example/skills", (id) => {
-      const home = path.join(env.PACKDECK_HOME!, "drafts", id);
-      const config = path.join(home, ".gitconfig");
-      gitEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: home, USERPROFILE: home, GIT_ALLOW_PROTOCOL: protocol, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
-      for (const [key, value] of [[`url.${local}.insteadOf`, remote], ["protocol.allow", "never"], [`protocol.${protocol}.allow`, "always"], ["trace2.eventTarget", trace]]) {
-        const result = capture(["config", "--file", config, key, value]);
-        assert.equal(result.status, 0, result.stderr);
-      }
-      resolved = capture(["-c", "credential.helper=", "ls-remote", "--get-url", remote], gitEnv);
-    });
-  } catch (error) {
-    const failure = error as { message?: string; stderr?: string; code?: number; signal?: string };
-    const after = capture(["-C", repo, "rev-parse", "--verify", "HEAD"]);
-    const direct = capture(["-c", "credential.helper=", "ls-remote", "--symref", local, "HEAD"], gitEnv);
-    const events = fs.existsSync(trace) ? fs.readFileSync(trace, "utf8").slice(-131072) : "";
-    throw new Error(`local Git fixture failed: ${JSON.stringify({ failure: { message: failure.message, stderr: failure.stderr, code: failure.code, signal: failure.signal }, before, after, resolved, direct, events })}`, { cause: error });
-  }
 }
 
 function setup(env: NodeJS.ProcessEnv) {
@@ -412,12 +364,12 @@ test("approved stale staging marker expires even when its process number is live
   await stopped;
 });
 
-test("approved import rejects a non-GitHub source without a partial library entry", (t) => {
+test("approved import refuses a plain http source without a partial library entry", (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const result = run(env, "stage", "import", "https://example.com/owner/pack");
+  const result = run(env, "stage", "import", "http://example.com/owner/pack");
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /public GitHub repository link/);
+  assert.match(result.stderr, /http links are refused/);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "library")), []);
 });
 

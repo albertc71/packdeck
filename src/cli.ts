@@ -13,7 +13,7 @@ async function main(): Promise<void> {
   const engine = engineFromEnv();
   const [command, ...rest] = args;
   if (command === "stage" && rest[0] === "import") {
-    const imported = await engine.stageImport(required(rest[1], "import needs a GitHub link"), (id) => console.error(`draft ${id} is running`));
+    const imported = await engine.stageImport(required(rest[1], "import needs a public https link or owner/repo"), (id) => console.error(`draft ${id} is running`), flag(rest, "--entry"));
     emit(imported);
     return;
   }

@@ -80,8 +80,8 @@ export function openEngine(options: EngineOptions) {
     stageMix(name: string, profiles: string[]) {
       return stageMix(options.home, options.homes.skillRoots, name, profiles);
     },
-    stageImport(source: string, started?: (id: string) => void) {
-      return stageImport(options.home, source, started);
+    stageImport(source: string, started?: (id: string) => void, entry?: string) {
+      return stageImport(options.home, source, started, entry === undefined ? {} : { entry });
     },
     stageFolder(source: string, started?: (id: string) => void) {
       return stageFolder(options.home, source, started);
