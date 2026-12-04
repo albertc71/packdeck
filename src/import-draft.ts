@@ -285,11 +285,15 @@ function folderBytes(folder: string): number {
 }
 
 // A depth-1 fetch within the 10,000-entry limit holds at most that many files and folders, plus
-// the commit, its top folder and an annotated tag. Git's index of what it fetched, written once
-// everything has arrived, takes at most 36 bytes an object, so that much of the allowance is
-// kept back from the tunnel for it.
+// the commit, its top folder and an annotated tag. Git writes its index of what it fetched, at
+// most 36 bytes an object, only once the whole pack has arrived. The tunnel holds the pack after
+// its first GIT_COUNT_BYTES until Git has reported the pack's object count and the count is
+// within GIT_MAX_OBJECTS, so an index is either for an allowed count or for a pack that fit in
+// GIT_COUNT_BYTES, whose objects take at least 9 bytes each. Room for the larger of the two is
+// kept back from the tunnel.
 const GIT_MAX_OBJECTS = ARCHIVE_MAX_FILES + 3;
-const GIT_INDEX_RESERVE_BYTES = 64 * 1024 + 36 * GIT_MAX_OBJECTS;
+const GIT_COUNT_BYTES = 256 * 1024;
+const GIT_INDEX_RESERVE_BYTES = 64 * 1024 + 36 * Math.max(GIT_MAX_OBJECTS, Math.ceil(GIT_COUNT_BYTES / 9));
 
 async function stageGit(context: StageContext, target: GitSource): Promise<ImportDraft> {
   await requireGitPinning(context);
@@ -377,18 +381,25 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   if (!target.catalog) assertNewPack(context.home, packIdFor(subpath));
   fs.mkdirSync(context.files);
   await git(["init", "--quiet", "--template="], context.files);
-  // Git reports how many objects the pack holds as soon as the first arrives, long before it
-  // writes the index sized by that count; a count no source within the limits has stops it there.
+  // Git reports the pack's object count, from the pack's header, once the first object arrives.
+  // Only a line Git itself starts counts: Git puts "remote: " before every line the server sends.
+  // A pack that never gets a count reported stays held until the time limit.
   let objects: number | null = null;
-  let progress = "";
+  let partial = "";
   const countObjects = (text: string) => {
     if (objects !== null) return;
-    progress = (progress + text).slice(-512);
-    const found = /Receiving objects:\s+\d+% \(\d+\/(\d+)\)/.exec(progress);
+    const lines = (partial + text).split(/[\r\n]/);
+    partial = lines.pop()!;
+    // A line too long to be Git's own is dropped whole; reading from its middle could start at a
+    // server's words just after the "remote: " put before them.
+    if (partial.length > 512) partial = "\0";
+    const found = lines.map((line) => /^Receiving objects:\s+\d+% \(\d+\/(\d+)\)/.exec(line)).find(Boolean);
     if (!found) return;
     objects = Number(found[1]);
     if (objects > GIT_MAX_OBJECTS) context.abort(new PackdeckError(`Git is sending ${objects} objects, more than a source within the 10,000-file limit holds`));
+    else tunnel.release();
   };
+  tunnel.holdAfter(GIT_COUNT_BYTES);
   await git(["fetch", "--progress", "--no-tags", "--no-recurse-submodules", "--depth", "1", remote, wanted], context.files, undefined, countObjects);
   if (objects === null) throw new PackdeckError("Git did not report how many objects it fetched");
   // The tunnel bounds what arrives over the network and Git keeps it as one pack; this measures
@@ -514,6 +525,8 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
     if (!isSkillName(name) || seen.has(name.toLowerCase())) throw new PackdeckError(`invalid or repeated skill name in the index: ${JSON.stringify(name)}`);
     seen.add(name.toLowerCase());
     const folder = path.join(context.files, name);
+    // The skill's own folder counts toward the entry limit like any other folder.
+    countFile(context.totals, 0);
     if (typeof entry.url === "string") {
       const digest = typeof entry.digest === "string" ? /^sha256:([0-9a-f]{64})$/.exec(entry.digest)?.[1] : undefined;
       if (!digest) throw new PackdeckError(`${name} has no sha256 digest in the index`);
@@ -530,21 +543,24 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
       const files = entry.files as string[];
       if (!files.includes("SKILL.md")) throw new PackdeckError(`${name} does not list SKILL.md`);
       const base = new URL(`${encodeURIComponent(name)}/`, index.url);
-      const written = new Set<string>();
-      // Each folder a listed path creates counts once toward the entry limit. Known folders' own
-      // parents are known too, so the walk up stops at the first one already counted.
-      const folders = new Set<string>();
+      // Names that differ only by case or Unicode normalization land on one file on Windows and
+      // macOS, so each folded path may have one spelling and one kind. Each folder counts once
+      // toward the entry limit when first seen; a known folder's parents are known too, so the
+      // walk up stops at the first one.
+      const paths = new Map<string, { spelling: string; folder: boolean }>();
+      const claim = (spelling: string, folder: boolean) => {
+        const key = spelling.normalize("NFC").toLowerCase();
+        const earlier = paths.get(key);
+        if (earlier && (earlier.spelling !== spelling || !earlier.folder || !folder)) throw new PackdeckError(`${name} lists duplicate or case-colliding names: ${spelling}`);
+        if (earlier) return false;
+        paths.set(key, { spelling, folder });
+        if (folder) countFile(context.totals, 0);
+        return true;
+      };
       for (const file of files) {
         const segments = safeSegments(file);
-        const key = segments.join("/").normalize("NFC").toLowerCase();
-        if (written.has(key)) throw new PackdeckError(`${name} lists ${file} twice`);
-        written.add(key);
-        for (let depth = segments.length - 1; depth > 0; depth--) {
-          const parent = segments.slice(0, depth).join("/").normalize("NFC").toLowerCase();
-          if (folders.has(parent)) break;
-          folders.add(parent);
-          countFile(context.totals, 0);
-        }
+        for (let depth = segments.length - 1; depth > 0; depth--) if (!claim(segments.slice(0, depth).join("/"), true)) break;
+        claim(segments.join("/"), false);
         const bytes = await download(new URL(segments.map(encodeURIComponent).join("/"), base));
         countFile(context.totals, bytes.length);
         const destination = path.join(folder, ...segments);
