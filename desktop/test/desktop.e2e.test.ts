@@ -12,21 +12,40 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import fuses from "@electron/fuses";
+import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type Page } from "playwright-core";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const fixtures = path.resolve(desktop, "..", "test", "fixtures");
 const shots = process.env.PACKDECK_DESKTOP_SHOTS;
 const windows = process.platform === "win32";
+const packaged = process.env.PACKDECK_DESKTOP_EXE;
 
-function git(cwd: string, ...args: string[]): void {
-  execFileSync("git", ["-c", "user.name=Packdeck test", "-c", "user.email=test@packdeck.invalid", ...args], { cwd, stdio: "ignore" });
+// The person's own Git configuration (signing, hooks, URL rewrites) must not reach the fixture or the app.
+function gitIsolation(root: string): NodeJS.ProcessEnv {
+  const config = path.join(root, "gitconfig");
+  if (!fs.existsSync(config)) fs.writeFileSync(config, "");
+  return { GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: "1" };
+}
+
+function git(root: string, cwd: string, ...args: string[]): void {
+  const hooks = path.join(root, "no-hooks");
+  fs.mkdirSync(hooks, { recursive: true });
+  const settings = ["user.name=Packdeck test", "user.email=test@packdeck.invalid", "commit.gpgsign=false", `core.hooksPath=${hooks}`];
+  execFileSync("git", [...settings.flatMap((setting) => ["-c", setting]), ...args], { cwd, stdio: "ignore", env: { ...process.env, ...gitIsolation(root) } });
 }
 
 // Scratch Packdeck and agent homes, an installed skill to scan, and a local repository
 // that stands in for a GitHub pack through git's insteadOf rewrite.
+// On macOS and Linux every launch also gets the scratch login shell, never the person's own.
 function scratch(root: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { PACKDECK_REGISTER_CLI: "0", PACKDECK_HOME: path.join(root, "packdeck") };
+  const env: NodeJS.ProcessEnv = {
+    PACKDECK_REGISTER_CLI: "0",
+    PACKDECK_HOME: path.join(root, "packdeck"),
+    ...gitIsolation(root),
+    ...(windows ? {} : loginShell(root)),
+  };
   for (const [name, file, fixture] of [
     ["CLAUDE", "settings.json", "claude-settings.json"],
     ["CODEX", "config.toml", "codex-config.toml"],
@@ -48,21 +67,24 @@ function scratch(root: string): NodeJS.ProcessEnv {
   fs.writeFileSync(path.join(root, "matt", "skills", "tdd", "notes.md"), "Notes the reader loses\n");
   const repo = path.join(root, "ponytail");
   fs.cpSync(path.join(fixtures, "ponytail"), repo, { recursive: true });
-  git(repo, "init", "-q", "-b", "main");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "ponytail");
+  git(root, repo, "init", "-q", "-b", "main");
+  git(root, repo, "add", ".");
+  git(root, repo, "commit", "-q", "-m", "ponytail");
   Object.assign(env, { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${pathToFileURL(repo).href}.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/example/ponytail.git" });
   return env;
 }
 
 // An app opened from the Finder or a menu gets a short PATH; the login shell has the user's.
-// This login shell prints a greeting, as startup files can, and puts a logging git first on PATH.
-// The git sleeps while the slow marker exists so the test can quit during a request.
+// This login shell prints a greeting, as startup files can, and puts a logging git and
+// disposable agent commands first on PATH. The git sleeps while the slow marker exists so the test can quit during a request.
 function loginShell(root: string): NodeJS.ProcessEnv {
   const tools = path.join(root, "tools");
   fs.mkdirSync(tools);
   const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   fs.writeFileSync(path.join(tools, "git"), `#!/bin/sh\necho "$1" >> '${root}/git.log'\n[ -e '${root}/slow' ] && sleep 3\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  for (const agent of ["claude", "codex", "agy"]) {
+    fs.writeFileSync(path.join(tools, agent), `#!/bin/sh\necho "${agent} $*" >> '${root}/agents.log'\n`, { mode: 0o755 });
+  }
   const shell = path.join(root, "login-shell");
   fs.writeFileSync(shell, `#!/bin/sh\necho "Welcome back"\nPATH='${tools}':"$PATH" exec /bin/sh -c "$2"\n`, { mode: 0o755 });
   return { SHELL: shell };
@@ -151,13 +173,18 @@ async function expand(page: Page, name: string): Promise<void> {
   if (await closed.isVisible()) await closed.click();
 }
 
+function plugins(settings: string): Record<string, boolean> {
+  const enabled: Record<string, boolean> = JSON.parse(fs.readFileSync(settings, "utf8")).enabledPlugins ?? {};
+  return Object.fromEntries(Object.entries(enabled).filter(([id]) => id.endsWith("@packdeck")));
+}
+
 async function on(page: Page, name: string): Promise<boolean> {
   return (await page.getByRole("switch", { name }).getAttribute("aria-checked")) === "true";
 }
 
 test("desktop window drives every panel action through the shared engine", { timeout: 180_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
-  const env = { ...scratch(root), ...(windows ? {} : loginShell(root)) };
+  const env = scratch(root);
   const claude = path.join(root, "claude", "settings.json");
   const original = fs.readFileSync(claude, "utf8");
   const { page, userData } = await launch(t, root, env);
@@ -208,23 +235,30 @@ test("desktop window drives every panel action through the shared engine", { tim
   await expand(page, "Review");
   assert.match(await page.locator(".card", { hasText: "Review" }).innerText(), /example\/ponytail · Whole pack/);
 
+  // Each profile is its own Claude Code plugin; its switch sets only its own entry.
+  assert.deepEqual(plugins(claude), {}, "the fixture starts with no Packdeck plugins");
   await page.getByRole("switch", { name: "Toggle Daily" }).click();
   await idle(page);
   await page.getByRole("switch", { name: "Toggle Review" }).click();
   await idle(page);
   assert.equal(await page.locator("#active-count").innerText(), "2 on");
-  const bothOn = fs.readFileSync(claude, "utf8");
-  assert.notEqual(bothOn, original);
+  assert.deepEqual(plugins(claude), { "pd-daily@packdeck": true, "pd-review@packdeck": true });
   await page.getByRole("switch", { name: "Toggle Daily" }).click();
   await idle(page);
   assert.deepEqual([await on(page, "Toggle Daily"), await on(page, "Toggle Review")], [false, true]);
   assert.equal(await page.locator("#active-count").innerText(), "1 on");
-  assert.notEqual(fs.readFileSync(claude, "utf8"), original, "Review's settings stay on");
+  assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": true }, "Review stays on with Daily off");
   await shot(page, "profiles-review-on");
 
-  // Removing the whole pack from Review switches its settings back.
+  // Removing the whole pack from Review takes its skill out of Review's plugin and leaves Daily's alone.
+  const reviewSkills = path.join(root, "packdeck", "generated", "marketplace", "plugins", "pd-review", "skills");
+  const dailySkills = path.join(root, "packdeck", "generated", "marketplace", "plugins", "pd-daily", "skills");
+  assert.deepEqual(fs.readdirSync(reviewSkills), ["ponytail"]);
   await click(page, "Remove example/ponytail from Review");
   assert.match(await page.locator(".card", { hasText: "Review" }).innerText(), /No packs or skills added yet/);
+  assert.deepEqual(fs.readdirSync(reviewSkills), []);
+  assert.deepEqual(fs.readdirSync(dailySkills), ["tdd"]);
+  assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": true });
 
   // Reader: a skill's files, and the engine's error for a file gone from the library.
   await tab(page, "Library");
@@ -256,6 +290,7 @@ test("desktop window drives every panel action through the shared engine", { tim
   await click(page, "Restore settings");
   await click(page, "Confirm restore");
   assert.equal(await page.locator("#active-count").innerText(), "All off");
+  assert.match(await page.locator("#messages").innerText(), /Claude Code: run \/reload-plugins/, "restore says which agents to reload");
   assert.equal(fs.readFileSync(claude, "utf8"), original, "restore puts Claude Code's settings back");
   await shot(page, "after-restore");
 
@@ -284,16 +319,81 @@ test("the window loads only the panel's own files and refuses navigation", { tim
   await assert.rejects(page.waitForURL(elsewhere, { timeout: 3000 }));
   assert.match(page.url(), /panel\.html$/);
   assert.equal(hits, 0);
+
+  // A frame inside the panel gets no request bridge, so it cannot reach the engine.
+  await page.evaluate(() => new Promise((resolve) => {
+    const frame = document.createElement("iframe");
+    frame.srcdoc = "<p>inner</p>";
+    frame.onload = resolve;
+    document.body.append(frame);
+  }));
+  const inner = page.frames().find((frame) => frame !== page.mainFrame());
+  assert.ok(inner, "the inner frame loaded");
+  assert.equal(await inner.evaluate(() => typeof (window as any).packdeckRequest), "undefined");
+  assert.equal(await page.evaluate(() => typeof (window as any).packdeckRequest), "function");
 });
 
-test("quitting waits for a request already sent", { skip: windows && "the login shell, and so the slow git, is for macOS and Linux", timeout: 60_000 }, async (t) => {
+async function until(what: string, deadline: number, done: () => boolean): Promise<void> {
+  while (!done()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+// SIGTERM asks Electron to quit the same way the app menu's Quit does, so it runs the before-quit wait.
+// The test signals the Electron main process itself, read from the debugger, since a packaged AppImage runs it as a child.
+test("quitting waits for a request already sent", { skip: windows && "the slow git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
-  const app = await launch(t, root, { ...scratch(root), ...loginShell(root) });
+  const app = await launch(t, root, scratch(root));
+  const cdp = await app.page.context().browser()!.newBrowserCDPSession();
+  const { processInfo } = (await cdp.send("SystemInfo.getProcessInfo")) as { processInfo: Array<{ type: string; id: number }> };
+  const main = processInfo.find((info) => info.type === "browser")!.id;
   fs.writeFileSync(path.join(root, "slow"), "");
-  void app.page.evaluate(() => (window as any).packdeckRequest("packdeck.add", { source: "https://github.com/example/ponytail", folders: [] })).catch(() => undefined);
-  while (!fs.existsSync(path.join(root, "git.log"))) await new Promise((resolve) => setTimeout(resolve, 50));
-  await app.page.evaluate(() => window.close()).catch(() => undefined);
-  await app.exited;
+  const added = app.page.evaluate(() => (window as any).packdeckRequest("packdeck.add", { source: "https://github.com/example/ponytail", folders: [] })).catch(() => undefined);
+  await until("the engine to start git", Date.now() + 20_000, () => fs.existsSync(path.join(root, "git.log")) || app.process.exitCode !== null);
+  assert.equal(app.process.exitCode, null, "the app was still open when git started");
+  process.kill(main, "SIGTERM");
+  const alive = () => { try { process.kill(main, 0); return true; } catch { return false; } };
+  await until("the app to quit", Date.now() + 30_000, () => !alive());
+  await added;
   const packs = fs.readdirSync(path.join(root, "packdeck", "library"), { recursive: true, encoding: "utf8" });
   assert.ok(packs.some((file) => file.endsWith(path.join("ponytail", "SKILL.md"))), "the pack finished saving before the app quit");
+});
+
+// A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
+test("with a short inherited PATH the app finds git and agent commands through the login shell", { skip: windows && "the login shell is for macOS and Linux", timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const env = { ...scratch(root), PATH: "/usr/bin:/bin", PACKDECK_REGISTER_CLI: undefined };
+  const { page } = await launch(t, root, env);
+  await addPack(page, "https://github.com/example/ponytail");
+  assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
+  await tab(page, "Profiles");
+  await page.getByRole("button", { name: "Create first profile" }).click();
+  await page.getByLabel("New profile name").fill("Daily");
+  await click(page, "Create");
+  await tab(page, "Library");
+  await page.getByLabel("Target profile for quick add").selectOption("Daily");
+  await page.locator(".card", { hasText: "example/ponytail" }).getByRole("button", { name: "+ Pack" }).click();
+  await idle(page);
+  await tab(page, "Profiles");
+  await page.getByRole("switch", { name: "Toggle Daily" }).click();
+  await idle(page);
+  assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
+  assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/);
+  const agents = fs.readFileSync(path.join(root, "agents.log"), "utf8");
+  assert.match(agents, /^claude plugin marketplace add /m);
+  assert.match(agents, /^codex plugin add pd-daily@packdeck$/m);
+  assert.match(agents, /^agy plugin install /m);
+});
+
+// The packaging config's fuses must be what the packaged app carries.
+test("the packaged app carries every configured fuse", { skip: (!packaged || packaged.endsWith(".AppImage")) && "needs an unpacked packaged app in PACKDECK_DESKTOP_EXE" }, async () => {
+  const config: Record<string, boolean> = JSON.parse(fs.readFileSync(path.join(desktop, "package.json"), "utf8")).build.electronFuses;
+  const wire = await fuses.getCurrentFuseWire(packaged!);
+  const configured = Object.entries(config).filter(([name]) => name !== "resetAdHocDarwinSignature");
+  assert.equal(configured.length, 6);
+  for (const [name, wanted] of configured) {
+    const fuse = fuses.FuseV1Options[(name[0].toUpperCase() + name.slice(1)) as keyof typeof fuses.FuseV1Options];
+    assert.equal(wire[fuse as keyof typeof wire], wanted ? fuseConstants.FuseState.ENABLE : fuseConstants.FuseState.DISABLE, name);
+  }
 });
