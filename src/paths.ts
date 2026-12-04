@@ -63,12 +63,14 @@ export function reachedThroughLink(target: string, within: string): boolean {
   const relative = path.relative(base, full);
   const steps = relative.split(path.sep).filter(Boolean);
   if (steps[0] === ".." || path.isAbsolute(relative)) return true;
-  // On Windows path.relative ignores case even in a folder that tells case apart, so the checked chain could be a
-  // different folder from the one later opened; the target must be spelled under within exactly (drive letter
-  // aside, which Windows never tells apart by case).
-  const drive = (text: string) => text.replace(/^[a-z]:/i, (letter) => letter.toUpperCase());
-  if (drive(path.join(base, ...steps)) !== drive(full)) return true;
-  let current = base;
+  // On Windows path.relative ignores case even in a folder that tells case apart, so the part of target standing
+  // for within may name a different folder. The chain is walked as target spells it, and where that spelling
+  // differs from within it must be the same folder on disk, not one beside it.
+  const joined = path.join(base, ...steps);
+  const start = full.slice(0, base.length);
+  if (joined.length !== full.length || full.slice(base.length) !== joined.slice(base.length)) return true;
+  if (start !== base && !sameFolder(start, base)) return true;
+  let current = start;
   for (const step of ["", ...steps]) {
     current = step ? path.join(current, step) : current;
     try {
@@ -78,6 +80,17 @@ export function reachedThroughLink(target: string, within: string): boolean {
     }
   }
   return false;
+}
+
+// Two spellings of one plain folder: both are folders, neither is a link, and the file system gives both the same
+// identity. lstat only, as above.
+function sameFolder(one: string, other: string): boolean {
+  try {
+    const [a, b] = [fs.lstatSync(one, { bigint: true }), fs.lstatSync(other, { bigint: true })];
+    return a.isDirectory() && b.isDirectory() && a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
 }
 
 export function skillLinkName(name: string): string {

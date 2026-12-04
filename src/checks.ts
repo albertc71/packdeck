@@ -187,6 +187,10 @@ const SHELL_GRAMMAR: Record<Dialect, Set<string>> = {
   cmd: new Set(["if", "for", "start", "goto", "set", "path", "cd", "chdir", "pushd"]),
   pwsh: new Set(["if", "elseif", "else", "foreach", "for", "while", "do", "until", "switch", "function", "filter", "trap", "try", "catch", "finally", "iex", "invoke-expression", "start-process", "invoke-command", ".", "set-alias", "new-alias", "set-location", "cd", "sl", "set-item", "set-variable", "sv"]),
 };
+// Variables a server's env may set that change how its program is found (PATH, PATHEXT, COMSPEC) or which files
+// a shell runs as it starts (BASH_ENV, ENV, ZDOTDIR, and the home folders that hold zsh and PowerShell startup
+// files), or the shell's own options. Windows names variables without regard to case.
+const STARTUP_ENV = /^(?:PATH|PATHEXT|COMSPEC|BASH_ENV|ENV|ZDOTDIR|HOME|USERPROFILE|XDG_CONFIG_HOME|SHELLOPTS|BASHOPTS|PSMODULEPATH)$/i;
 // Options each shell may take before its inline-command flag, and those that take the next word as their value.
 // Only options that change neither startup nor where commands come from are known (sh: errexit, nounset, xtrace
 // and verbose, and skipping startup files); any other option first makes the launch unverified.
@@ -330,8 +334,12 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
       for (const listed of commands) {
         // sh runs a command after NAME=value words with those set, as env does.
         const program = dialect === "sh" ? listed.findIndex((word) => !/^[A-Za-z_]\w*=/.test(word)) : 0;
-        // A command of only assignments starts nothing.
-        if (program < 0) continue;
+        // A command of only assignments starts nothing, but the variables it sets, such as PATH, hold for every
+        // later command.
+        if (program < 0) {
+          unverified = true;
+          continue;
+        }
         const command = listed.slice(program);
         const first = dialect === "sh" ? command[0] : command[0]?.toLowerCase();
         // cmd also ends a program name at ; , or =, so a program word holding one may start another program.
@@ -884,7 +892,10 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         // be a whole line or one program path with spaces, so it is a runner if either reading is one.
         const whole = [record.command.trim()];
         const read = record.args !== undefined || !/\s/.test(whole[0]) ? classifyLaunch([record.command, ...args]) : either(classifyLaunch(whole), classifyLaunch(words(whole[0])));
-        const launch = listed ? read : { runner: read.runner, unverified: true };
+        // The config's own env can change which program a name finds or which files a shell reads at startup.
+        const env = record.env;
+        const startup = env !== undefined && (!env || typeof env !== "object" || Array.isArray(env) || Object.keys(env).some((key) => STARTUP_ENV.test(key)));
+        const launch = listed && !startup ? read : { runner: read.runner, unverified: true };
         const restricted = Boolean(launch.runner) || launch.unverified;
         out.parts.add(kind);
         if (restricted) out.blockSwitchOn({ file: label(relative), kind, server: name });
@@ -897,6 +908,8 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
             ? `The ${what} ${name} has args that are not a list of text, so Packdeck cannot read what it starts and will not switch it on: ${command}`
             : launch.runner
             ? `The ${what} ${name} starts through the package runner ${launch.runner}, which downloads code each time; Packdeck will not switch it on: ${command}`
+            : startup && !read.unverified
+            ? `The ${what} ${name} sets environment variables that change which program it starts or what its shell reads first, so Packdeck will not switch it on: ${command}`
             : launch.unverified
               ? `The ${what} ${name} starts through a shell or script Packdeck cannot read, so it cannot rule out a package runner and will not switch it on: ${command}`
               : `The ${what} ${name} starts this program: ${command}`,
