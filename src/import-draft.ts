@@ -288,14 +288,15 @@ function folderBytes(folder: string): number {
 
 // A depth-1 fetch within the 10,000-entry limit holds at most that many files and folders, plus
 // the commit, its top folder and an annotated tag. Git writes its index of what it fetched, at
-// most 36 bytes an object, only once the whole pack has arrived. The tunnel holds the pack after
-// its first GIT_COUNT_BYTES until the object count in the pack's header has been read and is
-// within GIT_MAX_OBJECTS, so an index is either for an allowed count or for a pack that fit in
-// GIT_COUNT_BYTES, whose objects take at least 9 bytes each. Room for the larger of the two is
-// kept back from the tunnel.
+// most 36 bytes an object, only once the whole pack has arrived. Before the pack, the fetch
+// receives the host's list of refs, no larger than the listings Packdeck read first. The tunnel
+// holds what the fetch receives past those listings' size and GIT_COUNT_BYTES more until the object
+// count in the pack's header has been read and is within GIT_MAX_OBJECTS, so an index is either
+// for an allowed count or for a pack that fit in that allowance, whose objects take at least 9
+// bytes each. Room for the larger of the two is kept back from the tunnel.
 const GIT_MAX_OBJECTS = ARCHIVE_MAX_FILES + 3;
 const GIT_COUNT_BYTES = 256 * 1024;
-const GIT_INDEX_RESERVE_BYTES = 64 * 1024 + 36 * Math.max(GIT_MAX_OBJECTS, Math.ceil(GIT_COUNT_BYTES / 9));
+const gitIndexReserve = (allowance: number) => 64 * 1024 + 36 * Math.max(GIT_MAX_OBJECTS, Math.ceil(allowance / 9));
 // The index checkout writes takes 62 bytes an entry before its path, padded to 8, with room
 // kept here for the cache of folder hashes Git may add.
 const GIT_INDEX_ENTRY_BYTES = 128;
@@ -309,7 +310,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   const noHooks = path.join(context.dir, "no-hooks");
   fs.mkdirSync(noHooks, { recursive: true });
   const port = Number(remoteUrl.port || 443);
-  const tunnel = await openTunnel(`${remoteUrl.hostname}:${port}`, address, port, FETCH_LIMIT_BYTES - context.received - GIT_INDEX_RESERVE_BYTES, () => context.abort(new PackdeckError(SOURCE_LIMIT_MESSAGE)), context.network.connect);
+  const tunnel = await openTunnel(`${remoteUrl.hostname}:${port}`, address, port, FETCH_LIMIT_BYTES - context.received - gitIndexReserve(GIT_COUNT_BYTES), () => context.abort(new PackdeckError(SOURCE_LIMIT_MESSAGE)), context.network.connect);
   context.cleanups.push(() => tunnel.close());
   context.signal.addEventListener("abort", () => tunnel.close(), { once: true });
   const hardened = hardenedGit(remoteUrl, address, noHooks);
@@ -319,6 +320,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
     // of whatever repository Packdeck was started in.
     try { return await context.git([...hardened, ...args], cwd ?? context.dir, maxBuffer, { ...proxy, ...extraEnv }); } catch (error) { throw gitFailure(error); }
   };
+  const before = tunnel.received;
   const head = await git(["ls-remote", "--symref", remote, "HEAD"]);
   const defaultBranch = head.match(/ref: refs\/heads\/([^\s]+)\s+HEAD/)?.[1] ?? null;
   let names: string[] | null = null;
@@ -328,6 +330,11 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   };
   // A name already qualified, as raw GitHub links can carry, must be advertised exactly as given.
   const fullRefFor = (listed: string[], name: string) => (/^refs\/(heads|tags)\//.test(name) ? [name] : [`refs/heads/${name}`, `refs/tags/${name}`]).find((full) => listed.includes(full));
+  // Before the pack, the fetch receives at most what these two listings did: the same list of
+  // every ref from a host that sends it whole, or, from one that lists only the refs asked for,
+  // HEAD or branches and tags under the one name fetched.
+  await refNames();
+  const allowance = tunnel.received - before + GIT_COUNT_BYTES;
   const commitId = /^[0-9a-f]{40}$/i;
   let ref = "HEAD";
   let pathParts: string[] = [];
@@ -391,7 +398,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   // and starts index-pack with that count as --pack_header. Git's event trace, whose every value
   // is JSON-escaped so nothing the source sends can pose as an event, reports that start; the
   // count is taken from it rather than from anything Git prints once it has worked through an
-  // object. The tunnel holds what the source sends past GIT_COUNT_BYTES until the count is read
+  // object. The tunnel holds what the source sends past the allowance until the count is read
   // and within the limit.
   const events = path.join(context.dir, "fetch-events.json");
   let objects: number | null = null;
@@ -415,8 +422,14 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
       return;
     }
   };
-  tunnel.holdAfter(GIT_COUNT_BYTES);
-  const watching = setInterval(readCount, 20);
+  const reserve = gitIndexReserve(allowance);
+  if (tunnel.received + reserve > FETCH_LIMIT_BYTES - context.received) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+  tunnel.holdAfter(allowance, FETCH_LIMIT_BYTES - context.received - reserve);
+  // A trace that cannot be read stops the stage through its own abort, which stops Git and
+  // removes the scratch, rather than escaping from the timer.
+  const watching = setInterval(() => {
+    try { readCount(); } catch (error) { context.abort(new PackdeckError(`could not read Git's trace: ${(error as Error).message}`)); }
+  }, 20);
   try {
     await git(["fetch", "--no-tags", "--no-recurse-submodules", "--depth", "1", remote, wanted], context.files, undefined, { GIT_TRACE2_EVENT: events });
     readCount();

@@ -162,8 +162,9 @@ export interface Tunnel {
   // The bytes the source has sent through every tunnel so far.
   readonly received: number;
   // Holds what the source sends once `bytes` more have arrived, until release, so Git can finish
-  // nothing past that point before the caller has read what it needs from Git first.
-  holdAfter(bytes: number): void;
+  // nothing past that point before the caller has read what it needs from Git first. From then on
+  // the tunnel closes once the source has sent maxBytes in all.
+  holdAfter(bytes: number, maxBytes: number): void;
   release(): void;
   close(): void;
 }
@@ -258,7 +259,10 @@ export function openTunnel(authority: string, address: ResolvedAddress, port: nu
       resolve({
         url: `http://packdeck:${password}@127.0.0.1:${local}`,
         get received() { return received; },
-        holdAfter(bytes) { holdAt = received + bytes; },
+        holdAfter(bytes, limit) {
+          holdAt = received + bytes;
+          maxBytes = limit;
+        },
         release() {
           holdAt = null;
           for (const send of held.splice(0)) send();

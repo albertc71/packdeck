@@ -82,7 +82,9 @@ function githubCertificate() {
 // http-backend. Git's file transport starts upload-pack through sh.exe on Windows, which fails
 // now and then before it runs; http-backend starts upload-pack as Git itself, with no shell, on
 // every platform.
-function serveRepository(repo: string): Promise<{ port: number; errors: string[]; close: () => Promise<void> }> {
+type FixtureServer = { sent: number; oldProtocol?: boolean };
+
+function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: number; errors: string[]; close: () => Promise<void> }> {
   const errors: string[] = [];
   const running = new Set<Promise<unknown>>();
   // http-backend starts upload-pack and pack-objects, which keep the repository open, so a
@@ -106,7 +108,7 @@ function serveRepository(repo: string): Promise<{ port: number; errors: string[]
         CONTENT_TYPE: request.headers["content-type"] ?? "",
         ...(request.headers["content-length"] ? { CONTENT_LENGTH: request.headers["content-length"] } : {}),
         HTTP_CONTENT_ENCODING: request.headers["content-encoding"] ?? "",
-        GIT_PROTOCOL: String(request.headers["git-protocol"] ?? ""),
+        GIT_PROTOCOL: seen.oldProtocol ? "" : String(request.headers["git-protocol"] ?? ""),
       },
       windowsHide: true,
       detached: process.platform !== "win32",
@@ -121,7 +123,12 @@ function serveRepository(repo: string): Promise<{ port: number; errors: string[]
     // A client that goes away, as Git does when a stage is stopped, ends the backend serving it.
     // The backend may exit before it has read the whole request, which closes its input under the
     // copy still writing to it; that is reported on the input stream.
-    response.on("close", () => stopBackend(backend));
+    // Its output, paused while the client was not reading, is drained so the backend's close is
+    // reported.
+    response.on("close", () => {
+      stopBackend(backend);
+      backend.stdout.resume();
+    });
     backend.stdin.on("error", (error) => errors.push(`backend input: ${error.message}`));
     request.pipe(backend.stdin);
     backend.stderr.on("data", (chunk) => errors.push(String(chunk)));
@@ -130,9 +137,18 @@ function serveRepository(repo: string): Promise<{ port: number; errors: string[]
       response.destroy();
     });
     // http-backend answers as a CGI program: headers, a blank line, then the body.
+    // Each write waits for the last to drain, so what the server has sent stays close to what
+    // its client read.
+    const send = (chunk: Buffer) => {
+      seen.sent += chunk.length;
+      if (!response.write(chunk)) {
+        backend.stdout.pause();
+        response.once("drain", () => backend.stdout.resume());
+      }
+    };
     let head: Buffer | null = Buffer.alloc(0);
     backend.stdout.on("data", (chunk: Buffer) => {
-      if (head === null) return void response.write(chunk);
+      if (head === null) return send(chunk);
       head = Buffer.concat([head, chunk]);
       const end = head.indexOf("\r\n\r\n");
       if (end < 0) return;
@@ -145,8 +161,9 @@ function serveRepository(repo: string): Promise<{ port: number; errors: string[]
         else response.setHeader(name, value);
       }
       response.writeHead(status);
-      response.write(head.subarray(end + 4));
+      const body = head.subarray(end + 4);
       head = null;
+      send(body);
     });
     backend.stdout.on("end", () => response.end());
   });
@@ -186,13 +203,15 @@ export function gitTrace(dir: string): { commands: string[]; started: string[] }
 // connects to the fixture's server rather than github.com's address. Only the draft's own Git
 // home, which nothing else writes, carries the trust in the fixture's certificate; Packdeck's
 // own settings stay as they are. `config` adds more of that home's settings, standing in for a
-// person's Git configuration. A failure other than Packdeck's own refusal reports what the
-// fixture saw, so a fixture fault is told apart from a product one.
-export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, source = "https://github.com/example/skills", options: StageOptions = {}, config: [string, string][] = []) {
+// person's Git configuration. `seen.sent` counts the bytes the fixture's server has sent, and
+// `seen.oldProtocol` makes it answer as a host that speaks only version 0 of Git's protocol. A
+// failure other than Packdeck's own refusal reports what the fixture saw, so a fixture fault is
+// told apart from a product one.
+export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, source = "https://github.com/example/skills", options: StageOptions = {}, config: [string, string][] = [], seen: FixtureServer = { sent: 0 }) {
   const trace = path.join(path.dirname(repo), "git-trace.txt");
   const trusted = path.join(path.dirname(repo), "github-fixture.pem");
   fs.writeFileSync(trusted, githubCertificate().cert);
-  const served = await serveRepository(repo);
+  const served = await serveRepository(repo, seen);
   // Nothing reaches the internet: the ref-list request gets github.com's success answer and any
   // other request goes to the caller's transport, or gets 404.
   const network: NetworkOptions = {
