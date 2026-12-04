@@ -7,6 +7,10 @@ import { assertUniqueNames, loadPacks, loadProfiles, PackdeckError, profileSkill
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
 import type { ProfileMember } from "./types.ts";
+import { packDir } from "./paths.ts";
+import { attachReview, buildReport, describeBlockers, scanTree, type CheckReport, type Finding } from "./checks.ts";
+import { compatibilityFor } from "./compatibility.ts";
+import { promptVersions } from "./prompts.ts";
 
 interface MixDraft {
   kind: "mix";
@@ -16,6 +20,43 @@ interface MixDraft {
   revision: string;
   choices: { code: string; member: ProfileMember }[];
   selection: string[] | null;
+  prompts: Record<string, number>;
+  checks: CheckReport | null;
+}
+
+// Mix findings belong to library skills; a choice covers one skill or every skill of a pack.
+function runChecks(home: string, draft: MixDraft): CheckReport {
+  const packs = loadPacks(home);
+  const covered = new Map<string, string[]>();
+  const findings: Finding[] = [];
+  let truncated = 0;
+  const scanned = new Set<string>();
+  for (const choice of draft.choices) {
+    const pack = packs.find((item) => item.id === choice.member.packId);
+    const skills = (pack?.skills ?? []).filter((skill) => !choice.member.skillName || skill.name === choice.member.skillName);
+    covered.set(choice.code, skills.map((skill) => `${skill.packId}:${skill.name}`));
+    for (const skill of skills) {
+      const key = `${skill.packId}:${skill.name}`;
+      if (scanned.has(key)) continue;
+      scanned.add(key);
+      const filesRoot = path.join(packDir(home, skill.packId), "files");
+      const folderName = path.resolve(skill.directory) === path.resolve(filesRoot) ? null : path.basename(skill.directory);
+      const scan = scanTree(skill.directory, [{ key, folder: "", folderName }]);
+      truncated += scan.truncated;
+      for (const finding of scan.findings) findings.push({ ...finding, file: finding.file ? `${key}/${finding.file}` : key });
+    }
+  }
+  const keysFor = (codes: string[]) => [...new Set(codes.flatMap((code) => covered.get(code) ?? []))];
+  return buildReport({
+    scan: { findings, truncated },
+    extra: [],
+    selection: draft.selection ? keysFor(draft.selection) : null,
+    allSkills: [...scanned],
+    wholeDraft: false,
+    compatibility: compatibilityFor(scanned.size > 0 ? ["skills"] : []),
+    prompts: draft.prompts ?? {},
+    previous: draft.checks,
+  });
 }
 
 function revision(home: string, choices: MixDraft["choices"]): string {
@@ -80,7 +121,8 @@ export function stageMix(home: string, name: string, sources: string[]) {
     }
   }
   if (choices.length > 500) throw new PackdeckError("too many mix choices");
-  const draft: MixDraft = { kind: "mix", id: randomUUID(), name, expires: Date.now() + DRAFT_LIFETIME_MS, revision: revision(home, choices), choices, selection: null };
+  const draft: MixDraft = { kind: "mix", id: randomUUID(), name, expires: Date.now() + DRAFT_LIFETIME_MS, revision: revision(home, choices), choices, selection: null, prompts: promptVersions(["mix"]), checks: null };
+  draft.checks = runChecks(home, draft);
   save(home, draft);
   return draft;
 }
@@ -111,14 +153,27 @@ export function validateMix(home: string, id: string, value: unknown) {
   const links = skills.map((skill) => skillLinkName(skill.name).toLowerCase());
   if (new Set(links).size !== links.length) throw new PackdeckError("selected skills have conflicting names");
   draft.selection = normalized.map((choice) => choice.code);
+  draft.checks = runChecks(home, draft);
   save(home, draft);
   return draft;
+}
+
+export function checkMix(home: string, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
+  const draft = read(home, id);
+  if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
+  if (draft.revision !== revision(home, draft.choices)) throw new PackdeckError("preview changed; stage again");
+  let checks = runChecks(home, draft);
+  if (review) checks = attachReview(checks, review.kind, review.reply);
+  draft.checks = checks;
+  save(home, draft);
+  return { id, kind: "mix" as const, selection: draft.selection, ...checks };
 }
 
 export function confirmMix(home: string, id: string) {
   const draft = read(home, id);
   if (!draft.selection) throw new PackdeckError("validate the draft first");
   const valid = validateMix(home, id, { selection: draft.selection });
+  if (valid.checks!.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(valid.checks!)}`);
   const profile = { name: valid.name, members: valid.choices.filter((choice) => valid.selection!.includes(choice.code)).map((choice) => choice.member), on: false };
   const profiles = loadProfiles(home);
   profiles.push(profile);

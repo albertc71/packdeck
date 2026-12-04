@@ -7,6 +7,9 @@ import { describePack, loadPacks, PackdeckError } from "./store.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive } from "./draft-lifecycle.ts";
+import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport } from "./checks.ts";
+import { compatibilityFor } from "./compatibility.ts";
+import { promptVersions } from "./prompts.ts";
 
 interface ImportDraft {
   kind: "import";
@@ -29,6 +32,24 @@ interface ImportDraft {
   hash: string;
   choices: { code: string; name: string; folder: string; author: string }[];
   selection: string[] | null;
+  prompts: Record<string, number>;
+  checks: CheckReport | null;
+}
+
+function runChecks(home: string, draft: ImportDraft): CheckReport {
+  const files = path.join(directory(home, draft.id), "files");
+  const skills = draft.choices.map((choice) => ({ key: choice.code, folder: choice.folder, folderName: choice.folder ? path.posix.basename(choice.folder) : null }));
+  const library = loadPacks(home).flatMap((pack) => pack.skills.map((skill) => ({ name: skill.name, packId: pack.id })));
+  return buildReport({
+    scan: scanTree(files, skills, draft.links),
+    extra: clashFindings(draft.choices, library),
+    selection: draft.selection,
+    allSkills: draft.choices.map((choice) => choice.code),
+    wholeDraft: draft.choices.length === 0,
+    compatibility: compatibilityFor([...(draft.choices.length > 0 ? ["skills"] : []), ...draft.ignored]),
+    prompts: draft.prompts ?? {},
+    previous: draft.checks,
+  });
 }
 
 function directory(home: string, id: string): string {
@@ -122,7 +143,7 @@ function describeTree(home: string, id: string, source: string, publicSource: bo
   if ([author, ...skills.map((skill) => skill.author)].some((label) => label.length > 120 || /[\u0000-\u001f\u007f]/.test(label))) throw new PackdeckError("source has invalid author labels");
   const license = fs.readdirSync(files).find((name) => /^licen[cs]e(?:\..*)?$/i.test(name) && fs.statSync(path.join(files, name)).isFile()) ?? null;
   const licenseExcerpt = license ? fs.readFileSync(path.join(files, license)).subarray(0, 1024).toString("utf8") : null;
-  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + DRAFT_LIFETIME_MS, license, licenseExcerpt, ignored: [...ignored], manifests, links: [], hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null };
+  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + DRAFT_LIFETIME_MS, license, licenseExcerpt, ignored: [...ignored], manifests, links: [], hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null, prompts: promptVersions(["security-review", "compatibility-review"]), checks: null };
 }
 
 export async function stageImport(home: string, source: string, started?: (id: string) => void) {
@@ -216,6 +237,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
     const branch = ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
     const draft = describeTree(home, id, source, true, null, packId, match[1], commit, branch, defaultBranch, subpath);
     draft.links = links;
+    draft.checks = runChecks(home, draft);
     if (controller.signal.aborted || fs.existsSync(path.join(dir, "cancel"))) throw new PackdeckError("import cancelled");
     save(home, draft);
     fs.rmSync(path.join(dir, "running"), { force: true });
@@ -249,6 +271,7 @@ export function stageFolder(home: string, source: string, started?: (id: string)
     if (treeHash(original) !== before) throw new PackdeckError("source changed; stage again");
     const draft = describeTree(home, id, original, false, before, packId, packId, null, null, null, "");
     if (draft.hash !== before) throw new PackdeckError("source changed; stage again");
+    draft.checks = runChecks(home, draft);
     save(home, draft);
     fs.rmSync(path.join(dir, "running"));
     return draft;
@@ -302,14 +325,33 @@ export function validateImport(home: string, id: string, value: unknown) {
   if (new Set(names).size !== names.length) throw new PackdeckError("selected skills have conflicting names");
   if (loadPacks(home).some((pack) => pack.id === draft.packId)) throw new PackdeckError("pack already exists");
   draft.selection = selection;
+  draft.checks = runChecks(home, draft);
   save(home, draft);
   return draft;
+}
+
+export function checkImport(home: string, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
+  const dir = directory(home, id);
+  if (fs.existsSync(path.join(dir, "running"))) {
+    if (runningAlive(dir)) throw new PackdeckError("import is still running");
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw new PackdeckError("import was interrupted; stage again");
+  }
+  const draft = read(home, id);
+  if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
+  if (treeHash(path.join(dir, "files")) !== draft.hash) throw new PackdeckError("preview changed; stage again");
+  let checks = runChecks(home, draft);
+  if (review) checks = attachReview(checks, review.kind, review.reply);
+  draft.checks = checks;
+  save(home, draft);
+  return { id, kind: "import" as const, selection: draft.selection, ...checks };
 }
 
 export function confirmImport(home: string, id: string) {
   const draft = read(home, id);
   if (!draft.selection) throw new PackdeckError("validate the draft first");
   const valid = validateImport(home, id, { selection: draft.selection });
+  if (valid.checks!.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(valid.checks!)}`);
   const dir = directory(home, id);
   const sourceFiles = path.join(dir, "files");
   const target = packDir(home, valid.packId);

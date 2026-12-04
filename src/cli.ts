@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import { PackdeckError } from "./store.ts";
 import { engineFromEnv } from "./engine.ts";
+import { parseReplyText, REVIEW_REPLY_LIMITS } from "./replies.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
 const asJson = process.argv.includes("--json");
@@ -39,6 +40,29 @@ async function main(): Promise<void> {
   }
   if (command === "confirm") {
     emit(engine.confirmDraft(required(rest[0], "confirm needs a draft id")));
+    return;
+  }
+  if (command === "check") {
+    const id = required(rest[0], "check needs a draft id");
+    const kind = flag(rest, "--review");
+    const reply = flag(rest, "--reply");
+    if (kind !== undefined && kind !== "security" && kind !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
+    if (Boolean(kind) !== Boolean(reply)) throw new PackdeckError("--review and --reply go together");
+    let review: { kind: "security" | "compatibility"; reply: unknown } | undefined;
+    if (kind && reply) {
+      if (fs.statSync(reply).size > REVIEW_REPLY_LIMITS.replyBytes) throw new PackdeckError(`invalid reply: over ${REVIEW_REPLY_LIMITS.replyBytes} bytes`);
+      review = { kind, reply: parseReplyText(fs.readFileSync(reply), REVIEW_REPLY_LIMITS.replyBytes) };
+    }
+    emit(engine.check(id, review));
+    return;
+  }
+  if (command === "prompts") {
+    const prompt = engine.prompts(rest[0]);
+    if (rest[0] && !asJson && "text" in prompt) {
+      process.stdout.write(prompt.text + "\n");
+      return;
+    }
+    emit(prompt);
     return;
   }
   if (command === "cancel") {
@@ -136,7 +160,7 @@ async function main(): Promise<void> {
     emit({ restored: true });
     return;
   }
-  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage mix, inspect, request, validate, confirm, cancel, list, scan, profile create, profile add, profile remove, on, off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage mix, inspect, check, prompts, request, validate, confirm, cancel, list, scan, profile create, profile add, profile remove, on, off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
 }
 
 function brief(skill: { name: string; author: string; packId: string }): { name: string; author: string; packId: string } {

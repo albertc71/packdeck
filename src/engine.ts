@@ -26,8 +26,9 @@ import {
 } from "./store.ts";
 import type { ApplyOptions, ApplyReport, Homes, Profile, SkillRecord } from "./types.ts";
 import { withWriteLock } from "./transaction.ts";
-import { cancelMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
-import { cancelImport, confirmImport, inspectImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
+import { cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
+import { cancelImport, checkImport, confirmImport, inspectImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
+import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
@@ -57,14 +58,22 @@ export function openEngine(options: EngineOptions) {
       if (!("choices" in draft)) throw new PackdeckError("import is still running");
       const publicSource = draft.kind === "import" && "publicSource" in draft && draft.publicSource;
       const packs = new Map(loadPacks(options.home).map((pack) => [pack.id, pack]));
-      return { request: text, choices: draft.choices.map((choice) => {
+      const choices = draft.choices.map((choice) => {
         if ("name" in choice) return { code: choice.code, label: publicSource ? choice.name : `Skill ${choice.code}` };
         const pack = packs.get(choice.member.packId);
         const source = pack?.source.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "") ?? "";
         const github = pack && typeof pack.commit === "string" && pack.commit.length > 0 && (/github\.com[:/][^/]+\/[^/]+(?:\/(?:tree|blob)\/.+)?$/i.test(source) || /^[^/\\]+\/[^/\\]+$/.test(source));
         const label = choice.member.skillName ? "Single skill" : "Whole pack";
         return { code: choice.code, label: github ? `${label} ${choice.member.skillName ? `${choice.member.skillName} (${pack.id})` : pack.id}` : `${label} ${choice.code}` };
-      }), response: { selection: ["selection codes"] } };
+      });
+      const prompt = draft.kind === "mix" ? { prompt: renderPrompt("mix", { request: text, choices: choices.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }) } : {};
+      return { request: text, choices, response: { selection: ["selection codes"] }, ...prompt };
+    },
+    check(id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
+      return isImport(options.home, id) ? checkImport(options.home, id, review) : checkMix(options.home, id, review);
+    },
+    prompts(id?: string) {
+      return id ? getPrompt(id) : listPrompts();
     },
     validateDraft(id: string, draft: unknown) {
       return isImport(options.home, id) ? validateImport(options.home, id, draft) : validateMix(options.home, id, draft);
@@ -203,6 +212,7 @@ export function openEngine(options: EngineOptions) {
     validateDraft: (...args: Parameters<typeof engine.validateDraft>) => withWriteLock(options.home, () => engine.validateDraft(...args)),
     confirmDraft: (...args: Parameters<typeof engine.confirmDraft>) => withWriteLock(options.home, () => engine.confirmDraft(...args)),
     cancelDraft: (...args: Parameters<typeof engine.cancelDraft>) => withWriteLock(options.home, () => engine.cancelDraft(...args)),
+    check: (...args: Parameters<typeof engine.check>) => withWriteLock(options.home, () => engine.check(...args)),
   };
 }
 
