@@ -73,6 +73,9 @@ function blockerSource(dir: string) {
   write(source, "skills/program/bin/tool.exe", peProgram());
   write(source, "skills/program/bin/tool", Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]), Buffer.alloc(57)]));
   write(source, "skills/program/bin/tool-mac", Buffer.concat([Buffer.from([0xcf, 0xfa, 0xed, 0xfe]), Buffer.alloc(60)]));
+  // 64-bit universal Mach-O headers, as written big-endian and as read back in the other byte order.
+  write(source, "skills/program/bin/tool-universal", Buffer.concat([Buffer.from([0xca, 0xfe, 0xba, 0xbf, 0, 0, 0, 2]), Buffer.alloc(56)]));
+  write(source, "skills/program/bin/tool-universal-swapped", Buffer.concat([Buffer.from([0xbf, 0xba, 0xfe, 0xca, 2, 0, 0, 0]), Buffer.alloc(56)]));
   write(source, "skills/big/SKILL.md", skill("big", "Carries a large file."));
   write(source, "skills/big/data.txt", Buffer.alloc(5 * 1024 * 1024 + 1, 0x61));
   write(source, "one/dup/SKILL.md", skill("dup", "First copy."));
@@ -96,7 +99,7 @@ test("each blocker is reported by file and line and stops saving only the skills
   assert.deepEqual(rules(code("long-description")), ["skill-description:3"]);
   assert.deepEqual(rules(code("hidden")), ["hidden-character:7", "hidden-character:8", "hidden-character:9"]);
   assert.deepEqual(rules(code("outside")), ["outside-skill:7"]);
-  assert.deepEqual(rules(code("program")), ["program-file:null", "program-file:null", "program-file:null"]);
+  assert.deepEqual(rules(code("program")), ["program-file:null", "program-file:null", "program-file:null", "program-file:null", "program-file:null"]);
   assert.deepEqual(rules(code("big")), ["oversize:null"]);
   const clash = draft.checks!.findings.find((finding) => finding.rule === "name-clash" && finding.severity === "blocker")!;
   assert.deepEqual(clash.clash!.sort(), [code("dup", "one"), code("dup", "two")].sort());
@@ -105,6 +108,8 @@ test("each blocker is reported by file and line and stops saving only the skills
   const outsideSkills = draft.checks!.findings.filter((finding) => finding.file === "README.md");
   assert.ok(outsideSkills.length > 0 && outsideSkills.every((finding) => !finding.blocking));
 
+  engine.validateDraft(draft.id, { selection: [code("program")] });
+  assert.throws(() => engine.confirmDraft(draft.id), /program-file in skills\/program\/bin\/tool-universal; program-file in skills\/program\/bin\/tool-universal-swapped;/);
   engine.validateDraft(draft.id, { selection: [code("release-notes"), code("hidden")] });
   assert.throws(() => engine.confirmDraft(draft.id), /fix or drop the blockers first: hidden-character in skills\/hidden\/SKILL\.md:7/);
   const checked = engine.check(draft.id);
@@ -441,6 +446,12 @@ test("containment checks the folder a path names: a linked folder differing only
   assert.equal(reachedThroughLink(path.join(dir, "lib", "notes.md"), path.join(dir, "Lib")), true);
   // A plain folder beside the boundary, differing only in case, is a different folder.
   assert.equal(reachedThroughLink(path.join(dir, "kit", "notes.md"), path.join(dir, "Kit")), true);
+  // A link earlier on the way reaches the boundary folder itself, so the last folder has the same identity; the
+  // path still goes through the link.
+  write(dir, "Real/agents/notes.md", "Inside\n");
+  fs.symlinkSync(path.join(dir, "Real"), path.join(dir, "real"), "junction");
+  assert.equal(reachedThroughLink(path.join(dir, "Real", "agents", "notes.md"), path.join(dir, "Real", "agents")), false);
+  assert.equal(reachedThroughLink(path.join(dir, "real", "agents", "notes.md"), path.join(dir, "Real", "agents")), true);
 });
 
 test("containment accepts a boundary spelled in another case when it names the same plain folder", async (t) => {
@@ -586,6 +597,7 @@ test("plugin parts come from the scanned files only: each server once, runners b
     "cmd-autorun": { command: "cmd", args: ["/c", "node", "server.js"] },
     "pwsh-profile": { command: "pwsh", args: ["-Command", "node server.js"] },
     "zsh-startup": { command: "zsh", args: ["-c", "node server.js"] },
+    // -f skips the user's startup files, but zsh still reads the system zshenv first.
     "zsh-no-rcs": { command: "zsh", args: ["-f", "-c", "node server.js"] },
   } }));
   // Language servers are judged by the same rules as tool servers.
@@ -593,6 +605,7 @@ test("plugin parts come from the scanned files only: each server once, runners b
     "lsp-preload": { command: "node", args: ["lsp.js"], env: { NODE_OPTIONS: "--require ./preload.js" } },
     "lsp-profile": { command: "powershell", args: ["-Command", "node lsp.js"] },
     "lsp-plain": { command: "powershell", args: ["-NoProfile", "-Command", "node lsp.js"] },
+    "lsp-zsh": { command: "zsh", args: ["--no-rcs", "-c", "node lsp.js"] },
   } }));
   // Ten thousand and one unrelated command fields come before the servers; their lines are still found. The first
   // endpoint field of number-url holds a number, so its address is the string field after it.
@@ -621,16 +634,15 @@ test("plugin parts come from the scanned files only: each server once, runners b
   assert.match(server("launch/.mcp.json", "assigned")[0].message, /package runner npx,/);
   assert.match(server("launch/.mcp.json", "config-path")[0].message, /sets environment variables that change which program it starts/);
   for (const name of ["cmd-semicolon", "known-options", "pwsh-options", "config-level"]) assert.equal(server("launch/.mcp.json", name)[0].blocksSwitchOn, undefined, name);
-  for (const name of ["node-options", "cmd-autorun", "pwsh-profile", "zsh-startup"]) {
+  for (const name of ["node-options", "cmd-autorun", "pwsh-profile", "zsh-startup", "zsh-no-rcs"]) {
     assert.equal(server("startup/.mcp.json", name)[0].unverified, true, name);
     assert.doesNotMatch(server("startup/.mcp.json", name)[0].message, /starts through the package runner/, name);
   }
   assert.match(server("startup/.mcp.json", "node-options")[0].message, /sets environment variables that change which program it starts or what it loads first/);
-  assert.equal(server("startup/.mcp.json", "zsh-no-rcs")[0].blocksSwitchOn, undefined);
-  assert.deepEqual(blocked.filter((item) => item.file === "startup/.mcp.json").map((item) => item.server), ["node-options", "cmd-autorun", "pwsh-profile", "zsh-startup"]);
-  for (const name of ["lsp-preload", "lsp-profile"]) assert.equal(server("startup/.lsp.json", name)[0].unverified, true, name);
+  assert.deepEqual(blocked.filter((item) => item.file === "startup/.mcp.json").map((item) => item.server), ["node-options", "cmd-autorun", "pwsh-profile", "zsh-startup", "zsh-no-rcs"]);
+  for (const name of ["lsp-preload", "lsp-profile", "lsp-zsh"]) assert.equal(server("startup/.lsp.json", name)[0].unverified, true, name);
   assert.equal(server("startup/.lsp.json", "lsp-plain")[0].blocksSwitchOn, undefined);
-  assert.deepEqual(blocked.filter((item) => item.file === "startup/.lsp.json"), ["lsp-preload", "lsp-profile"].map((name) => ({ file: "startup/.lsp.json", kind: "lspServers", server: name })));
+  assert.deepEqual(blocked.filter((item) => item.file === "startup/.lsp.json"), ["lsp-preload", "lsp-profile", "lsp-zsh"].map((name) => ({ file: "startup/.lsp.json", kind: "lspServers", server: name })));
   assert.equal(server("crowded/.mcp.json", "number-url")[0].command, "https://tools.example.invalid/mcp");
   assert.equal(server("crowded/.mcp.json", "number-url")[0].line, 5);
   assert.equal(server("crowded/.mcp.json", "late")[0].line, 4);
@@ -850,6 +862,19 @@ test("a mix holds skills already on this computer to their agent skills folder: 
   reads.length = 0;
   const blank = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank root mix", ["Here"]);
   assert.ok(blank.checks!.findings.some((finding) => finding.blocking), "a skill under a blank root blocks Save");
+  assert.deepEqual(reads.filter((file) => file.startsWith(agents + path.sep)), []);
+
+  // A record scan saved before it marked its packs is still held to the agent skills folder: it mixes with the
+  // folder set, and reads nothing there once the folder is blank.
+  const recordFile = path.join(packDir(env.PACKDECK_HOME!, "installed:agents"), "pack.json");
+  const { origin, ...unmarked } = JSON.parse(fs.readFileSync(recordFile, "utf8"));
+  assert.equal(origin, "installed");
+  fs.writeFileSync(recordFile, JSON.stringify(unmarked, null, 2) + "\n");
+  const legacy = engine.stageMix("Legacy mix", ["Here"]);
+  assert.deepEqual(legacy.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
+  reads.length = 0;
+  const blankLegacy = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank legacy mix", ["Here"]);
+  assert.ok(blankLegacy.checks!.findings.some((finding) => finding.blocking), "a skill under a blank root blocks Save");
   assert.deepEqual(reads.filter((file) => file.startsWith(agents + path.sep)), []);
 
   // A skill folder registered under the library folder is still not readable once its root is blank.

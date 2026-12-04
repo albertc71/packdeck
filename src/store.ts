@@ -450,18 +450,20 @@ export function addPackAtomic(home: string, source: string, skillFolders: string
   }
 }
 
+export const INSTALLED_AUTHOR = "already on this computer";
+
 export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
   ensureHome(home);
   const found: SkillRecord[] = [];
   for (const root of homes.skillRoots) {
     const packId = `installed:${root.id}`;
-    const skills = discoverSkills(root.path, packId, "already on this computer", true);
+    const skills = discoverSkills(root.path, packId, INSTALLED_AUTHOR, true);
     found.push(...skills);
     if (skills.length === 0) continue;
     const pack: PackRecord = {
       id: packId,
       source: root.path,
-      author: "already on this computer",
+      author: INSTALLED_AUTHOR,
       commit: null,
       branch: null,
       defaultBranch: null,

@@ -167,8 +167,9 @@ export function programKind(bytes: Buffer): string | null {
   if (bytes.length >= 4) {
     const magic = bytes.readUInt32BE(0);
     if ([0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe].includes(magic)) return "a macOS program (Mach-O)";
-    // 0xcafebabe is both a universal Mach-O and a Java class; either one is a program.
-    if (magic === 0xcafebabe || magic === 0xbebafeca) return "a macOS universal program (Mach-O)";
+    // 0xcafebabe is both a universal Mach-O and a Java class; either one is a program. 0xcafebabf is the 64-bit
+    // universal header. Each is read in both byte orders.
+    if ([0xcafebabe, 0xbebafeca, 0xcafebabf, 0xbfbafeca].includes(magic)) return "a macOS universal program (Mach-O)";
   }
   return null;
 }
@@ -202,14 +203,15 @@ const SHELL_OPTIONS: Record<Dialect, { flag: RegExp; known: RegExp; takesValue: 
 };
 
 // Options before the inline command that stop a shell running its own startup commands first: cmd runs the
-// registry's AutoRun commands unless given /d, PowerShell loads profile scripts unless given -NoProfile, and zsh
-// reads the user's startup files unless given -f (no_rcs). sh, bash, dash and ksh read none for an inline command
-// that is not interactive, apart from what their env names, which the config's env check covers.
-const NO_STARTUP: Partial<Record<string, RegExp>> = {
+// registry's AutoRun commands unless given /d, and PowerShell loads profile scripts unless given -NoProfile. zsh
+// has no such option (null): -f and --no-rcs skip the user's startup files but not the system zshenv, which runs
+// first. sh, bash, dash and ksh read none for an inline command that is not interactive, apart from what their env
+// names, which the config's env check covers.
+const NO_STARTUP: Partial<Record<string, RegExp | null>> = {
   cmd: /^\/d$/i,
   pwsh: /^-(?:noprofile|nop)$/i,
   powershell: /^-(?:noprofile|nop)$/i,
-  zsh: /^(?:-[a-z]*f[a-z]*|--no-rcs)$/,
+  zsh: null,
 };
 
 // Where the inline command starts: the word after the flag, when every word before the flag is an option this
@@ -341,7 +343,7 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
     if (start === null) return { runner: null, unverified: true };
     // A runner the command names still blocks; startup commands Packdeck cannot read leave anything else unverified.
     const skipsStartup = NO_STARTUP[name];
-    const startup = skipsStartup !== undefined && !rest.slice(0, start).some((option) => skipsStartup.test(option));
+    const startup = skipsStartup !== undefined && (skipsStartup === null || !rest.slice(0, start).some((option) => skipsStartup.test(option)));
     const settle = (found: Launch): Launch => (startup && !found.runner ? { runner: null, unverified: true } : found);
     const run = (script: string): Launch => {
       const commands = shellCommands(script.replaceAll("${CLAUDE_PLUGIN_ROOT}", "plugin-root"), dialect);
