@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
-import { newCommandRecord } from "./command-records.ts";
+import { newCommandRecord, removeCommandRecord } from "./command-records.ts";
 import { homesFromEnv, packDir, pluginSlug } from "./paths.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
@@ -253,9 +253,16 @@ function timedOut(command: string, stdout: string): Result {
 const watchParent = [
   'parent=$1; record=$2',
   'while kill -0 "$parent" 2>/dev/null; do sleep 0.2; done',
-  // Packdeck may have stopped before the command recorded its group.
+  // Packdeck may have stopped before the command published its group. The command starts only once it has, so
+  // moving the record away claims it: if no group file is in it then, the command never starts.
   '[ -s "$record/group" ] || sleep 1',
-  '[ -s "$record/group" ] || { rm -rf "$record"; exit; }',
+  'if [ ! -s "$record/group" ]; then',
+  '  mv "$record" "$record-claimed" 2>/dev/null || exit',
+  '  record=$record-claimed',
+  '  [ -e "$record/group" ] || { rmdir "$record"; exit; }',
+  '  n=0; while [ ! -s "$record/group" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done',
+  '  [ -s "$record/group" ] || exit',
+  'fi',
   'group=-$(cat "$record/group")',
   // dash's kill reads "-INT --" as a number, so signals are named with -s.
   'kill -s INT -- "$group" 2>/dev/null',
@@ -266,9 +273,9 @@ const watchParent = [
   '  [ $waited -eq 75 ] && exit',
   '  sleep 0.2; waited=$((waited + 1))',
   'done',
-  'rm -rf "$record"',
+  'rm -f "$record/group"; rmdir "$record"',
 ].join("\n");
-const recordGroup = 'printf %s "$$" > "$0"; exec "$@"';
+const recordGroup = 'printf %s "$$" > "$0" && exec "$@"';
 
 function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string, records: string): Result {
   const deadline = Date.now() + limit.timeout;
@@ -279,7 +286,7 @@ function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, lim
   watcher.unref();
   const stopped = () => {
     watcher.kill();
-    fs.rmSync(record, { recursive: true, force: true });
+    removeCommandRecord(record);
   };
   if (!watcher.pid) {
     stopped();
@@ -517,7 +524,12 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
   const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const record = newCommandRecord(records);
   const name = `Local\\packdeck-${randomUUID()}`;
-  fs.writeFileSync(path.join(record, "job"), name);
+  try {
+    fs.writeFileSync(path.join(record, "job"), name);
+  } catch (error) {
+    removeCommandRecord(record);
+    throw error;
+  }
   const result = path.join(record, "result");
   const run = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")], {
     encoding: "utf8",
@@ -540,7 +552,7 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
     }
   }
   if (!["exited", "stopped", "not-started"].includes(outcome)) throw new CommandStillRunning(command, home);
-  fs.rmSync(record, { recursive: true, force: true });
+  removeCommandRecord(record);
   return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
 }
 

@@ -74,7 +74,7 @@ export function loadState(home: string): StateFile {
 }
 
 export function saveState(home: string, state: StateFile): void {
-  fs.writeFileSync(path.join(home, "state.json"), JSON.stringify(state, null, 2) + "\n");
+  atomicWrite(path.join(home, "state.json"), JSON.stringify(state, null, 2) + "\n");
 }
 
 export interface PackdeckSettings {
