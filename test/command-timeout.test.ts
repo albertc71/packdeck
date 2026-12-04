@@ -351,13 +351,14 @@ public static class LauncherHold {
     if (record == null) return "no record";
     string job = File.ReadAllText(Path.Combine(record, "job"));
     while (true) {
+      if (clock.ElapsedMilliseconds > 20000) return "no job";
       if (Launcher.HasExited) return "launcher ended";
       if (File.Exists(Path.Combine(record, "started"))) return "missed";
       // JOB_OBJECT_QUERY. The handle is closed at once, so the job still ends with the launcher.
       IntPtr probe = OpenJobObject(4, false, job);
       if (probe == IntPtr.Zero) continue;
       CloseHandle(probe);
-      NtSuspendProcess(Launcher.Handle);
+      if (NtSuspendProcess(Launcher.Handle) != 0) return "not suspended";
       return File.Exists(Path.Combine(record, "started")) ? "missed" : "held";
     }
   }
@@ -382,17 +383,28 @@ if ($launcher -and -not $launcher.HasExited) { [LauncherHold]::Resume(); $launch
 // yet let run. A later Packdeck takes over the lock and goes ahead once no job runs; the command never runs.
 test("a Windows command whose Packdeck was stopped before its launcher let it run never runs", { skip: !windows && "the job launcher runs only on Windows" }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-prelaunch-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const { env, homes, settings } = slowCodex(root);
   const claude = libraryWithProfileOn(root, homes);
   const before = claude();
   const records = path.join(homes.packdeck, "commands");
   const hold = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", launcherHold], { env: { ...process.env, PACKDECK_TEST_RECORDS: records }, stdio: ["pipe", "pipe", "inherit"] });
   const holdEnded = once(hold, "exit");
-  // Closing its input stops a launcher the test leaves behind; the scratch folder is removed after that.
+  let packdeck: ChildProcess | undefined;
+  let exited: Promise<unknown> = Promise.resolve();
+  // On every way out of the test: Packdeck is stopped, and the hold, once its input closes, gives up its search within
+  // 20 seconds and stops a launcher left behind. Both must have ended before their scratch folder is removed.
   t.after(async () => {
+    const ended = (child: ChildProcess, exit: Promise<unknown>, seconds: number) =>
+      Promise.race([exit.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(child.exitCode !== null || child.signalCode !== null), seconds * 1000).unref())]);
+    packdeck?.kill();
+    const packdeckEnded = !packdeck || (await ended(packdeck, exited, 10));
     hold.stdin!.end();
-    await holdEnded;
+    if (!(await ended(hold, holdEnded, 40))) {
+      hold.kill();
+      await ended(hold, holdEnded, 10);
+    }
+    assert.ok(packdeckEnded && (hold.exitCode !== null || hold.signalCode !== null), "Packdeck and the launcher hold ended before the scratch folder was removed");
+    fs.rmSync(root, { recursive: true, force: true });
   });
   const lines: string[] = [];
   let buffered = "";
@@ -409,8 +421,8 @@ test("a Windows command whose Packdeck was stopped before its launcher let it ru
     return lines.shift();
   };
   assert.equal(await answer(), "ready");
-  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" }, false, true);
-  const exited = once(packdeck, "exit");
+  packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" }, false, true);
+  exited = once(packdeck, "exit");
   hold.stdin!.write(`${packdeck.pid}\n`);
   assert.equal(await answer(), "held", "the launcher was held once its job existed, before it let the command run");
   assert.equal(await answer("check"), "alive", "the launcher was running");
