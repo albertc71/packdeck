@@ -18,6 +18,7 @@
   const div = (cls, ...children) => el('div', { class: cls }, ...children)
   const button = (text, fn, attrs = {}) => el('button', { type: 'button', ...attrs, disabled: state.busy || attrs.disabled, onClick: fn }, text)
   const label = (text, cls = 'sub') => el('span', { class: cls }, text)
+  const count = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`
   const input = (placeholder, key, type = 'text') => el('input', { id: `input-${key}`, type, placeholder, 'aria-label': placeholder, value: state[key], onInput: e => { state[key] = e.target.value; if (key === 'search') render() } })
   const switcher = (checked, name, fn, disabled = false) => button('', fn, { class: 'switch', role: 'switch', 'aria-label': name, 'aria-checked': String(checked), disabled })
   function report(result) {
@@ -68,7 +69,7 @@
       const head = [button(`${open ? '⌄' : '›'} ${p.name}`, () => { state.expanded = open ? '' : p.name; state.target = p.name; render() }, { class: 'link grow', 'aria-expanded': String(open), 'data-focus-key': `profile:${p.name}` }), label(p.on ? 'On' : 'Off', `badge${p.on ? ' on' : ''}`), switcher(p.on, `Toggle ${p.name}`, () => void run(() => request('packdeck.profile.switch', { name: p.name, enabled: !p.on })))]
       const body = []
       if (open) {
-        body.push(label(`${memberSkills(p).length} skills · ${p.members.filter(m => !m.skillName).length} whole packs`))
+        body.push(label(`${count(memberSkills(p).length, 'skill')} · ${count(p.members.filter(m => !m.skillName).length, 'whole pack')}`))
         if (!p.members.length) body.push(label('No packs or skills added yet.'))
         for (const m of p.members) {
           const skills = (packFor(m.packId)?.skills || []).filter(s => !m.skillName || s.name === m.skillName)
