@@ -868,9 +868,10 @@ test("Git's tunnel reaches only the named site at the checked address and closes
   await new Promise<void>((resolve) => host.listen(0, "127.0.0.1", resolve));
   t.after(() => host.close());
   const port = (host.address() as net.AddressInfo).port;
-  const through = async (maxBytes: number, authority: string, signedIn = true) => {
+  const through = async (maxBytes: number, authority: string, signedIn = true, holdLimit?: number) => {
     let over = false;
     const tunnel = await openTunnel("github.com:443", { address: "127.0.0.1", family: 4 }, port, maxBytes, () => { over = true; });
+    if (holdLimit !== undefined) tunnel.holdAfter(Infinity, holdLimit);
     try {
       const url = new URL(tunnel.url);
       const client = net.connect(Number(url.port), url.hostname);
@@ -891,6 +892,10 @@ test("Git's tunnel reaches only the named site at the checked address and closes
   const cut = await through(1000, "github.com:443");
   assert.equal(cut.over, true);
   assert.ok(cut.body <= 1000, String(cut.body));
+  // The limit given when Git's counting hold starts replaces the one the tunnel opened with.
+  const lowered = await through(5000, "github.com:443", true, 1000);
+  assert.equal(lowered.over, true);
+  assert.ok(lowered.body <= 1000, String(lowered.body));
   const before = connections;
   const elsewhere = await through(5000, "example.com:443");
   assert.equal(elsewhere.status, "HTTP/1.1 403 Forbidden");
