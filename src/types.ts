@@ -46,6 +46,8 @@ export interface FileJournal {
   created: boolean;
   entries: JournalEntry[];
   codexInstalls?: string[];
+  // The identity of each owned plugin's cached copy, as Codex left it after Packdeck's install succeeded.
+  codexCopies?: Record<string, string>;
 }
 
 export interface StateFile {
