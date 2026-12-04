@@ -38,49 +38,69 @@ async function setup(t: import('node:test').TestContext) {
   dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
   await tick();
   const doc = dom.window.document;
-  const button = (text: string) => { const found = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === text); assert.ok(found, `Button ${text} exists`); return found; };
-  return { dir, requests, doc, button, tick, holdSnapshot };
+  // Buttons are found by their visible text, or by their accessible name when they show only an icon.
+  const button = (text: string) => { const found = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === text || node.getAttribute('aria-label') === text); assert.ok(found, `Button ${text} exists`); return found; };
+  const nav = (view: string) => { const found = doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${view}"]`); assert.ok(found, `Section ${view} exists`); found.click(); };
+  const row = (name: string) => { const found = [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main')].find(node => node.querySelector('b')?.textContent === name); assert.ok(found, `Row ${name} exists`); return found; };
+  return { dir, requests, doc, button, nav, row, tick, holdSnapshot };
 }
 
 test('sidebar groups collisions from multiple shared skills', async t => {
   const { requests, doc, button, tick } = await setup(t);
   for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
-  button('↻').click(); await tick();
-  const warnings = doc.querySelectorAll('#messages .warning');
+  button('Refresh').click(); await tick();
+  const warnings = doc.querySelectorAll('#messages .warn');
   assert.equal(warnings.length, 1);
   assert.match(warnings[0].textContent!, /blast-radius/); assert.match(warnings[0].textContent!, /tdd/);
-  assert.ok(button('Inspect')); assert.equal(doc.querySelectorAll('[role=tab]').length, 3);
+  assert.ok(button('Inspect Daily')); assert.equal(doc.querySelectorAll('#nav button').length, 3);
+});
+
+// The approved revamp plan found the clash notice's Inspect stuck disabled after a request that cleared another notice:
+// the notices were redrawn while the request ran and kept that drawing once it finished.
+test('clash Inspect stays available after another request and opens the first clashing profile', async t => {
+  const { requests, doc, button, nav, tick } = await setup(t);
+  for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
+  button('Refresh').click(); await tick();
+  button('New profile').click(); button('Create').click(); await tick();
+  assert.match(doc.querySelector('#messages .error')!.textContent!, /Enter a profile name/);
+  nav('library'); button('Refresh').click(); await tick();
+  assert.equal(doc.querySelector('#messages .error'), null);
+  const inspect = button('Inspect Daily');
+  assert.equal(inspect.disabled, false);
+  inspect.click();
+  assert.equal(doc.querySelector('#nav [aria-current=page]')?.getAttribute('data-focus-key'), 'nav:profiles');
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'Daily');
 });
 
 test('reader preserves non-Markdown file text in raw mode', async t => {
-  const { doc, button, tick } = await setup(t);
-  button('Library 2').click(); button('› matt').click(); button('tdd').click(); await tick();
+  const { doc, button, nav, row, tick } = await setup(t);
+  nav('library'); row('matt').click(); button('tdd').click(); await tick();
   button('settings.json').click(); await tick();
   const expected = fs.readFileSync(path.join(fixtures, 'settings', 'claude-settings.json'), 'utf8');
-  assert.equal(doc.querySelector('.reader pre')?.textContent, expected);
+  assert.equal(doc.querySelector('.document pre')?.textContent, expected);
   assert.equal(button('Raw').disabled, true);
 });
 
 test('sidebar retains keyboard focus and does not reannounce unchanged clashes during search', async t => {
-  const { requests, doc, button, tick } = await setup(t);
+  const { requests, doc, button, nav, tick } = await setup(t);
   for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
-  button('↻').click(); await tick(); button('Library 2').click();
+  button('Refresh').click(); await tick(); nav('library');
   const filter = button('Installed'); filter.focus(); filter.click();
   assert.equal(doc.activeElement?.textContent, 'Installed');
-  const message = doc.querySelector('#messages .warning'); assert.ok(message);
+  const message = doc.querySelector('#messages .warn'); assert.ok(message);
   const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.focus(); search.value = 'tdd'; search.dispatchEvent(new doc.defaultView!.Event('input', { bubbles: true }));
-  assert.equal(doc.activeElement?.getAttribute('aria-label'), 'Search packs or skills');
-  assert.equal(doc.querySelector('#messages .warning'), message);
-  assert.equal(doc.querySelector('[role=tablist]')?.getAttribute('aria-label'), 'Packdeck sections');
+  assert.equal(doc.activeElement?.getAttribute('aria-label'), 'Search packs and skills');
+  assert.equal(doc.querySelector('#messages .warn'), message);
+  assert.ok(doc.querySelector('nav[aria-label="Packdeck sections"]'));
 });
 
 test('search and profile selection retain focus while a request is pending', async t => {
-  const { requests, doc, button, tick, holdSnapshot } = await setup(t);
+  const { requests, doc, button, nav, tick, holdSnapshot } = await setup(t);
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.create']({ name: 'Review' });
-  button('↻').click(); await tick(); button('Library 2').click();
+  button('Refresh').click(); await tick(); nav('library');
   const release = holdSnapshot();
-  button('↻').click(); await tick();
+  button('Refresh').click(); await tick();
   try {
     let search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
     search.focus();
@@ -91,40 +111,43 @@ test('search and profile selection retain focus while a request is pending', asy
       assert.equal(doc.activeElement, search);
       assert.equal(search.value, value);
     }
-    let select = doc.querySelector<HTMLSelectElement>('select[aria-label="Target profile for quick add"]')!;
+    let select = doc.querySelector<HTMLSelectElement>('select[aria-label="Profile to add to"]')!;
     select.focus(); select.value = 'Review'; select.dispatchEvent(new doc.defaultView!.Event('change', { bubbles: true }));
-    select = doc.querySelector<HTMLSelectElement>('select[aria-label="Target profile for quick add"]')!;
+    select = doc.querySelector<HTMLSelectElement>('select[aria-label="Profile to add to"]')!;
     assert.equal(doc.activeElement, select);
     assert.equal(select.value, 'Review');
   } finally { release(); await tick(); }
 });
 
 test('profile and pack summaries count skills and whole packs in the singular and plural', async t => {
-  const { requests, doc, button, tick } = await setup(t);
+  const { requests, doc, button, nav, row, tick } = await setup(t);
   const ponytail = requests['packdeck.add']({ source: path.join(fixtures, 'ponytail'), folders: [] }).id;
   requests['packdeck.profile.create']({ name: 'Daily' }); requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
   requests['packdeck.profile.create']({ name: 'Review' }); requests['packdeck.profile.add']({ name: 'Review', pack: 'pstack' });
-  button('↻').click(); await tick();
-  const summary = () => doc.querySelector('.card-body > .sub')?.textContent;
-  button('› Daily').click(); assert.equal(summary(), '1 skill · 0 whole packs');
-  button('› Review').click(); assert.equal(summary(), '2 skills · 1 whole pack');
-  button('Library 3').click();
-  const pack = (id: string) => { button(`› ${id}`).click(); const text = [...doc.querySelectorAll('.card')].find(card => card.textContent?.includes(`⌄ ${id}`))?.querySelector('.card-body > .sub')?.textContent; button(`⌄ ${id}`).click(); return text; };
+  button('Refresh').click(); await tick();
+  const summary = () => doc.querySelector('.detail-head .sub')?.textContent;
+  row('Daily').click(); assert.equal(summary(), '1 skill · 0 whole packs');
+  row('Review').click(); assert.equal(summary(), '2 skills · 1 whole pack');
+  nav('library');
+  const pack = (id: string) => row(id).querySelector('.sub')?.textContent;
   assert.match(pack(ponytail)!, / · 1 skill$/);
   assert.match(pack('matt')!, / · 2 skills$/);
 });
 
-// The approved panel tells people which agents to reload after a restore.
+// The approved panel tells people which agents to reload after a restore: one chip per agent Packdeck switches.
 test('restore shows the reload guidance', async t => {
-  const { doc, button, tick } = await setup(t);
-  button('Settings').click(); button('Restore settings').click(); button('Confirm restore').click(); await tick();
-  assert.equal(doc.querySelector('#messages .callout:not(.error)')?.firstChild?.textContent, EFFECTS.join('\n'));
+  const { doc, button, nav, tick } = await setup(t);
+  nav('settings'); button('Restore settings').click(); button('Confirm restore').click(); await tick();
+  const chips = [...doc.querySelectorAll('#messages .info .chip')].map(chip => `${chip.firstChild?.textContent}: ${chip.getAttribute('title')}`);
+  assert.deepEqual(chips, EFFECTS.filter(effect => !effect.startsWith('Grok Build: ')));
+  button('Dismiss reload notice').click();
+  assert.equal(doc.querySelector('#messages .info'), null);
 });
 
 // Copy must not replace the clipboard with nothing after a file failed to load.
 test('reader Copy is off after a failed read and on for a loaded file', async t => {
-  const { dir, doc, button, tick } = await setup(t);
-  button('Library 2').click(); button('› matt').click(); button('tdd').click(); await tick();
+  const { dir, doc, button, nav, row, tick } = await setup(t);
+  nav('library'); row('matt').click(); button('tdd').click(); await tick();
   assert.equal(button('Copy').disabled, false);
   const copy = fs.readdirSync(path.join(dir, 'packdeck', 'library'), { recursive: true, encoding: 'utf8' }).find(file => file.endsWith('settings.json'))!;
   fs.rmSync(path.join(dir, 'packdeck', 'library', copy));

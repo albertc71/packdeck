@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { app, BrowserWindow, ipcMain, session, utilityProcess, type UtilityProcess } from "electron";
+import { app, BrowserWindow, ipcMain, nativeTheme, session, utilityProcess, type UtilityProcess } from "electron";
 
 type Answer = { ok: true; value: unknown } | { ok: false; message: string };
 
@@ -73,9 +73,12 @@ function isPanelFile(url: string): boolean {
 
 function createWindow(): void {
   window = new BrowserWindow({
-    width: 520,
-    height: 860,
-    minWidth: 360,
+    width: 1100,
+    height: 720,
+    minWidth: 760,
+    minHeight: 520,
+    // The panel's own window colour, so the window shows no other colour before the page paints.
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#111113" : "#ffffff",
     title: "Packdeck",
     autoHideMenuBar: true,
     webPreferences: {
