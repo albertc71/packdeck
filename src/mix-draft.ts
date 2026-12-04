@@ -6,9 +6,9 @@ import { listSkillFiles } from "./skills.ts";
 import { assertUniqueNames, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
-import type { ProfileMember } from "./types.ts";
+import type { ProfileMember, SkillRecord } from "./types.ts";
 import { packDir } from "./paths.ts";
-import { attachReview, buildReport, describeBlockers, scanTree, type CheckReport, type Finding } from "./checks.ts";
+import { attachReview, buildReport, clashFindings, Collector, describeBlockers, scanTree, type CheckReport, type Finding } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
 
@@ -24,36 +24,50 @@ interface MixDraft {
   checks: CheckReport | null;
 }
 
-// Mix findings belong to library skills; a choice covers one skill or every skill of a pack.
+// Mix findings belong to library skills. Each choice covers the skills profileSkills would switch on for it,
+// and every scan shares one collector, so the whole mix has one warning budget.
 function runChecks(home: string, draft: MixDraft): CheckReport {
   const packs = loadPacks(home);
   const covered = new Map<string, string[]>();
-  const findings: Finding[] = [];
-  let truncated = 0;
-  const scanned = new Set<string>();
+  const out = new Collector();
+  const keys = new Map<string, { key: string; name: string }>();
+  const unusable: Finding[] = [];
+  const keyOf = (skill: SkillRecord) => {
+    const directory = path.resolve(skill.directory);
+    const known = keys.get(directory);
+    if (known) return known.key;
+    const taken = new Set([...keys.values()].map((item) => item.key));
+    let key = `${skill.packId}:${skill.name}`;
+    for (let copy = 2; taken.has(key); copy++) key = `${skill.packId}:${skill.name}#${copy}`;
+    keys.set(directory, { key, name: skill.name });
+    const filesRoot = path.join(packDir(home, skill.packId), "files");
+    const folderName = directory === path.resolve(filesRoot) ? null : path.basename(directory);
+    scanTree(skill.directory, [{ key, folder: "", folderName }], { out, prefix: `${key}/`, within: filesRoot });
+    return key;
+  };
   for (const choice of draft.choices) {
-    const pack = packs.find((item) => item.id === choice.member.packId);
-    const skills = (pack?.skills ?? []).filter((skill) => !choice.member.skillName || skill.name === choice.member.skillName);
-    covered.set(choice.code, skills.map((skill) => `${skill.packId}:${skill.name}`));
-    for (const skill of skills) {
-      const key = `${skill.packId}:${skill.name}`;
-      if (scanned.has(key)) continue;
-      scanned.add(key);
-      const filesRoot = path.join(packDir(home, skill.packId), "files");
-      const folderName = path.resolve(skill.directory) === path.resolve(filesRoot) ? null : path.basename(skill.directory);
-      const scan = scanTree(skill.directory, [{ key, folder: "", folderName }]);
-      truncated += scan.truncated;
-      for (const finding of scan.findings) findings.push({ ...finding, file: finding.file ? `${key}/${finding.file}` : key });
+    let skills: SkillRecord[];
+    try {
+      skills = profileSkills({ name: draft.name, members: [choice.member], on: false }, packs);
+    } catch (error) {
+      if (!(error instanceof PackdeckError)) throw error;
+      // A choice the profile could not switch on: validate refuses it, and the report says so first.
+      const key = `choice:${choice.code}`;
+      covered.set(choice.code, [key]);
+      unusable.push({ rule: "unusable-choice", severity: "blocker", file: null, line: null, message: error.message, skill: key });
+      continue;
     }
+    covered.set(choice.code, skills.map(keyOf));
   }
   const keysFor = (codes: string[]) => [...new Set(codes.flatMap((code) => covered.get(code) ?? []))];
+  const scanned = [...keys.values()];
   return buildReport({
-    scan: { findings, truncated },
-    extra: [],
+    scan: { findings: out.findings, truncated: out.truncated, switchOnBlocked: [...out.switchOnBlocked], parts: [...out.parts] },
+    extra: [...unusable, ...clashFindings(scanned.map((item) => ({ code: item.key, name: item.name })), [])],
     selection: draft.selection ? keysFor(draft.selection) : null,
-    allSkills: [...scanned],
-    wholeDraft: false,
-    compatibility: compatibilityFor(scanned.size > 0 ? ["skills"] : []),
+    allSkills: keysFor(draft.choices.map((choice) => choice.code)),
+    kept: new Set(),
+    compatibility: compatibilityFor([...(scanned.length > 0 ? ["skills"] : []), ...out.parts]),
     prompts: draft.prompts ?? {},
     previous: draft.checks,
   });

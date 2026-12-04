@@ -8,13 +8,25 @@ import { fileURLToPath } from "node:url";
 import { engineFromEnv } from "../src/engine.ts";
 import { parseFilesReply, parseReplyText, REVIEW_REPLY_LIMITS } from "../src/replies.ts";
 import { renderPrompt } from "../src/prompts.ts";
+import { packDir } from "../src/paths.ts";
 
-// Intent: the approved Packdeck plan's built-in checks (blockers, warnings, compatibility, prompts and advisory AI findings).
 // Attack lines follow published malicious-skill patterns: fake prerequisites piping a download to a shell,
 // base64 decoded into a shell, credential paths, hidden comments and npx-started tool servers.
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.resolve(root, "../src/cli.ts");
+
+function listFiles(folder: string): string[] {
+  if (!fs.existsSync(folder)) return [];
+  return fs.readdirSync(folder, { recursive: true, withFileTypes: true })
+    .filter((entry) => !entry.isDirectory())
+    .map((entry) => path.relative(folder, path.join(entry.parentPath, entry.name)).replaceAll(path.sep, "/"))
+    .sort();
+}
+
+function harnessFiles(env: NodeJS.ProcessEnv) {
+  return Object.fromEntries(["PACKDECK_CLAUDE_HOME", "PACKDECK_CODEX_HOME", "PACKDECK_GEMINI_HOME", "PACKDECK_GROK_HOME", "PACKDECK_AGENTS_SKILLS"].map((key) => [key, listFiles(env[key]!)]));
+}
 
 function workspace() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-checks-"));
@@ -130,6 +142,7 @@ test("warnings name each risky line, hooks and tool servers with their exact com
   write(source, "hooks/hooks.json", JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "bash ${CLAUDE_PLUGIN_ROOT}/hooks/log.sh" }] }] } }, null, 2));
   write(source, ".mcp.json", JSON.stringify({ mcpServers: { github: { command: "npx", args: ["-y", "@modelcontextprotocol/server-github"] }, local: { command: "node", args: ["server.js", "--port", "3000"] }, docs: { type: "http", url: "https://example.invalid/mcp" } } }, null, 2));
   const engine = engineFromEnv(env);
+  const harnessesBefore = harnessFiles(env);
   const draft = engine.stageFolder(source);
   const at = (rule: string) => draft.checks!.findings.filter((finding) => finding.rule === rule).map((finding) => `${finding.file}:${finding.line}`);
 
@@ -164,7 +177,9 @@ test("warnings name each risky line, hooks and tool servers with their exact com
   engine.validateDraft(draft.id, { selection: [draft.choices[0].code] });
   const saved = engine.confirmDraft(draft.id);
   assert.deepEqual(saved.skills.map((item) => item.name), ["helper"]);
-  assert.ok(engine.status().profiles.every((profile) => !profile.on));
+  assert.deepEqual(listFiles(path.join(packDir(env.PACKDECK_HOME!, "helper-plugin"), "files")), ["skills/helper/SKILL.md", "skills/helper/scripts/sync.py"]);
+  assert.deepEqual(harnessFiles(env), harnessesBefore);
+  assert.deepEqual(engine.status().profiles, []);
 });
 
 test("an AI review only adds advisory findings and cannot clear a built-in blocker", async (t) => {
@@ -202,7 +217,7 @@ test("built-in prompts are versioned, readable and recorded on each draft", asyn
   const engine = engineFromEnv(env);
   const listed = engine.prompts() as { id: string; version: number }[];
   assert.deepEqual(listed.map((prompt) => prompt.id), ["build-skill", "build-plugin", "fix-findings", "security-review", "compatibility-review", "mix"]);
-  assert.ok(listed.every((prompt) => prompt.version === 1));
+  assert.deepEqual(Object.fromEntries(listed.map((prompt) => [prompt.id, prompt.version])), { "build-skill": 2, "build-plugin": 2, "fix-findings": 2, "security-review": 1, "compatibility-review": 1, mix: 1 });
   assert.throws(() => engine.prompts("install-anything"), /no built-in prompt/);
   const printed = spawnSync(process.execPath, ["--experimental-strip-types", cli, "prompts", "security-review"], { encoding: "utf8", env });
   assert.equal(printed.status, 0, printed.stderr);
@@ -253,8 +268,163 @@ test("AI-written file replies are refused past 40 files, 128 KB a file, 512 KB i
   assert.throws(() => parseFilesReply(reply(Array.from({ length: 41 }, (_, index) => file(index)))), /more than 40 files/);
   assert.throws(() => parseFilesReply(reply([file(1, 128 * 1024 + 1)])), /over 131072 bytes/);
   assert.throws(() => parseFilesReply(reply(Array.from({ length: 5 }, (_, index) => file(index, 110 * 1024)))), /over 524288 bytes in total/);
-  for (const unsafe of ["../escape.md", "/abs.md", "C:/drive.md", "skill\\back.md", "skill/./x.md"]) {
+  for (const unsafe of ["../escape.md", "/abs.md", "C:/drive.md", "skill\\back.md", "skill/./x.md", "skill/CON.md", "skill/aux", "skill/com1.txt", "skill/notes.", "skill/notes ", "skill./x.md"]) {
     assert.throws(() => parseFilesReply(reply([{ path: unsafe, text: "x" }])), /unsafe path/);
   }
   assert.throws(() => parseFilesReply({ ...reply([file(1)]), install: "npx something" }), /unknown key install/);
+  assert.throws(() => parseFilesReply(reply([{ path: "skill/notes", text: "x" }, { path: "Skill/Notes/a.md", text: "y" }])), /skill\/notes is both a file and a folder/);
+});
+
+test("a SKILL.md is checked as text before anything else: unreadable or oversized files block, YAML comments do not rename it, and non-text fields block", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "front-matter-pack");
+  write(source, "skills/nul-notes/SKILL.md", Buffer.concat([Buffer.from(skill("nul-notes", "Holds a NUL byte.")), Buffer.from([0])]));
+  write(source, "skills/latin/SKILL.md", Buffer.concat([Buffer.from(skill("latin", "Holds a byte that is not UTF-8.")), Buffer.from([0xff, 0x0a])]));
+  write(source, "skills/huge/SKILL.md", Buffer.concat([Buffer.from(skill("huge", "Too large.")), Buffer.alloc(256 * 1024, 0x61), Buffer.from([0])]));
+  write(source, "skills/commented/SKILL.md", "---\nname: commented # matches the folder\ndescription: 'Keeps notes.' # a comment\n---\n\n# Notes\n");
+  write(source, "skills/listed/SKILL.md", "---\nname: listed\ndescription:\n  - first\n  - second\n---\n\n# Listed\n");
+  const engine = engineFromEnv(env);
+  const draft = engine.stageFolder(source);
+  const code = (name: string) => draft.choices.find((choice) => choice.name === name)!.code;
+  const rules = (skillCode: string) => draft.checks!.findings.filter((finding) => finding.skill === skillCode && finding.severity === "blocker").map((finding) => `${finding.rule}:${finding.line}`).sort();
+
+  assert.deepEqual(draft.choices.map((choice) => choice.name).sort(), ["commented", "huge", "latin", "listed", "nul-notes"]);
+  assert.deepEqual(rules(code("nul-notes")), ["unreadable:null"]);
+  assert.deepEqual(rules(code("latin")), ["unreadable:null"]);
+  assert.deepEqual(rules(code("huge")), ["oversize:null", "unreadable:null"]);
+  assert.deepEqual(rules(code("commented")), []);
+  assert.deepEqual(rules(code("listed")), ["skill-description:3"]);
+});
+
+test("references are resolved before ownership: a link that normalizes outside blocks, and a link into a nested skill blocks only while it is left out", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "reference-pack");
+  write(source, "skills/guide/SKILL.md", skill("guide", "Guides the work.", "See [shared](notes/../../shared/x.md).\nSee [nested](nested/ref.md).\nSee [site](https://example.invalid/x), [top](#top) and [own](notes/a.md).\n"));
+  write(source, "skills/guide/notes/a.md", "A\n");
+  write(source, "skills/guide/nested/SKILL.md", skill("nested", "A nested skill."));
+  write(source, "skills/guide/nested/ref.md", "Ref\n");
+  write(source, "skills/shared/x.md", "X\n");
+  const engine = engineFromEnv(env);
+  const draft = engine.stageFolder(source);
+  const code = (name: string) => draft.choices.find((choice) => choice.name === name)!.code;
+  const references = (checks: typeof draft.checks) => checks!.findings.filter((finding) => finding.rule === "outside-skill").map((finding) => [finding.line, finding.blocking]);
+
+  engine.validateDraft(draft.id, { selection: [code("guide")] });
+  assert.deepEqual(references(engine.check(draft.id)), [[7, true], [8, true]]);
+  const both = engine.validateDraft(draft.id, { selection: [code("guide"), code("nested")] });
+  assert.deepEqual(references(both.checks), [[7, true], [8, false]]);
+});
+
+test("Save blockers follow the files confirm keeps: the license always counts and a manifest-only source ignores files it leaves behind", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const engine = engineFromEnv(env);
+  const licensed = path.join(dir, "licensed-pack");
+  write(licensed, "skills/clean/SKILL.md", skill("clean", "A clean skill."));
+  write(licensed, "LICENSE.md", `MIT${BIDI} License\n`);
+  const draft = engine.stageFolder(licensed);
+  engine.validateDraft(draft.id, { selection: [draft.choices[0].code] });
+  assert.throws(() => engine.confirmDraft(draft.id), /fix or drop the blockers first: hidden-character in LICENSE\.md:1/);
+
+  const manifestOnly = path.join(dir, "manifest-pack");
+  write(manifestOnly, "plugin.json", JSON.stringify({ name: "manifest-pack", description: "Only a manifest." }));
+  write(manifestOnly, "docs/notes.md", `Left${BIDI} behind.\n`);
+  write(manifestOnly, "bin/tool.exe", peProgram());
+  const manifestDraft = engine.stageFolder(manifestOnly);
+  assert.deepEqual(manifestDraft.choices, []);
+  assert.ok(manifestDraft.checks!.findings.some((finding) => finding.severity === "blocker" && !finding.blocking));
+  engine.validateDraft(manifestDraft.id, { selection: [] });
+  engine.confirmDraft(manifestDraft.id);
+  assert.deepEqual(listFiles(path.join(packDir(env.PACKDECK_HOME!, "manifest-pack"), "files")), ["plugin.json"]);
+});
+
+test("plugin parts come from the scanned files only: each server once, runners by launcher, and every restricted server kept past the display cap", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "servers-plugin");
+  const many = Object.fromEntries(Array.from({ length: 25 }, (_, index) => [`fetch-${index + 1}`, { command: "npx", args: ["-y", `server-${index + 1}`] }]));
+  write(source, ".claude-plugin/plugin.json", JSON.stringify({ name: "servers-plugin", description: "Servers.", version: "1.0.0", mcpServers: "./.mcp.json", commands: [] }));
+  write(source, "skills/helper/SKILL.md", skill("helper", "Helps."));
+  write(source, ".mcp.json", JSON.stringify({ mcpServers: {
+    plain: { command: "node", args: ["server.js", "--name", "npx"] },
+    wrapped: { command: "cmd", args: ["/c", "npx", "-y", "wrapped-server"] },
+    scripted: { command: "sh", args: ["./start.sh"] },
+    "with-env": { command: "env", args: ["MODE=1", "uvx", "env-server"] },
+    ...many,
+  } }, null, 2));
+  write(source, "extra/.lsp.json", JSON.stringify({ lspServers: { typescript: { command: "typescript-language-server", args: ["--stdio"] } } }));
+  write(source, "big/.mcp.json", JSON.stringify({ mcpServers: { hidden: { command: "npx", args: ["hidden-server"] } }, padding: "a".repeat(5 * 1024 * 1024) }));
+  const engine = engineFromEnv(env);
+  const draft = engine.stageFolder(source);
+  const servers = draft.checks!.findings.filter((finding) => finding.rule === "tool-server");
+
+  assert.equal(servers.filter((finding) => finding.server === "plain").length, 1);
+  assert.equal(servers.some((finding) => finding.server === "hidden"), false);
+  assert.equal(servers.find((finding) => finding.server === "plain")!.blocksSwitchOn, undefined);
+  assert.equal(servers.find((finding) => finding.server === "scripted")!.unverified, true);
+  assert.deepEqual([...draft.checks!.switchOnBlocked].sort(), [...Object.keys(many), "scripted", "with-env", "wrapped"].sort());
+  assert.ok(draft.checks!.truncated > 0);
+  assert.deepEqual(draft.checks!.compatibility.parts, ["skills", "mcpServers", "lspServers"]);
+});
+
+test("a legacy library pack's linked folder is reported and never read by a mix check", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "legacy-pack");
+  write(source, "skills/helper/SKILL.md", skill("helper", "Helps."));
+  write(source, "skills/helper/.claude-plugin/plugin.json", JSON.stringify({ name: "helper", mcpServers: "./linked/.mcp.json" }));
+  const outside = path.join(dir, "outside");
+  write(outside, ".mcp.json", JSON.stringify({ mcpServers: { outside: { command: "outside-program", args: ["--secret"] } } }));
+  const engine = engineFromEnv(env);
+  engine.add(source);
+  fs.symlinkSync(outside, path.join(packDir(env.PACKDECK_HOME!, "legacy-pack"), "files", "skills", "helper", "linked"), "junction");
+  engine.createProfile("Legacy");
+  engine.addToProfile("Legacy", "legacy-pack");
+  const mix = engine.stageMix("Mixed", ["Legacy"]);
+  assert.deepEqual(mix.checks!.findings.filter((finding) => finding.rule === "tool-server"), []);
+  assert.deepEqual(mix.checks!.findings.filter((finding) => finding.rule === "link").map((finding) => [finding.file, finding.blocking]), [["legacy-pack:helper/linked", true]]);
+});
+
+test("a mix reports a name clash between chosen skills before validate refuses it, and saves once one is left out", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const engine = engineFromEnv(env);
+  for (const pack of ["first-pack", "second-pack"]) {
+    write(path.join(dir, pack), "skills/notes/SKILL.md", skill("notes", `Notes from ${pack}.`));
+    engine.add(path.join(dir, pack));
+    engine.createProfile(pack);
+    engine.addToProfile(pack, pack, "notes");
+  }
+  const mix = engine.stageMix("Both", ["first-pack", "second-pack"]);
+  const clash = mix.checks!.findings.find((finding) => finding.rule === "name-clash")!;
+  assert.deepEqual(clash.clash, ["first-pack:notes", "second-pack:notes"]);
+  assert.equal(clash.blocking, true);
+  assert.throws(() => engine.validateDraft(mix.id, { selection: mix.choices.map((choice) => choice.code) }));
+  const one = engine.validateDraft(mix.id, { selection: [mix.choices[0].code] });
+  assert.equal(one.checks!.blocked, false);
+  assert.equal(engine.confirmDraft(mix.id).name, "Both");
+});
+
+test("review replies pass one byte cap whichever caller sends them, and a compatibility reply is kept beside the built-in rules", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const engine = engineFromEnv(env);
+  const draft = engine.stageFolder(blockerSource(dir));
+  const wide = String.fromCharCode(0xe9).repeat(1000);
+  const heavy = { findings: Array.from({ length: 200 }, () => ({ severity: "warning", rule: "wide", message: wide })) };
+  assert.throws(() => engine.check(draft.id, { kind: "security", reply: heavy }), /over 262144 bytes/);
+  assert.throws(() => engine.check(draft.id, { kind: "security", reply: JSON.stringify(heavy) }), /over 262144 bytes/);
+  const compatibility = { agents: [{ agent: "codex", works: "partial", notes: "Commands load as skills." }] };
+  const checked = engine.check(draft.id, { kind: "compatibility", reply: JSON.stringify(compatibility) });
+  assert.deepEqual(checked.aiCompatibility, compatibility.agents);
+  assert.equal(checked.compatibility.agents.length, 4);
+
+  const replyFile = path.join(dir, "heavy.json");
+  fs.writeFileSync(replyFile, JSON.stringify(heavy));
+  const result = spawnSync(process.execPath, ["--experimental-strip-types", cli, "check", draft.id, "--review", "security", "--reply", replyFile, "--json"], { encoding: "utf8", env });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /over 262144 bytes/);
+  assert.deepEqual(engine.check(draft.id).aiFindings, []);
 });

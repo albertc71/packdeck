@@ -40,13 +40,17 @@ function runChecks(home: string, draft: ImportDraft): CheckReport {
   const files = path.join(directory(home, draft.id), "files");
   const skills = draft.choices.map((choice) => ({ key: choice.code, folder: choice.folder, folderName: choice.folder ? path.posix.basename(choice.folder) : null }));
   const library = loadPacks(home).flatMap((pack) => pack.skills.map((skill) => ({ name: skill.name, packId: pack.id })));
+  const manifests = draft.manifests.map((manifest) => manifest.replaceAll("\\", "/"));
+  // Confirm always copies the license, and copies the manifests when the source has no skills.
+  const kept = new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? manifests : [])]);
+  const scan = scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests } });
   return buildReport({
-    scan: scanTree(files, skills, draft.links),
+    scan,
     extra: clashFindings(draft.choices, library),
     selection: draft.selection,
     allSkills: draft.choices.map((choice) => choice.code),
-    wholeDraft: draft.choices.length === 0,
-    compatibility: compatibilityFor([...(draft.choices.length > 0 ? ["skills"] : []), ...draft.ignored]),
+    kept,
+    compatibility: compatibilityFor([...(draft.choices.length > 0 ? ["skills"] : []), ...scan.parts]),
     prompts: draft.prompts ?? {},
     previous: draft.checks,
   });

@@ -95,7 +95,6 @@ test("captain choice allows repository shortcuts outside saved skills but reject
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", preview.id)), false);
 });
 
-// Intent: the approved plan's built-in checks report repository links as blockers on the skill that holds them.
 test("built-in checks list repository links as blockers only for the skill that holds them", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

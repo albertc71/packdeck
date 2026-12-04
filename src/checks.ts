@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { skillLinkName } from "./paths.ts";
-import type { Compatibility } from "./compatibility.ts";
+import type { Compatibility, PartKind } from "./compatibility.ts";
+import { readFrontMatter, type FrontMatterField } from "./front-matter.ts";
 import { getPrompt } from "./prompts.ts";
-import { parseCompatibilityReply, parseSecurityReply, type AiFinding, type CompatibilityNote } from "./replies.ts";
+import { parseCompatibilityReply, parseSecurityReply, reviewReply, type AiFinding, type CompatibilityNote } from "./replies.ts";
 import { PackdeckError } from "./store.ts";
 
 // Bump when a rule is added, removed or changes what it reports.
@@ -31,9 +32,13 @@ export interface Finding {
   skill: string | null;
   // Codes of skills that clash; the clash blocks only when two of them are chosen.
   clash?: string[];
+  // The nested skill a reference points into; the finding stops saving only while that skill is left out.
+  needs?: string;
   command?: string;
   server?: string;
   blocksSwitchOn?: boolean;
+  // The launch goes through a shell or script Packdeck cannot read.
+  unverified?: boolean;
   // Set on stored reports: whether this finding stops saving the current selection.
   blocking?: boolean;
 }
@@ -89,10 +94,22 @@ function posix(value: string): string {
   return value.replaceAll("\\", "/");
 }
 
-function lineOf(text: string, index: number): number {
-  let line = 1;
-  for (let at = text.indexOf("\n"); at !== -1 && at < index; at = text.indexOf("\n", at + 1)) line++;
-  return line;
+// Start offset of each line, so a match's line number is a binary search rather than a count from the start.
+function lineStarts(text: string): number[] {
+  const starts = [0];
+  for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) starts.push(at + 1);
+  return starts;
+}
+
+function lineAt(starts: number[], index: number): number {
+  let low = 0;
+  let high = starts.length - 1;
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if (starts[middle] <= index) low = middle;
+    else high = middle - 1;
+  }
+  return low + 1;
 }
 
 // Shows the matched words with a little of the line around them, so a long line still points at the risk.
@@ -126,67 +143,54 @@ export function programKind(bytes: Buffer): string | null {
   return null;
 }
 
-export interface FrontMatter {
-  present: boolean;
-  fields: Map<string, { value: string; line: number; list: string[] | null }>;
-}
-
-// A small reader for the top-level keys of YAML front matter: plain, quoted, block (| and >) and list values.
-export function readFrontMatter(text: string): FrontMatter {
-  const fields: FrontMatter["fields"] = new Map();
-  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
-  if (lines[0]?.trim() !== "---") return { present: false, fields };
-  const end = lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)\s*$/.test(line));
-  if (end < 0) return { present: false, fields };
-  for (let index = 1; index < end; index++) {
-    const match = /^([A-Za-z0-9_-]+):(?:\s+(.*?))?\s*$/.exec(lines[index]);
-    if (!match) continue;
-    const key = match[1];
-    let raw = match[2] ?? "";
-    const continuation: string[] = [];
-    while (index + 1 < end && (/^\s+\S/.test(lines[index + 1]) || (/^\s*$/.test(lines[index + 1]) && index + 2 < end && /^\s+\S/.test(lines[index + 2])) || /^-\s/.test(lines[index + 1]))) {
-      continuation.push(lines[++index]);
-    }
-    let list: string[] | null = null;
-    let value: string;
-    const items = continuation.filter((line) => /^\s*-\s+/.test(line));
-    if (!raw && items.length > 0 && items.length === continuation.filter((line) => line.trim()).length) {
-      list = items.map((line) => unquote(line.replace(/^\s*-\s+/, "").trim()));
-      value = list.join(" ");
-    } else if (/^[|>][+-]?\d*$/.test(raw)) {
-      const body = continuation.map((line) => line.trim());
-      value = raw.startsWith("|") ? body.join("\n").trim() : body.join(" ").replace(/\s+/g, " ").trim();
-    } else {
-      if (/^\[.*\]$/.test(raw)) list = raw.slice(1, -1).split(",").map((item) => unquote(item.trim())).filter(Boolean);
-      raw = [raw, ...continuation.map((line) => line.trim())].join(" ").trim();
-      value = unquote(raw);
-    }
-    fields.set(key, { value, line: index + 1 - continuation.length, list });
-  }
-  return { present: true, fields };
-}
-
-function unquote(value: string): string {
-  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-    try { return JSON.parse(value); } catch { return value.slice(1, -1); }
-  }
-  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replaceAll("''", "'");
-  return value;
-}
-
-function broadTools(field: { value: string; list: string[] | null }): string[] {
+function broadTools(field: FrontMatterField): string[] {
   const tokens = field.list ?? field.value.match(/[A-Za-z_][\w.*-]*(?:\([^)]*\))?|\*/g) ?? [];
   return tokens.filter((token) => /^(?:\*|all|(?:Bash|PowerShell|Shell|Terminal|run_shell_command|shell)(?:\(\s*\*?(?::\s*\*)?\s*\))?|mcp__\*.*|mcp__[\w-]+__\*)$/i.test(token.trim()));
 }
 
-function runnerIn(tokens: string[]): string | null {
-  const names = tokens.map((token) => path.basename(posix(token)).toLowerCase().replace(/\.(?:cmd|exe|bat|ps1)$/, ""));
-  for (let index = 0; index < names.length; index++) {
-    if (RUNNERS.has(names[index])) return names[index];
-    const pair = RUNNER_PAIRS.find(([first]) => first === names[index]);
-    if (pair && pair[1].includes(names[index + 1])) return `${names[index]} ${names[index + 1]}`;
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "pwsh", "powershell"]);
+const OPAQUE_SCRIPT = /\.(?:sh|bash|bat|cmd|ps1|psm1)$/i;
+
+function words(text: string): string[] {
+  return (text.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map((word) => word.replace(/^(["'])(.*)\1$/, "$2"));
+}
+
+function programName(token: string): string {
+  return path.basename(posix(token)).toLowerCase().replace(/\.(?:cmd|exe|bat|ps1)$/, "");
+}
+
+// Classifies a launch by its program and subcommand, never by its other arguments. A shell or env wrapper is
+// followed into the command it runs; a script file, a variable or an encoded command cannot be read, so it is unverified.
+function classifyLaunch(tokens: string[], depth = 0): { runner: string | null; unverified: boolean } {
+  if (tokens.length === 0 || depth > 4) return { runner: null, unverified: true };
+  const name = programName(tokens[0]);
+  const rest = tokens.slice(1);
+  if (RUNNERS.has(name)) return { runner: name, unverified: false };
+  const pair = RUNNER_PAIRS.find(([first]) => first === name);
+  if (pair) {
+    const subcommand = rest.find((token) => !token.startsWith("-"))?.toLowerCase();
+    return { runner: subcommand && pair[1].includes(subcommand) ? `${name} ${subcommand}` : null, unverified: false };
   }
-  return null;
+  if (name === "env") {
+    let at = 0;
+    while (at < rest.length && (rest[at].startsWith("-") || /^[A-Za-z_]\w*=/.test(rest[at]))) at++;
+    return classifyLaunch(rest.slice(at), depth + 1);
+  }
+  if (SHELLS.has(name)) {
+    const inline = rest.findIndex((token) => /^(?:-[a-z]*c|\/[ck]|-command)$/i.test(token));
+    const script = inline < 0 ? "" : rest.slice(inline + 1).join(" ").replaceAll("${CLAUDE_PLUGIN_ROOT}", "plugin-root");
+    if (!script.trim() || /[`$%]/.test(script)) return { runner: null, unverified: true };
+    let unverified = false;
+    for (const part of script.split(/&&|\|\||[;|&\r\n]/)) {
+      const inner = words(part);
+      if (inner.length === 0) continue;
+      const found = classifyLaunch(inner, depth + 1);
+      if (found.runner) return found;
+      unverified ||= found.unverified;
+    }
+    return { runner: null, unverified };
+  }
+  return { runner: null, unverified: OPAQUE_SCRIPT.test(tokens[0]) };
 }
 
 function commandLine(command: string, args: unknown): string {
@@ -210,11 +214,25 @@ function walk(root: string): Walked[] {
       const relative = posix(path.relative(root, absolute));
       if (entry.isSymbolicLink()) found.push({ relative, absolute, size: 0, link: true });
       else if (entry.isDirectory()) visit(absolute);
-      else if (entry.isFile()) found.push({ relative, absolute, size: fs.statSync(absolute).size, link: false });
+      else if (entry.isFile()) found.push({ relative, absolute, size: fs.lstatSync(absolute).size, link: false });
     }
   };
   visit(root);
   return found;
+}
+
+// True when the root is a link, or is reached from `within` through a linked folder.
+function linkOnTheWay(root: string, within: string | undefined): boolean {
+  if (fs.lstatSync(root).isSymbolicLink()) return true;
+  if (!within) return false;
+  const steps = path.relative(path.resolve(within), path.resolve(root)).split(path.sep).filter(Boolean);
+  if (steps[0] === "..") return true;
+  let current = path.resolve(within);
+  for (const step of steps) {
+    current = path.join(current, step);
+    if (fs.lstatSync(current).isSymbolicLink()) return true;
+  }
+  return false;
 }
 
 function owner(relative: string, skills: ScanSkill[]): ScanSkill | null {
@@ -226,9 +244,16 @@ function owner(relative: string, skills: ScanSkill[]): ScanSkill | null {
   return best;
 }
 
-class Collector {
+interface Sink {
+  add(finding: Finding): void;
+}
+
+export class Collector implements Sink {
   findings: Finding[] = [];
   truncated = 0;
+  // Kept apart from findings, so no display cap can drop a switch-on restriction or a part.
+  switchOnBlocked = new Set<string>();
+  parts = new Set<PartKind>();
   private counts = new Map<string, number>();
 
   add(finding: Finding): void {
@@ -245,54 +270,110 @@ class Collector {
   }
 }
 
-// Scans a tree without running anything in it. Every finding names its file, line and owning skill.
-export function scanTree(root: string, skills: ScanSkill[], links: string[] = []): { findings: Finding[]; truncated: number } {
-  const out = new Collector();
-  const files = walk(root);
+export interface ScanResult {
+  findings: Finding[];
+  truncated: number;
+  switchOnBlocked: string[];
+  parts: PartKind[];
+}
+
+export interface ScanOptions {
+  // Paths Git recorded as links, which a checkout writes as plain files.
+  links?: string[];
+  // Plugin manifests and configs are read from files under `under` and from the manifests in `also`.
+  parts?: { under: string; also: string[] };
+  // Shared by several scans that make one report, so they share one budget.
+  out?: Collector;
+  // Put before every file label when several roots make one report.
+  prefix?: string;
+  // The folder the root must sit in without passing through a link.
+  within?: string;
+}
+
+const UTF8 = new TextDecoder("utf-8", { fatal: true });
+
+// Scans a tree without running anything in it. Each file is read once, only when it is a regular file within
+// the size limit; plugin configs are parsed from those same reads. A finding names its file, line and skill
+// when it has one.
+export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions = {}): ScanResult {
+  const out = options.out ?? new Collector();
+  const prefix = options.prefix ?? "";
+  const label = (file: string) => (file === "." ? prefix.replace(/\/$/, "") || "." : prefix + file);
+  const sink: Sink = { add: (finding) => out.add(prefix && finding.file !== null ? { ...finding, file: label(finding.file) } : finding) };
   const skillOf = (relative: string) => owner(relative, skills)?.key ?? null;
-  for (const link of new Set([...links.map(posix), ...files.filter((file) => file.link).map((file) => file.relative)])) {
-    out.add({ rule: "link", severity: "blocker", file: link, line: null, message: "Links are not allowed; the file could point anywhere on this computer.", skill: skillOf(link) });
+  const rootLinked = linkOnTheWay(root, options.within);
+  const files = rootLinked ? [] : walk(root);
+  const links = new Set([...(options.links ?? []).map(posix), ...files.filter((file) => file.link).map((file) => file.relative)]);
+  if (rootLinked) links.add(".");
+  for (const link of links) {
+    sink.add({ rule: "link", severity: "blocker", file: link, line: null, message: "Links are not allowed; the file could point anywhere on this computer.", skill: skillOf(link) });
   }
+  const texts = new Map<string, string>();
   const skillBytes = new Map<string, number>();
   for (const file of files) {
     if (file.link) continue;
     const skill = skillOf(file.relative);
     if (skill) skillBytes.set(skill, (skillBytes.get(skill) ?? 0) + file.size);
+    const base = path.posix.basename(file.relative);
+    const isSkillMd = base === "SKILL.md";
     if (file.size > LIMITS.fileBytes) {
-      out.add({ rule: "oversize", severity: "blocker", file: file.relative, line: null, message: `The file is ${file.size} bytes; the limit is ${LIMITS.fileBytes}.`, skill });
+      sink.add({ rule: "oversize", severity: "blocker", file: file.relative, line: null, message: `The file is ${file.size} bytes; the limit is ${LIMITS.fileBytes}.`, skill });
       continue;
+    }
+    if (isSkillMd && file.size > LIMITS.skillMdBytes) {
+      sink.add({ rule: "oversize", severity: "blocker", file: file.relative, line: null, message: `SKILL.md is ${file.size} bytes; the limit is ${LIMITS.skillMdBytes}.`, skill });
     }
     const bytes = fs.readFileSync(file.absolute);
     const program = programKind(bytes);
     if (program) {
-      out.add({ rule: "program-file", severity: "blocker", file: file.relative, line: null, message: `The file is ${program}.`, skill });
+      sink.add({ rule: "program-file", severity: "blocker", file: file.relative, line: null, message: `The file is ${program}.`, skill });
       continue;
     }
-    const base = path.posix.basename(file.relative);
-    const binary = bytes.subarray(0, 8192).includes(0);
-    const shebang = !binary && bytes.subarray(0, 2).toString("latin1") === "#!";
-    if (SCRIPT.test(base) || shebang) {
-      out.add({ rule: "script", severity: "warning", file: file.relative, line: shebang ? 1 : null, message: "The file is a script an agent could run.", skill });
-    }
-    if (binary) continue;
-    const text = bytes.toString("utf8");
     const instruction = INSTRUCTION.test(base);
-    const isSkillMd = base === "SKILL.md";
-    if (isSkillMd && file.size > LIMITS.skillMdBytes) {
-      out.add({ rule: "oversize", severity: "blocker", file: file.relative, line: null, message: `SKILL.md is ${file.size} bytes; the limit is ${LIMITS.skillMdBytes}.`, skill });
+    let text: string | null = null;
+    if (instruction) {
+      try {
+        text = bytes.includes(0) ? null : UTF8.decode(bytes);
+      } catch {
+        text = null;
+      }
+      if (text === null) {
+        sink.add({ rule: "unreadable", severity: "blocker", file: file.relative, line: null, message: "The file is named as Markdown or text but is not UTF-8 text, so its instructions cannot be checked.", skill });
+        continue;
+      }
+    } else if (!bytes.subarray(0, 8192).includes(0)) {
+      text = bytes.toString("utf8");
     }
-    scanText(out, file.relative, text, instruction, skill, skills);
-    if (isSkillMd) checkSkillMd(out, file.relative, text, skills.find((item) => item.key === skill && (item.folder === "" ? file.relative === "SKILL.md" : file.relative === `${item.folder}/SKILL.md`)) ?? null);
+    const shebang = text !== null && text.startsWith("#!");
+    if (SCRIPT.test(base) || shebang) {
+      sink.add({ rule: "script", severity: "warning", file: file.relative, line: shebang ? 1 : null, message: "The file is a script an agent could run.", skill });
+    }
+    if (text === null) continue;
+    if (base.toLowerCase().endsWith(".json")) texts.set(file.relative, text);
+    scanText(sink, file.relative, text, instruction, skill, skills);
+    if (isSkillMd) checkSkillMd(sink, file.relative, text, skills.find((item) => item.key === skill && (item.folder === "" ? file.relative === "SKILL.md" : file.relative === `${item.folder}/SKILL.md`)) ?? null);
   }
   for (const [skill, total] of skillBytes) {
-    if (total > LIMITS.skillBytes) out.add({ rule: "oversize", severity: "blocker", file: skills.find((item) => item.key === skill)!.folder || ".", line: null, message: `The skill holds ${total} bytes; the limit is ${LIMITS.skillBytes}.`, skill });
+    if (total > LIMITS.skillBytes) sink.add({ rule: "oversize", severity: "blocker", file: skills.find((item) => item.key === skill)!.folder || ".", line: null, message: `The skill holds ${total} bytes; the limit is ${LIMITS.skillBytes}.`, skill });
   }
-  scanPluginParts(out, root, files, skillOf);
-  return { findings: out.findings, truncated: out.truncated };
+  scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts);
+  return { findings: out.findings, truncated: out.truncated, switchOnBlocked: [...out.switchOnBlocked], parts: [...out.parts] };
 }
 
-// Only these forms name a file the skill relies on; a ../ inside a shell command or prose is a working-folder path.
-const REFERENCE = /\]\(\s*<?((?:\.\.[\\/])+[^\s)>]*)|\b(?:src|href)=["']((?:\.\.[\\/])+[^"']*)|`((?:\.\.[\\/])+[\w./\\-]*\w\.\w+)`/g;
+// Local files an instruction relies on: Markdown link and image targets, HTML src and href values, and an
+// inline-code file path that starts with ../ (any other ../ in prose or a shell command is a working-folder path).
+const REFERENCE = /\]\(\s*<?([^\s)>]+)|\b(?:src|href)\s*=\s*["']([^"']+)|`((?:\.\.[\\/])+[\w./\\-]*\w\.\w+)`/g;
+
+function localTarget(named: string): string | null {
+  if (/^(?:[a-z][a-z0-9+.-]*:|#|\/|\\|\{\{)/i.test(named)) return null;
+  const bare = named.replace(/[?#].*$/, "");
+  if (!bare) return null;
+  try {
+    return posix(decodeURIComponent(bare));
+  } catch {
+    return posix(bare);
+  }
+}
 
 function fencedLines(lines: string[]): Set<number> {
   const inside = new Set<number>();
@@ -310,7 +391,7 @@ function fencedLines(lines: string[]): Set<number> {
   return inside;
 }
 
-function scanText(out: Collector, relative: string, text: string, instruction: boolean, skill: string | null, skills: ScanSkill[]): void {
+function scanText(out: Sink, relative: string, text: string, instruction: boolean, skill: string | null, skills: ScanSkill[]): void {
   const lines = text.split("\n");
   const own = skills.find((item) => item.key === skill) ?? null;
   const prerequisiteLines = new Set<number>();
@@ -318,8 +399,9 @@ function scanText(out: Collector, relative: string, text: string, instruction: b
     const line = lines[index];
     const at = index + 1;
     if (instruction) {
+      const visible = index === 0 && line.charCodeAt(0) === 0xfeff ? line.slice(1) : line;
       for (const [pattern, label] of HIDDEN) {
-        const match = pattern.exec(index === 0 ? line.replace(/^\uFEFF/, "") : line);
+        const match = pattern.exec(visible);
         if (match) out.add({ rule: "hidden-character", severity: "blocker", file: relative, line: at, message: `Line ${at} holds ${label} (${codePoint(match[0])}) that changes what a reader sees.`, skill });
       }
       const bypass = APPROVAL_BYPASS.exec(line);
@@ -327,9 +409,18 @@ function scanText(out: Collector, relative: string, text: string, instruction: b
       if (own) {
         for (const reference of line.matchAll(REFERENCE)) {
           const named = reference[1] ?? reference[2] ?? reference[3];
-          const target = posix(path.posix.normalize(path.posix.join(path.posix.dirname(relative), posix(named))));
-          const inside = own.folder === "" ? !target.startsWith("../") && target !== ".." : target === own.folder || target.startsWith(own.folder + "/");
-          if (!inside) out.add({ rule: "outside-skill", severity: "blocker", file: relative, line: at, message: `Line ${at} refers to ${named}, which is outside the skill and is not saved with it.`, skill });
+          const local = localTarget(named);
+          if (local === null) continue;
+          const target = path.posix.normalize(path.posix.join(path.posix.dirname(relative), local));
+          const inside = own.folder === "" ? target !== ".." && !target.startsWith("../") : target === own.folder || target.startsWith(own.folder + "/");
+          if (!inside) {
+            out.add({ rule: "outside-skill", severity: "blocker", file: relative, line: at, message: `Line ${at} refers to ${named}, which is outside the skill and is not saved with it.`, skill });
+            continue;
+          }
+          const holder = owner(target, skills);
+          if (holder && holder.key !== own.key) {
+            out.add({ rule: "outside-skill", severity: "blocker", file: relative, line: at, message: `Line ${at} refers to ${named}, which belongs to the skill in ${holder.folder} and is saved only when that skill is chosen too.`, skill, needs: holder.key });
+          }
         }
       }
     }
@@ -353,8 +444,9 @@ function scanText(out: Collector, relative: string, text: string, instruction: b
   }
   if (instruction) {
     const fenced = fencedLines(lines);
+    const starts = lineStarts(text);
     for (const comment of text.matchAll(/<!--([\s\S]*?)(?:-->|$)/g)) {
-      const at = lineOf(text, comment.index!);
+      const at = lineAt(starts, comment.index!);
       if (fenced.has(at - 1)) continue;
       out.add({ rule: "hidden-comment", severity: "warning", file: relative, line: at, message: `A hidden HTML comment an agent reads but a person does not see: "${excerpt(comment[1]) || "(empty)"}"`, skill });
     }
@@ -368,7 +460,7 @@ function scanText(out: Collector, relative: string, text: string, instruction: b
   }
 }
 
-function checkSkillMd(out: Collector, relative: string, text: string, skill: ScanSkill | null): void {
+function checkSkillMd(out: Sink, relative: string, text: string, skill: ScanSkill | null): void {
   const key = skill?.key ?? null;
   const front = readFrontMatter(text);
   const add = (rule: string, line: number | null, message: string) => out.add({ rule, severity: "blocker", file: relative, line, message, skill: key });
@@ -378,6 +470,7 @@ function checkSkillMd(out: Collector, relative: string, text: string, skill: Sca
   }
   const name = front.fields.get("name");
   if (!name || !name.value) add("skill-name", name?.line ?? 1, "SKILL.md needs a name.");
+  else if (!name.text) add("skill-name", name.line, "The name must be text, not a list, mapping, number or true/false.");
   else {
     const length = [...name.value].length;
     if (length > LIMITS.nameChars) add("skill-name", name.line, `The name is ${length} characters; the limit is ${LIMITS.nameChars}.`);
@@ -385,7 +478,8 @@ function checkSkillMd(out: Collector, relative: string, text: string, skill: Sca
     if (skill?.folderName && name.value !== skill.folderName) add("skill-name", name.line, `The name "${excerpt(name.value)}" must match its folder "${skill.folderName}".`);
   }
   const description = front.fields.get("description");
-  if (!description || !description.value.trim()) add("skill-description", description?.line ?? 1, "SKILL.md needs a description.");
+  if (description && !description.text) add("skill-description", description.line, "The description must be text, not a list, mapping, number or true/false.");
+  else if (!description || !description.value.trim()) add("skill-description", description?.line ?? 1, "SKILL.md needs a description.");
   else {
     const length = [...description.value].length;
     if (length > LIMITS.descriptionChars) add("skill-description", description.line, `The description is ${length} characters; the limit is ${LIMITS.descriptionChars}.`);
@@ -393,68 +487,87 @@ function checkSkillMd(out: Collector, relative: string, text: string, skill: Sca
 }
 
 const PART_FILES = new Set([".mcp.json", "mcp.json", "mcp_config.json", ".lsp.json", "hooks.json", "plugin.json"]);
+// Configs a plugin loads from its root without naming them in plugin.json.
+const CONVENTIONAL: [string, "hooks" | "mcpServers" | "lspServers"][] = [[".mcp.json", "mcpServers"], [".lsp.json", "lspServers"], ["hooks/hooks.json", "hooks"]];
+const HOOK_LIMITS = { depth: 12, nodes: 5000 };
 
-function scanPluginParts(out: Collector, root: string, files: Walked[], skillOf: (relative: string) => string | null): void {
+type ConfigKind = "hooks" | "mcpServers" | "lspServers" | "any";
+
+function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"]): void {
   const seen = new Set<string>();
-  const readJson = (relative: string): { value: unknown; text: string } | null => {
-    const absolute = path.resolve(root, relative);
-    if (absolute !== root && !absolute.startsWith(root + path.sep)) return null;
+  const resolve = (base: string, item: string) => path.posix.normalize(path.posix.join(base === "." ? "" : base, posix(item).replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "")));
+  const holdsFiles = (target: string) => target !== ".." && !target.startsWith("../") && inventory.some((file) => file === target || file.startsWith(target === "." ? "" : target + "/"));
+  const visit = (relative: string, kind: ConfigKind) => {
+    if (seen.has(relative)) return;
+    seen.add(relative);
+    const text = texts.get(relative);
+    if (text === undefined) return;
+    let value: unknown;
     try {
-      const text = fs.readFileSync(absolute, "utf8");
-      return { value: JSON.parse(text), text };
+      value = JSON.parse(text);
     } catch {
-      return null;
+      return;
     }
-  };
-  const visit = (relative: string, kind: "hooks" | "mcpServers" | "lspServers" | "any") => {
-    const key = `${relative}\0${kind}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    const parsed = readJson(relative);
-    if (!parsed || !parsed.value || typeof parsed.value !== "object") return;
-    const record = parsed.value as Record<string, unknown>;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const record = value as Record<string, unknown>;
     const base = path.posix.basename(relative);
     const folder = path.posix.dirname(relative);
     const pluginRoot = path.posix.basename(folder).startsWith(".") ? path.posix.dirname(folder) : folder;
+    const starts = lineStarts(text);
     const lineFor = (needle: string) => {
-      const at = parsed.text.indexOf(JSON.stringify(needle));
-      return at < 0 ? null : lineOf(parsed.text, at);
+      const at = text.indexOf(JSON.stringify(needle));
+      return at < 0 ? null : lineAt(starts, at);
     };
-    const follow = (value: unknown, as: "hooks" | "mcpServers" | "lspServers") => {
-      for (const item of Array.isArray(value) ? value : [value]) {
-        if (typeof item === "string") visit(posix(path.posix.normalize(path.posix.join(pluginRoot === "." ? "" : pluginRoot, item.replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "")))), as);
+    const follow = (declared: unknown, as: Exclude<ConfigKind, "any">) => {
+      for (const item of Array.isArray(declared) ? declared : [declared]) {
+        if (typeof item === "string" && item.trim()) visit(resolve(pluginRoot, item), as);
         else if (item && typeof item === "object") {
           if (as === "hooks") hooksIn(item, relative, lineFor);
           else serversIn(item as Record<string, unknown>, relative, as, lineFor);
         }
       }
     };
-    if (kind === "any") {
-      if (base === "plugin.json") {
-        if (record.hooks) follow(record.hooks, "hooks");
-        if (record.mcpServers) follow(record.mcpServers, "mcpServers");
-        if (record.lspServers) follow(record.lspServers, "lspServers");
-      } else if (base === "hooks.json") hooksIn(record.hooks ?? record, relative, lineFor);
-      else if (base === ".lsp.json") serversIn((record.lspServers ?? record) as Record<string, unknown>, relative, "lspServers", lineFor);
-      else serversIn((record.mcpServers ?? record.servers ?? record) as Record<string, unknown>, relative, "mcpServers", lineFor);
-    } else if (kind === "hooks") hooksIn(record.hooks ?? record, relative, lineFor);
-    else serversIn((record[kind] ?? record) as Record<string, unknown>, relative, kind, lineFor);
+    if (kind === "any" && base === "plugin.json") {
+      for (const part of ["commands", "agents"] as const) {
+        const declared = record[part];
+        const inline = Boolean(declared) && typeof declared === "object" && !Array.isArray(declared) && Object.keys(declared as object).length > 0;
+        const named = (Array.isArray(declared) ? declared : [declared]).filter((item): item is string => typeof item === "string" && item.trim() !== "").map((item) => resolve(pluginRoot, item));
+        if (inline || [...named, resolve(pluginRoot, part)].some(holdsFiles)) out.parts.add(part);
+      }
+      if (record.hooks) follow(record.hooks, "hooks");
+      if (record.mcpServers) follow(record.mcpServers, "mcpServers");
+      if (record.lspServers) follow(record.lspServers, "lspServers");
+      for (const [file, as] of CONVENTIONAL) visit(resolve(pluginRoot, file), as);
+      return;
+    }
+    const as = kind !== "any" ? kind : base === "hooks.json" ? "hooks" : base === ".lsp.json" ? "lspServers" : "mcpServers";
+    if (as === "hooks") hooksIn(record.hooks ?? record, relative, lineFor);
+    else serversIn((record[as] ?? (as === "mcpServers" ? record.servers : undefined) ?? record) as Record<string, unknown>, relative, as, lineFor);
   };
   const hooksIn = (value: unknown, relative: string, lineFor: (needle: string) => number | null) => {
-    const walkHooks = (node: unknown, trail: string[]) => {
-      if (Array.isArray(node)) node.forEach((item) => walkHooks(item, trail));
+    let nodes = 0;
+    let stopped = false;
+    const walkHooks = (node: unknown, trail: string[], depth: number) => {
+      if (depth > HOOK_LIMITS.depth || ++nodes > HOOK_LIMITS.nodes) {
+        if (!stopped) out.truncated++;
+        stopped = true;
+        return;
+      }
+      if (Array.isArray(node)) node.forEach((item) => walkHooks(item, trail, depth + 1));
       else if (node && typeof node === "object") {
         const record = node as Record<string, unknown>;
         const label = [trail[0], typeof record.matcher === "string" && record.matcher ? `matching ${record.matcher}` : ""].filter(Boolean).join(" ");
-        if (typeof record.command === "string") {
-          out.add({ rule: "hook", severity: "warning", file: relative, line: lineFor(record.command), message: `A hook${label ? ` on ${label}` : ""} runs this command on its own: ${record.command}`, skill: skillOf(relative), command: record.command });
-        } else if (typeof record.url === "string") {
-          out.add({ rule: "hook", severity: "warning", file: relative, line: lineFor(record.url), message: `A hook${label ? ` on ${label}` : ""} sends data to ${record.url}`, skill: skillOf(relative), command: record.url });
+        if (typeof record.command === "string" && record.command.trim()) {
+          out.parts.add("hooks");
+          sink.add({ rule: "hook", severity: "warning", file: relative, line: lineFor(record.command), message: `A hook${label ? ` on ${label}` : ""} runs this command on its own: ${record.command}`, skill: skillOf(relative), command: record.command });
+        } else if (typeof record.url === "string" && record.url.trim()) {
+          out.parts.add("hooks");
+          sink.add({ rule: "hook", severity: "warning", file: relative, line: lineFor(record.url), message: `A hook${label ? ` on ${label}` : ""} sends data to ${record.url}`, skill: skillOf(relative), command: record.url });
         }
-        for (const [key, child] of Object.entries(record)) if (key !== "command" && key !== "url") walkHooks(child, trail.length === 0 ? [key] : trail);
+        for (const [key, child] of Object.entries(record)) if (key !== "command" && key !== "url") walkHooks(child, trail.length === 0 ? [key] : trail, depth + 1);
       }
     };
-    walkHooks(value, []);
+    walkHooks(value, [], 0);
   };
   const serversIn = (value: Record<string, unknown>, relative: string, kind: "mcpServers" | "lspServers", lineFor: (needle: string) => number | null) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
@@ -462,31 +575,40 @@ function scanPluginParts(out: Collector, root: string, files: Walked[], skillOf:
     for (const [name, server] of Object.entries(value)) {
       if (!server || typeof server !== "object" || Array.isArray(server)) continue;
       const record = server as Record<string, unknown>;
-      if (typeof record.command === "string") {
+      if (typeof record.command === "string" && record.command.trim()) {
+        const args = Array.isArray(record.args) ? record.args.map(String) : [];
         const command = commandLine(record.command, record.args);
-        const runner = runnerIn([record.command, ...(Array.isArray(record.args) ? record.args.map(String) : [])]);
-        out.add({
+        // A command with no args may hold the whole line; a program path with spaces always comes with args or alone.
+        const launch = classifyLaunch(args.length === 0 && /\s/.test(record.command.trim()) ? words(record.command) : [record.command, ...args]);
+        const restricted = Boolean(launch.runner) || launch.unverified;
+        out.parts.add(kind);
+        if (restricted) out.switchOnBlocked.add(name);
+        sink.add({
           rule: "tool-server",
           severity: "warning",
           file: relative,
           line: lineFor(record.command),
-          message: runner
-            ? `The ${what} ${name} starts through the package runner ${runner}, which downloads code each time; Packdeck will not switch it on: ${command}`
-            : `The ${what} ${name} starts this program: ${command}`,
+          message: launch.runner
+            ? `The ${what} ${name} starts through the package runner ${launch.runner}, which downloads code each time; Packdeck will not switch it on: ${command}`
+            : launch.unverified
+              ? `The ${what} ${name} starts through a shell or script Packdeck cannot read, so it cannot rule out a package runner and will not switch it on: ${command}`
+              : `The ${what} ${name} starts this program: ${command}`,
           skill: skillOf(relative),
           command,
           server: name,
-          ...(runner ? { blocksSwitchOn: true } : {}),
+          ...(restricted ? { blocksSwitchOn: true } : {}),
+          ...(launch.unverified ? { unverified: true } : {}),
         });
       } else if (typeof record.url === "string" || typeof record.serverUrl === "string" || typeof record.httpUrl === "string") {
         const url = String(record.url ?? record.serverUrl ?? record.httpUrl);
-        out.add({ rule: "tool-server", severity: "warning", file: relative, line: lineFor(url), message: `The ${what} ${name} connects to ${url}`, skill: skillOf(relative), command: url, server: name });
+        out.parts.add(kind);
+        sink.add({ rule: "tool-server", severity: "warning", file: relative, line: lineFor(url), message: `The ${what} ${name} connects to ${url}`, skill: skillOf(relative), command: url, server: name });
       }
     }
   };
-  for (const file of files) {
-    if (!file.link && PART_FILES.has(path.posix.basename(file.relative))) visit(file.relative, "any");
-  }
+  const under = scope?.under ? posix(scope.under).replace(/\/+$/, "") : "";
+  const entries = [...texts.keys()].filter((file) => PART_FILES.has(path.posix.basename(file)) && (!under || file === under || file.startsWith(under + "/")));
+  for (const file of [...new Set([...entries, ...(scope?.also ?? []).map(posix)])].sort()) visit(file, "any");
 }
 
 export function clashFindings(choices: { code: string; name: string }[], library: { name: string; packId: string }[]): Finding[] {
@@ -507,24 +629,15 @@ export function clashFindings(choices: { code: string; name: string }[], library
   return findings;
 }
 
-// A blocker stops saving only when it belongs to a chosen skill, or to the whole draft.
-export function blocking(finding: Finding, selection: string[] | null, allSkills: string[], wholeDraft: boolean): boolean {
+// A blocker stops saving when Save keeps its file, when it belongs to a chosen skill, or when two chosen skills clash.
+// A reference into a nested skill stops saving only while that nested skill is left out.
+export function blocking(finding: Finding, selection: string[] | null, allSkills: string[], kept: ReadonlySet<string>): boolean {
   if (finding.severity !== "blocker") return false;
   const chosen = selection ?? allSkills;
   if (finding.clash) return finding.clash.filter((code) => chosen.includes(code)).length >= 2;
-  if (finding.skill) return chosen.includes(finding.skill);
-  return wholeDraft;
-}
-
-export function summarize(findings: Finding[], selection: string[] | null, allSkills: string[], wholeDraft: boolean): { blockers: number; warnings: number; blocked: boolean; switchOnBlocked: string[] } {
-  const chosen = selection ?? allSkills;
-  const blockers = findings.filter((finding) => blocking(finding, selection, allSkills, wholeDraft)).length;
-  return {
-    blockers,
-    warnings: findings.filter((finding) => finding.severity === "warning" && (!finding.skill || chosen.includes(finding.skill))).length,
-    blocked: blockers > 0,
-    switchOnBlocked: [...new Set(findings.filter((finding) => finding.blocksSwitchOn && finding.server).map((finding) => finding.server!))],
-  };
+  if (finding.file !== null && kept.has(finding.file)) return true;
+  if (finding.skill) return chosen.includes(finding.skill) && !(finding.needs && chosen.includes(finding.needs));
+  return false;
 }
 
 export function describeBlockers(report: CheckReport): string {
@@ -536,11 +649,12 @@ export function describeBlockers(report: CheckReport): string {
 }
 
 export interface ReportInput {
-  scan: { findings: Finding[]; truncated: number };
+  scan: ScanResult;
   extra: Finding[];
   selection: string[] | null;
   allSkills: string[];
-  wholeDraft: boolean;
+  // Files Save keeps whatever the selection: a blocker in one of them always stops saving.
+  kept: ReadonlySet<string>;
   compatibility: Compatibility;
   prompts: Record<string, number>;
   // AI findings already on the draft are carried over untouched; built-in findings are always recomputed.
@@ -548,7 +662,9 @@ export interface ReportInput {
 }
 
 export function buildReport(input: ReportInput): CheckReport {
-  const findings = [...input.scan.findings, ...input.extra].map((finding) => ({ ...finding, blocking: blocking(finding, input.selection, input.allSkills, input.wholeDraft) }));
+  const chosen = input.selection ?? input.allSkills;
+  const findings = [...input.scan.findings, ...input.extra].map((finding) => ({ ...finding, blocking: blocking(finding, input.selection, input.allSkills, input.kept) }));
+  const blockers = findings.filter((finding) => finding.blocking).length;
   return {
     version: CHECKS_VERSION,
     findings,
@@ -557,16 +673,21 @@ export function buildReport(input: ReportInput): CheckReport {
     aiCompatibility: input.previous?.aiCompatibility ?? [],
     compatibility: input.compatibility,
     prompts: input.prompts,
-    ...summarize(findings, input.selection, input.allSkills, input.wholeDraft),
+    blockers,
+    warnings: findings.filter((finding) => finding.severity === "warning" && (!finding.skill || chosen.includes(finding.skill))).length,
+    blocked: blockers > 0,
+    switchOnBlocked: input.scan.switchOnBlocked,
   };
 }
 
 export const AI_FINDINGS_LIMIT = 1000;
 
 // AI review only ever adds advisory findings: it cannot touch, remove or downgrade built-in ones, and never changes blocked.
+// Every caller's reply passes the same byte cap here, whether it arrives as text, bytes or a parsed object.
 export function attachReview(report: CheckReport, review: "security" | "compatibility", reply: unknown): CheckReport {
   const prompt = getPrompt(review === "security" ? "security-review" : "compatibility-review");
-  const parsed = review === "security" ? { ...parseSecurityReply(reply, prompt.version), agents: null } : parseCompatibilityReply(reply, prompt.version);
+  const value = reviewReply(reply);
+  const parsed = review === "security" ? { ...parseSecurityReply(value, prompt.version), agents: null } : parseCompatibilityReply(value, prompt.version);
   const aiFindings = [...report.aiFindings, ...parsed.findings];
   if (aiFindings.length > AI_FINDINGS_LIMIT) throw new PackdeckError(`a draft keeps at most ${AI_FINDINGS_LIMIT} AI findings; stage it again`);
   return { ...report, aiFindings, aiCompatibility: parsed.agents ?? report.aiCompatibility };
