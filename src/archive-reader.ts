@@ -55,17 +55,29 @@ function crc32(data: Buffer, previous = 0): number {
 // The entry and byte totals one staged source may write, shared by every archive and file it
 // reads; folder records count as entries too. deadline is the time, in Date.now() milliseconds,
 // by which the whole staging must finish, and signal is the stage's cancel or deadline signal.
-// Work that runs without yielding to the timer checks both between files and between chunks.
+// cancelFile is the marker a cancel from another process writes: the stage's file watcher cannot
+// see it while work runs without yielding, so that work looks for the file itself.
+// Work that runs without yielding to the timer checks all three between files and between chunks.
 export interface SourceTotals {
   files: number;
   bytes: number;
   deadline?: number;
   signal?: AbortSignal;
+  cancelFile?: string;
+  cancelCheckedAt?: number;
 }
+
+// Looking for the cancel marker is a file-system call, so it happens at most every 50 ms.
+const CANCEL_CHECK_MS = 50;
 
 export function inTime(totals: SourceTotals): void {
   if (totals.signal?.aborted) throw totals.signal.reason instanceof PackdeckError ? totals.signal.reason : new PackdeckError("import cancelled");
-  if (totals.deadline !== undefined && Date.now() > totals.deadline) throw new PackdeckError("import took too long");
+  const now = Date.now();
+  if (totals.deadline !== undefined && now > totals.deadline) throw new PackdeckError("import took too long");
+  if (totals.cancelFile !== undefined && now - (totals.cancelCheckedAt ?? 0) >= CANCEL_CHECK_MS) {
+    totals.cancelCheckedAt = now;
+    if (fs.existsSync(totals.cancelFile)) throw new PackdeckError("import cancelled");
+  }
 }
 
 const CHUNK_BYTES = 64 * 1024;
@@ -207,10 +219,11 @@ function octal(block: Buffer, start: number, length: number): number {
   return text ? parseInt(text, 8) : 0;
 }
 
-function paxRecords(data: Buffer): Record<string, string> {
+function paxRecords(data: Buffer, totals: SourceTotals): Record<string, string> {
   const records: Record<string, string> = {};
   let offset = 0;
   while (offset < data.length) {
+    inTime(totals);
     const space = data.indexOf(0x20, offset);
     if (space < 0) break;
     const length = Number(data.subarray(offset, space).toString("ascii"));
@@ -222,6 +235,10 @@ function paxRecords(data: Buffer): Record<string, string> {
   }
   return records;
 }
+
+// A pax or long-name header only describes the entry after it, so each is held to a size no real
+// path and its attributes need, and an entry may have at most one of each.
+const TAR_EXTENSION_MAX_BYTES = 64 * 1024;
 
 async function readTar(compressed: Buffer, totals: SourceTotals): Promise<Entry[]> {
   const budget = new Budget(compressed.length, totals);
@@ -237,7 +254,7 @@ async function readTar(compressed: Buffer, totals: SourceTotals): Promise<Entry[
   const entries: Entry[] = [];
   let offset = 0;
   let longName: string | null = null;
-  let pax: Record<string, string> = {};
+  let pax: Record<string, string> | null = null;
   while (offset + 512 <= bytes.length) {
     inTime(totals);
     const block = bytes.subarray(offset, offset + 512);
@@ -251,13 +268,17 @@ async function readTar(compressed: Buffer, totals: SourceTotals): Promise<Entry[
     if (dataStart + size > bytes.length) throw new PackdeckError("invalid tar archive");
     const data = bytes.subarray(dataStart, dataStart + size);
     offset = dataStart + Math.ceil(size / 512) * 512;
-    if (type === "x") { pax = paxRecords(data); continue; }
+    if (type === "x" || type === "L") {
+      if (size > TAR_EXTENSION_MAX_BYTES || (type === "x" ? pax !== null : longName !== null)) throw new PackdeckError("archive has an oversized or repeated tar extension header");
+      if (type === "x") pax = paxRecords(data, totals);
+      else longName = data.toString("utf8").replace(/\0+$/, "");
+      continue;
+    }
     if (type === "g") continue;
-    if (type === "L") { longName = data.toString("utf8").replace(/\0+$/, ""); continue; }
     const prefix = block.subarray(257, 263).toString("ascii").startsWith("ustar") ? field(block, 345, 155) : "";
-    const name = pax.path ?? longName ?? (prefix ? `${prefix}/${field(block, 0, 100)}` : field(block, 0, 100));
+    const name = pax?.path ?? longName ?? (prefix ? `${prefix}/${field(block, 0, 100)}` : field(block, 0, 100));
     longName = null;
-    pax = {};
+    pax = null;
     if (type === "1" || type === "2" || type === "K") throw new PackdeckError(`archive links are refused: ${name}`);
     if (type === "5") {
       countFile(totals, 0);
@@ -296,6 +317,9 @@ export async function extractArchive(bytes: Buffer, target: string, totals: Sour
   // so each folded name may have one spelling, one kind, and at most one explicit entry. The check
   // runs on whole names, before any top folder is dropped, so the top folder is checked too. It
   // walks a tree of folded segments, so its work grows with the names' length, not its square.
+  // Every folder counts once toward the entry limit, so the tree and the folders written stay
+  // within it: a folder no record names counts when first seen as a parent, and a folder whose
+  // own record, already counted when read, comes after its contents gives that count back.
   interface Seen { spelling: string; directory: boolean; explicit: boolean; children: Map<string, Seen> }
   const seen = new Map<string, Seen>();
   for (const { segments, ...entry } of parsed) {
@@ -310,6 +334,8 @@ export async function extractArchive(bytes: Buffer, target: string, totals: Sour
       if (earlier && (earlier.spelling !== spelling || earlier.directory !== directory || !directory || (explicit && earlier.explicit))) {
         throw new PackdeckError(`archive has duplicate or case-colliding names: ${entry.name}`);
       }
+      if (!earlier && !explicit) countFile(totals, 0);
+      else if (earlier && explicit && !earlier.explicit) totals.files--;
       const node = earlier ?? { spelling, directory, explicit, children: new Map() };
       node.explicit ||= explicit;
       level.set(key, node);

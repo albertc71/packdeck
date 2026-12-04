@@ -221,6 +221,11 @@ test("refuses archives with unsafe paths, links, devices, colliding names or ext
     // Folder records are entries too, and count toward the 10,000 limit with files.
     ["folder records", tarGz([{ name: "SKILL.md", data: tddSkill }, ...Array.from({ length: 10000 }, (_, index) => ({ name: `f${index}/`, type: "5" }))]), /10,000-file or 100 MB limit/],
     ["long path", zipWithMode(`${"a/".repeat(600)}SKILL.md`, tddSkill, 0o100644), /longer than 1024 characters/],
+    // Folders only named as parents count too: 5,001 files in 5,000 folders are 10,001 entries.
+    ["parent folders", tarGz([{ name: "SKILL.md", data: tddSkill }, ...Array.from({ length: 5000 }, (_, index) => ({ name: `f${index}/notes.md` }))]), /10,000-file or 100 MB limit/],
+    // A pax header larger than any path and its attributes need, and two pax headers for one entry.
+    ["oversized pax header", tarGz([{ name: "pax", type: "x", data: Buffer.alloc(70 * 1024, 0x41) }, { name: "SKILL.md", data: tddSkill }]), /oversized or repeated tar extension header/],
+    ["repeated pax header", tarGz([{ name: "pax", type: "x", data: Buffer.from("17 path=SKILL.md\n") }, { name: "pax", type: "x", data: Buffer.from("17 path=SKILL.md\n") }, { name: "x", data: tddSkill }]), /oversized or repeated tar extension header/],
   ];
   for (const [name, bytes, reason] of cases) {
     const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
@@ -309,6 +314,13 @@ test("stages a well-known skills index and checks each declared digest", async (
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://away.example.com", undefined, { network: moved.network }), /is not the site/);
   assert.equal(moved.requests.some((request) => request.url.startsWith("https://elsewhere.example.net/")), false);
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://escape.example.com", undefined, { network }), /unsafe archive path/);
+  // The folders a file list creates count toward the 10,000 entries: 5,001 files in 5,000 folders.
+  const spread = ["SKILL.md", ...Array.from({ length: 5000 }, (_, index) => `d${index}/notes.md`)];
+  const folders = stubNetwork({
+    "https://folders.example.com/.well-known/agent-skills/index.json": { body: JSON.stringify({ skills: [{ name: "tdd", files: spread }] }) },
+    ...Object.fromEntries(spread.map((file) => [`https://folders.example.com/.well-known/agent-skills/tdd/${file}`, { body: file === "SKILL.md" ? tddSkill : "notes" }])),
+  });
+  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://folders.example.com", undefined, { network: folders.network }), /10,000-file or 100 MB limit/);
 });
 
 test("lists marketplace entries, stages one entry as its own draft and refuses npm and command entries", async (t) => {
@@ -582,6 +594,10 @@ test("reads marketplace files through browser and raw links at both paths, bindi
   const pinned = await stageLocalGithub(env, repo, raw(".claude-plugin/marketplace.json"), { network, entry: "pinned" });
   assert.ok("choices" in pinned);
   assert.equal(pinned.version, later);
+  // Raw links may carry the full ref name; the entry is still chosen from that ref's commit.
+  const qualified = await stageLocalGithub(env, repo, `https://raw.githubusercontent.com/example/skills/refs/heads/${branch}/.claude-plugin/marketplace.json`, { network, entry: "pinned" });
+  assert.ok("choices" in qualified);
+  assert.equal(qualified.version, later);
   const shorthand = await stageLocalGithub(env, repo, `example/skills@${head}`);
   assert.ok("choices" in shorthand);
   assert.equal(shorthand.version, head);
@@ -633,6 +649,42 @@ test("decompressing one large file stops at the two-minute limit part way throug
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.zip", undefined, { network }), /took too long/);
   assert.ok(chunks > 0 && chunks < content.length / (64 * 1024) / 4, `${chunks} chunks`);
   assert.equal(writes.mock.calls.filter((call) => String(call.arguments[0]).includes(`${path.sep}files${path.sep}`)).length, 0);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+});
+
+test("a cancel from another process stops archive writing that never yields, and removes its scratch", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const files = 4000;
+  const bytes = tarGz([{ name: "SKILL.md", data: tddSkill }, ...Array.from({ length: files - 1 }, (_, index) => ({ name: `notes/${index}.md`, data: Buffer.from(String(index)) }))]);
+  const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
+  let id = "";
+  let written = 0;
+  const write = fs.writeFileSync;
+  // The cancel arrives while the archive's files are written one after another without a pause,
+  // when the stage's file watcher cannot run.
+  t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (String(file).includes(`${path.sep}files${path.sep}`) && ++written === 10) cancelImport(env.PACKDECK_HOME, id);
+    return (write as (...args: unknown[]) => void)(file, ...rest);
+  });
+  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }), /import cancelled/);
+  assert.ok(written < files / 2, `${written} of ${files} files written`);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+});
+
+test("Git is stopped once it reports a pack with more objects than a source within the limits holds", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // 10,010 files with different contents are as many objects, beyond the 10,003 that 10,000
+  // entries, the commit, its top folder and a tag make.
+  const repo = localGithubFixture(dir, (folder) => {
+    fs.mkdirSync(path.join(folder, "many"));
+    for (let index = 0; index < 10010; index++) fs.writeFileSync(path.join(folder, "many", `${index}.md`), String(index));
+  });
+  await assert.rejects(stageLocalGithub(env, repo), /Git is sending \d+ objects, more than a source within the 10,000-file limit holds/);
+  const commands = fs.readFileSync(path.join(dir, "git-trace.json"), "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((event) => event.event === "cmd_name").map((event) => event.name);
+  assert.ok(commands.includes("fetch"));
+  assert.equal(commands.includes("ls-tree"), false);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });
 
