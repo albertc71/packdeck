@@ -102,6 +102,31 @@ test("a Codex removal that may still be running keeps restore's rollback away fr
   assert.equal(fs.readFileSync(claude, "utf8"), claudeBefore, "Claude Code's settings were rolled back");
 });
 
+// An install Packdeck could not confirm stopped may already have put the plugin in Codex's cache. It is still
+// Packdeck's own: restore removes it, and switching the profile on again does not call it someone else's install.
+test("a Codex install that may still be running stays Packdeck's to restore", (t) => {
+  let unconfirmed = true;
+  const context = withEngine(t, (args) => {
+    if (args[1] !== "add" || !unconfirmed) return undefined;
+    unconfirmed = false;
+    const version = path.join(context.homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
+    fs.mkdirSync(version, { recursive: true });
+    fs.copyFileSync(path.join(fixtures, "matt", "plugin.json"), path.join(version, "plugin.json"));
+    throw new CommandStillRunning("codex", context.homes.codex);
+  });
+  const { commands, engine } = context;
+  const pack = engine.add(path.join(fixtures, "matt"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", pack.id, "tdd");
+  assert.throws(() => engine.on("Daily mix"), CommandStillRunning);
+
+  commands.length = 0;
+  engine.on("Daily mix");
+  assert.deepEqual(commands.splice(0), [["plugin", "add", "pd-daily-mix@packdeck"]]);
+  engine.restore();
+  assert.deepEqual(commands, [["plugin", "remove", "pd-daily-mix@packdeck"]]);
+});
+
 test("Codex restore skips uninstall when the recorded plugin version was removed elsewhere", (t) => {
   const { homes, config, baseline, commands, engine } = withEngine(t);
   const pack = engine.add(path.join(fixtures, "matt"));
