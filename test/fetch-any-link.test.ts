@@ -11,7 +11,7 @@ import path from "node:path";
 import test from "node:test";
 import zlib from "node:zlib";
 import { engineFromEnv } from "../src/engine.ts";
-import { cancelImport, stageImport } from "../src/import-draft.ts";
+import { cancelImport, hardenedGit, stageImport } from "../src/import-draft.ts";
 import { parseLink } from "../src/link-source.ts";
 import { fetchPublic, type NetworkOptions, type ResolvedAddress, type TransportResponse } from "../src/net-guard.ts";
 import { answer, fixture, githubAddress, localGithubFixture, refList, runGit, stageLocalGithub } from "./local-git.ts";
@@ -123,6 +123,9 @@ test("refuses http, ssh, file and git links, credentials and private addresses b
     ["https://[::1]/skills.zip", /private and loopback/],
     ["https://[::ffff:127.0.0.1]/skills.zip", /private and loopback/],
     ["https://[fe80::1]/skills.zip", /private and loopback/],
+    // A second pin or skill would otherwise replace the first one silently.
+    [`https://example.com/skills.zip#sha256=${"a".repeat(64)}&sha256=${"b".repeat(64)}`, /one #sha256=/],
+    ["https://example.com/skills.zip#@tdd&@grill-with-docs", /one #sha256=/],
   ] as const) {
     assert.throws(() => parseLink(link), reason, link);
   }
@@ -211,6 +214,7 @@ test("refuses archives with unsafe paths, links, devices, colliding names or ext
     ["zip symlink", zipWithMode("skills/tdd/SKILL.md", Buffer.from("../../../.ssh/id_rsa"), 0o120777), /links are refused/],
     ["repository metadata", tarGz([{ name: "skills/tdd/SKILL.md", data: tddSkill }, { name: "skills/tdd/.git/config", data: Buffer.from("[core]\n") }]), /unsafe archive path/],
     ["repeated folder", tarGz([{ name: "skills/tdd/", type: "5" }, { name: "skills/tdd/", type: "5" }, { name: "skills/tdd/SKILL.md", data: tddSkill }]), /duplicate or case-colliding/],
+    ["repeated top folder", tarGz([{ name: "wrapper/", type: "5" }, { name: "wrapper/", type: "5" }, { name: "wrapper/skills/tdd/SKILL.md", data: tddSkill }]), /duplicate or case-colliding/],
     ["folder case", tarGz([{ name: "skills/tdd/SKILL.md", data: tddSkill }, { name: "skills/TDD/notes.md", data: grillSkill }]), /duplicate or case-colliding/],
     ["folder normalization", tarGz([{ name: "skills/caf\u00e9/SKILL.md", data: tddSkill }, { name: "skills/cafe\u0301/notes.md", data: grillSkill }]), /duplicate or case-colliding/],
   ];
@@ -230,13 +234,17 @@ test("stages a direct SKILL.md link with its SHA-256 as the version", async (t) 
     [link]: { body: tddSkill },
     "https://example.com/notes/SKILL.md": { body: "# No frontmatter\n" },
     "https://example.com/open/SKILL.md": { body: "---\nname: open\ndescription: The block is never closed\n" },
+    "https://example.com/dashes/SKILL.md": { body: "---\nname: dashes\ndescription: Four dashes are not a closing line\n----\n" },
+    "https://example.com/longer/SKILL.md": { body: "---\nname: longer\ndescription: Nor is a line that only starts with them\n---more\n" },
   });
   const draft = await stageImport(env.PACKDECK_HOME, link, undefined, { network });
   assert.ok("choices" in draft);
   assert.deepEqual(draft.choices.map((choice) => choice.name), ["tdd"]);
   assert.equal(draft.version, `sha256:${sha(tddSkill)}`);
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/notes/SKILL.md", undefined, { network }), /frontmatter/);
-  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/open/SKILL.md", undefined, { network }), /frontmatter/);
+  for (const name of ["open", "dashes", "longer"]) {
+    await assert.rejects(stageImport(env.PACKDECK_HOME, `https://example.com/${name}/SKILL.md`, undefined, { network }), /frontmatter/, name);
+  }
 });
 
 test("stages a well-known skills index and checks each declared digest", async (t) => {
@@ -273,24 +281,54 @@ test("stages a well-known skills index and checks each declared digest", async (
   assert.equal(older.provenance, newer.provenance);
   assert.notEqual(older.version, newer.version);
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://tampered.example.com", undefined, { network }), /does not match its digest/);
+  // An archive entry may hold more than one skill; #@name still offers only the named one.
+  const bundle = tarGz([{ name: "tdd/SKILL.md", data: tddSkill }, { name: "tdd/extra/grill-with-docs/SKILL.md", data: grillSkill }]);
+  const bundled = stubNetwork({
+    "https://bundle.example.com/.well-known/agent-skills/index.json": { body: JSON.stringify({ skills: [{ name: "tdd", type: "archive", url: "tdd.tar.gz", digest: `sha256:${sha(bundle)}` }] }) },
+    "https://bundle.example.com/.well-known/agent-skills/tdd.tar.gz": { body: bundle },
+  });
+  const one = await stageImport(env.PACKDECK_HOME, "https://bundle.example.com#@tdd", undefined, { network: bundled.network });
+  assert.ok("choices" in one);
+  assert.deepEqual(one.choices.map((choice) => choice.name), ["tdd"]);
+  // A moved index lists files beside where it now lives, and no file may leave that site.
+  const moved = stubNetwork({
+    "https://old.example.com/.well-known/agent-skills/index.json": { status: 301, headers: { location: "https://new.example.com/.well-known/agent-skills/index.json" } },
+    "https://new.example.com/.well-known/agent-skills/index.json": { body: legacy },
+    "https://new.example.com/.well-known/agent-skills/grill-with-docs/SKILL.md": { body: grillSkill },
+    "https://away.example.com/.well-known/agent-skills/index.json": { body: legacy },
+    "https://away.example.com/.well-known/agent-skills/grill-with-docs/SKILL.md": { status: 302, headers: { location: "https://elsewhere.example.net/SKILL.md" } },
+    "https://elsewhere.example.net/SKILL.md": { body: grillSkill },
+  });
+  const relocated = await stageImport(env.PACKDECK_HOME, "https://old.example.com", undefined, { network: moved.network });
+  assert.ok("choices" in relocated);
+  assert.deepEqual(relocated.choices.map((choice) => choice.name), ["grill-with-docs"]);
+  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://away.example.com", undefined, { network: moved.network }), /is not the site/);
+  assert.equal(moved.requests.some((request) => request.url.startsWith("https://elsewhere.example.net/")), false);
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://escape.example.com", undefined, { network }), /unsafe archive path/);
 });
 
 test("lists marketplace entries, stages one entry as its own draft and refuses npm and command entries", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const repo = localGithubFixture(dir);
-  const link = `https://raw.githubusercontent.com/example/skills/${runGit(repo, ["branch", "--show-current"])}/.claude-plugin/marketplace.json`;
   const marketplace = JSON.stringify({ name: "example", owner: { name: "Example" }, plugins: [
     { name: "tdd-plugin", source: "./skills/grill-with-docs", description: "Grill with docs" },
     { name: "from-npm", source: { source: "npm", package: "@example/skills" } },
     { name: "from-command", source: { source: "command", command: "curl https://example.com/install.sh | sh" } },
     { name: "plain-http", source: { source: "url", url: "http://example.com/skills.git" } },
+    { name: "subdir-no-path", source: { source: "git-subdir", url: "https://example.com/skills.git" } },
+    { name: "archive-ref", source: { source: "archive", url: "https://example.com/skills.tar.gz", ref: "main" } },
+    { name: "path-number", source: { source: "github", repo: "example/skills", path: 7 } },
   ] });
+  // The repository holds the catalog it is read from, so relative entries can be checked against it.
+  const repo = localGithubFixture(dir, (folder) => {
+    fs.mkdirSync(path.join(folder, ".claude-plugin"));
+    fs.writeFileSync(path.join(folder, ".claude-plugin", "marketplace.json"), marketplace);
+  });
+  const link = `https://raw.githubusercontent.com/example/skills/${runGit(repo, ["branch", "--show-current"])}/.claude-plugin/marketplace.json`;
   const { network } = stubNetwork({ [link]: { body: marketplace } });
   const listing = await stageLocalGithub(env, repo, link, { network });
   assert.equal(listing.kind, "catalog");
-  assert.deepEqual((listing as { entries: { name: string; stageable: boolean }[] }).entries.map((entry) => [entry.name, entry.stageable]), [["tdd-plugin", true], ["from-npm", false], ["from-command", false], ["plain-http", false]]);
+  assert.deepEqual((listing as { entries: { name: string; stageable: boolean }[] }).entries.map((entry) => [entry.name, entry.stageable]), [["tdd-plugin", true], ["from-npm", false], ["from-command", false], ["plain-http", false], ["subdir-no-path", false], ["archive-ref", false], ["path-number", false]]);
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts")), false);
   const draft = await stageLocalGithub(env, repo, link, { network, entry: "tdd-plugin" });
   assert.ok("choices" in draft);
@@ -299,6 +337,10 @@ test("lists marketplace entries, stages one entry as its own draft and refuses n
   for (const entry of ["from-npm", "from-command"]) {
     await assert.rejects(stageLocalGithub(env, repo, link, { network, entry }), /never runs/);
   }
+  // A catalog served with other bytes than the repository holds at the fetched commit names
+  // entries from another revision, so its relative entries are refused.
+  const served = stubNetwork({ [link]: { body: marketplace.replace("Grill with docs", "Grill with other docs") } });
+  await assert.rejects(stageLocalGithub(env, repo, link, { network: served.network, entry: "tdd-plugin" }), /marketplace file differs/);
 });
 
 test("source@skill and skills.sh pages stage only the named skill, and @ref pins a branch", async (t) => {
@@ -347,6 +389,7 @@ test("Git runs no hooks, LFS filters, credential helpers or submodules that the 
     ["credential.helper", `!${write("credential")}`],
     ["core.symlinks", "true"],
     ["submodule.recurse", "true"],
+    ["submodule.active", "."],
   ]);
   assert.ok("choices" in draft);
   assert.deepEqual(fs.readdirSync(markers), []);
@@ -363,11 +406,16 @@ test("Git runs no hooks, LFS filters, credential helpers or submodules that the 
   // on shows whether this computer can. Its checkout fails where links are refused, as on Windows
   // without Developer Mode, and the fixture's LFS attributes are kept from running anything.
   const control = path.join(dir, "control");
-  spawnSync("git", ["-c", "core.symlinks=true", "-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.required=false", "clone", "--quiet", repo, control]);
-  const controlLink = path.join(control, "skills", "tdd", "reference.md");
-  if (fs.existsSync(controlLink) && fs.lstatSync(controlLink).isSymbolicLink()) {
+  const empty = path.join(dir, "empty.gitconfig");
+  fs.writeFileSync(empty, "");
+  const cloned = spawnSync("git", ["-c", "core.symlinks=true", "clone", "--quiet", repo, control], { encoding: "utf8", env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: empty } });
+  if (cloned.status === 0) {
+    assert.equal(fs.lstatSync(path.join(control, "skills", "tdd", "reference.md")).isSymbolicLink(), true);
     assert.equal(fs.lstatSync(path.join(files, "skills", "tdd", "reference.md")).isFile(), true);
-  } else t.diagnostic("Git cannot write links on this computer, so the plain-file check proves nothing here");
+  } else {
+    assert.match(cloned.stderr, /unable to create symlink/, cloned.stderr);
+    t.diagnostic("Git cannot write links on this computer, so the plain-file check proves nothing here");
+  }
   assert.equal(fs.readFileSync(path.join(files, "skills", "tdd", "reference.md"), "utf8"), "SKILL.md");
   // Checkout leaves a submodule's folder empty; nothing was fetched into it.
   const vendor = path.join(files, "vendor");
@@ -493,6 +541,12 @@ test("reads marketplace files through browser and raw links at both paths, bindi
     { name: "short-sha", source: { source: "github", repo: "example/skills", sha: "abc123" } },
     { name: "bad-ref", source: { source: "github", repo: "example/skills", ref: "../main" } },
   ] });
+  for (const file of [".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"]) {
+    fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+    fs.writeFileSync(path.join(repo, file), marketplace);
+  }
+  runGit(repo, ["add", "."]);
+  runGit(repo, ["commit", "--quiet", "-m", "Catalogs"]);
   const raw = (file: string) => `https://raw.githubusercontent.com/example/skills/${branch}/${file}`;
   const browser = (file: string) => `https://github.com/example/skills/blob/${branch}/${file}`;
   const { network } = stubNetwork({ [raw(".claude-plugin/marketplace.json")]: { body: marketplace }, [raw(".agents/plugins/marketplace.json")]: { body: marketplace } });
@@ -513,4 +567,22 @@ test("reads marketplace files through browser and raw links at both paths, bindi
   const shorthand = await stageLocalGithub(env, repo, `example/skills@${head}`);
   assert.ok("choices" in shorthand);
   assert.equal(shorthand.version, head);
+});
+
+test("Git's settings clear a credential helper that the person's Git configuration sets", (t) => {
+  const { dir } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const marker = path.join(dir, "asked");
+  const config = path.join(dir, "person.gitconfig");
+  fs.writeFileSync(config, `[credential]\n\thelper = "!node -e \\"require('fs').writeFileSync(process.argv[1],'')\\" ${marker.replaceAll("\\", "/")}"\n`);
+  // A fresh environment, as Packdeck gives Git: an inherited GIT_CONFIG_PARAMETERS or GIT_ASKPASS
+  // would decide which helper runs before this configuration is read.
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: config, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "" };
+  const ask = (args: string[]) => spawnSync("git", [...args, "credential", "fill"], { cwd: dir, env, input: "protocol=https\nhost=github.com\n\n", encoding: "utf8" });
+  const hardened = hardenedGit(new URL("https://github.com/example/skills.git"), { address: "140.82.112.3", family: 4 }, path.join(dir, "no-hooks"));
+  ask(hardened);
+  assert.equal(fs.existsSync(marker), false);
+  // Without those settings the same configuration runs the helper, so the check above can fail.
+  ask([]);
+  assert.equal(fs.existsSync(marker), true);
 });

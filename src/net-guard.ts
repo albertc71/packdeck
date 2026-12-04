@@ -153,12 +153,14 @@ export function stopReason(signal: AbortSignal): PackdeckError {
   return signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError("download took too long");
 }
 
-export async function fetchPublic(link: string | URL, network: NetworkOptions = {}, options: { maxBytes?: number; signal?: AbortSignal } = {}): Promise<FetchedFile> {
+// sameOrigin keeps every hop, the first link and each redirect, on that one site.
+export async function fetchPublic(link: string | URL, network: NetworkOptions = {}, options: { maxBytes?: number; signal?: AbortSignal; sameOrigin?: string } = {}): Promise<FetchedFile> {
   const maxBytes = options.maxBytes ?? FETCH_LIMIT_BYTES;
   const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   let url = checkLink(link);
   for (let hop = 0; ; hop++) {
+    if (options.sameOrigin !== undefined && url.origin !== options.sameOrigin) throw new PackdeckError(`${url.host} is not the site the download must stay on`);
     const address = await resolvePublic(url, network, signal);
     if (signal.aborted) throw stopReason(signal);
     let response: TransportResponse;

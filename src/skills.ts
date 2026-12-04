@@ -70,10 +70,11 @@ export function fingerprint(roots: string[]): { hash: string; files: number } {
 }
 
 // The text between a SKILL.md's opening and closing --- lines, or null when either is missing.
+// The closing line holds three dashes and nothing else but trailing spaces.
 export function frontmatterBlock(text: string): string | null {
   if (!text.startsWith("---\n") && !text.startsWith("---\r\n")) return null;
-  const end = text.indexOf("\n---", 3);
-  return end < 0 ? null : text.slice(0, end);
+  const close = /\n---[ \t]*(?:\r?\n|\r?$)/.exec(text.slice(3));
+  return close ? text.slice(0, close.index + 3) : null;
 }
 
 export function frontmatter(text: string, key: string): string | null {

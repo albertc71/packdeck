@@ -12,7 +12,9 @@ export type LinkSource =
 
 // refpath is a link's "<ref>/<path>" tail, split once the remote's refs are known; fileDepth drops
 // that many trailing segments from the path it names (a marketplace file's own folder) before
-// subpath is joined on. sha pins the exact commit and is checked after the fetch.
+// subpath is joined on. sha pins the exact commit and is checked after the fetch. catalog is the
+// SHA-256 of the marketplace file that named this entry, which must match that file at the commit
+// fetched, so the entry comes from the same revision as the catalog.
 export interface GitSource {
   kind: "git";
   remote: string;
@@ -26,6 +28,7 @@ export interface GitSource {
   sha?: string;
   subpath?: string;
   skill?: string;
+  catalog?: string;
 }
 
 const segment = /^[A-Za-z0-9_.-]+$/;
@@ -72,9 +75,9 @@ export function parseLink(input: string): LinkSource {
     let skill: string | undefined;
     for (const piece of fragment ? fragment.split("&") : []) {
       const pin = /^sha256[=:]([0-9a-fA-F]{64})$/.exec(piece);
-      if (pin) sha256 = pin[1].toLowerCase();
-      else if (/^@[A-Za-z0-9_.:-]+$/.test(piece)) skill = piece.slice(1);
-      else throw new PackdeckError("an archive link may end with #sha256=<64 hex characters>");
+      if (pin && sha256 === undefined) sha256 = pin[1].toLowerCase();
+      else if (!pin && /^@[A-Za-z0-9_.:-]+$/.test(piece) && skill === undefined) skill = piece.slice(1);
+      else throw new PackdeckError("an archive link may end with one #sha256=<64 hex characters> and one @<skill>, joined by &");
     }
     url.hash = "";
     return { kind: "archive", url, sha256, skill };
@@ -174,7 +177,7 @@ function marketplaceRoot(url: URL): { owner: string; repo: string; filePath: str
   return { owner, repo, filePath: rest.join("/"), fileDepth: dropped };
 }
 
-export function marketplaceEntries(url: URL, value: unknown): MarketplaceEntry[] {
+export function marketplaceEntries(url: URL, value: unknown, digest?: string): MarketplaceEntry[] {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new PackdeckError("invalid marketplace file");
   const data = value as { plugins?: unknown; metadata?: { pluginRoot?: unknown } };
   if (!Array.isArray(data.plugins) || data.plugins.length > 1000) throw new PackdeckError("invalid marketplace file");
@@ -201,7 +204,7 @@ export function marketplaceEntries(url: URL, value: unknown): MarketplaceEntry[]
         try { safeSegments(cleaned); } catch { return refuse(relative, "entry path leaves the marketplace"); }
       }
       if (!root) return refuse(relative, "a relative entry needs a GitHub link to the marketplace file");
-      return { name, description, source: relative, stage: githubRepo(root.owner, root.repo, { refpath: root.filePath, fileDepth: root.fileDepth, ...(cleaned ? { subpath: cleaned } : {}) }), refused: null };
+      return { name, description, source: relative, stage: githubRepo(root.owner, root.repo, { refpath: root.filePath, fileDepth: root.fileDepth, ...(cleaned ? { subpath: cleaned } : {}), ...(digest ? { catalog: digest } : {}) }), refused: null };
     }
     if (!object || !type) return refuse(String(sourceValue ?? ""), "entry source is not recognised");
     if (type === "npm") return refuse("npm", "npm entries are refused; Packdeck never runs a package manager");
@@ -213,6 +216,9 @@ export function marketplaceEntries(url: URL, value: unknown): MarketplaceEntry[]
     const ref = object.ref as string | undefined;
     const pins = { ...(ref ? { ref } : {}), ...(sha ? { sha } : {}) };
     const label = sha ? `@${sha}` : ref ? `@${ref}` : "";
+    if (object.path !== undefined && typeof object.path !== "string") return refuse(type, "entry path is invalid");
+    if (type === "git-subdir" && (typeof object.path !== "string" || !object.path.replace(/^\.\/?/, ""))) return refuse(type, "a git-subdir entry must name its folder in path");
+    if (type === "archive" && (object.ref !== undefined || object.sha !== undefined || object.path !== undefined)) return refuse(type, "an archive entry takes no ref, sha or path");
     try {
       if (type === "github" && typeof object.repo === "string") {
         const [owner, repo, ...extra] = object.repo.split("/");
