@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import childProcess, { type ExecFileSyncOptions } from "node:child_process";
+import childProcess, { type SpawnSyncOptions } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -43,10 +43,10 @@ for (const mode of ["default", "native", "override"] as const) {
       return home;
     });
     const launches: Array<{ agent: string; action: string; env: NodeJS.ProcessEnv | undefined }> = [];
-    const launch = t.mock.method(childProcess, "execFileSync", (program: string, programArgs: string[], options: ExecFileSyncOptions) => {
+    const launch = t.mock.method(childProcess, "spawnSync", (program: string, programArgs: string[], options: SpawnSyncOptions) => {
       const [agent, ...args] = agentCommand(program, programArgs, options.env);
       launches.push({ agent, action: args[1], env: options.env });
-      return agent === "grok" && args[1] === "list" ? "[]" : "";
+      return { pid: 0, status: 0, signal: null, output: [], stdout: agent === "grok" && args[1] === "list" ? "[]" : "", stderr: "" };
     });
     syncBuiltinESMExports();
     t.after(() => {
