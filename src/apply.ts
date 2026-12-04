@@ -695,8 +695,24 @@ function jsonArray(text: string, keyPath: string[], key: string): string[] {
 }
 
 // Each Codex install Packdeck starts puts this file, holding a new mark, in the plugin it offers, and Codex copies it
-// into its cache. A cached copy holding the mark is the one that install made; a same-named plugin from elsewhere is not.
+// into its cache. The command runner removes it once the install has stopped, however it stopped. So while the
+// offered plugin no longer holds the mark, a cached copy that holds it was made during Packdeck's install; while the
+// offered plugin still holds it, as when Packdeck stopped before the install started, a copy may come from an install
+// made by hand from the same marketplace, and is not counted as Packdeck's.
 const installMark = "packdeck-install";
+
+function offeredMark(home: string, slug: string): string {
+  return path.join(home, "generated", "marketplace", "plugins", slug, installMark);
+}
+
+function stillOffered(file: string, mark: string): boolean {
+  try {
+    return fs.readFileSync(file, "utf8") === mark;
+  } catch (error) {
+    // A mark Packdeck cannot read may still be offered.
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
 
 function hasCodexInstall(home: string, slug: string, mark: string): boolean {
   const cache = path.join(home, "plugins", "cache", "packdeck", slug);
@@ -754,12 +770,13 @@ function registerCodex(
     // is seen: Codex reports success, or its cache holds the copy that carries this install's mark.
     const known = book.codexInstalls?.includes(id) ?? false;
     const mark = randomUUID();
-    if (!known) {
-      fs.writeFileSync(path.join(home, "generated", "marketplace", "plugins", slug, installMark), mark);
+    const held = known ? undefined : offeredMark(home, slug);
+    if (held) {
+      fs.writeFileSync(held, mark);
       book.codexPending = [...(book.codexPending ?? []).filter((item) => item.id !== id), { id, mark }];
       saveState(home, state);
     }
-    const result = runner.run("codex", args);
+    const result = runner.run("codex", args, held);
     commands.push({ command: ["codex", ...args].join(" "), ...result });
     if (!known) {
       book.codexPending = book.codexPending?.filter((item) => item.id !== id);
@@ -772,12 +789,14 @@ function registerCodex(
 
 // Settles installs a stopped or unconfirmed Packdeck left pending. Its caller has confirmed that no command an
 // earlier Packdeck started is still running, so the install has ended. Only a copy in Codex's cache that carries
-// the install's mark is Packdeck's to restore; a plugin without it, even one with the same name, is left alone.
+// the install's mark, made while the mark was offered, is Packdeck's to restore. Any other plugin, even one with
+// the same name, is left alone, and a later switch refuses it as installed outside this library.
 function settlePendingInstalls(home: string, codexHome: string, state: StateFile): void {
   const book = state.files[path.join(codexHome, "config.toml")];
   if (!book?.codexPending?.length) return;
   for (const { id, mark } of book.codexPending) {
-    if (hasCodexInstall(codexHome, id.split("@")[0], mark) && !book.codexInstalls?.includes(id)) {
+    const slug = id.split("@")[0];
+    if (!stillOffered(offeredMark(home, slug), mark) && hasCodexInstall(codexHome, slug, mark) && !book.codexInstalls?.includes(id)) {
       book.codexInstalls = [...(book.codexInstalls ?? []), id];
     }
   }

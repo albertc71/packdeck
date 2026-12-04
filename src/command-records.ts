@@ -6,23 +6,51 @@ import { PackdeckError } from "./store.ts";
 // Every agent command Packdeck starts has a folder here until Packdeck confirms that the command and every program
 // it started have stopped. A folder outlives a Packdeck that was stopped or could not confirm that, so a later
 // Packdeck can tell whether those programs may still write an agent's settings before it reads or changes them.
-// On macOS and Linux the folder holds the command's process group in "group"; on Windows, its job's name in "job"
-// and the launcher's "result". A folder is removed only once it holds nothing but those files and shows its command
-// stopped. Anything Packdeck cannot read or confirm keeps settings untouched, and is left as it is.
+// Packdeck writes "origin" first, before anything can start; a folder without it is not Packdeck's record, or is one
+// whose command never started, and is left alone. On macOS and Linux the folder holds the command's process group
+// in "group"; on Windows, its job's name in "job" and the launcher's "result". A folder is removed only once it holds
+// nothing but those files and shows its command stopped. Anything Packdeck cannot read or confirm keeps settings
+// untouched, and is left as it is.
 const recordName = /^command-[A-Za-z0-9]{6}(-claimed)?$/;
-const recordFiles = ["group", "job", "result"];
+// "origin" goes last, so a record interrupted while it is removed still shows it is Packdeck's.
+const recordFiles = ["group", "job", "result", "origin"];
 
 function recordsFolder(home: string): string {
   return path.join(home, "commands");
 }
 
+// The watcher in engine.ts checks the same words.
+export function recordOrigin(record: string): string {
+  return `Packdeck agent command record ${path.basename(record).replace(/-claimed$/, "")}`;
+}
+
 export function newCommandRecord(home: string): string {
   fs.mkdirSync(recordsFolder(home), { recursive: true });
-  return fs.mkdtempSync(path.join(recordsFolder(home), "command-"));
+  const record = fs.mkdtempSync(path.join(recordsFolder(home), "command-"));
+  try {
+    fs.writeFileSync(path.join(record, "origin"), recordOrigin(record), { flag: "wx" });
+  } catch (error) {
+    fs.rmSync(path.join(record, "origin"), { force: true });
+    fs.rmdirSync(record);
+    throw error;
+  }
+  return record;
+}
+
+function isPackdecks(record: string): boolean {
+  try {
+    return fs.readFileSync(path.join(record, "origin"), "utf8") === recordOrigin(record);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
 }
 
 // Checks the whole record before anything in it is changed, so a folder holding anything else is left alone.
 function assertRecordOnly(record: string): void {
+  if (!isPackdecks(record)) {
+    throw new PackdeckError(`${record} is not an agent command record Packdeck wrote, so Packdeck left it alone`);
+  }
   for (const entry of fs.readdirSync(record, { withFileTypes: true })) {
     if (!recordFiles.includes(entry.name) || !entry.isFile()) {
       throw new PackdeckError(`Packdeck found ${entry.name}, which it did not write, in its agent command record ${record}, so it stopped before reading or changing settings: the command may still be running`);
@@ -54,7 +82,7 @@ export function assertCommandsStopped(home: string): void {
     let record = path.join(folder, name);
     if (!recordName.test(name)) continue;
     try {
-      if (!fs.lstatSync(record).isDirectory()) continue;
+      if (!fs.lstatSync(record).isDirectory() || !isPackdecks(record)) continue;
       assertRecordOnly(record);
       if (process.platform === "win32") {
         if (jobRunning(record)) refuse(record);
@@ -87,8 +115,9 @@ function groupRunning(record: string): boolean {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
-  // An empty or partial group is still being published.
-  if (!/^[1-9][0-9]*$/.test(text)) return true;
+  // An empty or partial group is still being published. A number that cannot be a process group, 1 above all, which
+  // would reach every process Packdeck may signal, identifies no command, so the record is not confirmed.
+  if (!/^[1-9][0-9]{0,9}$/.test(text) || Number(text) < 2 || Number(text) > 2147483647) return true;
   try {
     process.kill(-Number(text), 0);
     return true;
