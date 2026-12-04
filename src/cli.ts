@@ -50,6 +50,11 @@ async function main(): Promise<void> {
     emit({ id: pack.id, author: pack.author, skills: pack.skills.map(brief) });
     return;
   }
+  if (command === "remove") {
+    engine.removePack(required(rest[0], "remove needs a pack"));
+    emit({ removed: rest[0] });
+    return;
+  }
   if (command === "list") {
     emit(engine.list().skills.map(brief));
     return;
@@ -70,6 +75,15 @@ async function main(): Promise<void> {
     const added = engine.addToProfile(name, pack, skill);
     emit(added.profile);
     if (added.report) printReport(added.report);
+    return;
+  }
+  if (command === "profile" && rest[0] === "remove") {
+    const name = required(rest[1], "profile remove needs a profile name");
+    const pack = flag(rest, "--pack");
+    if (!pack) throw new PackdeckError("profile remove needs --pack");
+    const removed = engine.removeFromProfile(name, pack, flag(rest, "--skill"));
+    emit(removed.profile);
+    if (removed.report) printReport(removed.report);
     return;
   }
   if (command === "on" || command === "off") {
@@ -122,7 +136,7 @@ async function main(): Promise<void> {
     emit({ restored: true });
     return;
   }
-  throw new PackdeckError("commands: add, stage import, stage folder, stage mix, inspect, request, validate, confirm, cancel, list, scan, profile create, profile add, on, off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage mix, inspect, request, validate, confirm, cancel, list, scan, profile create, profile add, profile remove, on, off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
 }
 
 function brief(skill: { name: string; author: string; packId: string }): { name: string; author: string; packId: string } {

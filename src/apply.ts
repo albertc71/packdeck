@@ -1,21 +1,26 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { insideRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { listSkillFiles } from "./skills.ts";
-import { PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, saveState } from "./store.ts";
-import { assignmentValue, editTomlStringArray, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlStringArrayItemStyle, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
-import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, Homes, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
+import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
+import { assignmentValue, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
+import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, Homes, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
 
-const EFFECTS = [
+export const EFFECTS = [
   "Claude Code: run /reload-plugins",
   "Codex: start a new session",
   "Antigravity: start a new conversation",
-  "Grok Build: reload plugins in the session",
+  "Grok Build: profile and skill switches are unavailable to protect existing settings",
 ];
 
+const writes = Symbol("agent settings writes");
+type SettingsWrite = { file: string; before: string | null; after: string | null };
+
 export interface ApplyOptions {
+  [writes]?: SettingsWrite[];
   homes: Homes;
   allowRoots: string[];
   beforeWrite?: (file: string) => void;
@@ -41,66 +46,194 @@ export function clashes(home: string, profiles = loadProfiles(home)): Clash[] {
 export function apply(
   home: string,
   options: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; previousSingleSkillSwitch?: boolean },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean },
 ): ApplyReport {
+  assertCommandsStopped(home);
   const profiles = pending?.profiles ?? loadProfiles(home);
   const switches = pending?.switches ?? loadSwitches(home);
   const packs = loadPacks(home);
   const state = loadState(home);
+  assertGrokSettingsProtected(options, [
+    path.join(options.homes.claude, "settings.json"),
+    path.join(options.homes.codex, "config.toml"),
+    path.join(options.homes.gemini, "config.json"),
+    path.join(options.homes.gemini, "skills.json"),
+  ]);
   const codex = path.join(options.homes.codex, "config.toml");
   if (options.registerWithCli && options.runner) {
-    const installed = state.files[codex]?.codexInstalls ?? [];
     for (const profile of profiles) {
       const slug = pluginSlug(profile.name);
       const id = `${slug}@packdeck`;
-      if (!installed.includes(id) && hasCodexVersion(options.homes.codex, slug)) {
-        throw new PackdeckError(`Codex plugin ${id} is already installed outside this Packdeck library`);
+      if (hasCodexVersion(options.homes.codex, slug) && !ownsCodexCopy(state.files[codex], options.homes.codex, id)) {
+        throw new PackdeckError(
+          `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck switches nothing with agent commands on while it stays; ${codexChoices(options.homes.codex, id)}`,
+        );
       }
     }
   }
   const marketplace = writeMarketplace(home, profiles, packs);
-  state.takeovers = discoverTakeovers(options.homes, packs);
   for (const profile of profiles) writeProfilePlugin(home, profile, packs);
   const singleSkillSwitch = loadSettings(home).singleSkillSwitch === "on";
-  const released = pending?.previousSingleSkillSwitch && !singleSkillSwitch
-    ? releasePlugins(home, options, state, profiles, state.takeovers)
-    : [];
-  writeAgentSettings(home, options, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch);
-  saveState(home, state);
+  let released: ReturnType<typeof releasePlugins>;
+  try {
+    released = settingsTransaction(home, options, (writeOptions) => {
+      state.takeovers = discoverTakeovers(options.homes, packs);
+      const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
+        ? releasePlugins(home, writeOptions, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch)
+        : [];
+      writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch);
+      saveState(home, state);
+      return released;
+    });
+  } catch (error) {
+    try {
+      const saved = loadProfiles(home);
+      writeMarketplace(home, saved, packs);
+      for (const profile of saved) writeProfilePlugin(home, profile, packs);
+    } catch (rebuildError) {
+      throw new AggregateError([error, rebuildError], `Could not restore generated profiles: ${errorMessage(error)}; ${errorMessage(rebuildError)}`);
+    }
+    throw error;
+  }
+  const notices: string[] = [];
   const commands =
     options.registerWithCli && options.runner
       ? [
-          ...registerCodex(home, options.homes.codex, state, options.runner, profiles, singleSkillSwitch),
+          ...registerCodex(home, options.homes.codex, state, options.runner, profiles, singleSkillSwitch, notices),
           ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch),
           ...released.map(({ command, id, enabled }) =>
             runAgentCommand(options.runner!, command, ["plugin", enabled ? "enable" : "disable", id]),
           ),
         ]
       : [];
-  return { clashes: clashes(home, profiles), effects: EFFECTS, commands };
+  return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices], commands };
 }
 
 export function restore(home: string, options: ApplyOptions): void {
+  assertCommandsStopped(home);
   const state = loadState(home);
-  for (const journal of Object.values(state.files)) {
-    if (journal.codexInstalls?.length) restoreCodex(home, options, state, journal);
-    if (!fs.existsSync(journal.path)) continue;
-    let next = fs.readFileSync(journal.path, "utf8");
-    for (const entry of [...journal.entries].reverse()) {
-      next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
-    }
-    if (journal.backup && fs.existsSync(journal.backup)) {
-      const original = fs.readFileSync(journal.backup, "utf8");
-      // Edits can add a missing final line ending; restore the backup bytes if only trailing endings differ.
-      if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
-    }
-    commitWrite(journal.path, next, options);
-    if (journal.created && (jsonFileEmpty(next) || (journal.path === path.join(options.homes.codex, "config.toml") && !next.trim()))) {
-      fs.rmSync(journal.path, { force: true });
-    }
+  if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
+    throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored");
   }
-  state.files = {};
-  saveState(home, state);
+  assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path));
+  settingsTransaction(home, options, (writeOptions) => {
+    for (const journal of Object.values(state.files)) {
+      if (journal.codexInstalls?.length) restoreCodex(home, writeOptions, state, journal);
+      if (!fs.existsSync(journal.path)) continue;
+      const kept = journal.path === path.join(options.homes.codex, "config.toml") ? keptCodexTables(options.homes.codex, journal) : [];
+      let next = fs.readFileSync(journal.path, "utf8");
+      for (const entry of [...journal.entries].reverse()) {
+        if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) continue;
+        next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
+      }
+      if (journal.backup && fs.existsSync(journal.backup)) {
+        const original = fs.readFileSync(journal.backup, "utf8");
+        // Edits can add a missing final line ending; restore the backup bytes if only trailing endings differ.
+        if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
+      }
+      commitWrite(journal.path, next, writeOptions);
+      if (journal.created && (jsonFileEmpty(next) || (journal.path === path.join(options.homes.codex, "config.toml") && !next.trim()))) {
+        fs.rmSync(journal.path, { force: true });
+        writeOptions[writes]?.push({ file: journal.path, before: next, after: null });
+      }
+    }
+    state.files = {};
+    saveState(home, state);
+  });
+}
+
+function assertGrokSettingsProtected(options: ApplyOptions, files: string[]): void {
+  const identity = (file: string): string => {
+    let current = path.resolve(file);
+    const rest: string[] = [];
+    while (true) {
+      try {
+        const resolved = path.join(fs.realpathSync(current), ...rest);
+        return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        let existing: fs.Stats | undefined;
+        try {
+          existing = fs.lstatSync(current);
+        } catch (linkError) {
+          if ((linkError as NodeJS.ErrnoException).code !== "ENOENT") throw linkError;
+        }
+        if (existing?.isSymbolicLink()) throw new PackdeckError("Grok settings are protected; an agent settings link cannot be resolved");
+        if (existing || path.dirname(current) === current) throw error;
+        rest.unshift(path.basename(current));
+        current = path.dirname(current);
+      }
+    }
+  };
+  const grokFile = path.join(options.homes.grok, "config.toml");
+  const grok = identity(grokFile);
+  const stat = (file: string) => {
+    try {
+      return fs.statSync(file, { bigint: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  };
+  const grokStat = stat(grokFile);
+  if (files.some((file) => {
+    if (identity(file) === grok) return true;
+    const other = stat(file);
+    if (!grokStat || !other) return false;
+    if (grokStat.ino === 0n || other.ino === 0n) throw new PackdeckError("Cannot verify Grok settings file identity");
+    return grokStat.dev === other.dev && grokStat.ino === other.ino;
+  })) {
+    throw new PackdeckError("Grok settings are protected; another agent uses the same settings file");
+  }
+}
+
+function settingsTransaction<T>(home: string, options: ApplyOptions, action: (writeOptions: ApplyOptions) => T): T {
+  const journal = path.join(home, "state.json");
+  const previousState = fs.existsSync(journal) ? fs.readFileSync(journal, "utf8") : null;
+  const transaction: SettingsWrite[] = [];
+  try {
+    return action({ ...options, [writes]: transaction });
+  } catch (error) {
+    const failures: unknown[] = [];
+    const left: string[] = [];
+    // A command still running may write its agent's files during the rollback, so those files stay as they are.
+    const busy = error instanceof CommandStillRunning ? error.home : null;
+    for (const write of transaction.reverse()) {
+      if (busy && insideRoot(write.file, [busy])) {
+        if (!left.includes(write.file)) left.push(write.file);
+        continue;
+      }
+      try {
+        const current = fs.existsSync(write.file) ? fs.readFileSync(write.file, "utf8") : null;
+        if (current !== write.after) throw new PackdeckError(`${path.basename(write.file)} changed before rollback`);
+        if (write.before === null) fs.rmSync(write.file);
+        else fs.writeFileSync(write.file, write.before);
+      } catch (rollbackError) {
+        failures.push(rollbackError);
+      }
+    }
+    if (failures.length) {
+      throw new AggregateError([error, ...failures], `Agent settings could not be fully rolled back: ${[error, ...failures].map(errorMessage).join("; ")}`);
+    }
+    if (previousState === null) fs.rmSync(journal, { force: true });
+    else {
+      // A Codex plugin restore already removed, or found gone, stays no longer Packdeck's: a copy in Codex's cache
+      // later is not one Packdeck installed.
+      const now = loadState(home);
+      const restored = JSON.parse(previousState) as StateFile;
+      for (const [file, book] of Object.entries(restored.files)) {
+        if (book.codexInstalls) book.codexInstalls = book.codexInstalls.filter((id) => now.files[file]?.codexInstalls?.includes(id));
+        if (book.codexCopies) book.codexCopies = Object.fromEntries((book.codexInstalls ?? []).flatMap((id) => (now.files[file]?.codexCopies?.[id] ? [[id, now.files[file].codexCopies![id]]] : [])));
+      }
+      saveState(home, restored);
+    }
+    if (left.length) error.message += `; Packdeck did not roll back ${left.join(", ")}`;
+    throw error;
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]): string {
@@ -146,7 +279,7 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
 function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[]): void {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
-  fs.rmSync(directory, { recursive: true, force: true });
+  removeTree(directory, true);
   fs.mkdirSync(path.join(directory, "skills"), { recursive: true });
   const manifest = { name, version: "0.0.0", description: describe(profile, packs), skills: "./skills/" };
   fs.mkdirSync(path.join(directory, ".claude-plugin"), { recursive: true });
@@ -175,13 +308,16 @@ function releasePlugins(
   home: string,
   options: ApplyOptions,
   state: StateFile,
+  previousProfiles: Profile[],
   profiles: Profile[],
   takeovers: StateFile["takeovers"],
+  previousSingleSkillSwitch: boolean,
+  singleSkillSwitch: boolean,
 ): { command: string; id: string; enabled: boolean }[] {
   const commands: { command: string; id: string; enabled: boolean }[] = [];
   for (const taken of takeovers) {
-    const before = desiredPlugins(taken.agent, profiles, takeovers, true);
-    const after = desiredPlugins(taken.agent, profiles, takeovers, false);
+    const before = desiredPlugins(taken.agent, previousProfiles, takeovers, previousSingleSkillSwitch);
+    const after = desiredPlugins(taken.agent, profiles, takeovers, singleSkillSwitch);
     if (!before.has(taken.pluginId) || after.has(taken.pluginId)) continue;
     const file = taken.agent === "claude" ? path.join(options.homes.claude, "settings.json")
       : taken.agent === "codex" ? path.join(options.homes.codex, "config.toml")
@@ -236,7 +372,6 @@ function writeAgentSettings(
   const codex = path.join(options.homes.codex, "config.toml");
   const gemini = path.join(options.homes.gemini, "config.json");
   const geminiSkills = path.join(options.homes.gemini, "skills.json");
-  const grok = path.join(options.homes.grok, "config.toml");
   const names = switchedNames(switches);
 
   editOwned(home, state, claudeSettings, options, (text) => {
@@ -286,24 +421,6 @@ function writeAgentSettings(
     return rememberJsonArray(state, geminiSkills, next, [], "exclude", names.off, names.on);
   });
 
-  editOwned(home, state, grok, options, (text) => {
-    const pluginsDir = path.join(home, "generated", "marketplace", "plugins");
-    let next = rememberTomlArray(state, grok, text, "plugins", "paths", [pluginsDir], []);
-    for (const [id, enabled] of desiredPlugins("grok", profiles, takeovers, singleSkillSwitch)) {
-      const name = id.split("@")[0];
-      if (enabled) {
-        next = rememberTomlArray(state, grok, next, "plugins", "enabled", [name], []);
-        next = rememberTomlArray(state, grok, next, "plugins", "disabled", [], [name]);
-      } else {
-        next = rememberTomlArray(state, grok, next, "plugins", "disabled", [name], []);
-        next = rememberTomlArray(state, grok, next, "plugins", "enabled", [], [name]);
-      }
-    }
-    if (names.off.length || names.on.length) {
-      next = rememberTomlArray(state, grok, next, "skills", "disabled", names.off, names.on);
-    }
-    return next;
-  });
 }
 
 function desiredPlugins(
@@ -313,7 +430,7 @@ function desiredPlugins(
   singleSkillSwitch: boolean,
 ): Map<string, boolean> {
   const desired = new Map<string, boolean>();
-  const qualified = (slug: string) => (agent === "antigravity" || agent === "grok" ? slug : `${slug}@packdeck`);
+  const qualified = (slug: string) => (agent === "antigravity" ? slug : `${slug}@packdeck`);
   const wholeOn = new Set(
     profiles
       .filter((profile) => profile.on && profile.members.length === 1 && profile.members[0].skillName === undefined)
@@ -423,7 +540,11 @@ function backupFirst(home: string, state: StateFile, file: string, original: str
 function commitWrite(file: string, text: string, options: ApplyOptions): void {
   if (!insideRoot(file, options.allowRoots)) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== text) fs.writeFileSync(file, text);
+  const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+  if (before !== text) {
+    fs.writeFileSync(file, text);
+    options[writes]?.push({ file, before, after: text });
+  }
 }
 
 function markCreated(state: StateFile, file: string): void {
@@ -516,38 +637,12 @@ function rememberTomlTable(
   return upsertTable(text, header, assignments);
 }
 
-function rememberTomlArray(
-  state: StateFile,
-  file: string,
-  text: string,
-  section: string,
-  key: string,
-  add: string[],
-  remove: string[],
-): string {
-  if (!tableExists(text, `[${section}]`)) {
-    remember(state, file, `toml-section:[${section}]`, "absent");
-  }
-  const rememberItem = (item: string) => {
-    const style = tomlStringArrayItemStyle(text, section, key, item);
-    return remember(state, file, `tarray:${section}.${key}/${item}`, style === "basic" ? "present" : style ?? "absent");
-  };
-  const additions = add.map((value) => ({ value, literal: rememberItem(value) === "literal" }));
-  for (const item of remove) rememberItem(item);
-  return editTomlStringArray(text, section, key, additions, remove);
-}
-
 function rememberSkillsConfig(state: StateFile, file: string, text: string, skillPath: string, enabled: boolean): string {
   remember(state, file, `skill:${skillPath}`, skillsConfigValue(text, skillPath));
   return upsertSkillsConfig(text, skillPath, enabled);
 }
 
 function undoEntry(text: string, pointer: string, before: string, wrote?: string): string {
-  if (pointer.startsWith("toml-section:")) {
-    const header = pointer.slice("toml-section:".length);
-    if (before === "absent" && tableIsEmpty(text, header)) return upsertTable(text, header, null);
-    return text;
-  }
   if (pointer.startsWith("toml-present:")) {
     const header = pointer.slice("toml-present:".length);
     if (before === "absent" && tableIsEmpty(text, header)) return upsertTable(text, header, null);
@@ -570,19 +665,6 @@ function undoEntry(text: string, pointer: string, before: string, wrote?: string
     const skillPath = pointer.slice("skill:".length);
     if (before === "absent") return upsertSkillsConfig(text, skillPath, null);
     return upsertSkillsConfig(text, skillPath, before === "true");
-  }
-  if (pointer.startsWith("tarray:")) {
-    const body = pointer.slice("tarray:".length);
-    // Only the item can contain slashes, such as a POSIX plugin directory.
-    const slash = body.indexOf("/");
-    const [section, key] = body.slice(0, slash).split(".");
-    const item = body.slice(slash + 1);
-    if (before === "absent") {
-      const removed = editTomlStringArray(text, section, key, [], [item]);
-      if (assignmentValue(removed, `[${section}]`, key) === "[]") return removeAssignment(removed, `[${section}]`, key);
-      return removed;
-    }
-    return editTomlStringArray(text, section, key, [{ value: item, literal: before === "literal" }], []);
   }
   if (pointer.startsWith("jarray:")) {
     const body = pointer.slice("jarray:".length);
@@ -636,6 +718,47 @@ function hasCodexVersion(home: string, slug: string): boolean {
   }
 }
 
+// A Codex plugin from Packdeck's marketplace that restore leaves in Codex's cache, because it is not Packdeck's, stays
+// installed only with its own settings table and the marketplace it came from, so restore keeps both as they are now.
+function keptCodexTables(codex: string, book: FileJournal): string[] {
+  const plugins = book.entries
+    .map((entry) => /^toml-present:(\[plugins\."([^"@]+)@packdeck"\])$/.exec(entry.pointer))
+    .filter((match): match is RegExpExecArray => Boolean(match) && hasCodexVersion(codex, match![2]))
+    .map((match) => match[1]);
+  return plugins.length ? [...plugins, "[marketplaces.packdeck]"] : [];
+}
+
+// Names each version directory Codex keeps for a plugin with the identity of the directory itself, so a copy put back
+// under the same name after the original was deleted does not read as the original. A file system that reports no
+// inode or no birth time cannot tell a new directory from the original, so such a copy has no identity (null) and is
+// never Packdeck's.
+function codexVersions(home: string, slug: string): string | null {
+  const cache = path.join(home, "plugins", "cache", "packdeck", slug);
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(cache, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return "";
+    throw error;
+  }
+  const versions: string[] = [];
+  for (const entry of entries.filter((item) => item.isDirectory())) {
+    const stat = fs.lstatSync(path.join(cache, entry.name), { bigint: true });
+    if (stat.ino === 0n || stat.birthtimeNs === 0n) return null;
+    versions.push(`${entry.name}/${stat.dev}/${stat.ino}/${stat.birthtimeNs}`);
+  }
+  return versions.sort().join(",");
+}
+
+// A Codex plugin is Packdeck's only while Codex's cache holds the very copy it held when Codex reported Packdeck's own
+// install succeeded. A copy removed and installed again by hand under the same name, or one Packdeck never saw, is
+// not one Packdeck can verify it installed, and is left alone.
+function ownsCodexCopy(book: FileJournal | undefined, codex: string, id: string): boolean {
+  const copy = book?.codexCopies?.[id];
+  return Boolean(book?.codexInstalls?.includes(id) && copy && codexVersions(codex, id.split("@")[0]) === copy);
+}
+
 function registerCodex(
   home: string,
   codex: string,
@@ -643,6 +766,7 @@ function registerCodex(
   runner: CommandRunner,
   profiles: Profile[],
   singleSkillSwitch: boolean,
+  notices: string[],
 ): ApplyReport["commands"] {
   const desired = desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch);
   const book = journal(state, path.join(codex, "config.toml"));
@@ -655,15 +779,36 @@ function registerCodex(
     const args = ["plugin", "add", id];
     const result = runner.run("codex", args);
     commands.push({ command: ["codex", ...args].join(" "), ...result });
-    if (result.code === 0 || hasCodexVersion(codex, slug)) {
-      book.codexInstalls ??= [];
-      if (!book.codexInstalls.includes(id)) {
-        book.codexInstalls.push(id);
+    // An install is Packdeck's only once Codex reports it succeeded. One whose outcome Packdeck did not see, because
+    // the command failed, timed out or could not be confirmed stopped, or Packdeck itself was stopped, may have put
+    // the plugin in Codex's cache, but so may an install by hand from the same marketplace, and nothing in the copy
+    // tells them apart. Such a plugin is left alone, and a later switch refuses it as a copy Packdeck cannot verify.
+    if (result.code === 0) {
+      const copy = codexVersions(codex, slug);
+      if (copy) {
+        if (!book.codexInstalls?.includes(id)) book.codexInstalls = [...(book.codexInstalls ?? []), id];
+        book.codexCopies = { ...book.codexCopies, [id]: copy };
         saveState(home, state);
+      } else {
+        if (book.codexInstalls?.includes(id)) retireCodexInstall(home, state, book, id);
+        // An empty listing means Codex left no cached copy at all, which a later switch does not refuse; null means a
+        // copy is there but this file system gives it no lasting identity, which a later switch does refuse.
+        notices.push(
+          copy === null
+            ? `Codex: installed ${id}, but this file system gives Packdeck no way to recognise that copy later, so Packdeck does not manage it and switches nothing with agent commands on while it stays; ${codexChoices(codex, id)}`
+            : `Codex: reported installing ${id}, but Packdeck found no copy of it in the Codex home ${path.resolve(codex)}, so Packdeck does not manage it and packdeck restore will not uninstall it`,
+        );
       }
     }
   }
   return commands;
+}
+
+// A codex command run by hand uses the terminal's own CODEX_HOME or Codex's default, which need not be the home
+// Packdeck manages through PACKDECK_CODEX_HOME, so the advice names the home Packdeck used. Restore, which the refusal
+// does not block, is the way to undo Packdeck's other changes while keeping the copy.
+function codexChoices(codex: string, id: string): string {
+  return `packdeck restore puts back Packdeck's other changes and leaves the copy installed, or, to let Packdeck switch again, you can remove it with codex plugin remove ${id} run with CODEX_HOME set to ${path.resolve(codex)}`;
 }
 
 function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string]): void {
@@ -671,7 +816,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
     throw new PackdeckError("restore needs the Codex home Packdeck installed into");
   }
   for (const id of book.codexInstalls ?? []) {
-    if (hasCodexVersion(options.homes.codex, id.split("@")[0])) {
+    if (ownsCodexCopy(book, options.homes.codex, id)) {
       if (!options.registerWithCli || !options.runner) {
         throw new PackdeckError("restore needs plugin commands to remove installed Codex plugins");
       }
@@ -683,12 +828,31 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       if (hasChildTable || !tableIsEmpty(removeAssignment(current, header, "enabled"), header)) {
         throw new PackdeckError(`restore would remove other Codex settings for ${id}`);
       }
+      // Packdeck gives up the install before Codex may delete it: if Packdeck stops or fails before it sees the
+      // outcome, a copy found later may be one installed by hand, so it is left alone. Only a removal that failed and
+      // left every version directory of the original copy in place gives the install back.
+      const original = book.codexCopies![id];
+      retireCodexInstall(home, state, book, id);
       const result = options.runner.run("codex", ["plugin", "remove", id]);
-      if (result.code !== 0) throw new PackdeckError(`Codex could not remove ${id}: ${result.stderr || result.stdout}`);
-    }
-    book.codexInstalls = book.codexInstalls?.filter((item) => item !== id);
-    saveState(home, state);
+      const after = fs.existsSync(book.path) ? fs.readFileSync(book.path, "utf8") : null;
+      if (after !== current) options[writes]?.push({ file: book.path, before: current, after });
+      if (result.code !== 0) {
+        if (codexVersions(options.homes.codex, id.split("@")[0]) === original) {
+          book.codexInstalls = [...(book.codexInstalls ?? []), id];
+          book.codexCopies = { ...book.codexCopies, [id]: original };
+          saveState(home, state);
+        }
+        throw new PackdeckError(`Codex could not remove ${id}: ${result.stderr || result.stdout}`);
+      }
+    // Gone, or not the copy Packdeck's install left: no longer Packdeck's, and any copy there is left alone.
+    } else retireCodexInstall(home, state, book, id);
   }
+}
+
+function retireCodexInstall(home: string, state: StateFile, book: StateFile["files"][string], id: string): void {
+  book.codexInstalls = book.codexInstalls?.filter((item) => item !== id);
+  if (book.codexCopies) delete book.codexCopies[id];
+  saveState(home, state);
 }
 
 function registerWithAgents(
@@ -699,18 +863,6 @@ function registerWithAgents(
   singleSkillSwitch: boolean,
 ): Array<CommandResult & { command: string }> {
   const calls: Array<[string, string[]]> = [["claude", ["plugin", "marketplace", "add", marketplace, "--scope", "user"]]];
-  const report: ApplyReport["commands"] = [];
-  let installed: Map<string, string> | undefined;
-  if (profiles.length) {
-    const list = runAgentCommand(runner, "grok", ["plugin", "list", "--json"]);
-    if (list.code === 0) {
-      // Grok's own install record survives restore and reflects uninstalling a profile outside Packdeck.
-      installed = grokInstalledSources(list.stdout);
-      if (!installed) report.push({ ...list, code: 1, stderr: "Grok did not return a plugin inventory" });
-    } else {
-      report.push(list);
-    }
-  }
   for (const profile of profiles) {
     const name = pluginSlug(profile.name);
     const directory = path.join(marketplace, "plugins", name);
@@ -718,38 +870,17 @@ function registerWithAgents(
       ["claude", ["plugin", "install", name, "--marketplace", marketplace, "--scope", "user", "-y"]],
       ["agy", ["plugin", "install", directory]],
     );
-    if (installed && installed.get(path.resolve(directory)) !== name) {
-      calls.push(["grok", ["plugin", "install", directory, "--trust"]]);
-    }
   }
   const commands: Array<[string, AgentId]> = [
     ["claude", "claude"],
     ["agy", "antigravity"],
-    ["grok", "grok"],
   ];
   for (const [command, agent] of commands) {
     for (const [id, enabled] of desiredPlugins(agent, profiles, takeovers, singleSkillSwitch)) {
       calls.push([command, ["plugin", enabled ? "enable" : "disable", id]]);
     }
   }
-  return [...report, ...calls.map(([command, args]) => runAgentCommand(runner, command, args))];
-}
-
-function grokInstalledSources(stdout: string): Map<string, string> | undefined {
-  try {
-    const plugins: unknown = JSON.parse(stdout);
-    if (!Array.isArray(plugins)) return;
-    const installed = new Map<string, string>();
-    for (const item of plugins as unknown[]) {
-      if (!isRecord(item) || typeof item.name !== "string") return;
-      if (typeof item.source === "string" && path.isAbsolute(item.source)) {
-        installed.set(path.resolve(item.source), item.name);
-      }
-    }
-    return installed;
-  } catch {
-    return;
-  }
+  return calls.map(([command, args]) => runAgentCommand(runner, command, args));
 }
 
 function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): ApplyReport["commands"][number] {
@@ -757,8 +888,8 @@ function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): 
   const [resource, action, id] = args;
   if (agent === "claude" && resource === "plugin" && result.code === 1 && (action === "enable" || action === "disable")) {
     const message = `Plugin ${JSON.stringify(id)} is already ${action}d`;
-    const detailed = `✘ Failed to ${action} plugin ${JSON.stringify(id)}: ${message}`;
-    const diagnostic = (result.stderr || result.stdout).trim();
+    const detailed = `Failed to ${action} plugin ${JSON.stringify(id)}: ${message}`;
+    const diagnostic = (result.stderr || result.stdout).trim().replace(/^[^\p{L}\p{N}]*/u, "");
     // Claude exits 1 when the settings write immediately before this command already set the requested state.
     if (diagnostic === message || diagnostic === detailed) result.code = 0;
   }
