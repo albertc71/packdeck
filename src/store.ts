@@ -9,8 +9,8 @@ export { removeTree } from "./remove-tree.ts";
 import type { Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export class PackdeckError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "PackdeckError";
   }
 }
@@ -405,7 +405,8 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
     } catch (error) {
       removeTree(packDir(home, locatedSource.id), true);
       if (error instanceof PackdeckError) throw error;
-      throw new PackdeckError(`cannot add ${source}`);
+      // The cause keeps Git's exit status and error output for whoever reads the stack, not the panel.
+      throw new PackdeckError(`cannot add ${source}`, { cause: error });
     }
     commit = execFileSync("git", ["rev-parse", "HEAD"], { ...commandLimit(), cwd: directory, encoding: "utf8" }).trim();
   } else if (parsed.local) {
