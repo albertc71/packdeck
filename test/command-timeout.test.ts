@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { newCommandRecord, removeCommandRecord } from "../src/command-records.ts";
+import { assertCommandsStopped, newCommandRecord, removeCommandRecord } from "../src/command-records.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { commandLimit, PackdeckError } from "../src/store.ts";
@@ -644,8 +644,9 @@ test("a Windows launcher that ends before it confirms its command stopped leaves
 
 // On every way out of a test whose Packdeck runs a long command: that Packdeck is stopped, which on Windows ends its
 // launcher and with it the command's job, and on macOS and Linux leaves the command to Packdeck's own cancellation or to
-// its watcher, which needs the command's record. The scratch folder holding that record is removed only once the
-// command's program, named in settings.started, has stopped; a program still running fails the test and its folder stays.
+// its watcher, which needs the command's record. The scratch folder holding that record is removed only once Packdeck's
+// own record check has retired every record, which a command that has not started yet can then no longer do, and the
+// command's program named in settings.started has stopped; otherwise the test fails and its folder stays.
 function stopBeforeRemoving(t: import("node:test").TestContext, packdeck: ChildProcess, root: string, settings: string): void {
   const exited = once(packdeck, "exit");
   const within = (wait: Promise<unknown>, ms: number) => Promise.race([wait.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms).unref())]);
@@ -655,6 +656,14 @@ function stopBeforeRemoving(t: import("node:test").TestContext, packdeck: ChildP
       packdeck.kill("SIGKILL");
       assert.ok(await within(exited, 10_000), "Packdeck ended");
     }
+    await until(() => {
+      try {
+        assertCommandsStopped(defaultHomes(root).packdeck);
+        return true;
+      } catch {
+        return false;
+      }
+    }, "Packdeck's records showed the command stopped or unable to start before its scratch folder was removed");
     const writer = Number(fs.existsSync(`${settings}.started`) ? fs.readFileSync(`${settings}.started`, "utf8") : 0);
     if (writer > 0) await until(() => !alive(writer), "the command's program stopped before its scratch folder was removed");
     fs.rmSync(root, { recursive: true, force: true });
