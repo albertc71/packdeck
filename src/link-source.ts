@@ -13,8 +13,9 @@ export type LinkSource =
 // refpath is a link's "<ref>/<path>" tail, split once the remote's refs are known; fileDepth drops
 // that many trailing segments from the path it names (a marketplace file's own folder) before
 // subpath is joined on. sha pins the exact commit and is checked after the fetch. catalog names
-// the marketplace file and entry this source was listed from: the entry is read again from that
-// file at the fetched commit and must name the same folder, so catalog and files share one commit.
+// a marketplace file and one of its entries: the entry is chosen from that file at the fetched
+// commit, so the choice and the files come from one commit. A relative entry carries it too,
+// marking that its folder lies in the marketplace's own repository.
 export interface GitSource {
   kind: "git";
   remote: string;
@@ -175,6 +176,13 @@ function marketplaceRoot(url: URL): { owner: string; repo: string; filePath: str
   const tail = rest.slice(-3).join("/");
   const dropped = tail === ".agents/plugins/marketplace.json" ? 3 : rest.at(-2) === ".claude-plugin" ? 2 : 1;
   return { owner, repo, filePath: rest.join("/"), fileDepth: dropped };
+}
+
+// The repository holding a GitHub marketplace file, to fetch at the file's revision; the entry
+// named is then chosen from the marketplace file in the commit fetched.
+export function marketplaceRepository(url: URL, entry: string): GitSource | null {
+  const root = marketplaceRoot(url);
+  return root ? githubRepo(root.owner, root.repo, { refpath: root.filePath, fileDepth: root.fileDepth, catalog: { link: url.href, entry } }) : null;
 }
 
 export function marketplaceEntries(url: URL, value: unknown): MarketplaceEntry[] {

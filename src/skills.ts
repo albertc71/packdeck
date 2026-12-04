@@ -6,11 +6,11 @@ import type { SkillRecord } from "./types.ts";
 
 const SKIP = new Set([".git", "node_modules"]);
 
-// check runs before each file is looked at; staging passes its time limit.
+// check runs before each folder entry and each file is looked at; staging passes its time limit.
 export function discoverSkills(root: string, packId: string, author: string, followLinks = false, check?: () => void): SkillRecord[] {
   const skills: SkillRecord[] = [];
   if (!fs.existsSync(root)) return skills;
-  for (const file of walk(root, followLinks)) {
+  for (const file of walk(root, followLinks, check)) {
     check?.();
     if (path.basename(file) !== "SKILL.md") continue;
     const directory = path.dirname(file);
@@ -96,7 +96,7 @@ function readHead(file: string, maxBytes: number): string {
   }
 }
 
-function walk(root: string, followLinks = false): string[] {
+function walk(root: string, followLinks = false, check?: () => void): string[] {
   const files: string[] = [];
   const visited = new Set<string>();
   const visit = (directory: string) => {
@@ -115,6 +115,7 @@ function walk(root: string, followLinks = false): string[] {
       return;
     }
     for (const entry of entries) {
+      check?.();
       if (SKIP.has(entry.name)) continue;
       const full = path.join(directory, entry.name);
       if (entry.isDirectory()) visit(full);
