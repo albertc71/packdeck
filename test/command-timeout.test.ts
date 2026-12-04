@@ -670,9 +670,6 @@ function alive(pid: number): boolean {
     throw error;
   }
 }
-    fs.rmSync(root, { recursive: true, force: true });
-  });
-}
 
 // A command-line restore run while an agent command another Packdeck started is still running refuses and changes no
 // settings; once that command has stopped, a restore goes ahead. The running Packdeck holds no write lock, as the
