@@ -84,7 +84,7 @@ export function reachedThroughLink(target: string, within: string): boolean {
 // Two spellings of one plain folder: the file system gives both the same identity, and every folder the other
 // spelling names from where it first differs is a plain folder, not a link, since lstat on the last folder alone
 // would not see a link earlier on the way. lstat only, as above.
-function sameFolderSpelledPlainly(alias: string, folder: string): boolean {
+export function sameFolderSpelledPlainly(alias: string, folder: string): boolean {
   try {
     const [a, b] = [fs.lstatSync(alias, { bigint: true }), fs.lstatSync(folder, { bigint: true })];
     if (!a.isDirectory() || !b.isDirectory() || a.dev !== b.dev || a.ino !== b.ino) return false;
