@@ -2,9 +2,10 @@ export interface FrontMatterField {
   value: string;
   line: number;
   list: string[] | null;
-  // False for lists, mappings, numbers, true/false and null: YAML values that are not a string.
+  // False for lists, mappings, numbers, true/false, null, anchors, aliases and tags: YAML values that are not a
+  // plain string.
   text: boolean;
-  // A quoted value that is not one valid, closed YAML quoted scalar.
+  // A quoted value that is not one valid, closed YAML quoted scalar, or a plain value YAML readers refuse.
   malformed: boolean;
   // The key appears more than once; YAML readers disagree on which value wins.
   repeated: boolean;
@@ -21,7 +22,11 @@ export interface FrontMatter {
 // whole within its own per-file limit and blocks a SKILL.md larger than this.
 export const SKILL_MD_BYTES = 256 * 1024;
 
-const NOT_A_STRING = /^(?:true|false|null|~|[-+]?(?:\d[\d_]*(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?|0x[0-9a-f]+|0o[0-7]+|[-+]?\.inf|\.nan)$/i;
+// A plain (unquoted) value YAML readers refuse: one starting with a reserved or flow indicator, or with - ? or :
+// before a space, and one holding a colon before a space or at its end.
+const PLAIN_INVALID = /^(?:[,\]}@`%|>]|[-?:](?:\s|$))|:(?:\s|$)/;
+
+const NOT_A_STRING =/^(?:true|false|null|~|[-+]?(?:\d[\d_]*(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?|0x[0-9a-f]+|0o[0-7]+|[-+]?\.inf|\.nan)$/i;
 
 // Removes a trailing YAML comment: a # that starts the value or follows whitespace, outside quotes.
 function withoutComment(raw: string): string {
@@ -129,7 +134,9 @@ function decode(raw: string, continuation: string[]): Decoded {
     const decoded = quotedScalar(joined);
     return { value: decoded ?? joined, list: null, text: true, malformed: decoded === null };
   }
-  return { value: joined, list: null, text: !NOT_A_STRING.test(joined) };
+  // An anchor, alias or tag makes the value a YAML node Packdeck does not resolve, so it is not read as text.
+  if (/^[&*!]/.test(joined)) return { value: joined, list: null, text: false };
+  return { value: joined, list: null, text: !NOT_A_STRING.test(joined), malformed: PLAIN_INVALID.test(joined) };
 }
 
 // The one reader for SKILL.md front matter, used by discovery and the checks so both see the same name.

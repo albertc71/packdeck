@@ -473,39 +473,40 @@ export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
   return found;
 }
 
-// With home, a copy reached through a link is never read to compare duplicates; it counts as a different copy.
-export function profileSkills(profile: Profile, packs: PackRecord[], home?: string): SkillRecord[] {
+// With within, a copy reached through a link from its pack's boundary is never read to compare duplicates; it
+// counts as a different copy.
+export function profileSkills(profile: Profile, packs: PackRecord[], within?: (packId: string) => string): SkillRecord[] {
   const chosen: SkillRecord[] = [];
   for (const member of profile.members) {
     const pack = packs.find((item) => item.id === member.packId);
     if (!pack) throw new PackdeckError(`unknown pack ${member.packId}`);
     if (pack.libraryOnly) throw new PackdeckError(`${pack.id} is library-only and cannot be switched on`);
     // A named skill keeps one copy when the pack has two folders with that name.
-    const skills = member.skillName ? copiesOf(pack, member.skillName, home) : pack.skills;
+    const skills = member.skillName ? copiesOf(pack, member.skillName, within) : pack.skills;
     chosen.push(...skills);
   }
   return chosen;
 }
 
-function copiesOf(pack: PackRecord, skillName: string, home?: string): SkillRecord[] {
+function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string) => string): SkillRecord[] {
   const matches = pack.skills.filter((skill) => skill.name === skillName);
   if (matches.length === 0) throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
-  if (matches.length === 1 || sameSkillText(matches, home)) return [matches[0]];
+  if (matches.length === 1 || sameSkillText(matches, within?.(pack.id))) return [matches[0]];
   const folders = matches.map((skill) => skill.directory.split(path.sep).slice(-3).join("/"));
   throw new PackdeckError(`${skillName} is in ${folders.join(" and ")}; name the folder with --skills`);
 }
 
-// home is given only when a staged mix resolves its choices; existing profile operations compare copies as before.
-function sameSkillText(skills: SkillRecord[], home?: string): boolean {
+// boundary is given only when a staged mix resolves its choices; existing profile operations compare copies as before.
+function sameSkillText(skills: SkillRecord[], boundary?: string): boolean {
   const files = skills.map((skill) => path.join(skill.directory, "SKILL.md"));
-  if (!home) {
+  if (!boundary) {
     const text = fs.existsSync(files[0]) ? fs.readFileSync(files[0], "utf8") : "";
     return files.every((file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "") === text);
   }
-  // A staged mix reads each copy only when it is a regular file inside the library, reached through no link, and
-  // within the SKILL.md size limit; otherwise the copies are not treated as the same and the choice must name a folder.
+  // A staged mix reads each copy only when it is a regular file inside its pack's boundary, reached through no link,
+  // and within the SKILL.md size limit; otherwise the copies are not treated as the same and the choice must name a folder.
   const readable = (file: string) => {
-    if (reachedThroughLink(file, libraryRoot(home))) return false;
+    if (reachedThroughLink(file, boundary)) return false;
     try {
       const stat = fs.lstatSync(file);
       return stat.isFile() && stat.size <= SKILL_MD_BYTES;

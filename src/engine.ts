@@ -41,7 +41,7 @@ export function openEngine(options: EngineOptions) {
       return addPackAtomic(options.home, source, skillFolders);
     },
     stageMix(name: string, profiles: string[]) {
-      return stageMix(options.home, name, profiles);
+      return stageMix(options.home, options.homes.skillRoots, name, profiles);
     },
     stageImport(source: string, started?: (id: string) => void) {
       return stageImport(options.home, source, started);
@@ -70,16 +70,16 @@ export function openEngine(options: EngineOptions) {
       return { request: text, choices, response: { selection: ["selection codes"] }, ...prompt };
     },
     check(id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
-      return isImport(options.home, id) ? checkImport(options.home, id, review) : checkMix(options.home, id, review);
+      return isImport(options.home, id) ? checkImport(options.home, id, review) : checkMix(options.home, options.homes.skillRoots, id, review);
     },
     prompts(id?: string) {
       return id ? getPrompt(id) : listPrompts();
     },
     validateDraft(id: string, draft: unknown) {
-      return isImport(options.home, id) ? validateImport(options.home, id, draft) : validateMix(options.home, id, draft);
+      return isImport(options.home, id) ? validateImport(options.home, id, draft) : validateMix(options.home, options.homes.skillRoots, id, draft);
     },
     confirmDraft(id: string) {
-      return isImport(options.home, id) ? confirmImport(options.home, id) : confirmMix(options.home, id);
+      return isImport(options.home, id) ? confirmImport(options.home, id) : confirmMix(options.home, options.homes.skillRoots, id);
     },
     cancelDraft(id: string) {
       return isImport(options.home, id) ? cancelImport(options.home, id) : cancelMix(options.home, id);
