@@ -1,7 +1,7 @@
 // A stuck git or agent command must fail at its time limit without leaving anything behind
 // that could still change an agent's settings, and the limit's setting must be checked.
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -614,12 +614,12 @@ function libraryWithProfileOn(root: string, homes: Homes): () => string | null {
 // The job ends with its launcher, but only the launcher can confirm the job emptied; its exit status alone does not.
 test("a Windows launcher that ends before it confirms its command stopped leaves the command unconfirmed", { skip: !windows && "the job launcher runs only on Windows" }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-launcher-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   // The program runs far longer than finding and stopping the launcher can take on a busy computer, so the launcher
   // cannot end by itself first. Packdeck's run returns only once the program has stopped, so had the job outlived its
   // launcher, the program would have written by then.
   const { env, settings } = slowCodex(root, "waits", 60_000);
   const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "120000" }, true);
+  stopBeforeRemoving(t, packdeck, root);
   let output = "";
   packdeck.stdout!.on("data", (chunk) => (output += chunk));
   const exited = once(packdeck, "exit");
@@ -636,10 +636,64 @@ test("a Windows launcher that ends before it confirms its command stopped leaves
     "$launcher.Kill()",
     "$launcher.WaitForExit()",
   ].join("\n");
-  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", stop]);
+  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", stop], { timeout: 60_000 });
   await exited;
   assert.equal(output.trim(), "CommandStillRunning");
   assert.equal(fs.existsSync(settings), false, "the job ended with its launcher, before the program's late write");
+});
+
+// On every way out of a test whose Packdeck runs a long command: that Packdeck is stopped, which on Windows ends its
+// launcher and with it the command's job, and on macOS and Linux stops the command's group, and it has ended before
+// its scratch folder is removed, so no program the test started outlives it.
+function stopBeforeRemoving(t: import("node:test").TestContext, packdeck: ChildProcess, root: string): void {
+  const exited = once(packdeck, "exit");
+  t.after(async () => {
+    if (packdeck.exitCode === null && packdeck.signalCode === null) packdeck.kill("SIGINT");
+    const ended = await Promise.race([exited.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 30_000).unref())]);
+    if (!ended) {
+      packdeck.kill("SIGKILL");
+      await exited;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+}
+
+// A command-line restore run while an agent command another Packdeck started is still running refuses and changes no
+// settings; once that command has stopped, a restore goes ahead. The running Packdeck holds no write lock, as the
+// command runner alone takes none, so the restore reaches its check of the command records.
+test("a command-line restore refuses while an agent command runs, and goes ahead once it has stopped", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-cli-live-"));
+  const { env, homes, settings } = slowCodex(root, "waits", 60_000);
+  const claude = libraryWithProfileOn(root, homes);
+  const before = claude();
+  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "120000" });
+  stopBeforeRemoving(t, packdeck, root);
+  const exited = once(packdeck, "exit");
+  const writer = Number(await started(settings));
+  const cli: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("PACKDECK_") && key !== "CLAUDE_CONFIG_DIR" && key !== "GROK_HOME"));
+  Object.assign(cli, { HOME: root, USERPROFILE: root, PACKDECK_REGISTER_CLI: "0", PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok });
+  const restore = () => spawnSync(process.execPath, [path.join(import.meta.dirname, "..", "src", "cli.ts"), "restore", "--json"], { env: cli, encoding: "utf8", timeout: 60_000 });
+  const running = () => { try { process.kill(writer, 0); return true; } catch { return false; } };
+
+  assert.ok(running(), "the command's program ran when the restore started");
+  const refused = restore();
+  assert.ok(running(), "the command's program still ran when the restore ended");
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /may still be running/);
+  assert.equal(claude(), before, "the refused restore changed no settings");
+
+  packdeck.kill("SIGINT");
+  await exited;
+  for (const deadline = Date.now() + 30_000; ; await new Promise((resolve) => setTimeout(resolve, 200))) {
+    const result = restore();
+    if (result.status === 0) break;
+    assert.match(result.stderr, /may still be running/);
+    assert.equal(claude(), before, "a refused restore changed no settings");
+    assert.ok(Date.now() < deadline, "the command stopped");
+  }
+  assert.notEqual(claude(), before, "once the command had stopped, the restore went ahead");
+  assert.equal(fs.existsSync(settings), false, "the command was stopped before its late write");
+  assert.deepEqual(fs.readdirSync(path.join(homes.packdeck, "commands")), []);
 });
 
 // Runs codex's plugin add in a Packdeck process of its own; with report, it prints the error the add ended with.

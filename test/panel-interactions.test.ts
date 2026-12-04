@@ -99,15 +99,19 @@ test('search and profile selection retain focus while a request is pending', asy
   } finally { release(); await tick(); }
 });
 
-// A profile's summary read "1 skills · 1 whole packs" in the desktop app's screenshots.
-test('profile summary counts skills and whole packs in the singular and plural', async t => {
+test('profile and pack summaries count skills and whole packs in the singular and plural', async t => {
   const { requests, doc, button, tick } = await setup(t);
+  const ponytail = requests['packdeck.add']({ source: path.join(fixtures, 'ponytail'), folders: [] }).id;
   requests['packdeck.profile.create']({ name: 'Daily' }); requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
   requests['packdeck.profile.create']({ name: 'Review' }); requests['packdeck.profile.add']({ name: 'Review', pack: 'pstack' });
   button('↻').click(); await tick();
   const summary = () => doc.querySelector('.card-body > .sub')?.textContent;
   button('› Daily').click(); assert.equal(summary(), '1 skill · 0 whole packs');
   button('› Review').click(); assert.equal(summary(), '2 skills · 1 whole pack');
+  button('Library 3').click();
+  const pack = (id: string) => { button(`› ${id}`).click(); const text = [...doc.querySelectorAll('.card')].find(card => card.textContent?.includes(`⌄ ${id}`))?.querySelector('.card-body > .sub')?.textContent; button(`⌄ ${id}`).click(); return text; };
+  assert.match(pack(ponytail)!, / · 1 skill$/);
+  assert.match(pack('matt')!, / · 2 skills$/);
 });
 
 // The approved panel tells people which agents to reload after a restore.
