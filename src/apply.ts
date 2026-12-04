@@ -767,16 +767,21 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       if (hasChildTable || !tableIsEmpty(removeAssignment(current, header, "enabled"), header)) {
         throw new PackdeckError(`restore would remove other Codex settings for ${id}`);
       }
+      // Packdeck gives up the install before Codex may delete it: if Packdeck stops or fails before it sees the
+      // outcome, a copy found later may be one installed by hand, so it is left alone. Only a removal that failed and
+      // left the copy in place gives the install back.
+      retireCodexInstall(home, state, book, id);
       const result = options.runner.run("codex", ["plugin", "remove", id]);
       const after = fs.existsSync(book.path) ? fs.readFileSync(book.path, "utf8") : null;
       if (after !== current) options[writes]?.push({ file: book.path, before: current, after });
       if (result.code !== 0) {
-        // A removal that failed after deleting the cached copy has still ended Packdeck's install.
-        if (!hasCodexVersion(options.homes.codex, id.split("@")[0])) retireCodexInstall(home, state, book, id);
+        if (hasCodexVersion(options.homes.codex, id.split("@")[0])) {
+          book.codexInstalls = [...(book.codexInstalls ?? []), id];
+          saveState(home, state);
+        }
         throw new PackdeckError(`Codex could not remove ${id}: ${result.stderr || result.stdout}`);
       }
-    }
-    retireCodexInstall(home, state, book, id);
+    } else retireCodexInstall(home, state, book, id);
   }
 }
 
