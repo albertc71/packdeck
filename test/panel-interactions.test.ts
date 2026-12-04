@@ -27,15 +27,21 @@ async function setup(t: import('node:test').TestContext) {
   requests['packdeck.add']({ source: path.join(fixtures, 'pstack'), folders: [] });
   const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
   t.after(() => dom.window.close());
-  dom.window.packdeckRequest = async (name: keyof typeof requests, input: never) => requests[name](input);
+  let snapshotGate: Promise<void> | undefined;
+  dom.window.packdeckRequest = async (name: keyof typeof requests, input: never) => {
+    const result = requests[name](input);
+    if (name === 'packdeck.snapshot' && snapshotGate) await snapshotGate;
+    return result;
+  };
+  const holdSnapshot = () => { let release!: () => void; snapshotGate = new Promise<void>(resolve => { release = resolve; }); return () => { snapshotGate = undefined; release(); }; };
   dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
   await tick();
   const doc = dom.window.document;
   const button = (text: string) => { const found = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === text); assert.ok(found, `Button ${text} exists`); return found; };
-  return { dir, requests, doc, button, tick };
+  return { dir, requests, doc, button, tick, holdSnapshot };
 }
 
-test('approved sidebar groups collisions and retains navigation with multiple shared skills', async t => {
+test('sidebar groups collisions from multiple shared skills', async t => {
   const { requests, doc, button, tick } = await setup(t);
   for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
   button('↻').click(); await tick();
@@ -45,7 +51,7 @@ test('approved sidebar groups collisions and retains navigation with multiple sh
   assert.ok(button('Inspect')); assert.equal(doc.querySelectorAll('[role=tab]').length, 3);
 });
 
-test('approved reader preserves non-Markdown file text in raw mode', async t => {
+test('reader preserves non-Markdown file text in raw mode', async t => {
   const { doc, button, tick } = await setup(t);
   button('Library 2').click(); button('› matt').click(); button('tdd').click(); await tick();
   button('settings.json').click(); await tick();
@@ -54,7 +60,7 @@ test('approved reader preserves non-Markdown file text in raw mode', async t => 
   assert.equal(button('Raw').disabled, true);
 });
 
-test('approved sidebar retains keyboard focus and does not reannounce unchanged clashes during search', async t => {
+test('sidebar retains keyboard focus and does not reannounce unchanged clashes during search', async t => {
   const { requests, doc, button, tick } = await setup(t);
   for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
   button('↻').click(); await tick(); button('Library 2').click();
@@ -65,4 +71,29 @@ test('approved sidebar retains keyboard focus and does not reannounce unchanged 
   assert.equal(doc.activeElement?.getAttribute('aria-label'), 'Search packs or skills');
   assert.equal(doc.querySelector('#messages .warning'), message);
   assert.equal(doc.querySelector('[role=tablist]')?.getAttribute('aria-label'), 'Packdeck sections');
+});
+
+test('search and profile selection retain focus while a request is pending', async t => {
+  const { requests, doc, button, tick, holdSnapshot } = await setup(t);
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  requests['packdeck.profile.create']({ name: 'Review' });
+  button('↻').click(); await tick(); button('Library 2').click();
+  const release = holdSnapshot();
+  button('↻').click(); await tick();
+  try {
+    let search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
+    search.focus();
+    for (const value of ['t', 'td', 'tdd']) {
+      search.value = value;
+      search.dispatchEvent(new doc.defaultView!.Event('input', { bubbles: true }));
+      search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
+      assert.equal(doc.activeElement, search);
+      assert.equal(search.value, value);
+    }
+    let select = doc.querySelector<HTMLSelectElement>('select[aria-label="Target profile for quick add"]')!;
+    select.focus(); select.value = 'Review'; select.dispatchEvent(new doc.defaultView!.Event('change', { bubbles: true }));
+    select = doc.querySelector<HTMLSelectElement>('select[aria-label="Target profile for quick add"]')!;
+    assert.equal(doc.activeElement, select);
+    assert.equal(select.value, 'Review');
+  } finally { release(); await tick(); }
 });
