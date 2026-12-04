@@ -946,6 +946,46 @@ test("a mix holds skills already on this computer to their agent skills folder: 
   assert.deepEqual(reads.filter((file) => file.startsWith(aboveFiles + path.sep)), []);
   const aboveMix = aboveEngine.stageMix("Above mix", ["Above"]);
   assert.deepEqual(aboveMix.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
+
+  // A configured root may be relative, and an earlier scan recorded it as configured: the unmarked record still
+  // has its skills under that source, so it stays a scan.
+  const relativeHome = path.join(dir, "relative-library");
+  const relativeFiles = packFilesRoot(relativeHome, "installed:agents");
+  write(relativeFiles, "notes/SKILL.md", skill("notes", "Takes notes."));
+  const relativeRoot = path.relative(process.cwd(), relativeFiles);
+  if (path.isAbsolute(relativeRoot)) return t.diagnostic("the test folder is on another drive, so no relative root reaches it");
+  const relativeEnv = { ...env, PACKDECK_HOME: relativeHome, PACKDECK_AGENTS_SKILLS: relativeRoot };
+  const relativeEngine = engineFromEnv(relativeEnv);
+  relativeEngine.scan();
+  relativeEngine.createProfile("Relative");
+  relativeEngine.addToProfile("Relative", "installed:agents", "notes");
+  const relativeRecord = unmark(relativeHome);
+  assert.equal(relativeRecord.source, relativeRoot);
+  reads.length = 0;
+  const blankRelative = engineFromEnv({ ...relativeEnv, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank relative mix", ["Relative"]);
+  assert.ok(blankRelative.checks!.findings.some((finding) => finding.blocking), "an unmarked skill under a blank relative root blocks Save");
+  assert.deepEqual(reads.filter((file) => file.startsWith(relativeFiles + path.sep)), []);
+  const relativeMix = relativeEngine.stageMix("Relative mix", ["Relative"]);
+  assert.deepEqual(relativeMix.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
+});
+
+test("a skill at the top of a saved pack's files saves when the library is opened under another spelling", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const engine = engineFromEnv(env);
+  // The folder name differs from the skill name, which only a skill in a folder of its own must match.
+  const source = path.join(dir, "top-kit");
+  write(source, "SKILL.md", skill("notes", "Takes notes."));
+  engine.add(source);
+  engine.createProfile("Top");
+  engine.addToProfile("Top", "top-kit");
+  const alias = path.join(dir, "LIBRARY");
+  if (!fs.existsSync(alias)) return t.diagnostic("the test volume tells case apart, so no other spelling of the library exists");
+  const aliased = engineFromEnv({ ...env, PACKDECK_HOME: alias });
+  const mix = aliased.stageMix("Top mix", ["Top"]);
+  assert.deepEqual(mix.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
+  aliased.validateDraft(mix.id, { selection: mix.choices.map((choice) => choice.code) });
+  assert.equal(aliased.confirmDraft(mix.id).name, "Top mix");
 });
 
 // Removes the mark scanInstalled writes, leaving the record as a scan by an earlier version saved it.
@@ -954,6 +994,7 @@ function unmark(home: string) {
   const { origin, ...unmarked } = JSON.parse(fs.readFileSync(recordFile, "utf8"));
   assert.equal(origin, "installed");
   fs.writeFileSync(recordFile, JSON.stringify(unmarked, null, 2) + "\n");
+  return unmarked;
 }
 
 test("a folder registered both as a saved pack and as skills already on this computer is judged once for each registration", async (t) => {
