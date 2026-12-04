@@ -46,6 +46,8 @@ export interface FileJournal {
   created: boolean;
   entries: JournalEntry[];
   codexInstalls?: string[];
+  // Codex installs Packdeck started whose outcome it has not yet seen; see settlePendingInstalls.
+  codexPending?: string[];
 }
 
 export interface StateFile {

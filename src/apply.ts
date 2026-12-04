@@ -53,6 +53,7 @@ export function apply(
   const switches = pending?.switches ?? loadSwitches(home);
   const packs = loadPacks(home);
   const state = loadState(home);
+  settlePendingInstalls(home, options.homes.codex, state);
   assertGrokSettingsProtected(options, [
     path.join(options.homes.claude, "settings.json"),
     path.join(options.homes.codex, "config.toml"),
@@ -110,6 +111,7 @@ export function apply(
 export function restore(home: string, options: ApplyOptions): void {
   assertCommandsStopped(home);
   const state = loadState(home);
+  settlePendingInstalls(home, options.homes.codex, state);
   if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
     throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored");
   }
@@ -721,22 +723,37 @@ function registerCodex(
     // Codex enables a plugin on install. Off profiles use the settings switch without reinstalling.
     if (desired.get(id) !== true) continue;
     const args = ["plugin", "add", id];
-    // The install is recorded as Packdeck's before it starts: Packdeck may be stopped, or fail to confirm the
-    // install stopped, after Codex has created its cache, and restore then still removes it.
-    book.codexInstalls ??= [];
-    const known = book.codexInstalls.includes(id);
+    // The install is saved as pending before it starts, since Packdeck may be stopped, or fail to confirm the
+    // install stopped, after Codex has created its cache. It becomes Packdeck's only once its outcome is seen.
+    const known = book.codexInstalls?.includes(id) ?? false;
     if (!known) {
-      book.codexInstalls.push(id);
+      book.codexPending = [...(book.codexPending ?? []).filter((item) => item !== id), id];
       saveState(home, state);
     }
     const result = runner.run("codex", args);
     commands.push({ command: ["codex", ...args].join(" "), ...result });
-    if (!known && result.code !== 0 && !hasCodexVersion(codex, slug)) {
-      book.codexInstalls = book.codexInstalls.filter((item) => item !== id);
+    if (!known) {
+      book.codexPending = book.codexPending?.filter((item) => item !== id);
+      if (result.code === 0 || hasCodexVersion(codex, slug)) book.codexInstalls = [...(book.codexInstalls ?? []), id];
       saveState(home, state);
     }
   }
   return commands;
+}
+
+// Settles installs a stopped or unconfirmed Packdeck left pending. Its caller has confirmed that no command an
+// earlier Packdeck started is still running, so the install has ended: a plugin in Codex's cache now is the one it
+// installed, and one that is missing was never installed.
+function settlePendingInstalls(home: string, codexHome: string, state: StateFile): void {
+  const book = state.files[path.join(codexHome, "config.toml")];
+  if (!book?.codexPending?.length) return;
+  for (const id of book.codexPending) {
+    if (hasCodexVersion(codexHome, id.split("@")[0]) && !book.codexInstalls?.includes(id)) {
+      book.codexInstalls = [...(book.codexInstalls ?? []), id];
+    }
+  }
+  delete book.codexPending;
+  saveState(home, state);
 }
 
 function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string]): void {

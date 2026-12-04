@@ -6,7 +6,12 @@ import { PackdeckError } from "./store.ts";
 // Every agent command Packdeck starts has a folder here until Packdeck confirms that the command and every program
 // it started have stopped. A folder outlives a Packdeck that was stopped or could not confirm that, so a later
 // Packdeck can tell whether those programs may still write an agent's settings before it reads or changes them.
-// On macOS and Linux the folder holds the command's process group in "group"; on Windows, its job's name in "job".
+// On macOS and Linux the folder holds the command's process group in "group"; on Windows, its job's name in "job"
+// and the launcher's "result". A folder is removed only once it shows its command stopped; anything Packdeck cannot
+// read keeps settings untouched, and anything that is not a record of this form is left alone.
+const recordName = /^command-[A-Za-z0-9]{6}(-claimed)?$/;
+const recordFiles = ["group", "job", "result"];
+
 function recordsFolder(home: string): string {
   return path.join(home, "commands");
 }
@@ -16,37 +21,70 @@ export function newCommandRecord(home: string): string {
   return fs.mkdtempSync(path.join(recordsFolder(home), "command-"));
 }
 
+export function removeCommandRecord(record: string): void {
+  for (const file of recordFiles) fs.rmSync(path.join(record, file), { force: true });
+  fs.rmdirSync(record);
+}
+
+function refuse(record: string): never {
+  throw new PackdeckError(`An agent command an earlier Packdeck started may still be running, so Packdeck stopped before reading or changing settings. Try again once it has stopped; if it has, delete ${record}`);
+}
+
 export function assertCommandsStopped(home: string): void {
+  const folder = recordsFolder(home);
   let names: string[];
   try {
-    names = fs.readdirSync(recordsFolder(home));
-  } catch {
-    return;
+    if (fs.lstatSync(folder).isSymbolicLink()) refuse(folder);
+    names = fs.readdirSync(folder);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    if (error instanceof PackdeckError) throw error;
+    refuse(folder);
   }
   for (const name of names) {
-    const record = path.join(recordsFolder(home), name);
-    if (process.platform === "win32" ? jobRunning(record) : groupRunning(record)) {
-      throw new PackdeckError(`An agent command an earlier Packdeck started may still be running, so Packdeck stopped before reading or changing settings. Try again once it has stopped; if it has, delete ${record}`);
+    let record = path.join(folder, name);
+    if (!recordName.test(name)) continue;
+    try {
+      if (!fs.lstatSync(record).isDirectory()) continue;
+      if (process.platform === "win32") {
+        if (jobRunning(record)) refuse(record);
+      } else {
+        record = claimed(record);
+        if (groupRunning(record)) refuse(record);
+      }
+      removeCommandRecord(record);
+    } catch (error) {
+      if (error instanceof PackdeckError) throw error;
+      refuse(record);
     }
-    fs.rmSync(record, { recursive: true, force: true });
   }
 }
 
+// A command publishes its group before it starts, into its record. Moving a record that has no group yet means the
+// command can no longer publish one, so it never starts; the watcher claims a record the same way.
+function claimed(record: string): string {
+  if (fs.existsSync(path.join(record, "group")) || record.endsWith("-claimed")) return record;
+  fs.renameSync(record, `${record}-claimed`);
+  return `${record}-claimed`;
+}
+
 function groupRunning(record: string): boolean {
-  let group: number;
+  let text: string;
   try {
-    group = Number(fs.readFileSync(path.join(record, "group"), "utf8"));
-  } catch {
-    // The command records its group as it starts, a moment after the folder is made. A folder that never got one
-    // within a few seconds belongs to a command that never started.
-    return Date.now() - fs.statSync(record).mtimeMs < 5000;
+    text = fs.readFileSync(path.join(record, "group"), "utf8");
+  } catch (error) {
+    // Only a claimed record can lack a group, and its command can no longer start.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
   }
-  if (!(group > 1)) return false;
+  // An empty or partial group is still being published.
+  if (!/^[1-9][0-9]*$/.test(text)) return true;
   try {
-    process.kill(-group, 0);
+    process.kill(-Number(text), 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
   }
 }
 
@@ -78,10 +116,12 @@ function jobRunning(record: string): boolean {
   let name: string;
   try {
     name = fs.readFileSync(path.join(record, "job"), "utf8");
-  } catch {
-    // Packdeck names the job before it starts the launcher, so a folder without one started nothing.
-    return false;
+  } catch (error) {
+    // Packdeck names the job before it starts the launcher, so a record without one started nothing.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
   }
+  if (!/^Local\\packdeck-[0-9a-f-]{36}$/.test(name)) return name !== "";
   const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const check = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobCheck, "utf16le").toString("base64")], {
     stdio: "ignore",
