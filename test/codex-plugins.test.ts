@@ -27,8 +27,16 @@ function withEngine(t: TestContext, codex?: (args: string[]) => CommandResult) {
     registerWithCli: true,
     runner: {
       run(command, args) {
-        if (command === "codex") commands.push(args);
-        return (command === "codex" && codex?.(args)) || { code: 0, stdout: "", stderr: "" };
+        if (command !== "codex") return { code: 0, stdout: "", stderr: "" };
+        commands.push(args);
+        const result = codex?.(args);
+        if (result) return result;
+        // Codex copies the plugin Packdeck offers into its cache whole, as Codex 0.173 does, before the install ends.
+        if (args[1] === "add") {
+          const slug = args[2].split("@")[0];
+          fs.cpSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", slug), path.join(homes.codex, "plugins", "cache", "packdeck", slug, "0.0.0"), { recursive: true });
+        }
+        return { code: 0, stdout: "", stderr: "" };
       },
     },
   });
@@ -55,8 +63,7 @@ test("Codex profile switching installs active profiles and restores only Packdec
   const newline = baseline.includes("\r\n") ? "\r\n" : "\n";
   assert.ok(fs.readFileSync(config, "utf8").includes(`[plugins."pd-daily-mix@packdeck"]${newline}enabled = false${newline}`));
   const version = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
-  fs.mkdirSync(version, { recursive: true });
-  fs.copyFileSync(path.join(fixtures, "matt", "plugin.json"), path.join(version, "plugin.json"));
+  assert.ok(fs.existsSync(path.join(version, "plugin.json")), "Codex's install left its copy");
   engine.restore();
   assert.deepEqual(commands.splice(0), [["plugin", "remove", "pd-daily-mix@packdeck"]]);
   assert.equal(fs.readFileSync(config, "utf8"), baseline);
@@ -86,11 +93,6 @@ test("a Codex removal that may still be running keeps restore's rollback away fr
     engine.createProfile(name);
     engine.addToProfile(name, pack.id, name === "Daily mix" ? "tdd" : undefined);
     engine.on(name);
-  }
-  for (const slug of ["pd-daily-mix", "pd-matt-pocock"]) {
-    const version = path.join(homes.codex, "plugins", "cache", "packdeck", slug, "0.0.0");
-    fs.mkdirSync(version, { recursive: true });
-    fs.copyFileSync(path.join(fixtures, "matt", "plugin.json"), path.join(version, "plugin.json"));
   }
   const claude = path.join(homes.claude, "settings.json");
   const claudeBefore = fs.readFileSync(claude, "utf8");
@@ -265,22 +267,36 @@ test("Codex restore skips uninstall when the recorded plugin version was removed
   engine.on("Daily mix");
   assert.deepEqual(commands.splice(0), [["plugin", "add", "pd-daily-mix@packdeck"]]);
 
-  const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix");
-  fs.mkdirSync(cache, { recursive: true });
+  // Codex may leave the plugin's folder after its version folder is removed.
+  fs.rmSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0"), { recursive: true });
   engine.restore();
   assert.deepEqual(commands, []);
   assert.equal(fs.readFileSync(config, "utf8"), baseline);
 });
 
-function installDailyMix({ homes, engine, commands }: ReturnType<typeof withEngine>): void {
+// A plugin Packdeck installed, then removed and installed again by hand from the same marketplace before Packdeck runs
+// again, is a different copy under the same name. It is not Packdeck's: the first restore leaves it, and switching the
+// profile on refuses it as someone else's.
+test("a Codex plugin removed and installed again by hand between Packdeck runs is left alone by the first restore", (t) => {
+  const context = withEngine(t);
+  const { homes, commands, engine } = context;
+  installDailyMix(context);
+  const version = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
+  fs.rmSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix"), { recursive: true });
+  codexCopiesPlugin(context);
+
+  engine.restore();
+  assert.deepEqual(commands, [], "restore uninstalled nothing");
+  assert.ok(fs.existsSync(path.join(version, "plugin.json")), "the copy installed by hand stays");
+  assert.throws(() => engine.on("Daily mix"), /already installed outside this Packdeck library/);
+});
+
+function installDailyMix({ engine, commands }: ReturnType<typeof withEngine>): void {
   const pack = engine.add(path.join(fixtures, "matt"));
   engine.createProfile("Daily mix");
   engine.addToProfile("Daily mix", pack.id, "tdd");
   engine.on("Daily mix");
   commands.length = 0;
-  const version = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
-  fs.mkdirSync(version, { recursive: true });
-  fs.copyFileSync(path.join(fixtures, "matt", "plugin.json"), path.join(version, "plugin.json"));
 }
 
 for (const [kind, settings] of [
