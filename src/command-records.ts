@@ -48,8 +48,9 @@ function isPackdecks(record: string): boolean {
 }
 
 // Checks the whole record before anything in it is changed, so a folder holding anything else is left alone.
+// A record or records folder reached through a link may lead anywhere, so only a real folder is checked or changed.
 function assertRecordOnly(record: string): void {
-  if (!isPackdecks(record)) {
+  if (!fs.lstatSync(path.dirname(record)).isDirectory() || !fs.lstatSync(record).isDirectory() || !isPackdecks(record)) {
     throw new PackdeckError(`${record} is not an agent command record Packdeck wrote, so Packdeck left it alone`);
   }
   for (const entry of fs.readdirSync(record, { withFileTypes: true })) {
@@ -83,7 +84,10 @@ export function assertCommandsStopped(home: string): void {
     let record = path.join(folder, name);
     if (!recordName.test(name)) continue;
     try {
-      if (!fs.lstatSync(record).isDirectory() || !isPackdecks(record)) continue;
+      const stat = fs.lstatSync(record);
+      // A link may stand where a record was, as the watcher leaves it while that record's command runs.
+      if (stat.isSymbolicLink()) refuse(record);
+      if (!stat.isDirectory() || !isPackdecks(record)) continue;
       assertRecordOnly(record);
       record = claimed(record);
       if (process.platform === "win32" ? jobRunning(record) : groupRunning(record)) refuse(record);
