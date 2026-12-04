@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { libraryRoot, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
-import { assertUniqueNames, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
+import { assertUniqueNames, INSTALLED_AUTHOR, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
 import type { Homes, PackRecord, ProfileMember, SkillRecord } from "./types.ts";
@@ -26,15 +26,19 @@ type Roots = Homes["skillRoots"];
 
 // The folder a pack's skills must stay inside, reached through no link: the configured harness skill root for
 // skills already on this computer, and the library for every other pack. A pack counts as already on this
-// computer by how it was registered (scanInstalled marks it), never by its name or where its skills sit: a folder
-// import can name a saved pack installed:something, and a configured root can be that pack's own files folder.
+// computer by how it was registered, never by its name or where its skills sit: a folder import can name a saved
+// pack installed:something, and a configured root can be that pack's own files folder. scanInstalled marks what it
+// registers; a record it saved before the mark existed is known by the fields it always writes (the author
+// "already on this computer", no commit, no branch). A copied pack carrying those same fields is held to the agent
+// skills folder too, where its library files lie outside and block, so a doubtful record fails closed.
 // An installed pack whose root is no longer configured, or is configured blank (an empty environment override),
 // gets a blank boundary, which holds nothing: the library would still admit a skill registered under it, and a
-// blank path would resolve to the working folder. A record saved before the mark existed is held to the library
-// until the next scan marks it, so its skills outside the library block rather than being read.
+// blank path would resolve to the working folder.
 function boundaryFor(home: string, roots: Roots, packs: PackRecord[]): (packId: string) => string {
   return (packId) => {
-    if (packs.find((pack) => pack.id === packId)?.origin !== "installed") return libraryRoot(home);
+    const pack = packs.find((item) => item.id === packId);
+    const scanned = pack?.origin === "installed" || (packId.startsWith("installed:") && pack?.author === INSTALLED_AUTHOR && pack.commit === null && pack.branch === null);
+    if (!scanned) return libraryRoot(home);
     return roots.find((root) => `installed:${root.id}` === packId && root.path.trim())?.path ?? "";
   };
 }

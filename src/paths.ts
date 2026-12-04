@@ -67,7 +67,7 @@ export function reachedThroughLink(target: string, within: string): boolean {
   const start = full.slice(0, base.length);
   const rest = full.slice(base.length);
   if (rest && !rest.startsWith(path.sep) && !base.endsWith(path.sep)) return true;
-  if (start !== base && !sameFolder(start, base)) return true;
+  if (start !== base && !sameFolderSpelledPlainly(start, base)) return true;
   const steps = rest.split(path.sep).filter(Boolean);
   let current = start;
   for (const step of ["", ...steps]) {
@@ -81,12 +81,24 @@ export function reachedThroughLink(target: string, within: string): boolean {
   return false;
 }
 
-// Two spellings of one plain folder: both are folders, neither is a link, and the file system gives both the same
-// identity. lstat only, as above.
-function sameFolder(one: string, other: string): boolean {
+// Two spellings of one plain folder: the file system gives both the same identity, and every folder the other
+// spelling names from where it first differs is a plain folder, not a link, since lstat on the last folder alone
+// would not see a link earlier on the way. lstat only, as above.
+function sameFolderSpelledPlainly(alias: string, folder: string): boolean {
   try {
-    const [a, b] = [fs.lstatSync(one, { bigint: true }), fs.lstatSync(other, { bigint: true })];
-    return a.isDirectory() && b.isDirectory() && a.dev === b.dev && a.ino === b.ino;
+    const [a, b] = [fs.lstatSync(alias, { bigint: true }), fs.lstatSync(folder, { bigint: true })];
+    if (!a.isDirectory() || !b.isDirectory() || a.dev !== b.dev || a.ino !== b.ino) return false;
+    const parts = alias.split(path.sep);
+    const known = folder.split(path.sep);
+    let at = 0;
+    while (at < parts.length && parts[at] === known[at]) at++;
+    for (let end = Math.max(at, 1); end <= parts.length; end++) {
+      // A drive or root alone ("C:" or "") names the current folder there, so it is read with its separator.
+      const prefix = parts.slice(0, end).join(path.sep);
+      const step = fs.lstatSync(end === 1 ? prefix + path.sep : prefix);
+      if (step.isSymbolicLink() || !step.isDirectory()) return false;
+    }
+    return true;
   } catch {
     return false;
   }
