@@ -718,15 +718,23 @@ function registerCodex(
     // Codex enables a plugin on install. Off profiles use the settings switch without reinstalling.
     if (desired.get(id) !== true) continue;
     const args = ["plugin", "add", id];
-    const result = runner.run("codex", args);
-    commands.push({ command: ["codex", ...args].join(" "), ...result });
-    if (result.code === 0 || hasCodexVersion(codex, slug)) {
+    const recordInstall = () => {
       book.codexInstalls ??= [];
       if (!book.codexInstalls.includes(id)) {
         book.codexInstalls.push(id);
         saveState(home, state);
       }
+    };
+    let result: CommandResult;
+    try {
+      result = runner.run("codex", args);
+    } catch (error) {
+      // An install that may still be running is Packdeck's own, so restore can remove it once it has stopped.
+      if (error instanceof CommandStillRunning) recordInstall();
+      throw error;
     }
+    commands.push({ command: ["codex", ...args].join(" "), ...result });
+    if (result.code === 0 || hasCodexVersion(codex, slug)) recordInstall();
   }
   return commands;
 }
