@@ -1,23 +1,31 @@
 // End-to-end journey for the desktop app the approved Packdeck plan asks for:
-// the Orca panel's actions, driven through the desktop window, its bridge and its engine process.
+// every panel action, driven through the desktop window, its bridge and its engine process.
 // Set PACKDECK_DESKTOP_EXE to drive a packaged app; otherwise it runs the built dist folder.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium, type Browser, type Page } from "playwright-core";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const fixtures = path.resolve(desktop, "..", "test", "fixtures");
 const shots = process.env.PACKDECK_DESKTOP_SHOTS;
+const windows = process.platform === "win32";
 
-function scratchHomes(root: string): NodeJS.ProcessEnv {
+function git(cwd: string, ...args: string[]): void {
+  execFileSync("git", ["-c", "user.name=Packdeck test", "-c", "user.email=test@packdeck.invalid", ...args], { cwd, stdio: "ignore" });
+}
+
+// Scratch Packdeck and agent homes, an installed skill to scan, and a local repository
+// that stands in for a GitHub pack through git's insteadOf rewrite.
+function scratch(root: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { PACKDECK_REGISTER_CLI: "0", PACKDECK_HOME: path.join(root, "packdeck") };
   for (const [name, file, fixture] of [
     ["CLAUDE", "settings.json", "claude-settings.json"],
@@ -35,7 +43,29 @@ function scratchHomes(root: string): NodeJS.ProcessEnv {
     env[`PACKDECK_${name}_SKILLS`] = path.join(root, "skills", name.toLowerCase());
     fs.mkdirSync(env[`PACKDECK_${name}_SKILLS`]!, { recursive: true });
   }
+  fs.cpSync(path.join(fixtures, "ub", "skills", "ub-mode"), path.join(root, "skills", "claude", "ub-mode"), { recursive: true });
+  fs.cpSync(path.join(fixtures, "matt"), path.join(root, "matt"), { recursive: true });
+  fs.writeFileSync(path.join(root, "matt", "skills", "tdd", "notes.md"), "Notes the reader loses\n");
+  const repo = path.join(root, "ponytail");
+  fs.cpSync(path.join(fixtures, "ponytail"), repo, { recursive: true });
+  git(repo, "init", "-q", "-b", "main");
+  git(repo, "add", ".");
+  git(repo, "commit", "-q", "-m", "ponytail");
+  Object.assign(env, { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${pathToFileURL(repo).href}.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/example/ponytail.git" });
   return env;
+}
+
+// An app opened from the Finder or a menu gets a short PATH; the login shell has the user's.
+// This login shell prints a greeting, as startup files can, and puts a logging git first on PATH.
+// The git sleeps while the slow marker exists so the test can quit during a request.
+function loginShell(root: string): NodeJS.ProcessEnv {
+  const tools = path.join(root, "tools");
+  fs.mkdirSync(tools);
+  const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(tools, "git"), `#!/bin/sh\necho "$1" >> '${root}/git.log'\n[ -e '${root}/slow' ] && sleep 3\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  const shell = path.join(root, "login-shell");
+  fs.writeFileSync(shell, `#!/bin/sh\necho "Welcome back"\nPATH='${tools}':"$PATH" exec /bin/sh -c "$2"\n`, { mode: 0o755 });
+  return { SHELL: shell };
 }
 
 async function freePort(): Promise<number> {
@@ -46,26 +76,34 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-async function launch(t: import("node:test").TestContext, root: string): Promise<Page> {
+type App = { page: Page; process: ChildProcess; exited: Promise<unknown>; userData: string };
+
+async function launch(t: import("node:test").TestContext, root: string, env: NodeJS.ProcessEnv): Promise<App> {
   const exe = process.env.PACKDECK_DESKTOP_EXE ?? (createRequire(import.meta.url)("electron") as string);
   const args = process.env.PACKDECK_DESKTOP_EXE ? [] : [desktop];
   const port = await freePort();
+  // Its own Electron profile keeps the app's single-instance lock away from a Packdeck already open.
+  const userData = path.join(root, "user-data");
   // An AppImage starts the app as a child of its own runtime, so the test stops the whole process group.
-  const app = spawn(exe, [...args, `--remote-debugging-port=${port}`], {
-    env: { ...process.env, ...scratchHomes(root) },
+  const child = spawn(exe, [...args, `--user-data-dir=${userData}`, `--remote-debugging-port=${port}`], {
+    env: { ...process.env, ...env },
     stdio: "ignore",
-    detached: process.platform !== "win32",
+    detached: !windows,
   });
+  const exited = child.exitCode === null ? once(child, "exit") : Promise.resolve();
   let browser: Browser | undefined;
   t.after(async () => {
-    await browser?.close();
-    if (process.platform === "win32") app.kill();
-    else process.kill(-app.pid!);
-    fs.rmSync(root, { recursive: true, force: true });
+    await browser?.close().catch(() => undefined);
+    if (child.exitCode === null && child.signalCode === null) {
+      if (windows) child.kill();
+      else process.kill(-child.pid!);
+    }
+    await exited;
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
   });
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; ; tries++) {
-    if (app.exitCode !== null) throw new Error(`Desktop app exited with ${app.exitCode}`);
+    if (child.exitCode !== null) throw new Error(`Desktop app exited with ${child.exitCode}`);
     if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) break;
     if (tries === 300) throw new Error("Desktop app did not open its debugging port");
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -75,86 +113,187 @@ async function launch(t: import("node:test").TestContext, root: string): Promise
   // The debugger can answer before the window has created or loaded its page.
   const page = context.pages()[0] ?? (await context.waitForEvent("page"));
   await page.waitForURL(/panel\.html$/);
-  await page.waitForSelector("#profiles");
-  return page;
+  await page.waitForSelector("#content button");
+  return { page, process: child, exited, userData };
 }
 
 async function shot(page: Page, name: string): Promise<void> {
   if (shots) await page.screenshot({ path: path.join(shots, `${name}.png`) });
 }
 
-async function message(page: Page): Promise<string> {
-  await page.waitForFunction(() => !document.querySelector("#refresh")!.hasAttribute("disabled"));
-  return page.locator("#messages").innerText();
+// While a request runs the panel disables every button it draws; each view always draws one that is otherwise enabled.
+async function idle(page: Page): Promise<void> {
+  await page.waitForFunction(() => document.querySelector("#content button:not([disabled])") !== null);
 }
 
-test("desktop window drives every panel action through the shared engine", { timeout: 120_000 }, async (t) => {
+async function errorText(page: Page): Promise<string> {
+  await idle(page);
+  return (await page.locator("#messages .error").innerText()).replace(/\s*Dismiss$/, "");
+}
+
+async function click(page: Page, name: string | RegExp): Promise<void> {
+  await page.getByRole("button", { name, exact: typeof name === "string" }).click();
+  await idle(page);
+}
+
+async function tab(page: Page, name: string): Promise<void> {
+  await page.getByRole("tab", { name: new RegExp(`^${name}`) }).click();
+}
+
+async function addPack(page: Page, source: string): Promise<void> {
+  if (!(await page.getByLabel("GitHub link or local folder").isVisible())) await page.click("#open-add");
+  await page.getByLabel("GitHub link or local folder").fill(source);
+  await click(page, "Add pack");
+}
+
+async function expand(page: Page, name: string): Promise<void> {
+  const closed = page.getByRole("button", { name: `› ${name}`, exact: true });
+  if (await closed.isVisible()) await closed.click();
+}
+
+async function on(page: Page, name: string): Promise<boolean> {
+  return (await page.getByRole("switch", { name }).getAttribute("aria-checked")) === "true";
+}
+
+test("desktop window drives every panel action through the shared engine", { timeout: 180_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
-  const page = await launch(t, root);
+  const env = { ...scratch(root), ...(windows ? {} : loginShell(root)) };
+  const claude = path.join(root, "claude", "settings.json");
+  const original = fs.readFileSync(claude, "utf8");
+  const { page, userData } = await launch(t, root, env);
+  assert.ok(fs.existsSync(userData), "the app uses the test's own Electron profile");
 
   // The page gets the request bridge and nothing of Node.
-  assert.deepEqual(await page.evaluate(() => [typeof (globalThis as any).require, typeof (globalThis as any).process, Object.keys((window as any).orca.plugin)]), ["undefined", "undefined", ["request"]]);
+  assert.deepEqual(await page.evaluate(() => [typeof (globalThis as any).require, typeof (globalThis as any).process, typeof (window as any).packdeckRequest]), ["undefined", "undefined", "function"]);
   assert.equal(await page.evaluate(() => window.open("https://example.com") === null), true);
-  await assert.rejects(page.evaluate(() => (window as any).orca.plugin.request("packdeck.nothing")), /Unknown Packdeck request: packdeck\.nothing/);
+  await assert.rejects(page.evaluate(() => (window as any).packdeckRequest("packdeck.nothing")), /Unknown Packdeck request: packdeck\.nothing/);
 
-  // An engine error reaches the panel as the engine's own message.
-  await page.fill("#source", path.join(root, "missing-folder"));
-  await page.click("#add-pack");
-  assert.doesNotMatch(await message(page), /^$|Error invoking remote method/);
-  assert.equal(await page.locator("#messages .error").count(), 1);
+  // Errors reach the panel: the panel's own check, and the engine's message without Electron's wording.
+  await page.getByRole("button", { name: "Create first profile" }).click();
+  await click(page, "Create");
+  assert.equal(await errorText(page), "Enter a profile name.");
+  await addPack(page, path.join(root, "missing-folder"));
+  assert.doesNotMatch(await errorText(page), /^$|Error invoking remote method/);
 
-  await page.fill("#source", path.join(fixtures, "matt"));
-  await page.click("#add-pack");
-  await message(page);
-  assert.equal(await page.inputValue("#pack"), "matt");
-  await page.click("#scan");
-  await message(page);
+  // Library: a local folder, a GitHub pack, and installed skills from a scan.
+  await addPack(page, path.join(root, "matt"));
+  assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
+  await addPack(page, "https://github.com/example/ponytail");
+  assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
+  await click(page, "Scan installed agent skills");
+  const library = await page.locator("#content").innerText();
+  for (const pack of ["matt", "example/ponytail", "installed:claude"]) assert.match(library, new RegExp(`[›⌄] ${pack}\\n`));
+  assert.match(await page.getByRole("tab", { name: /^Library/ }).innerText(), /Library 3/);
+  if (!windows) assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/, "the engine found git on the login shell's PATH");
 
-  await page.fill("#profile-name", "Daily mix");
-  await page.click("#create-profile");
-  await message(page);
-  await page.selectOption("#skill", "tdd");
-  await page.waitForSelector("#file");
-  await page.click("#add-skill");
-  await message(page);
-  assert.match(await page.locator("#members").innerText(), /tdd · matt/);
+  // Profiles: a single skill in one, a whole pack in another, each with its own switch.
+  await tab(page, "Profiles");
+  for (const name of ["Daily", "Review"]) {
+    if (!(await page.getByLabel("New profile name").isVisible())) await page.getByRole("button", { name: "+ New profile" }).click();
+    await page.getByLabel("New profile name").fill(name);
+    await click(page, "Create");
+  }
+  await tab(page, "Library");
+  await page.getByLabel("Target profile for quick add").selectOption("Daily");
+  await expand(page, "matt");
+  await page.locator(".item", { hasText: "tdd" }).getByRole("button", { name: "+ Add" }).click();
+  await idle(page);
+  await page.getByLabel("Target profile for quick add").selectOption("Review");
+  await page.locator(".card", { hasText: "example/ponytail" }).getByRole("button", { name: "+ Pack" }).click();
+  await idle(page);
+  await tab(page, "Profiles");
+  await expand(page, "Daily");
+  assert.match(await page.locator(".card", { hasText: "Daily" }).innerText(), /tdd · matt/);
+  await page.getByRole("button", { name: "⌄ Daily" }).click();
+  await expand(page, "Review");
+  assert.match(await page.locator(".card", { hasText: "Review" }).innerText(), /example\/ponytail · Whole pack/);
 
-  const claude = path.join(root, "claude", "settings.json");
-  const before = fs.readFileSync(claude, "utf8");
-  await page.getByLabel("Enable Daily mix").check();
-  await message(page);
-  assert.equal(await page.getByLabel("Enable Daily mix").isChecked(), true);
-  assert.notEqual(fs.readFileSync(claude, "utf8"), before);
+  await page.getByRole("switch", { name: "Toggle Daily" }).click();
+  await idle(page);
+  await page.getByRole("switch", { name: "Toggle Review" }).click();
+  await idle(page);
+  assert.equal(await page.locator("#active-count").innerText(), "2 on");
+  const bothOn = fs.readFileSync(claude, "utf8");
+  assert.notEqual(bothOn, original);
+  await page.getByRole("switch", { name: "Toggle Daily" }).click();
+  await idle(page);
+  assert.deepEqual([await on(page, "Toggle Daily"), await on(page, "Toggle Review")], [false, true]);
+  assert.equal(await page.locator("#active-count").innerText(), "1 on");
+  assert.notEqual(fs.readFileSync(claude, "utf8"), original, "Review's settings stay on");
+  await shot(page, "profiles-review-on");
 
-  await page.selectOption("#file", "SKILL.md");
-  await page.waitForSelector("#reader pre");
-  assert.equal((await page.locator("#reader pre").innerText()).trim(), fs.readFileSync(path.join(fixtures, "matt", "skills", "tdd", "SKILL.md"), "utf8").trim());
-  await shot(page, "profile-on-reading-skill");
+  // Removing the whole pack from Review switches its settings back.
+  await click(page, "Remove example/ponytail from Review");
+  assert.match(await page.locator(".card", { hasText: "Review" }).innerText(), /No packs or skills added yet/);
 
-  await page.getByLabel("Enable tdd").uncheck();
-  await message(page);
-  assert.equal(await page.getByLabel("Enable tdd").isChecked(), false);
+  // Reader: a skill's files, and the engine's error for a file gone from the library.
+  await tab(page, "Library");
+  await page.locator(".item", { hasText: "tdd" }).getByRole("button", { name: "tdd", exact: true }).click();
+  await idle(page);
+  assert.equal(await page.locator(".reader h1").innerText(), "Test-Driven Development");
+  await shot(page, "reader-skill");
+  const copied = fs.readdirSync(path.join(root, "packdeck", "library"), { recursive: true, encoding: "utf8" }).find((file) => file.endsWith("notes.md"))!;
+  fs.rmSync(path.join(root, "packdeck", "library", copied));
+  await click(page, "notes.md");
+  assert.equal(await errorText(page), "no file notes.md");
+  await page.getByRole("switch", { name: "Toggle tdd" }).click();
+  await idle(page);
+  assert.equal(await on(page, "Toggle tdd"), false);
+  await click(page, "← Library");
 
-  await page.click("summary");
-  await page.getByLabel("Switch installed plugins for individual skills").check();
-  await message(page);
-  assert.equal(await page.getByLabel("Switch installed plugins for individual skills").isChecked(), true);
-  await page.click("#fingerprint");
-  await message(page);
-  assert.notEqual(await page.locator("#fingerprints").innerText(), "");
-  await page.click("#restore");
-  await message(page);
-  assert.equal(await page.getByLabel("Enable Daily mix").isChecked(), false);
+  // Settings: the single-skill setting, fingerprints, and restore.
+  await tab(page, "Settings");
+  await page.getByRole("switch", { name: "Switch installed plugins for individual skills" }).click();
+  await idle(page);
+  assert.equal(await on(page, "Switch installed plugins for individual skills"), true);
+  await click(page, "Inspect");
+  assert.notEqual(await page.locator(".fingerprints").innerText(), "");
+  await tab(page, "Profiles");
+  await page.getByRole("switch", { name: "Toggle Daily" }).click();
+  await idle(page);
+  assert.notEqual(fs.readFileSync(claude, "utf8"), original);
+  await tab(page, "Settings");
+  await click(page, "Restore settings");
+  await click(page, "Confirm restore");
+  assert.equal(await page.locator("#active-count").innerText(), "All off");
+  assert.equal(fs.readFileSync(claude, "utf8"), original, "restore puts Claude Code's settings back");
   await shot(page, "after-restore");
 
-  await page.click("#members >> text=Remove from profile");
-  await message(page);
-  await page.click("#remove-pack >> text=Remove pack");
-  await page.click("#remove-pack >> text=Confirm removal");
-  await message(page);
-  assert.deepEqual(await page.locator("#pack option").allInnerTexts(), ["Choose a pack"]);
+  // A pack leaves the library once no profile holds it.
+  await tab(page, "Profiles");
+  await expand(page, "Daily");
+  await click(page, "Remove tdd from Daily");
+  await tab(page, "Library");
+  await expand(page, "matt");
+  await page.locator(".card", { hasText: "Matt Pocock" }).getByRole("button", { name: "Remove pack" }).click();
+  await click(page, "Confirm remove");
+  assert.doesNotMatch(await page.locator("#content").innerText(), /[›⌄] matt\n/);
+});
 
-  // Last, because Playwright then waits on the navigation the window refused.
-  await page.evaluate(() => { location.href = "https://example.com"; });
-  assert.equal(await page.evaluate(() => location.protocol), "file:");
+test("the window loads only the panel's own files and refuses navigation", { timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  let hits = 0;
+  const server = http.createServer((_request, response) => { hits++; response.end("<title>elsewhere</title>"); }).listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await once(server, "listening");
+  const elsewhere = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/`;
+  const { page } = await launch(t, root, scratch(root));
+
+  await assert.rejects(page.evaluate((url) => fetch(url), elsewhere));
+  await page.evaluate((url) => { location.href = url; }, elsewhere);
+  await assert.rejects(page.waitForURL(elsewhere, { timeout: 3000 }));
+  assert.match(page.url(), /panel\.html$/);
+  assert.equal(hits, 0);
+});
+
+test("quitting waits for a request already sent", { skip: windows && "the login shell, and so the slow git, is for macOS and Linux", timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const app = await launch(t, root, { ...scratch(root), ...loginShell(root) });
+  fs.writeFileSync(path.join(root, "slow"), "");
+  void app.page.evaluate(() => (window as any).packdeckRequest("packdeck.add", { source: "https://github.com/example/ponytail", folders: [] })).catch(() => undefined);
+  while (!fs.existsSync(path.join(root, "git.log"))) await new Promise((resolve) => setTimeout(resolve, 50));
+  await app.page.evaluate(() => window.close()).catch(() => undefined);
+  await app.exited;
+  const packs = fs.readdirSync(path.join(root, "packdeck", "library"), { recursive: true, encoding: "utf8" });
+  assert.ok(packs.some((file) => file.endsWith(path.join("ponytail", "SKILL.md"))), "the pack finished saving before the app quit");
 });
