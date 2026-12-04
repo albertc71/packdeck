@@ -1,8 +1,9 @@
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
+import { newCommandRecord } from "./command-records.ts";
 import { homesFromEnv, packDir, pluginSlug } from "./paths.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
@@ -247,41 +248,56 @@ function timedOut(command: string, stdout: string): Result {
 // A terminal's Ctrl+C reaches only Packdeck's process group. So while Packdeck holds the command, including
 // while it waits for programs the command left running, a watcher outside that group sends the group the same
 // interrupt if Packdeck stops. The watcher starts first, so the command records its group in a file for it.
+// A program can ignore the interrupt - a noninteractive shell starts background programs that way - so after a
+// grace period the watcher kills the group. It removes the command's record only once the group is empty.
 const watchParent = [
-  'parent=$1; folder=$2',
+  'parent=$1; record=$2',
   'while kill -0 "$parent" 2>/dev/null; do sleep 0.2; done',
   // Packdeck may have stopped before the command recorded its group.
-  '[ -s "$folder/group" ] || sleep 1',
-  // dash's kill reads "-INT --" as a number, so the signal is named with -s.
-  '[ -s "$folder/group" ] && kill -s INT -- "-$(cat "$folder/group")"',
-  'rm -rf "$folder"',
+  '[ -s "$record/group" ] || sleep 1',
+  '[ -s "$record/group" ] || { rm -rf "$record"; exit; }',
+  'group=-$(cat "$record/group")',
+  // dash's kill reads "-INT --" as a number, so signals are named with -s.
+  'kill -s INT -- "$group" 2>/dev/null',
+  'waited=0',
+  'while kill -s 0 -- "$group" 2>/dev/null; do',
+  // Five seconds after the interrupt the group is killed; ten seconds after that the record stays, unconfirmed.
+  '  [ $waited -eq 25 ] && kill -s KILL -- "$group" 2>/dev/null',
+  '  [ $waited -eq 75 ] && exit',
+  '  sleep 0.2; waited=$((waited + 1))',
+  'done',
+  'rm -rf "$record"',
 ].join("\n");
 const recordGroup = 'printf %s "$$" > "$0"; exec "$@"';
 
-function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string): Result {
+function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string, records: string): Result {
   const deadline = Date.now() + limit.timeout;
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-command-"));
-  const watcher = spawn("/bin/sh", ["-c", watchParent, "packdeck", String(process.pid), folder], { detached: true, stdio: "ignore" });
+  const record = newCommandRecord(records);
+  const watcher = spawn("/bin/sh", ["-c", watchParent, "packdeck", String(process.pid), record], { detached: true, stdio: "ignore" });
   // A watcher that fails to start reports it here, after Packdeck has already refused to run the command.
   watcher.on("error", () => {});
   watcher.unref();
-  try {
-    if (!watcher.pid) throw new PackdeckError(`Could not start ${command}: /bin/sh did not start`);
-    const run = spawnSync("/bin/sh", ["-c", recordGroup, path.join(folder, "group"), command, ...args], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      env,
-      detached: true,
-      ...limit,
-    });
-    // However the run ended - the command finished, hit the time limit or wrote too much output - programs it
-    // started may still be in its group and could write the agent's settings. They get what is left of the limit.
-    if (run.pid > 1 && !emptyGroup(run.pid, deadline, command, home)) return timedOut(command, run.stdout ?? "");
-    return resultOf(command, run);
-  } finally {
+  const stopped = () => {
     watcher.kill();
-    fs.rmSync(folder, { recursive: true, force: true });
+    fs.rmSync(record, { recursive: true, force: true });
+  };
+  if (!watcher.pid) {
+    stopped();
+    throw new PackdeckError(`Could not start ${command}: /bin/sh did not start`);
   }
+  const run = spawnSync("/bin/sh", ["-c", recordGroup, path.join(record, "group"), command, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env,
+    detached: true,
+    ...limit,
+  });
+  // However the run ended - the command finished, hit the time limit or wrote too much output - programs it
+  // started may still be in its group and could write the agent's settings. They get what is left of the limit.
+  // If emptyGroup cannot confirm the group stopped it throws, and the watcher and record stay for a later Packdeck.
+  const finished = run.pid > 1 ? emptyGroup(run.pid, deadline, command, home) : true;
+  stopped();
+  return finished ? resultOf(command, run) : timedOut(command, run.stdout ?? "");
 }
 
 // Waits until the group is empty and says whether it emptied by the deadline; at the deadline it kills the group.
@@ -311,21 +327,23 @@ function emptyGroup(leader: number, deadline: number, command: string, home: str
   return !killedAt;
 }
 
-// Exit codes the Windows job launcher gives for a command it stopped at its time limit.
-const STOPPED = 0x50440001;
-const NOT_STOPPED = 0x50440002;
-
 // Windows has no process groups, so the command runs in a job object. It starts suspended and joins the job
 // before it runs; every program it starts joins the job too and cannot leave it. The launcher waits until the job
 // holds no process, and at the time limit ends the whole job and waits for that. The job also ends if the launcher
-// itself is stopped. Packdeck tracks nothing by process id.
+// itself is stopped. Packdeck tracks nothing by process id. The job is named, so a later Packdeck can tell whether
+// it still holds a program, and the launcher writes how the command ended to a file only once that is confirmed:
+// "exited", "stopped" at the time limit, or "not-started". A launcher that ends any other way confirms nothing.
 const jobLauncher = `$ErrorActionPreference = 'Stop'
 # Progress records would reach the command's error output, which Packdeck reads.
 $ProgressPreference = 'SilentlyContinue'
 $line = $env:PACKDECK_JOB_LINE
 $limit = [uint32]$env:PACKDECK_JOB_LIMIT
-[Environment]::SetEnvironmentVariable('PACKDECK_JOB_LINE', $null)
-[Environment]::SetEnvironmentVariable('PACKDECK_JOB_LIMIT', $null)
+$name = $env:PACKDECK_JOB_NAME
+$result = $env:PACKDECK_JOB_RESULT
+foreach ($key in 'PACKDECK_JOB_LINE', 'PACKDECK_JOB_LIMIT', 'PACKDECK_JOB_NAME', 'PACKDECK_JOB_RESULT') {
+  [Environment]::SetEnvironmentVariable($key, $null)
+}
+try {
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -372,9 +390,9 @@ public static class PackdeckJob {
     return Marshal.ReadInt32(accounting, 40) == 0;
   }
 
-  public static int Run(string line, uint limit) {
+  public static int Run(string line, uint limit, string name) {
     Stopwatch clock = Stopwatch.StartNew();
-    IntPtr job = CreateJobObject(IntPtr.Zero, null);
+    IntPtr job = CreateJobObject(IntPtr.Zero, name);
     if (job == IntPtr.Zero) throw new Win32Exception();
     // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9): LimitFlags at byte 16, KILL_ON_JOB_CLOSE, so a stopped
     // launcher takes the job with it.
@@ -427,21 +445,25 @@ public static class PackdeckJob {
   }
 }
 '@
-try {
-  $code = [PackdeckJob]::Run($line, $limit)
+  $code = [PackdeckJob]::Run($line, $limit, $name)
 } catch {
   # PowerShell would write the error as XML, since its error output is a pipe.
   $message = $_.Exception.GetBaseException().Message
-  if ([PackdeckJob]::Running) {
+  # Add-Type itself may have failed, before the class exists.
+  if (([Management.Automation.PSTypeName]'PackdeckJob').Type -and [PackdeckJob]::Running) {
     [Console]::Error.WriteLine("Could not confirm that $line stopped: $message")
-    exit ${NOT_STOPPED}
+    exit 1
   }
   [Console]::Error.WriteLine("Could not start $line" + ': ' + $message)
+  [IO.File]::WriteAllText($result, 'not-started')
   exit 1
 }
-if ([PackdeckJob]::Running) { exit ${NOT_STOPPED} }
-if ([PackdeckJob]::Outcome -eq 1) { exit ${STOPPED} }
-if ([PackdeckJob]::Outcome -eq 2) { exit ${NOT_STOPPED} }
+if ([PackdeckJob]::Running -or [PackdeckJob]::Outcome -eq 2) { exit 1 }
+if ([PackdeckJob]::Outcome -eq 1) {
+  [IO.File]::WriteAllText($result, 'stopped')
+  exit 1
+}
+[IO.File]::WriteAllText($result, 'exited')
 exit $code
 `;
 
@@ -489,24 +511,37 @@ function windowsCommandLine(command: string, args: string[], env: NodeJS.Process
   return [command, ...args].map(quoteWindowsArgument).join(" ");
 }
 
-function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string): Result {
+function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string, records: string): Result {
   const childEnv = windowsEnv(env);
   const line = windowsCommandLine(command, args, childEnv);
   const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const record = newCommandRecord(records);
+  const name = `Local\\packdeck-${randomUUID()}`;
+  fs.writeFileSync(path.join(record, "job"), name);
+  const result = path.join(record, "result");
   const run = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     // The job's wait takes milliseconds up to 0xFFFFFFFE; 0xFFFFFFFF would mean no limit.
-    env: { ...childEnv, PACKDECK_JOB_LINE: line, PACKDECK_JOB_LIMIT: String(Math.min(limit.timeout, 0xfffffffe)) },
+    env: { ...childEnv, PACKDECK_JOB_LINE: line, PACKDECK_JOB_LIMIT: String(Math.min(limit.timeout, 0xfffffffe)), PACKDECK_JOB_NAME: name, PACKDECK_JOB_RESULT: result },
     // The launcher keeps the time limit; this one only ends a launcher that never answers.
     timeout: limit.timeout + 60_000,
     killSignal: limit.killSignal,
   });
-  if (run.status === STOPPED) return timedOut(command, run.stdout ?? "");
-  // A launcher that was stopped, for running too long or writing too much output, ends its job as it goes,
-  // but nothing confirms the job emptied; neither does a launcher that reports so.
-  if (run.status === NOT_STOPPED || (run.error && run.pid)) throw new CommandStillRunning(command, home);
-  return resultOf(command, run);
+  let outcome = "not-started";
+  // A launcher that never started ran nothing. Otherwise only the launcher's written result confirms the job
+  // emptied: a launcher that was stopped, for running too long or writing too much output, or that ended abruptly,
+  // can leave an exit status without confirming it.
+  if (run.pid) {
+    try {
+      outcome = fs.readFileSync(result, "utf8");
+    } catch {
+      outcome = "";
+    }
+  }
+  if (!["exited", "stopped", "not-started"].includes(outcome)) throw new CommandStillRunning(command, home);
+  fs.rmSync(record, { recursive: true, force: true });
+  return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
 }
 
 export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
@@ -521,7 +556,7 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   return {
     run(command: string, args: string[]): Result {
       const run = process.platform === "win32" ? runInJob : runInGroup;
-      return run(command, args, agentEnvs.get(command) ?? process.env, commandLimit(env), agentHomes.get(command) ?? homes.gemini);
+      return run(command, args, agentEnvs.get(command) ?? process.env, commandLimit(env), agentHomes.get(command) ?? homes.gemini, homes.packdeck);
     },
   };
 }
