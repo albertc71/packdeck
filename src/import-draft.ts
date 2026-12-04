@@ -11,7 +11,7 @@ import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, t
 import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
 import { checkLink, fetchPublic, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS, resolvePublic, stopReason, type NetworkOptions, type ResolvedAddress } from "./net-guard.ts";
-import { ARCHIVE_MAX_BYTES, countFile, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
+import { ARCHIVE_MAX_BYTES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
 import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
 
@@ -103,7 +103,7 @@ function findManifests(root: string, selected: string): string[] {
   return [...new Set(found)].sort();
 }
 
-function treeHash(root: string): string {
+function treeHash(root: string, totals?: SourceTotals): string {
   const hash = createHash("sha256");
   let size = 0;
   let count = 0;
@@ -114,6 +114,7 @@ function treeHash(root: string): string {
       if (entry.isSymbolicLink()) throw new PackdeckError("links are not allowed in an imported source");
       if (entry.isDirectory()) walk(file);
       else if (entry.isFile()) {
+        if (totals) inTime(totals);
         const stat = fs.statSync(file);
         size += stat.size;
         if (++count > 10000 || size > 100 * 1024 * 1024) throw new PackdeckError("source is too large");
@@ -127,9 +128,9 @@ function treeHash(root: string): string {
   return hash.digest("hex");
 }
 
-function describeTree(home: string, id: string, source: string, publicSource: boolean, originalHash: string | null, packId: string, fallback: string, commit: string | null, branch: string | null, defaultBranch: string | null, subpath: string): ImportDraft {
+function describeTree(home: string, id: string, source: string, publicSource: boolean, originalHash: string | null, packId: string, fallback: string, commit: string | null, branch: string | null, defaultBranch: string | null, subpath: string, totals?: SourceTotals): ImportDraft {
   const files = path.join(directory(home, id), "files");
-  const hash = treeHash(files);
+  const hash = treeHash(files, totals);
   const selectedRoot = path.resolve(files, subpath);
   if (selectedRoot !== files && !selectedRoot.startsWith(files + path.sep)) throw new PackdeckError("source is outside the repository");
   if (!fs.existsSync(selectedRoot) || !fs.statSync(selectedRoot).isDirectory()) throw new PackdeckError("no such source folder");
@@ -246,7 +247,7 @@ async function requireGitPinning(context: StageContext): Promise<void> {
 // Git's own redirect following stays off. The guarded download asks the remote for its refs and
 // checks every redirect on the way; Git then talks only to the repository where that ended.
 async function publicRemote(context: StageContext, remote: string): Promise<URL> {
-  const probe = await fetchPublic(`${remote.replace(/\/+$/, "")}/info/refs?service=git-upload-pack`, context.network, { signal: context.signal });
+  const probe = await fetchPublic(`${remote.replace(/\/+$/, "")}/info/refs?service=git-upload-pack`, context.network, { signal: context.signal, discardBody: true });
   const final = new URL(probe.url);
   if (!final.pathname.endsWith("/info/refs")) throw new PackdeckError("the Git host redirected to something that is not a repository");
   final.pathname = final.pathname.slice(0, -"/info/refs".length);
@@ -356,8 +357,11 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   const commit = (await git(["rev-parse", "FETCH_HEAD"], context.files)).trim();
   if (commitId.test(wanted) && commit !== wanted.toLowerCase()) throw new PackdeckError("the fetched commit is not the pinned one");
   if (target.catalog !== undefined) {
-    const catalog = catalogPath ? await git(["cat-file", "blob", `FETCH_HEAD:${catalogPath}`], context.files).catch(() => null) : null;
-    if (catalog === null || sha256(Buffer.from(catalog, "utf8")) !== target.catalog) throw new PackdeckError("the marketplace file differs at the fetched commit; stage the entry again");
+    const { link, entry } = target.catalog;
+    const text = catalogPath ? await git(["cat-file", "blob", `FETCH_HEAD:${catalogPath}`], context.files).catch(() => null) : null;
+    let listed: GitSource | null = null;
+    try { listed = marketplaceEntries(new URL(link), JSON.parse(text ?? "")).find((item) => item.name === entry)?.stage as GitSource | null; } catch {}
+    if (!listed?.catalog || (listed.subpath ?? "") !== (target.subpath ?? "")) throw new PackdeckError("the marketplace entry differs at the fetched commit; stage the entry again");
   }
   // The tree's file count and sizes are checked before anything is written out of Git's store.
   let tree: string;
@@ -378,7 +382,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   await git(["checkout", "--detach", "FETCH_HEAD"], context.files);
   removeTree(path.join(context.files, ".git"), true);
   const label = target.sha && !target.ref ? null : ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
-  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.author, commit, label, defaultBranch, subpath);
+  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.author, commit, label, defaultBranch, subpath, context.totals);
   draft.links = links;
   draft.sourceKind = "git";
   draft.version = commit;
@@ -392,7 +396,7 @@ async function stageArchive(context: StageContext, target: Extract<LinkSource, {
   const digest = sha256(fetched.bytes);
   if (target.sha256 && digest !== target.sha256) throw new PackdeckError(`archive SHA-256 is ${digest}, not the pinned ${target.sha256}`);
   extractArchive(fetched.bytes, context.files, context.totals);
-  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "");
+  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "", context.totals);
   draft.sourceKind = "archive";
   draft.version = `sha256:${digest}`;
   return keepOnlySkill(draft, target.skill);
@@ -422,7 +426,7 @@ async function stageSkillFile(context: StageContext, target: Extract<LinkSource,
   const folder = skillFolderName(text, decodeURIComponent(parts.at(-2) ?? "skill"));
   fs.mkdirSync(path.join(context.files, folder), { recursive: true });
   fs.writeFileSync(path.join(context.files, folder, "SKILL.md"), fetched.bytes);
-  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "");
+  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "", context.totals);
   draft.sourceKind = "skill-file";
   draft.version = `sha256:${sha256(fetched.bytes)}`;
   return draft;
@@ -484,7 +488,7 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
       skillText(fs.readFileSync(path.join(folder, "SKILL.md")));
     } else throw new PackdeckError(`${name} has no files or artifact in the index`);
   }
-  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "");
+  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "", context.totals);
   // A file-list index pins no file bytes, so the version is the reviewed snapshot's own hash and
   // the index digest is kept beside it as where that snapshot came from.
   draft.sourceKind = "well-known";
@@ -495,7 +499,7 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
 
 async function marketplace(url: URL, network: NetworkOptions, signal?: AbortSignal) {
   const fetched = await fetchPublic(rawGithubFile(url), network, { signal, maxBytes: SMALL_FILE_BYTES });
-  return marketplaceEntries(url, json(fetched.bytes, "the marketplace file"), sha256(fetched.bytes));
+  return marketplaceEntries(url, json(fetched.bytes, "the marketplace file"));
 }
 
 async function resolveStage(context: StageContext, parsed: LinkSource, entry: string | undefined): Promise<ImportDraft> {
@@ -571,7 +575,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
       controller.signal.addEventListener("abort", stop, { once: true });
       child.stdin?.end();
     });
-    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0 }, git };
+    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS }, git };
     const draft = await resolveStage(context, parsed, options.entry);
     draft.checks = runChecks(home, draft);
     cancelled();
