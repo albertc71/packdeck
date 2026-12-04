@@ -114,7 +114,13 @@ export function parseSource(source: string): {
 
 // The engine runs git and agent commands synchronously, and the desktop app waits for a running request
 // before it quits, so a stuck command must fail rather than wait forever. Clones of large packs need minutes.
-export const COMMAND_TIMEOUT_MS = 5 * 60 * 1000;
+// A synchronous call cannot send SIGTERM and later escalate: it sends one signal at the timeout and then waits
+// for the command to exit, so a command that ignores SIGTERM would still hang. SIGKILL ends only that command;
+// the engine process survives and reports the failure.
+export const COMMAND_LIMIT = {
+  timeout: Number(process.env.PACKDECK_COMMAND_TIMEOUT_MS) || 5 * 60 * 1000,
+  killSignal: "SIGKILL",
+} as const;
 
 function gitEnv(): NodeJS.ProcessEnv {
   return { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
@@ -127,7 +133,7 @@ function repoIdOf(git: string): string {
 function listedRefs(git: string): string[] {
   let text = "";
   try {
-    text = execFileSync("git", ["ls-remote", "--heads", "--tags", git], { timeout: COMMAND_TIMEOUT_MS, encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "pipe"] });
+    text = execFileSync("git", ["ls-remote", "--heads", "--tags", git], { ...COMMAND_LIMIT, encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "pipe"] });
   } catch {
     throw new PackdeckError(`cannot read branches for ${git}`);
   }
@@ -288,16 +294,16 @@ function located(source: string): { id: string; git: string | null; subpath: str
 function cloneGit(git: string, directory: string, branch: string | null, commit: boolean): void {
   const env = gitEnv();
   if (commit && branch) {
-    execFileSync("git", ["init"], { timeout: COMMAND_TIMEOUT_MS, cwd: directory, env, stdio: "pipe" });
-    execFileSync("git", ["remote", "add", "origin", git], { timeout: COMMAND_TIMEOUT_MS, cwd: directory, env, stdio: "pipe" });
-    execFileSync("git", ["fetch", "--depth", "1", "origin", branch], { timeout: COMMAND_TIMEOUT_MS, cwd: directory, env, stdio: "pipe" });
-    execFileSync("git", ["checkout", "FETCH_HEAD"], { timeout: COMMAND_TIMEOUT_MS, cwd: directory, env, stdio: "pipe" });
+    execFileSync("git", ["init"], { ...COMMAND_LIMIT, cwd: directory, env, stdio: "pipe" });
+    execFileSync("git", ["remote", "add", "origin", git], { ...COMMAND_LIMIT, cwd: directory, env, stdio: "pipe" });
+    execFileSync("git", ["fetch", "--depth", "1", "origin", branch], { ...COMMAND_LIMIT, cwd: directory, env, stdio: "pipe" });
+    execFileSync("git", ["checkout", "FETCH_HEAD"], { ...COMMAND_LIMIT, cwd: directory, env, stdio: "pipe" });
     return;
   }
   const args = ["clone", "--depth", "1"];
   if (branch) args.push("--branch", branch);
   args.push(git, directory);
-  execFileSync("git", args, { timeout: COMMAND_TIMEOUT_MS, env, stdio: "pipe" });
+  execFileSync("git", args, { ...COMMAND_LIMIT, env, stdio: "pipe" });
 }
 
 function ambiguousRef(parsed: ReturnType<typeof parseSource>): boolean {
@@ -345,14 +351,14 @@ function reopen(home: string, existing: PackRecord, skillFolders: string[], subp
 function checkedOut(directory: string, fallback: string | null, commit: boolean, named: boolean): { branch: string | null; defaultBranch: string | null } {
   let checked: string | null = null;
   try {
-    const name = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { timeout: COMMAND_TIMEOUT_MS, cwd: directory, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    const name = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { ...COMMAND_LIMIT, cwd: directory, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
     if (name && name !== "HEAD") checked = name;
   } catch {
     checked = null;
   }
   let defaultBranch: string | null = null;
   try {
-    const text = execFileSync("git", ["ls-remote", "--symref", "origin", "HEAD"], { timeout: COMMAND_TIMEOUT_MS, cwd: directory, encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "pipe"] });
+    const text = execFileSync("git", ["ls-remote", "--symref", "origin", "HEAD"], { ...COMMAND_LIMIT, cwd: directory, encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "pipe"] });
     defaultBranch = text.match(/ref: refs\/heads\/([^\s]+)\tHEAD/)?.[1] ?? null;
   } catch {
     defaultBranch = null;
@@ -387,7 +393,7 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
       if (error instanceof PackdeckError) throw error;
       throw new PackdeckError(`cannot add ${source}`);
     }
-    commit = execFileSync("git", ["rev-parse", "HEAD"], { timeout: COMMAND_TIMEOUT_MS, cwd: directory, encoding: "utf8" }).trim();
+    commit = execFileSync("git", ["rev-parse", "HEAD"], { ...COMMAND_LIMIT, cwd: directory, encoding: "utf8" }).trim();
   } else if (parsed.local) {
     fs.cpSync(parsed.local, directory, { recursive: true });
   }
