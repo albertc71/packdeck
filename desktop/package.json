@@ -2,7 +2,7 @@
   "name": "packdeck-desktop",
   "productName": "Packdeck",
   "version": "0.1.0",
-  "description": "Build and switch skill profiles for Claude Code, Codex, Antigravity and Grok Build.",
+  "description": "Build and switch skill profiles for Claude Code, Codex and Antigravity, and scan Grok Build skills.",
   "author": "Packdeck",
   "homepage": "https://github.com/albertc71/packdeck",
   "license": "UNLICENSED",
@@ -12,7 +12,7 @@
   "scripts": {
     "build": "node build.mjs",
     "start": "node build.mjs && electron .",
-    "dist": "node build.mjs && electron-builder",
+    "dist": "node build.mjs && electron-builder --publish never",
     "test:e2e": "node build.mjs && node --test test/desktop.e2e.test.ts"
   },
   "devDependencies": {
@@ -24,6 +24,7 @@
   "build": {
     "appId": "dev.packdeck.desktop",
     "productName": "Packdeck",
+    "publish": null,
     "directories": {
       "output": "release"
     },
@@ -48,7 +49,10 @@
     },
     "mac": {
       "target": "dmg",
-      "category": "public.app-category.developer-tools"
+      "category": "public.app-category.developer-tools",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "notarize": false
     },
     "linux": {
       "target": [
