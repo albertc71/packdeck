@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { libraryRoot, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { insideRoot, libraryRoot, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { assertUniqueNames, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
-import type { Homes, ProfileMember, SkillRecord } from "./types.ts";
+import type { Homes, PackRecord, ProfileMember, SkillRecord } from "./types.ts";
 import { attachReview, buildReport, clashFindings, Collector, containedInventory, describeBlockers, LIMITS, scanTree, type CheckReport, type Finding } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
@@ -25,13 +25,17 @@ interface MixDraft {
 type Roots = Homes["skillRoots"];
 
 // The folder a pack's skills must stay inside, reached through no link: the configured harness skill root for
-// skills already on this computer, which scanInstalled registers where they are, and the library for every other
-// pack. An installed pack whose root is no longer configured, or is configured blank (an empty environment
-// override), gets a blank boundary, which holds nothing: the library would still admit a skill registered under
-// it, and a blank path would resolve to the working folder.
-function boundaryFor(home: string, roots: Roots): (packId: string) => string {
+// skills already on this computer, and the library for every other pack. A pack counts as already on this
+// computer by where its skills are kept, not by its name alone: scanInstalled registers those skills in place,
+// outside the pack's files folder, while a saved pack keeps them in that folder even when a folder import named it
+// installed:something. An installed pack whose root is no longer configured, or is configured blank (an empty
+// environment override), gets a blank boundary, which holds nothing: the library would still admit a skill
+// registered under it, and a blank path would resolve to the working folder.
+function boundaryFor(home: string, roots: Roots, packs: PackRecord[]): (packId: string) => string {
   return (packId) => {
-    if (!packId.startsWith("installed:")) return libraryRoot(home);
+    const filesRoot = packFilesRoot(home, packId);
+    const inPlace = packs.find((pack) => pack.id === packId)?.skills.some((skill) => !insideRoot(skill.directory, [filesRoot]));
+    if (!packId.startsWith("installed:") || !inPlace) return libraryRoot(home);
     return roots.find((root) => `installed:${root.id}` === packId && root.path.trim())?.path ?? "";
   };
 }
@@ -40,7 +44,7 @@ function boundaryFor(home: string, roots: Roots): (packId: string) => string {
 // and every scan shares one collector, so the whole mix has one warning budget.
 function runChecks(home: string, roots: Roots, draft: MixDraft): CheckReport {
   const packs = loadPacks(home);
-  const within = boundaryFor(home, roots);
+  const within = boundaryFor(home, roots, packs);
   const covered = new Map<string, string[]>();
   const out = new Collector();
   const keys = new Map<string, { key: string; name: string }>();
@@ -90,9 +94,10 @@ function revision(home: string, roots: Roots, choices: MixDraft["choices"]): str
   const hash = createHash("sha256");
   const profiles = path.join(home, "profiles.json");
   hash.update(fs.existsSync(profiles) ? fs.readFileSync(profiles) : "");
-  const within = boundaryFor(home, roots);
+  const packs = loadPacks(home);
+  const within = boundaryFor(home, roots, packs);
   const selectedPacks = new Set(choices.map((choice) => choice.member.packId));
-  for (const pack of loadPacks(home).filter((item) => selectedPacks.has(item.id))) {
+  for (const pack of packs.filter((item) => selectedPacks.has(item.id))) {
     hash.update(JSON.stringify(pack));
     for (const skill of pack.skills) {
       if (!fs.existsSync(skill.directory)) throw new PackdeckError("a source skill is missing");
@@ -148,7 +153,8 @@ export function stageMix(home: string, roots: Roots, name: string, sources: stri
     for (const member of profile.members) {
       const candidates: ProfileMember[] = [member];
       if (!member.skillName) {
-        const skills = profileSkills({ name: profile.name, members: [member], on: false }, loadPacks(home), boundaryFor(home, roots));
+        const packs = loadPacks(home);
+        const skills = profileSkills({ name: profile.name, members: [member], on: false }, packs, boundaryFor(home, roots, packs));
         candidates.push(...skills.map((skill) => ({ packId: member.packId, skillName: skill.name })));
       }
       for (const candidate of candidates) {
@@ -187,7 +193,8 @@ export function validateMix(home: string, roots: Roots, id: string, value: unkno
   const profiles = loadProfiles(home);
   if (!draft.name.trim() || draft.name.length > 100 || /[\u0000-\u001f\u007f]/.test(draft.name)) throw new PackdeckError("invalid profile name");
   if (profiles.some((profile) => profile.name === draft.name || pluginSlug(profile.name) === pluginSlug(draft.name))) throw new PackdeckError("profile name is already used");
-  const skills = profileSkills({ name: draft.name, members, on: false }, loadPacks(home), boundaryFor(home, roots));
+  const packs = loadPacks(home);
+  const skills = profileSkills({ name: draft.name, members, on: false }, packs, boundaryFor(home, roots, packs));
   assertUniqueNames(skills, draft.name);
   const links = skills.map((skill) => skillLinkName(skill.name).toLowerCase());
   if (new Set(links).size !== links.length) throw new PackdeckError("selected skills have conflicting names");

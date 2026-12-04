@@ -134,12 +134,16 @@ function blockScalar(literal: boolean, chomp: string, indicator: number, continu
   }
   const lines: string[] = [];
   const empty: boolean[] = [];
-  for (const line of continuation) {
+  for (const [at, line] of continuation.entries()) {
     if (emptyAt(line, indent)) {
       lines.push("");
       empty.push(true);
-    } else if (spaces(line) < indent) return null;
-    else {
+    } else if (spaces(line) < indent) {
+      // A comment indented less than the content ends the value, and only comments and empty lines may follow it;
+      // a # line at the content's indentation is text.
+      if (/^\s*#/.test(line) && continuation.slice(at).every((rest) => /^\s*(?:#.*)?$/.test(rest))) break;
+      return null;
+    } else {
       lines.push(line.slice(indent));
       empty.push(false);
     }
