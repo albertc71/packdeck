@@ -695,10 +695,11 @@ function jsonArray(text: string, keyPath: string[], key: string): string[] {
 }
 
 // Each Codex install Packdeck starts puts this file, holding a new mark, in the plugin it offers, and Codex copies it
-// into its cache. The command runner removes it once the install has stopped, however it stopped. So while the
-// offered plugin no longer holds the mark, a cached copy that holds it was made during Packdeck's install; while the
-// offered plugin still holds it, as when Packdeck stopped before the install started, a copy may come from an install
-// made by hand from the same marketplace, and is not counted as Packdeck's.
+// into its cache. The mark is removed only once Packdeck's codex command has started and stopped, however it stopped,
+// and stays if that command never started. So while the offered plugin no longer holds the mark, a cached copy that
+// holds it was made while Packdeck's install ran; while the offered plugin still holds it, a copy may come from an
+// install made by hand from the same marketplace, and is not counted as Packdeck's. A hand install of the same plugin
+// made while Packdeck's install of it runs counts as Packdeck's, as it does when that install reports success.
 const installMark = "packdeck-install";
 
 function offeredMark(home: string, slug: string): string {
@@ -788,8 +789,9 @@ function registerCodex(
 }
 
 // Settles installs a stopped or unconfirmed Packdeck left pending. Its caller has confirmed that no command an
-// earlier Packdeck started is still running, so the install has ended. Only a copy in Codex's cache that carries
-// the install's mark, made while the mark was offered, is Packdeck's to restore. Any other plugin, even one with
+// earlier Packdeck started is still running, so the install has ended, and has removed the mark of an install that
+// started. Only a copy in Codex's cache that carries the install's mark, while the mark is no longer offered, is
+// Packdeck's to restore. Any other plugin, even one with
 // the same name, is left alone, and a later switch refuses it as installed outside this library.
 function settlePendingInstalls(home: string, codexHome: string, state: StateFile): void {
   const book = state.files[path.join(codexHome, "config.toml")];

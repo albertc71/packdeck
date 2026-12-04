@@ -8,12 +8,14 @@ import { PackdeckError } from "./store.ts";
 // Packdeck can tell whether those programs may still write an agent's settings before it reads or changes them.
 // Packdeck writes "origin" first, before anything can start; a folder without it is not Packdeck's record, or is one
 // whose command never started, and is left alone. On macOS and Linux the folder holds the command's process group
-// in "group"; on Windows, its job's name in "job" and the launcher's "result". A folder is removed only once it holds
-// nothing but those files and shows its command stopped. Anything Packdeck cannot read or confirm keeps settings
-// untouched, and is left as it is.
+// in "group"; on Windows, its job's name in "job", "started" once the launcher lets the command run, and the
+// launcher's "result". "held" names the file the command held, if any. A folder is removed only once it holds nothing but those files and shows its command stopped.
+// Anything Packdeck cannot read or confirm keeps settings untouched, and is left as it is.
 const recordName = /^command-[A-Za-z0-9]{6}(-claimed)?$/;
 // "origin" goes last, so a record interrupted while it is removed still shows it is Packdeck's.
-const recordFiles = ["group", "job", "result", "origin"];
+const recordFiles = ["group", "job", "started", "result", "held", "origin"];
+// The only file a command may hold: the install mark in a plugin Packdeck offers Codex (see apply.ts).
+const heldName = "packdeck-install";
 
 function recordsFolder(home: string): string {
   return path.join(home, "commands");
@@ -24,17 +26,36 @@ export function recordOrigin(record: string): string {
   return `Packdeck agent command record ${path.basename(record).replace(/-claimed$/, "")}`;
 }
 
-export function newCommandRecord(home: string): string {
+export function newCommandRecord(home: string, held?: string): string {
   fs.mkdirSync(recordsFolder(home), { recursive: true });
   const record = fs.mkdtempSync(path.join(recordsFolder(home), "command-"));
   try {
     fs.writeFileSync(path.join(record, "origin"), recordOrigin(record), { flag: "wx" });
+    if (held) fs.writeFileSync(path.join(record, "held"), held, { flag: "wx" });
   } catch (error) {
-    fs.rmSync(path.join(record, "origin"), { force: true });
+    for (const file of recordFiles) fs.rmSync(path.join(record, file), { force: true });
     fs.rmdirSync(record);
     throw error;
   }
   return record;
+}
+
+// Once a record shows its command started and has stopped, the file it held goes, as the runner and the watcher
+// remove it; a later Packdeck can get there first, before it settles what that command did. Only Packdeck's own
+// install mark under this Packdeck home is ever removed.
+function releaseHeld(home: string, record: string): void {
+  let held: string;
+  try {
+    held = fs.readFileSync(path.join(record, "held"), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  const offered = path.join(home, "generated", "marketplace", "plugins");
+  if (!path.isAbsolute(held) || path.basename(held) !== heldName || path.dirname(path.dirname(held)) !== offered) {
+    throw new PackdeckError(`${record} names a file Packdeck does not hold, so Packdeck left it alone`);
+  }
+  fs.rmSync(held, { force: true });
 }
 
 function isPackdecks(record: string): boolean {
@@ -84,12 +105,10 @@ export function assertCommandsStopped(home: string): void {
     try {
       if (!fs.lstatSync(record).isDirectory() || !isPackdecks(record)) continue;
       assertRecordOnly(record);
-      if (process.platform === "win32") {
-        if (jobRunning(record)) refuse(record);
-      } else {
-        record = claimed(record);
-        if (groupRunning(record)) refuse(record);
-      }
+      record = claimed(record);
+      if (process.platform === "win32" ? jobRunning(record) : groupRunning(record)) refuse(record);
+      // The command started only once its group, or on Windows "started", is in its record.
+      if (fs.existsSync(path.join(record, process.platform === "win32" ? "started" : "group"))) releaseHeld(home, record);
       removeCommandRecord(record);
     } catch (error) {
       if (error instanceof PackdeckError) throw error;
@@ -99,9 +118,12 @@ export function assertCommandsStopped(home: string): void {
 }
 
 // A command publishes its group before it starts, into its record. Moving a record that has no group yet means the
-// command can no longer publish one, so it never starts; the watcher claims a record the same way.
+// command can no longer publish one, so it never starts; the watcher claims a record the same way. On Windows the
+// launcher creates its job and then writes "started" in its record before it lets the command run, so once the
+// record is moved, a job that does not exist yet never runs anything.
 function claimed(record: string): string {
-  if (fs.existsSync(path.join(record, "group")) || record.endsWith("-claimed")) return record;
+  if (record.endsWith("-claimed")) return record;
+  if (process.platform !== "win32" && fs.existsSync(path.join(record, "group"))) return record;
   fs.renameSync(record, `${record}-claimed`);
   return `${record}-claimed`;
 }
@@ -127,7 +149,7 @@ function groupRunning(record: string): boolean {
   }
 }
 
-// Exits 0 when the named job is gone or holds no process.
+// Exits 0 when the named job is gone. While the launcher lives it holds the job, which ends with it.
 const jobCheck = `$ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -135,16 +157,10 @@ using System.Runtime.InteropServices;
 public static class PackdeckJobCheck {
   [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
   static extern IntPtr OpenJobObject(int access, bool inherit, string name);
-  [DllImport("kernel32.dll", SetLastError = true)]
-  static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
   public static int Active(string name) {
     // JOB_OBJECT_QUERY. A job is gone once no handle and no process holds it: ERROR_FILE_NOT_FOUND.
     IntPtr job = OpenJobObject(4, false, name);
-    if (job == IntPtr.Zero) return Marshal.GetLastWin32Error() == 2 ? 0 : 1;
-    // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1) holds ActiveProcesses at byte 40.
-    IntPtr accounting = Marshal.AllocHGlobal(48);
-    if (!QueryInformationJobObject(job, 1, accounting, 48, IntPtr.Zero)) return 1;
-    return Marshal.ReadInt32(accounting, 40) == 0 ? 0 : 1;
+    return job == IntPtr.Zero && Marshal.GetLastWin32Error() == 2 ? 0 : 1;
   }
 }
 '@

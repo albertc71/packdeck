@@ -250,22 +250,28 @@ function timedOut(command: string, stdout: string): Result {
 // interrupt if Packdeck stops. The watcher starts first, so the command records its group in a file for it.
 // A program can ignore the interrupt - a noninteractive shell starts background programs that way - so after a
 // grace period the watcher kills the group. Once the group is empty it removes the file the command held, if any,
-// and then the command's record, if the record still holds only what Packdeck wrote.
+// and then the command's record, if the record still holds only what Packdeck wrote. It acts only on a record that
+// still shows it is the one Packdeck gave it, and on a group file Packdeck's command wrote.
 const watchParent = [
   'parent=$1; record=$2; origin=$3; held=$4',
-  'ours() { [ "$(ls -A "$record")" = "$1" ] && [ -f "$record/origin" ] && [ ! -h "$record/origin" ] && [ "$(cat "$record/origin")" = "$origin" ]; }',
+  'mine() { [ -f "$record/origin" ] && [ ! -h "$record/origin" ] && [ "$(cat "$record/origin")" = "$origin" ]; }',
+  // ours LIST: the record holds exactly LIST, then "held" if the command holds a file, then "origin", and is mine.
+  'ours() { [ "$(ls -A "$record" | tr "\\n" ,)" = "$1${held:+held,}origin," ] && mine; }',
   'while kill -0 "$parent" 2>/dev/null; do sleep 0.2; done',
+  'mine || exit',
   // Packdeck may have stopped before the command published its group. The command starts only once it has, so
-  // moving the record away claims it: if no group file is in it then, the command never starts.
+  // moving the record away claims it: if no group file is in it then, the command never starts, and the file it
+  // would have held stays.
   '[ -s "$record/group" ] || sleep 1',
   'if [ ! -s "$record/group" ]; then',
   '  mv "$record" "$record-claimed" 2>/dev/null || exit',
   '  record=$record-claimed',
-  '  [ -e "$record/group" ] || { ours origin && rm -f "$record/origin" && rmdir "$record"; exit; }',
+  '  [ -e "$record/group" ] || { ours "" && rm -f "$record/held" "$record/origin" && rmdir "$record"; exit; }',
   '  n=0; while [ ! -s "$record/group" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done',
   '  [ -s "$record/group" ] || exit',
   'fi',
   // A group the watcher cannot read or recognise cannot be stopped or checked, so its record stays.
+  '[ -f "$record/group" ] && [ ! -h "$record/group" ] || exit',
   'leader=$(cat "$record/group") || exit',
   // Group 1 would reach every process the watcher may signal.
   'case $leader in ""|0*|*[!0-9]*|1|???????????*) exit;; esac',
@@ -284,14 +290,14 @@ const watchParent = [
   'groups=$(ps -A -o pgid=) || exit',
   'for each in $groups; do [ "$each" = "$leader" ] && exit; done',
   '[ -z "$held" ] || rm -f "$held"',
-  `ours "$(printf 'group\\norigin')" && [ -f "$record/group" ] && [ ! -h "$record/group" ] || exit`,
-  'rm -f "$record/group" "$record/origin" && rmdir "$record"',
+  'ours group, && [ -f "$record/group" ] && [ ! -h "$record/group" ] || exit',
+  'rm -f "$record/group" "$record/held" "$record/origin" && rmdir "$record"',
 ].join("\n");
 const recordGroup = 'printf %s "$$" > "$0" && exec "$@"';
 
 function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string, records: string, held?: string): Result {
   const deadline = Date.now() + limit.timeout;
-  const record = newCommandRecord(records);
+  const record = newCommandRecord(records, held);
   const watcher = spawn("/bin/sh", ["-c", watchParent, "packdeck", String(process.pid), record, recordOrigin(record), held ?? ""], { detached: true, stdio: "ignore" });
   // A watcher that fails to start reports it here, after Packdeck has already refused to run the command.
   watcher.on("error", () => {});
@@ -364,18 +370,16 @@ $limit = [uint32]$env:PACKDECK_JOB_LIMIT
 $name = $env:PACKDECK_JOB_NAME
 $result = $env:PACKDECK_JOB_RESULT
 $held = $env:PACKDECK_JOB_HELD
+$record = [IO.Path]::GetDirectoryName($result)
 foreach ($key in 'PACKDECK_JOB_LINE', 'PACKDECK_JOB_LIMIT', 'PACKDECK_JOB_NAME', 'PACKDECK_JOB_RESULT', 'PACKDECK_JOB_HELD') {
   [Environment]::SetEnvironmentVariable($key, $null)
 }
 try {
-# The file the command may read is deleted when this handle closes: when the launcher ends, however it ends, and
-# with it the job. Others can still read it until then.
-# Typed options: a bare string would pick the overload that takes a useAsync flag and drop DeleteOnClose.
-if ($held) { $hold = [IO.FileStream]::new($held, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete', 1, [IO.FileOptions]::DeleteOnClose) }
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -411,6 +415,8 @@ public static class PackdeckJob {
   public static int Outcome;
   // True from the command's start until the launcher confirms it and everything it started have stopped.
   public static bool Running;
+  // Kept here for the launcher's life, so the file is deleted only when the launcher ends, however it ends.
+  static FileStream Hold;
 
   static bool Empty(IntPtr job, IntPtr accounting) {
     // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1) holds ActiveProcesses at byte 40.
@@ -418,7 +424,7 @@ public static class PackdeckJob {
     return Marshal.ReadInt32(accounting, 40) == 0;
   }
 
-  public static int Run(string line, uint limit, string name) {
+  public static int Run(string line, uint limit, string name, string record, string held) {
     Stopwatch clock = Stopwatch.StartNew();
     IntPtr job = CreateJobObject(IntPtr.Zero, name);
     if (job == IntPtr.Zero) throw new Win32Exception();
@@ -444,6 +450,17 @@ public static class PackdeckJob {
       // Still suspended, so it started nothing; it has stopped once its exit is seen.
       if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
       throw new Win32Exception(error);
+    }
+    // "started" tells a later Packdeck the command ran. A later Packdeck moves the record of a launcher whose job
+    // it does not find, and then "started" cannot be written, so the command never runs; once the job exists, a
+    // later Packdeck refuses. The file the command may read goes when this handle closes. It is opened only now, so
+    // a launcher that ends before the command can run leaves the file in place; others can still read it until then.
+    try {
+      File.WriteAllText(Path.Combine(record, "started"), "");
+      if (held != "") Hold = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.DeleteOnClose);
+    } catch {
+      if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
+      throw;
     }
     ResumeThread(info.thread);
     IntPtr accounting = Marshal.AllocHGlobal(48);
@@ -473,7 +490,7 @@ public static class PackdeckJob {
   }
 }
 '@
-  $code = [PackdeckJob]::Run($line, $limit, $name)
+  $code = [PackdeckJob]::Run($line, $limit, $name, $record, $held)
 } catch {
   # PowerShell would write the error as XML, since its error output is a pipe.
   $message = $_.Exception.GetBaseException().Message
@@ -543,7 +560,7 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
   const childEnv = windowsEnv(env);
   const line = windowsCommandLine(command, args, childEnv);
   const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const record = newCommandRecord(records);
+  const record = newCommandRecord(records, held);
   const name = `Local\\packdeck-${randomUUID()}`;
   try {
     fs.writeFileSync(path.join(record, "job"), name);
