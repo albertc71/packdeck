@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { newCommandRecord } from "../src/command-records.ts";
+import { newCommandRecord, removeCommandRecord } from "../src/command-records.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { commandLimit, PackdeckError } from "../src/store.ts";
@@ -193,6 +193,21 @@ test("command records Packdeck cannot read or confirm stop it, and other files b
     if (windows) execFileSync("icacls", [path.join(unreadable, name), "/remove:d", "*S-1-1-0"], { stdio: "ignore" });
   }
   fs.rmSync(unreadable, { recursive: true });
+
+  // A link where a record was, even to a folder holding a copy of it, cannot show its command stopped, and neither
+  // a later Packdeck nor the Packdeck that ran the command changes what it leads to.
+  const linked = record();
+  fs.writeFileSync(path.join(linked, name), stopped);
+  const copy = path.join(root, "copy");
+  fs.cpSync(linked, copy, { recursive: true });
+  fs.rmSync(linked, { recursive: true });
+  fs.symlinkSync(copy, linked, "junction");
+  assert.throws(later, /may still be running/);
+  assert.equal(claude(), before, "a record that has become a link: settings stayed as they were");
+  assert.throws(() => removeCommandRecord(linked), /not an agent command record Packdeck wrote/);
+  assert.ok(fs.lstatSync(linked).isSymbolicLink(), "the link stayed");
+  assert.deepEqual(fs.readdirSync(copy).sort(), [name, "origin"].sort(), "the folder it leads to stayed as it was");
+  fs.rmSync(linked);
 
   // Named like a record and holding only a file a record can hold, but not written by Packdeck.
   const lookalike = fs.mkdtempSync(path.join(records, "command-"));
@@ -419,8 +434,12 @@ for (const change of ["origin", "linked"] as const) test(`the watcher leaves alo
   }
   packdeck.kill("SIGKILL");
   await exited;
+  // A later Packdeck cannot tell from a link that the command stopped, before or after it has.
+  const later = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
+  if (change === "linked") assert.throws(later, /may still be running/, "the later Packdeck refused while the command ran");
   // The command finishes by itself four seconds after it started.
   await until(() => fs.existsSync(settings), "the command ran to its end");
+  if (change === "linked") assert.throws(later, /may still be running/, "the later Packdeck refused once the command ended");
   assert.equal(fs.readFileSync(settings, "utf8"), "late write", "the watcher did not stop the command");
   assert.deepEqual(fs.readdirSync(records), [path.basename(record)], "the record was not moved");
   if (change === "origin") assert.equal(fs.readFileSync(path.join(record, "origin"), "utf8"), "someone else's");
