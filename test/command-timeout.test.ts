@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { newCommandRecord } from "../src/command-records.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { commandLimit, PackdeckError } from "../src/store.ts";
@@ -76,9 +77,12 @@ test("a codex command that exits early is not finished until the program it left
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-timeout-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const { env, homes, settings } = slowCodex(root, "leaves");
-  const result = commandRunner(env, homes).run("codex", ["plugin", "add", "pd-daily@packdeck"]);
+  const held = path.join(root, "held");
+  fs.writeFileSync(held, "mark");
+  const result = commandRunner(env, homes).run("codex", ["plugin", "add", "pd-daily@packdeck"], held);
   assert.ok(fs.existsSync(`${settings}.started`), "codex's settings writer started");
   assert.match(result.stderr, /ETIMEDOUT/, "the program it left was stopped at the time limit");
+  assert.equal(fs.existsSync(held), false, "the file the command held went once it stopped");
   await new Promise((resolve) => setTimeout(resolve, 5000));
   assert.equal(fs.existsSync(settings), false, "nothing wrote Codex's settings after the command returned");
 });
@@ -111,9 +115,12 @@ test("a later Packdeck reads settings only once a command an earlier one left ru
   const { env, homes, settings } = slowCodex(root, "ignores");
   const claude = libraryWithProfileOn(root, homes);
   const before = claude();
-  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" });
+  const held = path.join(root, "held");
+  fs.writeFileSync(held, "mark");
+  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" }, false, held);
   const exited = once(packdeck, "exit");
   const writer = Number(await started(settings));
+  assert.ok(fs.existsSync(held), "the command holds the file while it runs");
   packdeck.kill("SIGKILL");
   await exited;
   const later = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
@@ -132,11 +139,15 @@ test("a later Packdeck reads settings only once a command an earlier one left ru
   assert.notEqual(claude(), before, "the restore went ahead");
   assert.notEqual(fs.existsSync(settings) && fs.readFileSync(settings, "utf8"), "late write", "the earlier command was stopped before it wrote Codex's settings");
   assert.deepEqual(fs.readdirSync(path.join(homes.packdeck, "commands")), [], "the stopped command's record was removed");
+  // On macOS and Linux the watcher removes the file once the group is empty; on Windows it goes with the launcher.
+  for (const deadline = Date.now() + 10_000; fs.existsSync(held); await new Promise((resolve) => setTimeout(resolve, 100))) {
+    assert.ok(Date.now() < deadline, "the file the stopped command held was removed");
+  }
 });
 
 // A later Packdeck reads settings only where a command record shows its command stopped. It leaves alone what is
-// not a record in the folder, and a record it cannot read or confirm, or that holds a file it did not write, keeps
-// settings and the record untouched.
+// not a record Packdeck wrote, even one named like a record, and a record it cannot read or confirm, or that holds a
+// file it did not write, keeps settings and the record untouched.
 test("command records Packdeck cannot read or confirm stop it, and other files beside them are left alone", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-records-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -151,6 +162,7 @@ test("command records Packdeck cannot read or confirm stop it, and other files b
   const name = windows ? "job" : "group";
   // On Windows no job has this name; on Linux and macOS no process group has this number.
   const stopped = windows ? `Local\\packdeck-${crypto.randomUUID()}` : "4194301";
+  const record = () => newCommandRecord(homes.packdeck);
   const refused = (record: string, why: string, message: RegExp) => {
     assert.throws(later, message, why);
     assert.equal(claude(), before, `${why}: settings stayed as they were`);
@@ -158,18 +170,23 @@ test("command records Packdeck cannot read or confirm stop it, and other files b
     fs.rmSync(record, { recursive: true });
   };
 
-  const empty = fs.mkdtempSync(path.join(records, "command-"));
+  const empty = record();
   fs.writeFileSync(path.join(empty, name), "");
   refused(empty, "a record that names no command", /may still be running/);
 
-  const foreign = fs.mkdtempSync(path.join(records, "command-"));
+  // Group 1 would reach every process Packdeck may signal.
+  const everyone = record();
+  fs.writeFileSync(path.join(everyone, name), "1");
+  refused(everyone, "a record naming a group or job no command of Packdeck's can have", /may still be running/);
+
+  const foreign = record();
   fs.writeFileSync(path.join(foreign, name), stopped);
   fs.writeFileSync(path.join(foreign, "notes.txt"), "keep");
   assert.throws(later, /notes\.txt, which it did not write/);
   assert.equal(fs.readFileSync(path.join(foreign, "notes.txt"), "utf8"), "keep", "the file Packdeck did not write stayed");
   refused(foreign, "a record holding a file Packdeck did not write", /did not write/);
 
-  const unreadable = fs.mkdtempSync(path.join(records, "command-"));
+  const unreadable = record();
   const file = path.join(unreadable, name);
   fs.writeFileSync(file, stopped);
   if (windows) execFileSync("icacls", [file, "/deny", "*S-1-1-0:(RD)"], { stdio: "ignore" });
@@ -184,11 +201,16 @@ test("command records Packdeck cannot read or confirm stop it, and other files b
   }
   fs.rmSync(unreadable, { recursive: true });
 
-  const finished = fs.mkdtempSync(path.join(records, "command-"));
+  // Named like a record and holding only a file a record can hold, but not written by Packdeck.
+  const lookalike = fs.mkdtempSync(path.join(records, "command-"));
+  fs.writeFileSync(path.join(lookalike, "result"), "keep");
+
+  const finished = record();
   fs.writeFileSync(path.join(finished, name), stopped);
   later();
   assert.notEqual(claude(), before, "with only a stopped command's record left, the restore went ahead");
-  assert.deepEqual(fs.readdirSync(records).sort(), ["command-list.txt", "notes"]);
+  assert.deepEqual(fs.readdirSync(records).sort(), ["command-list.txt", path.basename(lookalike), "notes"].sort());
+  assert.equal(fs.readFileSync(path.join(lookalike, "result"), "utf8"), "keep");
   assert.equal(fs.readFileSync(path.join(records, "notes", "todo.txt"), "utf8"), "keep");
 });
 
@@ -216,7 +238,7 @@ test("a command record holding a file Packdeck did not write outlasts its comman
   }
   // The watcher checks every 0.2 seconds; it would have removed the record well within this time.
   await new Promise((resolve) => setTimeout(resolve, 2000));
-  assert.deepEqual(fs.readdirSync(record).sort(), ["group", "notes.txt"]);
+  assert.deepEqual(fs.readdirSync(record).sort(), ["group", "notes.txt", "origin"]);
   assert.throws(() => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore(), /did not write/);
 });
 
@@ -262,10 +284,10 @@ test("a Windows launcher that ends before it confirms its command stopped leaves
 });
 
 // Runs codex's plugin add in a Packdeck process of its own; with report, it prints the error the add ended with.
-function runCodexAdd(root: string, env: NodeJS.ProcessEnv, report = false): ChildProcess {
+function runCodexAdd(root: string, env: NodeJS.ProcessEnv, report = false, held?: string): ChildProcess {
   const script = path.join(root, "run.mts");
   const imports = (file: string) => JSON.stringify(pathToFileURL(path.join(import.meta.dirname, "..", file)).href);
-  const add = `commandRunner(process.env, defaultHomes(${JSON.stringify(root)})).run("codex", ["plugin", "add", "pd-daily@packdeck"]);`;
+  const add = `commandRunner(process.env, defaultHomes(${JSON.stringify(root)})).run("codex", ["plugin", "add", "pd-daily@packdeck"], ${JSON.stringify(held ?? null)} ?? undefined);`;
   fs.writeFileSync(script, [
     `import { commandRunner } from ${imports("src/engine.ts")};`,
     `import { defaultHomes } from ${imports("src/paths.ts")};`,
