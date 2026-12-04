@@ -155,6 +155,75 @@ export function stopReason(signal: AbortSignal): PackdeckError {
 
 // sameOrigin keeps every hop, the first link and each redirect, on that one site. discardBody
 // returns as soon as the final answer succeeds, reading none of it.
+export interface Tunnel {
+  url: string;
+  close(): void;
+}
+
+// A proxy on this computer that Git's https traffic goes through. It opens tunnels only to the
+// authority Git was given and only to the checked address, and it counts what the source sends:
+// once that passes maxBytes it closes every tunnel and calls overLimit, so Git cannot keep
+// writing past the limit while nothing is watching.
+export function openTunnel(authority: string, address: ResolvedAddress, port: number, maxBytes: number, overLimit: () => void): Promise<Tunnel> {
+  let received = 0;
+  const sockets = new Set<net.Socket>();
+  const track = (socket: net.Socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => socket.destroy());
+  };
+  const closeAll = () => { for (const socket of sockets) socket.destroy(); };
+  const server = net.createServer((client) => {
+    track(client);
+    let head = Buffer.alloc(0);
+    const request = (chunk: Buffer) => {
+      head = Buffer.concat([head, chunk]);
+      const end = head.indexOf("\r\n\r\n");
+      if (end < 0) {
+        if (head.length > 8192) client.destroy();
+        return;
+      }
+      client.off("data", request);
+      const line = head.subarray(0, head.indexOf("\r\n")).toString("latin1");
+      if (line !== `CONNECT ${authority} HTTP/1.1` && line !== `CONNECT ${authority} HTTP/1.0`) {
+        client.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+        return;
+      }
+      client.pause();
+      const upstream = net.connect({ host: address.address, port, family: address.family });
+      track(upstream);
+      upstream.on("close", () => client.destroy());
+      client.on("close", () => upstream.destroy());
+      upstream.once("connect", () => {
+        client.write("HTTP/1.1 200 Connection established\r\n\r\n");
+        if (end + 4 < head.length) upstream.write(head.subarray(end + 4));
+        client.pipe(upstream);
+        client.resume();
+      });
+      upstream.on("data", (data: Buffer) => {
+        received += data.length;
+        if (received > maxBytes) {
+          closeAll();
+          overLimit();
+          return;
+        }
+        if (!client.write(data)) {
+          upstream.pause();
+          client.once("drain", () => upstream.resume());
+        }
+      });
+    };
+    client.on("data", request);
+  });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port: local } = server.address() as net.AddressInfo;
+      resolve({ url: `http://127.0.0.1:${local}`, close() { server.close(); closeAll(); } });
+    });
+  });
+}
+
 export async function fetchPublic(link: string | URL, network: NetworkOptions = {}, options: { maxBytes?: number; signal?: AbortSignal; sameOrigin?: string; discardBody?: boolean } = {}): Promise<FetchedFile> {
   const maxBytes = options.maxBytes ?? FETCH_LIMIT_BYTES;
   const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);

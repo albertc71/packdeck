@@ -194,11 +194,11 @@ function insidePack(directory: string, folder: string): string {
   return root;
 }
 
-function readNamedSkillFolders(directory: string, packId: string, author: string, folders: string[]): ReturnType<typeof discoverSkills> {
+function readNamedSkillFolders(directory: string, packId: string, author: string, folders: string[], check?: () => void): ReturnType<typeof discoverSkills> {
   return folders.flatMap((folder) => {
     const root = insidePack(directory, folder);
     if (!fs.existsSync(root)) throw new PackdeckError(`no skill folder ${folder}`);
-    return discoverSkills(root, packId, author);
+    return discoverSkills(root, packId, author, false, check);
   });
 }
 
@@ -254,13 +254,14 @@ export function describePack(
   defaultBranch: string | null,
   skillFolders: string[],
   subpath: string | null,
+  check?: () => void,
 ): PackRecord {
   const folders = foldersFor(skillFolders, subpath);
   if (folders.length > 0) {
     const { author, pluginNames } = authorFromFolders(directory, fallback, folders);
-    return { id, source, author, commit, branch, defaultBranch, skills: readNamedSkillFolders(directory, id, author, folders), installedPluginNames: pluginNames };
+    return { id, source, author, commit, branch, defaultBranch, skills: readNamedSkillFolders(directory, id, author, folders, check), installedPluginNames: pluginNames };
   }
-  const discovered = discoverSkills(directory, id, fallback);
+  const discovered = discoverSkills(directory, id, fallback, false, check);
   const { author, pluginNames, skills } = authorsFromSkills(directory, fallback, discovered);
   return { id, source, author, commit, branch, defaultBranch, skills, installedPluginNames: pluginNames };
 }

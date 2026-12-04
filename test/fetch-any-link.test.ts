@@ -13,8 +13,9 @@ import zlib from "node:zlib";
 import { engineFromEnv } from "../src/engine.ts";
 import { cancelImport, hardenedGit, stageImport } from "../src/import-draft.ts";
 import { parseLink } from "../src/link-source.ts";
-import { fetchPublic, type NetworkOptions, type ResolvedAddress, type TransportResponse } from "../src/net-guard.ts";
-import { answer, fixture, githubAddress, localGithubFixture, refList, runGit, stageLocalGithub } from "./local-git.ts";
+import { fetchPublic, openTunnel, type NetworkOptions, type ResolvedAddress, type TransportResponse } from "../src/net-guard.ts";
+import net from "node:net";
+import { answer, fixture, fixtureGitEnv, githubAddress, localGithubFixture, refList, runGit, stageLocalGithub } from "./local-git.ts";
 
 function workspace() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-link-"));
@@ -45,7 +46,7 @@ function stubNetwork(pages: Record<string, Served>, addresses: Record<string, st
 }
 
 function gitArchive(repo: string, format: "zip" | "tar.gz"): Buffer {
-  const result = spawnSync("git", ["-C", repo, "archive", `--format=${format}`, "--prefix=skills-main/", "HEAD"], { maxBuffer: 64 * 1024 * 1024 });
+  const result = spawnSync("git", ["-C", repo, "archive", `--format=${format}`, "--prefix=skills-main/", "HEAD"], { maxBuffer: 64 * 1024 * 1024, env: fixtureGitEnv });
   assert.equal(result.status, 0, String(result.stderr));
   return result.stdout as Buffer;
 }
@@ -338,10 +339,14 @@ test("lists marketplace entries, stages one entry as its own draft and refuses n
   for (const entry of ["from-npm", "from-command"]) {
     await assert.rejects(stageLocalGithub(env, repo, link, { network, entry }), /never runs/);
   }
-  // The served catalog came from another revision than the commit fetched: there the entry names
-  // another folder, so the entry is refused rather than staged from a mix of the two.
-  const served = stubNetwork({ [link]: { body: marketplace.replace("./skills/grill-with-docs", "./skills/tdd") } });
-  await assert.rejects(stageLocalGithub(env, repo, link, { network: served.network, entry: "tdd-plugin" }), /marketplace entry differs/);
+  // The served catalog came from another revision than the commit fetched. The entry is taken from
+  // the marketplace file in that commit, so its folder there decides, and an entry it lacks is refused.
+  const served = stubNetwork({ [link]: { body: marketplace.replace("./skills/grill-with-docs", "./skills/tdd").replace('"plugins":[', '"plugins":[{"name":"only-served","source":"./skills/tdd"},') } });
+  await assert.rejects(stageLocalGithub(env, repo, link, { network: served.network, entry: "only-served" }), /no relative entry named only-served/);
+  fs.rmSync(path.join(env.PACKDECK_HOME, "drafts"), { recursive: true, force: true });
+  const fromCommit = await stageLocalGithub(env, repo, link, { network: served.network, entry: "tdd-plugin" });
+  assert.ok("choices" in fromCommit);
+  assert.deepEqual(fromCommit.choices.map((choice) => choice.name), ["grill-with-docs"]);
 });
 
 test("source@skill and skills.sh pages stage only the named skill, and @ref pins a branch", async (t) => {
@@ -349,6 +354,7 @@ test("source@skill and skills.sh pages stage only the named skill, and @ref pins
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const repo = localGithubFixture(dir);
   runGit(repo, ["tag", "v1"]);
+  runGit(repo, ["tag", "-a", "v2", "-m", "Second"]);
   const single = await stageLocalGithub(env, repo, "example/skills@grill-with-docs");
   assert.ok("choices" in single);
   assert.deepEqual(single.choices.map((choice) => [choice.code, choice.name]), [["S1", "grill-with-docs"]]);
@@ -356,6 +362,11 @@ test("source@skill and skills.sh pages stage only the named skill, and @ref pins
   assert.ok("choices" in pinned);
   assert.equal(pinned.branch, "v1");
   assert.equal(pinned.version, runGit(repo, ["rev-parse", "HEAD"]));
+  // An annotated tag is its own object; the draft records the commit whose files it holds.
+  const annotated = await stageLocalGithub(env, repo, "https://github.com/example/skills@v2");
+  assert.ok("choices" in annotated);
+  assert.equal(annotated.version, runGit(repo, ["rev-parse", "HEAD"]));
+  assert.equal(annotated.commit, runGit(repo, ["rev-parse", "HEAD"]));
   await assert.rejects(stageLocalGithub(env, repo, "example/skills@no-such-skill"), /no skill named no-such-skill/);
   const page = "https://skills.sh/example/skills/grill-with-docs";
   const { network } = stubNetwork({ [page]: { body: "<pre><code>npx skills add https://github.com/example/skills --skill grill-with-docs</code></pre>" } });
@@ -421,7 +432,7 @@ test("Git runs no hooks, LFS filters, credential helpers or submodules that the 
   // Checkout leaves a submodule's folder empty; nothing was fetched into it.
   const vendor = path.join(files, "vendor");
   assert.deepEqual(fs.existsSync(vendor) ? fs.readdirSync(vendor) : [], []);
-  const committed = spawnSync("git", ["-C", repo, "cat-file", "blob", "HEAD:skills/tdd/SKILL.md"]).stdout as Buffer;
+  const committed = spawnSync("git", ["-C", repo, "cat-file", "blob", "HEAD:skills/tdd/SKILL.md"], { env: fixtureGitEnv }).stdout as Buffer;
   assert.equal(fs.readFileSync(path.join(files, "skills", "tdd", "SKILL.md")).equals(committed), true);
 });
 
@@ -580,7 +591,7 @@ test("Git's settings clear a credential helper that the person's Git configurati
   // would decide which helper runs before this configuration is read.
   const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: config, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "" };
   const ask = (args: string[]) => spawnSync("git", [...args, "credential", "fill"], { cwd: dir, env, input: "protocol=https\nhost=github.com\n\n", encoding: "utf8" });
-  const hardened = hardenedGit(new URL("https://github.com/example/skills.git"), { address: "140.82.112.3", family: 4 }, path.join(dir, "no-hooks"));
+  const hardened = hardenedGit(new URL("https://github.com/example/skills.git"), { address: "140.82.112.3", family: 4 }, path.join(dir, "no-hooks"), "http://127.0.0.1:9");
   ask(hardened);
   assert.equal(fs.existsSync(marker), false);
   // Without those settings the same configuration runs the helper, so the check above can fail.
@@ -588,24 +599,26 @@ test("Git's settings clear a credential helper that the person's Git configurati
   assert.equal(fs.existsSync(marker), true);
 });
 
-test("work that runs without yielding stops at the two-minute limit and leaves no scratch", async (t) => {
+test("archive reading already under way stops at the two-minute limit and leaves no scratch", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const bytes = gitArchive(plainRepository(dir), "tar.gz");
+  const bytes = gitArchive(plainRepository(dir), "zip");
+  const { network } = stubNetwork({ "https://example.com/skills.zip": { body: bytes } });
+  // The limit passes while the first compressed file is being read.
   const now = Date.now;
-  const network: NetworkOptions = {
-    lookup: async () => [{ address: "140.82.112.3", family: 4 }],
-    // The download finishes just as the limit passes, so the timer has not fired by the time the
-    // archive is read.
-    transport: async () => answer(200, bytes, {}, () => t.mock.method(Date, "now", () => now() + 3 * 60 * 1000)),
-  };
+  const inflate = zlib.inflateRawSync;
+  const inflated = t.mock.method(zlib, "inflateRawSync", (...args: Parameters<typeof zlib.inflateRawSync>) => {
+    t.mock.method(Date, "now", () => now() + 3 * 60 * 1000);
+    return inflate(...args);
+  });
   const writes = t.mock.method(fs, "writeFileSync");
-  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", undefined, { network }), /took too long/);
+  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.zip", undefined, { network }), /took too long/);
+  assert.equal(inflated.mock.callCount(), 1);
   assert.equal(writes.mock.calls.filter((call) => String(call.arguments[0]).includes(`${path.sep}files${path.sep}`)).length, 0);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });
 
-test("a Git download over the size limit is stopped before Git's tree is read", async (t) => {
+test("a Git download over the size limit is refused before Git's tree is read", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   // Random bytes do not compress, so Git's own store passes 100 MB during the fetch.
@@ -615,4 +628,42 @@ test("a Git download over the size limit is stopped before Git's tree is read", 
   assert.ok(commands.includes("fetch"));
   assert.equal(commands.includes("ls-tree"), false);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+});
+
+test("Git's tunnel reaches only the named site at the checked address and closes past the byte limit", async (t) => {
+  // A stand-in for the Git host on this computer, sending 3,000 bytes to whoever connects.
+  let connections = 0;
+  const host = net.createServer((socket) => {
+    connections++;
+    socket.end(Buffer.alloc(3000, 7));
+  });
+  await new Promise<void>((resolve) => host.listen(0, "127.0.0.1", resolve));
+  t.after(() => host.close());
+  const port = (host.address() as net.AddressInfo).port;
+  const through = async (maxBytes: number, authority: string) => {
+    let over = false;
+    const tunnel = await openTunnel("github.com:443", { address: "127.0.0.1", family: 4 }, port, maxBytes, () => { over = true; });
+    try {
+      const url = new URL(tunnel.url);
+      const client = net.connect(Number(url.port), url.hostname);
+      client.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+      const chunks: Buffer[] = [];
+      client.on("data", (chunk) => chunks.push(chunk));
+      await new Promise((resolve) => client.on("close", resolve));
+      const answer = Buffer.concat(chunks);
+      const split = answer.indexOf("\r\n\r\n");
+      return { status: answer.subarray(0, answer.indexOf("\r\n")).toString(), body: answer.length - split - 4, over };
+    } finally {
+      tunnel.close();
+    }
+  };
+  const whole = await through(5000, "github.com:443");
+  assert.deepEqual(whole, { status: "HTTP/1.1 200 Connection established", body: 3000, over: false });
+  const cut = await through(1000, "github.com:443");
+  assert.equal(cut.over, true);
+  assert.ok(cut.body <= 1000, String(cut.body));
+  const before = connections;
+  const elsewhere = await through(5000, "example.com:443");
+  assert.equal(elsewhere.status, "HTTP/1.1 403 Forbidden");
+  assert.equal(connections, before);
 });

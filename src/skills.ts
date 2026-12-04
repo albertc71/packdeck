@@ -6,10 +6,12 @@ import type { SkillRecord } from "./types.ts";
 
 const SKIP = new Set([".git", "node_modules"]);
 
-export function discoverSkills(root: string, packId: string, author: string, followLinks = false): SkillRecord[] {
+// check runs before each file is looked at; staging passes its time limit.
+export function discoverSkills(root: string, packId: string, author: string, followLinks = false, check?: () => void): SkillRecord[] {
   const skills: SkillRecord[] = [];
   if (!fs.existsSync(root)) return skills;
   for (const file of walk(root, followLinks)) {
+    check?.();
     if (path.basename(file) !== "SKILL.md") continue;
     const directory = path.dirname(file);
     const text = readHead(file, SKILL_MD_BYTES);
