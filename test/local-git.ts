@@ -139,7 +139,10 @@ function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: num
     // http-backend answers as a CGI program: headers, a blank line, then the body.
     // Each write waits for the last to drain, so what the server has sent stays close to what
     // its client read.
+    // Output after the client has gone is dropped without pausing, so the backend's close is still
+    // reported.
     const send = (chunk: Buffer) => {
+      if (response.destroyed) return;
       seen.sent += chunk.length;
       if (!response.write(chunk)) {
         backend.stdout.pause();
