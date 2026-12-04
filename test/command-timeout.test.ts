@@ -20,16 +20,20 @@ const windows = process.platform === "win32";
 // write Codex's settings a few seconds later. The codex waits for that program, or with "leaves" exits at once
 // and leaves it running, as a command that hands work to a background program does. With "ignores" the program
 // it leaves also ignores the interrupt, as a noninteractive shell's background programs do, and writes later.
-// Node resets an inherited ignored interrupt, so that program ignores it itself.
+// Node resets an inherited ignored interrupt, so that program ignores it itself. late is when it writes, in milliseconds.
 // PATH and CODEX_HOME point only into the scratch folder, so no installed Codex or real Codex home is used.
-function slowCodex(root: string, mode: "waits" | "leaves" | "ignores" = "waits"): { env: NodeJS.ProcessEnv; homes: Homes; settings: string } {
+function slowCodex(
+  root: string,
+  mode: "waits" | "leaves" | "ignores" = "waits",
+  late = mode === "ignores" ? 8000 : 4000,
+): { env: NodeJS.ProcessEnv; homes: Homes; settings: string } {
   const tools = path.join(root, "tools");
   fs.mkdirSync(tools);
   const homes = defaultHomes(root);
   const settings = path.join(homes.codex, "config.toml");
   fs.mkdirSync(homes.codex, { recursive: true });
   const ignores = mode === "ignores" ? "process.on('SIGINT', function () {}); " : "";
-  const writer = `${ignores}require('fs').writeFileSync(process.argv[1] + '.started', String(process.pid)); setTimeout(function () { require('fs').writeFileSync(process.argv[1], 'late write') }, ${ignores ? 8000 : 4000})`;
+  const writer = `${ignores}require('fs').writeFileSync(process.argv[1] + '.started', String(process.pid)); setTimeout(function () { require('fs').writeFileSync(process.argv[1], 'late write') }, ${late})`;
   const program = `"${process.execPath}" -e "${writer}" "${settings}"`;
   // A program left behind keeps none of the command's output open, so the command's own run ends at once.
   if (windows) {
@@ -611,8 +615,11 @@ function libraryWithProfileOn(root: string, homes: Homes): () => string | null {
 test("a Windows launcher that ends before it confirms its command stopped leaves the command unconfirmed", { skip: !windows && "the job launcher runs only on Windows" }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-launcher-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const { env, settings } = slowCodex(root);
-  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" }, true);
+  // The program runs far longer than finding and stopping the launcher can take on a busy computer, so the launcher
+  // cannot end by itself first. Packdeck's run returns only once the program has stopped, so had the job outlived its
+  // launcher, the program would have written by then.
+  const { env, settings } = slowCodex(root, "waits", 60_000);
+  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "120000" }, true);
   let output = "";
   packdeck.stdout!.on("data", (chunk) => (output += chunk));
   const exited = once(packdeck, "exit");
@@ -632,8 +639,7 @@ test("a Windows launcher that ends before it confirms its command stopped leaves
   execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", stop]);
   await exited;
   assert.equal(output.trim(), "CommandStillRunning");
-  await new Promise((resolve) => setTimeout(resolve, 5000));
-  assert.equal(fs.existsSync(settings), false, "the job ended with its launcher");
+  assert.equal(fs.existsSync(settings), false, "the job ended with its launcher, before the program's late write");
 });
 
 // Runs codex's plugin add in a Packdeck process of its own; with report, it prints the error the add ended with.
