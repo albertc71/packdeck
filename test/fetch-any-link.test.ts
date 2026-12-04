@@ -88,16 +88,17 @@ function tarGz(entries: { name: string; data?: Buffer; type?: string; link?: str
   return zlib.gzipSync(Buffer.concat(parts));
 }
 
-// A stored zip whose one entry carries the Unix mode given, as zip tools on Linux and macOS write it.
-function zipWithMode(name: string, data: Buffer, mode: number): Buffer {
+// A one-entry zip whose entry carries the Unix mode given, as zip tools on Linux and macOS write it.
+function zipWithMode(name: string, content: Buffer, mode: number, deflate = false): Buffer {
   const nameBytes = Buffer.from(name);
-  const crc = zlib.crc32(data);
+  const crc = zlib.crc32(content);
+  const data = deflate ? zlib.deflateRawSync(content) : content;
   const local = Buffer.alloc(30);
-  local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(10, 4); local.writeUInt32LE(crc, 14);
-  local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(nameBytes.length, 26);
+  local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(deflate ? 8 : 0, 8); local.writeUInt32LE(crc, 14);
+  local.writeUInt32LE(data.length, 18); local.writeUInt32LE(content.length, 22); local.writeUInt16LE(nameBytes.length, 26);
   const central = Buffer.alloc(46);
-  central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(0x0314, 4); central.writeUInt16LE(10, 6); central.writeUInt32LE(crc, 16);
-  central.writeUInt32LE(data.length, 20); central.writeUInt32LE(data.length, 24); central.writeUInt16LE(nameBytes.length, 28);
+  central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(0x0314, 4); central.writeUInt16LE(20, 6); central.writeUInt16LE(deflate ? 8 : 0, 10); central.writeUInt32LE(crc, 16);
+  central.writeUInt32LE(data.length, 20); central.writeUInt32LE(content.length, 24); central.writeUInt16LE(nameBytes.length, 28);
   central.writeUInt32LE((mode << 16) >>> 0, 38); central.writeUInt32LE(0, 42);
   const localPart = Buffer.concat([local, nameBytes, data]);
   const centralPart = Buffer.concat([central, nameBytes]);
@@ -206,6 +207,7 @@ test("refuses archives with unsafe paths, links, devices, colliding names or ext
     ["duplicate", tarGz([{ name: "skills/tdd/SKILL.md", data: tddSkill }, { name: "skills/tdd/SKILL.md", data: grillSkill }]), /duplicate or case-colliding/],
     ["case collision", tarGz([{ name: "skills/tdd/SKILL.md", data: tddSkill }, { name: "skills/TDD/SKILL.md", data: grillSkill }]), /duplicate or case-colliding/],
     ["bomb", tarGz([{ name: "skills/tdd/SKILL.md", data: tddSkill }, { name: "skills/tdd/padding.txt", data: Buffer.alloc(20 * 1024 * 1024) }]), /more than 100 to 1/],
+    ["zip bomb", zipWithMode("skills/tdd/padding.txt", Buffer.alloc(20 * 1024 * 1024), 0o100644, true), /more than 100 to 1/],
     ["zip symlink", zipWithMode("skills/tdd/SKILL.md", Buffer.from("../../../.ssh/id_rsa"), 0o120777), /links are refused/],
   ];
   for (const [name, bytes, reason] of cases) {
@@ -300,7 +302,7 @@ test("source@skill and skills.sh pages stage only the named skill, and @ref pins
   assert.deepEqual(listed.choices.map((choice) => choice.name), ["grill-with-docs"]);
 });
 
-test("Git runs no hooks, filters, LFS or submodules and checks out links as plain files", async (t) => {
+test("Git runs no hooks, LFS filters or submodules that the person's Git configuration sets", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const markers = path.join(dir, "markers");
@@ -325,6 +327,8 @@ test("Git runs no hooks, filters, LFS or submodules and checks out links as plai
   assert.ok("choices" in draft);
   assert.deepEqual(fs.readdirSync(markers), []);
   const files = path.join(env.PACKDECK_HOME, "drafts", draft.id, "files");
+  // Git for Windows without Developer Mode writes links as files either way, so this line only
+  // guards core.symlinks=false on Linux and macOS.
   assert.equal(fs.lstatSync(path.join(files, "skills", "tdd", "reference.md")).isFile(), true);
   assert.equal(fs.readFileSync(path.join(files, "skills", "tdd", "reference.md"), "utf8"), "SKILL.md");
   assert.equal(fs.existsSync(path.join(files, "vendor")), false);
