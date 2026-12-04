@@ -45,6 +45,11 @@ export function packDir(home: string, packId: string): string {
   return path.join(home, "library", encodePackId(packId));
 }
 
+// The folder every saved pack lives in; reads for a mix stay inside it and never pass through a link.
+export function libraryRoot(home: string): string {
+  return path.join(home, "library");
+}
+
 export function packFilesRoot(home: string, packId: string): string {
   return path.join(packDir(home, packId), "files");
 }

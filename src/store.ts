@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { packDir, packFilesRoot, reachedThroughLink, skillLinkName } from "./paths.ts";
+import { SKILL_MD_BYTES } from "./front-matter.ts";
+import { libraryRoot, packDir, reachedThroughLink, skillLinkName } from "./paths.ts";
 import { discoverSkills } from "./skills.ts";
 import { atomicWrite } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -32,10 +33,12 @@ export function ensureHome(home: string): void {
 }
 
 export function loadPacks(home: string): PackRecord[] {
-  const root = path.join(home, "library");
+  const root = libraryRoot(home);
   if (!fs.existsSync(root)) return [];
+  // A pack folder or pack.json reached through a link is not one Packdeck saved, so it is not read.
   return fs
     .readdirSync(root)
+    .filter((name) => !reachedThroughLink(path.join(root, name, "pack.json"), root))
     .map((name) => readJson<PackRecord>(path.join(root, name, "pack.json")))
     .filter((pack): pack is PackRecord => pack !== null)
     .sort((left, right) => left.id.localeCompare(right.id));
@@ -492,13 +495,21 @@ function copiesOf(pack: PackRecord, skillName: string, home?: string): SkillReco
 }
 
 function sameSkillText(skills: SkillRecord[], home?: string): boolean {
-  if (home && skills.some((skill) => reachedThroughLink(path.join(skill.directory, "SKILL.md"), packFilesRoot(home, skill.packId)))) return false;
-  const first = path.join(skills[0].directory, "SKILL.md");
-  const text = fs.existsSync(first) ? fs.readFileSync(first, "utf8") : "";
-  return skills.every((skill) => {
-    const file = path.join(skill.directory, "SKILL.md");
-    return (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "") === text;
-  });
+  // Each copy is read only when it is a regular file inside the library, reached through no link, and within the
+  // SKILL.md size limit; otherwise the copies are not treated as the same and the choice must name a folder.
+  const files = skills.map((skill) => path.join(skill.directory, "SKILL.md"));
+  const readable = (file: string) => {
+    if (home && reachedThroughLink(file, libraryRoot(home))) return false;
+    try {
+      const stat = fs.lstatSync(file);
+      return stat.isFile() && stat.size <= SKILL_MD_BYTES;
+    } catch {
+      return false;
+    }
+  };
+  if (!files.every(readable)) return false;
+  const text = fs.readFileSync(files[0], "utf8");
+  return files.every((file) => fs.readFileSync(file, "utf8") === text);
 }
 
 export function assertUniqueNames(skills: SkillRecord[], profileName: string): void {
