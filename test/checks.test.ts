@@ -947,6 +947,27 @@ test("a mix holds skills already on this computer to their agent skills folder: 
   const aboveMix = aboveEngine.stageMix("Above mix", ["Above"]);
   assert.deepEqual(aboveMix.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
 
+  // A recorded source may be a file system root, which already ends in its separator: the skills beneath it are
+  // still under that source, so the unmarked record stays a scan.
+  const rootHome = path.join(dir, "root-library");
+  const rootFiles = packFilesRoot(rootHome, "installed:agents");
+  write(rootFiles, "notes/SKILL.md", skill("notes", "Takes notes."));
+  const rootEnv = { ...env, PACKDECK_HOME: rootHome, PACKDECK_AGENTS_SKILLS: rootFiles };
+  const rootEngine = engineFromEnv(rootEnv);
+  rootEngine.scan();
+  rootEngine.createProfile("Root");
+  rootEngine.addToProfile("Root", "installed:agents", "notes");
+  const rootRecord = unmark(rootHome);
+  const fileSystemRoot = path.parse(rootFiles).root;
+  assert.ok(fileSystemRoot.endsWith(path.sep));
+  fs.writeFileSync(path.join(packDir(rootHome, "installed:agents"), "pack.json"), JSON.stringify({ ...rootRecord, source: fileSystemRoot }, null, 2) + "\n");
+  reads.length = 0;
+  const blankRootSource = engineFromEnv({ ...rootEnv, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank root source mix", ["Root"]);
+  assert.ok(blankRootSource.checks!.findings.some((finding) => finding.blocking), "an unmarked skill under a file system root source blocks Save once its root is blank");
+  assert.deepEqual(reads.filter((file) => file.startsWith(rootFiles + path.sep)), []);
+  const rootMix = rootEngine.stageMix("Root source mix", ["Root"]);
+  assert.deepEqual(rootMix.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
+
   // A configured root may be relative, and an earlier scan recorded it as configured: the unmarked record still
   // has its skills under that source, so it stays a scan.
   const relativeHome = path.join(dir, "relative-library");

@@ -2,7 +2,7 @@ import { execFile, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { packDir, skillLinkName } from "./paths.ts";
+import { insideRoot, packDir, skillLinkName } from "./paths.ts";
 import { describePack, loadPacks, PackdeckError } from "./store.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -261,7 +261,7 @@ export function stageFolder(home: string, source: string, started?: (id: string)
   const original = fs.realpathSync(source);
   if (!fs.statSync(original).isDirectory()) throw new PackdeckError("choose a folder");
   const homePath = fs.realpathSync(home);
-  if (homePath === original || homePath.startsWith(original + path.sep)) throw new PackdeckError("the library cannot be inside the source folder");
+  if (insideRoot(homePath, [original])) throw new PackdeckError("the library cannot be inside the source folder");
   const packId = path.basename(original);
   if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("pack already exists");
   const id = randomUUID();
