@@ -10,7 +10,7 @@ import { createPanelRequests } from '../src/panel-requests.ts';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const fixtures = path.join(root, 'test', 'fixtures');
-const panel = path.join(root, 'orca-plugin', 'src');
+const panel = path.join(root, 'desktop', 'src', 'panel');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 async function setup(t: import('node:test').TestContext) {
