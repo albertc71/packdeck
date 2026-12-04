@@ -117,8 +117,10 @@ export function restore(home: string, options: ApplyOptions): void {
     for (const journal of Object.values(state.files)) {
       if (journal.codexInstalls?.length) restoreCodex(home, writeOptions, state, journal);
       if (!fs.existsSync(journal.path)) continue;
+      const kept = journal.path === path.join(options.homes.codex, "config.toml") ? keptCodexTables(options.homes.codex, journal) : [];
       let next = fs.readFileSync(journal.path, "utf8");
       for (const entry of [...journal.entries].reverse()) {
+        if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) continue;
         next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
       }
       if (journal.backup && fs.existsSync(journal.backup)) {
@@ -713,9 +715,21 @@ function hasCodexVersion(home: string, slug: string): boolean {
   }
 }
 
+// A Codex plugin from Packdeck's marketplace that restore leaves in Codex's cache, because it is not Packdeck's, stays
+// installed only with its own settings table and the marketplace it came from, so restore keeps both as they are now.
+function keptCodexTables(codex: string, book: FileJournal): string[] {
+  const plugins = book.entries
+    .map((entry) => /^toml-present:(\[plugins\."([^"@]+)@packdeck"\])$/.exec(entry.pointer))
+    .filter((match): match is RegExpExecArray => Boolean(match) && hasCodexVersion(codex, match![2]))
+    .map((match) => match[1]);
+  return plugins.length ? [...plugins, "[marketplaces.packdeck]"] : [];
+}
+
 // Names each version directory Codex keeps for a plugin with the identity of the directory itself, so a copy put back
-// under the same name after the original was deleted does not read as the original.
-function codexVersions(home: string, slug: string): string {
+// under the same name after the original was deleted does not read as the original. A file system that reports no
+// inode or no birth time cannot tell a new directory from the original, so such a copy has no identity (null) and is
+// never Packdeck's.
+function codexVersions(home: string, slug: string): string | null {
   const cache = path.join(home, "plugins", "cache", "packdeck", slug);
   let entries: fs.Dirent[];
   try {
@@ -725,14 +739,13 @@ function codexVersions(home: string, slug: string): string {
     if (code === "ENOENT" || code === "ENOTDIR") return "";
     throw error;
   }
-  return entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => {
-      const stat = fs.lstatSync(path.join(cache, entry.name), { bigint: true });
-      return `${entry.name}/${stat.dev}/${stat.ino}/${stat.birthtimeNs}`;
-    })
-    .sort()
-    .join(",");
+  const versions: string[] = [];
+  for (const entry of entries.filter((item) => item.isDirectory())) {
+    const stat = fs.lstatSync(path.join(cache, entry.name), { bigint: true });
+    if (stat.ino === 0n || stat.birthtimeNs === 0n) return null;
+    versions.push(`${entry.name}/${stat.dev}/${stat.ino}/${stat.birthtimeNs}`);
+  }
+  return versions.sort().join(",");
 }
 
 // A Codex plugin is Packdeck's only while Codex's cache holds the very copy it held when Codex reported Packdeck's own
@@ -767,9 +780,12 @@ function registerCodex(
     // the plugin in Codex's cache, but so may an install by hand from the same marketplace, and nothing in the copy
     // tells them apart. Such a plugin is left alone, and a later switch refuses it as installed outside this library.
     if (result.code === 0) {
-      if (!book.codexInstalls?.includes(id)) book.codexInstalls = [...(book.codexInstalls ?? []), id];
-      book.codexCopies = { ...book.codexCopies, [id]: codexVersions(codex, slug) };
-      saveState(home, state);
+      const copy = codexVersions(codex, slug);
+      if (copy) {
+        if (!book.codexInstalls?.includes(id)) book.codexInstalls = [...(book.codexInstalls ?? []), id];
+        book.codexCopies = { ...book.codexCopies, [id]: copy };
+        saveState(home, state);
+      } else if (book.codexInstalls?.includes(id)) retireCodexInstall(home, state, book, id);
     }
   }
   return commands;
