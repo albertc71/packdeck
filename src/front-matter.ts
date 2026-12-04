@@ -118,45 +118,54 @@ const BLOCK_HEADER = /^([|>])(?:([+-])([1-9])?|([1-9])([+-])?)?(?:[ \t]+#.*)?[ \
 // indicator decides the final line breaks. Null when the lines cannot form that scalar.
 function blockScalar(literal: boolean, chomp: string, indicator: number, continuation: string[]): string | null {
   const spaces = (line: string) => /^ */.exec(line)![0].length;
+  // YAML counts a line as empty only when it holds nothing but up to the content indentation in spaces; any other
+  // character past that, a space or tab included, is content.
+  const emptyAt = (line: string, indent: number) => /^ *$/.test(line) && line.length <= indent;
   let indent = indicator;
   if (!indent) {
-    const first = continuation.find((line) => line.trim());
+    const first = continuation.find((line) => !/^ *$/.test(line));
     indent = first ? spaces(first) : 1;
     if (indent < 1) return null;
     // A leading empty line indented past the first content line is an error in YAML.
     for (const line of continuation) {
-      if (line.trim()) break;
+      if (!/^ *$/.test(line)) break;
       if (line.length > indent) return null;
     }
   }
   const lines: string[] = [];
+  const empty: boolean[] = [];
   for (const line of continuation) {
-    if (!line.trim()) lines.push(line.length > indent ? line.slice(indent) : "");
-    else if (spaces(line) < indent) return null;
-    else lines.push(line.slice(indent));
+    if (emptyAt(line, indent)) {
+      lines.push("");
+      empty.push(true);
+    } else if (spaces(line) < indent) return null;
+    else {
+      lines.push(line.slice(indent));
+      empty.push(false);
+    }
   }
   let end = lines.length;
-  while (end > 0 && !lines[end - 1].trim()) end--;
+  while (end > 0 && empty[end - 1]) end--;
   const trailing = lines.length - end;
   const content = lines.slice(0, end);
   let body = "";
   if (literal) body = content.join("\n");
   else {
     let previous: string | null = null;
-    let empty = 0;
-    for (const line of content) {
-      if (!line.trim()) {
+    let between = 0;
+    content.forEach((line, at) => {
+      if (empty[at]) {
         if (previous === null) body += "\n";
-        else empty++;
-        continue;
+        else between++;
+        return;
       }
       // Line breaks next to a more-indented line are kept; between two ordinary lines one becomes a space, and
       // each empty line between them becomes a line break.
-      if (previous !== null) body += /^[ \t]/.test(line) || /^[ \t]/.test(previous) ? "\n".repeat(empty + 1) : empty ? "\n".repeat(empty) : " ";
+      if (previous !== null) body += /^[ \t]/.test(line) || /^[ \t]/.test(previous) ? "\n".repeat(between + 1) : between ? "\n".repeat(between) : " ";
       body += line;
       previous = line;
-      empty = 0;
-    }
+      between = 0;
+    });
   }
   if (chomp === "-" || content.length === 0) return chomp === "+" ? "\n".repeat(trailing) : body;
   return chomp === "+" ? body + "\n".repeat(trailing + 1) : body + "\n";
@@ -212,8 +221,14 @@ export function readFrontMatter(text: string): FrontMatter {
     const key = match[1] ?? match[2] ?? match[3];
     const line = index + 1;
     const continuation: string[] = [];
-    while (index + 1 < end && (/^\s+\S/.test(lines[index + 1]) || (/^\s*$/.test(lines[index + 1]) && index + 2 < end && /^\s+\S/.test(lines[index + 2])) || /^-(?:\s|$)/.test(lines[index + 1]))) {
-      continuation.push(lines[++index]);
+    if (BLOCK_HEADER.test(match[4] ?? "")) {
+      // A block value runs to the next line that starts at column 0 with text, keeping every blank line before
+      // it, since keep chomping counts the final ones.
+      while (index + 1 < end && (/^\s/.test(lines[index + 1]) || lines[index + 1] === "")) continuation.push(lines[++index]);
+    } else {
+      while (index + 1 < end && (/^\s+\S/.test(lines[index + 1]) || (/^\s*$/.test(lines[index + 1]) && index + 2 < end && /^\s+\S/.test(lines[index + 2])) || /^-(?:\s|$)/.test(lines[index + 1]))) {
+        continuation.push(lines[++index]);
+      }
     }
     const decoded = decode(match[4] ?? "", continuation);
     const earlier = fields.get(key);

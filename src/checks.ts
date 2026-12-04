@@ -179,17 +179,19 @@ function broadTools(field: FrontMatterField): string[] {
 }
 
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "pwsh", "powershell"]);
-// Words that, first in a command, are control flow or run other words as a command; a command led by one is not a
-// program Packdeck can name, so the launch is unverified.
+// Words that, first in a command, are control flow, run other words as a command, or change how later commands
+// are found (the folder, PATH, aliases); a command led by one is not a program Packdeck can name, so the launch is
+// unverified.
 const SHELL_GRAMMAR: Record<Dialect, Set<string>> = {
-  sh: new Set(["if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do", "done", "in", "function", "coproc", "!", "eval", "source", ".", "builtin", "trap", "xargs", "[[", "]]"]),
-  cmd: new Set(["if", "for", "start", "goto"]),
-  pwsh: new Set(["if", "elseif", "else", "foreach", "for", "while", "do", "until", "switch", "function", "filter", "trap", "try", "catch", "finally", "iex", "invoke-expression", "start-process", "invoke-command", "."]),
+  sh: new Set(["if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do", "done", "in", "function", "coproc", "!", "eval", "source", ".", "builtin", "trap", "xargs", "[[", "]]", "export", "alias", "cd", "set", "unset", "hash"]),
+  cmd: new Set(["if", "for", "start", "goto", "set", "path", "cd", "chdir", "pushd"]),
+  pwsh: new Set(["if", "elseif", "else", "foreach", "for", "while", "do", "until", "switch", "function", "filter", "trap", "try", "catch", "finally", "iex", "invoke-expression", "start-process", "invoke-command", ".", "set-alias", "new-alias", "set-location", "cd", "sl", "set-item", "set-variable", "sv"]),
 };
 // Options each shell may take before its inline-command flag, and those that take the next word as their value.
-// Any other option first makes the launch unverified, since it may change what the shell runs.
+// Only options that change neither startup nor where commands come from are known (sh: errexit, nounset, xtrace
+// and verbose, and skipping startup files); any other option first makes the launch unverified.
 const SHELL_OPTIONS: Record<Dialect, { flag: RegExp; known: RegExp; takesValue: RegExp }> = {
-  sh: { flag: /^-[a-np-z]*c[a-np-z]*$/i, known: /^(?:[-+][a-np-zA-NP-Z]+|--(?:login|norc|noprofile|posix))$/, takesValue: /^$/ },
+  sh: { flag: /^-[euxv]*c[euxv]*$/, known: /^(?:[-+][euxv]+|--(?:norc|noprofile))$/, takesValue: /^$/ },
   cmd: { flag: /^\/[ck]$/i, known: /^\/(?:d|q|a|u|[ef]:(?:on|off))$/i, takesValue: /^$/ },
   pwsh: { flag: /^-(?:c|command)$/i, known: /^-(?:noprofile|nop|noninteractive|noni|nologo|nol|mta|sta)$/i, takesValue: /^-(?:executionpolicy|ep|ex|windowstyle|w)$/i },
 };
@@ -245,6 +247,8 @@ function shellCommands(script: string, dialect: Dialect): string[][] | null {
       quote = char;
       word ??= "";
     } else if (unsupported.test(char)) return null;
+    // A # starting a word opens a comment in sh and PowerShell, which this reader does not follow.
+    else if (char === "#" && word === null && dialect !== "cmd") return null;
     // cmd chains commands only with & and |; a ; there is part of a word.
     else if ((char === ";" && dialect !== "cmd") || char === "|" || char === "&") endCommand();
     else if (/\s/.test(char)) endWord();
@@ -307,10 +311,15 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
       else if (token.startsWith("-")) return { runner: null, unverified: true };
       else break;
     }
-    return classifyLaunch(rest.slice(at), depth + 1);
+    const found = classifyLaunch(rest.slice(at), depth + 1);
+    // A variable env sets, such as PATH, can change which program runs.
+    const assigned = rest.slice(0, at).some((token) => /^[A-Za-z_]\w*=/.test(token));
+    return found.runner || !assigned ? found : { runner: null, unverified: true };
   }
   if (WRAPPERS.has(name)) return rest[0]?.startsWith("-") ? { runner: null, unverified: true } : classifyLaunch(rest, depth + 1);
   if (SHELLS.has(name)) {
+    // Fish has its own grammar, which this reader does not follow.
+    if (name === "fish") return { runner: null, unverified: true };
     const dialect: Dialect = name === "cmd" ? "cmd" : name === "pwsh" || name === "powershell" ? "pwsh" : "sh";
     const start = inlineScript(rest, dialect);
     if (start === null) return { runner: null, unverified: true };
@@ -332,7 +341,8 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
         }
         const found = classifyLaunch(command, depth + 1);
         if (found.runner) return found;
-        unverified ||= found.unverified;
+        // A variable set for the command, such as PATH, can change which program runs.
+        unverified ||= found.unverified || program > 0;
       }
       return { runner: null, unverified };
     };
@@ -616,7 +626,8 @@ function scanText(out: Sink, relative: string, text: string, instruction: boolea
           const named = reference[1] ?? reference[2] ?? reference[3] ?? reference[4];
           const local = localTarget(named);
           if (local === null) continue;
-          const target = local === OUTSIDE ? ".." : spelled(path.posix.normalize(path.posix.join(path.posix.dirname(relative), local)));
+          // A folder reference keeps its trailing slash through normalize; without it, it matches the scanned folder.
+          const target = local === OUTSIDE ? ".." : spelled(path.posix.normalize(path.posix.join(path.posix.dirname(relative), local)).replace(/(.)\/+$/, "$1"));
           const inside = target !== ".." && !target.startsWith("../") && inFolder(target, own.folder);
           if (!inside) {
             out.add({ rule: "outside-skill", severity: "blocker", file: relative, line: at, message: `Line ${at} refers to ${named}, which is outside the skill and is not saved with it.`, skill });
