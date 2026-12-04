@@ -122,10 +122,11 @@ export function pluginSlug(profileName: string): string {
   return `pd-${slug || "profile"}`;
 }
 
+// A file system root already ends in its separator ("C:\" or "/"), so adding another would match nothing beneath it.
 export function insideRoot(target: string, roots: string[]): boolean {
   const resolved = path.resolve(target);
   return roots.some((root) => {
     const allowed = path.resolve(root);
-    return resolved === allowed || resolved.startsWith(allowed + path.sep);
+    return resolved === allowed || resolved.startsWith(allowed.endsWith(path.sep) ? allowed : allowed + path.sep);
   });
 }
