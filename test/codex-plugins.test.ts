@@ -102,6 +102,40 @@ test("a Codex removal that may still be running keeps restore's rollback away fr
   assert.equal(fs.readFileSync(claude, "utf8"), claudeBefore, "Claude Code's settings were rolled back");
 });
 
+// A restore that removed one of Packdeck's plugins and then failed rolls back settings, but that plugin stays no
+// longer Packdeck's. One installed by hand before the next restore is someone else's, and that restore leaves it.
+test("a Codex plugin a failed restore already removed is not Packdeck's to remove again", (t) => {
+  let fails = true;
+  const context = withEngine(t, (args) => {
+    const slug = args[2].split("@")[0];
+    const cache = path.join(context.homes.codex, "plugins", "cache", "packdeck", slug);
+    if (args[1] === "add") {
+      fs.cpSync(path.join(context.homes.packdeck, "generated", "marketplace", "plugins", slug), path.join(cache, "0.0.0"), { recursive: true });
+      return undefined;
+    }
+    if (slug === "pd-matt-pocock" && fails) return { code: 1, stdout: "", stderr: "could not remove" };
+    fs.rmSync(cache, { recursive: true });
+    return undefined;
+  });
+  const { homes, commands, engine } = context;
+  const pack = engine.add(path.join(fixtures, "matt"));
+  for (const name of ["Daily mix", "Matt Pocock"]) {
+    engine.createProfile(name);
+    engine.addToProfile(name, pack.id, name === "Daily mix" ? "tdd" : undefined);
+    engine.on(name);
+  }
+  commands.length = 0;
+  assert.throws(() => engine.restore(), /Codex could not remove pd-matt-pocock@packdeck/);
+  assert.deepEqual(commands.splice(0), [["plugin", "remove", "pd-daily-mix@packdeck"], ["plugin", "remove", "pd-matt-pocock@packdeck"]]);
+
+  const handInstalled = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
+  fs.cpSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily-mix"), handInstalled, { recursive: true });
+  fails = false;
+  engine.restore();
+  assert.deepEqual(commands, [["plugin", "remove", "pd-matt-pocock@packdeck"]], "the retry removed only the plugin still Packdeck's");
+  assert.ok(fs.existsSync(path.join(handInstalled, "plugin.json")), "the plugin installed by hand stays");
+});
+
 // Codex copies the plugin Packdeck offers into its cache whole, as Codex 0.173 does, before the install ends.
 function codexCopiesPlugin({ homes }: ReturnType<typeof withEngine>): string {
   const offered = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily-mix");

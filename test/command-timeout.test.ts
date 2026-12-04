@@ -209,6 +209,25 @@ test("command records Packdeck cannot read or confirm stop it, and other files b
   assert.deepEqual(fs.readdirSync(copy).sort(), [name, "origin"].sort(), "the folder it leads to stayed as it was");
   fs.rmSync(linked);
 
+  // A record that names a command, but whose origin is gone, changed or a link, may be Packdeck's with its command
+  // still running, as the watcher leaves it.
+  for (const [damage, why] of [
+    [(origin: string) => fs.rmSync(origin), "a record that names a command but has lost its origin"],
+    [(origin: string) => fs.writeFileSync(origin, "someone else's"), "a record that names a command but whose origin was changed"],
+    [(origin: string) => {
+      fs.writeFileSync(path.join(root, "origin-copy"), fs.readFileSync(origin));
+      fs.rmSync(origin);
+      // Windows lets only an administrator link a file, so there the link leads to a folder.
+      if (windows) fs.symlinkSync(root, origin, "junction");
+      else fs.symlinkSync(path.join(root, "origin-copy"), origin);
+    }, "a record that names a command but whose origin is a link"],
+  ] as const) {
+    const damaged = record();
+    fs.writeFileSync(path.join(damaged, name), stopped);
+    damage(path.join(damaged, "origin"));
+    refused(damaged, why, /may still be running/);
+  }
+
   // Named like a record and holding only a file a record can hold, but not written by Packdeck.
   const lookalike = fs.mkdtempSync(path.join(records, "command-"));
   fs.writeFileSync(path.join(lookalike, "result"), "keep");
@@ -434,12 +453,12 @@ for (const change of ["origin", "linked"] as const) test(`the watcher leaves alo
   }
   packdeck.kill("SIGKILL");
   await exited;
-  // A later Packdeck cannot tell from a link that the command stopped, before or after it has.
+  // A later Packdeck cannot tell from such a record that the command stopped, before or after it has.
   const later = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
-  if (change === "linked") assert.throws(later, /may still be running/, "the later Packdeck refused while the command ran");
+  assert.throws(later, /may still be running/, "the later Packdeck refused while the command ran");
   // The command finishes by itself four seconds after it started.
   await until(() => fs.existsSync(settings), "the command ran to its end");
-  if (change === "linked") assert.throws(later, /may still be running/, "the later Packdeck refused once the command ended");
+  assert.throws(later, /may still be running/, "the later Packdeck refused once the command ended");
   assert.equal(fs.readFileSync(settings, "utf8"), "late write", "the watcher did not stop the command");
   assert.deepEqual(fs.readdirSync(records), [path.basename(record)], "the record was not moved");
   if (change === "origin") assert.equal(fs.readFileSync(path.join(record, "origin"), "utf8"), "someone else's");
