@@ -492,6 +492,11 @@ test("a saved pack whose name starts with installed: is held to the library, not
   // The copy keeps its skills in the library, so a blank agent skills folder does not touch it.
   const blank = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank root mix", ["Saved"]);
   assert.deepEqual(blank.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
+  // Where the file system ignores case, the same plain library opened under another spelling holds the copy too.
+  const alias = path.join(dir, "LIBRARY");
+  if (!fs.existsSync(alias)) return t.diagnostic("the test volume tells case apart, so no other spelling of the library exists");
+  const aliased = engineFromEnv({ ...env, PACKDECK_HOME: alias, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Other spelling mix", ["Saved"]);
+  assert.deepEqual(aliased.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
 });
 
 test("Save blockers follow the files confirm keeps: the license always counts and a manifest-only source ignores files it leaves behind", async (t) => {
@@ -922,6 +927,25 @@ test("a mix holds skills already on this computer to their agent skills folder: 
     const ownMix = ownEngine.stageMix(`Own ${step} mix`, ["Own"]);
     assert.deepEqual(ownMix.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
   }
+
+  // The same holds when the agent skills folder is the folder above the record's own files: an unmarked record
+  // has its skills under the source it names, so it is a scan, not a copy.
+  const aboveHome = path.join(dir, "above-library");
+  const above = packDir(aboveHome, "installed:agents");
+  const aboveFiles = packFilesRoot(aboveHome, "installed:agents");
+  write(aboveFiles, "notes/SKILL.md", skill("notes", "Takes notes."));
+  const aboveEnv = { ...env, PACKDECK_HOME: aboveHome, PACKDECK_AGENTS_SKILLS: above };
+  const aboveEngine = engineFromEnv(aboveEnv);
+  aboveEngine.scan();
+  aboveEngine.createProfile("Above");
+  aboveEngine.addToProfile("Above", "installed:agents", "notes");
+  unmark(aboveHome);
+  reads.length = 0;
+  const blankAbove = engineFromEnv({ ...aboveEnv, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank above mix", ["Above"]);
+  assert.ok(blankAbove.checks!.findings.some((finding) => finding.blocking), "an unmarked skill under a blank root blocks Save");
+  assert.deepEqual(reads.filter((file) => file.startsWith(aboveFiles + path.sep)), []);
+  const aboveMix = aboveEngine.stageMix("Above mix", ["Above"]);
+  assert.deepEqual(aboveMix.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
 });
 
 // Removes the mark scanInstalled writes, leaving the record as a scan by an earlier version saved it.
