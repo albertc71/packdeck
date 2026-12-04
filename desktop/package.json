@@ -16,6 +16,7 @@
     "test:e2e": "node build.mjs && node --test test/desktop.e2e.test.ts"
   },
   "devDependencies": {
+    "@electron/fuses": "1.8.0",
     "electron": "45.6.1",
     "electron-builder": "26.18.0",
     "esbuild": "^0.28.2",
@@ -38,10 +39,12 @@
       "enableNodeCliInspectArguments": false,
       "enableEmbeddedAsarIntegrityValidation": true,
       "onlyLoadAppFromAsar": true,
-      "enableCookieEncryption": true
+      "enableCookieEncryption": true,
+      "resetAdHocDarwinSignature": true
     },
     "win": {
-      "target": "nsis"
+      "target": "nsis",
+      "signExecutable": false
     },
     "nsis": {
       "oneClick": true,
@@ -50,8 +53,7 @@
     "mac": {
       "target": "dmg",
       "category": "public.app-category.developer-tools",
-      "identity": "-",
-      "hardenedRuntime": false,
+      "identity": null,
       "notarize": false
     },
     "linux": {
