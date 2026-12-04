@@ -3,7 +3,9 @@
 // Set PACKDECK_DESKTOP_EXE to drive a packaged app; otherwise it runs the built dist folder.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
+import net from "node:net";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -36,24 +38,38 @@ function scratchHomes(root: string): NodeJS.ProcessEnv {
   return env;
 }
 
+async function freePort(): Promise<number> {
+  const server = net.createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as net.AddressInfo;
+  server.close();
+  return port;
+}
+
 async function launch(t: import("node:test").TestContext, root: string): Promise<Page> {
   const exe = process.env.PACKDECK_DESKTOP_EXE ?? (createRequire(import.meta.url)("electron") as string);
   const args = process.env.PACKDECK_DESKTOP_EXE ? [] : [desktop];
-  const app = spawn(exe, [...args, "--remote-debugging-port=0"], {
-    env: { ...process.env, ...scratchHomes(root), ELECTRON_ENABLE_LOGGING: "1" },
-    stdio: ["ignore", "ignore", "pipe"],
+  const port = await freePort();
+  // An AppImage starts the app as a child of its own runtime, so the test stops the whole process group.
+  const app = spawn(exe, [...args, `--remote-debugging-port=${port}`], {
+    env: { ...process.env, ...scratchHomes(root) },
+    stdio: "ignore",
+    detached: process.platform !== "win32",
   });
   let browser: Browser | undefined;
-  t.after(async () => { await browser?.close(); app.kill(); fs.rmSync(root, { recursive: true, force: true }); });
-  const endpoint = await new Promise<string>((resolve, reject) => {
-    let text = "";
-    app.stderr!.on("data", (chunk) => {
-      text += chunk;
-      const found = /DevTools listening on (ws:\/\/\S+)/.exec(text);
-      if (found) resolve(found[1]);
-    });
-    app.on("exit", (code) => reject(new Error(`Desktop app exited with ${code}: ${text}`)));
+  t.after(async () => {
+    await browser?.close();
+    if (process.platform === "win32") app.kill();
+    else process.kill(-app.pid!);
+    fs.rmSync(root, { recursive: true, force: true });
   });
+  const endpoint = `http://127.0.0.1:${port}`;
+  for (let tries = 0; ; tries++) {
+    if (app.exitCode !== null) throw new Error(`Desktop app exited with ${app.exitCode}`);
+    if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) break;
+    if (tries === 300) throw new Error("Desktop app did not open its debugging port");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
   browser = await chromium.connectOverCDP(endpoint);
   const context = browser.contexts()[0];
   // The debugger can answer before the window has created or loaded its page.
