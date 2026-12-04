@@ -619,7 +619,7 @@ test("a Windows launcher that ends before it confirms its command stopped leaves
   // launcher, the program would have written by then.
   const { env, settings } = slowCodex(root, "waits", 60_000);
   const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "120000" }, true);
-  stopBeforeRemoving(t, packdeck, root);
+  stopBeforeRemoving(t, packdeck, root, settings);
   let output = "";
   packdeck.stdout!.on("data", (chunk) => (output += chunk));
   const exited = once(packdeck, "exit");
@@ -643,17 +643,33 @@ test("a Windows launcher that ends before it confirms its command stopped leaves
 });
 
 // On every way out of a test whose Packdeck runs a long command: that Packdeck is stopped, which on Windows ends its
-// launcher and with it the command's job, and on macOS and Linux stops the command's group, and it has ended before
-// its scratch folder is removed, so no program the test started outlives it.
-function stopBeforeRemoving(t: import("node:test").TestContext, packdeck: ChildProcess, root: string): void {
+// launcher and with it the command's job, and on macOS and Linux leaves the command to Packdeck's own cancellation or to
+// its watcher, which needs the command's record. The scratch folder holding that record is removed only once the
+// command's program, named in settings.started, has stopped; a program still running fails the test and its folder stays.
+function stopBeforeRemoving(t: import("node:test").TestContext, packdeck: ChildProcess, root: string, settings: string): void {
   const exited = once(packdeck, "exit");
+  const within = (wait: Promise<unknown>, ms: number) => Promise.race([wait.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms).unref())]);
   t.after(async () => {
     if (packdeck.exitCode === null && packdeck.signalCode === null) packdeck.kill("SIGINT");
-    const ended = await Promise.race([exited.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 30_000).unref())]);
-    if (!ended) {
+    if (!(await within(exited, 30_000))) {
       packdeck.kill("SIGKILL");
-      await exited;
+      assert.ok(await within(exited, 10_000), "Packdeck ended");
     }
+    const writer = Number(fs.existsSync(`${settings}.started`) ? fs.readFileSync(`${settings}.started`, "utf8") : 0);
+    if (writer > 0) await until(() => !alive(writer), "the command's program stopped before its scratch folder was removed");
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
     fs.rmSync(root, { recursive: true, force: true });
   });
 }
@@ -667,17 +683,16 @@ test("a command-line restore refuses while an agent command runs, and goes ahead
   const claude = libraryWithProfileOn(root, homes);
   const before = claude();
   const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "120000" });
-  stopBeforeRemoving(t, packdeck, root);
+  stopBeforeRemoving(t, packdeck, root, settings);
   const exited = once(packdeck, "exit");
   const writer = Number(await started(settings));
   const cli: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("PACKDECK_") && key !== "CLAUDE_CONFIG_DIR" && key !== "GROK_HOME"));
   Object.assign(cli, { HOME: root, USERPROFILE: root, PACKDECK_REGISTER_CLI: "0", PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok });
   const restore = () => spawnSync(process.execPath, [path.join(import.meta.dirname, "..", "src", "cli.ts"), "restore", "--json"], { env: cli, encoding: "utf8", timeout: 60_000 });
-  const running = () => { try { process.kill(writer, 0); return true; } catch { return false; } };
 
-  assert.ok(running(), "the command's program ran when the restore started");
+  assert.ok(alive(writer), "the command's program ran when the restore started");
   const refused = restore();
-  assert.ok(running(), "the command's program still ran when the restore ended");
+  assert.ok(alive(writer), "the command's program still ran when the restore ended");
   assert.equal(refused.status, 1, refused.stderr);
   assert.match(refused.stderr, /may still be running/);
   assert.equal(claude(), before, "the refused restore changed no settings");
@@ -691,6 +706,7 @@ test("a command-line restore refuses while an agent command runs, and goes ahead
     assert.equal(claude(), before, "a refused restore changed no settings");
     assert.ok(Date.now() < deadline, "the command stopped");
   }
+  assert.equal(alive(writer), false, "the command's program had stopped when the restore went ahead");
   assert.notEqual(claude(), before, "once the command had stopped, the restore went ahead");
   assert.equal(fs.existsSync(settings), false, "the command was stopped before its late write");
   assert.deepEqual(fs.readdirSync(path.join(homes.packdeck, "commands")), []);
