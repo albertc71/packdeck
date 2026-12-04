@@ -1,14 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { pluginSlug, skillLinkName } from "./paths.ts";
-import { listSkillFiles } from "./skills.ts";
+import { packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { assertUniqueNames, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
 import type { ProfileMember, SkillRecord } from "./types.ts";
-import { packDir } from "./paths.ts";
-import { attachReview, buildReport, clashFindings, Collector, describeBlockers, scanTree, type CheckReport, type Finding } from "./checks.ts";
+import { attachReview, buildReport, clashFindings, Collector, containedInventory, describeBlockers, LIMITS, scanTree, type CheckReport, type Finding } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
 
@@ -40,7 +38,7 @@ function runChecks(home: string, draft: MixDraft): CheckReport {
     let key = `${skill.packId}:${skill.name}`;
     for (let copy = 2; taken.has(key); copy++) key = `${skill.packId}:${skill.name}#${copy}`;
     keys.set(directory, { key, name: skill.name });
-    const filesRoot = path.join(packDir(home, skill.packId), "files");
+    const filesRoot = packFilesRoot(home, skill.packId);
     const folderName = directory === path.resolve(filesRoot) ? null : path.basename(directory);
     scanTree(skill.directory, [{ key, folder: "", folderName }], { out, prefix: `${key}/`, within: filesRoot });
     return key;
@@ -48,7 +46,7 @@ function runChecks(home: string, draft: MixDraft): CheckReport {
   for (const choice of draft.choices) {
     let skills: SkillRecord[];
     try {
-      skills = profileSkills({ name: draft.name, members: [choice.member], on: false }, packs);
+      skills = profileSkills({ name: draft.name, members: [choice.member], on: false }, packs, home);
     } catch (error) {
       if (!(error instanceof PackdeckError)) throw error;
       // A choice the profile could not switch on: validate refuses it, and the report says so first.
@@ -62,7 +60,7 @@ function runChecks(home: string, draft: MixDraft): CheckReport {
   const keysFor = (codes: string[]) => [...new Set(codes.flatMap((code) => covered.get(code) ?? []))];
   const scanned = [...keys.values()];
   return buildReport({
-    scan: { findings: out.findings, truncated: out.truncated, switchOnBlocked: [...out.switchOnBlocked], parts: [...out.parts] },
+    scan: { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts] },
     extra: [...unusable, ...clashFindings(scanned.map((item) => ({ code: item.key, name: item.name })), [])],
     selection: draft.selection ? keysFor(draft.selection) : null,
     allSkills: keysFor(draft.choices.map((choice) => choice.code)),
@@ -81,11 +79,22 @@ function revision(home: string, choices: MixDraft["choices"]): string {
   for (const pack of loadPacks(home).filter((item) => selectedPacks.has(item.id))) {
     hash.update(JSON.stringify(pack));
     for (const skill of pack.skills) {
-      const file = path.join(skill.directory, "SKILL.md");
-      if (!fs.existsSync(file)) throw new PackdeckError("a source skill is missing");
-      for (const relative of listSkillFiles(skill.directory)) {
-        const contents = fs.readFileSync(path.join(skill.directory, relative));
-        hash.update(`${relative}\0${contents.length}\0`);
+      if (!fs.existsSync(skill.directory)) throw new PackdeckError("a source skill is missing");
+      // The same contained inventory the checks scan: a linked skill or file is fingerprinted by its place only,
+      // and a file over the read limit by its size and time, so nothing outside the library is read.
+      const inventory = containedInventory(skill.directory, packFilesRoot(home, skill.packId));
+      if (inventory === null) {
+        hash.update(`link\0${skill.directory}\0`);
+        continue;
+      }
+      if (!inventory.some((file) => file.relative === "SKILL.md")) throw new PackdeckError("a source skill is missing");
+      for (const file of inventory) {
+        if (file.link || file.size > LIMITS.fileBytes) {
+          hash.update(`${file.relative}\0${file.link ? "link" : `${file.size}\0${fs.lstatSync(file.absolute).mtimeMs}`}\0`);
+          continue;
+        }
+        const contents = fs.readFileSync(file.absolute);
+        hash.update(`${file.relative}\0${contents.length}\0`);
         hash.update(contents);
       }
     }
@@ -123,7 +132,7 @@ export function stageMix(home: string, name: string, sources: string[]) {
     for (const member of profile.members) {
       const candidates: ProfileMember[] = [member];
       if (!member.skillName) {
-        const skills = profileSkills({ name: profile.name, members: [member], on: false }, loadPacks(home));
+        const skills = profileSkills({ name: profile.name, members: [member], on: false }, loadPacks(home), home);
         candidates.push(...skills.map((skill) => ({ packId: member.packId, skillName: skill.name })));
       }
       for (const candidate of candidates) {
@@ -162,7 +171,7 @@ export function validateMix(home: string, id: string, value: unknown) {
   const profiles = loadProfiles(home);
   if (!draft.name.trim() || draft.name.length > 100 || /[\u0000-\u001f\u007f]/.test(draft.name)) throw new PackdeckError("invalid profile name");
   if (profiles.some((profile) => profile.name === draft.name || pluginSlug(profile.name) === pluginSlug(draft.name))) throw new PackdeckError("profile name is already used");
-  const skills = profileSkills({ name: draft.name, members, on: false }, loadPacks(home));
+  const skills = profileSkills({ name: draft.name, members, on: false }, loadPacks(home), home);
   assertUniqueNames(skills, draft.name);
   const links = skills.map((skill) => skillLinkName(skill.name).toLowerCase());
   if (new Set(links).size !== links.length) throw new PackdeckError("selected skills have conflicting names");

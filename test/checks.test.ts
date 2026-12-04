@@ -163,7 +163,7 @@ test("warnings name each risky line, hooks and tool servers with their exact com
     ["tool-server", "https://example.invalid/mcp", false],
     ["hook", "bash ${CLAUDE_PLUGIN_ROOT}/hooks/log.sh", false],
   ]);
-  assert.deepEqual(draft.checks!.switchOnBlocked, ["github"]);
+  assert.deepEqual(draft.checks!.switchOnBlocked, [{ file: ".mcp.json", kind: "mcpServers", server: "github" }]);
   assert.equal(draft.checks!.blocked, false);
 
   const rows = new Map(draft.checks!.compatibility.agents.map((agent) => [agent.agent, new Map(agent.parts.map((part) => [part.part, part.support]))]));
@@ -284,37 +284,68 @@ test("a SKILL.md is checked as text before anything else: unreadable or oversize
   write(source, "skills/huge/SKILL.md", Buffer.concat([Buffer.from(skill("huge", "Too large.")), Buffer.alloc(256 * 1024, 0x61), Buffer.from([0])]));
   write(source, "skills/commented/SKILL.md", "---\nname: commented # matches the folder\ndescription: 'Keeps notes.' # a comment\n---\n\n# Notes\n");
   write(source, "skills/listed/SKILL.md", "---\nname: listed\ndescription:\n  - first\n  - second\n---\n\n# Listed\n");
+  write(source, "skills/quoted-keys/SKILL.md", "---\n\"name\": quoted-keys\n'description': Keys may be quoted.\n---\n\n# Quoted\n");
+  write(source, "skills/repeated/SKILL.md", "---\nname: repeated\ndescription: First.\ndescription: Second.\n---\n\n# Repeated\n");
+  write(source, "skills/unclosed/SKILL.md", "---\nname: unclosed\ndescription: \"Never closed\n---\n\n# Unclosed\n");
+  write(source, "skills/stray/SKILL.md", "---\nname: stray\ndescription: Has a stray line.\njust some words\n---\n\n# Stray\n");
+  const longName = "a".repeat(130);
+  write(source, `skills/${longName}/SKILL.md`, skill(longName, "A name far over the limit."));
   const engine = engineFromEnv(env);
   const draft = engine.stageFolder(source);
   const code = (name: string) => draft.choices.find((choice) => choice.name === name)!.code;
   const rules = (skillCode: string) => draft.checks!.findings.filter((finding) => finding.skill === skillCode && finding.severity === "blocker").map((finding) => `${finding.rule}:${finding.line}`).sort();
 
-  assert.deepEqual(draft.choices.map((choice) => choice.name).sort(), ["commented", "huge", "latin", "listed", "nul-notes"]);
+  assert.deepEqual(draft.choices.map((choice) => choice.name).sort(), [longName, "commented", "huge", "latin", "listed", "nul-notes", "quoted-keys", "repeated", "stray", "unclosed"]);
   assert.deepEqual(rules(code("nul-notes")), ["unreadable:null"]);
   assert.deepEqual(rules(code("latin")), ["unreadable:null"]);
   assert.deepEqual(rules(code("huge")), ["oversize:null", "unreadable:null"]);
   assert.deepEqual(rules(code("commented")), []);
   assert.deepEqual(rules(code("listed")), ["skill-description:3"]);
+  assert.deepEqual(rules(code("quoted-keys")), []);
+  assert.deepEqual(rules(code("repeated")), ["skill-description:4"]);
+  assert.deepEqual(rules(code("unclosed")), ["skill-description:3"]);
+  assert.deepEqual(rules(code("stray")), ["skill-frontmatter:4"]);
+  assert.deepEqual(rules(code(longName)), ["skill-name:2"]);
 });
 
 test("references are resolved before ownership: a link that normalizes outside blocks, and a link into a nested skill blocks only while it is left out", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const source = path.join(dir, "reference-pack");
-  write(source, "skills/guide/SKILL.md", skill("guide", "Guides the work.", "See [shared](notes/../../shared/x.md).\nSee [nested](nested/ref.md).\nSee [site](https://example.invalid/x), [top](#top) and [own](notes/a.md).\n"));
+  write(source, "skills/guide/SKILL.md", skill("guide", "Guides the work.", [
+    "See [shared](notes/../../shared/x.md).",
+    "See [nested](nested/ref.md).",
+    "See [site](https://example.invalid/x), [top](#top), [mirror](//example.invalid/y) and [own](notes/a.md).",
+    "See [hosts](/etc/hosts) and [profile](file:///C:/Users/someone/notes.md).",
+    "```markdown",
+    "[an example](../../elsewhere.md)",
+    "```",
+    "",
+  ].join("\n")));
   write(source, "skills/guide/notes/a.md", "A\n");
   write(source, "skills/guide/nested/SKILL.md", skill("nested", "A nested skill."));
   write(source, "skills/guide/nested/ref.md", "Ref\n");
   write(source, "skills/shared/x.md", "X\n");
+  // Twenty references into one nested skill, then one into another: the last still decides what blocks.
+  write(source, "skills/index/SKILL.md", skill("index", "Indexes two nested skills.", `${"See [first](first/ref.md).\n".repeat(20)}See [second](second/ref.md).\n`));
+  for (const nested of ["first", "second"]) {
+    write(source, `skills/index/${nested}/SKILL.md`, skill(nested, `The ${nested} nested skill.`));
+    write(source, `skills/index/${nested}/ref.md`, "Ref\n");
+  }
   const engine = engineFromEnv(env);
   const draft = engine.stageFolder(source);
   const code = (name: string) => draft.choices.find((choice) => choice.name === name)!.code;
-  const references = (checks: typeof draft.checks) => checks!.findings.filter((finding) => finding.rule === "outside-skill").map((finding) => [finding.line, finding.blocking]);
+  const references = (checks: typeof draft.checks) => checks!.findings.filter((finding) => finding.rule === "outside-skill" && finding.file === "skills/guide/SKILL.md").map((finding) => [finding.line, finding.blocking]);
 
   engine.validateDraft(draft.id, { selection: [code("guide")] });
-  assert.deepEqual(references(engine.check(draft.id)), [[7, true], [8, true]]);
+  assert.deepEqual(references(engine.check(draft.id)), [[7, true], [8, true], [10, true], [10, true]]);
   const both = engine.validateDraft(draft.id, { selection: [code("guide"), code("nested")] });
-  assert.deepEqual(references(both.checks), [[7, true], [8, false]]);
+  assert.deepEqual(references(both.checks), [[7, true], [8, false], [10, true], [10, true]]);
+
+  const firstOnly = engine.validateDraft(draft.id, { selection: [code("index"), code("first")] });
+  assert.deepEqual(firstOnly.checks!.findings.filter((finding) => finding.blocking).map((finding) => `${finding.file}:${finding.line}`), ["skills/index/SKILL.md:27"]);
+  const all = engine.validateDraft(draft.id, { selection: [code("index"), code("first"), code("second")] });
+  assert.equal(all.checks!.findings.some((finding) => finding.blocking && finding.file === "skills/index/SKILL.md"), false);
 });
 
 test("Save blockers follow the files confirm keeps: the license always counts and a manifest-only source ignores files it leaves behind", async (t) => {
@@ -345,13 +376,22 @@ test("plugin parts come from the scanned files only: each server once, runners b
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const source = path.join(dir, "servers-plugin");
   const many = Object.fromEntries(Array.from({ length: 25 }, (_, index) => [`fetch-${index + 1}`, { command: "npx", args: ["-y", `server-${index + 1}`] }]));
-  write(source, ".claude-plugin/plugin.json", JSON.stringify({ name: "servers-plugin", description: "Servers.", version: "1.0.0", mcpServers: "./.mcp.json", commands: [] }));
+  // shared.json is named both as hooks and as tool servers, and reuses the names plain and wrapped for runners.
+  write(source, ".claude-plugin/plugin.json", JSON.stringify({ name: "servers-plugin", description: "Servers.", version: "1.0.0", mcpServers: ["./.mcp.json", "./shared.json"], hooks: "./shared.json", commands: [] }));
+  write(source, "shared.json", JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "node notify.js" }] }] }, mcpServers: { plain: { command: "npx", args: ["shared-server"] }, wrapped: { command: "uvx", args: ["shared-wrapped"] } } }, null, 2));
   write(source, "skills/helper/SKILL.md", skill("helper", "Helps."));
   write(source, ".mcp.json", JSON.stringify({ mcpServers: {
     plain: { command: "node", args: ["server.js", "--name", "npx"] },
+    "unset-option": { command: "env", args: ["-u", "npx", "node", "server.js"] },
+    "quoted-and": { command: "sh", args: ["-c", "echo 'a && npx b'"] },
+    positional: { command: "bash", args: ["-c", "node server.js;", "npx"] },
+    "tool-list": { command: "uv", args: ["tool", "list"] },
     wrapped: { command: "cmd", args: ["/c", "npx", "-y", "wrapped-server"] },
     scripted: { command: "sh", args: ["./start.sh"] },
     "with-env": { command: "env", args: ["MODE=1", "uvx", "env-server"] },
+    prefixed: { command: "npm", args: ["--prefix", "tools", "exec", "prefixed-server"] },
+    subshell: { command: "sh", args: ["-c", "(npx subshell-server)"] },
+    "unknown-option": { command: "pnpm", args: ["--reporter", "silent", "dlx", "quiet-server"] },
     ...many,
   } }, null, 2));
   write(source, "extra/.lsp.json", JSON.stringify({ lspServers: { typescript: { command: "typescript-language-server", args: ["--stdio"] } } }));
@@ -359,14 +399,19 @@ test("plugin parts come from the scanned files only: each server once, runners b
   const engine = engineFromEnv(env);
   const draft = engine.stageFolder(source);
   const servers = draft.checks!.findings.filter((finding) => finding.rule === "tool-server");
+  const server = (file: string, name: string) => servers.filter((finding) => finding.file === file && finding.server === name);
+  const blocked = draft.checks!.switchOnBlocked;
 
-  assert.equal(servers.filter((finding) => finding.server === "plain").length, 1);
+  assert.equal(server(".mcp.json", "plain").length, 1);
   assert.equal(servers.some((finding) => finding.server === "hidden"), false);
-  assert.equal(servers.find((finding) => finding.server === "plain")!.blocksSwitchOn, undefined);
-  assert.equal(servers.find((finding) => finding.server === "scripted")!.unverified, true);
-  assert.deepEqual([...draft.checks!.switchOnBlocked].sort(), [...Object.keys(many), "scripted", "with-env", "wrapped"].sort());
+  assert.equal(server(".mcp.json", "plain")[0].blocksSwitchOn, undefined);
+  assert.equal(server(".mcp.json", "scripted")[0].unverified, true);
+  assert.deepEqual(blocked.filter((item) => item.file === ".mcp.json").map((item) => item.server).sort(), [...Object.keys(many), "prefixed", "scripted", "subshell", "unknown-option", "with-env", "wrapped"].sort());
+  assert.deepEqual(blocked.filter((item) => item.file !== ".mcp.json"), [{ file: "shared.json", kind: "mcpServers", server: "plain" }, { file: "shared.json", kind: "mcpServers", server: "wrapped" }]);
+  assert.deepEqual(draft.checks!.findings.filter((finding) => finding.rule === "hook").map((finding) => [finding.file, finding.line, finding.command]), [["shared.json", 8, "node notify.js"]]);
+  assert.equal(server(".mcp.json", "plain")[0].line, 4);
   assert.ok(draft.checks!.truncated > 0);
-  assert.deepEqual(draft.checks!.compatibility.parts, ["skills", "mcpServers", "lspServers"]);
+  assert.deepEqual(draft.checks!.compatibility.parts, ["skills", "hooks", "mcpServers", "lspServers"]);
 });
 
 test("a legacy library pack's linked folder is reported and never read by a mix check", async (t) => {
@@ -385,6 +430,68 @@ test("a legacy library pack's linked folder is reported and never read by a mix 
   const mix = engine.stageMix("Mixed", ["Legacy"]);
   assert.deepEqual(mix.checks!.findings.filter((finding) => finding.rule === "tool-server"), []);
   assert.deepEqual(mix.checks!.findings.filter((finding) => finding.rule === "link").map((finding) => [finding.file, finding.blocking]), [["legacy-pack:helper/linked", true]]);
+});
+
+// Every fs call that reads contents or lists a folder, by the path it was given.
+function recordReads(t: { after: (fn: () => void) => void }): string[] {
+  const seen: string[] = [];
+  const methods = ["readFileSync", "openSync", "readdirSync", "opendirSync", "createReadStream"] as const;
+  const originals = methods.map((name) => [name, fs[name]] as const);
+  for (const [name, original] of originals) {
+    (fs as Record<string, unknown>)[name] = (target: unknown, ...rest: unknown[]) => {
+      if (typeof target === "string") seen.push(path.resolve(target));
+      return (original as (...args: unknown[]) => unknown)(target, ...rest);
+    };
+  }
+  t.after(() => {
+    for (const [name, original] of originals) (fs as Record<string, unknown>)[name] = original;
+  });
+  return seen;
+}
+
+test("a mix never reads through a linked skill folder or a linked parent folder, from stage to confirm", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const engine = engineFromEnv(env);
+  const outside = path.join(dir, "outside");
+  // Two identical copies of helper, so choosing it by name compares their SKILL.md files.
+  const rootPack = path.join(dir, "root-pack");
+  write(rootPack, "skills/helper/SKILL.md", skill("helper", "Helps."));
+  write(rootPack, "extra/helper/SKILL.md", skill("helper", "Helps."));
+  const parentPack = path.join(dir, "parent-pack");
+  write(parentPack, "skills/tool/SKILL.md", skill("tool", "A tool."));
+  const filesPack = path.join(dir, "files-pack");
+  write(filesPack, "SKILL.md", skill("files-pack", "Sits at the top of its pack."));
+  engine.add(rootPack);
+  engine.add(parentPack);
+  engine.add(filesPack);
+  engine.createProfile("Linked");
+  engine.addToProfile("Linked", "root-pack", "helper");
+  engine.addToProfile("Linked", "parent-pack");
+  engine.addToProfile("Linked", "files-pack");
+
+  // After adding, a skill folder, a parent folder and a pack's whole files folder are swapped for links to
+  // folders outside the library.
+  const linkedSkill = path.join(packDir(env.PACKDECK_HOME!, "root-pack"), "files", "extra", "helper");
+  const linkedParent = path.join(packDir(env.PACKDECK_HOME!, "parent-pack"), "files", "skills");
+  const linkedFiles = path.join(packDir(env.PACKDECK_HOME!, "files-pack"), "files");
+  for (const [link, target] of [[linkedSkill, path.join(outside, "helper")], [linkedParent, path.join(outside, "skills")], [linkedFiles, path.join(outside, "files")]]) {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.renameSync(link, target);
+    fs.symlinkSync(target, link, "junction");
+  }
+  write(outside, "helper/.mcp.json", JSON.stringify({ mcpServers: { outside: { command: "outside-program" } } }));
+
+  const reads = recordReads(t);
+  const through = () => reads.filter((file) => [outside, linkedSkill, linkedParent, linkedFiles].some((place) => file === place || file.startsWith(place + path.sep)));
+  const mix = engine.stageMix("Mixed", ["Linked"]);
+  const checked = engine.check(mix.id);
+  assert.throws(() => engine.validateDraft(mix.id, { selection: mix.choices.map((choice) => choice.code) }));
+  assert.throws(() => engine.confirmDraft(mix.id));
+
+  assert.deepEqual(through(), []);
+  assert.ok(reads.length > 0);
+  assert.deepEqual(checked.findings.filter((finding) => finding.blocking).map((finding) => `${finding.rule} ${finding.file ?? ""}`.trim()).sort(), ["link files-pack:files-pack", "link parent-pack:tool", "unusable-choice"]);
 });
 
 test("a mix reports a name clash between chosen skills before validate refuses it, and saves once one is left out", async (t) => {
