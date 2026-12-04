@@ -1,0 +1,61 @@
+{
+  "name": "packdeck-desktop",
+  "productName": "Packdeck",
+  "version": "0.1.0",
+  "description": "Build and switch skill profiles for Claude Code, Codex, Antigravity and Grok Build.",
+  "author": "Packdeck",
+  "license": "UNLICENSED",
+  "private": true,
+  "type": "module",
+  "main": "dist/main.mjs",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node build.mjs && electron .",
+    "dist": "node build.mjs && electron-builder",
+    "test:e2e": "node build.mjs && node --test test/desktop.e2e.test.ts"
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.57.0"
+  },
+  "build": {
+    "appId": "dev.packdeck.desktop",
+    "productName": "Packdeck",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "enableCookieEncryption": true
+    },
+    "win": {
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false
+    },
+    "mac": {
+      "target": "dmg",
+      "category": "public.app-category.developer-tools"
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Development",
+      "maintainer": "Packdeck"
+    }
+  }
+}
