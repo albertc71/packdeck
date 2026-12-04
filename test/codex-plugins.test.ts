@@ -114,15 +114,19 @@ function codexCopiesPlugin({ homes }: ReturnType<typeof withEngine>): string {
 // install by hand from the same marketplace, and the copy cannot tell them apart. Such a plugin is left alone: restore
 // does not uninstall it, and switching the profile on refuses it as installed outside this library. The runner's
 // error stands in for an install Packdeck could not confirm stopped, and for Packdeck itself being stopped, as
-// Ctrl+C does; a failed result stands in for an install that failed or timed out.
-for (const [way, stop] of [
+// Ctrl+C does; a failed result stands in for an install that failed or timed out. The same holds for an install that
+// follows one of Packdeck's whose plugin was since removed by hand: that earlier install no longer makes it Packdeck's.
+const reinstalls = { first: "install", again: "reinstall, after Packdeck's earlier install was removed by hand," };
+for (const install of ["first", "again"] as const) for (const [way, stop] of [
   ["could not be confirmed stopped", (home: string) => new CommandStillRunning("codex", home)],
   ["was running when Packdeck stopped", () => new Error("Packdeck stopped")],
   ["failed", undefined],
-] as const) test(`a Codex install that ${way} after Codex copied the plugin is left alone by restore`, (t) => {
+] as const) test(`a Codex ${reinstalls[install]} that ${way} after Codex copied the plugin is left alone by restore`, (t) => {
+  let succeeds = install === "again";
   const context = withEngine(t, (args) => {
     if (args[1] !== "add") return undefined;
     codexCopiesPlugin(context);
+    if (succeeds) return undefined;
     if (!stop) return { code: 1, stdout: "", stderr: "timed out" };
     throw stop(context.homes.codex);
   });
@@ -130,6 +134,12 @@ for (const [way, stop] of [
   const pack = engine.add(path.join(fixtures, "matt"));
   engine.createProfile("Daily mix");
   engine.addToProfile("Daily mix", pack.id, "tdd");
+  if (succeeds) {
+    engine.on("Daily mix");
+    // codex plugin remove deletes the plugin's whole cache folder.
+    fs.rmSync(path.join(context.homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix"), { recursive: true });
+    succeeds = false;
+  }
   if (stop) assert.throws(() => engine.on("Daily mix"), { message: stop(context.homes.codex).message });
   else engine.on("Daily mix");
 
