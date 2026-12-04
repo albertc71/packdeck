@@ -165,7 +165,7 @@ async function idle(page: Page): Promise<void> {
 
 async function errorText(page: Page): Promise<string> {
   await idle(page);
-  return (await page.locator("#messages .error").innerText()).replace(/\s*Dismiss$/, "");
+  return (await page.locator("#messages .error").innerText()).trim();
 }
 
 async function click(page: Page, name: string | RegExp): Promise<void> {
@@ -174,18 +174,22 @@ async function click(page: Page, name: string | RegExp): Promise<void> {
 }
 
 async function tab(page: Page, name: string): Promise<void> {
-  await page.getByRole("tab", { name: new RegExp(`^${name}`) }).click();
+  await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: new RegExp(`^${name}`) }).click();
 }
 
 async function addPack(page: Page, source: string): Promise<void> {
   if (!(await page.getByLabel("GitHub link or local folder").isVisible())) await page.click("#open-add");
   await page.getByLabel("GitHub link or local folder").fill(source);
-  await click(page, "Add pack");
+  await click(page, "Add to library");
 }
 
-async function expand(page: Page, name: string): Promise<void> {
-  const closed = page.getByRole("button", { name: `› ${name}`, exact: true });
-  if (await closed.isVisible()) await closed.click();
+// The names in the list pane of Profiles or Library, and selecting one to show it in the detail pane.
+async function rows(page: Page): Promise<string[]> {
+  return page.locator(".list .row-main b").allInnerTexts();
+}
+
+async function select(page: Page, name: string): Promise<void> {
+  await page.locator(".list .row-main", { has: page.locator("b", { hasText: new RegExp(`^${name.replace(/[/.]/g, "\\$&")}$`) }) }).click();
 }
 
 function plugins(settings: string): Record<string, boolean> {
@@ -193,8 +197,13 @@ function plugins(settings: string): Record<string, boolean> {
   return Object.fromEntries(Object.entries(enabled).filter(([id]) => id.endsWith("@packdeck")));
 }
 
+// A profile's switch appears in its list row and, once selected, in the detail pane; the row's is read and pressed.
+function profileSwitch(page: Page, name: string) {
+  return page.locator(".list").getByRole("switch", { name: `Switch ${name}` });
+}
+
 async function on(page: Page, name: string): Promise<boolean> {
-  return (await page.getByRole("switch", { name }).getAttribute("aria-checked")) === "true";
+  return (await page.locator(".list, .meta, .settings").getByRole("switch", { name }).getAttribute("aria-checked")) === "true";
 }
 
 test("desktop window drives every panel action through the shared engine", { timeout: 180_000 }, async (t) => {
@@ -223,44 +232,42 @@ test("desktop window drives every panel action through the shared engine", { tim
   await addPack(page, "https://github.com/example/ponytail");
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   await click(page, "Scan installed agent skills");
-  const library = await page.locator("#content").innerText();
-  for (const pack of ["matt", "example/ponytail", "installed:claude"]) assert.match(library, new RegExp(`[›⌄] ${pack}\\n`));
-  assert.match(await page.getByRole("tab", { name: /^Library/ }).innerText(), /Library 3/);
+  const library = await rows(page);
+  for (const pack of ["matt", "example/ponytail", "installed:claude"]) assert.ok(library.includes(pack), `${pack} is in the library: ${library}`);
+  assert.equal(await page.locator('#nav [data-focus-key="nav:library"] .count').innerText(), "3");
   if (!windows) assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/, "the engine found git on the login shell's PATH");
 
   // Profiles: a single skill in one, a whole pack in another, each with its own switch.
   await tab(page, "Profiles");
   for (const name of ["Daily", "Review"]) {
-    if (!(await page.getByLabel("New profile name").isVisible())) await page.getByRole("button", { name: "+ New profile" }).click();
+    if (!(await page.getByLabel("New profile name").isVisible())) await page.getByRole("button", { name: "New profile", exact: true }).click();
     await page.getByLabel("New profile name").fill(name);
     await click(page, "Create");
   }
   await tab(page, "Library");
-  await page.getByLabel("Target profile for quick add").selectOption("Daily");
-  await expand(page, "matt");
-  await page.locator(".item", { hasText: "tdd" }).getByRole("button", { name: "+ Add" }).click();
-  await idle(page);
-  await page.getByLabel("Target profile for quick add").selectOption("Review");
-  await page.locator(".card", { hasText: "example/ponytail" }).getByRole("button", { name: "+ Pack" }).click();
-  await idle(page);
+  await select(page, "matt");
+  await page.getByLabel("Profile to add to").selectOption("Daily");
+  await click(page, "Add tdd to Daily");
+  await select(page, "example/ponytail");
+  await page.getByLabel("Profile to add to").selectOption("Review");
+  await click(page, "Add whole pack to Review");
   await tab(page, "Profiles");
-  await expand(page, "Daily");
-  assert.match(await page.locator(".card", { hasText: "Daily" }).innerText(), /tdd · matt/);
-  await page.getByRole("button", { name: "⌄ Daily" }).click();
-  await expand(page, "Review");
-  assert.match(await page.locator(".card", { hasText: "Review" }).innerText(), /example\/ponytail · Whole pack/);
+  await select(page, "Daily");
+  assert.match(await page.locator(".detail").innerText(), /SINGLE SKILLS\ntdd\s*matt/i);
+  await select(page, "Review");
+  assert.match(await page.locator(".detail").innerText(), /WHOLE PACKS\nexample\/ponytail/i);
 
   // Each profile is its own Claude Code plugin; its switch sets only its own entry.
   assert.deepEqual(plugins(claude), {}, "the fixture starts with no Packdeck plugins");
-  await page.getByRole("switch", { name: "Toggle Daily" }).click();
+  await profileSwitch(page, "Daily").click();
   await idle(page);
-  await page.getByRole("switch", { name: "Toggle Review" }).click();
+  await profileSwitch(page, "Review").click();
   await idle(page);
   assert.equal(await page.locator("#active-count").innerText(), "2 on");
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": true, "pd-review@packdeck": true });
-  await page.getByRole("switch", { name: "Toggle Daily" }).click();
+  await profileSwitch(page, "Daily").click();
   await idle(page);
-  assert.deepEqual([await on(page, "Toggle Daily"), await on(page, "Toggle Review")], [false, true]);
+  assert.deepEqual([await on(page, "Switch Daily"), await on(page, "Switch Review")], [false, true]);
   assert.equal(await page.locator("#active-count").innerText(), "1 on");
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": true }, "Review stays on with Daily off");
   await shot(page, "profiles-review-on");
@@ -270,54 +277,55 @@ test("desktop window drives every panel action through the shared engine", { tim
   const dailySkills = path.join(root, "packdeck", "generated", "marketplace", "plugins", "pd-daily", "skills");
   assert.deepEqual(fs.readdirSync(reviewSkills), ["ponytail"]);
   await click(page, "Remove example/ponytail from Review");
-  assert.match(await page.locator(".card", { hasText: "Review" }).innerText(), /No packs or skills added yet/);
+  assert.match(await page.locator(".detail").innerText(), /No packs or skills in this profile yet/);
   assert.deepEqual(fs.readdirSync(reviewSkills), []);
   assert.deepEqual(fs.readdirSync(dailySkills), ["tdd"]);
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": true });
 
   // Reader: a skill's files, and the engine's error for a file gone from the library.
   await tab(page, "Library");
-  await page.locator(".item", { hasText: "tdd" }).getByRole("button", { name: "tdd", exact: true }).click();
+  await select(page, "matt");
+  await page.locator(".detail").getByRole("button", { name: "tdd", exact: true }).click();
   await idle(page);
-  assert.equal(await page.locator(".reader h1").innerText(), "Test-Driven Development");
+  assert.equal(await page.locator(".document h1").innerText(), "Test-Driven Development");
   await shot(page, "reader-skill");
   const copied = fs.readdirSync(path.join(root, "packdeck", "library"), { recursive: true, encoding: "utf8" }).find((file) => file.endsWith("notes.md"))!;
   fs.rmSync(path.join(root, "packdeck", "library", copied));
   await click(page, "notes.md");
   assert.equal(await errorText(page), "no file notes.md");
-  await page.getByRole("switch", { name: "Toggle tdd" }).click();
+  await page.getByRole("switch", { name: "Switch tdd" }).click();
   await idle(page);
-  assert.equal(await on(page, "Toggle tdd"), false);
-  await click(page, "← Library");
+  assert.equal(await on(page, "Switch tdd"), false);
+  await click(page, "Back to Library");
 
   // Settings: the single-skill setting, fingerprints, and restore.
   await tab(page, "Settings");
-  await page.getByRole("switch", { name: "Switch installed plugins for individual skills" }).click();
+  await page.getByRole("switch", { name: "Single-skill plugin takeover" }).click();
   await idle(page);
-  assert.equal(await on(page, "Switch installed plugins for individual skills"), true);
-  await click(page, "Inspect");
+  assert.equal(await on(page, "Single-skill plugin takeover"), true);
+  await click(page, "Inspect skill fingerprints");
   assert.notEqual(await page.locator(".fingerprints").innerText(), "");
   await tab(page, "Profiles");
-  await page.getByRole("switch", { name: "Toggle Daily" }).click();
+  await profileSwitch(page, "Daily").click();
   await idle(page);
   assert.notEqual(fs.readFileSync(claude, "utf8"), original);
   await tab(page, "Settings");
   await click(page, "Restore settings");
   await click(page, "Confirm restore");
   assert.equal(await page.locator("#active-count").innerText(), "All off");
-  assert.match(await page.locator("#messages").innerText(), /Claude Code: run \/reload-plugins/, "restore says which agents to reload");
+  assert.match(await page.locator("#messages .info").innerText(), /Claude Code\s+\/reload-plugins/, "restore says which agents to reload");
   assert.equal(fs.readFileSync(claude, "utf8"), original, "restore puts Claude Code's settings back");
   await shot(page, "after-restore");
 
   // A pack leaves the library once no profile holds it.
   await tab(page, "Profiles");
-  await expand(page, "Daily");
+  await select(page, "Daily");
   await click(page, "Remove tdd from Daily");
   await tab(page, "Library");
-  await expand(page, "matt");
-  await page.locator(".card", { hasText: "Matt Pocock" }).getByRole("button", { name: "Remove pack" }).click();
+  await select(page, "matt");
+  await page.locator(".detail").getByRole("button", { name: "Remove pack" }).click();
   await click(page, "Confirm remove");
-  assert.doesNotMatch(await page.locator("#content").innerText(), /[›⌄] matt\n/);
+  assert.ok(!(await rows(page)).includes("matt"));
 });
 
 test("the window loads only the panel's own files and refuses navigation", { timeout: 60_000 }, async (t) => {
@@ -415,7 +423,7 @@ test("a stalled login shell gives way at its deadline and the app still quits", 
   const app = await launch(t, root, env);
   await addPack(app.page, path.join(root, "matt"));
   assert.equal(await app.page.locator("#messages .error").count(), 0, await app.page.locator("#messages").innerText());
-  assert.match(await app.page.locator("#content").innerText(), /[›⌄] matt\n/);
+  assert.ok((await rows(app.page)).includes("matt"));
   assert.equal(alive(recordedPid(root, "shell.pid")), false, "the stalled shell was stopped at the deadline");
   const main = await mainPid(app);
   process.kill(main, "SIGTERM");
@@ -434,11 +442,11 @@ test("with a short inherited PATH the app finds git and agent commands through t
   await page.getByLabel("New profile name").fill("Daily");
   await click(page, "Create");
   await tab(page, "Library");
-  await page.getByLabel("Target profile for quick add").selectOption("Daily");
-  await page.locator(".card", { hasText: "example/ponytail" }).getByRole("button", { name: "+ Pack" }).click();
-  await idle(page);
+  await select(page, "example/ponytail");
+  await page.getByLabel("Profile to add to").selectOption("Daily");
+  await click(page, "Add whole pack to Daily");
   await tab(page, "Profiles");
-  await page.getByRole("switch", { name: "Toggle Daily" }).click();
+  await profileSwitch(page, "Daily").click();
   await idle(page);
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/);
