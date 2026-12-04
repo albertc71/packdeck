@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
@@ -694,6 +694,32 @@ function jsonArray(text: string, keyPath: string[], key: string): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
+// Each Codex install Packdeck starts puts this file, holding a new mark, in the plugin it offers, and Codex copies it
+// into its cache. A cached copy holding the mark is the one that install made; a same-named plugin from elsewhere is not.
+const installMark = "packdeck-install";
+
+function hasCodexInstall(home: string, slug: string, mark: string): boolean {
+  const cache = path.join(home, "plugins", "cache", "packdeck", slug);
+  let versions: fs.Dirent[];
+  try {
+    versions = fs.readdirSync(cache, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw error;
+  }
+  return versions.some((version) => {
+    if (!version.isDirectory()) return false;
+    try {
+      return fs.readFileSync(path.join(cache, version.name, installMark), "utf8") === mark;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return false;
+      throw error;
+    }
+  });
+}
+
 function hasCodexVersion(home: string, slug: string): boolean {
   const cache = path.join(home, "plugins", "cache", "packdeck", slug);
   try {
@@ -723,18 +749,21 @@ function registerCodex(
     // Codex enables a plugin on install. Off profiles use the settings switch without reinstalling.
     if (desired.get(id) !== true) continue;
     const args = ["plugin", "add", id];
-    // The install is saved as pending before it starts, since Packdeck may be stopped, or fail to confirm the
-    // install stopped, after Codex has created its cache. It becomes Packdeck's only once its outcome is seen.
+    // The install is saved as pending, with its mark, before it starts, since Packdeck may be stopped, or fail to
+    // confirm the install stopped, after Codex has created its cache. It becomes Packdeck's only once its outcome
+    // is seen: Codex reports success, or its cache holds the copy that carries this install's mark.
     const known = book.codexInstalls?.includes(id) ?? false;
+    const mark = randomUUID();
     if (!known) {
-      book.codexPending = [...(book.codexPending ?? []).filter((item) => item !== id), id];
+      fs.writeFileSync(path.join(home, "generated", "marketplace", "plugins", slug, installMark), mark);
+      book.codexPending = [...(book.codexPending ?? []).filter((item) => item.id !== id), { id, mark }];
       saveState(home, state);
     }
     const result = runner.run("codex", args);
     commands.push({ command: ["codex", ...args].join(" "), ...result });
     if (!known) {
-      book.codexPending = book.codexPending?.filter((item) => item !== id);
-      if (result.code === 0 || hasCodexVersion(codex, slug)) book.codexInstalls = [...(book.codexInstalls ?? []), id];
+      book.codexPending = book.codexPending?.filter((item) => item.id !== id);
+      if (result.code === 0 || hasCodexInstall(codex, slug, mark)) book.codexInstalls = [...(book.codexInstalls ?? []), id];
       saveState(home, state);
     }
   }
@@ -742,13 +771,13 @@ function registerCodex(
 }
 
 // Settles installs a stopped or unconfirmed Packdeck left pending. Its caller has confirmed that no command an
-// earlier Packdeck started is still running, so the install has ended: a plugin in Codex's cache now is the one it
-// installed, and one that is missing was never installed.
+// earlier Packdeck started is still running, so the install has ended. Only a copy in Codex's cache that carries
+// the install's mark is Packdeck's to restore; a plugin without it, even one with the same name, is left alone.
 function settlePendingInstalls(home: string, codexHome: string, state: StateFile): void {
   const book = state.files[path.join(codexHome, "config.toml")];
   if (!book?.codexPending?.length) return;
-  for (const id of book.codexPending) {
-    if (hasCodexVersion(codexHome, id.split("@")[0]) && !book.codexInstalls?.includes(id)) {
+  for (const { id, mark } of book.codexPending) {
+    if (hasCodexInstall(codexHome, id.split("@")[0], mark) && !book.codexInstalls?.includes(id)) {
       book.codexInstalls = [...(book.codexInstalls ?? []), id];
     }
   }
