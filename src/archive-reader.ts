@@ -131,6 +131,7 @@ function readZip(bytes: Buffer, totals: SourceTotals): Entry[] {
     if (start + compressedSize > bytes.length) throw new PackdeckError("invalid zip archive");
     const packed = bytes.subarray(start, start + compressedSize);
     if (size > budget.remaining()) throw new PackdeckError(size > ARCHIVE_MAX_BYTES - totals.bytes ? SOURCE_LIMIT_MESSAGE : "archive expands more than 100 to 1");
+    inTime(totals);
     let data: Buffer;
     if (method === 0) data = Buffer.from(packed);
     else if (method === 8) {
@@ -190,6 +191,7 @@ function readTar(compressed: Buffer, totals: SourceTotals): Entry[] {
   let longName: string | null = null;
   let pax: Record<string, string> = {};
   while (offset + 512 <= bytes.length) {
+    inTime(totals);
     const block = bytes.subarray(offset, offset + 512);
     if (block.every((byte) => byte === 0)) break;
     let sum = 0;

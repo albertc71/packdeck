@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { stageImport, type StageOptions } from "../src/import-draft.ts";
@@ -13,8 +14,12 @@ export const fixture = path.join(root, "fixtures", "matt");
 // public-address check still runs on a real public address.
 export const githubAddress: ResolvedAddress = { address: "140.82.112.3", family: 4 };
 
+// Fixture Git reads no configuration of this computer's, so filters, signing or credential
+// settings there cannot shape the fixture before Packdeck's own Git is tested.
+export const fixtureGitEnv: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: os.tmpdir(), USERPROFILE: os.tmpdir(), GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
+
 export function runGit(repo: string, args: string[], input?: string): string {
-  const result = spawnSync("git", ["-C", repo, "-c", "core.hooksPath=" + path.join(repo, "..", "no-hooks"), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", ...args], { encoding: "utf8", input });
+  const result = spawnSync("git", ["-C", repo, "-c", "core.hooksPath=" + path.join(repo, "..", "no-hooks"), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", ...args], { encoding: "utf8", input, env: fixtureGitEnv });
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
 }
@@ -53,7 +58,7 @@ export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, sou
   const local = pathToFileURL(repo).href;
   const trace = path.join(path.dirname(repo), "git-trace.json");
   const capture = (args: string[], gitEnv?: NodeJS.ProcessEnv) => {
-    const result = spawnSync("git", args, { encoding: "utf8", env: gitEnv, timeout: 10000 });
+    const result = spawnSync("git", args, { encoding: "utf8", env: gitEnv ?? fixtureGitEnv, timeout: 10000 });
     return { status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr, error: result.error?.message };
   };
   // Nothing reaches the internet: the ref-list request gets github.com's success answer and any
