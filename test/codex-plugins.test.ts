@@ -104,14 +104,15 @@ test("a Codex removal that may still be running keeps restore's rollback away fr
 
 // A restore that removed one of Packdeck's plugins and then failed rolls back settings, but that plugin stays no
 // longer Packdeck's, as does one whose own removal deleted it before failing, even when the rollback cannot save
-// Packdeck's state. One installed by hand before the next restore is someone else's, and that restore leaves it.
+// Packdeck's state, or when a copy with the same name was put back before the removal failed. One installed by hand before the next restore is someone else's, and that restore leaves it.
 // Packdeck gives the plugin up before Codex removes it, so a Packdeck stopped during the removal has given it up too.
 const failures = {
   later: "a later removal failed",
   own: "its own removal failed after deleting it",
   unsaved: "its own removal failed after deleting it and the rollback could not save Packdeck's state",
+  replaced: "its own removal failed after deleting it and a copy with the same name was put back",
 };
-for (const failure of ["later", "own", "unsaved"] as const) test(`a Codex plugin a failed restore already removed is not Packdeck's to remove again when ${failures[failure]}`, (t) => {
+for (const failure of ["later", "own", "unsaved", "replaced"] as const) test(`a Codex plugin a failed restore already removed is not Packdeck's to remove again when ${failures[failure]}`, (t) => {
   let fails = true;
   const ownedAtRemoval: string[][] = [];
   const state = () => path.join(context.homes.packdeck, "state.json");
@@ -126,6 +127,9 @@ for (const failure of ["later", "own", "unsaved"] as const) test(`a Codex plugin
     ownedAtRemoval.push(owned());
     if (slug === "pd-matt-pocock" && fails) return { code: 1, stdout: "", stderr: "could not remove" };
     fs.rmSync(cache, { recursive: true });
+    if (failure === "replaced" && fails) {
+      fs.cpSync(path.join(context.homes.packdeck, "generated", "marketplace", "plugins", slug), path.join(cache, "0.0.0"), { recursive: true });
+    }
     if (failure === "unsaved" && fails) {
       const rename = fs.renameSync;
       t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
@@ -148,9 +152,10 @@ for (const failure of ["later", "own", "unsaved"] as const) test(`a Codex plugin
     t.mock.restoreAll();
     assert.deepEqual(commands.splice(0), [["plugin", "remove", "pd-daily-mix@packdeck"]]);
     assert.deepEqual(owned(), ["pd-matt-pocock@packdeck"], "the state Packdeck last saved is readable and no longer holds the removed plugin");
-  } else if (failure === "own") {
+  } else if (failure === "own" || failure === "replaced") {
     assert.throws(() => engine.restore(), /Codex could not remove pd-daily-mix@packdeck/);
     assert.deepEqual(commands.splice(0), [["plugin", "remove", "pd-daily-mix@packdeck"]]);
+    assert.deepEqual(owned(), ["pd-matt-pocock@packdeck"], "a copy found after the removal deleted Packdeck's is not given back to Packdeck");
   } else {
     assert.throws(() => engine.restore(), /Codex could not remove pd-matt-pocock@packdeck/);
     assert.deepEqual(commands.splice(0), [["plugin", "remove", "pd-daily-mix@packdeck"], ["plugin", "remove", "pd-matt-pocock@packdeck"]]);
