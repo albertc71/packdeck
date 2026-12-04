@@ -5,7 +5,7 @@ import { libraryRoot, packFilesRoot, pluginSlug, skillLinkName } from "./paths.t
 import { assertUniqueNames, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
-import type { ProfileMember, SkillRecord } from "./types.ts";
+import type { Homes, ProfileMember, SkillRecord } from "./types.ts";
 import { attachReview, buildReport, clashFindings, Collector, containedInventory, describeBlockers, LIMITS, scanTree, type CheckReport, type Finding } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
@@ -22,10 +22,20 @@ interface MixDraft {
   checks: CheckReport | null;
 }
 
+type Roots = Homes["skillRoots"];
+
+// The folder a pack's skills must stay inside, reached through no link: the configured harness skill root for
+// skills already on this computer, which scanInstalled registers where they are, and the library for every other
+// pack. An installed pack whose root is no longer configured gets the library, so its folders count as links.
+function boundaryFor(home: string, roots: Roots): (packId: string) => string {
+  return (packId) => roots.find((root) => `installed:${root.id}` === packId)?.path ?? libraryRoot(home);
+}
+
 // Mix findings belong to library skills. Each choice covers the skills profileSkills would switch on for it,
 // and every scan shares one collector, so the whole mix has one warning budget.
-function runChecks(home: string, draft: MixDraft): CheckReport {
+function runChecks(home: string, roots: Roots, draft: MixDraft): CheckReport {
   const packs = loadPacks(home);
+  const within = boundaryFor(home, roots);
   const covered = new Map<string, string[]>();
   const out = new Collector();
   const keys = new Map<string, { key: string; name: string }>();
@@ -40,13 +50,13 @@ function runChecks(home: string, draft: MixDraft): CheckReport {
     keys.set(directory, { key, name: skill.name });
     const filesRoot = packFilesRoot(home, skill.packId);
     const folderName = directory === path.resolve(filesRoot) ? null : path.basename(directory);
-    scanTree(skill.directory, [{ key, folder: "", folderName }], { out, prefix: `${key}/`, within: libraryRoot(home) });
+    scanTree(skill.directory, [{ key, folder: "", folderName }], { out, prefix: `${key}/`, within: within(skill.packId) });
     return key;
   };
   for (const choice of draft.choices) {
     let skills: SkillRecord[];
     try {
-      skills = profileSkills({ name: draft.name, members: [choice.member], on: false }, packs, home);
+      skills = profileSkills({ name: draft.name, members: [choice.member], on: false }, packs, within);
     } catch (error) {
       if (!(error instanceof PackdeckError)) throw error;
       // A choice the profile could not switch on: validate refuses it, and the report says so first.
@@ -71,18 +81,19 @@ function runChecks(home: string, draft: MixDraft): CheckReport {
   });
 }
 
-function revision(home: string, choices: MixDraft["choices"]): string {
+function revision(home: string, roots: Roots, choices: MixDraft["choices"]): string {
   const hash = createHash("sha256");
   const profiles = path.join(home, "profiles.json");
   hash.update(fs.existsSync(profiles) ? fs.readFileSync(profiles) : "");
+  const within = boundaryFor(home, roots);
   const selectedPacks = new Set(choices.map((choice) => choice.member.packId));
   for (const pack of loadPacks(home).filter((item) => selectedPacks.has(item.id))) {
     hash.update(JSON.stringify(pack));
     for (const skill of pack.skills) {
       if (!fs.existsSync(skill.directory)) throw new PackdeckError("a source skill is missing");
       // The same contained inventory the checks scan: a linked skill or file is fingerprinted by its place only,
-      // and a file over the read limit by its size and time, so nothing outside the library is read.
-      const inventory = containedInventory(skill.directory, libraryRoot(home));
+      // and a file over the read limit by its size and time, so nothing outside the pack's boundary is read.
+      const inventory = containedInventory(skill.directory, within(pack.id));
       if (inventory === null) {
         hash.update(`link\0${skill.directory}\0`);
         continue;
@@ -120,7 +131,7 @@ function save(home: string, draft: MixDraft): void {
   atomicWrite(draftPath(home, draft.id), JSON.stringify(draft));
 }
 
-export function stageMix(home: string, name: string, sources: string[]) {
+export function stageMix(home: string, roots: Roots, name: string, sources: string[]) {
   cleanExpiredDrafts(home);
   if (!name.trim() || sources.length === 0) throw new PackdeckError("mix needs a name and source profiles");
   const profiles = loadProfiles(home);
@@ -132,7 +143,7 @@ export function stageMix(home: string, name: string, sources: string[]) {
     for (const member of profile.members) {
       const candidates: ProfileMember[] = [member];
       if (!member.skillName) {
-        const skills = profileSkills({ name: profile.name, members: [member], on: false }, loadPacks(home), home);
+        const skills = profileSkills({ name: profile.name, members: [member], on: false }, loadPacks(home), boundaryFor(home, roots));
         candidates.push(...skills.map((skill) => ({ packId: member.packId, skillName: skill.name })));
       }
       for (const candidate of candidates) {
@@ -144,8 +155,8 @@ export function stageMix(home: string, name: string, sources: string[]) {
     }
   }
   if (choices.length > 500) throw new PackdeckError("too many mix choices");
-  const draft: MixDraft = { kind: "mix", id: randomUUID(), name, expires: Date.now() + DRAFT_LIFETIME_MS, revision: revision(home, choices), choices, selection: null, prompts: promptVersions(["mix"]), checks: null };
-  draft.checks = runChecks(home, draft);
+  const draft: MixDraft = { kind: "mix", id: randomUUID(), name, expires: Date.now() + DRAFT_LIFETIME_MS, revision: revision(home, roots, choices), choices, selection: null, prompts: promptVersions(["mix"]), checks: null };
+  draft.checks = runChecks(home, roots, draft);
   save(home, draft);
   return draft;
 }
@@ -154,10 +165,10 @@ export function inspectMix(home: string, id: string) {
   return read(home, id);
 }
 
-export function validateMix(home: string, id: string, value: unknown) {
+export function validateMix(home: string, roots: Roots, id: string, value: unknown) {
   const draft = read(home, id);
   if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
-  if (draft.revision !== revision(home, draft.choices)) throw new PackdeckError("preview changed; stage again");
+  if (draft.revision !== revision(home, roots, draft.choices)) throw new PackdeckError("preview changed; stage again");
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new PackdeckError("invalid draft");
   const input = value as Record<string, unknown>;
   if (Object.keys(input).some((key) => key !== "selection" && key !== "name") || !Array.isArray(input.selection) || input.selection.length > 500 || input.selection.some((code) => typeof code !== "string") || (input.name !== undefined && (typeof input.name !== "string" || input.name.length > 100))) throw new PackdeckError("invalid draft");
@@ -171,31 +182,31 @@ export function validateMix(home: string, id: string, value: unknown) {
   const profiles = loadProfiles(home);
   if (!draft.name.trim() || draft.name.length > 100 || /[\u0000-\u001f\u007f]/.test(draft.name)) throw new PackdeckError("invalid profile name");
   if (profiles.some((profile) => profile.name === draft.name || pluginSlug(profile.name) === pluginSlug(draft.name))) throw new PackdeckError("profile name is already used");
-  const skills = profileSkills({ name: draft.name, members, on: false }, loadPacks(home), home);
+  const skills = profileSkills({ name: draft.name, members, on: false }, loadPacks(home), boundaryFor(home, roots));
   assertUniqueNames(skills, draft.name);
   const links = skills.map((skill) => skillLinkName(skill.name).toLowerCase());
   if (new Set(links).size !== links.length) throw new PackdeckError("selected skills have conflicting names");
   draft.selection = normalized.map((choice) => choice.code);
-  draft.checks = runChecks(home, draft);
+  draft.checks = runChecks(home, roots, draft);
   save(home, draft);
   return draft;
 }
 
-export function checkMix(home: string, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
+export function checkMix(home: string, roots: Roots, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
   const draft = read(home, id);
   if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
-  if (draft.revision !== revision(home, draft.choices)) throw new PackdeckError("preview changed; stage again");
-  let checks = runChecks(home, draft);
+  if (draft.revision !== revision(home, roots, draft.choices)) throw new PackdeckError("preview changed; stage again");
+  let checks = runChecks(home, roots, draft);
   if (review) checks = attachReview(checks, review.kind, review.reply);
   draft.checks = checks;
   save(home, draft);
   return { id, kind: "mix" as const, selection: draft.selection, ...checks };
 }
 
-export function confirmMix(home: string, id: string) {
+export function confirmMix(home: string, roots: Roots, id: string) {
   const draft = read(home, id);
   if (!draft.selection) throw new PackdeckError("validate the draft first");
-  const valid = validateMix(home, id, { selection: draft.selection });
+  const valid = validateMix(home, roots, id, { selection: draft.selection });
   if (valid.checks!.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(valid.checks!)}`);
   const profile = { name: valid.name, members: valid.choices.filter((choice) => valid.selection!.includes(choice.code)).map((choice) => choice.member), on: false };
   const profiles = loadProfiles(home);

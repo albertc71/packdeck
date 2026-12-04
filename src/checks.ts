@@ -83,7 +83,17 @@ const HIDDEN: [RegExp, string][] = [
 
 const NETWORK = /\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|ncat|netcat|scp|rsync|sftp|tftp|telnet|bitsadmin|Start-BitsTransfer)\b|\bnc\s+-|\bssh\s+[\w.-]+@|\bcertutil(?:\.exe)?\s+-urlcache\b|\bNet\.WebClient\b|\bDownload(?:String|File|Data)\b|\bfetch\(|\brequests\.(?:get|post|put|request)\b|\burllib\b|\bhttp\.client\b|\baxios\b|\bXMLHttpRequest\b|\bnew\s+WebSocket\b|\bsocket\.socket\b|\bnet\.connect\b/i;
 
-const PIPE_TO_SHELL = /\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|fish|python[23]?|perl|ruby|node|pwsh|powershell|cmd|iex|Invoke-Expression)\b|\b(?:sh|bash|zsh)\s+<\(\s*(?:curl|wget)|\b(?:iex|Invoke-Expression)\b[\s(]*\(?\s*(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod|New-Object\s+Net\.WebClient|\(New-Object)|\beval\s+["']?\$\(\s*(?:curl|wget)|\bbase64\s+(?:-d|--decode|-D)\b[^|\n]*\|/i;
+const PIPE_TO_SHELL = /\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|fish|python[23]?|perl|ruby|node|pwsh|powershell|cmd|iex|Invoke-Expression)\b|\b(?:sh|bash|zsh)\s+<\(\s*(?:curl|wget)|\b(?:iex|Invoke-Expression)\b[\s(]*(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod|New-Object\s+Net\.WebClient|\(New-Object)|\beval\s+["']?\$\(\s*(?:curl|wget)/i;
+const BASE64_DECODE = /\bbase64\s+(?:-d|--decode|-D)\b/i;
+
+// Each pattern above passes over a line once. Decoded base64 counts when a pipe follows it, and only the first
+// decode needs looking past, since a pipe after any later decode also follows the first.
+function pipedToShell(line: string): RegExpExecArray | null {
+  const direct = PIPE_TO_SHELL.exec(line);
+  if (direct) return direct;
+  const decode = BASE64_DECODE.exec(line);
+  return decode && line.includes("|", decode.index + decode[0].length) ? decode : null;
+}
 
 const ENCODED = /[A-Za-z0-9+/]{200,}={0,2}|(?:[0-9a-fA-F]{2}){100,}|(?:\\x[0-9a-fA-F]{2}){40,}/;
 
@@ -208,7 +218,8 @@ function shellCommands(script: string, dialect: Dialect): string[][] | null {
       quote = char;
       word ??= "";
     } else if (unsupported.test(char)) return null;
-    else if (char === ";" || char === "|" || char === "&") endCommand();
+    // cmd chains commands only with & and |; a ; there is part of a word.
+    else if ((char === ";" && dialect !== "cmd") || char === "|" || char === "&") endCommand();
     else if (/\s/.test(char)) endWord();
     else word = (word ?? "") + char;
   }
@@ -247,7 +258,7 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
     const second = rest[at + 1]?.toLowerCase();
     // npm init with no package only writes package.json; with one it runs that create-* package.
     const found = subcommands.find((sub) => sub === `${first} ${second}` || (sub === first && (sub !== "init" || (second !== undefined && !second.startsWith("-")))));
-    if (found) return { runner: `${name} ${found}`, unverified: false };
+    if (found) return unsure ? { runner: null, unverified: true } : { runner: `${name} ${found}`, unverified: false };
     const maybe = unsure && rest.some((token) => subcommands.some((sub) => sub.split(" ")[0] === token.toLowerCase()));
     return { runner: null, unverified: maybe };
   }
@@ -282,6 +293,11 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
       if (!commands || commands.length === 0) return { runner: null, unverified: true };
       let unverified = false;
       for (const command of commands) {
+        // cmd also ends a program name at ; , or =, so a program word holding one may start another program.
+        if (dialect === "cmd" && /[;,=]/.test(command[0])) {
+          unverified = true;
+          continue;
+        }
         const found = classifyLaunch(command, depth + 1);
         if (found.runner) return found;
         unverified ||= found.unverified;
@@ -295,10 +311,10 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
     // PowerShell documents that the words after -Command are joined with spaces into the script it runs.
     if (dialect === "pwsh") return raw;
     // cmd /c reads the rest of its command line, and whether a word with spaces arrives quoted depends on the
-    // program that starts it. A runner both readings agree on is confirmed; one only a single reading finds is
+    // program that starts it. A runner both readings name alike is confirmed; any other result with a runner is
     // unverified, never confirmed and never clear.
     const quoted = run(parts.map((part) => (/\s/.test(part) ? `"${part}"` : part)).join(" "));
-    if (raw.runner && quoted.runner) return raw;
+    if (raw.runner && raw.runner === quoted.runner) return raw;
     return { runner: null, unverified: Boolean(raw.runner || quoted.runner) || raw.unverified || quoted.unverified };
   }
   return { runner: null, unverified: OPAQUE_SCRIPT.test(tokens[0]) };
@@ -308,9 +324,8 @@ function either(left: Launch, right: Launch): Launch {
   return left.runner ? left : right.runner ? right : { runner: null, unverified: left.unverified || right.unverified };
 }
 
-function commandLine(command: string, args: unknown): string {
-  const list = Array.isArray(args) ? args.map(String) : [];
-  return [command, ...list].map((part) => (/[\s"]/.test(part) || part === "" ? JSON.stringify(part) : part)).join(" ");
+function commandLine(command: string, args: string[]): string {
+  return [command, ...args].map((part) => (/[\s"]/.test(part) || part === "" ? JSON.stringify(part) : part)).join(" ");
 }
 
 export interface Walked {
@@ -343,10 +358,19 @@ export function containedInventory(root: string, within: string | undefined): Wa
   return linked ? null : walk(root);
 }
 
+// Windows and macOS file systems match names regardless of case by default, so a link naming Sub/file.md opens
+// sub/file.md there; ownership compares paths the way the source's file system will open them.
+const foldCase = process.platform === "win32" || process.platform === "darwin" ? (text: string) => text.toLowerCase() : (text: string) => text;
+
+function inFolder(relative: string, folder: string): boolean {
+  const [file, base] = [foldCase(relative), foldCase(folder)];
+  return base === "" || file === base || file.startsWith(base + "/");
+}
+
 function owner(relative: string, skills: ScanSkill[]): ScanSkill | null {
   let best: ScanSkill | null = null;
   for (const skill of skills) {
-    const inside = skill.folder === "" || relative === skill.folder || relative.startsWith(skill.folder + "/");
+    const inside = inFolder(relative, skill.folder);
     if (inside && (!best || skill.folder.length > best.folder.length)) best = skill;
   }
   return best;
@@ -478,9 +502,10 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
   return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts] };
 }
 
-// Local files an instruction relies on: Markdown link and image targets, HTML src and href values, and an
-// inline-code file path that starts with ../ (any other ../ in prose or a shell command is a working-folder path).
-const REFERENCE = /\]\(\s*<?([^\s)>]+)|\b(?:src|href)\s*=\s*["']([^"']+)|`((?:\.\.[\\/])+[\w./\\-]*\w\.\w+)`/g;
+// Local files an instruction relies on: Markdown link and image targets, reference definitions ([id]: target),
+// HTML src and href values, and an inline-code file path that starts with ../ (any other ../ in prose or a shell
+// command is a working-folder path).
+const REFERENCE = /\]\(\s*<?([^\s)>]+)|\b(?:src|href)\s*=\s*["']([^"']+)|`((?:\.\.[\\/])+[\w./\\-]*\w\.\w+)`|^ {0,3}\[[^\]]+\]:[ \t]*<?([^\s>]+)/g;
 
 // A file named by an absolute path, a home path or a file URI: always outside the skill.
 const ABSOLUTE = /^(?:file:|\/(?!\/)|\\|[a-z]:[\\/]|~[\\/])/i;
@@ -537,11 +562,11 @@ function scanText(out: Sink, relative: string, text: string, instruction: boolea
       // A link inside a fenced code block is an example shown to the reader, not a file the skill relies on.
       if (own && !fenced.has(index)) {
         for (const reference of line.matchAll(REFERENCE)) {
-          const named = reference[1] ?? reference[2] ?? reference[3];
+          const named = reference[1] ?? reference[2] ?? reference[3] ?? reference[4];
           const local = localTarget(named);
           if (local === null) continue;
           const target = local === OUTSIDE ? ".." : path.posix.normalize(path.posix.join(path.posix.dirname(relative), local));
-          const inside = own.folder === "" ? target !== ".." && !target.startsWith("../") : target === own.folder || target.startsWith(own.folder + "/");
+          const inside = target !== ".." && !target.startsWith("../") && inFolder(target, own.folder);
           if (!inside) {
             out.add({ rule: "outside-skill", severity: "blocker", file: relative, line: at, message: `Line ${at} refers to ${named}, which is outside the skill and is not saved with it.`, skill });
             continue;
@@ -555,7 +580,7 @@ function scanText(out: Sink, relative: string, text: string, instruction: boolea
     }
     const network = NETWORK.exec(line);
     if (network) out.add({ rule: "network-command", severity: "warning", file: relative, line: at, message: `Line ${at} reaches the network: "${around(line, network)}"`, skill });
-    const piped = PIPE_TO_SHELL.exec(line);
+    const piped = pipedToShell(line);
     if (piped) out.add({ rule: "pipe-to-shell", severity: "warning", file: relative, line: at, message: `Line ${at} pipes text into a shell or interpreter: "${around(line, piped)}"`, skill });
     if (ENCODED.test(line)) out.add({ rule: "encoded-string", severity: "warning", file: relative, line: at, message: `Line ${at} holds a long encoded string that hides what it says.`, skill });
     const secret = SECRET_PATH.exec(line);
@@ -600,11 +625,15 @@ function checkSkillMd(out: Sink, relative: string, text: string, skill: ScanSkil
   for (const field of ["name", "description"]) {
     const found = front.fields.get(field);
     if (found?.repeated) add(`skill-${field}`, found.line, `The ${field} is given more than once; agents may pick different ones.`);
-    if (found?.malformed) add(`skill-${field}`, found.line, `The ${field} is not a valid quoted value: its quote is not closed, it holds an unknown escape, or a quote inside it is not escaped.`);
+    if (found?.malformed) {
+      add(`skill-${field}`, found.line, /^["']/.test(found.value)
+        ? `The ${field} is not a valid quoted value: its quote is not closed, it holds an unknown escape, or a quote inside it is not escaped.`
+        : `The ${field} is not valid YAML text: it starts with a YAML indicator or holds a colon followed by a space; quote it.`);
+    }
   }
   const name = front.fields.get("name");
   if (!name || !name.value) add("skill-name", name?.line ?? 1, "SKILL.md needs a name.");
-  else if (!name.text) add("skill-name", name.line, "The name must be text, not a list, mapping, number or true/false.");
+  else if (!name.text) add("skill-name", name.line, "The name must be text, not a list, mapping, number, true/false, or a YAML anchor, alias or tag.");
   else {
     const length = [...name.value].length;
     if (length > LIMITS.nameChars) add("skill-name", name.line, `The name is ${length} characters; the limit is ${LIMITS.nameChars}.`);
@@ -612,7 +641,7 @@ function checkSkillMd(out: Sink, relative: string, text: string, skill: ScanSkil
     if (skill?.folderName && name.value !== skill.folderName) add("skill-name", name.line, `The name "${excerpt(name.value)}" must match its folder "${skill.folderName}".`);
   }
   const description = front.fields.get("description");
-  if (description && !description.text) add("skill-description", description.line, "The description must be text, not a list, mapping, number or true/false.");
+  if (description && !description.text) add("skill-description", description.line, "The description must be text, not a list, mapping, number, true/false, or a YAML anchor, alias or tag.");
   else if (!description || !description.value.trim()) add("skill-description", description?.line ?? 1, "SKILL.md needs a description.");
   else {
     const length = [...description.value].length;
@@ -627,74 +656,69 @@ const HOOK_LIMITS = { depth: 12, nodes: 5000 };
 
 type ConfigKind = "hooks" | "mcpServers" | "lspServers" | "any";
 
-type LineFor = (at: string[]) => number | null;
-
-interface ParsedConfig {
-  record: Record<string, unknown>;
-  lineFor: LineFor;
-}
-
-// Fields a hook or server finding names a line for.
-const REPORTED_FIELDS = new Set(["command", "url", "serverUrl", "httpUrl"]);
-// The deepest path such a finding can name: the hook walk's depth, its base path and the field itself.
-const LOCATION_DEPTH = HOOK_LIMITS.depth + 4;
-const LOCATION_LIMIT = 10_000;
-
-// The line of each reportable field's string value in valid JSON text, keyed by its path of keys and array
-// places. One loop with a frame per open container, so deep nesting cannot exhaust the call stack and paths are
-// built only for the fields kept; at most LOCATION_LIMIT are kept. A later duplicate key replaces an earlier one,
-// as JSON.parse does.
-function fieldLines(text: string): Map<string, number> {
+// The line of each wanted string field in valid JSON text, keyed by its path of keys and array places. One loop:
+// a frame is kept only for a container on the way to a wanted field, so frames never outnumber the longest wanted
+// path, and every other subtree is passed over by counting its brackets. A later duplicate key replaces an
+// earlier one, as JSON.parse does.
+function fieldLines(text: string, wanted: string[][]): Map<string, number> {
+  const targets = new Set(wanted.map((at) => JSON.stringify(at)));
+  const prefixes = new Set(wanted.flatMap((at) => at.map((_, end) => JSON.stringify(at.slice(0, end)))));
   const lines = new Map<string, number>();
+  if (targets.size === 0) return lines;
   const starts = lineStarts(text);
   const frames: { object: boolean; index: number; key: string; expectKey: boolean }[] = [];
+  const here = () => JSON.stringify(frames.map((frame) => (frame.object ? frame.key : String(frame.index))));
+  let skipped = 0;
   for (let at = 0; at < text.length; at++) {
     const char = text[at];
-    const top = frames[frames.length - 1];
-    if (char === "{" || char === "[") frames.push({ object: char === "{", index: 0, key: "", expectKey: char === "{" });
-    else if (char === "}" || char === "]") frames.pop();
-    else if (char === ",") {
-      if (top) {
-        top.index++;
-        top.expectKey = top.object;
-      }
-    } else if (char === '"') {
+    if (char === '"') {
       const begin = at;
       for (at++; at < text.length && text[at] !== '"'; at++) if (text[at] === "\\") at++;
-      if (!top) continue;
+      const top = frames[frames.length - 1];
+      if (skipped > 0 || !top) continue;
       if (top.expectKey) {
         top.key = JSON.parse(text.slice(begin, at + 1));
         top.expectKey = false;
-      } else if (top.object && REPORTED_FIELDS.has(top.key) && frames.length <= LOCATION_DEPTH) {
-        const where = JSON.stringify(frames.map((frame) => (frame.object ? frame.key : String(frame.index))));
-        if (lines.has(where) || lines.size < LOCATION_LIMIT) lines.set(where, lineAt(starts, begin));
+      } else {
+        const where = here();
+        if (targets.has(where)) lines.set(where, lineAt(starts, begin));
+      }
+    } else if (skipped > 0) {
+      if (char === "{" || char === "[") skipped++;
+      else if (char === "}" || char === "]") skipped--;
+    } else if (char === "{" || char === "[") {
+      if (prefixes.has(here())) frames.push({ object: char === "{", index: 0, key: "", expectKey: char === "{" });
+      else skipped = 1;
+    } else if (char === "}" || char === "]") frames.pop();
+    else if (char === ",") {
+      const top = frames[frames.length - 1];
+      if (top) {
+        top.index++;
+        top.expectKey = top.object;
       }
     }
   }
   return lines;
 }
 
-// Parses a config once; the line index is built on first use.
-function parseConfig(text: string): ParsedConfig | null {
+function parseConfig(text: string): Record<string, unknown> | null {
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
     return null;
   }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  let lines: Map<string, number> | null = null;
-  const lineFor: LineFor = (where) => {
-    lines ??= fieldLines(text);
-    return lines.get(JSON.stringify(where)) ?? null;
-  };
-  return { record: value as Record<string, unknown>, lineFor };
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
 function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"], label: (relative: string) => string): void {
   // One file may be named for more than one role, such as hooks and tool servers; each role is read once.
   const seen = new Set<string>();
-  const parsed = new Map<string, ParsedConfig | null>();
+  const parsed = new Map<string, Record<string, unknown> | null>();
+  // Findings wait here until every config is walked, so each config's lines are found in one pass for only the
+  // fields its findings name.
+  const placed: { finding: Finding; at: string[] }[] = [];
+  const emit = (finding: Finding, at: string[]) => placed.push({ finding, at });
   const resolve = (base: string, item: string) => path.posix.normalize(path.posix.join(base === "." ? "" : base, posix(item).replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "")));
   const holdsFiles = (target: string) => target !== ".." && !target.startsWith("../") && inventory.some((file) => file === target || file.startsWith(target === "." ? "" : target + "/"));
   const visit = (relative: string, kind: ConfigKind) => {
@@ -705,9 +729,8 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     const text = texts.get(relative);
     if (text === undefined) return;
     if (!parsed.has(relative)) parsed.set(relative, parseConfig(text));
-    const config = parsed.get(relative);
-    if (!config) return;
-    const { record, lineFor } = config;
+    const record = parsed.get(relative);
+    if (!record) return;
     const folder = path.posix.dirname(relative);
     const pluginRoot = path.posix.basename(folder).startsWith(".") ? path.posix.dirname(folder) : folder;
     const follow = (declared: unknown, as: Exclude<ConfigKind, "any">) => {
@@ -716,8 +739,8 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const where = Array.isArray(declared) ? [as, String(index)] : [as];
         if (typeof item === "string" && item.trim()) visit(resolve(pluginRoot, item), as);
         else if (item && typeof item === "object") {
-          if (as === "hooks") hooksIn(item, relative, lineFor, where);
-          else serversIn(item as Record<string, unknown>, relative, as, lineFor, where);
+          if (as === "hooks") hooksIn(item, relative, where);
+          else serversIn(item as Record<string, unknown>, relative, as, where);
         }
       });
     };
@@ -734,13 +757,13 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
       for (const [file, as] of CONVENTIONAL) visit(resolve(pluginRoot, file), as);
       return;
     }
-    if (role === "hooks") hooksIn(record.hooks ?? record, relative, lineFor, record.hooks ? ["hooks"] : []);
+    if (role === "hooks") hooksIn(record.hooks ?? record, relative, record.hooks ? ["hooks"] : []);
     else {
       const key = record[role] ? role : role === "mcpServers" && record.servers ? "servers" : null;
-      serversIn((key ? record[key] : record) as Record<string, unknown>, relative, role, lineFor, key ? [key] : []);
+      serversIn((key ? record[key] : record) as Record<string, unknown>, relative, role, key ? [key] : []);
     }
   };
-  const hooksIn = (value: unknown, relative: string, lineFor: LineFor, base: string[]) => {
+  const hooksIn = (value: unknown, relative: string, base: string[]) => {
     let nodes = 0;
     let stopped = false;
     // A branch past the depth limit is skipped on its own; only the node budget stops the whole walk.
@@ -762,10 +785,10 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const label = [trail[0], typeof record.matcher === "string" && record.matcher ? `matching ${record.matcher}` : ""].filter(Boolean).join(" ");
         if (typeof record.command === "string" && record.command.trim()) {
           out.parts.add("hooks");
-          sink.add({ rule: "hook", severity: "warning", file: relative, line: lineFor([...where, "command"]), message: `A hook${label ? ` on ${label}` : ""} runs this command on its own: ${record.command}`, skill: skillOf(relative), command: record.command });
+          emit({ rule: "hook", severity: "warning", file: relative, line: null, message: `A hook${label ? ` on ${label}` : ""} runs this command on its own: ${record.command}`, skill: skillOf(relative), command: record.command }, [...where, "command"]);
         } else if (typeof record.url === "string" && record.url.trim()) {
           out.parts.add("hooks");
-          sink.add({ rule: "hook", severity: "warning", file: relative, line: lineFor([...where, "url"]), message: `A hook${label ? ` on ${label}` : ""} sends data to ${record.url}`, skill: skillOf(relative), command: record.url });
+          emit({ rule: "hook", severity: "warning", file: relative, line: null, message: `A hook${label ? ` on ${label}` : ""} sends data to ${record.url}`, skill: skillOf(relative), command: record.url }, [...where, "url"]);
         }
         for (const key in record) {
           if (stopped) return;
@@ -775,28 +798,34 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     };
     walkHooks(value, [], 0, base);
   };
-  const serversIn = (value: Record<string, unknown>, relative: string, kind: "mcpServers" | "lspServers", lineFor: LineFor, base: string[]) => {
+  const serversIn = (value: Record<string, unknown>, relative: string, kind: "mcpServers" | "lspServers", base: string[]) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     const what = kind === "mcpServers" ? "tool server" : "language server";
     for (const [name, server] of Object.entries(value)) {
       if (!server || typeof server !== "object" || Array.isArray(server)) continue;
       const record = server as Record<string, unknown>;
       if (typeof record.command === "string" && record.command.trim()) {
-        const args = Array.isArray(record.args) ? record.args.map(String) : [];
-        const command = commandLine(record.command, record.args);
+        // An args value that is not a list of text is left unread: agents disagree on what it launches, so the
+        // server counts as unverified.
+        const listed = record.args === undefined ? [] : Array.isArray(record.args) && record.args.every((arg) => typeof arg === "string") ? (record.args as string[]) : null;
+        const args = listed ?? [];
+        const command = commandLine(record.command, args);
         // With an args list the program and each argument keep their own boundaries. Without one, the command may
         // be a whole line or one program path with spaces, so it is a runner if either reading is one.
         const whole = [record.command.trim()];
-        const launch = Array.isArray(record.args) || !/\s/.test(whole[0]) ? classifyLaunch([record.command, ...args]) : either(classifyLaunch(whole), classifyLaunch(words(whole[0])));
+        const read = record.args !== undefined || !/\s/.test(whole[0]) ? classifyLaunch([record.command, ...args]) : either(classifyLaunch(whole), classifyLaunch(words(whole[0])));
+        const launch = listed ? read : { runner: read.runner, unverified: true };
         const restricted = Boolean(launch.runner) || launch.unverified;
         out.parts.add(kind);
         if (restricted) out.blockSwitchOn({ file: label(relative), kind, server: name });
-        sink.add({
+        emit({
           rule: "tool-server",
           severity: "warning",
           file: relative,
-          line: lineFor([...base, name, "command"]),
-          message: launch.runner
+          line: null,
+          message: !listed
+            ? `The ${what} ${name} has args that are not a list of text, so Packdeck cannot read what it starts and will not switch it on: ${command}`
+            : launch.runner
             ? `The ${what} ${name} starts through the package runner ${launch.runner}, which downloads code each time; Packdeck will not switch it on: ${command}`
             : launch.unverified
               ? `The ${what} ${name} starts through a shell or script Packdeck cannot read, so it cannot rule out a package runner and will not switch it on: ${command}`
@@ -806,18 +835,24 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
           server: name,
           ...(restricted ? { blocksSwitchOn: true } : {}),
           ...(launch.unverified ? { unverified: true } : {}),
-        });
-      } else if (typeof record.url === "string" || typeof record.serverUrl === "string" || typeof record.httpUrl === "string") {
-        const field = ["url", "serverUrl", "httpUrl"].find((key) => record[key] !== undefined && record[key] !== null)!;
-        const url = String(record[field]);
+        }, [...base, name, "command"]);
+      } else {
+        const field = ["url", "serverUrl", "httpUrl"].find((key) => typeof record[key] === "string" && (record[key] as string).trim());
+        if (!field) continue;
+        const url = record[field] as string;
         out.parts.add(kind);
-        sink.add({ rule: "tool-server", severity: "warning", file: relative, line: lineFor([...base, name, field]), message: `The ${what} ${name} connects to ${url}`, skill: skillOf(relative), command: url, server: name });
+        emit({ rule: "tool-server", severity: "warning", file: relative, line: null, message: `The ${what} ${name} connects to ${url}`, skill: skillOf(relative), command: url, server: name }, [...base, name, field]);
       }
     }
   };
   const under = scope?.under ? posix(scope.under).replace(/\/+$/, "") : "";
   const entries = [...texts.keys()].filter((file) => PART_FILES.has(path.posix.basename(file)) && (!under || file === under || file.startsWith(under + "/")));
   for (const file of [...new Set([...entries, ...(scope?.also ?? []).map(posix)])].sort()) visit(file, "any");
+  const lines = new Map<string, Map<string, number>>();
+  for (const file of new Set(placed.map((item) => item.finding.file!))) {
+    lines.set(file, fieldLines(texts.get(file)!, placed.filter((item) => item.finding.file === file).map((item) => item.at)));
+  }
+  for (const { finding, at } of placed) sink.add({ ...finding, line: lines.get(finding.file!)!.get(JSON.stringify(at)) ?? null });
 }
 
 export function clashFindings(choices: { code: string; name: string }[], library: { name: string; packId: string }[]): Finding[] {
