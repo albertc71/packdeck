@@ -1,5 +1,6 @@
-import { spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
 import { homesFromEnv, packDir, pluginSlug } from "./paths.ts";
@@ -243,30 +244,43 @@ function timedOut(command: string, stdout: string): Result {
 }
 
 // On macOS and Linux the command leads its own process group, so it can be stopped with everything it started.
-// A terminal's Ctrl+C reaches only Packdeck's process group, so a watcher inside the command's group
-// sends the command the same interrupt once Packdeck has stopped.
+// A terminal's Ctrl+C reaches only Packdeck's process group. So while Packdeck holds the command, including
+// while it waits for programs the command left running, a watcher outside that group sends the group the same
+// interrupt if Packdeck stops. The watcher starts first, so the command records its group in a file for it.
 const watchParent = [
-  'parent=$1; shift',
-  '(while kill -0 "$parent" 2>/dev/null; do sleep 0.2; done; kill -INT 0) </dev/null >/dev/null 2>&1 &',
-  'watcher=$!',
-  '"$@"; status=$?',
-  'kill "$watcher" 2>/dev/null',
-  'exit "$status"',
+  'parent=$1; folder=$2',
+  'while kill -0 "$parent" 2>/dev/null; do sleep 0.2; done',
+  // Packdeck may have stopped before the command recorded its group.
+  '[ -s "$folder/group" ] || sleep 1',
+  '[ -s "$folder/group" ] && kill -INT -- "-$(cat "$folder/group")"',
+  'rm -rf "$folder"',
 ].join("\n");
+const recordGroup = 'printf %s "$$" > "$0"; exec "$@"';
 
 function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string): Result {
   const deadline = Date.now() + limit.timeout;
-  const run = spawnSync("/bin/sh", ["-c", watchParent, "packdeck", String(process.pid), command, ...args], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    env,
-    detached: true,
-    ...limit,
-  });
-  // However the run ended - the command finished, hit the time limit or wrote too much output - programs it
-  // started may still be in its group and could write the agent's settings. They get what is left of the limit.
-  if (run.pid > 1 && !emptyGroup(run.pid, deadline, command, home)) return timedOut(command, run.stdout ?? "");
-  return resultOf(command, run);
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-command-"));
+  const watcher = spawn("/bin/sh", ["-c", watchParent, "packdeck", String(process.pid), folder], { detached: true, stdio: "ignore" });
+  // A watcher that fails to start reports it here, after Packdeck has already refused to run the command.
+  watcher.on("error", () => {});
+  watcher.unref();
+  try {
+    if (!watcher.pid) throw new PackdeckError(`Could not start ${command}: /bin/sh did not start`);
+    const run = spawnSync("/bin/sh", ["-c", recordGroup, path.join(folder, "group"), command, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env,
+      detached: true,
+      ...limit,
+    });
+    // However the run ended - the command finished, hit the time limit or wrote too much output - programs it
+    // started may still be in its group and could write the agent's settings. They get what is left of the limit.
+    if (run.pid > 1 && !emptyGroup(run.pid, deadline, command, home)) return timedOut(command, run.stdout ?? "");
+    return resultOf(command, run);
+  } finally {
+    watcher.kill();
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
 }
 
 // Waits until the group is empty and says whether it emptied by the deadline; at the deadline it kills the group.
@@ -282,7 +296,12 @@ function emptyGroup(leader: number, deadline: number, command: string, home: str
   let killedAt = 0;
   while (exists()) {
     if (!killedAt && Date.now() >= deadline) {
-      process.kill(-leader, "SIGKILL");
+      try {
+        process.kill(-leader, "SIGKILL");
+      } catch (error) {
+        // ESRCH: the group emptied just now. Anything else leaves it unconfirmed.
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw new CommandStillRunning(command, home);
+      }
       killedAt = Date.now();
     }
     if (killedAt && Date.now() - killedAt >= 10_000) throw new CommandStillRunning(command, home);
@@ -343,6 +362,8 @@ public static class PackdeckJob {
 
   // 0 when the job emptied by itself, 1 when it was ended at the time limit and emptied, 2 when it did not empty.
   public static int Outcome;
+  // True from the command's start until the launcher confirms it and everything it started have stopped.
+  public static bool Running;
 
   static bool Empty(IntPtr job, IntPtr accounting) {
     // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1) holds ActiveProcesses at byte 40.
@@ -370,9 +391,11 @@ public static class PackdeckJob {
     ProcessInfo info;
     // CREATE_SUSPENDED, so the command cannot start a program before it is in the job.
     if (!CreateProcess(null, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, true, 0x4, IntPtr.Zero, null, ref startup, out info)) throw new Win32Exception();
+    Running = true;
     if (!AssignProcessToJobObject(job, info.process)) {
       int error = Marshal.GetLastWin32Error();
-      TerminateProcess(info.process, 1);
+      // Still suspended, so it started nothing; it has stopped once its exit is seen.
+      if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
       throw new Win32Exception(error);
     }
     ResumeThread(info.thread);
@@ -382,13 +405,17 @@ public static class PackdeckJob {
     if (WaitForSingleObject(info.process, limit) == 0) {
       GetExitCodeProcess(info.process, out code);
       while (clock.ElapsedMilliseconds < limit) {
-        if (Empty(job, accounting)) return unchecked((int)code);
+        if (Empty(job, accounting)) {
+          Running = false;
+          return unchecked((int)code);
+        }
         Thread.Sleep(50);
       }
     }
     TerminateJobObject(job, 1);
     for (int waited = 0; waited <= 10000; waited += 50) {
       if (Empty(job, accounting)) {
+        Running = false;
         Outcome = 1;
         return 1;
       }
@@ -403,9 +430,15 @@ try {
   $code = [PackdeckJob]::Run($line, $limit)
 } catch {
   # PowerShell would write the error as XML, since its error output is a pipe.
-  [Console]::Error.WriteLine("Could not start $line" + ': ' + $_.Exception.GetBaseException().Message)
+  $message = $_.Exception.GetBaseException().Message
+  if ([PackdeckJob]::Running) {
+    [Console]::Error.WriteLine("Could not confirm that $line stopped: $message")
+    exit ${NOT_STOPPED}
+  }
+  [Console]::Error.WriteLine("Could not start $line" + ': ' + $message)
   exit 1
 }
+if ([PackdeckJob]::Running) { exit ${NOT_STOPPED} }
 if ([PackdeckJob]::Outcome -eq 1) { exit ${STOPPED} }
 if ([PackdeckJob]::Outcome -eq 2) { exit ${NOT_STOPPED} }
 exit $code

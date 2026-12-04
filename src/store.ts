@@ -19,7 +19,7 @@ export class PackdeckError extends Error {
 export class CommandStillRunning extends PackdeckError {
   readonly home: string;
   constructor(command: string, home: string) {
-    super(`${command} kept running after its time limit, so Packdeck stopped before reading or changing more settings`);
+    super(`Packdeck could not confirm that ${command} and the programs it started stopped, so it stopped before reading or changing more settings`);
     this.home = home;
   }
 }
