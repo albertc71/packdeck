@@ -102,14 +102,24 @@ async function systemLookup(host: string): Promise<ResolvedAddress[]> {
   return found.map((entry) => ({ address: entry.address, family: entry.family === 6 ? 6 : 4 }));
 }
 
-export async function resolvePublic(url: URL, network: NetworkOptions = {}): Promise<ResolvedAddress> {
+export async function resolvePublic(url: URL, network: NetworkOptions = {}, signal?: AbortSignal): Promise<ResolvedAddress> {
   const host = url.hostname.replace(/^\[|\]$/g, "");
   if (net.isIP(host)) return { address: host, family: net.isIPv6(host) ? 6 : 4 };
   let addresses: ResolvedAddress[];
+  let stopped: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    stopped = () => reject(new PackdeckError("import stopped"));
+    if (signal?.aborted) stopped();
+    signal?.addEventListener("abort", stopped, { once: true });
+  });
   try {
-    addresses = await (network.lookup ?? systemLookup)(host);
-  } catch {
+    addresses = await Promise.race([(network.lookup ?? systemLookup)(host), aborted]);
+  } catch (error) {
+    if (signal?.aborted) throw stopReason(signal);
     throw new PackdeckError(`${host} could not be found`);
+  } finally {
+    if (stopped) signal?.removeEventListener("abort", stopped);
+    aborted.catch(() => {});
   }
   if (addresses.length === 0) throw new PackdeckError(`${host} could not be found`);
   // Every answer must be public: a name that also points at a private address is refused outright.
@@ -136,7 +146,11 @@ const defaultTransport: Transport = (url, address, signal) => new Promise((resol
 export interface FetchedFile {
   url: URL;
   bytes: Buffer;
-  contentType: string;
+}
+
+// A stage's signal aborts with a PackdeckError naming why: cancelled, or past the stage's deadline.
+export function stopReason(signal: AbortSignal): PackdeckError {
+  return signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError("download took too long");
 }
 
 export async function fetchPublic(link: string | URL, network: NetworkOptions = {}, options: { maxBytes?: number; signal?: AbortSignal } = {}): Promise<FetchedFile> {
@@ -145,13 +159,13 @@ export async function fetchPublic(link: string | URL, network: NetworkOptions = 
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   let url = checkLink(link);
   for (let hop = 0; ; hop++) {
-    const address = await resolvePublic(url, network);
-    if (signal.aborted) throw new PackdeckError(options.signal?.aborted ? "import cancelled" : "download took too long");
+    const address = await resolvePublic(url, network, signal);
+    if (signal.aborted) throw stopReason(signal);
     let response: TransportResponse;
     try {
       response = await (network.transport ?? defaultTransport)(url, address, signal);
     } catch (error) {
-      if (signal.aborted) throw new PackdeckError(options.signal?.aborted ? "import cancelled" : "download took too long");
+      if (signal.aborted) throw stopReason(signal);
       throw new PackdeckError(`could not download ${url.host}: ${(error as Error).message}`);
     }
     if (response.status >= 300 && response.status < 400 && response.headers.location) {
@@ -187,10 +201,9 @@ export async function fetchPublic(link: string | URL, network: NetworkOptions = 
     } catch (error) {
       response.close();
       if (error instanceof PackdeckError) throw error;
-      if (signal.aborted) throw new PackdeckError(options.signal?.aborted ? "import cancelled" : "download took too long");
+      if (signal.aborted) throw stopReason(signal);
       throw new PackdeckError(`download from ${url.host} failed`);
     }
-    const type = response.headers["content-type"];
-    return { url, bytes: Buffer.concat(chunks), contentType: (Array.isArray(type) ? type[0] : type) ?? "" };
+    return { url, bytes: Buffer.concat(chunks) };
   }
 }

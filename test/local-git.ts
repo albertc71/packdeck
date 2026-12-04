@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { stageImport, type StageOptions } from "../src/import-draft.ts";
-import type { ResolvedAddress } from "../src/net-guard.ts";
+import type { NetworkOptions, ResolvedAddress, TransportResponse } from "../src/net-guard.ts";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 export const fixture = path.join(root, "fixtures", "matt");
@@ -35,6 +35,14 @@ export function localGithubFixture(dir: string, prepare?: (repo: string) => void
   return repo;
 }
 
+export function answer(status: number, body: Buffer | string = "", headers: Record<string, string> = {}): TransportResponse {
+  const bytes = Buffer.from(body);
+  return { status, headers: { "content-length": String(bytes.length), ...headers }, body: (async function* () { yield bytes; })(), close() {} };
+}
+
+// The ref-list request Packdeck makes through its guarded download before Git connects.
+export const refList = "https://github.com/example/skills.git/info/refs?service=git-upload-pack";
+
 // Stages `source`, which must name https://github.com/example/skills, with Git reading the
 // local fixture instead. Only the draft's own Git home, which nothing else writes, carries the
 // redirect and the file-protocol allowance the fixture needs. `config` adds more of that home's
@@ -47,7 +55,13 @@ export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, sou
     const result = spawnSync("git", args, { encoding: "utf8", env: gitEnv, timeout: 10000 });
     return { status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr, error: result.error?.message };
   };
-  const network = { lookup: async () => [githubAddress], ...options.network };
+  // Nothing reaches the internet: the ref-list request gets github.com's success answer and any
+  // other request goes to the caller's transport, or gets 404.
+  const network: NetworkOptions = {
+    lookup: async () => [githubAddress],
+    ...options.network,
+    transport: async (url, address, signal) => url.href === refList ? answer(200) : options.network?.transport ? options.network.transport(url, address, signal) : answer(404),
+  };
   return stageImport(env.PACKDECK_HOME!, source, (id) => {
     const home = path.join(env.PACKDECK_HOME!, "drafts", id);
     const file = path.join(home, ".gitconfig");
