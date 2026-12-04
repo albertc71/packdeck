@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
-import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
+import { newCommandRecord, recordOrigin, releaseHeld, removeCommandRecord } from "./command-records.ts";
 import { homesFromEnv, packDir, pluginSlug } from "./paths.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
@@ -251,10 +251,11 @@ function timedOut(command: string, stdout: string): Result {
 // A program can ignore the interrupt - a noninteractive shell starts background programs that way - so after a
 // grace period the watcher kills the group. Once the group is empty it removes the file the command held, if any,
 // and then the command's record, if the record still holds only what Packdeck wrote. It acts only on a record that
-// still shows it is the one Packdeck gave it, and on a group file Packdeck's command wrote.
+// still shows it is the one Packdeck gave it, a folder reached through no link, and on a group file Packdeck's
+// command wrote.
 const watchParent = [
   'parent=$1; record=$2; origin=$3; held=$4',
-  'mine() { [ -f "$record/origin" ] && [ ! -h "$record/origin" ] && [ "$(cat "$record/origin")" = "$origin" ]; }',
+  'mine() { [ -d "$record" ] && [ ! -h "$record" ] && [ ! -h "${record%/*}" ] && [ -f "$record/origin" ] && [ ! -h "$record/origin" ] && [ "$(cat "$record/origin")" = "$origin" ]; }',
   // ours LIST: the record holds exactly LIST, then "held" if the command holds a file, then "origin", and is mine.
   'ours() { [ "$(ls -A "$record" | tr "\\n" ,)" = "$1${held:+held,}origin," ] && mine; }',
   'while kill -0 "$parent" 2>/dev/null; do sleep 0.2; done',
@@ -271,7 +272,7 @@ const watchParent = [
   '  [ -s "$record/group" ] || exit',
   'fi',
   // A group the watcher cannot read or recognise cannot be stopped or checked, so its record stays.
-  '[ -f "$record/group" ] && [ ! -h "$record/group" ] || exit',
+  'mine && [ -f "$record/group" ] && [ ! -h "$record/group" ] || exit',
   'leader=$(cat "$record/group") || exit',
   // Group 1 would reach every process the watcher may signal.
   'case $leader in ""|0*|*[!0-9]*|1|???????????*) exit;; esac',
@@ -289,7 +290,10 @@ const watchParent = [
   // kill also fails for a group it may not signal, so only a process list without the group shows it is gone.
   'groups=$(ps -A -o pgid=) || exit',
   'for each in $groups; do [ "$each" = "$leader" ] && exit; done',
-  '[ -z "$held" ] || rm -f "$held"',
+  // A later Packdeck may already have removed the mark and this record, and then started an install that offers a
+  // new mark in the same place. Moving the mark into this record succeeds only while the record exists, so only
+  // this command's mark is ever removed.
+  '[ -z "$held" ] || { mv "$held" "$record/released" 2>/dev/null && rm -f "$record/released"; }',
   'ours group, && [ -f "$record/group" ] && [ ! -h "$record/group" ] || exit',
   'rm -f "$record/group" "$record/held" "$record/origin" && rmdir "$record"',
 ].join("\n");
@@ -302,13 +306,13 @@ function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, lim
   // A watcher that fails to start reports it here, after Packdeck has already refused to run the command.
   watcher.on("error", () => {});
   watcher.unref();
-  const stopped = () => {
+  const stopped = (started: boolean) => {
     watcher.kill();
-    if (held) fs.rmSync(held, { force: true });
+    if (started) releaseHeld(records, record);
     removeCommandRecord(record);
   };
   if (!watcher.pid) {
-    stopped();
+    stopped(false);
     throw new PackdeckError(`Could not start ${command}: /bin/sh did not start`);
   }
   const run = spawnSync("/bin/sh", ["-c", recordGroup, path.join(record, "group"), command, ...args], {
@@ -322,7 +326,8 @@ function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, lim
   // started may still be in its group and could write the agent's settings. They get what is left of the limit.
   // If emptyGroup cannot confirm the group stopped it throws, and the watcher and record stay for a later Packdeck.
   const finished = run.pid > 1 ? emptyGroup(run.pid, deadline, command, home) : true;
-  stopped();
+  // As for a later Packdeck, the command started only once its group is in its record.
+  stopped(fs.existsSync(path.join(record, "group")));
   return finished ? resultOf(command, run) : timedOut(command, run.stdout ?? "");
 }
 
@@ -456,7 +461,8 @@ public static class PackdeckJob {
     // later Packdeck refuses. The file the command may read goes when this handle closes. It is opened only now, so
     // a launcher that ends before the command can run leaves the file in place; others can still read it until then.
     try {
-      File.WriteAllText(Path.Combine(record, "started"), "");
+      // With the launcher's session, the only one where a later Packdeck can find its job.
+      File.WriteAllText(Path.Combine(record, "started"), Process.GetCurrentProcess().SessionId.ToString());
       if (held != "") Hold = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.DeleteOnClose);
     } catch {
       if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
@@ -590,7 +596,7 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
     }
   }
   if (!["exited", "stopped", "not-started"].includes(outcome)) throw new CommandStillRunning(command, home);
-  if (held && outcome !== "not-started") fs.rmSync(held, { force: true });
+  if (outcome !== "not-started") releaseHeld(records, record);
   removeCommandRecord(record);
   return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
 }
@@ -607,7 +613,7 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   return {
     run(command: string, args: string[], held?: string): Result {
       const run = process.platform === "win32" ? runInJob : runInGroup;
-      return run(command, args, agentEnvs.get(command) ?? process.env, commandLimit(env), agentHomes.get(command) ?? homes.gemini, homes.packdeck, held);
+      return run(command, args, agentEnvs.get(command) ?? process.env, commandLimit(env), agentHomes.get(command) ?? homes.gemini, homes.packdeck, held && path.resolve(held));
     },
   };
 }
