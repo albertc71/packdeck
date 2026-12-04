@@ -27,11 +27,12 @@ function slowCodex(root: string, mode: "waits" | "leaves" = "waits"): { env: Nod
   fs.mkdirSync(homes.codex, { recursive: true });
   const writer = "require('fs').writeFileSync(process.argv[1] + '.started', ''); setTimeout(function () { require('fs').writeFileSync(process.argv[1], 'late write') }, 4000)";
   const program = `"${process.execPath}" -e "${writer}" "${settings}"`;
+  // A program left behind keeps none of the command's output open, so the command's own run ends at once.
   if (windows) {
     // No codex.exe here, so the runner takes the codex.cmd route the npm launcher uses on Windows.
-    fs.writeFileSync(path.join(tools, "codex.cmd"), mode === "waits" ? `@${program}\r\n` : `@start "" /b ${program}\r\n`);
+    fs.writeFileSync(path.join(tools, "codex.cmd"), mode === "waits" ? `@${program}\r\n` : `@start "" /b ${program} <nul >nul 2>&1\r\n`);
   } else {
-    fs.writeFileSync(path.join(tools, "codex"), `#!/bin/sh\n${program}${mode === "waits" ? "" : " &"}\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(tools, "codex"), `#!/bin/sh\n${program}${mode === "waits" ? "" : " </dev/null >/dev/null 2>&1 &"}\n`, { mode: 0o755 });
   }
   const system = windows ? [path.join(process.env.SystemRoot ?? "C:\\Windows", "System32")] : ["/usr/bin", "/bin"];
   const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PATH"));
