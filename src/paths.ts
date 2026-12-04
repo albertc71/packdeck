@@ -60,16 +60,15 @@ export function packFilesRoot(home: string, packId: string): string {
 export function reachedThroughLink(target: string, within: string): boolean {
   const base = path.resolve(within);
   const full = path.resolve(target);
-  const relative = path.relative(base, full);
-  const steps = relative.split(path.sep).filter(Boolean);
-  if (steps[0] === ".." || path.isAbsolute(relative)) return true;
-  // On Windows path.relative ignores case even in a folder that tells case apart, so the part of target standing
-  // for within may name a different folder. The chain is walked as target spells it, and where that spelling
-  // differs from within it must be the same folder on disk, not one beside it.
-  const joined = path.join(base, ...steps);
+  // path.relative folds case on Windows even in a folder that tells case apart, and keeps it on a macOS volume
+  // that does not, so neither its answer nor a string comparison says which folder target names. The chain is
+  // walked as target spells it: its leading part must be within itself or, spelled another way, the same plain
+  // folder on disk, never one beside it.
   const start = full.slice(0, base.length);
-  if (joined.length !== full.length || full.slice(base.length) !== joined.slice(base.length)) return true;
+  const rest = full.slice(base.length);
+  if (rest && !rest.startsWith(path.sep) && !base.endsWith(path.sep)) return true;
   if (start !== base && !sameFolder(start, base)) return true;
+  const steps = rest.split(path.sep).filter(Boolean);
   let current = start;
   for (const step of ["", ...steps]) {
     current = step ? path.join(current, step) : current;
