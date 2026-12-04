@@ -81,11 +81,12 @@ test("a codex command that exits early is not finished until the program it left
 });
 
 // A terminal's Ctrl+C reaches Packdeck's process group, not the agent command's own group.
-// Stopping Packdeck must still stop the command before it writes settings, as it did before commands had their own group.
-test("stopping Packdeck while a codex command runs stops that command too", { skip: windows && "a Windows console sends Ctrl+C to every program attached to it" }, async (t) => {
+// Stopping Packdeck must still stop the command before it writes settings, as it did before commands had their own group,
+// both while the codex runs and while Packdeck waits for the program a codex that already exited left behind.
+for (const mode of ["waits", "leaves"] as const) test(`stopping Packdeck while a codex command ${mode === "waits" ? "runs" : "has left a program running"} stops that program too`, { skip: windows && "a Windows console sends Ctrl+C to every program attached to it" }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-cancel-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const { env, settings } = slowCodex(root);
+  const { env, settings } = slowCodex(root, mode);
   const script = path.join(root, "run.mts");
   const imports = (file: string) => JSON.stringify(pathToFileURL(path.join(import.meta.dirname, "..", file)).href);
   fs.writeFileSync(script, [
