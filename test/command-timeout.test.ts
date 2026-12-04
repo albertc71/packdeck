@@ -77,7 +77,8 @@ test("a codex command that exits early is not finished until the program it left
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-timeout-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const { env, homes, settings } = slowCodex(root, "leaves");
-  const held = path.join(root, "held");
+  const held = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily", "packdeck-install");
+  fs.mkdirSync(path.dirname(held), { recursive: true });
   fs.writeFileSync(held, "mark");
   const result = commandRunner(env, homes).run("codex", ["plugin", "add", "pd-daily@packdeck"], held);
   assert.ok(fs.existsSync(`${settings}.started`), "codex's settings writer started");
@@ -115,7 +116,8 @@ test("a later Packdeck reads settings only once a command an earlier one left ru
   const { env, homes, settings } = slowCodex(root, "ignores");
   const claude = libraryWithProfileOn(root, homes);
   const before = claude();
-  const held = path.join(root, "held");
+  const held = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily", "packdeck-install");
+  fs.mkdirSync(path.dirname(held), { recursive: true });
   fs.writeFileSync(held, "mark");
   const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" }, false, held);
   const exited = once(packdeck, "exit");
@@ -166,13 +168,20 @@ test("command records Packdeck cannot read or confirm stop it, and other files b
   const refused = (record: string, why: string, message: RegExp) => {
     assert.throws(later, message, why);
     assert.equal(claude(), before, `${why}: settings stayed as they were`);
-    assert.ok(fs.existsSync(path.join(record, name)), `${why}: the record stayed`);
-    fs.rmSync(record, { recursive: true });
+    // On Windows, and for a record with no group yet, a later Packdeck moves the record before it checks it.
+    const kept = fs.existsSync(record) ? record : `${record}-claimed`;
+    assert.ok(fs.existsSync(path.join(kept, name)), `${why}: the record stayed`);
+    fs.rmSync(kept, { recursive: true });
   };
 
   const empty = record();
   fs.writeFileSync(path.join(empty, name), "");
   refused(empty, "a record that names no command", /may still be running/);
+
+  // Above the largest process group; checking it sends no signal. On Windows it is no job's name.
+  const outside = record();
+  fs.writeFileSync(path.join(outside, name), "2147483648");
+  refused(outside, "a record naming no group or job a command can have", /may still be running/);
 
   const foreign = record();
   fs.writeFileSync(path.join(foreign, name), stopped);
@@ -181,7 +190,7 @@ test("command records Packdeck cannot read or confirm stop it, and other files b
   assert.equal(fs.readFileSync(path.join(foreign, "notes.txt"), "utf8"), "keep", "the file Packdeck did not write stayed");
   refused(foreign, "a record holding a file Packdeck did not write", /did not write/);
 
-  const unreadable = record();
+  let unreadable = record();
   const file = path.join(unreadable, name);
   fs.writeFileSync(file, stopped);
   if (windows) execFileSync("icacls", [file, "/deny", "*S-1-1-0:(RD)"], { stdio: "ignore" });
@@ -190,9 +199,10 @@ test("command records Packdeck cannot read or confirm stop it, and other files b
   try {
     assert.throws(later, /may still be running/);
     assert.equal(claude(), before, "an unreadable record: settings stayed as they were");
+    if (!fs.existsSync(unreadable)) unreadable = `${unreadable}-claimed`;
     assert.ok(fs.existsSync(unreadable), "the record it could not read stays");
   } finally {
-    if (windows) execFileSync("icacls", [file, "/remove:d", "*S-1-1-0"], { stdio: "ignore" });
+    if (windows) execFileSync("icacls", [path.join(unreadable, name), "/remove:d", "*S-1-1-0"], { stdio: "ignore" });
   }
   fs.rmSync(unreadable, { recursive: true });
 
@@ -200,13 +210,60 @@ test("command records Packdeck cannot read or confirm stop it, and other files b
   const lookalike = fs.mkdtempSync(path.join(records, "command-"));
   fs.writeFileSync(path.join(lookalike, "result"), "keep");
 
-  const finished = record();
+  // Install marks a command would hold, in plugins Packdeck offers.
+  const mark = (slug: string) => {
+    const file = path.join(homes.packdeck, "generated", "marketplace", "plugins", slug, "packdeck-install");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, slug);
+    return file;
+  };
+  // Packdeck stopped before this command started: no group or job in its record. It never starts, so its mark stays.
+  const unstartedMark = mark("pd-unstarted");
+  newCommandRecord(homes.packdeck, unstartedMark);
+  // This command started and stopped, so the mark it held goes with its record.
+  const finishedMark = mark("pd-finished");
+  const finished = newCommandRecord(homes.packdeck, finishedMark);
   fs.writeFileSync(path.join(finished, name), stopped);
+  if (windows) fs.writeFileSync(path.join(finished, "started"), "");
   later();
   assert.notEqual(claude(), before, "with only a stopped command's record left, the restore went ahead");
+  assert.ok(fs.existsSync(unstartedMark), "the mark of a command that never started stays");
+  assert.equal(fs.existsSync(finishedMark), false, "the mark of a command that stopped went");
   assert.deepEqual(fs.readdirSync(records).sort(), ["command-list.txt", path.basename(lookalike), "notes"].sort());
   assert.equal(fs.readFileSync(path.join(lookalike, "result"), "utf8"), "keep");
   assert.equal(fs.readFileSync(path.join(records, "notes", "todo.txt"), "utf8"), "keep");
+});
+
+// A Windows launcher creates its job before it starts the command, so a job with nothing in it yet may still start
+// one. A later Packdeck refuses while the job exists, and moves the record, which stops that launcher starting it.
+test("a Windows record whose job exists before its command starts keeps settings untouched", { skip: !windows && "jobs exist only on Windows" }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-job-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const claude = libraryWithProfileOn(root, homes);
+  const before = claude();
+  const job = `Local\\packdeck-${crypto.randomUUID()}`;
+  const create = [
+    `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class EmptyJob { [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr CreateJobObject(IntPtr attributes, string name); }'`,
+    "if ([EmptyJob]::CreateJobObject([IntPtr]::Zero, $env:PACKDECK_TEST_JOB) -eq [IntPtr]::Zero) { exit 2 }",
+    "[Console]::Out.WriteLine('ready')",
+    "$null = [Console]::In.ReadLine()",
+  ].join("\n");
+  const holder = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", create], { env: { ...process.env, PACKDECK_TEST_JOB: job }, stdio: ["pipe", "pipe", "ignore"] });
+  const ended = once(holder, "exit");
+  t.after(() => holder.kill());
+  await once(holder.stdout!, "data");
+  const record = newCommandRecord(homes.packdeck);
+  fs.writeFileSync(path.join(record, "job"), job);
+  const later = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
+  assert.throws(later, /may still be running/);
+  assert.equal(claude(), before, "settings stayed as they were");
+  assert.deepEqual([fs.existsSync(record), fs.existsSync(`${record}-claimed`)], [false, true], "the record was moved from where its launcher looks");
+  holder.stdin!.end();
+  await ended;
+  later();
+  assert.notEqual(claude(), before, "once the job was gone, the restore went ahead");
+  assert.deepEqual(fs.readdirSync(path.join(homes.packdeck, "commands")), []);
 });
 
 // When Packdeck is stopped outright, its watcher stops the command and removes the record only if the record holds
@@ -235,6 +292,129 @@ test("a command record holding a file Packdeck did not write outlasts its comman
   await new Promise((resolve) => setTimeout(resolve, 2000));
   assert.deepEqual(fs.readdirSync(record).sort(), ["group", "notes.txt", "origin"]);
   assert.throws(() => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore(), /did not write/);
+});
+
+// A codex that installs as Codex 0.173 does: plugin add copies the plugin Packdeck offers into Codex's cache, and
+// plugin remove deletes that copy. The "mode" file picks how an add runs: "copy" copies and then hangs, "hang" hangs
+// without copying, and "quick" copies and exits. Each add or remove it runs goes in codex.log.
+function installingCodex(root: string): { env: NodeJS.ProcessEnv; homes: Homes; mode: (mode: string) => void; log: () => string } {
+  const { env, homes } = slowCodex(root);
+  const tools = path.join(root, "tools");
+  const script = path.join(root, "codex.cjs");
+  fs.writeFileSync(script, `const fs = require("fs"), path = require("path");
+const [verb, id] = process.argv.slice(3);
+const root = ${JSON.stringify(root)};
+const slug = id.split("@")[0];
+const cache = path.join(process.env.CODEX_HOME, "plugins", "cache", "packdeck", slug);
+fs.appendFileSync(path.join(root, "codex.log"), verb + " " + id + "\\n");
+if (verb === "remove") { fs.rmSync(cache, { recursive: true, force: true }); process.exit(0); }
+const mode = fs.readFileSync(path.join(root, "mode"), "utf8");
+fs.writeFileSync(path.join(root, "codex.pid"), String(process.pid));
+if (mode !== "hang") fs.cpSync(path.join(${JSON.stringify(homes.packdeck)}, "generated", "marketplace", "plugins", slug), path.join(cache, "0.0.0"), { recursive: true });
+fs.writeFileSync(path.join(root, "codex.ready"), "");
+if (mode !== "quick") setTimeout(() => {}, 60000);
+`);
+  for (const file of fs.readdirSync(tools)) fs.rmSync(path.join(tools, file));
+  if (windows) fs.writeFileSync(path.join(tools, "codex.cmd"), `@"${process.execPath}" "${script}" %*\r\n`);
+  else fs.writeFileSync(path.join(tools, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const pack = engine.add(path.join(import.meta.dirname, "fixtures", "matt"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", pack.id, "tdd");
+  return {
+    env: { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" },
+    homes,
+    mode: (mode) => fs.writeFileSync(path.join(root, "mode"), mode),
+    log: () => (fs.existsSync(path.join(root, "codex.log")) ? fs.readFileSync(path.join(root, "codex.log"), "utf8") : ""),
+  };
+}
+
+// An engine whose codex commands run through the real command runner and whose other agent commands do nothing.
+// A Packdeck process of its own runs this same function's source.
+function agentEngine(root: string, env: NodeJS.ProcessEnv) {
+  const homes = defaultHomes(root);
+  const real = commandRunner(env, homes);
+  const runner = { run: (command: string, args: string[], held?: string) => (command === "codex" ? real.run(command, args, held) : { code: 0, stdout: "", stderr: "" }) };
+  return openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+}
+
+// Switches Daily mix on in a Packdeck process of its own.
+function switchOnInPackdeck(root: string, env: NodeJS.ProcessEnv): ChildProcess {
+  const script = path.join(root, "on.mts");
+  const imports = (file: string) => JSON.stringify(pathToFileURL(path.join(import.meta.dirname, "..", file)).href);
+  fs.writeFileSync(script, [
+    `import { commandRunner, openEngine } from ${imports("src/engine.ts")};`,
+    `import { defaultHomes } from ${imports("src/paths.ts")};`,
+    `${agentEngine.toString()}`,
+    `agentEngine(${JSON.stringify(root)}, process.env).on("Daily mix");`,
+  ].join("\n"));
+  return spawn(process.execPath, [script], { env, stdio: "ignore" });
+}
+
+async function until(done: () => boolean, what: string): Promise<void> {
+  for (const deadline = Date.now() + 30_000; !done(); await new Promise((resolve) => setTimeout(resolve, 20))) {
+    assert.ok(Date.now() < deadline, what);
+  }
+}
+
+// Restores as soon as the command an earlier Packdeck left has stopped, checking often, so it can get there before
+// the watcher tidies up after that command on macOS and Linux.
+async function restoreAtOnce(root: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const engine = agentEngine(root, env);
+  for (const deadline = Date.now() + 30_000; ; await new Promise((resolve) => setTimeout(resolve, 20))) {
+    try {
+      return engine.restore();
+    } catch (error) {
+      assert.match((error as Error).message, /may still be running/);
+      assert.ok(Date.now() < deadline, "the earlier command stopped");
+    }
+  }
+}
+
+// A Packdeck stopped outright while its Codex install runs leaves that install pending. The very next restore, run
+// as soon as the install has stopped, removes the copy that install made, and only that copy.
+test("the first restore after a Packdeck stopped during its Codex install removes that install", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-install-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { env, homes, mode, log } = installingCodex(root);
+  const copy = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
+  mode("copy");
+  const packdeck = switchOnInPackdeck(root, env);
+  const exited = once(packdeck, "exit");
+  await until(() => fs.existsSync(path.join(root, "codex.ready")), "codex copied the plugin");
+  assert.ok(fs.existsSync(path.join(copy, "packdeck-install")), "the copy carries the install's mark");
+  packdeck.kill("SIGKILL");
+  await exited;
+  mode("quick");
+  await restoreAtOnce(root, env);
+  assert.equal(log(), "add pd-daily-mix@packdeck\nremove pd-daily-mix@packdeck\n", "the restore removed the install");
+  assert.equal(fs.existsSync(copy), false);
+});
+
+// A Packdeck stopped outright while its Codex install runs, before Codex copied anything. Once that install has
+// stopped, a plugin installed by hand from Packdeck's marketplace is not Packdeck's: the first restore leaves it, and
+// switching the profile on refuses it as someone else's.
+test("the first restore after a Packdeck stopped during its Codex install keeps a later install by hand", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-install-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { env, homes, mode, log } = installingCodex(root);
+  const copy = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
+  const mark = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily-mix", "packdeck-install");
+  mode("hang");
+  const packdeck = switchOnInPackdeck(root, env);
+  const exited = once(packdeck, "exit");
+  await until(() => fs.existsSync(path.join(root, "codex.ready")), "codex started");
+  assert.ok(fs.existsSync(mark), "the install's mark is offered while it runs");
+  packdeck.kill("SIGKILL");
+  await exited;
+  await until(() => !fs.existsSync(mark), "the mark went once the install stopped");
+  mode("quick");
+  execFileSync(windows ? "cmd.exe" : path.join(root, "tools", "codex"), windows ? ["/d", "/c", path.join(root, "tools", "codex.cmd"), "plugin", "add", "pd-daily-mix@packdeck"] : ["plugin", "add", "pd-daily-mix@packdeck"], { env });
+  assert.ok(fs.existsSync(path.join(copy, "plugin.json")), "the plugin was installed by hand");
+  await restoreAtOnce(root, env);
+  assert.equal(log(), "add pd-daily-mix@packdeck\nadd pd-daily-mix@packdeck\n", "the restore removed nothing");
+  assert.ok(fs.existsSync(path.join(copy, "plugin.json")), "the install by hand stays");
+  assert.throws(() => agentEngine(root, env).on("Daily mix"), /already installed outside this Packdeck library/);
 });
 
 // A Packdeck library with a profile on, so a restore that goes ahead changes Claude Code's settings. Gives a reader
