@@ -417,6 +417,27 @@ test("the first restore after a Packdeck stopped during its Codex install keeps 
   assert.throws(() => agentEngine(root, env).on("Daily mix"), /already installed outside this Packdeck library/);
 });
 
+// The watcher acts only on the record Packdeck gave it. Once that record no longer shows it is Packdeck's, the
+// watcher neither moves it nor signals the group it names.
+test("the watcher leaves alone a record that no longer shows it is Packdeck's", { skip: windows && "the watcher runs only on macOS and Linux" }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-watcher-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { env, homes, settings } = slowCodex(root);
+  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" });
+  const exited = once(packdeck, "exit");
+  await started(settings);
+  const records = path.join(homes.packdeck, "commands");
+  const record = path.join(records, fs.readdirSync(records)[0]);
+  fs.writeFileSync(path.join(record, "origin"), "someone else's");
+  packdeck.kill("SIGKILL");
+  await exited;
+  // The command finishes by itself four seconds after it started.
+  await until(() => fs.existsSync(settings), "the command ran to its end");
+  assert.equal(fs.readFileSync(settings, "utf8"), "late write", "the watcher did not stop the command");
+  assert.deepEqual(fs.readdirSync(records), [path.basename(record)], "the record was not moved");
+  assert.equal(fs.readFileSync(path.join(record, "origin"), "utf8"), "someone else's");
+});
+
 // A Packdeck library with a profile on, so a restore that goes ahead changes Claude Code's settings. Gives a reader
 // of those settings, null once restore has removed the file Packdeck created.
 function libraryWithProfileOn(root: string, homes: Homes): () => string | null {
