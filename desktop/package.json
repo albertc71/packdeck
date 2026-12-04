@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "description": "Build and switch skill profiles for Claude Code, Codex, Antigravity and Grok Build.",
   "author": "Packdeck",
+  "homepage": "https://github.com/albertc71/packdeck",
   "license": "UNLICENSED",
   "private": true,
   "type": "module",
