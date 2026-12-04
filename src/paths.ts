@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Homes } from "./types.ts";
@@ -42,6 +43,29 @@ export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): H
 
 export function packDir(home: string, packId: string): string {
   return path.join(home, "library", encodePackId(packId));
+}
+
+export function packFilesRoot(home: string, packId: string): string {
+  return path.join(packDir(home, packId), "files");
+}
+
+// True when target is a link, sits outside within, or is reached from within (itself included) through a link.
+// It uses lstat only, so it never reads what a link points to.
+export function reachedThroughLink(target: string, within: string): boolean {
+  const base = path.resolve(within);
+  const relative = path.relative(base, path.resolve(target));
+  const steps = relative.split(path.sep).filter(Boolean);
+  if (steps[0] === ".." || path.isAbsolute(relative)) return true;
+  let current = base;
+  for (const step of ["", ...steps]) {
+    current = step ? path.join(current, step) : current;
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function skillLinkName(name: string): string {

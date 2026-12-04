@@ -57,11 +57,11 @@ Blockers stop `confirm` while they belong to a chosen skill, or to a file `confi
 - links
 - Windows, Linux and macOS programs
 - hidden bidirectional, zero-width or tag characters in Markdown and text files
-- references from a skill's instructions (Markdown links, `src` and `href`) to files outside the skill, or into a nested skill that is left out
+- references from a skill's instructions (Markdown links, `src` and `href`) to files outside the skill, including absolute paths and `file:` links, or into a nested skill that is left out; links inside fenced code blocks are examples and do not count
 - a Markdown or text file that is not UTF-8 text
 - a file over 5 MB, a skill over 20 MB, or a `SKILL.md` over 256 KB
 - two chosen skills with the same name
-- a `SKILL.md` without front matter, a `name` that is not 1 to 64 lowercase letters, digits and single hyphens matching its folder, or a `description` that is not 1 to 1,024 characters of text
+- a `SKILL.md` without front matter, with a front matter line that is not a key and value, a `name` that is not 1 to 64 lowercase letters, digits and single hyphens matching its folder, or a `description` that is not 1 to 1,024 characters of text; a `name` or `description` given twice or with an unclosed quote also blocks
 - in a mix, a choice the new profile could not switch on
 
 Warnings never block saving:
@@ -78,9 +78,9 @@ Warnings never block saving:
 - a skill name already in the library
 - hooks and tool servers, each with the exact command it starts
 
-A tool server started through a package runner such as `npx`, `uvx`, `bunx`, `pnpm dlx` or `pipx run`, directly or through `env`, `sh -c` or `cmd /c`, is listed under `switchOnBlocked`; Packdeck will not switch it on. So is one started through a shell script or a command line Packdeck cannot read, which is marked `unverified`. Only the program and its subcommand count, never its other arguments.
+A tool server started through a package runner such as `npx`, `uvx`, `bunx`, `pnpm dlx`, `npm exec`, `uv tool run`, `pipx run` or a `create` subcommand, directly or through `env`, `sh -c`, `cmd /c` or PowerShell `-Command`, is listed under `switchOnBlocked` by its config file, kind and server name; Packdeck will not switch it on. So is one started through a shell script, a launcher option Packdeck does not know, or shell syntax it does not follow, such as variables, subshells or redirections; those are marked `unverified`. Only the program and its subcommand count, never its other arguments.
 
-A finding names its file, line and skill when it has one, and `blocking` says whether it stops saving the current selection. A scan reads only regular files within the size limits, never through a link, and reads plugin configs from those same files. A `SKILL.md` at the top of a source has no folder of its own, so its name is not compared with a folder.
+A finding names its file, line and skill when it has one, and `blocking` says whether it stops saving the current selection. A scan reads only regular files within the size limits, never through a link, and reads plugin configs from those same files. A mix also compares and fingerprints library skills only through that same inventory, so a linked skill folder or a linked folder above it is reported and never read. A `SKILL.md` at the top of a source has no folder of its own, so its name is not compared with a folder.
 
 Each draft also stores compatibility rules for Claude Code, Codex, Antigravity and Grok Build: for every plugin part the draft holds (skills, commands, subagents, hooks, tool servers and language servers), whether the agent loads it, loads it as a skill, loads it only in its desktop app, does not load it, or is unconfirmed.
 

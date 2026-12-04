@@ -127,7 +127,7 @@ function describeTree(home: string, id: string, source: string, publicSource: bo
   if (!fs.existsSync(selectedRoot) || !fs.statSync(selectedRoot).isDirectory()) throw new PackdeckError("no such source folder");
   const described = describePack(files, packId, source, fallback, commit, branch, defaultBranch, [], subpath || null);
   const skills = described.skills;
-  if (skills.length > 500 || skills.some((skill) => !skill.name.trim() || skill.name.length > 120 || /[\u0000-\u001f\u007f]/.test(skill.name))) throw new PackdeckError("source has invalid or too many skill names");
+  if (skills.length > 500 || skills.some((skill) => !skill.name.trim() || /[\u0000-\u001f\u007f]/.test(skill.name))) throw new PackdeckError("source has invalid or too many skill names");
   const manifests: string[] = [];
   const ignored = new Set<string>();
   for (const manifest of findManifests(files, selectedRoot)) {

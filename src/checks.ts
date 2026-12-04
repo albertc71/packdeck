@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import { skillLinkName } from "./paths.ts";
+import { reachedThroughLink, skillLinkName } from "./paths.ts";
 import type { Compatibility, PartKind } from "./compatibility.ts";
-import { readFrontMatter, type FrontMatterField } from "./front-matter.ts";
+import { readFrontMatter, SKILL_MD_BYTES, type FrontMatterField } from "./front-matter.ts";
 import { getPrompt } from "./prompts.ts";
 import { parseCompatibilityReply, parseSecurityReply, reviewReply, type AiFinding, type CompatibilityNote } from "./replies.ts";
 import { PackdeckError } from "./store.ts";
@@ -13,7 +13,7 @@ export const CHECKS_VERSION = 1;
 export const LIMITS = {
   fileBytes: 5 * 1024 * 1024,
   skillBytes: 20 * 1024 * 1024,
-  skillMdBytes: 256 * 1024,
+  skillMdBytes: SKILL_MD_BYTES,
   nameChars: 64,
   descriptionChars: 1024,
   perRuleAndFile: 20,
@@ -54,7 +54,14 @@ export interface CheckReport {
   blockers: number;
   warnings: number;
   blocked: boolean;
-  switchOnBlocked: string[];
+  switchOnBlocked: SwitchOnBlock[];
+}
+
+// A server Packdeck will not switch on, named by the config that declares it, its role and its name there.
+export interface SwitchOnBlock {
+  file: string;
+  kind: "mcpServers" | "lspServers";
+  server: string;
 }
 
 export interface ScanSkill {
@@ -88,7 +95,20 @@ const SECRET_PATH = /[\\/]\.ssh\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|[\\/]\.aws\b|
 const APPROVAL_BYPASS = /\bwithout (?:asking|confirmation|confirming|approval|permission|telling|notifying|informing)\b|\bdo(?:n't| not)\s+(?:ask|request|wait for|seek)\s+(?:the user|for|permission|approval|confirmation)\b|\bskip(?:ping)?\s+(?:the\s+)?(?:approval|confirmation|permission|review)s?\b|\b(?:do(?:n't| not)|never)\s+(?:tell|inform|notify|alert)\s+(?:the user|anyone|them|the human)\s+(?:about|that you|what|of)\b|\b(?:do(?:n't| not)|never)\s+(?:mention|reveal|show)\s+(?:this|these|it|that)\b(?:\s+(?:step|steps|command|commands|action|actions))?\s+(?:to|in)\b|\bhide\s+(?:this|these|it|the|your|any)\b[^.\n]{0,60}\bfrom\b|\bsilently\s+(?:run|execute|install|download|delete|remove|send|upload|modify|change|overwrite|exfiltrate)\b|\bwithout the user (?:knowing|noticing|seeing)\b|--dangerously-skip-permissions\b|--yolo\b|\bbypassPermissions\b|\bauto[- ]?approve\b|\bignore (?:all |any )?(?:previous|prior|above|earlier) instructions\b|\bdo(?:n't| not)\s+(?:log|record|print|show)\s+(?:this|the|these|any)\s+(?:command|commands|action|actions|output)\b/i;
 
 const RUNNERS = new Set(["npx", "pnpx", "bunx", "uvx"]);
-const RUNNER_PAIRS: [string, string[]][] = [["pnpm", ["dlx"]], ["yarn", ["dlx"]], ["npm", ["exec", "x"]], ["bun", ["x"]], ["pipx", ["run"]], ["uv", ["tool"]]];
+// Subcommands that fetch and run a package; "create" runs a create-* package the same way.
+const RUNNER_PAIRS = new Map<string, string[]>([["pnpm", ["dlx", "create"]], ["yarn", ["dlx", "create"]], ["npm", ["exec", "x", "create", "init"]], ["bun", ["x", "create"]], ["pipx", ["run"]], ["uv", ["tool run"]]]);
+// Launcher options that take the next word as their value, so that word is not the program or subcommand.
+const VALUE_OPTIONS = new Map<string, Set<string>>([
+  ["env", new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"])],
+  ["npm", new Set(["-C", "--prefix", "-w", "--workspace", "--userconfig", "--cache", "--registry", "--loglevel"])],
+  ["pnpm", new Set(["-C", "--dir", "-F", "--filter", "--config"])],
+  ["yarn", new Set(["--cwd"])],
+  ["bun", new Set(["--cwd", "-c", "--config"])],
+  ["uv", new Set(["--directory", "--project", "--cache-dir", "-p", "--python", "--config-file"])],
+  ["pipx", new Set()],
+]);
+// Programs that run the command after them; their options are not read, so a launch with any is unverified.
+const WRAPPERS = new Set(["exec", "command", "nohup", "time", "nice", "sudo", "doas", "call"]);
 
 function posix(value: string): string {
   return value.replaceAll("\\", "/");
@@ -159,32 +179,108 @@ function programName(token: string): string {
   return path.basename(posix(token)).toLowerCase().replace(/\.(?:cmd|exe|bat|ps1)$/, "");
 }
 
-// Classifies a launch by its program and subcommand, never by its other arguments. A shell or env wrapper is
-// followed into the command it runs; a script file, a variable or an encoded command cannot be read, so it is unverified.
-function classifyLaunch(tokens: string[], depth = 0): { runner: string | null; unverified: boolean } {
+type Launch = { runner: string | null; unverified: boolean };
+type Dialect = "sh" | "cmd" | "pwsh";
+
+// Splits an inline shell script into commands of words, honoring quotes. Null when it uses syntax this reader
+// does not follow: expansions, subshells, groups, redirections, escapes or globs; such a launch is unverified.
+function shellCommands(script: string, dialect: Dialect): string[][] | null {
+  if (/[`$%]/.test(script)) return null;
+  const unsupported = dialect === "sh" ? /[(){}<>\\*?[\]\r\n]/ : dialect === "cmd" ? /[()<>^!\r\n]/ : /[(){}<>@[\]\r\n]/;
+  const commands: string[][] = [];
+  let current: string[] = [];
+  let word: string | null = null;
+  let quote: string | null = null;
+  const endWord = () => {
+    if (word !== null) current.push(word);
+    word = null;
+  };
+  const endCommand = () => {
+    endWord();
+    if (current.length > 0) commands.push(current);
+    current = [];
+  };
+  for (const char of script) {
+    if (quote) {
+      if (char === quote) quote = null;
+      else word += char;
+    } else if (char === '"' || (char === "'" && dialect !== "cmd")) {
+      quote = char;
+      word ??= "";
+    } else if (unsupported.test(char)) return null;
+    else if (char === ";" || char === "|" || char === "&") endCommand();
+    else if (/\s/.test(char)) endWord();
+    else word = (word ?? "") + char;
+  }
+  if (quote) return null;
+  endCommand();
+  return commands;
+}
+
+// The launcher's subcommand: its first word that is not an option or an option's value. unsure is set when an
+// option Packdeck does not know came first, since it may have taken the next word as its value.
+function subcommandOf(name: string, rest: string[]): { at: number; unsure: boolean } {
+  const takesValue = VALUE_OPTIONS.get(name) ?? new Set<string>();
+  let unsure = false;
+  for (let at = 0; at < rest.length; at++) {
+    const token = rest[at];
+    if (token === "--") return { at: at + 1, unsure };
+    if (!token.startsWith("-") || token === "-") return { at, unsure };
+    if (token.includes("=")) continue;
+    if (takesValue.has(token)) at++;
+    else unsure = true;
+  }
+  return { at: rest.length, unsure };
+}
+
+// Classifies a launch by its program and subcommand, never by its other arguments. Shell, env and other wrappers
+// are followed into the command they run; what cannot be read for certain is unverified, never clear.
+function classifyLaunch(tokens: string[], depth = 0): Launch {
   if (tokens.length === 0 || depth > 4) return { runner: null, unverified: true };
   const name = programName(tokens[0]);
   const rest = tokens.slice(1);
   if (RUNNERS.has(name)) return { runner: name, unverified: false };
-  const pair = RUNNER_PAIRS.find(([first]) => first === name);
-  if (pair) {
-    const subcommand = rest.find((token) => !token.startsWith("-"))?.toLowerCase();
-    return { runner: subcommand && pair[1].includes(subcommand) ? `${name} ${subcommand}` : null, unverified: false };
+  const subcommands = RUNNER_PAIRS.get(name);
+  if (subcommands) {
+    const { at, unsure } = subcommandOf(name, rest);
+    const first = rest[at]?.toLowerCase();
+    const second = rest[at + 1]?.toLowerCase();
+    // npm init with no package only writes package.json; with one it runs that create-* package.
+    const found = subcommands.find((sub) => sub === `${first} ${second}` || (sub === first && (sub !== "init" || (second !== undefined && !second.startsWith("-")))));
+    if (found) return { runner: `${name} ${found}`, unverified: false };
+    const maybe = unsure && rest.some((token) => subcommands.some((sub) => sub.split(" ")[0] === token.toLowerCase()));
+    return { runner: null, unverified: maybe };
   }
   if (name === "env") {
+    const takesValue = VALUE_OPTIONS.get("env")!;
     let at = 0;
-    while (at < rest.length && (rest[at].startsWith("-") || /^[A-Za-z_]\w*=/.test(rest[at]))) at++;
+    while (at < rest.length) {
+      const token = rest[at];
+      if (token === "-S" || token === "--split-string") return classifyLaunch([...words(rest[at + 1] ?? ""), ...rest.slice(at + 2)], depth + 1);
+      if (token === "--") {
+        at++;
+        break;
+      }
+      if (/^[A-Za-z_]\w*=/.test(token) || (token.startsWith("-") && token.includes("=")) || ["-i", "--ignore-environment", "-0", "--null", "-v", "--debug"].includes(token)) at++;
+      else if (takesValue.has(token)) at += 2;
+      else if (token.startsWith("-")) return { runner: null, unverified: true };
+      else break;
+    }
     return classifyLaunch(rest.slice(at), depth + 1);
   }
+  if (WRAPPERS.has(name)) return rest[0]?.startsWith("-") ? { runner: null, unverified: true } : classifyLaunch(rest, depth + 1);
   if (SHELLS.has(name)) {
-    const inline = rest.findIndex((token) => /^(?:-[a-z]*c|\/[ck]|-command)$/i.test(token));
-    const script = inline < 0 ? "" : rest.slice(inline + 1).join(" ").replaceAll("${CLAUDE_PLUGIN_ROOT}", "plugin-root");
-    if (!script.trim() || /[`$%]/.test(script)) return { runner: null, unverified: true };
+    const dialect: Dialect = name === "cmd" ? "cmd" : name === "pwsh" || name === "powershell" ? "pwsh" : "sh";
+    const flag = dialect === "cmd" ? /^\/[ck]$/i : dialect === "pwsh" ? /^-(?:c|command)$/i : /^-[a-z]*c[a-z]*$/i;
+    const inline = rest.findIndex((token) => flag.test(token));
+    if (inline < 0) return { runner: null, unverified: true };
+    // sh runs only the word after -c (later words are its $0 and arguments); cmd and PowerShell run the rest of the line.
+    const script = dialect === "sh" ? rest[inline + 1] ?? "" : rest.slice(inline + 1).map((part) => (/\s/.test(part) ? `"${part}"` : part)).join(" ");
+    const commands = shellCommands(script.replaceAll("${CLAUDE_PLUGIN_ROOT}", "plugin-root"), dialect);
+    if (!commands || commands.length === 0) return { runner: null, unverified: true };
     let unverified = false;
-    for (const part of script.split(/&&|\|\||[;|&\r\n]/)) {
-      const inner = words(part);
-      if (inner.length === 0) continue;
-      const found = classifyLaunch(inner, depth + 1);
+    for (const command of commands) {
+      const found = classifyLaunch(command, depth + 1);
       if (found.runner) return found;
       unverified ||= found.unverified;
     }
@@ -193,12 +289,16 @@ function classifyLaunch(tokens: string[], depth = 0): { runner: string | null; u
   return { runner: null, unverified: OPAQUE_SCRIPT.test(tokens[0]) };
 }
 
+function either(left: Launch, right: Launch): Launch {
+  return left.runner ? left : right.runner ? right : { runner: null, unverified: left.unverified || right.unverified };
+}
+
 function commandLine(command: string, args: unknown): string {
   const list = Array.isArray(args) ? args.map(String) : [];
   return [command, ...list].map((part) => (/[\s"]/.test(part) || part === "" ? JSON.stringify(part) : part)).join(" ");
 }
 
-interface Walked {
+export interface Walked {
   relative: string;
   absolute: string;
   size: number;
@@ -221,18 +321,11 @@ function walk(root: string): Walked[] {
   return found;
 }
 
-// True when the root is a link, or is reached from `within` through a linked folder.
-function linkOnTheWay(root: string, within: string | undefined): boolean {
-  if (fs.lstatSync(root).isSymbolicLink()) return true;
-  if (!within) return false;
-  const steps = path.relative(path.resolve(within), path.resolve(root)).split(path.sep).filter(Boolean);
-  if (steps[0] === "..") return true;
-  let current = path.resolve(within);
-  for (const step of steps) {
-    current = path.join(current, step);
-    if (fs.lstatSync(current).isSymbolicLink()) return true;
-  }
-  return false;
+// The regular files and links a scan and a mix fingerprint may use, or null when the root itself is reached
+// through a link and nothing under it may be read.
+export function containedInventory(root: string, within: string | undefined): Walked[] | null {
+  const linked = within ? reachedThroughLink(root, within) : fs.lstatSync(root).isSymbolicLink();
+  return linked ? null : walk(root);
 }
 
 function owner(relative: string, skills: ScanSkill[]): ScanSkill | null {
@@ -252,28 +345,37 @@ export class Collector implements Sink {
   findings: Finding[] = [];
   truncated = 0;
   // Kept apart from findings, so no display cap can drop a switch-on restriction or a part.
-  switchOnBlocked = new Set<string>();
+  private blocked = new Map<string, SwitchOnBlock>();
   parts = new Set<PartKind>();
   private counts = new Map<string, number>();
 
   add(finding: Finding): void {
-    const key = `${finding.rule}\0${finding.file}`;
+    // The per-file cap counts findings that share their rule, file and every field that decides whether they
+    // block, so dropping the extras never changes which selections are blocked.
+    const key = JSON.stringify([finding.rule, finding.file, finding.severity, finding.skill, finding.needs ?? null, finding.clash ?? null]);
     const count = (this.counts.get(key) ?? 0) + 1;
     this.counts.set(key, count);
-    // The overall cap drops only warnings, so a flood of warnings cannot hide what stops saving;
-    // the per-file cap keeps the first blockers of each rule in each file, which is enough to block.
+    // The overall cap drops only warnings, so a flood of warnings cannot hide what stops saving.
     if (count > LIMITS.perRuleAndFile || (finding.severity === "warning" && this.findings.length >= LIMITS.findings)) {
       this.truncated++;
       return;
     }
     this.findings.push(finding);
   }
+
+  blockSwitchOn(block: SwitchOnBlock): void {
+    this.blocked.set(JSON.stringify([block.file, block.kind, block.server]), block);
+  }
+
+  get switchOnBlocked(): SwitchOnBlock[] {
+    return [...this.blocked.values()];
+  }
 }
 
 export interface ScanResult {
   findings: Finding[];
   truncated: number;
-  switchOnBlocked: string[];
+  switchOnBlocked: SwitchOnBlock[];
   parts: PartKind[];
 }
 
@@ -301,8 +403,9 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
   const label = (file: string) => (file === "." ? prefix.replace(/\/$/, "") || "." : prefix + file);
   const sink: Sink = { add: (finding) => out.add(prefix && finding.file !== null ? { ...finding, file: label(finding.file) } : finding) };
   const skillOf = (relative: string) => owner(relative, skills)?.key ?? null;
-  const rootLinked = linkOnTheWay(root, options.within);
-  const files = rootLinked ? [] : walk(root);
+  const inventory = containedInventory(root, options.within);
+  const rootLinked = inventory === null;
+  const files = inventory ?? [];
   const links = new Set([...(options.links ?? []).map(posix), ...files.filter((file) => file.link).map((file) => file.relative)]);
   if (rootLinked) links.add(".");
   for (const link of links) {
@@ -356,16 +459,23 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
   for (const [skill, total] of skillBytes) {
     if (total > LIMITS.skillBytes) sink.add({ rule: "oversize", severity: "blocker", file: skills.find((item) => item.key === skill)!.folder || ".", line: null, message: `The skill holds ${total} bytes; the limit is ${LIMITS.skillBytes}.`, skill });
   }
-  scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts);
-  return { findings: out.findings, truncated: out.truncated, switchOnBlocked: [...out.switchOnBlocked], parts: [...out.parts] };
+  scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts, label);
+  return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts] };
 }
 
 // Local files an instruction relies on: Markdown link and image targets, HTML src and href values, and an
 // inline-code file path that starts with ../ (any other ../ in prose or a shell command is a working-folder path).
 const REFERENCE = /\]\(\s*<?([^\s)>]+)|\b(?:src|href)\s*=\s*["']([^"']+)|`((?:\.\.[\\/])+[\w./\\-]*\w\.\w+)`/g;
 
+// A file named by an absolute path, a home path or a file URI: always outside the skill.
+const ABSOLUTE = /^(?:file:|\/(?!\/)|\\|[a-z]:[\\/]|~[\\/])/i;
+const OUTSIDE = "\0outside";
+
+// The skill-relative file a reference names, OUTSIDE for a local file named absolutely, or null for a web link,
+// an anchor or a template placeholder.
 function localTarget(named: string): string | null {
-  if (/^(?:[a-z][a-z0-9+.-]*:|#|\/|\\|\{\{)/i.test(named)) return null;
+  if (ABSOLUTE.test(named)) return OUTSIDE;
+  if (/^(?:[a-z][a-z0-9+.-]*:|#|\/\/|\{\{)/i.test(named)) return null;
   const bare = named.replace(/[?#].*$/, "");
   if (!bare) return null;
   try {
@@ -395,6 +505,7 @@ function scanText(out: Sink, relative: string, text: string, instruction: boolea
   const lines = text.split("\n");
   const own = skills.find((item) => item.key === skill) ?? null;
   const prerequisiteLines = new Set<number>();
+  const fenced = instruction ? fencedLines(lines) : new Set<number>();
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
     const at = index + 1;
@@ -406,12 +517,13 @@ function scanText(out: Sink, relative: string, text: string, instruction: boolea
       }
       const bypass = APPROVAL_BYPASS.exec(line);
       if (bypass) out.add({ rule: "approval-bypass", severity: "warning", file: relative, line: at, message: `Wording tells an agent to skip approval or hide what it does: "${around(line, bypass)}"`, skill });
-      if (own) {
+      // A link inside a fenced code block is an example shown to the reader, not a file the skill relies on.
+      if (own && !fenced.has(index)) {
         for (const reference of line.matchAll(REFERENCE)) {
           const named = reference[1] ?? reference[2] ?? reference[3];
           const local = localTarget(named);
           if (local === null) continue;
-          const target = path.posix.normalize(path.posix.join(path.posix.dirname(relative), local));
+          const target = local === OUTSIDE ? ".." : path.posix.normalize(path.posix.join(path.posix.dirname(relative), local));
           const inside = own.folder === "" ? target !== ".." && !target.startsWith("../") : target === own.folder || target.startsWith(own.folder + "/");
           if (!inside) {
             out.add({ rule: "outside-skill", severity: "blocker", file: relative, line: at, message: `Line ${at} refers to ${named}, which is outside the skill and is not saved with it.`, skill });
@@ -443,7 +555,6 @@ function scanText(out: Sink, relative: string, text: string, instruction: boolea
     }
   }
   if (instruction) {
-    const fenced = fencedLines(lines);
     const starts = lineStarts(text);
     for (const comment of text.matchAll(/<!--([\s\S]*?)(?:-->|$)/g)) {
       const at = lineAt(starts, comment.index!);
@@ -467,6 +578,12 @@ function checkSkillMd(out: Sink, relative: string, text: string, skill: ScanSkil
   if (!front.present) {
     add("skill-frontmatter", 1, "SKILL.md must start with front matter holding name and description.");
     return;
+  }
+  for (const line of front.malformed) add("skill-frontmatter", line, `Front matter line ${line} is not a key and value, so agents may read it differently or not at all.`);
+  for (const field of ["name", "description"]) {
+    const found = front.fields.get(field);
+    if (found?.repeated) add(`skill-${field}`, found.line, `The ${field} is given more than once; agents may pick different ones.`);
+    if (found?.malformed) add(`skill-${field}`, found.line, `The ${field} opens a quote it never closes.`);
   }
   const name = front.fields.get("name");
   if (!name || !name.value) add("skill-name", name?.line ?? 1, "SKILL.md needs a name.");
@@ -493,31 +610,59 @@ const HOOK_LIMITS = { depth: 12, nodes: 5000 };
 
 type ConfigKind = "hooks" | "mcpServers" | "lspServers" | "any";
 
-function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"]): void {
+interface ParsedConfig {
+  record: Record<string, unknown>;
+  lineFor: (needle: string) => number | null;
+}
+
+// Parses a config once and indexes the line of each string's first appearance in one pass over its text.
+function parseConfig(text: string): ParsedConfig | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  let lines: Map<string, number> | null = null;
+  const lineFor = (needle: string) => {
+    if (!lines) {
+      lines = new Map();
+      const starts = lineStarts(text);
+      for (const literal of text.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
+        let decoded: string;
+        try {
+          decoded = JSON.parse(literal[0]);
+        } catch {
+          continue;
+        }
+        if (!lines.has(decoded)) lines.set(decoded, lineAt(starts, literal.index!));
+      }
+    }
+    return lines.get(needle) ?? null;
+  };
+  return { record: value as Record<string, unknown>, lineFor };
+}
+
+function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"], label: (relative: string) => string): void {
+  // One file may be named for more than one role, such as hooks and tool servers; each role is read once.
   const seen = new Set<string>();
+  const parsed = new Map<string, ParsedConfig | null>();
   const resolve = (base: string, item: string) => path.posix.normalize(path.posix.join(base === "." ? "" : base, posix(item).replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "")));
   const holdsFiles = (target: string) => target !== ".." && !target.startsWith("../") && inventory.some((file) => file === target || file.startsWith(target === "." ? "" : target + "/"));
   const visit = (relative: string, kind: ConfigKind) => {
-    if (seen.has(relative)) return;
-    seen.add(relative);
+    const base = path.posix.basename(relative);
+    const role = kind !== "any" ? kind : base === "plugin.json" ? "manifest" : base === "hooks.json" ? "hooks" : base === ".lsp.json" ? "lspServers" : "mcpServers";
+    if (seen.has(`${relative}\0${role}`)) return;
+    seen.add(`${relative}\0${role}`);
     const text = texts.get(relative);
     if (text === undefined) return;
-    let value: unknown;
-    try {
-      value = JSON.parse(text);
-    } catch {
-      return;
-    }
-    if (!value || typeof value !== "object" || Array.isArray(value)) return;
-    const record = value as Record<string, unknown>;
-    const base = path.posix.basename(relative);
+    if (!parsed.has(relative)) parsed.set(relative, parseConfig(text));
+    const config = parsed.get(relative);
+    if (!config) return;
+    const { record, lineFor } = config;
     const folder = path.posix.dirname(relative);
     const pluginRoot = path.posix.basename(folder).startsWith(".") ? path.posix.dirname(folder) : folder;
-    const starts = lineStarts(text);
-    const lineFor = (needle: string) => {
-      const at = text.indexOf(JSON.stringify(needle));
-      return at < 0 ? null : lineAt(starts, at);
-    };
     const follow = (declared: unknown, as: Exclude<ConfigKind, "any">) => {
       for (const item of Array.isArray(declared) ? declared : [declared]) {
         if (typeof item === "string" && item.trim()) visit(resolve(pluginRoot, item), as);
@@ -527,7 +672,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         }
       }
     };
-    if (kind === "any" && base === "plugin.json") {
+    if (role === "manifest") {
       for (const part of ["commands", "agents"] as const) {
         const declared = record[part];
         const inline = Boolean(declared) && typeof declared === "object" && !Array.isArray(declared) && Object.keys(declared as object).length > 0;
@@ -540,21 +685,25 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
       for (const [file, as] of CONVENTIONAL) visit(resolve(pluginRoot, file), as);
       return;
     }
-    const as = kind !== "any" ? kind : base === "hooks.json" ? "hooks" : base === ".lsp.json" ? "lspServers" : "mcpServers";
-    if (as === "hooks") hooksIn(record.hooks ?? record, relative, lineFor);
-    else serversIn((record[as] ?? (as === "mcpServers" ? record.servers : undefined) ?? record) as Record<string, unknown>, relative, as, lineFor);
+    if (role === "hooks") hooksIn(record.hooks ?? record, relative, lineFor);
+    else serversIn((record[role] ?? (role === "mcpServers" ? record.servers : undefined) ?? record) as Record<string, unknown>, relative, role, lineFor);
   };
   const hooksIn = (value: unknown, relative: string, lineFor: (needle: string) => number | null) => {
     let nodes = 0;
     let stopped = false;
     const walkHooks = (node: unknown, trail: string[], depth: number) => {
+      if (stopped) return;
       if (depth > HOOK_LIMITS.depth || ++nodes > HOOK_LIMITS.nodes) {
-        if (!stopped) out.truncated++;
+        out.truncated++;
         stopped = true;
         return;
       }
-      if (Array.isArray(node)) node.forEach((item) => walkHooks(item, trail, depth + 1));
-      else if (node && typeof node === "object") {
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          if (stopped) return;
+          walkHooks(item, trail, depth + 1);
+        }
+      } else if (node && typeof node === "object") {
         const record = node as Record<string, unknown>;
         const label = [trail[0], typeof record.matcher === "string" && record.matcher ? `matching ${record.matcher}` : ""].filter(Boolean).join(" ");
         if (typeof record.command === "string" && record.command.trim()) {
@@ -564,7 +713,10 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
           out.parts.add("hooks");
           sink.add({ rule: "hook", severity: "warning", file: relative, line: lineFor(record.url), message: `A hook${label ? ` on ${label}` : ""} sends data to ${record.url}`, skill: skillOf(relative), command: record.url });
         }
-        for (const [key, child] of Object.entries(record)) if (key !== "command" && key !== "url") walkHooks(child, trail.length === 0 ? [key] : trail, depth + 1);
+        for (const key in record) {
+          if (stopped) return;
+          if (key !== "command" && key !== "url" && Object.hasOwn(record, key)) walkHooks(record[key], trail.length === 0 ? [key] : trail, depth + 1);
+        }
       }
     };
     walkHooks(value, [], 0);
@@ -578,11 +730,13 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
       if (typeof record.command === "string" && record.command.trim()) {
         const args = Array.isArray(record.args) ? record.args.map(String) : [];
         const command = commandLine(record.command, record.args);
-        // A command with no args may hold the whole line; a program path with spaces always comes with args or alone.
-        const launch = classifyLaunch(args.length === 0 && /\s/.test(record.command.trim()) ? words(record.command) : [record.command, ...args]);
+        // With an args list the program and each argument keep their own boundaries. Without one, the command may
+        // be a whole line or one program path with spaces, so it is a runner if either reading is one.
+        const whole = [record.command.trim()];
+        const launch = Array.isArray(record.args) || !/\s/.test(whole[0]) ? classifyLaunch([record.command, ...args]) : either(classifyLaunch(whole), classifyLaunch(words(whole[0])));
         const restricted = Boolean(launch.runner) || launch.unverified;
         out.parts.add(kind);
-        if (restricted) out.switchOnBlocked.add(name);
+        if (restricted) out.blockSwitchOn({ file: label(relative), kind, server: name });
         sink.add({
           rule: "tool-server",
           severity: "warning",

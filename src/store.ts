@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { packDir, skillLinkName } from "./paths.ts";
+import { packDir, packFilesRoot, reachedThroughLink, skillLinkName } from "./paths.ts";
 import { discoverSkills } from "./skills.ts";
 import { atomicWrite } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -469,28 +469,30 @@ export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
   return found;
 }
 
-export function profileSkills(profile: Profile, packs: PackRecord[]): SkillRecord[] {
+// With home, a copy reached through a link is never read to compare duplicates; it counts as a different copy.
+export function profileSkills(profile: Profile, packs: PackRecord[], home?: string): SkillRecord[] {
   const chosen: SkillRecord[] = [];
   for (const member of profile.members) {
     const pack = packs.find((item) => item.id === member.packId);
     if (!pack) throw new PackdeckError(`unknown pack ${member.packId}`);
     if (pack.libraryOnly) throw new PackdeckError(`${pack.id} is library-only and cannot be switched on`);
     // A named skill keeps one copy when the pack has two folders with that name.
-    const skills = member.skillName ? copiesOf(pack, member.skillName) : pack.skills;
+    const skills = member.skillName ? copiesOf(pack, member.skillName, home) : pack.skills;
     chosen.push(...skills);
   }
   return chosen;
 }
 
-function copiesOf(pack: PackRecord, skillName: string): SkillRecord[] {
+function copiesOf(pack: PackRecord, skillName: string, home?: string): SkillRecord[] {
   const matches = pack.skills.filter((skill) => skill.name === skillName);
   if (matches.length === 0) throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
-  if (matches.length === 1 || sameSkillText(matches)) return [matches[0]];
+  if (matches.length === 1 || sameSkillText(matches, home)) return [matches[0]];
   const folders = matches.map((skill) => skill.directory.split(path.sep).slice(-3).join("/"));
   throw new PackdeckError(`${skillName} is in ${folders.join(" and ")}; name the folder with --skills`);
 }
 
-function sameSkillText(skills: SkillRecord[]): boolean {
+function sameSkillText(skills: SkillRecord[], home?: string): boolean {
+  if (home && skills.some((skill) => reachedThroughLink(path.join(skill.directory, "SKILL.md"), packFilesRoot(home, skill.packId)))) return false;
   const first = path.join(skills[0].directory, "SKILL.md");
   const text = fs.existsSync(first) ? fs.readFileSync(first, "utf8") : "";
   return skills.every((skill) => {

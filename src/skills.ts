@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { frontMatterText } from "./front-matter.ts";
+import { frontMatterText, SKILL_MD_BYTES } from "./front-matter.ts";
 import type { SkillRecord } from "./types.ts";
 
 const SKIP = new Set([".git", "node_modules"]);
@@ -12,7 +12,7 @@ export function discoverSkills(root: string, packId: string, author: string, fol
   for (const file of walk(root, followLinks)) {
     if (path.basename(file) !== "SKILL.md") continue;
     const directory = path.dirname(file);
-    const text = fs.readFileSync(file, "utf8");
+    const text = readHead(file, SKILL_MD_BYTES);
     const name = frontmatter(text, "name") ?? path.basename(directory);
     const skillAuthor = frontmatter(text, "author") ?? author;
     skills.push({ packId, name, author: skillAuthor, directory });
@@ -71,6 +71,19 @@ export function fingerprint(roots: string[]): { hash: string; files: number } {
 
 export function frontmatter(text: string, key: string): string | null {
   return frontMatterText(text, key);
+}
+
+// Reads at most maxBytes from the start of a file, so a huge SKILL.md costs no more than the front matter limit.
+function readHead(file: string, maxBytes: number): string {
+  const handle = fs.openSync(file, "r");
+  try {
+    const buffer = Buffer.alloc(maxBytes);
+    let length = 0;
+    for (let read = -1; read !== 0 && length < maxBytes; length += read) read = fs.readSync(handle, buffer, length, maxBytes - length, null);
+    return buffer.subarray(0, length).toString("utf8");
+  } finally {
+    fs.closeSync(handle);
+  }
 }
 
 function walk(root: string, followLinks = false): string[] {

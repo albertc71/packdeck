@@ -4,12 +4,21 @@ export interface FrontMatterField {
   list: string[] | null;
   // False for lists, mappings, numbers, true/false and null: YAML values that are not a string.
   text: boolean;
+  // A quoted value with no closing quote.
+  malformed: boolean;
+  // The key appears more than once; YAML readers disagree on which value wins.
+  repeated: boolean;
 }
 
 export interface FrontMatter {
   present: boolean;
   fields: Map<string, FrontMatterField>;
+  // Line numbers of top-level lines that are not a key, a comment or a continuation.
+  malformed: number[];
 }
+
+// Discovery and the checks read at most this much of a SKILL.md, the Agent Skills size the checks enforce.
+export const SKILL_MD_BYTES = 256 * 1024;
 
 const NOT_A_STRING = /^(?:true|false|null|~|[-+]?(?:\d[\d_]*(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?|0x[0-9a-f]+|0o[0-7]+|[-+]?\.inf|\.nan)$/i;
 
@@ -40,7 +49,20 @@ function unquote(value: string): string {
   return value;
 }
 
-function decode(raw: string, continuation: string[]): Omit<FrontMatterField, "line"> {
+type Decoded = Pick<FrontMatterField, "value" | "list" | "text"> & { malformed?: boolean };
+
+function closedQuote(value: string): boolean {
+  if (value.length < 2 || value[value.length - 1] !== value[0]) return false;
+  if (value[0] === "'") return true;
+  try {
+    JSON.parse(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function decode(raw: string, continuation: string[]): Decoded {
   const block = /^([|>])[+-]?\d*\s*(?:#.*)?$/.exec(raw);
   if (block) {
     const body = continuation.map((line) => line.trim());
@@ -61,7 +83,7 @@ function decode(raw: string, continuation: string[]): Omit<FrontMatterField, "li
   }
   if (value.startsWith("{")) return { value: "", list: null, text: false };
   const joined = [value, ...rest.map((line) => withoutComment(line.trim()))].filter(Boolean).join(" ").trim();
-  if (/^["']/.test(joined)) return { value: unquote(joined), list: null, text: true };
+  if (/^["']/.test(joined)) return { value: unquote(joined), list: null, text: true, malformed: !closedQuote(joined) };
   return { value: joined, list: null, text: !NOT_A_STRING.test(joined) };
 }
 
@@ -69,24 +91,33 @@ function decode(raw: string, continuation: string[]): Omit<FrontMatterField, "li
 // It reads top-level keys with plain, quoted, block (| and >), list and mapping values, and drops YAML comments.
 export function readFrontMatter(text: string): FrontMatter {
   const fields: FrontMatter["fields"] = new Map();
-  const lines = (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).split(/\r?\n/);
-  if (lines[0]?.trim() !== "---") return { present: false, fields };
+  const malformed: number[] = [];
+  const bounded = text.length > SKILL_MD_BYTES ? text.slice(0, SKILL_MD_BYTES) : text;
+  const lines = (bounded.charCodeAt(0) === 0xfeff ? bounded.slice(1) : bounded).split(/\r?\n/);
+  if (lines[0]?.trim() !== "---") return { present: false, fields, malformed };
   const end = lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)\s*$/.test(line));
-  if (end < 0) return { present: false, fields };
+  if (end < 0) return { present: false, fields, malformed };
   for (let index = 1; index < end; index++) {
-    const match = /^([A-Za-z0-9_-]+):(?:\s+(.*?))?\s*$/.exec(lines[index]);
-    if (!match) continue;
+    // A key may be plain or quoted, as YAML allows: name, "name" or 'name'.
+    const match = /^(?:"([^"\\]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*:(?:\s+(.*?))?\s*$/.exec(lines[index]);
+    if (!match) {
+      if (lines[index].trim() && !/^\s*#/.test(lines[index])) malformed.push(index + 1);
+      continue;
+    }
+    const key = match[1] ?? match[2] ?? match[3];
     const line = index + 1;
     const continuation: string[] = [];
     while (index + 1 < end && (/^\s+\S/.test(lines[index + 1]) || (/^\s*$/.test(lines[index + 1]) && index + 2 < end && /^\s+\S/.test(lines[index + 2])) || /^-(?:\s|$)/.test(lines[index + 1]))) {
       continuation.push(lines[++index]);
     }
-    fields.set(match[1], { ...decode(match[2] ?? "", continuation), line });
+    const decoded = decode(match[4] ?? "", continuation);
+    const earlier = fields.get(key);
+    fields.set(key, { ...decoded, malformed: decoded.malformed ?? false, line, repeated: Boolean(earlier) });
   }
-  return { present: true, fields };
+  return { present: true, fields, malformed };
 }
 
 export function frontMatterText(text: string, key: string): string | null {
   const field = readFrontMatter(text).fields.get(key);
-  return field?.text && field.value.trim() ? field.value.trim() : null;
+  return field?.text && !field.malformed && !field.repeated && field.value.trim() ? field.value.trim() : null;
 }
