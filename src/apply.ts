@@ -65,7 +65,9 @@ export function apply(
       const slug = pluginSlug(profile.name);
       const id = `${slug}@packdeck`;
       if (hasCodexVersion(options.homes.codex, slug) && !ownsCodexCopy(state.files[codex], options.homes.codex, id)) {
-        throw new PackdeckError(`Codex plugin ${id} is already installed outside this Packdeck library`);
+        throw new PackdeckError(
+          `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy; remove it with codex plugin remove ${id} to let Packdeck change settings`,
+        );
       }
     }
   }
@@ -93,17 +95,18 @@ export function apply(
     }
     throw error;
   }
+  const notices: string[] = [];
   const commands =
     options.registerWithCli && options.runner
       ? [
-          ...registerCodex(home, options.homes.codex, state, options.runner, profiles, singleSkillSwitch),
+          ...registerCodex(home, options.homes.codex, state, options.runner, profiles, singleSkillSwitch, notices),
           ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch),
           ...released.map(({ command, id, enabled }) =>
             runAgentCommand(options.runner!, command, ["plugin", enabled ? "enable" : "disable", id]),
           ),
         ]
       : [];
-  return { clashes: clashes(home, profiles), effects: EFFECTS, commands };
+  return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices], commands };
 }
 
 export function restore(home: string, options: ApplyOptions): void {
@@ -763,6 +766,7 @@ function registerCodex(
   runner: CommandRunner,
   profiles: Profile[],
   singleSkillSwitch: boolean,
+  notices: string[],
 ): ApplyReport["commands"] {
   const desired = desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch);
   const book = journal(state, path.join(codex, "config.toml"));
@@ -785,7 +789,12 @@ function registerCodex(
         if (!book.codexInstalls?.includes(id)) book.codexInstalls = [...(book.codexInstalls ?? []), id];
         book.codexCopies = { ...book.codexCopies, [id]: copy };
         saveState(home, state);
-      } else if (book.codexInstalls?.includes(id)) retireCodexInstall(home, state, book, id);
+      } else {
+        if (book.codexInstalls?.includes(id)) retireCodexInstall(home, state, book, id);
+        notices.push(
+          `Codex: installed ${id}, but this file system gives Packdeck no way to recognise that copy later, so Packdeck does not manage it: packdeck restore leaves it installed, and Packdeck refuses to change settings until you remove it with codex plugin remove ${id}`,
+        );
+      }
     }
   }
   return commands;

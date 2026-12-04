@@ -218,7 +218,7 @@ for (const install of ["first", "again"] as const) for (const [way, stop] of [
   assert.deepEqual(commands, [], "restore uninstalled nothing");
   const version = path.join(context.homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
   assert.ok(fs.existsSync(path.join(version, "plugin.json")), "the plugin stays installed");
-  assert.throws(() => engine.on("Daily mix"), /already installed outside this Packdeck library/);
+  assert.throws(() => engine.on("Daily mix"), /this Packdeck library cannot verify it installed that copy/);
 });
 
 // Packdeck stopped before its install started. A plugin installed by hand from Packdeck's marketplace before
@@ -239,7 +239,7 @@ test("a Codex install stopped before it started does not make a later install by
   engine.restore();
   assert.deepEqual(commands, [], "restore leaves the install by hand alone");
   assert.ok(fs.existsSync(path.join(version, "plugin.json")));
-  assert.throws(() => engine.on("Daily mix"), /already installed outside this Packdeck library/);
+  assert.throws(() => engine.on("Daily mix"), /this Packdeck library cannot verify it installed that copy/);
 });
 
 // A Codex install that failed and put nothing in Codex's cache is not Packdeck's, so a same-named plugin installed
@@ -312,7 +312,7 @@ test("a Codex plugin removed and installed again by hand between Packdeck runs i
   assert.ok(restored.includes("[marketplaces.packdeck]"), "Codex still finds the marketplace the plugin came from");
   assert.ok(!restored.includes("[[skills.config]]"), "the skill switch was restored");
   assert.ok(restored.startsWith(baseline.trimEnd()), "the settings Packdeck did not write stay as they were");
-  assert.throws(() => engine.on("Daily mix"), /already installed outside this Packdeck library/);
+  assert.throws(() => engine.on("Daily mix"), /this Packdeck library cannot verify it installed that copy/);
 });
 
 // The same hand reinstall met first by a switch rather than a restore: the switch refuses the copy before running any
@@ -324,7 +324,7 @@ test("a Codex plugin removed and installed again by hand between Packdeck runs i
   const version = codexReinstallsByHand(context);
   const before = fs.readFileSync(config, "utf8");
 
-  assert.throws(() => engine.on("Daily mix"), /already installed outside this Packdeck library/);
+  assert.throws(() => engine.on("Daily mix"), /this Packdeck library cannot verify it installed that copy/);
   assert.deepEqual(commands, [], "no Codex command ran");
   assert.equal(fs.readFileSync(config, "utf8"), before);
   assert.ok(fs.existsSync(path.join(version, "plugin.json")), "the copy installed by hand stays");
@@ -341,13 +341,21 @@ test(
     const context = withEngine(t, undefined, noBirthTime);
     const { homes, commands, engine } = context;
     assert.equal(fs.statSync(homes.codex, { bigint: true }).birthtimeNs, 0n, "the file system reports no creation time");
-    installDailyMix(context);
+    const pack = engine.add(path.join(fixtures, "matt"));
+    engine.createProfile("Daily mix");
+    engine.addToProfile("Daily mix", pack.id, "tdd");
+    const report = engine.on("Daily mix");
+    assert.ok(
+      report.effects.some((effect) => effect.includes("Codex: installed pd-daily-mix@packdeck") && effect.includes("Packdeck does not manage it")),
+      "the switch tells the person Packdeck cannot manage the plugin it installed",
+    );
+    commands.length = 0;
     const version = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
 
     engine.restore();
     assert.deepEqual(commands, [], "restore uninstalled nothing");
     assert.ok(fs.existsSync(path.join(version, "plugin.json")), "the plugin stays installed");
-    assert.throws(() => engine.on("Daily mix"), /already installed outside this Packdeck library/);
+    assert.throws(() => engine.on("Daily mix"), /this Packdeck library cannot verify it installed that copy/);
   },
 );
 
@@ -394,7 +402,7 @@ test("Codex profile switching refuses a same-name install not owned by this Pack
   fs.mkdirSync(cache, { recursive: true });
   fs.copyFileSync(path.join(fixtures, "matt", "plugin.json"), path.join(cache, "plugin.json"));
   engine.createProfile("Daily mix");
-  assert.throws(() => engine.on("Daily mix"), /already installed outside this Packdeck library/);
+  assert.throws(() => engine.on("Daily mix"), /this Packdeck library cannot verify it installed that copy/);
   assert.deepEqual(commands, []);
   assert.equal(fs.readFileSync(config, "utf8"), baseline);
   assert.ok(fs.existsSync(path.join(cache, "plugin.json")));
