@@ -290,11 +290,16 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
     };
     // sh runs only the word after -c (later words are its $0 and arguments).
     if (dialect === "sh") return run(rest[inline + 1] ?? "");
-    // cmd and PowerShell run the rest of the line, and whether a word with spaces reaches them quoted depends on
-    // the program that starts them: cmd /c drops outer quotes and PowerShell joins -Command words as script text.
-    // Both readings are classified, so a runner in either one counts.
     const parts = rest.slice(inline + 1);
-    return either(run(parts.join(" ")), run(parts.map((part) => (/\s/.test(part) ? `"${part}"` : part)).join(" ")));
+    const raw = run(parts.join(" "));
+    // PowerShell documents that the words after -Command are joined with spaces into the script it runs.
+    if (dialect === "pwsh") return raw;
+    // cmd /c reads the rest of its command line, and whether a word with spaces arrives quoted depends on the
+    // program that starts it. A runner both readings agree on is confirmed; one only a single reading finds is
+    // unverified, never confirmed and never clear.
+    const quoted = run(parts.map((part) => (/\s/.test(part) ? `"${part}"` : part)).join(" "));
+    if (raw.runner && quoted.runner) return raw;
+    return { runner: null, unverified: Boolean(raw.runner || quoted.runner) || raw.unverified || quoted.unverified };
   }
   return { runner: null, unverified: OPAQUE_SCRIPT.test(tokens[0]) };
 }
@@ -595,7 +600,7 @@ function checkSkillMd(out: Sink, relative: string, text: string, skill: ScanSkil
   for (const field of ["name", "description"]) {
     const found = front.fields.get(field);
     if (found?.repeated) add(`skill-${field}`, found.line, `The ${field} is given more than once; agents may pick different ones.`);
-    if (found?.malformed) add(`skill-${field}`, found.line, `The ${field} opens a quote it never closes.`);
+    if (found?.malformed) add(`skill-${field}`, found.line, `The ${field} is not a valid quoted value: its quote is not closed, it holds an unknown escape, or a quote inside it is not escaped.`);
   }
   const name = front.fields.get("name");
   if (!name || !name.value) add("skill-name", name?.line ?? 1, "SKILL.md needs a name.");
@@ -629,54 +634,42 @@ interface ParsedConfig {
   lineFor: LineFor;
 }
 
-// The line of each string value in valid JSON text, keyed by its path of keys and array places, in one pass.
-// A later duplicate key replaces an earlier one, as JSON.parse does.
-function stringValueLines(text: string): Map<string, number> {
+// Fields a hook or server finding names a line for.
+const REPORTED_FIELDS = new Set(["command", "url", "serverUrl", "httpUrl"]);
+// The deepest path such a finding can name: the hook walk's depth, its base path and the field itself.
+const LOCATION_DEPTH = HOOK_LIMITS.depth + 4;
+const LOCATION_LIMIT = 10_000;
+
+// The line of each reportable field's string value in valid JSON text, keyed by its path of keys and array
+// places. One loop with a frame per open container, so deep nesting cannot exhaust the call stack and paths are
+// built only for the fields kept; at most LOCATION_LIMIT are kept. A later duplicate key replaces an earlier one,
+// as JSON.parse does.
+function fieldLines(text: string): Map<string, number> {
   const lines = new Map<string, number>();
   const starts = lineStarts(text);
-  let at = 0;
-  const space = () => {
-    while (at < text.length && /\s/.test(text[at])) at++;
-  };
-  const string = (): string => {
-    const begin = at++;
-    while (at < text.length && text[at] !== '"') at += text[at] === "\\" ? 2 : 1;
-    return JSON.parse(text.slice(begin, ++at));
-  };
-  const value = (where: string[]): void => {
-    space();
-    if (text[at] === "{" || text[at] === "[") {
-      const object = text[at++] === "{";
-      space();
-      if (text[at] === (object ? "}" : "]")) {
-        at++;
-        return;
+  const frames: { object: boolean; index: number; key: string; expectKey: boolean }[] = [];
+  for (let at = 0; at < text.length; at++) {
+    const char = text[at];
+    const top = frames[frames.length - 1];
+    if (char === "{" || char === "[") frames.push({ object: char === "{", index: 0, key: "", expectKey: char === "{" });
+    else if (char === "}" || char === "]") frames.pop();
+    else if (char === ",") {
+      if (top) {
+        top.index++;
+        top.expectKey = top.object;
       }
-      for (let index = 0; ; index++) {
-        space();
-        let key = String(index);
-        if (object) {
-          key = string();
-          space();
-          at++;
-        }
-        value([...where, key]);
-        space();
-        if (text[at++] !== ",") return;
-      }
-    }
-    if (text[at] === '"') {
+    } else if (char === '"') {
       const begin = at;
-      string();
-      lines.set(JSON.stringify(where), lineAt(starts, begin));
-      return;
+      for (at++; at < text.length && text[at] !== '"'; at++) if (text[at] === "\\") at++;
+      if (!top) continue;
+      if (top.expectKey) {
+        top.key = JSON.parse(text.slice(begin, at + 1));
+        top.expectKey = false;
+      } else if (top.object && REPORTED_FIELDS.has(top.key) && frames.length <= LOCATION_DEPTH) {
+        const where = JSON.stringify(frames.map((frame) => (frame.object ? frame.key : String(frame.index))));
+        if (lines.has(where) || lines.size < LOCATION_LIMIT) lines.set(where, lineAt(starts, begin));
+      }
     }
-    while (at < text.length && !/[,}\]\s]/.test(text[at])) at++;
-  };
-  try {
-    value([]);
-  } catch {
-    // Nesting deeper than the call stack: the lines found so far are kept and the rest read as unknown.
   }
   return lines;
 }
@@ -692,7 +685,7 @@ function parseConfig(text: string): ParsedConfig | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   let lines: Map<string, number> | null = null;
   const lineFor: LineFor = (where) => {
-    lines ??= stringValueLines(text);
+    lines ??= fieldLines(text);
     return lines.get(JSON.stringify(where)) ?? null;
   };
   return { record: value as Record<string, unknown>, lineFor };
