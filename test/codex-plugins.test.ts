@@ -132,6 +132,30 @@ for (const [way, stop] of [
   assert.deepEqual(commands, [["plugin", "remove", "pd-daily-mix@packdeck"]]);
 });
 
+// An install that was stopped before it put anything in Codex's cache is not Packdeck's either, so a same-named
+// plugin installed afterwards from elsewhere is refused as someone else's and left alone by restore.
+test("a Codex install stopped before it installed anything does not make a later same-named install Packdeck's", (t) => {
+  let stopped = true;
+  const context = withEngine(t, (args) => {
+    if (args[1] !== "add" || !stopped) return undefined;
+    stopped = false;
+    throw new Error("Packdeck stopped");
+  });
+  const { commands, engine } = context;
+  const pack = engine.add(path.join(fixtures, "matt"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", pack.id, "tdd");
+  assert.throws(() => engine.on("Daily mix"), { message: "Packdeck stopped" });
+  engine.off("Daily mix");
+  const version = path.join(context.homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
+  fs.mkdirSync(version, { recursive: true });
+  fs.copyFileSync(path.join(fixtures, "matt", "plugin.json"), path.join(version, "plugin.json"));
+  commands.length = 0;
+  assert.throws(() => engine.on("Daily mix"), /already installed outside this Packdeck library/);
+  engine.restore();
+  assert.deepEqual(commands, [], "restore leaves the other install alone");
+});
+
 // A Codex install that failed and put nothing in Codex's cache is not Packdeck's, so a same-named plugin installed
 // later from elsewhere is left alone.
 test("a Codex install that failed without installing is not left for restore", (t) => {
