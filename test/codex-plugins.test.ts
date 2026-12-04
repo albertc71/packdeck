@@ -182,7 +182,7 @@ function codexCopiesPlugin({ homes }: ReturnType<typeof withEngine>): string {
 
 // An install whose outcome Packdeck did not see may already have put the plugin in Codex's cache, but so may an
 // install by hand from the same marketplace, and the copy cannot tell them apart. Such a plugin is left alone: restore
-// does not uninstall it, and switching the profile on refuses it as installed outside this library. The runner's
+// does not uninstall it, and switching the profile on refuses it as a copy Packdeck cannot verify. The runner's
 // error stands in for an install Packdeck could not confirm stopped, and for Packdeck itself being stopped, as
 // Ctrl+C does; a failed result stands in for an install that failed or timed out. The same holds for an install that
 // follows one of Packdeck's whose plugin was since removed by hand: that earlier install no longer makes it Packdeck's.
@@ -223,7 +223,7 @@ for (const install of ["first", "again"] as const) for (const [way, stop] of [
 
 // Packdeck stopped before its install started. A plugin installed by hand from Packdeck's marketplace before
 // Packdeck runs again is not Packdeck's: the very next restore leaves it alone, and switching the profile on refuses
-// it as someone else's.
+// it as a copy Packdeck cannot verify.
 test("a Codex install stopped before it started does not make a later install by hand Packdeck's", (t) => {
   const context = withEngine(t, (args) => {
     if (args[1] === "add") throw new Error("Packdeck stopped");
@@ -290,7 +290,7 @@ function codexReinstallsByHand(context: ReturnType<typeof withEngine>): string {
 // A plugin Packdeck installed, then removed and installed again by hand from the same marketplace before Packdeck runs
 // again, is a different copy under the same name. It is not Packdeck's: the first restore leaves it installed, with
 // the settings table and marketplace registration Codex needs to find it, while restoring Packdeck's other settings;
-// switching the profile on then refuses it as someone else's.
+// switching the profile on then refuses it as a copy Packdeck cannot verify.
 test("a Codex plugin removed and installed again by hand between Packdeck runs is left alone by the first restore", (t) => {
   const context = withEngine(t);
   const { config, baseline, commands, engine } = context;
@@ -346,8 +346,13 @@ test(
     engine.addToProfile("Daily mix", pack.id, "tdd");
     const report = engine.on("Daily mix");
     assert.ok(
-      report.effects.some((effect) => effect.includes("Codex: installed pd-daily-mix@packdeck") && effect.includes("Packdeck does not manage it")),
-      "the switch tells the person Packdeck cannot manage the plugin it installed",
+      report.effects.some(
+        (effect) =>
+          effect.includes("Codex: installed pd-daily-mix@packdeck") &&
+          effect.includes("Packdeck does not manage it") &&
+          effect.includes(`CODEX_HOME set to ${path.resolve(homes.codex)}`),
+      ),
+      "the switch tells the person Packdeck cannot manage the plugin it installed, naming its Codex home",
     );
     commands.length = 0;
     const version = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
@@ -358,6 +363,24 @@ test(
     assert.throws(() => engine.on("Daily mix"), /this Packdeck library cannot verify it installed that copy/);
   },
 );
+
+// Codex can report an install succeeded while leaving nothing in its cache. Packdeck then names what it saw, not a
+// file system limit, and a later switch, which a missing copy does not block, installs the plugin again.
+test("a Codex install that succeeds without a cached copy is reported as missing, not as untrackable", (t) => {
+  const { homes, commands, engine } = withEngine(t, (args) => (args[1] === "add" ? { code: 0, stdout: "", stderr: "" } : undefined));
+  const pack = engine.add(path.join(fixtures, "matt"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", pack.id, "tdd");
+  const report = engine.on("Daily mix");
+  assert.ok(
+    report.effects.some((effect) => effect.includes(`Packdeck found no copy of it in the Codex home ${path.resolve(homes.codex)}`)),
+    "the switch says Codex left no copy",
+  );
+  assert.ok(!report.effects.some((effect) => effect.includes("this file system")), "no file system limit is claimed");
+  commands.length = 0;
+  engine.on("Daily mix");
+  assert.deepEqual(commands, [["plugin", "add", "pd-daily-mix@packdeck"]]);
+});
 
 function installDailyMix({ engine, commands }: ReturnType<typeof withEngine>): void {
   const pack = engine.add(path.join(fixtures, "matt"));
@@ -402,7 +425,13 @@ test("Codex profile switching refuses a same-name install not owned by this Pack
   fs.mkdirSync(cache, { recursive: true });
   fs.copyFileSync(path.join(fixtures, "matt", "plugin.json"), path.join(cache, "plugin.json"));
   engine.createProfile("Daily mix");
-  assert.throws(() => engine.on("Daily mix"), /this Packdeck library cannot verify it installed that copy/);
+  assert.throws(
+    () => engine.on("Daily mix"),
+    (error: Error) =>
+      error.message.includes("this Packdeck library cannot verify it installed that copy") &&
+      error.message.includes(`codex plugin remove pd-daily-mix@packdeck run with CODEX_HOME set to ${path.resolve(homes.codex)}`),
+    "the refusal names the Codex home its removal advice applies to",
+  );
   assert.deepEqual(commands, []);
   assert.equal(fs.readFileSync(config, "utf8"), baseline);
   assert.ok(fs.existsSync(path.join(cache, "plugin.json")));

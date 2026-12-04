@@ -544,7 +544,7 @@ async function restoreAtOnce(root: string, env: NodeJS.ProcessEnv): Promise<void
 
 // A Packdeck stopped outright while its Codex install runs never sees that install's outcome. The plugin Codex
 // copied cannot be told from one installed by hand from the same marketplace, so the very next restore, run as soon
-// as the install has stopped, leaves it installed, and switching the profile on refuses it as someone else's.
+// as the install has stopped, leaves it installed, and switching the profile on refuses it as a copy Packdeck cannot verify.
 test("the first restore after a Packdeck stopped during its Codex install leaves that plugin installed", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-install-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
