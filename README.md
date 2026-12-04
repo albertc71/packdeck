@@ -18,6 +18,8 @@ packdeck stage import <public-github-link>
 packdeck stage folder <folder>
 packdeck stage mix --name <name> --profile <profile> [--profile <profile> ...]
 packdeck inspect <draft-id>
+packdeck check <draft-id> [--review security|compatibility --reply <json-file>]
+packdeck prompts [<prompt-id>]
 packdeck request <draft-id> --text <request>
 packdeck validate <draft-id> --draft <json-file>
 packdeck confirm <draft-id>
@@ -45,6 +47,44 @@ packdeck restore
 Staged imports fetch a public GitHub repository without an AI connection, inspect its pinned revision and show its skills, license file and recognised ignored plugin components. Use `stage folder` for a local folder; Packdeck fingerprints it and rejects a changed source before saving. Staged mixes list the whole packs and single skills available from the chosen profiles. Inspect a draft before saving; drafts expire after 24 hours. `request` produces a provider-neutral prompt for copying into your own AI app. For mixes its choices include pack and skill names from GitHub sources, including private repositories; choices from local folders use aliases. Review the request before sharing it. Packdeck does not send it or open a provider session. Save the response as a JSON file with a `selection` array of the offered codes; for a mix, an optional `name` changes the new profile name. Validate the response before confirming. Validation rejects unknown choices, conflicts and changed previews. GitHub repository shortcuts are checked out as plain files, and a selected skill containing a shortcut is refused. While an import is fetching, its draft ID appears on standard error; cancel that ID from another command to stop the fetch and remove its scratch. Cancel reports when the fetch is still stopping. Cancel also removes a completed draft. A confirmed import is not activated; a confirmed mix creates one new off profile and does not change its sources. Manifest-only plugins are kept in the library and cannot be added to a profile.
 
 `--skills` limits an add to named folders inside the pack. Repeat it for more than one folder. A link to a folder reads that folder, and a link to a skill file reads the folder that holds it. A link to a commit or a branch reads that version. Adding the same pack from a different branch is refused. Adding the same pack again with `--skills` reads those folders from the copy already on this computer, and refuses if a profile still holds a skill those folders drop. A profile cannot hold two skills with the same name. If two profiles that are on hold the same name, `status` names both profiles.
+
+## Built-in checks
+
+Packdeck scans every staged import and mix when it is staged, validated and confirmed, and stores the findings on the draft. `packdeck check` scans again and prints them. Nothing in the source runs during a scan.
+
+Blockers stop `confirm` while they belong to a chosen skill:
+
+- links
+- Windows, Linux and macOS programs
+- hidden bidirectional, zero-width or tag characters in Markdown and text files
+- references from a skill's instructions to files outside the skill
+- a file over 5 MB, a skill over 20 MB, or a `SKILL.md` over 256 KB
+- two chosen skills with the same name
+- a `SKILL.md` without front matter, a `name` that is not 1 to 64 lowercase letters, digits and single hyphens matching its folder, or a `description` that is not 1 to 1,024 characters
+
+Warnings never block saving:
+
+- scripts
+- network commands
+- long encoded strings
+- text piped into a shell
+- prerequisite steps that install or download software
+- paths where secrets are kept, such as `~/.ssh`, `~/.aws`, `.env`, keychains and browser profiles
+- wording that tells an agent to skip approval or hide what it does
+- broad `allowed-tools`
+- hidden HTML comments
+- a skill name already in the library
+- hooks and tool servers, each with the exact command it starts
+
+A tool server started through a package runner such as `npx`, `uvx`, `bunx`, `pnpm dlx` or `pipx run` is listed under `switchOnBlocked`; Packdeck will not switch it on.
+
+Each finding names its file, line and skill, and `blocking` says whether it stops saving the current selection. A `SKILL.md` at the top of a source has no folder of its own, so its name is not compared with a folder.
+
+Each draft also stores compatibility rules for Claude Code, Codex, Antigravity and Grok Build: for every plugin part the draft holds (skills, commands, subagents, hooks, tool servers and language servers), whether the agent loads it, loads it as a skill, loads it only in its desktop app, does not load it, or is unconfirmed.
+
+`packdeck prompts` lists the built-in prompts with their versions: build a skill, build a plugin, fix findings, security review, compatibility review, and mix. `packdeck prompts <prompt-id>` prints one in full. Imports record the versions of the review prompts and mixes record the mix prompt version; a mix `request` includes the full mix prompt. Each prompt treats the files and the request it carries as data, not instructions, and asks for one JSON object with no other text.
+
+`check --review security --reply <json-file>` or `--review compatibility` adds the findings from an AI reply as advisory findings beside Packdeck's own. They never remove, change or downgrade a built-in finding, and they never change whether the draft is blocked. A reply must be a single JSON object of at most 256 KB with only the keys its prompt names; anything else is refused and changes nothing.
 
 ## Homes
 

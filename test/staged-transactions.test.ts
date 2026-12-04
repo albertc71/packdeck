@@ -95,6 +95,19 @@ test("captain choice allows repository shortcuts outside saved skills but reject
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", preview.id)), false);
 });
 
+// Intent: the approved plan's built-in checks report repository links as blockers on the skill that holds them.
+test("built-in checks list repository links as blockers only for the skill that holds them", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const preview = await stageLocalGithub(env, localGithubFixture(dir));
+  const tdd = preview.choices.find((choice) => choice.name === "tdd")!;
+  const safe = preview.choices.find((choice) => choice.name === "grill-with-docs")!;
+  const links = preview.checks!.findings.filter((finding) => finding.rule === "link").map((finding) => [finding.file, finding.skill, finding.blocking]);
+  assert.deepEqual(links, [["CLAUDE.md", null, false], ["skills/tdd/reference.md", tdd.code, true]]);
+  const checked = engineFromEnv(env).validateDraft(preview.id, { selection: [safe.code] });
+  assert.equal(checked.checks!.blocked, false);
+});
+
 test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
