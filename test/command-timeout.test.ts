@@ -207,7 +207,7 @@ test("command records Packdeck cannot read or confirm stop it, and other files b
   assert.throws(() => removeCommandRecord(linked), /not an agent command record Packdeck wrote/);
   assert.ok(fs.lstatSync(linked).isSymbolicLink(), "the link stayed");
   assert.deepEqual(fs.readdirSync(copy).sort(), [name, "origin"].sort(), "the folder it leads to stayed as it was");
-  fs.rmSync(linked);
+  fs.unlinkSync(linked);
 
   // A record that names a command, but whose origin is gone, changed or a link, may be Packdeck's with its command
   // still running, as the watcher leaves it.
@@ -239,6 +239,15 @@ test("command records Packdeck cannot read or confirm stop it, and other files b
     fs.writeFileSync(path.join(elsewhere, name), stopped);
     fs.writeFileSync(path.join(elsewhere, "started"), String(Number(session) + 1));
     refused(elsewhere, "a record whose command started in another Windows session", /may still be running/);
+    // The launcher lets the command run only after its job exists, so a record that shows it started but no longer
+    // names its job cannot show the command stopped.
+    const jobless = record();
+    fs.writeFileSync(path.join(jobless, "started"), session);
+    assert.throws(later, /may still be running/);
+    assert.equal(claude(), before, "a record that shows its command started but names no job: settings stayed as they were");
+    const kept = fs.existsSync(jobless) ? jobless : `${jobless}-claimed`;
+    assert.equal(fs.readFileSync(path.join(kept, "started"), "utf8"), session, "the record stayed");
+    fs.rmSync(kept, { recursive: true });
   }
 
   // A command that started and stopped; its record is all that is left.
