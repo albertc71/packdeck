@@ -4,7 +4,7 @@ export interface FrontMatterField {
   list: string[] | null;
   // False for lists, mappings, numbers, true/false and null: YAML values that are not a string.
   text: boolean;
-  // A quoted value with no closing quote.
+  // A quoted value that is not one valid, closed YAML quoted scalar.
   malformed: boolean;
   // The key appears more than once; YAML readers disagree on which value wins.
   repeated: boolean;
@@ -17,7 +17,8 @@ export interface FrontMatter {
   malformed: number[];
 }
 
-// Discovery and the checks read at most this much of a SKILL.md, the Agent Skills size the checks enforce.
+// Skill discovery and front matter parsing read at most this much of a SKILL.md. The scanner reads each file
+// whole within its own per-file limit and blocks a SKILL.md larger than this.
 export const SKILL_MD_BYTES = 256 * 1024;
 
 const NOT_A_STRING = /^(?:true|false|null|~|[-+]?(?:\d[\d_]*(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?|0x[0-9a-f]+|0o[0-7]+|[-+]?\.inf|\.nan)$/i;
@@ -41,26 +42,67 @@ function withoutComment(raw: string): string {
   return (comment ? raw.slice(0, comment.index) : raw).trimEnd();
 }
 
-function unquote(value: string): string {
-  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-    try { return JSON.parse(value); } catch { return value.slice(1, -1); }
+// YAML 1.2 double-quoted escapes; these differ from JSON's (\x, \U, \e, \N, \_, \L, \P, \0, \a, \v, escaped space and tab).
+const ESCAPES: Record<string, string> = {
+  "0": String.fromCharCode(0),
+  a: String.fromCharCode(7),
+  b: "\b",
+  t: "\t",
+  "\t": "\t",
+  n: "\n",
+  v: "\v",
+  f: "\f",
+  r: "\r",
+  e: String.fromCharCode(0x1b),
+  " ": " ",
+  '"': '"',
+  "/": "/",
+  "\\": "\\",
+  N: String.fromCharCode(0x85),
+  _: String.fromCharCode(0xa0),
+  L: String.fromCharCode(0x2028),
+  P: String.fromCharCode(0x2029),
+};
+const HEX_DIGITS: Record<string, number> = { x: 2, u: 4, U: 8 };
+
+// Checks and decodes a whole YAML quoted scalar in one pass, so what is accepted is exactly what is decoded.
+// Null when it is not one closed scalar: an unknown escape, a bare quote inside, or text after the closing quote.
+function quotedScalar(text: string): string | null {
+  const quote = text[0];
+  if (quote !== '"' && quote !== "'") return null;
+  let value = "";
+  for (let at = 1; at < text.length; at++) {
+    const char = text[at];
+    if (char === quote) {
+      if (quote === "'" && text[at + 1] === "'") {
+        value += "'";
+        at++;
+        continue;
+      }
+      return at === text.length - 1 ? value : null;
+    }
+    if (quote === '"' && char === "\\") {
+      const code = text[++at] ?? "";
+      const digits = HEX_DIGITS[code];
+      if (digits) {
+        const hex = text.slice(at + 1, at + 1 + digits);
+        if (hex.length !== digits || !/^[0-9a-fA-F]+$/.test(hex) || parseInt(hex, 16) > 0x10ffff) return null;
+        value += String.fromCodePoint(parseInt(hex, 16));
+        at += digits;
+      } else if (Object.hasOwn(ESCAPES, code)) value += ESCAPES[code];
+      else return null;
+      continue;
+    }
+    value += char;
   }
-  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replaceAll("''", "'");
-  return value;
+  return null;
+}
+
+function unquote(value: string): string {
+  return /^["']/.test(value) ? quotedScalar(value) ?? value : value;
 }
 
 type Decoded = Pick<FrontMatterField, "value" | "list" | "text"> & { malformed?: boolean };
-
-function closedQuote(value: string): boolean {
-  if (value.length < 2 || value[value.length - 1] !== value[0]) return false;
-  if (value[0] === "'") return true;
-  try {
-    JSON.parse(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function decode(raw: string, continuation: string[]): Decoded {
   const block = /^([|>])[+-]?\d*\s*(?:#.*)?$/.exec(raw);
@@ -83,7 +125,10 @@ function decode(raw: string, continuation: string[]): Decoded {
   }
   if (value.startsWith("{")) return { value: "", list: null, text: false };
   const joined = [value, ...rest.map((line) => withoutComment(line.trim()))].filter(Boolean).join(" ").trim();
-  if (/^["']/.test(joined)) return { value: unquote(joined), list: null, text: true, malformed: !closedQuote(joined) };
+  if (/^["']/.test(joined)) {
+    const decoded = quotedScalar(joined);
+    return { value: decoded ?? joined, list: null, text: true, malformed: decoded === null };
+  }
   return { value: joined, list: null, text: !NOT_A_STRING.test(joined) };
 }
 

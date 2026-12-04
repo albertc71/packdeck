@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { libraryRoot, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { assertUniqueNames, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
@@ -40,7 +40,7 @@ function runChecks(home: string, draft: MixDraft): CheckReport {
     keys.set(directory, { key, name: skill.name });
     const filesRoot = packFilesRoot(home, skill.packId);
     const folderName = directory === path.resolve(filesRoot) ? null : path.basename(directory);
-    scanTree(skill.directory, [{ key, folder: "", folderName }], { out, prefix: `${key}/`, within: filesRoot });
+    scanTree(skill.directory, [{ key, folder: "", folderName }], { out, prefix: `${key}/`, within: libraryRoot(home) });
     return key;
   };
   for (const choice of draft.choices) {
@@ -82,7 +82,7 @@ function revision(home: string, choices: MixDraft["choices"]): string {
       if (!fs.existsSync(skill.directory)) throw new PackdeckError("a source skill is missing");
       // The same contained inventory the checks scan: a linked skill or file is fingerprinted by its place only,
       // and a file over the read limit by its size and time, so nothing outside the library is read.
-      const inventory = containedInventory(skill.directory, packFilesRoot(home, skill.packId));
+      const inventory = containedInventory(skill.directory, libraryRoot(home));
       if (inventory === null) {
         hash.update(`link\0${skill.directory}\0`);
         continue;

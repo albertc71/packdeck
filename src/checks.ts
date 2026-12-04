@@ -256,12 +256,15 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
     let at = 0;
     while (at < rest.length) {
       const token = rest[at];
+      // -S splits its value into the command, whether the value is the next word or attached (-Svalue, --split-string=value).
+      const split = /^(?:-S|--split-string=)([\s\S]+)$/.exec(token);
       if (token === "-S" || token === "--split-string") return classifyLaunch([...words(rest[at + 1] ?? ""), ...rest.slice(at + 2)], depth + 1);
+      if (split) return classifyLaunch([...words(split[1]), ...rest.slice(at + 1)], depth + 1);
       if (token === "--") {
         at++;
         break;
       }
-      if (/^[A-Za-z_]\w*=/.test(token) || (token.startsWith("-") && token.includes("=")) || ["-i", "--ignore-environment", "-0", "--null", "-v", "--debug"].includes(token)) at++;
+      if (/^[A-Za-z_]\w*=/.test(token) || /^(?:-[uC].|--(?:unset|chdir)=)/.test(token) || ["-i", "--ignore-environment", "-0", "--null", "-v", "--debug"].includes(token)) at++;
       else if (takesValue.has(token)) at += 2;
       else if (token.startsWith("-")) return { runner: null, unverified: true };
       else break;
@@ -274,17 +277,24 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
     const flag = dialect === "cmd" ? /^\/[ck]$/i : dialect === "pwsh" ? /^-(?:c|command)$/i : /^-[a-z]*c[a-z]*$/i;
     const inline = rest.findIndex((token) => flag.test(token));
     if (inline < 0) return { runner: null, unverified: true };
-    // sh runs only the word after -c (later words are its $0 and arguments); cmd and PowerShell run the rest of the line.
-    const script = dialect === "sh" ? rest[inline + 1] ?? "" : rest.slice(inline + 1).map((part) => (/\s/.test(part) ? `"${part}"` : part)).join(" ");
-    const commands = shellCommands(script.replaceAll("${CLAUDE_PLUGIN_ROOT}", "plugin-root"), dialect);
-    if (!commands || commands.length === 0) return { runner: null, unverified: true };
-    let unverified = false;
-    for (const command of commands) {
-      const found = classifyLaunch(command, depth + 1);
-      if (found.runner) return found;
-      unverified ||= found.unverified;
-    }
-    return { runner: null, unverified };
+    const run = (script: string): Launch => {
+      const commands = shellCommands(script.replaceAll("${CLAUDE_PLUGIN_ROOT}", "plugin-root"), dialect);
+      if (!commands || commands.length === 0) return { runner: null, unverified: true };
+      let unverified = false;
+      for (const command of commands) {
+        const found = classifyLaunch(command, depth + 1);
+        if (found.runner) return found;
+        unverified ||= found.unverified;
+      }
+      return { runner: null, unverified };
+    };
+    // sh runs only the word after -c (later words are its $0 and arguments).
+    if (dialect === "sh") return run(rest[inline + 1] ?? "");
+    // cmd and PowerShell run the rest of the line, and whether a word with spaces reaches them quoted depends on
+    // the program that starts them: cmd /c drops outer quotes and PowerShell joins -Command words as script text.
+    // Both readings are classified, so a runner in either one counts.
+    const parts = rest.slice(inline + 1);
+    return either(run(parts.join(" ")), run(parts.map((part) => (/\s/.test(part) ? `"${part}"` : part)).join(" ")));
   }
   return { runner: null, unverified: OPAQUE_SCRIPT.test(tokens[0]) };
 }
@@ -489,11 +499,13 @@ function fencedLines(lines: string[]): Set<number> {
   const inside = new Set<number>();
   let fence: string | null = null;
   lines.forEach((line, index) => {
-    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    const found = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line);
+    const marker = found?.[1];
     if (fence) {
       inside.add(index);
-      if (marker && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) fence = null;
-    } else if (marker) {
+      if (marker && marker[0] === fence[0] && marker.length >= fence.length && !found![2].trim()) fence = null;
+    } else if (marker && !(marker[0] === "`" && found![2].includes("`"))) {
+      // CommonMark: a backtick fence's info string cannot hold a backtick; such a line is ordinary text.
       fence = marker;
       inside.add(index);
     }
@@ -610,12 +622,66 @@ const HOOK_LIMITS = { depth: 12, nodes: 5000 };
 
 type ConfigKind = "hooks" | "mcpServers" | "lspServers" | "any";
 
+type LineFor = (at: string[]) => number | null;
+
 interface ParsedConfig {
   record: Record<string, unknown>;
-  lineFor: (needle: string) => number | null;
+  lineFor: LineFor;
 }
 
-// Parses a config once and indexes the line of each string's first appearance in one pass over its text.
+// The line of each string value in valid JSON text, keyed by its path of keys and array places, in one pass.
+// A later duplicate key replaces an earlier one, as JSON.parse does.
+function stringValueLines(text: string): Map<string, number> {
+  const lines = new Map<string, number>();
+  const starts = lineStarts(text);
+  let at = 0;
+  const space = () => {
+    while (at < text.length && /\s/.test(text[at])) at++;
+  };
+  const string = (): string => {
+    const begin = at++;
+    while (at < text.length && text[at] !== '"') at += text[at] === "\\" ? 2 : 1;
+    return JSON.parse(text.slice(begin, ++at));
+  };
+  const value = (where: string[]): void => {
+    space();
+    if (text[at] === "{" || text[at] === "[") {
+      const object = text[at++] === "{";
+      space();
+      if (text[at] === (object ? "}" : "]")) {
+        at++;
+        return;
+      }
+      for (let index = 0; ; index++) {
+        space();
+        let key = String(index);
+        if (object) {
+          key = string();
+          space();
+          at++;
+        }
+        value([...where, key]);
+        space();
+        if (text[at++] !== ",") return;
+      }
+    }
+    if (text[at] === '"') {
+      const begin = at;
+      string();
+      lines.set(JSON.stringify(where), lineAt(starts, begin));
+      return;
+    }
+    while (at < text.length && !/[,}\]\s]/.test(text[at])) at++;
+  };
+  try {
+    value([]);
+  } catch {
+    // Nesting deeper than the call stack: the lines found so far are kept and the rest read as unknown.
+  }
+  return lines;
+}
+
+// Parses a config once; the line index is built on first use.
 function parseConfig(text: string): ParsedConfig | null {
   let value: unknown;
   try {
@@ -625,21 +691,9 @@ function parseConfig(text: string): ParsedConfig | null {
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   let lines: Map<string, number> | null = null;
-  const lineFor = (needle: string) => {
-    if (!lines) {
-      lines = new Map();
-      const starts = lineStarts(text);
-      for (const literal of text.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
-        let decoded: string;
-        try {
-          decoded = JSON.parse(literal[0]);
-        } catch {
-          continue;
-        }
-        if (!lines.has(decoded)) lines.set(decoded, lineAt(starts, literal.index!));
-      }
-    }
-    return lines.get(needle) ?? null;
+  const lineFor: LineFor = (where) => {
+    lines ??= stringValueLines(text);
+    return lines.get(JSON.stringify(where)) ?? null;
   };
   return { record: value as Record<string, unknown>, lineFor };
 }
@@ -664,13 +718,15 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     const folder = path.posix.dirname(relative);
     const pluginRoot = path.posix.basename(folder).startsWith(".") ? path.posix.dirname(folder) : folder;
     const follow = (declared: unknown, as: Exclude<ConfigKind, "any">) => {
-      for (const item of Array.isArray(declared) ? declared : [declared]) {
+      const items = Array.isArray(declared) ? declared : [declared];
+      items.forEach((item, index) => {
+        const where = Array.isArray(declared) ? [as, String(index)] : [as];
         if (typeof item === "string" && item.trim()) visit(resolve(pluginRoot, item), as);
         else if (item && typeof item === "object") {
-          if (as === "hooks") hooksIn(item, relative, lineFor);
-          else serversIn(item as Record<string, unknown>, relative, as, lineFor);
+          if (as === "hooks") hooksIn(item, relative, lineFor, where);
+          else serversIn(item as Record<string, unknown>, relative, as, lineFor, where);
         }
-      }
+      });
     };
     if (role === "manifest") {
       for (const part of ["commands", "agents"] as const) {
@@ -685,43 +741,48 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
       for (const [file, as] of CONVENTIONAL) visit(resolve(pluginRoot, file), as);
       return;
     }
-    if (role === "hooks") hooksIn(record.hooks ?? record, relative, lineFor);
-    else serversIn((record[role] ?? (role === "mcpServers" ? record.servers : undefined) ?? record) as Record<string, unknown>, relative, role, lineFor);
+    if (role === "hooks") hooksIn(record.hooks ?? record, relative, lineFor, record.hooks ? ["hooks"] : []);
+    else {
+      const key = record[role] ? role : role === "mcpServers" && record.servers ? "servers" : null;
+      serversIn((key ? record[key] : record) as Record<string, unknown>, relative, role, lineFor, key ? [key] : []);
+    }
   };
-  const hooksIn = (value: unknown, relative: string, lineFor: (needle: string) => number | null) => {
+  const hooksIn = (value: unknown, relative: string, lineFor: LineFor, base: string[]) => {
     let nodes = 0;
     let stopped = false;
-    const walkHooks = (node: unknown, trail: string[], depth: number) => {
+    // A branch past the depth limit is skipped on its own; only the node budget stops the whole walk.
+    const walkHooks = (node: unknown, trail: string[], depth: number, where: string[]) => {
       if (stopped) return;
-      if (depth > HOOK_LIMITS.depth || ++nodes > HOOK_LIMITS.nodes) {
+      if (++nodes > HOOK_LIMITS.nodes) {
         out.truncated++;
         stopped = true;
         return;
       }
+      if (depth > HOOK_LIMITS.depth) {
+        out.truncated++;
+        return;
+      }
       if (Array.isArray(node)) {
-        for (const item of node) {
-          if (stopped) return;
-          walkHooks(item, trail, depth + 1);
-        }
+        for (let index = 0; index < node.length && !stopped; index++) walkHooks(node[index], trail, depth + 1, [...where, String(index)]);
       } else if (node && typeof node === "object") {
         const record = node as Record<string, unknown>;
         const label = [trail[0], typeof record.matcher === "string" && record.matcher ? `matching ${record.matcher}` : ""].filter(Boolean).join(" ");
         if (typeof record.command === "string" && record.command.trim()) {
           out.parts.add("hooks");
-          sink.add({ rule: "hook", severity: "warning", file: relative, line: lineFor(record.command), message: `A hook${label ? ` on ${label}` : ""} runs this command on its own: ${record.command}`, skill: skillOf(relative), command: record.command });
+          sink.add({ rule: "hook", severity: "warning", file: relative, line: lineFor([...where, "command"]), message: `A hook${label ? ` on ${label}` : ""} runs this command on its own: ${record.command}`, skill: skillOf(relative), command: record.command });
         } else if (typeof record.url === "string" && record.url.trim()) {
           out.parts.add("hooks");
-          sink.add({ rule: "hook", severity: "warning", file: relative, line: lineFor(record.url), message: `A hook${label ? ` on ${label}` : ""} sends data to ${record.url}`, skill: skillOf(relative), command: record.url });
+          sink.add({ rule: "hook", severity: "warning", file: relative, line: lineFor([...where, "url"]), message: `A hook${label ? ` on ${label}` : ""} sends data to ${record.url}`, skill: skillOf(relative), command: record.url });
         }
         for (const key in record) {
           if (stopped) return;
-          if (key !== "command" && key !== "url" && Object.hasOwn(record, key)) walkHooks(record[key], trail.length === 0 ? [key] : trail, depth + 1);
+          if (key !== "command" && key !== "url" && Object.hasOwn(record, key)) walkHooks(record[key], trail.length === 0 ? [key] : trail, depth + 1, [...where, key]);
         }
       }
     };
-    walkHooks(value, [], 0);
+    walkHooks(value, [], 0, base);
   };
-  const serversIn = (value: Record<string, unknown>, relative: string, kind: "mcpServers" | "lspServers", lineFor: (needle: string) => number | null) => {
+  const serversIn = (value: Record<string, unknown>, relative: string, kind: "mcpServers" | "lspServers", lineFor: LineFor, base: string[]) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     const what = kind === "mcpServers" ? "tool server" : "language server";
     for (const [name, server] of Object.entries(value)) {
@@ -741,7 +802,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
           rule: "tool-server",
           severity: "warning",
           file: relative,
-          line: lineFor(record.command),
+          line: lineFor([...base, name, "command"]),
           message: launch.runner
             ? `The ${what} ${name} starts through the package runner ${launch.runner}, which downloads code each time; Packdeck will not switch it on: ${command}`
             : launch.unverified
@@ -754,9 +815,10 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
           ...(launch.unverified ? { unverified: true } : {}),
         });
       } else if (typeof record.url === "string" || typeof record.serverUrl === "string" || typeof record.httpUrl === "string") {
-        const url = String(record.url ?? record.serverUrl ?? record.httpUrl);
+        const field = ["url", "serverUrl", "httpUrl"].find((key) => record[key] !== undefined && record[key] !== null)!;
+        const url = String(record[field]);
         out.parts.add(kind);
-        sink.add({ rule: "tool-server", severity: "warning", file: relative, line: lineFor(url), message: `The ${what} ${name} connects to ${url}`, skill: skillOf(relative), command: url, server: name });
+        sink.add({ rule: "tool-server", severity: "warning", file: relative, line: lineFor([...base, name, field]), message: `The ${what} ${name} connects to ${url}`, skill: skillOf(relative), command: url, server: name });
       }
     }
   };
