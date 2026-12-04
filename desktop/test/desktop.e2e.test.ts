@@ -91,7 +91,9 @@ function loginShell(root: string): NodeJS.ProcessEnv {
     fs.writeFileSync(path.join(tools, agent), `#!/bin/sh\necho "${agent} $*" >> '${root}/agents.log'\n`, { mode: 0o755 });
   }
   const shell = path.join(root, "login-shell");
-  fs.writeFileSync(shell, `#!/bin/sh\necho "Welcome back"\nPATH='${tools}':"$PATH" exec /bin/sh -c "$2"\n`, { mode: 0o755 });
+  // While the stalled-shell marker exists, startup never finishes and ignores SIGTERM.
+  const stall = `if [ -e '${root}/stall-shell' ]; then echo $$ > '${root}/shell.pid'; trap '' TERM; exec sleep 600; fi`;
+  fs.writeFileSync(shell, `#!/bin/sh\n${stall}\necho "Welcome back"\nPATH='${tools}':"$PATH" exec /bin/sh -c "$2"\n`, { mode: 0o755 });
   return { SHELL: shell };
 }
 
@@ -126,6 +128,11 @@ async function launch(t: import("node:test").TestContext, root: string, env: Nod
       else process.kill(-child.pid!);
     }
     await exited;
+    // A stuck git or stalled login shell ignores SIGTERM; stop it even when the test failed before the app could.
+    for (const file of ["git.pid", "shell.pid"]) {
+      const pidFile = path.join(root, file);
+      if (fs.existsSync(pidFile)) try { process.kill(Number(fs.readFileSync(pidFile, "utf8")), "SIGKILL"); } catch { /* already gone */ }
+    }
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
   });
   const endpoint = `http://127.0.0.1:${port}`;
@@ -349,15 +356,19 @@ function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
+// The Electron main process, read from the debugger, since a packaged AppImage runs it as a child.
+async function mainPid(app: App): Promise<number> {
+  const cdp = await app.page.context().browser()!.newBrowserCDPSession();
+  const { processInfo } = (await cdp.send("SystemInfo.getProcessInfo")) as { processInfo: Array<{ type: string; id: number }> };
+  return processInfo.find((info) => info.type === "browser")!.id;
+}
+
 // Starts a GitHub-backed add with git in the given mode, then asks the app to quit while git runs.
 // SIGTERM asks Electron to quit the same way the app menu's Quit does, so it runs the before-quit wait.
-// The test signals the Electron main process itself, read from the debugger, since a packaged AppImage runs it as a child.
 async function quitDuringGit(t: import("node:test").TestContext, mode: "slow" | "hang", env: NodeJS.ProcessEnv = {}): Promise<string> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
   const app = await launch(t, root, { ...scratch(root), ...env });
-  const cdp = await app.page.context().browser()!.newBrowserCDPSession();
-  const { processInfo } = (await cdp.send("SystemInfo.getProcessInfo")) as { processInfo: Array<{ type: string; id: number }> };
-  const main = processInfo.find((info) => info.type === "browser")!.id;
+  const main = await mainPid(app);
   fs.writeFileSync(path.join(root, mode), "");
   const added = app.page.evaluate(() => (window as any).packdeckRequest("packdeck.add", { source: "https://github.com/example/ponytail", folders: [] })).catch(() => undefined);
   await until("the engine to start git", Date.now() + 20_000, () => fs.existsSync(path.join(root, "git.log")) || app.process.exitCode !== null);
@@ -387,6 +398,22 @@ test("quitting during a stuck git command ends at the command's time limit", { s
   assert.equal(savedPonytail(root), false, "the failed add saved nothing");
 });
 
+// Requests wait for the login-shell PATH lookup, so a shell whose startup stalls must not hold the panel or the quit.
+test("a stalled login shell gives way at its deadline and the app still quits", { skip: windows && "the login shell is for macOS and Linux", timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const env = scratch(root);
+  fs.writeFileSync(path.join(root, "stall-shell"), "");
+  const app = await launch(t, root, env);
+  await addPack(app.page, path.join(root, "matt"));
+  assert.equal(await app.page.locator("#messages .error").count(), 0, await app.page.locator("#messages").innerText());
+  assert.match(await app.page.locator("#content").innerText(), /[›⌄] matt\n/);
+  const shell = Number(fs.readFileSync(path.join(root, "shell.pid"), "utf8"));
+  assert.equal(alive(shell), false, "the stalled shell was stopped at the deadline");
+  const main = await mainPid(app);
+  process.kill(main, "SIGTERM");
+  await until("the app to quit", Date.now() + 30_000, () => !alive(main));
+});
+
 // A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
 test("with a short inherited PATH the app finds git and agent commands through the login shell", { skip: windows && "the login shell is for macOS and Linux", timeout: 120_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
@@ -411,6 +438,12 @@ test("with a short inherited PATH the app finds git and agent commands through t
   assert.match(agents, /^claude plugin marketplace add /m);
   assert.match(agents, /^codex plugin add pd-daily@packdeck$/m);
   assert.match(agents, /^agy plugin install /m);
+});
+
+test("a refused command time limit shows its reason in the panel", { timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const { page } = await launch(t, root, { ...scratch(root), PACKDECK_COMMAND_TIMEOUT_MS: "5m" });
+  assert.equal(await errorText(page), "PACKDECK_COMMAND_TIMEOUT_MS must be a whole number of milliseconds above zero");
 });
 
 // The packaging config's fuses must be what the packaged app carries.
