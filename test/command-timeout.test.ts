@@ -210,25 +210,54 @@ test("command records Packdeck cannot read or confirm stop it, and other files b
   const lookalike = fs.mkdtempSync(path.join(records, "command-"));
   fs.writeFileSync(path.join(lookalike, "result"), "keep");
 
+  // The launcher writes its Windows session in "started"; a job started in another session cannot be looked up here.
+  const session = windows ? execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "[Diagnostics.Process]::GetCurrentProcess().SessionId"], { encoding: "utf8" }).trim() : "";
+  if (windows) {
+    const elsewhere = record();
+    fs.writeFileSync(path.join(elsewhere, name), stopped);
+    fs.writeFileSync(path.join(elsewhere, "started"), String(Number(session) + 1));
+    refused(elsewhere, "a record whose command started in another Windows session", /may still be running/);
+  }
+
   // Install marks a command would hold, in plugins Packdeck offers.
+  const offered = path.join(homes.packdeck, "generated", "marketplace", "plugins");
   const mark = (slug: string) => {
-    const file = path.join(homes.packdeck, "generated", "marketplace", "plugins", slug, "packdeck-install");
+    const file = path.join(offered, slug, "packdeck-install");
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, slug);
     return file;
   };
+  const startedRecord = (held: string) => {
+    const started = newCommandRecord(homes.packdeck, held);
+    fs.writeFileSync(path.join(started, name), stopped);
+    if (windows) fs.writeFileSync(path.join(started, "started"), session);
+    return started;
+  };
+
+  // A plugin folder that leads elsewhere: the mark it shows is not one Packdeck offers.
+  const outsideMark = path.join(root, "elsewhere", "packdeck-install");
+  fs.mkdirSync(path.dirname(outsideMark), { recursive: true });
+  fs.writeFileSync(outsideMark, "keep");
+  fs.mkdirSync(offered, { recursive: true });
+  fs.symlinkSync(path.dirname(outsideMark), path.join(offered, "pd-linked"), "junction");
+  refused(startedRecord(path.join(offered, "pd-linked", "packdeck-install")), "a record naming a mark reached through a link", /does not hold/);
+  assert.equal(fs.readFileSync(outsideMark, "utf8"), "keep", "the file the link leads to stayed");
   // Packdeck stopped before this command started: no group or job in its record. It never starts, so its mark stays.
   const unstartedMark = mark("pd-unstarted");
   newCommandRecord(homes.packdeck, unstartedMark);
   // This command started and stopped, so the mark it held goes with its record.
   const finishedMark = mark("pd-finished");
-  const finished = newCommandRecord(homes.packdeck, finishedMark);
-  fs.writeFileSync(path.join(finished, name), stopped);
-  if (windows) fs.writeFileSync(path.join(finished, "started"), "");
-  later();
+  startedRecord(finishedMark);
+  // This command started and stopped, and a later install now offers its own mark in the same place.
+  const replacedMark = mark("pd-replaced");
+  startedRecord(replacedMark);
+  fs.writeFileSync(replacedMark, "a later install's mark");
+  // A Packdeck home given as a relative path, as PACKDECK_HOME may be, holds the same records.
+  openEngine({ home: path.relative(process.cwd(), homes.packdeck), homes, allowRoots: [root], registerWithCli: false }).restore();
   assert.notEqual(claude(), before, "with only a stopped command's record left, the restore went ahead");
   assert.ok(fs.existsSync(unstartedMark), "the mark of a command that never started stays");
   assert.equal(fs.existsSync(finishedMark), false, "the mark of a command that stopped went");
+  assert.equal(fs.readFileSync(replacedMark, "utf8"), "a later install's mark", "a later install's mark stays");
   assert.deepEqual(fs.readdirSync(records).sort(), ["command-list.txt", path.basename(lookalike), "notes"].sort());
   assert.equal(fs.readFileSync(path.join(lookalike, "result"), "utf8"), "keep");
   assert.equal(fs.readFileSync(path.join(records, "notes", "todo.txt"), "utf8"), "keep");
@@ -252,7 +281,11 @@ test("a Windows record whose job exists before its command starts keeps settings
   const holder = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", create], { env: { ...process.env, PACKDECK_TEST_JOB: job }, stdio: ["pipe", "pipe", "ignore"] });
   const ended = once(holder, "exit");
   t.after(() => holder.kill());
-  await once(holder.stdout!, "data");
+  await Promise.race([
+    once(holder.stdout!, "data"),
+    ended.then(() => assert.fail("the holder ended before it created the job")),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("the holder did not create the job within 30 seconds")), 30_000).unref()),
+  ]);
   const record = newCommandRecord(homes.packdeck);
   fs.writeFileSync(path.join(record, "job"), job);
   const later = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
@@ -264,6 +297,34 @@ test("a Windows record whose job exists before its command starts keeps settings
   later();
   assert.notEqual(claude(), before, "once the job was gone, the restore went ahead");
   assert.deepEqual(fs.readdirSync(path.join(homes.packdeck, "commands")), []);
+});
+
+// The real launcher names its job in the record and takes a moment to create it. A later Packdeck that finds no job
+// then goes ahead and removes the record, so the launcher cannot let its command run: the command never starts and
+// the mark it would have held stays.
+test("a Windows command whose record a later Packdeck removed before its launcher let it run never runs", { skip: !windows && "the job launcher runs only on Windows" }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-prelaunch-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { env, homes, settings } = slowCodex(root);
+  const claude = libraryWithProfileOn(root, homes);
+  const before = claude();
+  const held = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily", "packdeck-install");
+  fs.mkdirSync(path.dirname(held), { recursive: true });
+  fs.writeFileSync(held, "mark");
+  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" }, true, held);
+  let output = "";
+  packdeck.stdout!.on("data", (chunk) => (output += chunk));
+  const exited = once(packdeck, "exit");
+  const records = path.join(homes.packdeck, "commands");
+  await until(() => fs.existsSync(records) && fs.readdirSync(records).some((record) => fs.existsSync(path.join(records, record, "job"))), "Packdeck named the command's job");
+  openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
+  assert.notEqual(claude(), before, "the later Packdeck went ahead");
+  await exited;
+  assert.equal(output.trim(), "CommandStillRunning", "the earlier Packdeck could not confirm its command");
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  assert.equal(fs.existsSync(`${settings}.started`), false, "the command never ran");
+  assert.equal(fs.readFileSync(held, "utf8"), "mark", "the mark it would have held stayed");
+  assert.deepEqual(fs.readdirSync(records), []);
 });
 
 // When Packdeck is stopped outright, its watcher stops the command and removes the record only if the record holds
@@ -417,9 +478,11 @@ test("the first restore after a Packdeck stopped during its Codex install keeps 
   assert.throws(() => agentEngine(root, env).on("Daily mix"), /already installed outside this Packdeck library/);
 });
 
-// The watcher acts only on the record Packdeck gave it. Once that record no longer shows it is Packdeck's, the
-// watcher neither moves it nor signals the group it names.
-test("the watcher leaves alone a record that no longer shows it is Packdeck's", { skip: windows && "the watcher runs only on macOS and Linux" }, async (t) => {
+// The watcher acts only on the record Packdeck gave it. Once that record no longer shows it is Packdeck's, or the
+// record's place leads through a link to another folder, even one holding a copy of it, the watcher neither moves it
+// nor signals the group it names.
+const watcherCases = { origin: "no longer shows it is Packdeck's", linked: "has become a link to another folder" };
+for (const change of ["origin", "linked"] as const) test(`the watcher leaves alone a record that ${watcherCases[change]}`, { skip: windows && "the watcher runs only on macOS and Linux" }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-watcher-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const { env, homes, settings } = slowCodex(root);
@@ -428,14 +491,45 @@ test("the watcher leaves alone a record that no longer shows it is Packdeck's", 
   await started(settings);
   const records = path.join(homes.packdeck, "commands");
   const record = path.join(records, fs.readdirSync(records)[0]);
-  fs.writeFileSync(path.join(record, "origin"), "someone else's");
+  const elsewhere = path.join(root, "elsewhere");
+  if (change === "origin") fs.writeFileSync(path.join(record, "origin"), "someone else's");
+  else {
+    fs.cpSync(record, elsewhere, { recursive: true });
+    fs.rmSync(record, { recursive: true });
+    fs.symlinkSync(elsewhere, record);
+  }
   packdeck.kill("SIGKILL");
   await exited;
   // The command finishes by itself four seconds after it started.
   await until(() => fs.existsSync(settings), "the command ran to its end");
   assert.equal(fs.readFileSync(settings, "utf8"), "late write", "the watcher did not stop the command");
   assert.deepEqual(fs.readdirSync(records), [path.basename(record)], "the record was not moved");
-  assert.equal(fs.readFileSync(path.join(record, "origin"), "utf8"), "someone else's");
+  if (change === "origin") assert.equal(fs.readFileSync(path.join(record, "origin"), "utf8"), "someone else's");
+  else assert.deepEqual(fs.readdirSync(elsewhere).sort(), ["group", "origin"], "the folder the link leads to was left as it was");
+});
+
+// Once the group is gone, a later Packdeck can remove the record and its mark before the watcher does, and then
+// start an install that offers a new mark in the same place. Here the watcher's process listing waits until then.
+test("a watcher that finishes after a later Packdeck went ahead leaves a later install's mark", { skip: windows && "the watcher runs only on macOS and Linux" }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-watcher-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { env, homes, settings } = slowCodex(root);
+  fs.writeFileSync(path.join(root, "tools", "ps"), `#!/bin/sh\n: > "${root}/ps.waiting"\nwhile [ ! -e "${root}/ps.go" ]; do sleep 0.05; done\nexec /bin/ps "$@"\n`, { mode: 0o755 });
+  const held = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily", "packdeck-install");
+  fs.mkdirSync(path.dirname(held), { recursive: true });
+  fs.writeFileSync(held, "mark");
+  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" }, false, held);
+  const exited = once(packdeck, "exit");
+  await started(settings);
+  packdeck.kill("SIGKILL");
+  await exited;
+  await until(() => fs.existsSync(path.join(root, "ps.waiting")), "the watcher stopped the group and is listing processes");
+  openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
+  assert.equal(fs.existsSync(held), false, "the later Packdeck removed the stopped command's mark");
+  fs.writeFileSync(held, "a later install's mark");
+  fs.writeFileSync(path.join(root, "ps.go"), "");
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  assert.equal(fs.readFileSync(held, "utf8"), "a later install's mark", "the watcher left the later install's mark");
 });
 
 // A Packdeck library with a profile on, so a restore that goes ahead changes Claude Code's settings. Gives a reader
