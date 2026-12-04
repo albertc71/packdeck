@@ -130,6 +130,35 @@ test("a later Packdeck reads settings only once a command an earlier one left ru
   assert.deepEqual(fs.readdirSync(path.join(homes.packdeck, "commands")), [], "the stopped command's record was removed");
 });
 
+// A later Packdeck reads settings only where a command record shows its command stopped. It leaves alone what is
+// not a record in the folder, and a record it cannot read keeps settings untouched.
+test("command records Packdeck cannot read stop it, and other files beside them are left alone", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-records-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const records = path.join(homes.packdeck, "commands");
+  fs.mkdirSync(path.join(records, "notes"), { recursive: true });
+  fs.writeFileSync(path.join(records, "notes", "todo.txt"), "keep");
+  fs.writeFileSync(path.join(records, "command-list.txt"), "keep");
+  const later = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
+  later();
+  assert.deepEqual(fs.readdirSync(records).sort(), ["command-list.txt", "notes"]);
+  assert.equal(fs.readFileSync(path.join(records, "notes", "todo.txt"), "utf8"), "keep");
+
+  const unreadable = fs.mkdtempSync(path.join(records, "command-"));
+  const file = path.join(unreadable, windows ? "job" : "group");
+  fs.writeFileSync(file, windows ? `Local\\packdeck-${crypto.randomUUID()}` : "4194301");
+  if (windows) execFileSync("icacls", [file, "/deny", "*S-1-1-0:(RD)"], { stdio: "ignore" });
+  else fs.chmodSync(file, 0);
+  assert.throws(() => fs.readFileSync(file), "the record is unreadable");
+  try {
+    assert.throws(later, /may still be running/);
+    assert.ok(fs.existsSync(unreadable), "the record it could not read stays");
+  } finally {
+    if (windows) execFileSync("icacls", [file, "/remove:d", "*S-1-1-0"], { stdio: "ignore" });
+  }
+});
+
 // The job ends with its launcher, but only the launcher can confirm the job emptied; its exit status alone does not.
 test("a Windows launcher that ends before it confirms its command stopped leaves the command unconfirmed", { skip: !windows && "the job launcher runs only on Windows" }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-launcher-"));
@@ -140,9 +169,19 @@ test("a Windows launcher that ends before it confirms its command stopped leaves
   packdeck.stdout!.on("data", (chunk) => (output += chunk));
   const exited = once(packdeck, "exit");
   await started(settings);
-  const launcher = execFileSync("powershell.exe", ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter "ParentProcessId=${packdeck.pid} AND Name='powershell.exe'").ProcessId`], { encoding: "utf8" }).trim();
-  assert.match(launcher, /^\d+$/, "Packdeck's launcher is running");
-  process.kill(Number(launcher));
+  // The launcher is found by its parent, the Packdeck process this test owns and keeps running. A process handle is
+  // opened before the match is checked again, so the number cannot pass to another process before it is stopped.
+  const stop = [
+    `$found = Get-CimInstance Win32_Process -Filter "ParentProcessId=${packdeck.pid} AND Name='powershell.exe'"`,
+    "if (@($found).Count -ne 1) { exit 3 }",
+    "$launcher = Get-Process -Id $found.ProcessId",
+    "$null = $launcher.Handle",
+    `$again = Get-CimInstance Win32_Process -Filter "ProcessId=$($launcher.Id)"`,
+    `if ($again.ParentProcessId -ne ${packdeck.pid} -or $again.CreationDate -ne $found.CreationDate) { exit 4 }`,
+    "$launcher.Kill()",
+    "$launcher.WaitForExit()",
+  ].join("\n");
+  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", stop]);
   await exited;
   assert.equal(output.trim(), "CommandStillRunning");
   await new Promise((resolve) => setTimeout(resolve, 5000));
