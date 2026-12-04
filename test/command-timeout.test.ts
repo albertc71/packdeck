@@ -109,6 +109,8 @@ test("a later Packdeck reads settings only once a command an earlier one left ru
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-later-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const { env, homes, settings } = slowCodex(root, "ignores");
+  const claude = libraryWithProfileOn(root, homes);
+  const before = claude();
   const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" });
   const exited = once(packdeck, "exit");
   const writer = Number(await started(settings));
@@ -121,43 +123,114 @@ test("a later Packdeck reads settings only once a command an earlier one left ru
       break;
     } catch (error) {
       assert.match((error as Error).message, /may still be running/);
+      assert.equal(claude(), before, "a refused restore changed no settings");
       assert.ok(Date.now() < deadline, "the earlier command stopped");
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
   }
   assert.throws(() => process.kill(writer, 0), { code: "ESRCH" }, "the earlier command's program had stopped when the later Packdeck went on");
-  assert.equal(fs.existsSync(settings), false, "the earlier command was stopped before it wrote Codex's settings");
+  assert.notEqual(claude(), before, "the restore went ahead");
+  assert.notEqual(fs.existsSync(settings) && fs.readFileSync(settings, "utf8"), "late write", "the earlier command was stopped before it wrote Codex's settings");
   assert.deepEqual(fs.readdirSync(path.join(homes.packdeck, "commands")), [], "the stopped command's record was removed");
 });
 
 // A later Packdeck reads settings only where a command record shows its command stopped. It leaves alone what is
-// not a record in the folder, and a record it cannot read keeps settings untouched.
-test("command records Packdeck cannot read stop it, and other files beside them are left alone", (t) => {
+// not a record in the folder, and a record it cannot read or confirm, or that holds a file it did not write, keeps
+// settings and the record untouched.
+test("command records Packdeck cannot read or confirm stop it, and other files beside them are left alone", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-records-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
+  const claude = libraryWithProfileOn(root, homes);
+  const before = claude();
   const records = path.join(homes.packdeck, "commands");
   fs.mkdirSync(path.join(records, "notes"), { recursive: true });
   fs.writeFileSync(path.join(records, "notes", "todo.txt"), "keep");
   fs.writeFileSync(path.join(records, "command-list.txt"), "keep");
   const later = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
-  later();
-  assert.deepEqual(fs.readdirSync(records).sort(), ["command-list.txt", "notes"]);
-  assert.equal(fs.readFileSync(path.join(records, "notes", "todo.txt"), "utf8"), "keep");
+  const name = windows ? "job" : "group";
+  // On Windows no job has this name; on Linux and macOS no process group has this number.
+  const stopped = windows ? `Local\\packdeck-${crypto.randomUUID()}` : "4194301";
+  const refused = (record: string, why: string, message: RegExp) => {
+    assert.throws(later, message, why);
+    assert.equal(claude(), before, `${why}: settings stayed as they were`);
+    assert.ok(fs.existsSync(path.join(record, name)), `${why}: the record stayed`);
+    fs.rmSync(record, { recursive: true });
+  };
+
+  const empty = fs.mkdtempSync(path.join(records, "command-"));
+  fs.writeFileSync(path.join(empty, name), "");
+  refused(empty, "a record that names no command", /may still be running/);
+
+  const foreign = fs.mkdtempSync(path.join(records, "command-"));
+  fs.writeFileSync(path.join(foreign, name), stopped);
+  fs.writeFileSync(path.join(foreign, "notes.txt"), "keep");
+  assert.throws(later, /notes\.txt, which it did not write/);
+  assert.equal(fs.readFileSync(path.join(foreign, "notes.txt"), "utf8"), "keep", "the file Packdeck did not write stayed");
+  refused(foreign, "a record holding a file Packdeck did not write", /did not write/);
 
   const unreadable = fs.mkdtempSync(path.join(records, "command-"));
-  const file = path.join(unreadable, windows ? "job" : "group");
-  fs.writeFileSync(file, windows ? `Local\\packdeck-${crypto.randomUUID()}` : "4194301");
+  const file = path.join(unreadable, name);
+  fs.writeFileSync(file, stopped);
   if (windows) execFileSync("icacls", [file, "/deny", "*S-1-1-0:(RD)"], { stdio: "ignore" });
   else fs.chmodSync(file, 0);
   assert.throws(() => fs.readFileSync(file), "the record is unreadable");
   try {
     assert.throws(later, /may still be running/);
+    assert.equal(claude(), before, "an unreadable record: settings stayed as they were");
     assert.ok(fs.existsSync(unreadable), "the record it could not read stays");
   } finally {
     if (windows) execFileSync("icacls", [file, "/remove:d", "*S-1-1-0"], { stdio: "ignore" });
   }
+  fs.rmSync(unreadable, { recursive: true });
+
+  const finished = fs.mkdtempSync(path.join(records, "command-"));
+  fs.writeFileSync(path.join(finished, name), stopped);
+  later();
+  assert.notEqual(claude(), before, "with only a stopped command's record left, the restore went ahead");
+  assert.deepEqual(fs.readdirSync(records).sort(), ["command-list.txt", "notes"]);
+  assert.equal(fs.readFileSync(path.join(records, "notes", "todo.txt"), "utf8"), "keep");
 });
+
+// When Packdeck is stopped outright, its watcher stops the command and removes the record only if the record holds
+// nothing but the group it published.
+test("a command record holding a file Packdeck did not write outlasts its command", { skip: windows && "the watcher runs only on macOS and Linux" }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-watcher-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { env, homes, settings } = slowCodex(root);
+  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" });
+  const exited = once(packdeck, "exit");
+  const writer = Number(await started(settings));
+  const records = path.join(homes.packdeck, "commands");
+  const record = path.join(records, fs.readdirSync(records)[0]);
+  fs.writeFileSync(path.join(record, "notes.txt"), "keep");
+  packdeck.kill("SIGKILL");
+  await exited;
+  for (const deadline = Date.now() + 10_000; ; await new Promise((resolve) => setTimeout(resolve, 100))) {
+    try {
+      process.kill(writer, 0);
+    } catch {
+      break;
+    }
+    assert.ok(Date.now() < deadline, "the watcher stopped the command");
+  }
+  // The watcher checks every 0.2 seconds; it would have removed the record well within this time.
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  assert.deepEqual(fs.readdirSync(record).sort(), ["group", "notes.txt"]);
+  assert.throws(() => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore(), /did not write/);
+});
+
+// A Packdeck library with a profile on, so a restore that goes ahead changes Claude Code's settings. Gives a reader
+// of those settings, null once restore has removed the file Packdeck created.
+function libraryWithProfileOn(root: string, homes: Homes): () => string | null {
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const pack = engine.add(path.join(import.meta.dirname, "fixtures", "matt"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", pack.id, "tdd");
+  engine.on("Daily mix");
+  const settings = path.join(homes.claude, "settings.json");
+  return () => (fs.existsSync(settings) ? fs.readFileSync(settings, "utf8") : null);
+}
 
 // The job ends with its launcher, but only the launcher can confirm the job emptied; its exit status alone does not.
 test("a Windows launcher that ends before it confirms its command stopped leaves the command unconfirmed", { skip: !windows && "the job launcher runs only on Windows" }, async (t) => {
