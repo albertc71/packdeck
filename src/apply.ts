@@ -66,7 +66,7 @@ export function apply(
       const id = `${slug}@packdeck`;
       if (hasCodexVersion(options.homes.codex, slug) && !ownsCodexCopy(state.files[codex], options.homes.codex, id)) {
         throw new PackdeckError(
-          `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy; remove it with codex plugin remove ${id} to let Packdeck change settings`,
+          `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck changes no settings while it stays; ${codexRemoval(options.homes.codex, id)}`,
         );
       }
     }
@@ -753,7 +753,7 @@ function codexVersions(home: string, slug: string): string | null {
 
 // A Codex plugin is Packdeck's only while Codex's cache holds the very copy it held when Codex reported Packdeck's own
 // install succeeded. A copy removed and installed again by hand under the same name, or one Packdeck never saw, is
-// someone else's and is left alone.
+// not one Packdeck can verify it installed, and is left alone.
 function ownsCodexCopy(book: FileJournal | undefined, codex: string, id: string): boolean {
   const copy = book?.codexCopies?.[id];
   return Boolean(book?.codexInstalls?.includes(id) && copy && codexVersions(codex, id.split("@")[0]) === copy);
@@ -782,7 +782,7 @@ function registerCodex(
     // An install is Packdeck's only once Codex reports it succeeded. One whose outcome Packdeck did not see, because
     // the command failed, timed out or could not be confirmed stopped, or Packdeck itself was stopped, may have put
     // the plugin in Codex's cache, but so may an install by hand from the same marketplace, and nothing in the copy
-    // tells them apart. Such a plugin is left alone, and a later switch refuses it as installed outside this library.
+    // tells them apart. Such a plugin is left alone, and a later switch refuses it as a copy Packdeck cannot verify.
     if (result.code === 0) {
       const copy = codexVersions(codex, slug);
       if (copy) {
@@ -791,13 +791,23 @@ function registerCodex(
         saveState(home, state);
       } else {
         if (book.codexInstalls?.includes(id)) retireCodexInstall(home, state, book, id);
+        // An empty listing means Codex left no cached copy at all, which a later switch does not refuse; null means a
+        // copy is there but this file system gives it no lasting identity, which a later switch does refuse.
         notices.push(
-          `Codex: installed ${id}, but this file system gives Packdeck no way to recognise that copy later, so Packdeck does not manage it: packdeck restore leaves it installed, and Packdeck refuses to change settings until you remove it with codex plugin remove ${id}`,
+          copy === null
+            ? `Codex: installed ${id}, but this file system gives Packdeck no way to recognise that copy later, so Packdeck does not manage it: packdeck restore leaves it installed, and Packdeck changes no settings while it stays; ${codexRemoval(codex, id)}`
+            : `Codex: reported installing ${id}, but Packdeck found no copy of it in the Codex home ${path.resolve(codex)}, so Packdeck does not manage it and packdeck restore will not uninstall it`,
         );
       }
     }
   }
   return commands;
+}
+
+// A codex command run by hand uses the terminal's own CODEX_HOME or Codex's default, which need not be the home
+// Packdeck manages through PACKDECK_CODEX_HOME, so the advice names the home Packdeck used.
+function codexRemoval(codex: string, id: string): string {
+  return `to let Packdeck change settings, you can remove it with codex plugin remove ${id} run with CODEX_HOME set to ${path.resolve(codex)}`;
 }
 
 function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string]): void {
