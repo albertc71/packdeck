@@ -50,6 +50,27 @@ test("a failed publication removes read-only staging before the next write", (t)
   assert.equal(fs.readFileSync(path.join(blocked, "occupied"), "utf8"), "keep");
 });
 
+test("checking an interrupted read-only import removes it and says to stage again", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-draft-check-recovery-"));
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const id = "2b5d6a04-6bab-47d1-b524-1a4a47d131c0";
+  const draft = path.join(homes.packdeck, "drafts", id);
+  const file = path.join(draft, "files", "skills", "tdd", "SKILL.md");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.copyFileSync(path.join(fixture, "skills", "tdd", "SKILL.md"), file);
+  fs.chmodSync(file, 0o444);
+  fs.writeFileSync(path.join(draft, "running"), JSON.stringify({ pid: process.pid, started: 0 }));
+  t.after(() => {
+    if (fs.existsSync(file)) fs.chmodSync(file, 0o644);
+    removeTree(root, true);
+  });
+  assert.throws(() => engine.check(id), /import was interrupted; stage again/);
+  assert.equal(fs.existsSync(draft), false);
+  engine.createProfile("Recovered");
+  assert.equal(engine.status().profiles[0].name, "Recovered");
+});
+
 test("an interrupted read-only import can be cancelled through the engine", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-draft-recovery-"));
   const homes = defaultHomes(root);

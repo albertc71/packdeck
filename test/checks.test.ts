@@ -1009,6 +1009,30 @@ test("a skill at the top of a saved pack's files saves when the library is opene
   assert.equal(aliased.confirmDraft(mix.id).name, "Top mix");
 });
 
+test("staging a file system root as a folder is refused before it is listed, however Windows spells its drive", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const engine = engineFromEnv(env);
+  const root = path.parse(fs.realpathSync(env.PACKDECK_HOME!)).root;
+  // Node's realpathSync keeps the drive letter as typed, so the other case names the library's own drive.
+  const source = /^[A-Za-z]:/.test(root) ? (root[0] === root[0].toUpperCase() ? root[0].toLowerCase() : root[0].toUpperCase()) + root.slice(1) : root;
+  const listed: string[] = [];
+  for (const name of ["readdirSync", "opendirSync"] as const) {
+    const original = fs[name];
+    (fs as Record<string, unknown>)[name] = (target: unknown, ...rest: unknown[]) => {
+      // A stage that got past the refusal would walk the whole drive; stop it at the first listing.
+      if (typeof target === "string" && path.resolve(target).toLowerCase() === root.toLowerCase()) {
+        listed.push(target);
+        throw new Error("listed the file system root");
+      }
+      return (original as (...args: unknown[]) => unknown)(target, ...rest);
+    };
+    t.after(() => { (fs as Record<string, unknown>)[name] = original; });
+  }
+  assert.throws(() => engine.stageFolder(source), /the library cannot be inside the source folder/);
+  assert.deepEqual(listed, []);
+});
+
 // Removes the mark scanInstalled writes, leaving the record as a scan by an earlier version saved it.
 function unmark(home: string) {
   const recordFile = path.join(packDir(home, "installed:agents"), "pack.json");

@@ -122,11 +122,25 @@ export function pluginSlug(profileName: string): string {
   return `pd-${slug || "profile"}`;
 }
 
-// A file system root already ends in its separator ("C:\" or "/"), so adding another would match nothing beneath it.
 export function insideRoot(target: string, roots: string[]): boolean {
   const resolved = path.resolve(target);
   return roots.some((root) => {
     const allowed = path.resolve(root);
-    return resolved === allowed || resolved.startsWith(allowed.endsWith(path.sep) ? allowed : allowed + path.sep);
+    return resolved === allowed || resolved.startsWith(allowed + path.sep);
   });
+}
+
+// For a source folder only, never a settings boundary: the source may be a file system root, which already ends in
+// its separator, and Windows names one drive or share in either case while Node's realpathSync keeps the spelling
+// it was given ("c:\" beside "C:\Users"). Only the root is compared without case; folders under it keep their
+// exact spelling.
+export function insideSource(target: string, source: string): boolean {
+  const full = path.resolve(target);
+  const base = path.resolve(source);
+  const fullRoot = path.parse(full).root;
+  const baseRoot = path.parse(base).root;
+  if (process.platform === "win32" ? fullRoot.toLowerCase() !== baseRoot.toLowerCase() : fullRoot !== baseRoot) return false;
+  const rest = full.slice(fullRoot.length);
+  const within = base.slice(baseRoot.length);
+  return within === "" || rest === within || rest.startsWith(within + path.sep);
 }
