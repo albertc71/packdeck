@@ -6,10 +6,12 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { CommandStillRunning } from "../src/store.ts";
+import type { CommandResult } from "../src/types.ts";
 
 const fixtures = fileURLToPath(new URL("fixtures/", import.meta.url));
 
-function withEngine(t: TestContext) {
+function withEngine(t: TestContext, codex?: (args: string[]) => CommandResult) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-codex-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
@@ -26,7 +28,7 @@ function withEngine(t: TestContext) {
     runner: {
       run(command, args) {
         if (command === "codex") commands.push(args);
-        return { code: 0, stdout: "", stderr: "" };
+        return (command === "codex" && codex?.(args)) || { code: 0, stdout: "", stderr: "" };
       },
     },
   });
@@ -62,6 +64,42 @@ test("Codex profile switching installs active profiles and restores only Packdec
   fs.rmSync(version, { recursive: true });
   engine.on("Daily mix");
   assert.deepEqual(commands, [["plugin", "add", "pd-daily-mix@packdeck"]]);
+});
+
+// A codex command that may still be running can write config.toml at any moment, so a failed restore must not
+// read or roll back that file; other agents' settings files are still rolled back.
+test("a Codex removal that may still be running keeps restore's rollback away from Codex settings", (t) => {
+  let removals = 0;
+  let removed = "";
+  const context = withEngine(t, (args) => {
+    if (args[1] !== "remove") return undefined;
+    removals += 1;
+    if (removals === 2) throw new CommandStillRunning("codex", context.homes.codex);
+    // Codex's uninstall drops the plugin's whole table.
+    removed = fs.readFileSync(context.config, "utf8").replace(/\[plugins\."pd-daily-mix@packdeck"\]\r?\nenabled = (true|false)\r?\n/, "");
+    fs.writeFileSync(context.config, removed);
+    return undefined;
+  });
+  const { homes, config, engine } = context;
+  const pack = engine.add(path.join(fixtures, "matt"));
+  for (const name of ["Daily mix", "Matt Pocock"]) {
+    engine.createProfile(name);
+    engine.addToProfile(name, pack.id, name === "Daily mix" ? "tdd" : undefined);
+    engine.on(name);
+  }
+  for (const slug of ["pd-daily-mix", "pd-matt-pocock"]) {
+    const version = path.join(homes.codex, "plugins", "cache", "packdeck", slug, "0.0.0");
+    fs.mkdirSync(version, { recursive: true });
+    fs.copyFileSync(path.join(fixtures, "matt", "plugin.json"), path.join(version, "plugin.json"));
+  }
+  const claude = path.join(homes.claude, "settings.json");
+  const claudeBefore = fs.readFileSync(claude, "utf8");
+
+  assert.throws(() => engine.restore(), (error) => error instanceof CommandStillRunning && error.message.includes(`did not roll back ${config}`));
+  assert.equal(removals, 2);
+  assert.notEqual(removed, "", "the first removal changed config.toml");
+  assert.equal(fs.readFileSync(config, "utf8"), removed, "config.toml stays as the first removal left it");
+  assert.equal(fs.readFileSync(claude, "utf8"), claudeBefore, "Claude Code's settings were rolled back");
 });
 
 test("Codex restore skips uninstall when the recorded plugin version was removed elsewhere", (t) => {
