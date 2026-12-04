@@ -15,6 +15,15 @@ export class PackdeckError extends Error {
   }
 }
 
+// An agent command Packdeck could not confirm stopped. It may still write files in its agent's home.
+export class CommandStillRunning extends PackdeckError {
+  readonly home: string;
+  constructor(command: string, home: string) {
+    super(`${command} kept running after its time limit, so Packdeck stopped before reading or changing more settings`);
+    this.home = home;
+  }
+}
+
 export function ensureHome(home: string): void {
   fs.mkdirSync(home, { recursive: true });
   fs.mkdirSync(path.join(home, "library"), { recursive: true });

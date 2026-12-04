@@ -1,4 +1,4 @@
-import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
@@ -6,6 +6,7 @@ import { homesFromEnv, packDir, pluginSlug } from "./paths.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
   commandLimit,
+  CommandStillRunning,
   PackdeckError,
   addPackAtomic,
   assertUniqueNames,
@@ -226,13 +227,19 @@ function pause(ms: number): void {
 }
 
 type Limit = ReturnType<typeof commandLimit>;
+type Result = { code: number; stdout: string; stderr: string };
 
-function notStopped(command: string): PackdeckError {
-  return new PackdeckError(`${command} kept running after its time limit, so Packdeck stopped before reading or changing more settings`);
+function resultOf(command: string, run: SpawnSyncReturns<string>): Result {
+  const code = (run.error as NodeJS.ErrnoException | undefined)?.code;
+  return {
+    code: typeof run.status === "number" ? run.status : 1,
+    stdout: run.stdout ?? "",
+    stderr: run.stderr || (run.error ? `spawnSync ${command} ${code ?? run.error.message}` : ""),
+  };
 }
 
-function timedOut(command: string, stdout: unknown): Error {
-  return Object.assign(new Error(`spawnSync ${command} ETIMEDOUT`), { code: "ETIMEDOUT", stdout });
+function timedOut(command: string, stdout: string): Result {
+  return { code: 1, stdout, stderr: `spawnSync ${command} ETIMEDOUT` };
 }
 
 // On macOS and Linux the command leads its own process group, so it can be stopped with everything it started.
@@ -247,23 +254,23 @@ const watchParent = [
   'exit "$status"',
 ].join("\n");
 
-function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit): string {
-  try {
-    return execFileSync("/bin/sh", ["-c", watchParent, "packdeck", String(process.pid), command, ...args], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      env,
-      detached: true,
-      ...limit,
-    });
-  } catch (error) {
-    const failed = error as NodeJS.ErrnoException & { pid?: number };
-    if (failed.code === "ETIMEDOUT" && failed.pid && failed.pid > 1) stopGroup(failed.pid, command);
-    throw error;
-  }
+function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string): Result {
+  const deadline = Date.now() + limit.timeout;
+  const run = spawnSync("/bin/sh", ["-c", watchParent, "packdeck", String(process.pid), command, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env,
+    detached: true,
+    ...limit,
+  });
+  // However the run ended - the command finished, hit the time limit or wrote too much output - programs it
+  // started may still be in its group and could write the agent's settings. They get what is left of the limit.
+  if (run.pid > 1 && !emptyGroup(run.pid, deadline, command, home)) return timedOut(command, run.stdout ?? "");
+  return resultOf(command, run);
 }
 
-function stopGroup(leader: number, command: string): void {
+// Waits until the group is empty and says whether it emptied by the deadline; at the deadline it kills the group.
+function emptyGroup(leader: number, deadline: number, command: string, home: string): boolean {
   const exists = () => {
     try {
       process.kill(-leader, 0);
@@ -272,11 +279,16 @@ function stopGroup(leader: number, command: string): void {
       return (error as NodeJS.ErrnoException).code === "EPERM";
     }
   };
-  if (exists()) process.kill(-leader, "SIGKILL");
-  for (let waited = 0; exists(); waited += 50) {
-    if (waited >= 10_000) throw notStopped(command);
+  let killedAt = 0;
+  while (exists()) {
+    if (!killedAt && Date.now() >= deadline) {
+      process.kill(-leader, "SIGKILL");
+      killedAt = Date.now();
+    }
+    if (killedAt && Date.now() - killedAt >= 10_000) throw new CommandStillRunning(command, home);
     pause(50);
   }
+  return !killedAt;
 }
 
 // Exit codes the Windows job launcher gives for a command it stopped at its time limit.
@@ -284,8 +296,9 @@ const STOPPED = 0x50440001;
 const NOT_STOPPED = 0x50440002;
 
 // Windows has no process groups, so the command runs in a job object. It starts suspended and joins the job
-// before it runs; every program it starts joins the job too and cannot leave it. At the time limit the launcher
-// ends the whole job and waits until the job holds no process. Packdeck tracks nothing by process id.
+// before it runs; every program it starts joins the job too and cannot leave it. The launcher waits until the job
+// holds no process, and at the time limit ends the whole job and waits for that. The job also ends if the launcher
+// itself is stopped. Packdeck tracks nothing by process id.
 const jobLauncher = `$ErrorActionPreference = 'Stop'
 # Progress records would reach the command's error output, which Packdeck reads.
 $ProgressPreference = 'SilentlyContinue'
@@ -296,6 +309,7 @@ $limit = [uint32]$env:PACKDECK_JOB_LIMIT
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -313,6 +327,8 @@ public static class PackdeckJob {
   [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
   static extern IntPtr CreateJobObject(IntPtr attributes, string name);
   [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length);
+  [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool TerminateJobObject(IntPtr job, uint code);
@@ -325,12 +341,26 @@ public static class PackdeckJob {
   [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
   [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int which);
 
-  // 0 when the command finished, 1 when the job was ended and emptied, 2 when it did not empty.
+  // 0 when the job emptied by itself, 1 when it was ended at the time limit and emptied, 2 when it did not empty.
   public static int Outcome;
 
+  static bool Empty(IntPtr job, IntPtr accounting) {
+    // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1) holds ActiveProcesses at byte 40.
+    if (!QueryInformationJobObject(job, 1, accounting, 48, IntPtr.Zero)) throw new Win32Exception();
+    return Marshal.ReadInt32(accounting, 40) == 0;
+  }
+
   public static int Run(string line, uint limit) {
+    Stopwatch clock = Stopwatch.StartNew();
     IntPtr job = CreateJobObject(IntPtr.Zero, null);
     if (job == IntPtr.Zero) throw new Win32Exception();
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9): LimitFlags at byte 16, KILL_ON_JOB_CLOSE, so a stopped
+    // launcher takes the job with it.
+    int size = IntPtr.Size == 8 ? 144 : 112;
+    IntPtr limits = Marshal.AllocHGlobal(size);
+    for (int offset = 0; offset < size; offset += 4) Marshal.WriteInt32(limits, offset, 0);
+    Marshal.WriteInt32(limits, 16, 0x2000);
+    if (!SetInformationJobObject(job, 9, limits, size)) throw new Win32Exception();
     StartupInfo startup = new StartupInfo();
     startup.cb = Marshal.SizeOf(startup);
     startup.flags = 0x100; // STARTF_USESTDHANDLES: the command writes to the pipes Packdeck reads.
@@ -346,16 +376,19 @@ public static class PackdeckJob {
       throw new Win32Exception(error);
     }
     ResumeThread(info.thread);
-    uint code;
+    IntPtr accounting = Marshal.AllocHGlobal(48);
+    uint code = 1;
+    // The command's own exit does not end the wait: a program it started may still write settings.
     if (WaitForSingleObject(info.process, limit) == 0) {
       GetExitCodeProcess(info.process, out code);
-      return unchecked((int)code);
+      while (clock.ElapsedMilliseconds < limit) {
+        if (Empty(job, accounting)) return unchecked((int)code);
+        Thread.Sleep(50);
+      }
     }
     TerminateJobObject(job, 1);
-    // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1) holds ActiveProcesses at byte 40.
-    IntPtr accounting = Marshal.AllocHGlobal(48);
     for (int waited = 0; waited <= 10000; waited += 50) {
-      if (QueryInformationJobObject(job, 1, accounting, 48, IntPtr.Zero) && Marshal.ReadInt32(accounting, 40) == 0) {
+      if (Empty(job, accounting)) {
         Outcome = 1;
         return 1;
       }
@@ -391,6 +424,19 @@ function isFile(file: string): boolean {
   }
 }
 
+// Windows variable names ignore case. When two names differ only in case, Node passes a child the first in
+// sorted order, so the launcher, its command and the PATH lookup below all use that one.
+function windowsEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const seen = new Set<string>();
+  const kept: NodeJS.ProcessEnv = {};
+  for (const key of Object.keys(env).sort()) {
+    if (seen.has(key.toUpperCase()) || env[key] === undefined) continue;
+    seen.add(key.toUpperCase());
+    kept[key] = env[key];
+  }
+  return kept;
+}
+
 // Finds the command on PATH as Windows starts programs, and gives the command line that starts it.
 function windowsCommandLine(command: string, args: string[], env: NodeJS.ProcessEnv): string {
   const pathKey = Object.keys(env).find((key) => key.toUpperCase() === "PATH");
@@ -409,25 +455,24 @@ function windowsCommandLine(command: string, args: string[], env: NodeJS.Process
   return [command, ...args].map(quoteWindowsArgument).join(" ");
 }
 
-function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit): string {
-  const line = windowsCommandLine(command, args, env);
+function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string): Result {
+  const childEnv = windowsEnv(env);
+  const line = windowsCommandLine(command, args, childEnv);
   const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  try {
-    return execFileSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      // The job's wait takes milliseconds up to 0xFFFFFFFE; 0xFFFFFFFF would mean no limit.
-      env: { ...env, PACKDECK_JOB_LINE: line, PACKDECK_JOB_LIMIT: String(Math.min(limit.timeout, 0xfffffffe)) },
-      // The launcher keeps the time limit; this one only ends a launcher that never answers.
-      timeout: limit.timeout + 60_000,
-      killSignal: limit.killSignal,
-    });
-  } catch (error) {
-    const failed = error as NodeJS.ErrnoException & { status?: number | null; stdout?: string };
-    if (failed.status === STOPPED) throw timedOut(command, failed.stdout);
-    if (failed.status === NOT_STOPPED || failed.code === "ETIMEDOUT") throw notStopped(command);
-    throw error;
-  }
+  const run = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    // The job's wait takes milliseconds up to 0xFFFFFFFE; 0xFFFFFFFF would mean no limit.
+    env: { ...childEnv, PACKDECK_JOB_LINE: line, PACKDECK_JOB_LIMIT: String(Math.min(limit.timeout, 0xfffffffe)) },
+    // The launcher keeps the time limit; this one only ends a launcher that never answers.
+    timeout: limit.timeout + 60_000,
+    killSignal: limit.killSignal,
+  });
+  if (run.status === STOPPED) return timedOut(command, run.stdout ?? "");
+  // A launcher that was stopped, for running too long or writing too much output, ends its job as it goes,
+  // but nothing confirms the job emptied; neither does a launcher that reports so.
+  if (run.status === NOT_STOPPED || (run.error && run.pid)) throw new CommandStillRunning(command, home);
+  return resultOf(command, run);
 }
 
 export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
@@ -437,22 +482,12 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
     ["claude", homeEnv("PACKDECK_CLAUDE_HOME", "CLAUDE_CONFIG_DIR", homes.claude)],
     ["codex", homeEnv("PACKDECK_CODEX_HOME", "CODEX_HOME", homes.codex)],
   ]);
+  // The folder each agent's command writes its settings in.
+  const agentHomes = new Map([["claude", homes.claude], ["codex", homes.codex]]);
   return {
-    run(command: string, args: string[]) {
-      const commandEnv = agentEnvs.get(command) ?? process.env;
-      try {
-        const run = process.platform === "win32" ? runInJob : runInGroup;
-        return { code: 0, stdout: run(command, args, commandEnv, commandLimit(env)), stderr: "" };
-      } catch (error) {
-        // A command that may still be running must stop the change before its agent's settings are read or rolled back.
-        if (error instanceof PackdeckError) throw error;
-        const failed = error as { status?: number; stdout?: string; stderr?: string; message?: string };
-        return {
-          code: typeof failed.status === "number" ? failed.status : 1,
-          stdout: String(failed.stdout ?? ""),
-          stderr: String(failed.stderr || failed.message || ""),
-        };
-      }
+    run(command: string, args: string[]): Result {
+      const run = process.platform === "win32" ? runInJob : runInGroup;
+      return run(command, args, agentEnvs.get(command) ?? process.env, commandLimit(env), agentHomes.get(command) ?? homes.gemini);
     },
   };
 }

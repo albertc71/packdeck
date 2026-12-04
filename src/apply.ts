@@ -4,7 +4,7 @@ import path from "node:path";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { insideRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { listSkillFiles } from "./skills.ts";
-import { PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
+import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
 import { assignmentValue, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, Homes, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
 
@@ -188,7 +188,14 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
     return action({ ...options, [writes]: transaction });
   } catch (error) {
     const failures: unknown[] = [];
+    const left: string[] = [];
+    // A command still running may write its agent's files during the rollback, so those files stay as they are.
+    const busy = error instanceof CommandStillRunning ? error.home : null;
     for (const write of transaction.reverse()) {
+      if (busy && insideRoot(write.file, [busy])) {
+        if (!left.includes(write.file)) left.push(write.file);
+        continue;
+      }
       try {
         const current = fs.existsSync(write.file) ? fs.readFileSync(write.file, "utf8") : null;
         if (current !== write.after) throw new PackdeckError(`${path.basename(write.file)} changed before rollback`);
@@ -203,6 +210,7 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
     }
     if (previousState === null) fs.rmSync(journal, { force: true });
     else fs.writeFileSync(journal, previousState);
+    if (left.length) error.message += `; Packdeck did not roll back ${left.join(", ")}`;
     throw error;
   }
 }
