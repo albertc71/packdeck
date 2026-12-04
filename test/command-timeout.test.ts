@@ -558,7 +558,7 @@ test("the first restore after a Packdeck stopped during its Codex install leaves
   await restoreAtOnce(root, env);
   assert.equal(log(), "add pd-daily-mix@packdeck\n", "the restore removed nothing");
   assert.ok(fs.existsSync(path.join(copy, "plugin.json")), "the plugin stays installed");
-  assert.throws(() => agentEngine(root, env).on("Daily mix"), /already installed outside this Packdeck library/);
+  assert.throws(() => agentEngine(root, env).on("Daily mix"), /this Packdeck library cannot verify it installed that copy/);
 });
 
 // The watcher acts only on the record Packdeck gave it. Once that record no longer shows it is Packdeck's, or the
