@@ -225,46 +225,209 @@ function pause(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-// Lists the processes a timed-out command started, by parent process id, then stops each and waits for it.
-// Only processes created after the command started count, so a reused process id is never touched.
-const stopDescendants = `& {
-  $since = [datetime]::Parse($args[1]).ToLocalTime()
-  $all = @(Get-CimInstance Win32_Process)
-  $ids = [System.Collections.Generic.List[int]]::new()
-  $ids.Add([int]$args[0])
-  do {
-    $added = $false
-    foreach ($process in $all) {
-      if ($ids.Contains([int]$process.ParentProcessId) -and -not $ids.Contains([int]$process.ProcessId) -and $process.CreationDate -ge $since) {
-        $ids.Add([int]$process.ProcessId); $added = $true
-      }
-    }
-  } while ($added)
-  foreach ($id in $ids | Select-Object -Skip 1) {
-    Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
-    Wait-Process -Id $id -Timeout 10 -ErrorAction SilentlyContinue
-  }
-}`;
+type Limit = ReturnType<typeof commandLimit>;
 
-// The time limit kills only the command itself, but an agent's launcher can leave its real program running,
-// which could still write the agent's settings after Packdeck reads or rolls them back.
-// So a timed-out command's remaining processes are stopped, and waited for, before the runner returns.
-function endTimedOut(pid: number | undefined, started: Date): void {
-  if (!pid) return;
-  if (process.platform === "win32") {
-    const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    // Starting the command is not exact to the millisecond, so the window opens one second early.
-    const since = new Date(started.getTime() - 1000).toISOString();
-    execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command", stopDescendants, String(pid), since], { stdio: "ignore", timeout: 60_000 });
-    return;
+function notStopped(command: string): PackdeckError {
+  return new PackdeckError(`${command} kept running after its time limit, so Packdeck stopped before reading or changing more settings`);
+}
+
+function timedOut(command: string, stdout: unknown): Error {
+  return Object.assign(new Error(`spawnSync ${command} ETIMEDOUT`), { code: "ETIMEDOUT", stdout });
+}
+
+// On macOS and Linux the command leads its own process group, so it can be stopped with everything it started.
+// A terminal's Ctrl+C reaches only Packdeck's process group, so a watcher inside the command's group
+// sends the command the same interrupt once Packdeck has stopped.
+const watchParent = [
+  'parent=$1; shift',
+  '(while kill -0 "$parent" 2>/dev/null; do sleep 0.2; done; kill -INT 0) </dev/null >/dev/null 2>&1 &',
+  'watcher=$!',
+  '"$@"; status=$?',
+  'kill "$watcher" 2>/dev/null',
+  'exit "$status"',
+].join("\n");
+
+function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit): string {
+  try {
+    return execFileSync("/bin/sh", ["-c", watchParent, "packdeck", String(process.pid), command, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env,
+      detached: true,
+      ...limit,
+    });
+  } catch (error) {
+    const failed = error as NodeJS.ErrnoException & { pid?: number };
+    if (failed.code === "ETIMEDOUT" && failed.pid && failed.pid > 1) stopGroup(failed.pid, command);
+    throw error;
   }
-  // The command leads its own process group, so the group holds everything it started.
-  const group = -pid;
+}
+
+function stopGroup(leader: number, command: string): void {
   const exists = () => {
-    try { process.kill(group, 0); return true; } catch { return false; }
+    try {
+      process.kill(-leader, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "EPERM";
+    }
   };
-  if (exists()) process.kill(group, "SIGKILL");
-  for (let waited = 0; exists() && waited < 10_000; waited += 50) pause(50);
+  if (exists()) process.kill(-leader, "SIGKILL");
+  for (let waited = 0; exists(); waited += 50) {
+    if (waited >= 10_000) throw notStopped(command);
+    pause(50);
+  }
+}
+
+// Exit codes the Windows job launcher gives for a command it stopped at its time limit.
+const STOPPED = 0x50440001;
+const NOT_STOPPED = 0x50440002;
+
+// Windows has no process groups, so the command runs in a job object. It starts suspended and joins the job
+// before it runs; every program it starts joins the job too and cannot leave it. At the time limit the launcher
+// ends the whole job and waits until the job holds no process. Packdeck tracks nothing by process id.
+const jobLauncher = `$ErrorActionPreference = 'Stop'
+# Progress records would reach the command's error output, which Packdeck reads.
+$ProgressPreference = 'SilentlyContinue'
+$line = $env:PACKDECK_JOB_LINE
+$limit = [uint32]$env:PACKDECK_JOB_LIMIT
+[Environment]::SetEnvironmentVariable('PACKDECK_JOB_LINE', $null)
+[Environment]::SetEnvironmentVariable('PACKDECK_JOB_LIMIT', $null)
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+public static class PackdeckJob {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct StartupInfo {
+    public int cb; public string reserved, desktop, title;
+    public int x, y, width, height, columns, rows, fill, flags;
+    public short show, reserved2; public IntPtr reserved3, input, output, error;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct ProcessInfo { public IntPtr process, thread; public int processId, threadId; }
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool CreateProcess(string application, StringBuilder line, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, int flags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInfo info);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool TerminateJobObject(IntPtr job, uint code);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool TerminateProcess(IntPtr process, uint code);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
+  [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr thread);
+  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+  [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+  [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int which);
+
+  // 0 when the command finished, 1 when the job was ended and emptied, 2 when it did not empty.
+  public static int Outcome;
+
+  public static int Run(string line, uint limit) {
+    IntPtr job = CreateJobObject(IntPtr.Zero, null);
+    if (job == IntPtr.Zero) throw new Win32Exception();
+    StartupInfo startup = new StartupInfo();
+    startup.cb = Marshal.SizeOf(startup);
+    startup.flags = 0x100; // STARTF_USESTDHANDLES: the command writes to the pipes Packdeck reads.
+    startup.input = GetStdHandle(-10);
+    startup.output = GetStdHandle(-11);
+    startup.error = GetStdHandle(-12);
+    ProcessInfo info;
+    // CREATE_SUSPENDED, so the command cannot start a program before it is in the job.
+    if (!CreateProcess(null, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, true, 0x4, IntPtr.Zero, null, ref startup, out info)) throw new Win32Exception();
+    if (!AssignProcessToJobObject(job, info.process)) {
+      int error = Marshal.GetLastWin32Error();
+      TerminateProcess(info.process, 1);
+      throw new Win32Exception(error);
+    }
+    ResumeThread(info.thread);
+    uint code;
+    if (WaitForSingleObject(info.process, limit) == 0) {
+      GetExitCodeProcess(info.process, out code);
+      return unchecked((int)code);
+    }
+    TerminateJobObject(job, 1);
+    // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1) holds ActiveProcesses at byte 40.
+    IntPtr accounting = Marshal.AllocHGlobal(48);
+    for (int waited = 0; waited <= 10000; waited += 50) {
+      if (QueryInformationJobObject(job, 1, accounting, 48, IntPtr.Zero) && Marshal.ReadInt32(accounting, 40) == 0) {
+        Outcome = 1;
+        return 1;
+      }
+      Thread.Sleep(50);
+    }
+    Outcome = 2;
+    return 1;
+  }
+}
+'@
+try {
+  $code = [PackdeckJob]::Run($line, $limit)
+} catch {
+  # PowerShell would write the error as XML, since its error output is a pipe.
+  [Console]::Error.WriteLine("Could not start $line" + ': ' + $_.Exception.GetBaseException().Message)
+  exit 1
+}
+if ([PackdeckJob]::Outcome -eq 1) { exit ${STOPPED} }
+if ([PackdeckJob]::Outcome -eq 2) { exit ${NOT_STOPPED} }
+exit $code
+`;
+
+function quoteWindowsArgument(argument: string): string {
+  if (argument !== "" && !/[\s"]/.test(argument)) return argument;
+  return `"${argument.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+function isFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// Finds the command on PATH as Windows starts programs, and gives the command line that starts it.
+function windowsCommandLine(command: string, args: string[], env: NodeJS.ProcessEnv): string {
+  const pathKey = Object.keys(env).find((key) => key.toUpperCase() === "PATH");
+  for (const dir of (pathKey ? env[pathKey] ?? "" : "").split(";").filter(Boolean)) {
+    for (const extension of [".com", ".exe"]) {
+      const file = path.join(dir, command + extension);
+      if (isFile(file)) return [file, ...args].map(quoteWindowsArgument).join(" ");
+    }
+  }
+  // The npm Windows launcher is a command script, not an executable. Only fixed plugin arguments reach it.
+  if (command === "codex" && args.every((arg) => /^[a-z0-9@-]+$/.test(arg))) {
+    const cmd = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
+    return [cmd, "/d", "/c", "codex.cmd", ...args].map(quoteWindowsArgument).join(" ");
+  }
+  // Not on PATH: Windows searches its own folders too, and the launcher reports a command it cannot find.
+  return [command, ...args].map(quoteWindowsArgument).join(" ");
+}
+
+function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit): string {
+  const line = windowsCommandLine(command, args, env);
+  const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  try {
+    return execFileSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      // The job's wait takes milliseconds up to 0xFFFFFFFE; 0xFFFFFFFF would mean no limit.
+      env: { ...env, PACKDECK_JOB_LINE: line, PACKDECK_JOB_LIMIT: String(Math.min(limit.timeout, 0xfffffffe)) },
+      // The launcher keeps the time limit; this one only ends a launcher that never answers.
+      timeout: limit.timeout + 60_000,
+      killSignal: limit.killSignal,
+    });
+  } catch (error) {
+    const failed = error as NodeJS.ErrnoException & { status?: number | null; stdout?: string };
+    if (failed.status === STOPPED) throw timedOut(command, failed.stdout);
+    if (failed.status === NOT_STOPPED || failed.code === "ETIMEDOUT") throw notStopped(command);
+    throw error;
+  }
 }
 
 export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
@@ -276,37 +439,13 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   ]);
   return {
     run(command: string, args: string[]) {
-      const options: ExecFileSyncOptionsWithStringEncoding = {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-        env: agentEnvs.get(command),
-        // On macOS and Linux this puts the command in its own process group.
-        detached: process.platform !== "win32",
-        ...commandLimit(env),
-      };
-      const runOnce = (file: string, fileArgs: string[]) => {
-        const started = new Date();
-        try {
-          return execFileSync(file, fileArgs, options);
-        } catch (error) {
-          const failed = error as NodeJS.ErrnoException & { pid?: number };
-          if (failed.code === "ETIMEDOUT") endTimedOut(failed.pid, started);
-          throw error;
-        }
-      };
+      const commandEnv = agentEnvs.get(command) ?? process.env;
       try {
-        let stdout: string;
-        try {
-          stdout = runOnce(command, args);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (command !== "codex" || process.platform !== "win32" || code !== "ENOENT") throw error;
-          // The npm Windows launcher is a command script, not an executable. Only fixed plugin arguments reach it.
-          if (!args.every((arg) => /^[a-z0-9@-]+$/.test(arg))) throw error;
-          stdout = runOnce("cmd.exe", ["/d", "/c", "codex.cmd", ...args]);
-        }
-        return { code: 0, stdout, stderr: "" };
+        const run = process.platform === "win32" ? runInJob : runInGroup;
+        return { code: 0, stdout: run(command, args, commandEnv, commandLimit(env)), stderr: "" };
       } catch (error) {
+        // A command that may still be running must stop the change before its agent's settings are read or rolled back.
+        if (error instanceof PackdeckError) throw error;
         const failed = error as { status?: number; stdout?: string; stderr?: string; message?: string };
         return {
           code: typeof failed.status === "number" ? failed.status : 1,
