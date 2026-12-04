@@ -1,10 +1,14 @@
-import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
+import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { apply, clashes, restore } from "./apply.ts";
-import { homesFromEnv, pluginSlug } from "./paths.ts";
+import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
+import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
+import { homesFromEnv, packDir, pluginSlug } from "./paths.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
+  commandLimit,
+  CommandStillRunning,
   PackdeckError,
   addPackAtomic,
   assertUniqueNames,
@@ -15,6 +19,7 @@ import {
   loadSwitches,
   saveSettings,
   profileSkills,
+  removeTree,
   saveProfiles,
   saveSwitches,
   scanInstalled,
@@ -91,11 +96,33 @@ export function openEngine(options: EngineOptions) {
       const profiles = loadProfiles(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
-      profile.members.push({ packId, skillName });
+      profile.members.push(skillName === undefined ? { packId } : { packId, skillName });
       assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
       const report = profile.on ? apply(options.home, options, { profiles }) : null;
       saveProfiles(options.home, profiles);
       return { profile, report };
+    },
+    removeFromProfile(name: string, packId: string, skillName?: string): { profile: Profile; report: ApplyReport | null } {
+      const profiles = loadProfiles(options.home);
+      const profile = profiles.find((item) => item.name === name);
+      if (!profile) throw new PackdeckError(`no profile ${name}`);
+      const index = profile.members.findIndex((member) => member.packId === packId && member.skillName === skillName);
+      if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
+      const previousProfiles = structuredClone(profiles);
+      profile.members.splice(index, 1);
+      const report = apply(options.home, options, { profiles, previousProfiles });
+      saveProfiles(options.home, profiles);
+      return { profile, report };
+    },
+    removePack(packId: string): void {
+      const pack = loadPacks(options.home).find((item) => item.id === packId);
+      if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
+      const used = loadProfiles(options.home).find((profile) => profile.members.some((member) => member.packId === packId));
+      if (used) throw new PackdeckError(`remove ${packId} from profile ${used.name} first`);
+      if (loadSwitches(options.home).some((item) => item.packId === packId)) throw new PackdeckError(`restore settings before removing ${packId}`);
+      const target = path.resolve(packDir(options.home, packId));
+      if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
+      removeTree(target);
     },
     on(name: string): ApplyReport {
       return setProfile(options, name, true);
@@ -112,6 +139,10 @@ export function openEngine(options: EngineOptions) {
         throw new PackdeckError(`${name} names more than one skill; pass --pack`);
       }
       const chosen = new Set(skills.map((skill) => skill.packId));
+      if (chosen.has("installed:grok")) {
+        const guidance = !packId && chosen.size > 1 ? "; use --pack to select a supported copy" : "";
+        throw new PackdeckError(`Grok skill switching is unavailable to protect existing settings${guidance}`);
+      }
       const switches = loadSwitches(options.home).filter((item) => item.name !== name || !chosen.has(item.packId));
       for (const id of chosen) switches.push({ name, packId: id, enabled });
       const report = apply(options.home, options, { switches });
@@ -148,6 +179,8 @@ export function openEngine(options: EngineOptions) {
     },
     restore() {
       restore(options.home, options);
+      saveProfiles(options.home, loadProfiles(options.home).map((profile) => ({ ...profile, on: false })));
+      saveSwitches(options.home, []);
     },
   };
   return {
@@ -156,6 +189,8 @@ export function openEngine(options: EngineOptions) {
     scan: () => withWriteLock(options.home, () => engine.scan()),
     createProfile: (...args: Parameters<typeof engine.createProfile>) => withWriteLock(options.home, () => engine.createProfile(...args)),
     addToProfile: (...args: Parameters<typeof engine.addToProfile>) => withWriteLock(options.home, () => engine.addToProfile(...args)),
+    removeFromProfile: (...args: Parameters<typeof engine.removeFromProfile>) => withWriteLock(options.home, () => engine.removeFromProfile(...args)),
+    removePack: (...args: Parameters<typeof engine.removePack>) => withWriteLock(options.home, () => engine.removePack(...args)),
     on: (...args: Parameters<typeof engine.on>) => withWriteLock(options.home, () => engine.on(...args)),
     off: (...args: Parameters<typeof engine.off>) => withWriteLock(options.home, () => engine.off(...args)),
     skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => withWriteLock(options.home, () => engine.skillSwitch(...args)),
@@ -177,6 +212,7 @@ function isImport(home: string, id: string): boolean {
 }
 
 export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
+  commandLimit(env);
   const homes = homesFromEnv(env);
   const allowRoots = [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...homes.skillRoots.map((root) => root.path)];
   return openEngine({
@@ -188,41 +224,383 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
   });
 }
 
-function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
+function pause(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+type Limit = ReturnType<typeof commandLimit>;
+type Result = { code: number; stdout: string; stderr: string };
+
+function resultOf(command: string, run: SpawnSyncReturns<string>): Result {
+  const code = (run.error as NodeJS.ErrnoException | undefined)?.code;
+  return {
+    code: typeof run.status === "number" ? run.status : 1,
+    stdout: run.stdout ?? "",
+    stderr: run.stderr || (run.error ? `spawnSync ${command} ${code ?? run.error.message}` : ""),
+  };
+}
+
+function timedOut(command: string, stdout: string): Result {
+  return { code: 1, stdout, stderr: `spawnSync ${command} ETIMEDOUT` };
+}
+
+// On macOS and Linux the command leads its own process group, so it can be stopped with everything it started.
+// A terminal's Ctrl+C reaches only Packdeck's process group. So while Packdeck holds the command, including
+// while it waits for programs the command left running, a watcher outside that group sends the group the same
+// interrupt if Packdeck stops. The watcher starts first, so the command records its group in a file for it.
+// A program can ignore the interrupt - a noninteractive shell starts background programs that way - so after a
+// grace period the watcher kills the group. Once the group is empty it removes the command's record, if the record
+// still holds only what Packdeck wrote. It acts only on a record that
+// still shows it is the one Packdeck gave it, a folder reached through no link, and on a group file Packdeck's
+// command wrote.
+const watchParent = [
+  'parent=$1; record=$2; origin=$3',
+  'mine() { [ -d "$record" ] && [ ! -h "$record" ] && [ ! -h "${record%/*}" ] && [ -f "$record/origin" ] && [ ! -h "$record/origin" ] && [ "$(cat "$record/origin")" = "$origin" ]; }',
+  // ours LIST: the record holds exactly LIST, then "origin", and is mine.
+  'ours() { [ "$(ls -A "$record" | tr "\\n" ,)" = "$1origin," ] && mine; }',
+  'while kill -0 "$parent" 2>/dev/null; do sleep 0.2; done',
+  'mine || exit',
+  // Packdeck may have stopped before the command published its group. The command starts only once it has, so
+  // moving the record away claims it: if no group file is in it then, the command never starts.
+  '[ -s "$record/group" ] || sleep 1',
+  'if [ ! -s "$record/group" ]; then',
+  '  mv "$record" "$record-claimed" 2>/dev/null || exit',
+  '  record=$record-claimed',
+  '  [ -e "$record/group" ] || { ours "" && rm -f "$record/origin" && rmdir "$record"; exit; }',
+  '  n=0; while [ ! -s "$record/group" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done',
+  '  [ -s "$record/group" ] || exit',
+  'fi',
+  // A group the watcher cannot read or recognise cannot be stopped or checked, so its record stays.
+  'mine && [ -f "$record/group" ] && [ ! -h "$record/group" ] || exit',
+  'leader=$(cat "$record/group") || exit',
+  // Group 1 would reach every process the watcher may signal.
+  'case $leader in ""|0*|*[!0-9]*|1|???????????*) exit;; esac',
+  '[ "$leader" -le 2147483647 ] || exit',
+  'group=-$leader',
+  // dash's kill reads "-INT --" as a number, so signals are named with -s.
+  'kill -s INT -- "$group" 2>/dev/null',
+  'waited=0',
+  'while kill -s 0 -- "$group" 2>/dev/null; do',
+  // Five seconds after the interrupt the group is killed; ten seconds after that the record stays, unconfirmed.
+  '  [ $waited -eq 25 ] && kill -s KILL -- "$group" 2>/dev/null',
+  '  [ $waited -eq 75 ] && exit',
+  '  sleep 0.2; waited=$((waited + 1))',
+  'done',
+  // kill also fails for a group it may not signal, so only a process list without the group shows it is gone.
+  'groups=$(ps -A -o pgid=) || exit',
+  'for each in $groups; do [ "$each" = "$leader" ] && exit; done',
+  'ours group, && [ -f "$record/group" ] && [ ! -h "$record/group" ] || exit',
+  'rm -f "$record/group" "$record/origin" && rmdir "$record"',
+].join("\n");
+const recordGroup = 'printf %s "$$" > "$0" && exec "$@"';
+
+function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string, records: string): Result {
+  const deadline = Date.now() + limit.timeout;
+  const record = newCommandRecord(records);
+  const watcher = spawn("/bin/sh", ["-c", watchParent, "packdeck", String(process.pid), record, recordOrigin(record)], { detached: true, stdio: "ignore" });
+  // A watcher that fails to start reports it here, after Packdeck has already refused to run the command.
+  watcher.on("error", () => {});
+  watcher.unref();
+  const stopped = () => {
+    watcher.kill();
+    removeCommandRecord(record);
+  };
+  if (!watcher.pid) {
+    stopped();
+    throw new PackdeckError(`Could not start ${command}: /bin/sh did not start`);
+  }
+  const run = spawnSync("/bin/sh", ["-c", recordGroup, path.join(record, "group"), command, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env,
+    detached: true,
+    ...limit,
+  });
+  // However the run ended - the command finished, hit the time limit or wrote too much output - programs it
+  // started may still be in its group and could write the agent's settings. They get what is left of the limit.
+  // If emptyGroup cannot confirm the group stopped it throws, and the watcher and record stay for a later Packdeck.
+  const finished = run.pid > 1 ? emptyGroup(run.pid, deadline, command, home) : true;
+  stopped();
+  return finished ? resultOf(command, run) : timedOut(command, run.stdout ?? "");
+}
+
+// Waits until the group is empty and says whether it emptied by the deadline; at the deadline it kills the group.
+function emptyGroup(leader: number, deadline: number, command: string, home: string): boolean {
+  // Only ESRCH shows the group is gone; a group Packdeck may not signal, or any other failure, is not confirmed.
+  const exists = () => {
+    try {
+      process.kill(-leader, 0);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+      if ((error as NodeJS.ErrnoException).code === "EPERM") return true;
+      throw new CommandStillRunning(command, home);
+    }
+  };
+  let killedAt = 0;
+  while (exists()) {
+    if (!killedAt && Date.now() >= deadline) {
+      try {
+        process.kill(-leader, "SIGKILL");
+      } catch (error) {
+        // ESRCH: the group emptied just now. Anything else leaves it unconfirmed.
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw new CommandStillRunning(command, home);
+      }
+      killedAt = Date.now();
+    }
+    if (killedAt && Date.now() - killedAt >= 10_000) throw new CommandStillRunning(command, home);
+    pause(50);
+  }
+  return !killedAt;
+}
+
+// Windows has no process groups, so the command runs in a job object. It starts suspended and joins the job
+// before it runs; every program it starts joins the job too and cannot leave it. The launcher waits until the job
+// holds no process, and at the time limit ends the whole job and waits for that. The job also ends if the launcher
+// itself is stopped. Packdeck tracks nothing by process id. The job is named, so a later Packdeck can tell whether
+// it still holds a program, and the launcher writes how the command ended to a file only once that is confirmed:
+// "exited", "stopped" at the time limit, or "not-started". A launcher that ends any other way confirms nothing.
+const jobLauncher = `$ErrorActionPreference = 'Stop'
+# Progress records would reach the command's error output, which Packdeck reads.
+$ProgressPreference = 'SilentlyContinue'
+$line = $env:PACKDECK_JOB_LINE
+$limit = [uint32]$env:PACKDECK_JOB_LIMIT
+$name = $env:PACKDECK_JOB_NAME
+$result = $env:PACKDECK_JOB_RESULT
+$record = [IO.Path]::GetDirectoryName($result)
+foreach ($key in 'PACKDECK_JOB_LINE', 'PACKDECK_JOB_LIMIT', 'PACKDECK_JOB_NAME', 'PACKDECK_JOB_RESULT') {
+  [Environment]::SetEnvironmentVariable($key, $null)
+}
+try {
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+public static class PackdeckJob {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct StartupInfo {
+    public int cb; public string reserved, desktop, title;
+    public int x, y, width, height, columns, rows, fill, flags;
+    public short show, reserved2; public IntPtr reserved3, input, output, error;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct ProcessInfo { public IntPtr process, thread; public int processId, threadId; }
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool CreateProcess(string application, StringBuilder line, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, int flags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInfo info);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool TerminateJobObject(IntPtr job, uint code);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool TerminateProcess(IntPtr process, uint code);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
+  [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr thread);
+  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+  [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+  [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int which);
+
+  // 0 when the job emptied by itself, 1 when it was ended at the time limit and emptied, 2 when it did not empty.
+  public static int Outcome;
+  // True from the command's start until the launcher confirms it and everything it started have stopped.
+  public static bool Running;
+
+  static bool Empty(IntPtr job, IntPtr accounting) {
+    // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1) holds ActiveProcesses at byte 40.
+    if (!QueryInformationJobObject(job, 1, accounting, 48, IntPtr.Zero)) throw new Win32Exception();
+    return Marshal.ReadInt32(accounting, 40) == 0;
+  }
+
+  public static int Run(string line, uint limit, string name, string record) {
+    Stopwatch clock = Stopwatch.StartNew();
+    IntPtr job = CreateJobObject(IntPtr.Zero, name);
+    if (job == IntPtr.Zero) throw new Win32Exception();
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9): LimitFlags at byte 16, KILL_ON_JOB_CLOSE, so a stopped
+    // launcher takes the job with it.
+    int size = IntPtr.Size == 8 ? 144 : 112;
+    IntPtr limits = Marshal.AllocHGlobal(size);
+    for (int offset = 0; offset < size; offset += 4) Marshal.WriteInt32(limits, offset, 0);
+    Marshal.WriteInt32(limits, 16, 0x2000);
+    if (!SetInformationJobObject(job, 9, limits, size)) throw new Win32Exception();
+    StartupInfo startup = new StartupInfo();
+    startup.cb = Marshal.SizeOf(startup);
+    startup.flags = 0x100; // STARTF_USESTDHANDLES: the command writes to the pipes Packdeck reads.
+    startup.input = GetStdHandle(-10);
+    startup.output = GetStdHandle(-11);
+    startup.error = GetStdHandle(-12);
+    ProcessInfo info;
+    // CREATE_SUSPENDED, so the command cannot start a program before it is in the job.
+    if (!CreateProcess(null, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, true, 0x4, IntPtr.Zero, null, ref startup, out info)) throw new Win32Exception();
+    Running = true;
+    if (!AssignProcessToJobObject(job, info.process)) {
+      int error = Marshal.GetLastWin32Error();
+      // Still suspended, so it started nothing; it has stopped once its exit is seen.
+      if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
+      throw new Win32Exception(error);
+    }
+    // "started" tells a later Packdeck the command ran. A later Packdeck moves the record of a launcher whose job
+    // it does not find, and then "started" cannot be written, so the command never runs; once the job exists, a
+    // later Packdeck refuses.
+    try {
+      // With the launcher's session, the only one where a later Packdeck can find its job.
+      File.WriteAllText(Path.Combine(record, "started"), Process.GetCurrentProcess().SessionId.ToString());
+    } catch {
+      if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
+      throw;
+    }
+    ResumeThread(info.thread);
+    IntPtr accounting = Marshal.AllocHGlobal(48);
+    uint code = 1;
+    // The command's own exit does not end the wait: a program it started may still write settings.
+    if (WaitForSingleObject(info.process, limit) == 0) {
+      GetExitCodeProcess(info.process, out code);
+      while (clock.ElapsedMilliseconds < limit) {
+        if (Empty(job, accounting)) {
+          Running = false;
+          return unchecked((int)code);
+        }
+        Thread.Sleep(50);
+      }
+    }
+    TerminateJobObject(job, 1);
+    for (int waited = 0; waited <= 10000; waited += 50) {
+      if (Empty(job, accounting)) {
+        Running = false;
+        Outcome = 1;
+        return 1;
+      }
+      Thread.Sleep(50);
+    }
+    Outcome = 2;
+    return 1;
+  }
+}
+'@
+  $code = [PackdeckJob]::Run($line, $limit, $name, $record)
+} catch {
+  # PowerShell would write the error as XML, since its error output is a pipe.
+  $message = $_.Exception.GetBaseException().Message
+  # Add-Type itself may have failed, before the class exists.
+  if (([Management.Automation.PSTypeName]'PackdeckJob').Type -and [PackdeckJob]::Running) {
+    [Console]::Error.WriteLine("Could not confirm that $line stopped: $message")
+    exit 1
+  }
+  [Console]::Error.WriteLine("Could not start $line" + ': ' + $message)
+  [IO.File]::WriteAllText($result, 'not-started')
+  exit 1
+}
+if ([PackdeckJob]::Running -or [PackdeckJob]::Outcome -eq 2) { exit 1 }
+if ([PackdeckJob]::Outcome -eq 1) {
+  [IO.File]::WriteAllText($result, 'stopped')
+  exit 1
+}
+[IO.File]::WriteAllText($result, 'exited')
+exit $code
+`;
+
+function quoteWindowsArgument(argument: string): string {
+  if (argument !== "" && !/[\s"]/.test(argument)) return argument;
+  return `"${argument.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+function isFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// Windows variable names ignore case. When two names differ only in case, Node passes a child the first in
+// sorted order, so the launcher, its command and the PATH lookup below all use that one.
+function windowsEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const seen = new Set<string>();
+  const kept: NodeJS.ProcessEnv = {};
+  for (const key of Object.keys(env).sort()) {
+    if (seen.has(key.toUpperCase()) || env[key] === undefined) continue;
+    seen.add(key.toUpperCase());
+    kept[key] = env[key];
+  }
+  return kept;
+}
+
+// Finds the command on PATH as Windows starts programs, and gives the command line that starts it.
+function windowsCommandLine(command: string, args: string[], env: NodeJS.ProcessEnv): string {
+  const pathKey = Object.keys(env).find((key) => key.toUpperCase() === "PATH");
+  for (const dir of (pathKey ? env[pathKey] ?? "" : "").split(";").filter(Boolean)) {
+    for (const extension of [".com", ".exe"]) {
+      const file = path.join(dir, command + extension);
+      if (isFile(file)) return [file, ...args].map(quoteWindowsArgument).join(" ");
+    }
+  }
+  // The npm Windows launcher is a command script, not an executable. Only fixed plugin arguments reach it.
+  if (command === "codex" && args.every((arg) => /^[a-z0-9@-]+$/.test(arg))) {
+    const cmd = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
+    return [cmd, "/d", "/c", "codex.cmd", ...args].map(quoteWindowsArgument).join(" ");
+  }
+  // Not on PATH: Windows searches its own folders too, and the launcher reports a command it cannot find.
+  return [command, ...args].map(quoteWindowsArgument).join(" ");
+}
+
+function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string, records: string): Result {
+  const childEnv = windowsEnv(env);
+  const line = windowsCommandLine(command, args, childEnv);
+  const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const record = newCommandRecord(records);
+  const name = `Local\\packdeck-${randomUUID()}`;
+  try {
+    fs.writeFileSync(path.join(record, "job"), name);
+  } catch (error) {
+    removeCommandRecord(record);
+    throw error;
+  }
+  const result = path.join(record, "result");
+  const run = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    // The job's wait takes milliseconds up to 0xFFFFFFFE; 0xFFFFFFFF would mean no limit.
+    env: { ...childEnv, PACKDECK_JOB_LINE: line, PACKDECK_JOB_LIMIT: String(Math.min(limit.timeout, 0xfffffffe)), PACKDECK_JOB_NAME: name, PACKDECK_JOB_RESULT: result },
+    // The launcher keeps the time limit; this one only ends a launcher that never answers.
+    timeout: limit.timeout + 60_000,
+    killSignal: limit.killSignal,
+  });
+  let outcome = "not-started";
+  // A launcher that never started ran nothing. Otherwise only the launcher's written result confirms the job
+  // emptied: a launcher that was stopped, for running too long or writing too much output, or that ended abruptly,
+  // can leave an exit status without confirming it.
+  if (run.pid) {
+    try {
+      outcome = fs.readFileSync(result, "utf8");
+    } catch {
+      outcome = "";
+    }
+  }
+  if (!["exited", "stopped", "not-started"].includes(outcome)) throw new CommandStillRunning(command, home);
+  removeCommandRecord(record);
+  return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
+}
+
+export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   const homeEnv = (override: string, native: string, home: string) =>
     env[override] ? { ...env, [native]: path.resolve(home) } : env;
   const agentEnvs = new Map([
     ["claude", homeEnv("PACKDECK_CLAUDE_HOME", "CLAUDE_CONFIG_DIR", homes.claude)],
     ["codex", homeEnv("PACKDECK_CODEX_HOME", "CODEX_HOME", homes.codex)],
-    ["grok", homeEnv("PACKDECK_GROK_HOME", "GROK_HOME", homes.grok)],
   ]);
+  // The folder each agent's command writes its settings in.
+  const agentHomes = new Map([["claude", homes.claude], ["codex", homes.codex]]);
   return {
-    run(command: string, args: string[]) {
-      const options: ExecFileSyncOptionsWithStringEncoding = {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-        env: agentEnvs.get(command),
-      };
-      try {
-        let stdout: string;
-        try {
-          stdout = execFileSync(command, args, options);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (command !== "codex" || process.platform !== "win32" || code !== "ENOENT") throw error;
-          // The npm Windows launcher is a command script, not an executable. Only fixed plugin arguments reach it.
-          if (!args.every((arg) => /^[a-z0-9@-]+$/.test(arg))) throw error;
-          stdout = execFileSync("cmd.exe", ["/d", "/c", "codex.cmd", ...args], options);
-        }
-        return { code: 0, stdout, stderr: "" };
-      } catch (error) {
-        const failed = error as { status?: number; stdout?: string; stderr?: string; message?: string };
-        return {
-          code: typeof failed.status === "number" ? failed.status : 1,
-          stdout: String(failed.stdout ?? ""),
-          stderr: String(failed.stderr || failed.message || ""),
-        };
-      }
+    run(command: string, args: string[]): Result {
+      const run = process.platform === "win32" ? runInJob : runInGroup;
+      return run(command, args, agentEnvs.get(command) ?? process.env, commandLimit(env), agentHomes.get(command) ?? homes.gemini, homes.packdeck);
     },
   };
 }

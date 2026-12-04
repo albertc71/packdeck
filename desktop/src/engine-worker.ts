@@ -1,0 +1,26 @@
+import { createPanelRequests } from "../../src/panel-requests.ts";
+
+type Message = { id: number; name: string; input: unknown };
+
+// The engine runs git and agent commands synchronously, so it lives in this
+// separate process to keep the window responsive.
+// A setting the engine refuses, such as a bad PACKDECK_COMMAND_TIMEOUT_MS, is answered to every request
+// rather than stopping this process, so the panel shows the reason.
+let handlers: Record<string, (input: unknown) => unknown> = {};
+let refused: unknown;
+try {
+  handlers = createPanelRequests() as unknown as Record<string, (input: unknown) => unknown>;
+} catch (error) {
+  refused = error;
+}
+
+process.parentPort.on("message", ({ data }: { data: Message }) => {
+  const { id, name, input } = data;
+  try {
+    if (refused) throw refused;
+    if (!Object.hasOwn(handlers, name)) throw new Error(`Unknown Packdeck request: ${name}`);
+    process.parentPort.postMessage({ id, ok: true, value: handlers[name](input) });
+  } catch (error) {
+    process.parentPort.postMessage({ id, ok: false, message: error instanceof Error ? error.message : String(error) });
+  }
+});

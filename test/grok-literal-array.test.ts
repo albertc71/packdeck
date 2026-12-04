@@ -25,56 +25,69 @@ function withGrokConfig(t: TestContext, original: string) {
   return { engine, homes, read: () => fs.readFileSync(config, "utf8") };
 }
 
-test("Grok apply and restore keep literal plugin paths intact (SCR-119)", (t) => {
+test("disabled Grok writes preserve literal plugin paths through profile switches and restore", (t) => {
   const paths = "'/home/me/plugins', 'C:\\Tools\\plugins] local\\'";
-  const original = `${fixture}\n[plugins]\npaths = [${paths}]\n`;
-  const { engine, homes, read } = withGrokConfig(t, original);
-  const generated = JSON.stringify(path.join(homes.packdeck, "generated", "marketplace", "plugins"));
+  const original = `${fixture}
+[plugins]
+paths = [${paths}] # keep this comment
+`;
+  const { engine, read } = withGrokConfig(t, original);
 
   engine.on(profile);
-  assert.equal(read().split("\n").find((line) => line.startsWith("paths = ")), `paths = [${paths}, ${generated}]`);
-
+  assert.equal(read(), original);
+  engine.off(profile);
+  assert.equal(read(), original);
   engine.restore();
   assert.equal(read(), original);
 });
 
-test("Grok restore returns a previously literal profile plugin after a switch removes it (SCR-119)", (t) => {
-  const neighbor = `'workspace "preview"'`;
-  const original = `${fixture}\n[plugins]\nenabled = [${neighbor}, 'pd-daily-mix']\n`;
+test("disabled Grok writes preserve existing literal plugin entries through switching and restore", (t) => {
+  const original = `${fixture}
+[plugins]
+enabled = ['workspace "preview"', 'pd-daily-mix']
+`;
   const { engine, read } = withGrokConfig(t, original);
 
   engine.on(profile);
-  assert.equal(read().split("\n").find((line) => line.startsWith("enabled = ")), `enabled = [${neighbor}, 'pd-daily-mix']`);
-
+  assert.equal(read(), original);
   engine.off(profile);
-  const off = read().split("\n");
-  assert.equal(off.find((line) => line.startsWith("enabled = ")), `enabled = [${neighbor}]`);
-  assert.equal(off.find((line) => line.startsWith("disabled = ")), 'disabled = ["pd-daily-mix"]');
-
+  assert.equal(read(), original);
   engine.restore();
   assert.equal(read(), original);
 });
 
-test("Grok re-adds a removed plugin in its original literal spelling before restore (SCR-119)", (t) => {
-  const enabled = `enabled = ['workspace "preview"', 'pd-daily-mix']`;
-  const original = `${fixture}\n[plugins]\n${enabled}\n`;
+test("disabled Grok writes leave literal plugin entries unchanged across repeated switches", (t) => {
+  const original = `${fixture}
+[plugins]
+enabled = ['workspace "preview"', 'pd-daily-mix']
+`;
   const { engine, read } = withGrokConfig(t, original);
 
   engine.on(profile);
+  assert.equal(read(), original);
   engine.off(profile);
+  assert.equal(read(), original);
   engine.on(profile);
-  assert.equal(read().split("\n").find((line) => line.startsWith("enabled = ")), enabled);
-
+  assert.equal(read(), original);
   engine.restore();
   assert.equal(read(), original);
 });
 
 for (const delimiter of ['"""', "'''"]) {
-  test(`Grok refuses to rewrite an unsupported ${delimiter} path (SCR-124)`, (t) => {
-    const original = `${fixture}\n[plugins]\npaths = [${delimiter}\n/home/me/plugins\n${delimiter}]\n`;
+  test(`disabled Grok writes leave ${delimiter} multiline paths untouched`, (t) => {
+    const original = `${fixture}
+[plugins]
+paths = [${delimiter}
+/home/me/plugins
+${delimiter}]
+`;
     const { engine, read } = withGrokConfig(t, original);
 
-    assert.throws(() => engine.on(profile), /multiline TOML strings in arrays are not supported/);
+    engine.on(profile);
+    assert.equal(read(), original);
+    engine.off(profile);
+    assert.equal(read(), original);
+    engine.restore();
     assert.equal(read(), original);
   });
 }

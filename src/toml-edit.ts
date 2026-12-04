@@ -1,6 +1,5 @@
 /**
- * Edits one TOML table, assignment or string array and leaves every other line in place.
- * Codex and Grok keep comments in these files; a rewrite would drop them.
+ * Codex keeps comments in its TOML settings; a rewrite would drop them.
  */
 
 export function upsertTable(text: string, header: string, assignments: Record<string, string> | null): string {

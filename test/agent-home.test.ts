@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import childProcess, { type ExecFileSyncOptions } from "node:child_process";
+import childProcess, { type SpawnSyncOptions } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -14,6 +14,19 @@ const agents = [
   { name: "codex", native: "CODEX_HOME", override: "PACKDECK_CODEX_HOME", file: "config.toml", skill: "ponytail", pack: "ponytail" },
   { name: "grok", native: "GROK_HOME", override: "PACKDECK_GROK_HOME", file: "config.toml", skill: "ub-mode", pack: "ub" },
 ] as const;
+
+// The agent command a launch runs. The runner starts agent commands through a launcher that holds everything
+// they start: /bin/sh given the command after its script and the file its group goes in, or on Windows PowerShell given
+// the command line in PACKDECK_JOB_LINE, where a codex without codex.exe runs as "cmd.exe /d /c codex.cmd".
+// The command line here has no quoted arguments.
+function agentCommand(program: string, args: string[], env: NodeJS.ProcessEnv | undefined): string[] {
+  if (env?.PACKDECK_JOB_LINE) {
+    const words = env.PACKDECK_JOB_LINE.split(" ");
+    const [file, ...rest] = path.win32.basename(words[0]).toLowerCase() === "cmd.exe" ? words.slice(3) : words;
+    return [path.win32.basename(file, path.win32.extname(file)), ...rest];
+  }
+  return program === "/bin/sh" ? args.slice(3) : [program, ...args];
+}
 
 for (const mode of ["default", "native", "override"] as const) {
   test(`profile settings, commands and installed skills agree in ${mode} agent homes`, (t) => {
@@ -30,9 +43,10 @@ for (const mode of ["default", "native", "override"] as const) {
       return home;
     });
     const launches: Array<{ agent: string; action: string; env: NodeJS.ProcessEnv | undefined }> = [];
-    const launch = t.mock.method(childProcess, "execFileSync", (agent: string, args: string[], options: ExecFileSyncOptions) => {
+    const launch = t.mock.method(childProcess, "spawnSync", (program: string, programArgs: string[], options: SpawnSyncOptions) => {
+      const [agent, ...args] = agentCommand(program, programArgs, options.env);
       launches.push({ agent, action: args[1], env: options.env });
-      return agent === "grok" && args[1] === "list" ? "[]" : "";
+      return { pid: 0, status: 0, signal: null, output: [], stdout: agent === "grok" && args[1] === "list" ? "[]" : "", stderr: "" };
     });
     syncBuiltinESMExports();
     t.after(() => {
@@ -55,13 +69,13 @@ for (const mode of ["default", "native", "override"] as const) {
       settingsWritten: fs.existsSync(files[index]),
     })), agents.map(({ name, native }, index) => ({
       agent: name,
-      homes: [mode === "override" ? selected[index] : env[native]],
-      settingsWritten: true,
+      homes: name === "grok" ? [] : [mode === "override" ? selected[index] : env[native]],
+      settingsWritten: name !== "grok",
     })));
     const settings = JSON.parse(fs.readFileSync(files[0], "utf8"));
     assert.equal(settings.enabledPlugins["pd-matt-pocock@packdeck"], false);
     assert.match(fs.readFileSync(files[1], "utf8"), /\[plugins\."pd-matt-pocock@packdeck"\]\nenabled = false/);
-    assert.match(fs.readFileSync(files[2], "utf8"), /disabled = \["pd-matt-pocock"\]/);
+    assert.equal(fs.existsSync(files[2]), false);
     assert.deepEqual(engine.scan().map(({ packId, name }) => `${packId}/${name}`).sort(), [
       "installed:claude/tdd", "installed:codex/ponytail", "installed:grok/ub-mode",
     ]);
