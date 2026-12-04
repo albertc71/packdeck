@@ -99,7 +99,7 @@
       const lock = profiles().find(profile => profile.members.some(m => m.packId === p.id))
       const switched = state.data?.switches.some(s => s.packId === p.id)
       const head = [button(`${open ? '⌄' : '›'} ${p.id}`, () => { if (state.packs.has(p.id)) state.packs.delete(p.id); else state.packs.add(p.id); render() }, { class: 'link grow', 'aria-expanded': String(open), 'data-focus-key': `pack:${p.id}` }), label(grokOnly(p) ? 'Grok · Read-only' : p.libraryOnly ? 'Library-only' : installed ? 'Installed' : p.commit ? `@${p.commit.slice(0, 7)}` : 'Local', 'badge'), current() && !p.libraryOnly && !grokOnly(p) ? button('+ Pack', () => addMember(p.id), { disabled: current().members.some(m => m.packId === p.id && !m.skillName), 'data-focus-key': `pack-add:${p.id}` }) : null]
-      const body = [label(`${p.author} · ${p.skills.length} skills`)]
+      const body = [label(`${p.author} · ${count(p.skills.length, 'skill')}`)]
       if (p.libraryOnly) body.push(label('This pack is available in the library only.'))
       else for (const s of (query || state.filter === 'overrides' ? matches : p.skills)) {
         const inside = inProfile(current(), p.id, s.name), clash = !inside && current() && memberSkills(current()).some(x => x.name === s.name)
