@@ -263,7 +263,10 @@ const watchParent = [
   '  n=0; while [ ! -s "$record/group" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done',
   '  [ -s "$record/group" ] || exit',
   'fi',
-  'group=-$(cat "$record/group")',
+  // A group the watcher cannot read or recognise cannot be stopped or checked, so its record stays.
+  'leader=$(cat "$record/group") || exit',
+  'case $leader in ""|0*|*[!0-9]*) exit;; esac',
+  'group=-$leader',
   // dash's kill reads "-INT --" as a number, so signals are named with -s.
   'kill -s INT -- "$group" 2>/dev/null',
   'waited=0',
@@ -273,7 +276,12 @@ const watchParent = [
   '  [ $waited -eq 75 ] && exit',
   '  sleep 0.2; waited=$((waited + 1))',
   'done',
-  'rm -f "$record/group"; rmdir "$record"',
+  // kill also fails for a group it may not signal, so only a process list without the group shows it is gone.
+  'groups=$(ps -A -o pgid=) || exit',
+  'for each in $groups; do [ "$each" = "$leader" ] && exit; done',
+  // The record is removed only while it holds nothing but its group.
+  '[ "$(ls -A "$record")" = group ] && [ -f "$record/group" ] && [ ! -h "$record/group" ] || exit',
+  'rm -f "$record/group" && rmdir "$record"',
 ].join("\n");
 const recordGroup = 'printf %s "$$" > "$0" && exec "$@"';
 
@@ -309,12 +317,15 @@ function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, lim
 
 // Waits until the group is empty and says whether it emptied by the deadline; at the deadline it kills the group.
 function emptyGroup(leader: number, deadline: number, command: string, home: string): boolean {
+  // Only ESRCH shows the group is gone; a group Packdeck may not signal, or any other failure, is not confirmed.
   const exists = () => {
     try {
       process.kill(-leader, 0);
       return true;
     } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "EPERM";
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+      if ((error as NodeJS.ErrnoException).code === "EPERM") return true;
+      throw new CommandStillRunning(command, home);
     }
   };
   let killedAt = 0;

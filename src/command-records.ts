@@ -7,8 +7,8 @@ import { PackdeckError } from "./store.ts";
 // it started have stopped. A folder outlives a Packdeck that was stopped or could not confirm that, so a later
 // Packdeck can tell whether those programs may still write an agent's settings before it reads or changes them.
 // On macOS and Linux the folder holds the command's process group in "group"; on Windows, its job's name in "job"
-// and the launcher's "result". A folder is removed only once it shows its command stopped; anything Packdeck cannot
-// read keeps settings untouched, and anything that is not a record of this form is left alone.
+// and the launcher's "result". A folder is removed only once it holds nothing but those files and shows its command
+// stopped. Anything Packdeck cannot read or confirm keeps settings untouched, and is left as it is.
 const recordName = /^command-[A-Za-z0-9]{6}(-claimed)?$/;
 const recordFiles = ["group", "job", "result"];
 
@@ -21,7 +21,17 @@ export function newCommandRecord(home: string): string {
   return fs.mkdtempSync(path.join(recordsFolder(home), "command-"));
 }
 
+// Checks the whole record before anything in it is changed, so a folder holding anything else is left alone.
+function assertRecordOnly(record: string): void {
+  for (const entry of fs.readdirSync(record, { withFileTypes: true })) {
+    if (!recordFiles.includes(entry.name) || !entry.isFile()) {
+      throw new PackdeckError(`Packdeck found ${entry.name}, which it did not write, in its agent command record ${record}, so it stopped before reading or changing settings: the command may still be running`);
+    }
+  }
+}
+
 export function removeCommandRecord(record: string): void {
+  assertRecordOnly(record);
   for (const file of recordFiles) fs.rmSync(path.join(record, file), { force: true });
   fs.rmdirSync(record);
 }
@@ -34,18 +44,18 @@ export function assertCommandsStopped(home: string): void {
   const folder = recordsFolder(home);
   let names: string[];
   try {
-    if (fs.lstatSync(folder).isSymbolicLink()) refuse(folder);
+    if (!fs.lstatSync(folder).isDirectory()) throw new Error("not a folder");
     names = fs.readdirSync(folder);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    if (error instanceof PackdeckError) throw error;
-    refuse(folder);
+    throw new PackdeckError(`Packdeck could not read the records of agent commands it started in ${folder}, so it stopped before reading or changing settings: one may still be running`);
   }
   for (const name of names) {
     let record = path.join(folder, name);
     if (!recordName.test(name)) continue;
     try {
       if (!fs.lstatSync(record).isDirectory()) continue;
+      assertRecordOnly(record);
       if (process.platform === "win32") {
         if (jobRunning(record)) refuse(record);
       } else {
@@ -121,7 +131,8 @@ function jobRunning(record: string): boolean {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
-  if (!/^Local\\packdeck-[0-9a-f-]{36}$/.test(name)) return name !== "";
+  // An empty or unrecognised name names no job that can be checked, so it cannot show the command never started.
+  if (!/^Local\\packdeck-[0-9a-f-]{36}$/.test(name)) return true;
   const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const check = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobCheck, "utf16le").toString("base64")], {
     stdio: "ignore",
