@@ -596,13 +596,16 @@ test("Git's settings clear a credential helper that the person's Git configurati
   // A fresh environment, as Packdeck gives Git: an inherited GIT_CONFIG_PARAMETERS or GIT_ASKPASS
   // would decide which helper runs before this configuration is read.
   const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: config, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "" };
-  const ask = (args: string[]) => spawnSync("git", [...args, "credential", "fill"], { cwd: dir, env, input: "protocol=https\nhost=github.com\n\n", encoding: "utf8" });
+  // Git records each program it starts before starting it. The helper runs through Git's shell,
+  // which can fail to start on Windows, so the record, not the helper's own mark, says it was asked.
+  const ask = (args: string[], trace: string) => {
+    spawnSync("git", [...args, "credential", "fill"], { cwd: dir, env: { ...env, GIT_TRACE2_EVENT: trace }, input: "protocol=https\nhost=github.com\n\n", encoding: "utf8" });
+    return fs.readFileSync(trace, "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((event) => event.event === "child_start" && JSON.stringify(event.argv).includes(marker.replaceAll("\\", "/")));
+  };
   const hardened = hardenedGit(new URL("https://github.com/example/skills.git"), { address: "140.82.112.3", family: 4 }, path.join(dir, "no-hooks"));
-  ask(hardened);
-  assert.equal(fs.existsSync(marker), false);
-  // Without those settings the same configuration runs the helper, so the check above can fail.
-  ask([]);
-  assert.equal(fs.existsSync(marker), true);
+  assert.deepEqual(ask(hardened, path.join(dir, "hardened.json")), []);
+  // Without those settings the same configuration starts the helper, so the check above can fail.
+  assert.equal(ask([], path.join(dir, "plain.json")).length, 1);
 });
 
 test("decompressing one large file stops at the two-minute limit part way through and leaves no scratch", async (t) => {
