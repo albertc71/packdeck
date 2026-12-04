@@ -14,8 +14,9 @@ import { PackdeckError } from "./store.ts";
 // and shows its command stopped.
 // Anything Packdeck cannot read or confirm keeps settings untouched, and is left as it is.
 const recordName = /^command-[A-Za-z0-9]{6}(-claimed)?$/;
-// "origin" goes last, so a record interrupted while it is removed still shows it is Packdeck's.
-const recordFiles = ["group", "job", "started", "result", "origin"];
+// "origin" goes last, so a record interrupted while it is removed still shows it is Packdeck's, and "started" goes
+// before "job", so it never shows a command started without naming the job to check.
+const recordFiles = ["group", "started", "result", "job", "origin"];
 
 function recordsFolder(home: string): string {
   return path.join(home, "commands");
@@ -168,8 +169,9 @@ function jobRunning(record: string): boolean {
   try {
     name = fs.readFileSync(path.join(record, "job"), "utf8");
   } catch (error) {
-    // Packdeck names the job before it starts the launcher, so a record without one started nothing.
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    // Packdeck names the job before it starts the launcher, so a record without one started nothing, unless it shows
+    // the launcher let its command run, when the job that would show it stopped is no longer named.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return exists(path.join(record, "started"));
     throw error;
   }
   // An empty or unrecognised name names no job that can be checked, so it cannot show the command never started.

@@ -216,8 +216,7 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
       // A Codex plugin restore already removed, or found gone, stays no longer Packdeck's: a copy in Codex's cache
       // later is not one Packdeck installed.
       const now = loadState(home);
-      fs.writeFileSync(journal, previousState);
-      const restored = loadState(home);
+      const restored = JSON.parse(previousState) as StateFile;
       for (const [file, book] of Object.entries(restored.files)) {
         if (book.codexInstalls) book.codexInstalls = book.codexInstalls.filter((id) => now.files[file]?.codexInstalls?.includes(id));
       }
@@ -771,11 +770,19 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       const result = options.runner.run("codex", ["plugin", "remove", id]);
       const after = fs.existsSync(book.path) ? fs.readFileSync(book.path, "utf8") : null;
       if (after !== current) options[writes]?.push({ file: book.path, before: current, after });
-      if (result.code !== 0) throw new PackdeckError(`Codex could not remove ${id}: ${result.stderr || result.stdout}`);
+      if (result.code !== 0) {
+        // A removal that failed after deleting the cached copy has still ended Packdeck's install.
+        if (!hasCodexVersion(options.homes.codex, id.split("@")[0])) retireCodexInstall(home, state, book, id);
+        throw new PackdeckError(`Codex could not remove ${id}: ${result.stderr || result.stdout}`);
+      }
     }
-    book.codexInstalls = book.codexInstalls?.filter((item) => item !== id);
-    saveState(home, state);
+    retireCodexInstall(home, state, book, id);
   }
+}
+
+function retireCodexInstall(home: string, state: StateFile, book: StateFile["files"][string], id: string): void {
+  book.codexInstalls = book.codexInstalls?.filter((item) => item !== id);
+  saveState(home, state);
 }
 
 function registerWithAgents(
