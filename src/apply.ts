@@ -713,6 +713,28 @@ function hasCodexVersion(home: string, slug: string): boolean {
   }
 }
 
+// Names each version directory Codex keeps for a plugin with the identity of the directory itself, so a copy put back
+// under the same name after the original was deleted does not read as the original.
+function codexVersions(home: string, slug: string): string {
+  const cache = path.join(home, "plugins", "cache", "packdeck", slug);
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(cache, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return "";
+    throw error;
+  }
+  return entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => {
+      const stat = fs.lstatSync(path.join(cache, entry.name), { bigint: true });
+      return `${entry.name}/${stat.dev}/${stat.ino}/${stat.birthtimeNs}`;
+    })
+    .sort()
+    .join(",");
+}
+
 function registerCodex(
   home: string,
   codex: string,
@@ -769,13 +791,14 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       }
       // Packdeck gives up the install before Codex may delete it: if Packdeck stops or fails before it sees the
       // outcome, a copy found later may be one installed by hand, so it is left alone. Only a removal that failed and
-      // left the copy in place gives the install back.
+      // left every version directory of the original copy in place gives the install back.
+      const original = codexVersions(options.homes.codex, id.split("@")[0]);
       retireCodexInstall(home, state, book, id);
       const result = options.runner.run("codex", ["plugin", "remove", id]);
       const after = fs.existsSync(book.path) ? fs.readFileSync(book.path, "utf8") : null;
       if (after !== current) options[writes]?.push({ file: book.path, before: current, after });
       if (result.code !== 0) {
-        if (hasCodexVersion(options.homes.codex, id.split("@")[0])) {
+        if (codexVersions(options.homes.codex, id.split("@")[0]) === original) {
           book.codexInstalls = [...(book.codexInstalls ?? []), id];
           saveState(home, state);
         }
