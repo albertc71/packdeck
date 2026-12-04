@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { PackdeckError } from "./store.ts";
 import type { AgentId } from "./types.ts";
 
@@ -64,9 +65,45 @@ export function parseReplyText(raw: string | Buffer, maxBytes: number): unknown 
   return parsed;
 }
 
+// One intake for review replies from every caller. Text and bytes are parsed strictly; an object a caller already
+// parsed is measured as JSON, so the same byte cap holds for the CLI, the app and the engine.
+export function reviewReply(raw: unknown): unknown {
+  if (typeof raw === "string" || Buffer.isBuffer(raw)) return parseReplyText(raw, REVIEW_REPLY_LIMITS.replyBytes);
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(raw);
+  } catch {
+    text = undefined;
+  }
+  if (text === undefined) fail("not a single JSON object");
+  return parseReplyText(text, REVIEW_REPLY_LIMITS.replyBytes);
+}
+
+// Reads at most one byte past the cap, so a file that grows or is huge is refused without reading all of it.
+export function readReplyFile(file: string, maxBytes: number): Buffer {
+  const handle = fs.openSync(file, "r");
+  try {
+    const buffer = Buffer.alloc(maxBytes + 1);
+    let length = 0;
+    for (let read = -1; read !== 0 && length < buffer.length; length += read) read = fs.readSync(handle, buffer, length, buffer.length - length, null);
+    if (length > maxBytes) fail(`over ${maxBytes} bytes`);
+    return buffer.subarray(0, length);
+  } finally {
+    fs.closeSync(handle);
+  }
+}
+
+// Windows refuses these names with any extension, and drops a trailing dot or space, which would make two paths one file.
+const RESERVED = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9])(?:\..*)?$/i;
+const SUPERSCRIPT_DIGITS = String.fromCharCode(0xb9, 0xb2, 0xb3);
+
+function reserved(part: string): boolean {
+  return RESERVED.test(part) || (/^(?:com|lpt)/i.test(part) && SUPERSCRIPT_DIGITS.includes(part[3]) && (part.length === 4 || part[4] === "."));
+}
+
 export function safeRelativePath(value: string): boolean {
   if (!value || value.length > 300 || value.includes("\\") || value.includes("\0") || value.startsWith("/") || /^[A-Za-z]:/.test(value)) return false;
-  return value.split("/").every((part) => part !== "" && part !== "." && part !== ".." && !/[\u0000-\u001f\u007f<>:"|?*]/.test(part));
+  return value.split("/").every((part) => part !== "" && part !== "." && part !== ".." && !reserved(part) && !/[. ]$/.test(part) && !/[\u0000-\u001f\u007f<>:"|?*]/.test(part));
 }
 
 export function parseFilesReply(value: unknown): FilesReply {
@@ -90,6 +127,13 @@ export function parseFilesReply(value: unknown): FilesReply {
     if (total > FILES_REPLY_LIMITS.totalBytes) fail(`files are over ${FILES_REPLY_LIMITS.totalBytes} bytes in total`);
     return { path: file.path, text: file.text };
   });
+  // A path that is also another path's folder cannot be written; compared case-folded, as Windows and macOS do.
+  const folders = new Set(files.flatMap((file) => {
+    const parts = file.path.toLowerCase().split("/");
+    return parts.slice(0, -1).map((_, index) => parts.slice(0, index + 1).join("/"));
+  }));
+  const both = files.find((file) => folders.has(file.path.toLowerCase()));
+  if (both) fail(`${both.path} is both a file and a folder`);
   return { name, description, files };
 }
 

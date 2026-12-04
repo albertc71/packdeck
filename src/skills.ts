@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { frontMatterText } from "./front-matter.ts";
 import type { SkillRecord } from "./types.ts";
 
 const SKIP = new Set([".git", "node_modules"]);
@@ -69,12 +70,7 @@ export function fingerprint(roots: string[]): { hash: string; files: number } {
 }
 
 export function frontmatter(text: string, key: string): string | null {
-  if (!text.startsWith("---\n") && !text.startsWith("---\r\n")) return null;
-  const end = text.indexOf("\n---", 3);
-  if (end < 0) return null;
-  const block = text.slice(0, end);
-  const match = block.match(new RegExp(`^${key}:\\s*(.+)$`, "m"));
-  return match ? match[1].trim().replace(/^["']|["']$/g, "") : null;
+  return frontMatterText(text, key);
 }
 
 function walk(root: string, followLinks = false): string[] {

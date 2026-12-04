@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import { PackdeckError } from "./store.ts";
 import { engineFromEnv } from "./engine.ts";
-import { parseReplyText, REVIEW_REPLY_LIMITS } from "./replies.ts";
+import { readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
 const asJson = process.argv.includes("--json");
@@ -49,10 +49,7 @@ async function main(): Promise<void> {
     if (kind !== undefined && kind !== "security" && kind !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
     if (Boolean(kind) !== Boolean(reply)) throw new PackdeckError("--review and --reply go together");
     let review: { kind: "security" | "compatibility"; reply: unknown } | undefined;
-    if (kind && reply) {
-      if (fs.statSync(reply).size > REVIEW_REPLY_LIMITS.replyBytes) throw new PackdeckError(`invalid reply: over ${REVIEW_REPLY_LIMITS.replyBytes} bytes`);
-      review = { kind, reply: parseReplyText(fs.readFileSync(reply), REVIEW_REPLY_LIMITS.replyBytes) };
-    }
+    if (kind && reply) review = { kind, reply: readReplyFile(reply, REVIEW_REPLY_LIMITS.replyBytes) };
     emit(engine.check(id, review));
     return;
   }

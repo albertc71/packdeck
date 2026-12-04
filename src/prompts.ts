@@ -20,21 +20,25 @@ const JSON_ONLY = "Reply with one JSON object and nothing else: no prose, no Mar
 const FILES_REPLY = `{"name": "<skill or plugin name>", "description": "<1 to 1024 characters>", "files": [{"path": "<relative path>", "text": "<UTF-8 file text>"}]}
 At most 40 files, 128 KB each and 512 KB in total. Paths are relative, use forward slashes, and never contain "..", a drive letter or a leading slash.`;
 
-const AUTHORING_RULES = `Follow these rules; Packdeck's built-in checks enforce them and block saving when they fail:
-- Each skill lives in its own folder with a SKILL.md whose front matter has "name" and "description".
+const AUTHORING_RULES = `Packdeck's built-in checks refuse to save files that break any of these rules:
+- Each skill lives in its own folder with a SKILL.md whose front matter has "name" and "description" as text.
 - The name is 1 to 64 characters of lowercase letters, digits and single hyphens, and matches its folder name.
 - The description is 1 to 1024 characters and says what the skill does and when to use it.
-- Use plain visible text: no hidden comments, no zero-width, bidirectional or tag characters.
-- Never add links, program files, prerequisite install steps, downloads piped to a shell, or long encoded strings.
-- Never read secrets such as SSH keys, cloud credentials, .env files, keychains or browser profiles.
-- Never tell an agent to skip approval, act silently or hide what it does.
-- Keep allowed-tools narrow; never grant an unscoped shell or every tool.
-- Keep every file the skill refers to inside its own folder.`;
+- Markdown and text files are UTF-8 text with no zero-width, bidirectional or tag characters.
+- No links and no program files; no file over 5 MB, no skill over 20 MB and no SKILL.md over 256 KB.
+- Every file a skill links to or embeds stays inside its own folder.
+The checks also warn about these, which a person must read before saving; avoid them unless the request needs them:
+- hidden HTML comments, scripts, network commands, long encoded strings and downloads piped to a shell
+- prerequisite steps that install, download or run software
+- reading secrets such as SSH keys, cloud credentials, .env files, keychains or browser profiles
+- wording that tells an agent to skip approval, act silently or hide what it does
+- broad allowed-tools, such as an unscoped shell or every tool
+- hooks and tool servers; a tool server started through a package runner is never switched on`;
 
 const PROMPTS: BuiltInPrompt[] = [
   {
     id: "build-skill",
-    version: 1,
+    version: 2,
     title: "Build a skill",
     purpose: "Ask an AI to write a new Agent Skills skill from a description.",
     inputs: ["request", "agents"],
@@ -56,7 +60,7 @@ ${FILES_REPLY}`,
   },
   {
     id: "build-plugin",
-    version: 1,
+    version: 2,
     title: "Build a plugin",
     purpose: "Ask an AI to write a plugin of skills, commands and subagents from a description.",
     inputs: ["request", "agents"],
@@ -82,7 +86,7 @@ ${FILES_REPLY}`,
   },
   {
     id: "fix-findings",
-    version: 1,
+    version: 2,
     title: "Fix findings",
     purpose: "Send Packdeck's findings back with the files and ask for corrected files.",
     inputs: ["findings", "files"],
