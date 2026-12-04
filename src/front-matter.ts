@@ -109,11 +109,64 @@ function unquote(value: string): string {
 
 type Decoded = Pick<FrontMatterField, "value" | "list" | "text"> & { malformed?: boolean };
 
+// A YAML block scalar header: | or >, then a chomping indicator (+ or -) and an indentation indicator (1 to 9) in
+// either order, each optional, then an optional comment after whitespace.
+const BLOCK_HEADER = /^([|>])(?:([+-])([1-9])?|([1-9])([+-])?)?(?:[ \t]+#.*)?[ \t]*$/;
+
+// Decodes a top-level block scalar the way YAML does, so the length checked is the length an agent reads: the
+// content indentation is removed (and only it), > folds line breaks between ordinary lines, and the chomping
+// indicator decides the final line breaks. Null when the lines cannot form that scalar.
+function blockScalar(literal: boolean, chomp: string, indicator: number, continuation: string[]): string | null {
+  const spaces = (line: string) => /^ */.exec(line)![0].length;
+  let indent = indicator;
+  if (!indent) {
+    const first = continuation.find((line) => line.trim());
+    indent = first ? spaces(first) : 1;
+    if (indent < 1) return null;
+    // A leading empty line indented past the first content line is an error in YAML.
+    for (const line of continuation) {
+      if (line.trim()) break;
+      if (line.length > indent) return null;
+    }
+  }
+  const lines: string[] = [];
+  for (const line of continuation) {
+    if (!line.trim()) lines.push(line.length > indent ? line.slice(indent) : "");
+    else if (spaces(line) < indent) return null;
+    else lines.push(line.slice(indent));
+  }
+  let end = lines.length;
+  while (end > 0 && !lines[end - 1].trim()) end--;
+  const trailing = lines.length - end;
+  const content = lines.slice(0, end);
+  let body = "";
+  if (literal) body = content.join("\n");
+  else {
+    let previous: string | null = null;
+    let empty = 0;
+    for (const line of content) {
+      if (!line.trim()) {
+        if (previous === null) body += "\n";
+        else empty++;
+        continue;
+      }
+      // Line breaks next to a more-indented line are kept; between two ordinary lines one becomes a space, and
+      // each empty line between them becomes a line break.
+      if (previous !== null) body += /^[ \t]/.test(line) || /^[ \t]/.test(previous) ? "\n".repeat(empty + 1) : empty ? "\n".repeat(empty) : " ";
+      body += line;
+      previous = line;
+      empty = 0;
+    }
+  }
+  if (chomp === "-" || content.length === 0) return chomp === "+" ? "\n".repeat(trailing) : body;
+  return chomp === "+" ? body + "\n".repeat(trailing + 1) : body + "\n";
+}
+
 function decode(raw: string, continuation: string[]): Decoded {
-  const block = /^([|>])[+-]?\d*\s*(?:#.*)?$/.exec(raw);
+  const block = BLOCK_HEADER.exec(raw);
   if (block) {
-    const body = continuation.map((line) => line.trim());
-    return { value: block[1] === "|" ? body.join("\n").trim() : body.join(" ").replace(/\s+/g, " ").trim(), list: null, text: true };
+    const value = blockScalar(block[1] === "|", block[2] ?? block[5] ?? "", Number(block[3] ?? block[4] ?? 0), continuation);
+    return { value: value ?? [raw, ...continuation].join("\n"), list: null, text: true, malformed: value === null };
   }
   const value = withoutComment(raw);
   const rest = continuation.filter((line) => line.trim() && !/^\s*#/.test(line));

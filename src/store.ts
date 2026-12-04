@@ -499,14 +499,14 @@ function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string)
 // boundary is given only when a staged mix resolves its choices; existing profile operations compare copies as before.
 function sameSkillText(skills: SkillRecord[], boundary?: string): boolean {
   const files = skills.map((skill) => path.join(skill.directory, "SKILL.md"));
-  if (!boundary) {
+  if (boundary === undefined) {
     const text = fs.existsSync(files[0]) ? fs.readFileSync(files[0], "utf8") : "";
     return files.every((file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "") === text);
   }
   // A staged mix reads each copy only when it is a regular file inside its pack's boundary, reached through no link,
   // and within the SKILL.md size limit; otherwise the copies are not treated as the same and the choice must name a folder.
   const readable = (file: string) => {
-    if (reachedThroughLink(file, boundary)) return false;
+    if (!boundary.trim() || reachedThroughLink(file, boundary)) return false;
     try {
       const stat = fs.lstatSync(file);
       return stat.isFile() && stat.size <= SKILL_MD_BYTES;

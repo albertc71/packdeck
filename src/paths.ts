@@ -45,7 +45,8 @@ export function packDir(home: string, packId: string): string {
   return path.join(home, "library", encodePackId(packId));
 }
 
-// The folder every saved pack lives in; reads for a mix stay inside it and never pass through a link.
+// The folder every saved pack lives in. Reads for a mix of library packs stay inside it and never pass through a
+// link; skills already on this computer are held to their configured skill root instead.
 export function libraryRoot(home: string): string {
   return path.join(home, "library");
 }

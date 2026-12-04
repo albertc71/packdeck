@@ -298,6 +298,12 @@ test("a SKILL.md is checked as text before anything else: unreadable or oversize
   write(source, "skills/plain-indicator/SKILL.md", "---\nname: plain-indicator\ndescription: @mentions are read here\n---\n\n# Indicator\n");
   write(source, "skills/anchored/SKILL.md", "---\nname: anchored\ndescription: &shared Notes kept once\n---\n\n# Anchored\n");
   write(source, "skills/plain-ok/SKILL.md", "---\nname: plain-ok\ndescription: Reads https://example.invalid/a, issue#1 and key:value pairs\n---\n\n# Fine\n");
+  // Block values are measured as YAML decodes them: a literal keeps its final line break, and a folded value keeps
+  // the line break and extra indentation of a more-indented line. A block header YAML refuses blocks.
+  write(source, "skills/block-literal/SKILL.md", `---\nname: block-literal\ndescription: |\n  ${"x".repeat(1024)}\n---\n\n# Literal\n`);
+  write(source, "skills/block-folded/SKILL.md", `---\nname: block-folded\ndescription: >-\n  ${"a".repeat(600)}\n            ${"b".repeat(420)}\n---\n\n# Folded\n`);
+  write(source, "skills/block-header/SKILL.md", "---\nname: block-header\ndescription: |0\n  Indented by zero.\n---\n\n# Header\n");
+  write(source, "skills/block-ok/SKILL.md", "---\nname: block-ok\ndescription: >2-\n  Reads notes\n  in two lines.\n---\n\n# Fine\n");
   const longName = "a".repeat(130);
   write(source, `skills/${longName}/SKILL.md`, skill(longName, "A name far over the limit."));
   const engine = engineFromEnv(env);
@@ -305,7 +311,7 @@ test("a SKILL.md is checked as text before anything else: unreadable or oversize
   const code = (name: string) => draft.choices.find((choice) => choice.name === name)!.code;
   const rules = (skillCode: string) => draft.checks!.findings.filter((finding) => finding.skill === skillCode && finding.severity === "blocker").map((finding) => `${finding.rule}:${finding.line}`).sort();
 
-  assert.deepEqual(draft.choices.map((choice) => choice.name).sort(), [longName, "anchored", "bare-quote", "commented", "huge", "latin", "listed", "nul-notes", "plain-colon", "plain-indicator", "plain-ok", "quoted-keys", "repeated", "stray", "unclosed", "yaml-escapes"]);
+  assert.deepEqual(draft.choices.map((choice) => choice.name).sort(), [longName, "anchored", "bare-quote", "block-folded", "block-header", "block-literal", "block-ok", "commented", "huge", "latin", "listed", "nul-notes", "plain-colon", "plain-indicator", "plain-ok", "quoted-keys", "repeated", "stray", "unclosed", "yaml-escapes"]);
   assert.deepEqual(rules(code("yaml-escapes")), []);
   assert.equal(readFrontMatter(fs.readFileSync(path.join(source, "skills/yaml-escapes/SKILL.md"), "utf8")).fields.get("description")!.value, `Caf${String.fromCodePoint(0xe9)} ${String.fromCodePoint(0xa0)} notes / ${String.fromCodePoint(0x1f600)} done`);
   assert.deepEqual(rules(code("bare-quote")), ["skill-description:3"]);
@@ -313,6 +319,11 @@ test("a SKILL.md is checked as text before anything else: unreadable or oversize
   assert.deepEqual(rules(code("plain-indicator")), ["skill-description:3"]);
   assert.deepEqual(rules(code("anchored")), ["skill-description:3"]);
   assert.deepEqual(rules(code("plain-ok")), []);
+  assert.deepEqual(rules(code("block-literal")), ["skill-description:3"]);
+  assert.deepEqual(rules(code("block-folded")), ["skill-description:3"]);
+  assert.deepEqual(rules(code("block-header")), ["skill-description:3"]);
+  assert.deepEqual(rules(code("block-ok")), []);
+  assert.equal(readFrontMatter(fs.readFileSync(path.join(source, "skills/block-ok/SKILL.md"), "utf8")).fields.get("description")!.value, "Reads notes in two lines.");
   assert.deepEqual(rules(code("nul-notes")), ["unreadable:null"]);
   assert.deepEqual(rules(code("latin")), ["unreadable:null"]);
   assert.deepEqual(rules(code("huge")), ["oversize:null", "unreadable:null"]);
@@ -370,6 +381,32 @@ test("references are resolved before ownership: a link that normalizes outside b
   assert.deepEqual(firstOnly.checks!.findings.filter((finding) => finding.blocking).map((finding) => `${finding.file}:${finding.line}`), ["skills/index/SKILL.md:27"]);
   const all = engine.validateDraft(draft.id, { selection: [code("index"), code("first"), code("second")] });
   assert.equal(all.checks!.findings.some((finding) => finding.blocking && finding.file === "skills/index/SKILL.md"), false);
+});
+
+// True when folder tells names apart by case: natively on Linux, and on Windows through the per-folder case
+// flag (which needs the Windows Subsystem for Linux feature); folders made inside it later inherit the flag.
+function caseSensitive(folder: string): boolean {
+  if (process.platform === "win32") spawnSync("fsutil.exe", ["file", "setCaseSensitiveInfo", folder, "enable"], { stdio: "ignore" });
+  fs.mkdirSync(path.join(folder, "Probe"));
+  fs.mkdirSync(path.join(folder, "probe"), { recursive: true });
+  const distinct = fs.readdirSync(folder).filter((name) => name.toLowerCase() === "probe").length === 2;
+  for (const name of ["Probe", "probe"]) fs.rmSync(path.join(folder, name), { recursive: true, force: true });
+  return distinct;
+}
+
+test("on a file system that tells case apart, a file in a folder differing only in case belongs to no skill and a link to it leaves the skill", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  if (!caseSensitive(dir)) return t.skip("no case-sensitive folder on this computer");
+  const source = path.join(dir, "case-pack");
+  write(source, "skills/Kit/alpha/SKILL.md", skill("alpha", "The alpha skill.", "See [notes](../../kit/alpha/notes.md).\n"));
+  write(source, "skills/kit/alpha/notes.md", "Notes\n");
+  write(source, "skills/kit/alpha/tool.exe", peProgram());
+  const engine = engineFromEnv(env);
+  const draft = engine.stageFolder(source);
+  const alpha = draft.choices.find((choice) => choice.name === "alpha")!.code;
+  const validated = engine.validateDraft(draft.id, { selection: [alpha] });
+  assert.deepEqual(validated.checks!.findings.filter((finding) => finding.blocking).map((finding) => `${finding.rule} ${finding.file}:${finding.line}`), ["outside-skill skills/Kit/alpha/SKILL.md:7"]);
 });
 
 test("Save blockers follow the files confirm keeps: the license always counts and a manifest-only source ignores files it leaves behind", async (t) => {
@@ -450,6 +487,14 @@ test("plugin parts come from the scanned files only: each server once, runners b
     "unsure-subcommand": { command: "npm", args: ["--foo", "exec", "unsure-server"] },
     // An args value that is not a list of text: an object argument, as a hand-edited config may hold.
     "object-args": { command: "node", args: ["server.js", { toString: 1 }] },
+    // bash runs script.sh here, and -c is only that script's argument.
+    "flag-after-script": { command: "bash", args: ["script.sh", "-c", "node server.js"] },
+    // Control flow leads each command, so no command's program can be named.
+    "control-flow": { command: "sh", args: ["-c", "if true; then npx -y flow-server; fi"] },
+    // sh sets MODE for the command after it, which is npx.
+    assigned: { command: "sh", args: ["-c", "MODE=1 npx -y assigned-server"] },
+    "known-options": { command: "bash", args: ["-e", "-c", "node server.js"] },
+    "pwsh-options": { command: "pwsh", args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "node server.js"] },
   } }));
   // Ten thousand and one unrelated command fields come before the servers; their lines are still found. The first
   // endpoint field of number-url holds a number, so its address is the string field after it.
@@ -469,12 +514,14 @@ test("plugin parts come from the scanned files only: each server once, runners b
   assert.equal(server(".mcp.json", "plain")[0].blocksSwitchOn, undefined);
   assert.equal(server(".mcp.json", "scripted")[0].unverified, true);
   assert.deepEqual(blocked.filter((item) => item.file === ".mcp.json").map((item) => item.server).sort(), [...Object.keys(many), "cmd-ambiguous", "prefixed", "pwsh-command", "scripted", "split-attached", "split-short", "subshell", "unknown-option", "with-env", "wrapped"].sort());
-  for (const name of ["cmd-name-semicolon", "cmd-two-runners", "unsure-subcommand", "object-args"]) {
+  const unverified = ["cmd-name-semicolon", "cmd-two-runners", "unsure-subcommand", "object-args", "flag-after-script", "control-flow"];
+  for (const name of unverified) {
     assert.equal(server("launch/.mcp.json", name)[0].unverified, true, name);
     assert.doesNotMatch(server("launch/.mcp.json", name)[0].message, /starts through the package runner/, name);
   }
   assert.match(server("launch/.mcp.json", "object-args")[0].message, /args that are not a list of text/);
-  assert.equal(server("launch/.mcp.json", "cmd-semicolon")[0].blocksSwitchOn, undefined);
+  assert.match(server("launch/.mcp.json", "assigned")[0].message, /package runner npx,/);
+  for (const name of ["cmd-semicolon", "known-options", "pwsh-options"]) assert.equal(server("launch/.mcp.json", name)[0].blocksSwitchOn, undefined, name);
   assert.equal(server("crowded/.mcp.json", "number-url")[0].command, "https://tools.example.invalid/mcp");
   assert.equal(server("crowded/.mcp.json", "number-url")[0].line, 5);
   assert.equal(server("crowded/.mcp.json", "late")[0].line, 4);
@@ -482,7 +529,7 @@ test("plugin parts come from the scanned files only: each server once, runners b
   assert.equal(server(".mcp.json", "chdir-attached")[0].blocksSwitchOn, undefined);
   assert.equal(server(".mcp.json", "cmd-ambiguous")[0].unverified, true);
   assert.doesNotMatch(server(".mcp.json", "cmd-ambiguous")[0].message, /starts through the package runner/);
-  assert.deepEqual(blocked.filter((item) => item.file !== ".mcp.json"), [{ file: "shared.json", kind: "mcpServers", server: "plain" }, { file: "shared.json", kind: "mcpServers", server: "wrapped" }, ...["cmd-name-semicolon", "cmd-two-runners", "unsure-subcommand", "object-args"].map((name) => ({ file: "launch/.mcp.json", kind: "mcpServers", server: name }))]);
+  assert.deepEqual(blocked.filter((item) => item.file !== ".mcp.json"), [{ file: "shared.json", kind: "mcpServers", server: "plain" }, { file: "shared.json", kind: "mcpServers", server: "wrapped" }, ...[...unverified, "assigned"].map((name) => ({ file: "launch/.mcp.json", kind: "mcpServers", server: name }))]);
   assert.deepEqual(draft.checks!.findings.filter((finding) => finding.rule === "hook").map((finding) => [finding.file, finding.line, finding.command]), [["shared.json", 8, "node notify.js"], ["deep-hooks.json", lineOf(deepHooks, "after-deep.js"), "node after-deep.js"], ["deeper-hooks.json", 4, "node after-deeper.js"]]);
   assert.equal(server(".mcp.json", "plain")[0].line, 4);
   // "npx" first appears as an argument of plain; each server's line is its own command field.
@@ -493,17 +540,22 @@ test("plugin parts come from the scanned files only: each server once, runners b
 
 // Each line is read in passes that do not grow with the number of candidates on it, so a one-megabyte line of
 // repeated decode commands or of spaces after iex is scanned at once; a rescan per candidate would take minutes.
-test("a long line is scanned for piping into a shell in bounded passes and still warns when a pipe follows a decode", { timeout: 60_000 }, async (t) => {
+test("a long line is scanned for piping into a shell in bounded passes and still warns when a pipe follows a decode", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const source = path.join(dir, "long-lines-pack");
   const decodes = "base64 -d ".repeat(100_000);
   write(source, "skills/long/SKILL.md", skill("long", "Holds long lines."));
   write(source, "skills/long/notes.md", [`echo ${decodes}`, `echo ${decodes}| cat`, `iex${" ".repeat(1_000_000)}x`, ""].join("\n"));
-  const started = performance.now();
-  const draft = engineFromEnv(env).stageFolder(source);
-  assert.ok(performance.now() - started < 20_000, `staging took ${Math.round(performance.now() - started)} ms`);
-  assert.deepEqual(draft.checks!.findings.filter((finding) => finding.rule === "pipe-to-shell").map((finding) => `${finding.file}:${finding.line}`), ["skills/long/notes.md:2"]);
+  // A scan stuck in one regex never yields to a timer in its own process, so it runs in a child the test kills
+  // at the deadline.
+  const stage = `import { engineFromEnv } from ${JSON.stringify(new URL("../src/engine.ts", import.meta.url).href)};
+const draft = engineFromEnv(process.env).stageFolder(process.argv[1]);
+process.stdout.write(JSON.stringify(draft.checks.findings.filter((finding) => finding.rule === "pipe-to-shell").map((finding) => finding.file + ":" + finding.line)));`;
+  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", stage, source], { env, encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" });
+  assert.equal(child.error, undefined, "staging finished within 20 seconds");
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), ["skills/long/notes.md:2"]);
 });
 
 test("a legacy library pack's linked folder is reported and never read by a mix check", async (t) => {
@@ -658,6 +710,12 @@ test("a mix holds skills already on this computer to their agent skills folder: 
   const linked = engine.stageMix("Linked mix", ["Linked"]);
   assert.deepEqual(linked.checks!.findings.filter((finding) => finding.blocking).map((finding) => `${finding.rule} ${finding.file}`), ["link installed:agents:linked"]);
   assert.deepEqual(reads.filter((file) => file.startsWith(outside + path.sep) || file.startsWith(path.join(agents, "linked"))), []);
+
+  // An empty override leaves the agent skills folder blank, which holds nothing: the mix reads none of its skills.
+  reads.length = 0;
+  const blank = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank root mix", ["Here"]);
+  assert.ok(blank.checks!.findings.some((finding) => finding.blocking), "a skill under a blank root blocks Save");
+  assert.deepEqual(reads.filter((file) => file.startsWith(agents + path.sep)), []);
 });
 
 test("a mix reports a name clash between chosen skills before validate refuses it, and saves once one is left out", async (t) => {
