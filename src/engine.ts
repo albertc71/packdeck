@@ -252,7 +252,8 @@ const watchParent = [
   'while kill -0 "$parent" 2>/dev/null; do sleep 0.2; done',
   // Packdeck may have stopped before the command recorded its group.
   '[ -s "$folder/group" ] || sleep 1',
-  '[ -s "$folder/group" ] && kill -INT -- "-$(cat "$folder/group")"',
+  // dash's kill reads "-INT --" as a number, so the signal is named with -s.
+  '[ -s "$folder/group" ] && kill -s INT -- "-$(cat "$folder/group")"',
   'rm -rf "$folder"',
 ].join("\n");
 const recordGroup = 'printf %s "$$" > "$0"; exec "$@"';
