@@ -204,21 +204,36 @@ function readNamedSkillFolders(directory: string, packId: string, author: string
 
 const manifestFiles = ["plugin.json", path.join(".claude-plugin", "plugin.json"), path.join(".cursor-plugin", "plugin.json"), path.join(".codex-plugin", "plugin.json")];
 
-function pluginAt(directory: string, folder: string): { name?: string; author?: string } | null {
+type Manifest = { name?: string; author?: { name?: string } };
+
+// One scan's manifests, read and parsed once by file however many folders share them, and the
+// scan's own check, called at every folder level walked.
+interface PluginScan { manifests: Map<string, Manifest | null>; check?: () => void }
+
+function manifestAt(file: string, scan: PluginScan): Manifest | null {
+  if (scan.manifests.has(file)) return scan.manifests.get(file)!;
+  let manifest: Manifest | null = null;
+  if (fs.existsSync(file)) {
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (parsed && typeof parsed === "object") manifest = parsed as Manifest;
+    } catch {}
+  }
+  scan.manifests.set(file, manifest);
+  return manifest;
+}
+
+function pluginAt(directory: string, folder: string, scan: PluginScan): { name?: string; author?: string } | null {
   const base = path.resolve(directory);
   let current = insidePack(directory, folder);
   let name: string | undefined;
   while (true) {
+    scan.check?.();
     for (const relative of manifestFiles) {
-      const file = path.join(current, relative);
-      if (!fs.existsSync(file)) continue;
-      try {
-        const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { name?: string; author?: { name?: string } };
-        if (!name && parsed.name) name = parsed.name;
-        if (parsed.author?.name) return { name: name ?? parsed.name, author: parsed.author.name };
-      } catch {
-        continue;
-      }
+      const parsed = manifestAt(path.join(current, relative), scan);
+      if (!parsed) continue;
+      if (!name && parsed.name) name = parsed.name;
+      if (parsed.author?.name) return { name: name ?? parsed.name, author: parsed.author.name };
     }
     if (current === base) return name ? { name } : null;
     const parent = path.dirname(current);
@@ -230,9 +245,9 @@ function pluginAt(directory: string, folder: string): { name?: string; author?: 
 function authorFromFolders(directory: string, fallback: string, folders: string[], check?: () => void): { author: string; pluginNames: string[] } {
   const names: string[] = [];
   let author = fallback;
+  const scan: PluginScan = { manifests: new Map(), check };
   for (const folder of folders) {
-    check?.();
-    const plugin = pluginAt(directory, folder);
+    const plugin = pluginAt(directory, folder, scan);
     if (!plugin) continue;
     if (plugin.name) names.push(plugin.name);
     if (plugin.author && author === fallback) author = plugin.author;
@@ -275,9 +290,9 @@ function authorsFromSkills(
 ): { author: string; pluginNames: string[]; skills: SkillRecord[] } {
   const names: string[] = [];
   let author = fallback;
+  const scan: PluginScan = { manifests: new Map(), check };
   const next = skills.map((skill) => {
-    check?.();
-    const plugin = pluginAt(directory, path.relative(directory, skill.directory));
+    const plugin = pluginAt(directory, path.relative(directory, skill.directory), scan);
     if (!plugin) return skill;
     if (plugin.name) names.push(plugin.name);
     if (plugin.author && author === fallback) author = plugin.author;

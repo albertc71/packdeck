@@ -235,6 +235,25 @@ test("refuses archives with unsafe paths, links, devices, colliding names or ext
   assert.equal(fs.existsSync(path.join(dir, "evil")), false);
 });
 
+test("an archive's folders count once toward the entry limit whatever the order of its records", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // 9,999 files and their one folder are exactly 10,000 entries, with the folder's own record
+  // before or after its contents; one file more is over the limit in either order.
+  const files = (count: number) => [{ name: "d/SKILL.md", data: tddSkill }, ...Array.from({ length: count - 1 }, (_, index) => ({ name: `d/${index}.md`, data: Buffer.from(String(index)) }))];
+  const folder = { name: "d/", type: "5" };
+  for (const [order, entries] of [["first", [folder, ...files(9999)]], ["last", [...files(9999), folder]]] as const) {
+    const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: tarGz(entries) } });
+    const draft = await stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", undefined, { network });
+    assert.ok("choices" in draft, order);
+    cancelImport(env.PACKDECK_HOME, draft.id);
+  }
+  for (const [order, entries] of [["first", [folder, ...files(10000)]], ["last", [...files(10000), folder]]] as const) {
+    const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: tarGz(entries) } });
+    await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", undefined, { network }), /10,000-file or 100 MB limit/, order);
+  }
+});
+
 test("stages a direct SKILL.md link with its SHA-256 as the version", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -314,13 +333,22 @@ test("stages a well-known skills index and checks each declared digest", async (
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://away.example.com", undefined, { network: moved.network }), /is not the site/);
   assert.equal(moved.requests.some((request) => request.url.startsWith("https://elsewhere.example.net/")), false);
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://escape.example.com", undefined, { network }), /unsafe archive path/);
-  // The folders a file list creates count toward the 10,000 entries: 5,001 files in 5,000 folders.
-  const spread = ["SKILL.md", ...Array.from({ length: 5000 }, (_, index) => `d${index}/notes.md`)];
+  // The folders a file list creates, and the skill's own folder, count toward the 10,000 entries:
+  // 5,001 files in 4,999 folders inside the skill's folder are 10,001.
+  const spread = ["SKILL.md", "d0/more.md", ...Array.from({ length: 4999 }, (_, index) => `d${index}/notes.md`)];
   const folders = stubNetwork({
     "https://folders.example.com/.well-known/agent-skills/index.json": { body: JSON.stringify({ skills: [{ name: "tdd", files: spread }] }) },
     ...Object.fromEntries(spread.map((file) => [`https://folders.example.com/.well-known/agent-skills/tdd/${file}`, { body: file === "SKILL.md" ? tddSkill : "notes" }])),
   });
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://folders.example.com", undefined, { network: folders.network }), /10,000-file or 100 MB limit/);
+  // Two spellings of one folder would be one folder on Windows and macOS but two elsewhere.
+  const spellings = stubNetwork({
+    "https://spellings.example.com/.well-known/agent-skills/index.json": { body: JSON.stringify({ skills: [{ name: "tdd", files: ["SKILL.md", "Docs/a.md", "docs/b.md"] }] }) },
+    "https://spellings.example.com/.well-known/agent-skills/tdd/SKILL.md": { body: tddSkill },
+    "https://spellings.example.com/.well-known/agent-skills/tdd/Docs/a.md": { body: "a" },
+    "https://spellings.example.com/.well-known/agent-skills/tdd/docs/b.md": { body: "b" },
+  });
+  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://spellings.example.com", undefined, { network: spellings.network }), /duplicate or case-colliding names: docs/);
 });
 
 test("lists marketplace entries, stages one entry as its own draft and refuses npm and command entries", async (t) => {
@@ -423,12 +451,12 @@ test("Git runs no hooks, LFS filters, credential helpers or submodules that the 
   ]);
   assert.ok("choices" in draft);
   assert.deepEqual(fs.readdirSync(markers), []);
-  // Every program Git started is Git itself: the file transport's upload-pack and Git's own
-  // helpers. A hook, filter or credential helper would appear here under its own command.
+  // Every program Git started is Git itself: its HTTP transport and its own helpers. A hook,
+  // filter or credential helper would appear here under its own command.
   const started = fs.readFileSync(path.join(dir, "git-trace.json"), "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((event) => event.event === "child_start");
   assert.ok(started.length > 0);
   for (const child of started) {
-    assert.ok(child.argv[0] === "git" || child.argv[0].startsWith("git-upload-pack "), JSON.stringify(child.argv));
+    assert.match(child.argv[0], /^git(-remote-http)?$/, JSON.stringify(child.argv));
     assert.equal(child.argv.some((arg: string) => /^(submodule|clone|credential|lfs)$/.test(arg)), false, JSON.stringify(child.argv));
   }
   const files = path.join(env.PACKDECK_HOME, "drafts", draft.id, "files");
@@ -652,7 +680,7 @@ test("decompressing one large file stops at the two-minute limit part way throug
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });
 
-test("a cancel from another process stops archive writing that never yields, and removes its scratch", async (t) => {
+test("a cancel marker written while archive files are written without a pause stops the writing at the next file, and removes its scratch", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const files = 4000;
@@ -661,18 +689,62 @@ test("a cancel from another process stops archive writing that never yields, and
   let id = "";
   let written = 0;
   const write = fs.writeFileSync;
-  // The cancel arrives while the archive's files are written one after another without a pause,
-  // when the stage's file watcher cannot run.
+  // The cancel marker, which `packdeck stage cancel` writes from another process, arrives while
+  // the archive's files are written one after another without a pause, when the stage's file
+  // watcher cannot run. The clock then moves past the marker's 50 ms reading interval, so the
+  // next file's check reads it whatever the machine's speed.
+  const now = Date.now;
   t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-    if (String(file).includes(`${path.sep}files${path.sep}`) && ++written === 10) cancelImport(env.PACKDECK_HOME, id);
+    if (String(file).includes(`${path.sep}files${path.sep}`) && ++written === 10) {
+      cancelImport(env.PACKDECK_HOME, id);
+      t.mock.method(Date, "now", () => now() + 1000);
+    }
     return (write as (...args: unknown[]) => void)(file, ...rest);
   });
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }), /import cancelled/);
-  assert.ok(written < files / 2, `${written} of ${files} files written`);
+  assert.equal(written, 10);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });
 
-test("Git is stopped once it reports a pack with more objects than a source within the limits holds", async (t) => {
+test("finding plugin manifests reads each one once and stops at the time limit between folder levels", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const manifest = (name: string, author?: string) => Buffer.from(JSON.stringify(author ? { name, author: { name: author } } : { name }));
+  const bytes = tarGz([
+    { name: "plugin.json", data: manifest("outer", "Outer Author") },
+    { name: "skills/.claude-plugin/plugin.json", data: manifest("inner") },
+    { name: "skills/tdd/SKILL.md", data: tddSkill },
+    { name: "skills/grill-with-docs/SKILL.md", data: grillSkill },
+  ]);
+  const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
+  const read = fs.readFileSync;
+  const reads: string[] = [];
+  let onRead = (_file: string) => {};
+  t.mock.method(fs, "readFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (String(file).endsWith("plugin.json")) {
+      reads.push(path.relative(env.PACKDECK_HOME, String(file)));
+      onRead(String(file));
+    }
+    return (read as (...args: unknown[]) => unknown)(file, ...rest);
+  });
+  // Both skills sit under the same two manifests. Each is read once when the source is hashed,
+  // once to find both skills' plugin and author, and once when the draft lists its manifests.
+  const draft = await stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", undefined, { network });
+  assert.ok("choices" in draft);
+  assert.equal(reads.filter((file) => file.endsWith(`skills${path.sep}.claude-plugin${path.sep}plugin.json`)).length, 3, reads.join(" "));
+  assert.equal(reads.filter((file) => file.endsWith(`files${path.sep}plugin.json`)).length, 3, reads.join(" "));
+  // The time limit passes while the inner manifest is read to find the skills' plugin, after the
+  // source was hashed; the outer one, a level further up, is not read again.
+  reads.length = 0;
+  const now = Date.now;
+  let inner = 0;
+  onRead = (file) => { if (file.endsWith(`.claude-plugin${path.sep}plugin.json`) && ++inner === 2) t.mock.method(Date, "now", () => now() + 3 * 60 * 1000); };
+  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", undefined, { network }), /took too long/);
+  assert.equal(inner, 2);
+  assert.equal(reads.filter((file) => file.endsWith(`files${path.sep}plugin.json`)).length, 1, reads.join(" "));
+});
+
+test("Git's report of a pack with more objects than a source within the limits holds stops the stage before Git's tree is read", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   // 10,010 files with different contents are as many objects, beyond the 10,003 that 10,000
@@ -754,4 +826,33 @@ test("Git's tunnel reaches only the named site at the checked address and closes
   const stranger = await through(5000, "github.com:443", false);
   assert.equal(stranger.status, "HTTP/1.1 407 Proxy Authentication Required");
   assert.equal(connections, before);
+});
+
+test("Git's tunnel holds what the source sends past the counting allowance until released", async (t) => {
+  // A stand-in for the Git host on this computer: 3,000 bytes, then it closes, as a source whose
+  // whole pack is sent before Git reports the pack's object count.
+  const host = net.createServer((socket) => socket.end(Buffer.alloc(3000, 7)));
+  await new Promise<void>((resolve) => host.listen(0, "127.0.0.1", resolve));
+  t.after(() => host.close());
+  const tunnel = await openTunnel("github.com:443", { address: "127.0.0.1", family: 4 }, (host.address() as net.AddressInfo).port, 5000, () => {});
+  t.after(() => tunnel.close());
+  tunnel.holdAfter(1000);
+  const url = new URL(tunnel.url);
+  const client = net.connect(Number(url.port), url.hostname);
+  client.write(`CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\nProxy-Authorization: Basic ${Buffer.from(`${url.username}:${url.password}`).toString("base64")}\r\n\r\n`);
+  const chunks: Buffer[] = [];
+  client.on("data", (chunk) => chunks.push(chunk));
+  const closed = new Promise((resolve) => client.on("close", resolve));
+  const body = () => {
+    const answer = Buffer.concat(chunks);
+    const split = answer.indexOf("\r\n\r\n");
+    return split < 0 ? 0 : answer.length - split - 4;
+  };
+  while (tunnel.received < 3000) await new Promise((resolve) => setImmediate(resolve));
+  // Fifty turns of the event loop give anything the tunnel wrote time to reach the client.
+  for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setTimeout(resolve, 1));
+  assert.ok(body() <= 1000, `${body()} bytes passed before release`);
+  tunnel.release();
+  await closed;
+  assert.equal(body(), 3000);
 });

@@ -174,7 +174,6 @@ async function readZip(bytes: Buffer, totals: SourceTotals): Promise<Entry[]> {
     if (type === 0o120000) throw new PackdeckError(`archive links are refused: ${name}`);
     if (type !== 0 && type !== 0o100000 && type !== 0o040000) throw new PackdeckError(`archive devices and special files are refused: ${name}`);
     if (directory || type === 0o040000) {
-      countFile(totals, 0);
       entries.push({ name, directory: true });
       continue;
     }
@@ -255,6 +254,9 @@ async function readTar(compressed: Buffer, totals: SourceTotals): Promise<Entry[
   let offset = 0;
   let longName: string | null = null;
   let pax: Record<string, string> | null = null;
+  // Folder records are counted once, with every other folder, when names are checked; each one
+  // names a folder of its own, so more of them than the limit leaves room for is refused here.
+  let folders = 0;
   while (offset + 512 <= bytes.length) {
     inTime(totals);
     const block = bytes.subarray(offset, offset + 512);
@@ -281,7 +283,7 @@ async function readTar(compressed: Buffer, totals: SourceTotals): Promise<Entry[
     pax = null;
     if (type === "1" || type === "2" || type === "K") throw new PackdeckError(`archive links are refused: ${name}`);
     if (type === "5") {
-      countFile(totals, 0);
+      if (totals.files + ++folders > ARCHIVE_MAX_FILES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
       entries.push({ name, directory: true });
       continue;
     }
@@ -317,9 +319,8 @@ export async function extractArchive(bytes: Buffer, target: string, totals: Sour
   // so each folded name may have one spelling, one kind, and at most one explicit entry. The check
   // runs on whole names, before any top folder is dropped, so the top folder is checked too. It
   // walks a tree of folded segments, so its work grows with the names' length, not its square.
-  // Every folder counts once toward the entry limit, so the tree and the folders written stay
-  // within it: a folder no record names counts when first seen as a parent, and a folder whose
-  // own record, already counted when read, comes after its contents gives that count back.
+  // Files were counted when read; every folder counts once toward the entry limit when it is first
+  // seen, as a parent or by its own record, so the count is the same in any record order.
   interface Seen { spelling: string; directory: boolean; explicit: boolean; children: Map<string, Seen> }
   const seen = new Map<string, Seen>();
   for (const { segments, ...entry } of parsed) {
@@ -334,8 +335,7 @@ export async function extractArchive(bytes: Buffer, target: string, totals: Sour
       if (earlier && (earlier.spelling !== spelling || earlier.directory !== directory || !directory || (explicit && earlier.explicit))) {
         throw new PackdeckError(`archive has duplicate or case-colliding names: ${entry.name}`);
       }
-      if (!earlier && !explicit) countFile(totals, 0);
-      else if (earlier && explicit && !earlier.explicit) totals.files--;
+      if (!earlier && directory) countFile(totals, 0);
       const node = earlier ?? { spelling, directory, explicit, children: new Map() };
       node.explicit ||= explicit;
       level.set(key, node);
