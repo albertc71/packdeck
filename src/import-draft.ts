@@ -235,7 +235,9 @@ async function stageGit(context: StageContext, target: Extract<LinkSource, { kin
   fs.mkdirSync(noHooks);
   const hardened = hardenedGit(remoteUrl, address, noHooks);
   const git = async (args: string[], cwd?: string, maxBuffer?: number) => {
-    try { return await context.git([...hardened, ...args], cwd, maxBuffer); } catch (error) { throw gitFailure(error); }
+    // Commands without a checkout run in the draft folder, so Git never reads the configuration
+    // of whatever repository Packdeck was started in.
+    try { return await context.git([...hardened, ...args], cwd ?? context.dir, maxBuffer); } catch (error) { throw gitFailure(error); }
   };
   const remote = target.remote;
   const head = await git(["ls-remote", "--symref", remote, "HEAD"]);
@@ -451,8 +453,9 @@ export async function stageImport(home: string, source: string, started?: (id: s
     started?.(id);
     if (fs.existsSync(path.join(dir, "cancel"))) controller.abort();
     // Git never reads the person's own configuration or credentials: HOME points at the draft
-    // folder, the system configuration is skipped, and nothing may prompt.
-    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GCM_INTERACTIVE: "never", GIT_LFS_SKIP_SMUDGE: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_PROTOCOL_FROM_USER: "0" };
+    // folder, the system configuration is skipped, repository discovery stops at the draft
+    // folder, and nothing may prompt.
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GCM_INTERACTIVE: "never", GIT_LFS_SKIP_SMUDGE: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_PROTOCOL_FROM_USER: "0", GIT_CEILING_DIRECTORIES: path.dirname(dir) };
     const execOptions = { encoding: "utf8" as const, env, timeout: FETCH_TIMEOUT_MS, maxBuffer: 1024 * 1024, windowsHide: true, detached: process.platform !== "win32" };
     const git = (args: string[], cwd?: string, maxBuffer?: number) => new Promise<string>((resolve, reject) => {
       if (controller.signal.aborted) return reject(new PackdeckError("import cancelled"));
