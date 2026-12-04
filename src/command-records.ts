@@ -7,7 +7,8 @@ import { PackdeckError } from "./store.ts";
 // it started have stopped. A folder outlives a Packdeck that was stopped or could not confirm that, so a later
 // Packdeck can tell whether those programs may still write an agent's settings before it reads or changes them.
 // Packdeck writes "origin" first, before anything can start; a folder without it is not Packdeck's record, or is one
-// whose command never started, and is left alone. On macOS and Linux the folder holds the command's process group
+// whose command never started, and is left alone. One whose origin is missing or changed but that names a command's
+// group or job, or shows it started, may be Packdeck's with its command still running, so it stops recovery. On macOS and Linux the folder holds the command's process group
 // in "group"; on Windows, its job's name in "job", "started" with the launcher's Windows session once the launcher
 // lets the command run, and the launcher's "result". A folder is removed only once it holds nothing but those files
 // and shows its command stopped.
@@ -38,13 +39,19 @@ export function newCommandRecord(home: string): string {
   return record;
 }
 
-function isPackdecks(record: string): boolean {
+function exists(file: string): boolean {
   try {
-    return fs.readFileSync(path.join(record, "origin"), "utf8") === recordOrigin(record);
+    fs.lstatSync(file);
+    return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
+}
+
+function isPackdecks(record: string): boolean {
+  const origin = path.join(record, "origin");
+  return exists(origin) && fs.lstatSync(origin).isFile() && fs.readFileSync(origin, "utf8") === recordOrigin(record);
 }
 
 // Checks the whole record before anything in it is changed, so a folder holding anything else is left alone.
@@ -87,7 +94,11 @@ export function assertCommandsStopped(home: string): void {
       const stat = fs.lstatSync(record);
       // A link may stand where a record was, as the watcher leaves it while that record's command runs.
       if (stat.isSymbolicLink()) refuse(record);
-      if (!stat.isDirectory() || !isPackdecks(record)) continue;
+      if (!stat.isDirectory()) continue;
+      if (!isPackdecks(record)) {
+        if (["group", "job", "started"].some((file) => exists(path.join(record, file)))) refuse(record);
+        continue;
+      }
       assertRecordOnly(record);
       record = claimed(record);
       if (process.platform === "win32" ? jobRunning(record) : groupRunning(record)) refuse(record);
