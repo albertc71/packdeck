@@ -213,7 +213,7 @@ function assertNewPack(home: string, packId: string): void {
 // address checked before the command is the only one Git talks to, and switch off everything
 // that could run a program or reach other places: hooks, credential helpers, LFS and other
 // filters, submodules and file-system monitors. Links are checked out as plain files.
-function hardenedGit(remote: URL, address: ResolvedAddress, noHooks: string): string[] {
+export function hardenedGit(remote: URL, address: ResolvedAddress, noHooks: string): string[] {
   const host = remote.hostname.replace(/^\[|\]$/g, "");
   const pinned = address.family === 6 ? `[${address.address}]` : address.address;
   const settings = [
@@ -288,6 +288,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   const commitId = /^[0-9a-f]{40}$/i;
   let ref = "HEAD";
   let pathParts: string[] = [];
+  let catalogPath = "";
   let skill = target.skill;
   if (target.refpath !== undefined) {
     const parts = target.refpath.replace(/\/+$/, "").split("/");
@@ -319,6 +320,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
     }
     if (target.fileDepth !== undefined) {
       if (pathParts.length < target.fileDepth) throw new PackdeckError("invalid link path");
+      catalogPath = pathParts.join("/");
       pathParts = pathParts.slice(0, pathParts.length - target.fileDepth);
     }
   }
@@ -349,8 +351,14 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   } finally {
     clearInterval(watch);
   }
+  // The sampling above stops a runaway download early; this exact measure holds the limit.
+  if (folderBytes(path.join(context.files, ".git")) > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
   const commit = (await git(["rev-parse", "FETCH_HEAD"], context.files)).trim();
   if (commitId.test(wanted) && commit !== wanted.toLowerCase()) throw new PackdeckError("the fetched commit is not the pinned one");
+  if (target.catalog !== undefined) {
+    const catalog = catalogPath ? await git(["cat-file", "blob", `FETCH_HEAD:${catalogPath}`], context.files).catch(() => null) : null;
+    if (catalog === null || sha256(Buffer.from(catalog, "utf8")) !== target.catalog) throw new PackdeckError("the marketplace file differs at the fetched commit; stage the entry again");
+  }
   // The tree's file count and sizes are checked before anything is written out of Git's store.
   let tree: string;
   try {
@@ -428,9 +436,11 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
   const parsed = json(index.bytes, "the skills index") as { skills?: unknown };
   if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.skills) || parsed.skills.length > 500) throw new PackdeckError("invalid skills index");
   let total = 0;
+  // Files resolve against where the index was actually read, and every hop must stay on that site.
+  const site = index.url.origin;
   const download = async (link: URL) => {
-    if (link.origin !== target.url.origin) throw new PackdeckError("a skills index may only name files on its own site");
-    const fetched = await fetchPublic(link, context.network, { signal: context.signal, maxBytes: FETCH_LIMIT_BYTES - total });
+    if (link.origin !== site) throw new PackdeckError("a skills index may only name files on its own site");
+    const fetched = await fetchPublic(link, context.network, { signal: context.signal, maxBytes: FETCH_LIMIT_BYTES - total, sameOrigin: site });
     total += fetched.bytes.length;
     return fetched.bytes;
   };
@@ -446,7 +456,7 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
     if (typeof entry.url === "string") {
       const digest = typeof entry.digest === "string" ? /^sha256:([0-9a-f]{64})$/.exec(entry.digest)?.[1] : undefined;
       if (!digest) throw new PackdeckError(`${name} has no sha256 digest in the index`);
-      const bytes = await download(checkLink(new URL(entry.url, target.url)));
+      const bytes = await download(checkLink(new URL(entry.url, index.url)));
       if (sha256(bytes) !== digest) throw new PackdeckError(`${name} does not match its digest in the index`);
       if (entry.type === "skill-md") {
         skillText(bytes);
@@ -458,7 +468,7 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
     } else if (Array.isArray(entry.files) && entry.files.length <= 10000 && entry.files.every((file) => typeof file === "string")) {
       const files = entry.files as string[];
       if (!files.includes("SKILL.md")) throw new PackdeckError(`${name} does not list SKILL.md`);
-      const base = new URL(`${encodeURIComponent(name)}/`, target.url);
+      const base = new URL(`${encodeURIComponent(name)}/`, index.url);
       const written = new Set<string>();
       for (const file of files) {
         const segments = safeSegments(file);
@@ -480,12 +490,12 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
   draft.sourceKind = "well-known";
   draft.version = `sha256:${draft.hash}`;
   draft.provenance = `index sha256:${sha256(index.bytes)}`;
-  return draft;
+  return keepOnlySkill(draft, target.skill);
 }
 
 async function marketplace(url: URL, network: NetworkOptions, signal?: AbortSignal) {
   const fetched = await fetchPublic(rawGithubFile(url), network, { signal, maxBytes: SMALL_FILE_BYTES });
-  return marketplaceEntries(url, json(fetched.bytes, "the marketplace file"));
+  return marketplaceEntries(url, json(fetched.bytes, "the marketplace file"), sha256(fetched.bytes));
 }
 
 async function resolveStage(context: StageContext, parsed: LinkSource, entry: string | undefined): Promise<ImportDraft> {
@@ -527,6 +537,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
   const abort = (reason: PackdeckError) => { if (!controller.signal.aborted) controller.abort(reason); };
   const cancelled = () => { if (fs.existsSync(path.join(dir, "cancel"))) abort(new PackdeckError("import cancelled")); };
   // One deadline covers the whole stage: every lookup, download and Git command.
+  const begun = Date.now();
   const deadline = setTimeout(() => abort(new PackdeckError("import took too long")), FETCH_TIMEOUT_MS);
   let watcher: fs.FSWatcher | undefined;
   try {
@@ -564,6 +575,8 @@ export async function stageImport(home: string, source: string, started?: (id: s
     const draft = await resolveStage(context, parsed, options.entry);
     draft.checks = runChecks(home, draft);
     cancelled();
+    // Extracting and hashing run without yielding, so the timer may not have fired yet.
+    if (Date.now() - begun > FETCH_TIMEOUT_MS) abort(new PackdeckError("import took too long"));
     if (controller.signal.aborted) throw stopReason(controller.signal);
     save(home, draft);
     fs.rmSync(path.join(dir, "running"), { force: true });

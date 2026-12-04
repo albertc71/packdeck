@@ -228,11 +228,10 @@ export function extractArchive(bytes: Buffer, target: string, totals: SourceTota
   const tops = new Set(parsed.map((entry) => entry.segments[0]));
   const strip = tops.size === 1 && parsed.every((entry) => entry.segments.length > 1 || entry.directory) ? 1 : 0;
   // Names that differ only by case or Unicode normalization land on one file on Windows and macOS,
-  // so each folded name may have one spelling, one kind, and at most one explicit entry.
+  // so each folded name may have one spelling, one kind, and at most one explicit entry. The check
+  // runs on whole names, before any top folder is dropped, so the top folder is checked too.
   const seen = new Map<string, { spelling: string; directory: boolean; explicit: boolean }>();
-  for (const entry of parsed) {
-    const segments = entry.segments.slice(strip);
-    if (segments.length === 0) continue;
+  for (const { segments, ...entry } of parsed) {
     for (let depth = 1; depth <= segments.length; depth++) {
       const spelling = segments.slice(0, depth).join("/");
       const key = spelling.normalize("NFC").toLowerCase();
