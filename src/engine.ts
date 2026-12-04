@@ -5,7 +5,7 @@ import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
 import { homesFromEnv, packDir, pluginSlug } from "./paths.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
-  COMMAND_LIMIT,
+  commandLimit,
   PackdeckError,
   addPackAtomic,
   assertUniqueNames,
@@ -209,6 +209,7 @@ function isImport(home: string, id: string): boolean {
 }
 
 export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
+  commandLimit(env);
   const homes = homesFromEnv(env);
   const allowRoots = [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...homes.skillRoots.map((root) => root.path)];
   return openEngine({
@@ -220,7 +221,53 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
   });
 }
 
-function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
+function pause(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// Lists the processes a timed-out command started, by parent process id, then stops each and waits for it.
+// Only processes created after the command started count, so a reused process id is never touched.
+const stopDescendants = `& {
+  $since = [datetime]::Parse($args[1]).ToLocalTime()
+  $all = @(Get-CimInstance Win32_Process)
+  $ids = [System.Collections.Generic.List[int]]::new()
+  $ids.Add([int]$args[0])
+  do {
+    $added = $false
+    foreach ($process in $all) {
+      if ($ids.Contains([int]$process.ParentProcessId) -and -not $ids.Contains([int]$process.ProcessId) -and $process.CreationDate -ge $since) {
+        $ids.Add([int]$process.ProcessId); $added = $true
+      }
+    }
+  } while ($added)
+  foreach ($id in $ids | Select-Object -Skip 1) {
+    Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+    Wait-Process -Id $id -Timeout 10 -ErrorAction SilentlyContinue
+  }
+}`;
+
+// The time limit kills only the command itself, but an agent's launcher can leave its real program running,
+// which could still write the agent's settings after Packdeck reads or rolls them back.
+// So a timed-out command's remaining processes are stopped, and waited for, before the runner returns.
+function endTimedOut(pid: number | undefined, started: Date): void {
+  if (!pid) return;
+  if (process.platform === "win32") {
+    const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    // Starting the command is not exact to the millisecond, so the window opens one second early.
+    const since = new Date(started.getTime() - 1000).toISOString();
+    execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command", stopDescendants, String(pid), since], { stdio: "ignore", timeout: 60_000 });
+    return;
+  }
+  // The command leads its own process group, so the group holds everything it started.
+  const group = -pid;
+  const exists = () => {
+    try { process.kill(group, 0); return true; } catch { return false; }
+  };
+  if (exists()) process.kill(group, "SIGKILL");
+  for (let waited = 0; exists() && waited < 10_000; waited += 50) pause(50);
+}
+
+export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   const homeEnv = (override: string, native: string, home: string) =>
     env[override] ? { ...env, [native]: path.resolve(home) } : env;
   const agentEnvs = new Map([
@@ -233,18 +280,30 @@ function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
         env: agentEnvs.get(command),
-        ...COMMAND_LIMIT,
+        // On macOS and Linux this puts the command in its own process group.
+        detached: process.platform !== "win32",
+        ...commandLimit(env),
+      };
+      const runOnce = (file: string, fileArgs: string[]) => {
+        const started = new Date();
+        try {
+          return execFileSync(file, fileArgs, options);
+        } catch (error) {
+          const failed = error as NodeJS.ErrnoException & { pid?: number };
+          if (failed.code === "ETIMEDOUT") endTimedOut(failed.pid, started);
+          throw error;
+        }
       };
       try {
         let stdout: string;
         try {
-          stdout = execFileSync(command, args, options);
+          stdout = runOnce(command, args);
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
           if (command !== "codex" || process.platform !== "win32" || code !== "ENOENT") throw error;
           // The npm Windows launcher is a command script, not an executable. Only fixed plugin arguments reach it.
           if (!args.every((arg) => /^[a-z0-9@-]+$/.test(arg))) throw error;
-          stdout = execFileSync("cmd.exe", ["/d", "/c", "codex.cmd", ...args], options);
+          stdout = runOnce("cmd.exe", ["/d", "/c", "codex.cmd", ...args]);
         }
         return { code: 0, stdout, stderr: "" };
       } catch (error) {
