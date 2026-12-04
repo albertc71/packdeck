@@ -11,10 +11,10 @@ import path from "node:path";
 import test from "node:test";
 import zlib from "node:zlib";
 import { engineFromEnv } from "../src/engine.ts";
-import { stageImport } from "../src/import-draft.ts";
+import { cancelImport, stageImport } from "../src/import-draft.ts";
 import { parseLink } from "../src/link-source.ts";
 import { fetchPublic, type NetworkOptions, type ResolvedAddress, type TransportResponse } from "../src/net-guard.ts";
-import { fixture, githubAddress, localGithubFixture, runGit, stageLocalGithub } from "./local-git.ts";
+import { answer, fixture, githubAddress, localGithubFixture, refList, runGit, stageLocalGithub } from "./local-git.ts";
 
 function workspace() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-link-"));
@@ -129,7 +129,7 @@ test("refuses http, ssh, file and git links, credentials and private addresses b
 });
 
 test("reads each supported link form as its source kind", () => {
-  assert.deepEqual(parseLink("example/skills@v1"), { kind: "git", remote: "https://github.com/example/skills.git", packBase: "example/skills", author: "example", github: true, at: "v1" });
+  assert.deepEqual(parseLink("example/skills@v1"), { kind: "git", remote: "https://github.com/example/skills.git", packBase: "example/skills", author: "example", at: "v1" });
   assert.equal(parseLink("https://gitlab.com/group/sub/skills.git").kind, "git");
   assert.equal((parseLink("https://gitlab.com/group/skills/-/tree/main/skills") as { refpath: string }).refpath, "main/skills");
   const archive = parseLink(`https://example.com/skills.tar.gz#sha256=${"a".repeat(64)}`);
@@ -209,6 +209,10 @@ test("refuses archives with unsafe paths, links, devices, colliding names or ext
     ["bomb", tarGz([{ name: "skills/tdd/SKILL.md", data: tddSkill }, { name: "skills/tdd/padding.txt", data: Buffer.alloc(20 * 1024 * 1024) }]), /more than 100 to 1/],
     ["zip bomb", zipWithMode("skills/tdd/padding.txt", Buffer.alloc(20 * 1024 * 1024), 0o100644, true), /more than 100 to 1/],
     ["zip symlink", zipWithMode("skills/tdd/SKILL.md", Buffer.from("../../../.ssh/id_rsa"), 0o120777), /links are refused/],
+    ["repository metadata", tarGz([{ name: "skills/tdd/SKILL.md", data: tddSkill }, { name: "skills/tdd/.git/config", data: Buffer.from("[core]\n") }]), /unsafe archive path/],
+    ["repeated folder", tarGz([{ name: "skills/tdd/", type: "5" }, { name: "skills/tdd/", type: "5" }, { name: "skills/tdd/SKILL.md", data: tddSkill }]), /duplicate or case-colliding/],
+    ["folder case", tarGz([{ name: "skills/tdd/SKILL.md", data: tddSkill }, { name: "skills/TDD/notes.md", data: grillSkill }]), /duplicate or case-colliding/],
+    ["folder normalization", tarGz([{ name: "skills/caf\u00e9/SKILL.md", data: tddSkill }, { name: "skills/cafe\u0301/notes.md", data: grillSkill }]), /duplicate or case-colliding/],
   ];
   for (const [name, bytes, reason] of cases) {
     const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
@@ -222,12 +226,17 @@ test("stages a direct SKILL.md link with its SHA-256 as the version", async (t) 
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const link = "https://raw.githubusercontent.com/example/skills/main/skills/tdd/SKILL.md";
-  const { network } = stubNetwork({ [link]: { body: tddSkill }, "https://example.com/notes/SKILL.md": { body: "# No frontmatter\n" } });
+  const { network } = stubNetwork({
+    [link]: { body: tddSkill },
+    "https://example.com/notes/SKILL.md": { body: "# No frontmatter\n" },
+    "https://example.com/open/SKILL.md": { body: "---\nname: open\ndescription: The block is never closed\n" },
+  });
   const draft = await stageImport(env.PACKDECK_HOME, link, undefined, { network });
   assert.ok("choices" in draft);
   assert.deepEqual(draft.choices.map((choice) => choice.name), ["tdd"]);
   assert.equal(draft.version, `sha256:${sha(tddSkill)}`);
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/notes/SKILL.md", undefined, { network }), /frontmatter/);
+  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/open/SKILL.md", undefined, { network }), /frontmatter/);
 });
 
 test("stages a well-known skills index and checks each declared digest", async (t) => {
@@ -249,10 +258,20 @@ test("stages a well-known skills index and checks each declared digest", async (
   const draft = await stageImport(env.PACKDECK_HOME, "https://skills.example.com", undefined, { network });
   assert.ok("choices" in draft);
   assert.deepEqual(draft.choices.map((choice) => choice.name), ["tdd"]);
-  assert.equal(draft.version, `sha256:${sha(Buffer.from(index))}`);
+  assert.equal(draft.provenance, `index sha256:${sha(Buffer.from(index))}`);
   const older = await stageImport(env.PACKDECK_HOME, "https://legacy.example.com/.well-known/agent-skills/index.json", undefined, { network });
   assert.ok("choices" in older);
   assert.deepEqual(older.choices.map((choice) => choice.name), ["grill-with-docs"]);
+  // A file-list index pins no file bytes: the same index serving changed files gives a new version.
+  const changed = stubNetwork({
+    "https://legacy.example.com/.well-known/agent-skills/index.json": { body: legacy },
+    "https://legacy.example.com/.well-known/agent-skills/grill-with-docs/SKILL.md": { body: Buffer.concat([grillSkill, Buffer.from("\nChanged.\n")]) },
+  });
+  const newer = await stageImport(env.PACKDECK_HOME, "https://legacy.example.com/.well-known/agent-skills/index.json", undefined, { network: changed.network });
+  assert.ok("choices" in newer);
+  assert.equal(newer.provenance, `index sha256:${sha(Buffer.from(legacy))}`);
+  assert.equal(older.provenance, newer.provenance);
+  assert.notEqual(older.version, newer.version);
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://tampered.example.com", undefined, { network }), /does not match its digest/);
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://escape.example.com", undefined, { network }), /unsafe archive path/);
 });
@@ -302,7 +321,7 @@ test("source@skill and skills.sh pages stage only the named skill, and @ref pins
   assert.deepEqual(listed.choices.map((choice) => choice.name), ["grill-with-docs"]);
 });
 
-test("Git runs no hooks, LFS filters or submodules that the person's Git configuration sets", async (t) => {
+test("Git runs no hooks, LFS filters, credential helpers or submodules that the person's Git configuration sets", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const markers = path.join(dir, "markers");
@@ -311,6 +330,9 @@ test("Git runs no hooks, LFS filters or submodules that the person's Git configu
     fs.writeFileSync(path.join(folder, ".gitattributes"), "*.md filter=lfs diff=lfs merge=lfs\n");
     fs.writeFileSync(path.join(folder, ".gitmodules"), "[submodule \"vendor\"]\n\tpath = vendor\n\turl = https://github.com/example/vendor.git\n");
   });
+  // A committed submodule entry, which a recursing checkout would try to fetch.
+  runGit(repo, ["update-index", "--add", "--cacheinfo", `160000,${runGit(repo, ["rev-parse", "HEAD"])},vendor`]);
+  runGit(repo, ["commit", "--quiet", "-m", "Vendor"]);
   const hooks = path.join(dir, "person-hooks");
   fs.mkdirSync(hooks);
   const write = (name: string) => `node -e "require('fs').writeFileSync(process.argv[1],'')" ${JSON.stringify(path.join(markers, name).replaceAll("\\", "/"))}`;
@@ -322,16 +344,173 @@ test("Git runs no hooks, LFS filters or submodules that the person's Git configu
     ["filter.lfs.smudge", write("smudge")],
     ["filter.lfs.process", write("process")],
     ["filter.lfs.required", "true"],
+    ["credential.helper", `!${write("credential")}`],
     ["core.symlinks", "true"],
+    ["submodule.recurse", "true"],
   ]);
   assert.ok("choices" in draft);
   assert.deepEqual(fs.readdirSync(markers), []);
+  // Every program Git started is Git itself: the file transport's upload-pack and Git's own
+  // helpers. A hook, filter or credential helper would appear here under its own command.
+  const started = fs.readFileSync(path.join(dir, "git-trace.json"), "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((event) => event.event === "child_start");
+  assert.ok(started.length > 0);
+  for (const child of started) {
+    assert.ok(child.argv[0] === "git" || child.argv[0].startsWith("git-upload-pack "), JSON.stringify(child.argv));
+    assert.equal(child.argv.some((arg: string) => /^(submodule|clone|credential|lfs)$/.test(arg)), false, JSON.stringify(child.argv));
+  }
   const files = path.join(env.PACKDECK_HOME, "drafts", draft.id, "files");
-  // Git for Windows without Developer Mode writes links as files either way, so this line only
-  // guards core.symlinks=false on Linux and macOS.
-  assert.equal(fs.lstatSync(path.join(files, "skills", "tdd", "reference.md")).isFile(), true);
+  // The link check only proves something where Git can write links: a control clone with links
+  // on shows whether this computer can. Its checkout fails where links are refused, as on Windows
+  // without Developer Mode, and the fixture's LFS attributes are kept from running anything.
+  const control = path.join(dir, "control");
+  spawnSync("git", ["-c", "core.symlinks=true", "-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.required=false", "clone", "--quiet", repo, control]);
+  const controlLink = path.join(control, "skills", "tdd", "reference.md");
+  if (fs.existsSync(controlLink) && fs.lstatSync(controlLink).isSymbolicLink()) {
+    assert.equal(fs.lstatSync(path.join(files, "skills", "tdd", "reference.md")).isFile(), true);
+  } else t.diagnostic("Git cannot write links on this computer, so the plain-file check proves nothing here");
   assert.equal(fs.readFileSync(path.join(files, "skills", "tdd", "reference.md"), "utf8"), "SKILL.md");
-  assert.equal(fs.existsSync(path.join(files, "vendor")), false);
+  // Checkout leaves a submodule's folder empty; nothing was fetched into it.
+  const vendor = path.join(files, "vendor");
+  assert.deepEqual(fs.existsSync(vendor) ? fs.readdirSync(vendor) : [], []);
   const committed = spawnSync("git", ["-C", repo, "cat-file", "blob", "HEAD:skills/tdd/SKILL.md"]).stdout as Buffer;
   assert.equal(fs.readFileSync(path.join(files, "skills", "tdd", "SKILL.md")).equals(committed), true);
+});
+
+test("escaped separators in a link stay inside one library folder name", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const link = "https://example.com/x%5C..%5C..%5C..%5Cescaped/skills.tar.gz";
+  const { network } = stubNetwork({ [link]: { body: tarGz([{ name: "skills/tdd/SKILL.md", data: tddSkill }]) } });
+  const draft = await stageImport(env.PACKDECK_HOME, link, undefined, { network });
+  assert.ok("choices" in draft);
+  assert.equal(draft.packId, "example.com/x-..-..-..-escaped/skills");
+  const engine = engineFromEnv(env);
+  engine.validateDraft(draft.id, { selection: ["S1"] });
+  engine.confirmDraft(draft.id);
+  assert.equal(fs.existsSync(path.join(dir, "escaped__skills")), false);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "library")), ["example.com__x-..-..-..-escaped__skills"]);
+});
+
+test("a source@skill choice saves none of the other skills, even one inside the chosen folder", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const nested = Buffer.from("---\nname: nested\ndescription: A skill inside another skill's folder\n---\n");
+  const archive = tarGz([
+    { name: "skills/grill-with-docs/SKILL.md", data: grillSkill },
+    { name: "skills/grill-with-docs/extra/nested/SKILL.md", data: nested },
+    { name: "skills/tdd/SKILL.md", data: tddSkill },
+  ]);
+  const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: archive } });
+  const draft = await stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz#@grill-with-docs", undefined, { network });
+  assert.ok("choices" in draft);
+  assert.deepEqual(draft.choices.map((choice) => choice.name), ["grill-with-docs"]);
+  const engine = engineFromEnv(env);
+  engine.validateDraft(draft.id, { selection: ["S1"] });
+  const saved = engine.confirmDraft(draft.id) as { skills: { directory: string }[] };
+  assert.equal(fs.existsSync(path.join(saved.skills[0].directory, "SKILL.md")), true);
+  assert.equal(fs.existsSync(path.join(saved.skills[0].directory, "extra", "nested")), false);
+});
+
+test("one source's archives share the 10,000-file limit and stop before writing past it", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Each archive alone is under the limit; together they hold 12,000 files.
+  const archive = (name: string) => tarGz([{ name: "SKILL.md", data: Buffer.from(`---\nname: ${name}\ndescription: Many files\n---\n`) }, ...Array.from({ length: 5999 }, (_, index) => ({ name: `notes/${index}.md` }))]);
+  const first = archive("first");
+  const second = archive("second");
+  const index = JSON.stringify({ skills: [
+    { name: "first", type: "archive", url: "first.tar.gz", digest: `sha256:${sha(first)}` },
+    { name: "second", type: "archive", url: "second.tar.gz", digest: `sha256:${sha(second)}` },
+  ] });
+  const { network } = stubNetwork({
+    "https://many.example.com/.well-known/agent-skills/index.json": { body: index },
+    "https://many.example.com/.well-known/agent-skills/first.tar.gz": { body: first },
+    "https://many.example.com/.well-known/agent-skills/second.tar.gz": { body: second },
+  });
+  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://many.example.com", undefined, { network }), /10,000-file or 100 MB limit/);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+});
+
+test("cancelling a stage stops it while it waits on DNS and removes its scratch", { timeout: 20000 }, async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let id = "";
+  const network: NetworkOptions = {
+    lookup: () => {
+      cancelImport(env.PACKDECK_HOME, id);
+      return new Promise(() => {});
+    },
+  };
+  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.zip", (started) => { id = started; }, { network }), /import cancelled/);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+});
+
+test("Git follows a repository's redirect only after the guarded check of each hop", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir);
+  const old = "https://github.com/example/old-name.git/info/refs?service=git-upload-pack";
+  const seen: string[] = [];
+  const moved: NetworkOptions = { transport: async (url) => { seen.push(url.href); return url.href === old ? answer(301, "", { location: refList }) : answer(404); } };
+  const draft = await stageLocalGithub(env, repo, "https://github.com/example/old-name", { network: moved });
+  assert.ok("choices" in draft);
+  assert.equal(draft.commit, runGit(repo, ["rev-parse", "HEAD"]));
+  assert.deepEqual(seen, [old]);
+  const inside = "https://internal.example.com/skills.git/info/refs?service=git-upload-pack";
+  const hidden: NetworkOptions = {
+    lookup: async (host) => [host === "internal.example.com" ? { address: "10.0.0.5", family: 4 } : githubAddress],
+    transport: async (url) => url.href === old ? answer(302, "", { location: inside }) : answer(200),
+  };
+  await assert.rejects(stageLocalGithub(env, repo, "https://github.com/example/old-name", { network: hidden }), /private or loopback/);
+});
+
+test("refuses a Git source over the size limit before checking anything out", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Zeros compress to almost nothing, so only the tree's listed sizes show the 101 MB file.
+  const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), Buffer.alloc(101 * 1024 * 1024)));
+  await assert.rejects(stageLocalGithub(env, repo), /10,000-file or 100 MB limit/);
+  const commands = fs.readFileSync(path.join(dir, "git-trace.json"), "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((event) => event.event === "cmd_name").map((event) => event.name);
+  assert.ok(commands.includes("fetch"));
+  assert.equal(commands.includes("checkout"), false);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+});
+
+test("reads marketplace files through browser and raw links at both paths, binding each entry's ref, path and pin", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir);
+  const branch = runGit(repo, ["branch", "--show-current"]);
+  const head = runGit(repo, ["rev-parse", "HEAD"]);
+  // A tag spelled as the branch plus the entry's folder would win if the entry path were joined
+  // to the ref before matching, and a branch spelled as the fixture's commit points elsewhere.
+  runGit(repo, ["tag", `${branch}/skills`]);
+  const later = runGit(repo, ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Later"]);
+  runGit(repo, ["update-ref", `refs/heads/${head}`, later]);
+  const marketplace = JSON.stringify({ name: "example", owner: { name: "Example" }, plugins: [
+    { name: "grill", source: "./skills/grill-with-docs" },
+    { name: "pinned", source: { source: "github", repo: "example/skills", sha: later } },
+    { name: "short-sha", source: { source: "github", repo: "example/skills", sha: "abc123" } },
+    { name: "bad-ref", source: { source: "github", repo: "example/skills", ref: "../main" } },
+  ] });
+  const raw = (file: string) => `https://raw.githubusercontent.com/example/skills/${branch}/${file}`;
+  const browser = (file: string) => `https://github.com/example/skills/blob/${branch}/${file}`;
+  const { network } = stubNetwork({ [raw(".claude-plugin/marketplace.json")]: { body: marketplace }, [raw(".agents/plugins/marketplace.json")]: { body: marketplace } });
+  for (const file of [".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"]) {
+    for (const link of [raw(file), browser(file)]) {
+      const listing = await stageLocalGithub(env, repo, link, { network });
+      assert.equal(listing.kind, "catalog", link);
+      assert.deepEqual((listing as { entries: { name: string; stageable: boolean }[] }).entries.map((entry) => [entry.name, entry.stageable]), [["grill", true], ["pinned", true], ["short-sha", false], ["bad-ref", false]], link);
+    }
+  }
+  const grill = await stageLocalGithub(env, repo, browser(".agents/plugins/marketplace.json"), { network, entry: "grill" });
+  assert.ok("choices" in grill);
+  assert.equal(grill.packId, "example/skills/skills/grill-with-docs");
+  assert.equal(grill.branch, branch);
+  const pinned = await stageLocalGithub(env, repo, raw(".claude-plugin/marketplace.json"), { network, entry: "pinned" });
+  assert.ok("choices" in pinned);
+  assert.equal(pinned.version, later);
+  const shorthand = await stageLocalGithub(env, repo, `example/skills@${head}`);
+  assert.ok("choices" in shorthand);
+  assert.equal(shorthand.version, head);
 });

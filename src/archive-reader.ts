@@ -6,6 +6,7 @@ import { PackdeckError } from "./store.ts";
 export const ARCHIVE_MAX_FILES = 10000;
 export const ARCHIVE_MAX_BYTES = 100 * 1024 * 1024;
 export const ARCHIVE_MAX_RATIO = 100;
+export const SOURCE_LIMIT_MESSAGE = "source is over the 10,000-file or 100 MB limit";
 
 interface Entry {
   name: string;
@@ -16,14 +17,15 @@ interface Entry {
 const reserved = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i;
 
 // Returns the entry's path segments, refusing anything that could land outside the target folder
-// or mean something special to Windows or macOS file systems.
+// or mean something special to Windows or macOS file systems. Repository metadata (.git, or its
+// Windows short name) is refused too: the preview hash skips it, so it would reach a pack unseen.
 export function safeSegments(name: string): string[] {
   if (!name || name.includes("\0") || name.includes("\\") || /[\u0000-\u001f\u007f]/.test(name)) throw new PackdeckError(`unsafe archive path ${JSON.stringify(name)}`);
   if (name.startsWith("/") || /^[A-Za-z]:/.test(name)) throw new PackdeckError(`unsafe archive path ${JSON.stringify(name)}`);
   const trimmed = name.replace(/^(\.\/)+/, "").replace(/\/$/, "");
   const segments = trimmed.split("/");
   for (const segment of segments) {
-    if (!segment || segment === "." || segment === ".." || /[<>:"|?*]/.test(segment) || /[. ]$/.test(segment) || reserved.test(segment)) {
+    if (!segment || segment === "." || segment === ".." || /[<>:"|?*]/.test(segment) || /[. ]$/.test(segment) || reserved.test(segment) || /^\.git$|^git~\d+$/i.test(segment)) {
       throw new PackdeckError(`unsafe archive path ${JSON.stringify(name)}`);
     }
   }
@@ -47,24 +49,36 @@ function crc32(data: Buffer): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+// The file and byte totals one staged source may write, shared by every archive and file it reads.
+export interface SourceTotals {
+  files: number;
+  bytes: number;
+}
+
+export function countFile(totals: SourceTotals, size: number): void {
+  totals.bytes += size;
+  if (++totals.files > ARCHIVE_MAX_FILES || totals.bytes > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+}
+
 class Budget {
-  files = 0;
   bytes = 0;
   readonly archiveSize: number;
-  constructor(archiveSize: number) {
+  readonly totals: SourceTotals;
+  constructor(archiveSize: number, totals: SourceTotals) {
     this.archiveSize = archiveSize;
+    this.totals = totals;
   }
   add(size: number) {
     this.bytes += size;
-    if (++this.files > ARCHIVE_MAX_FILES || this.bytes > ARCHIVE_MAX_BYTES) throw new PackdeckError("archive is too large");
+    countFile(this.totals, size);
     if (this.bytes > Math.max(this.archiveSize, 1) * ARCHIVE_MAX_RATIO) throw new PackdeckError("archive expands more than 100 to 1");
   }
   remaining(): number {
-    return Math.min(ARCHIVE_MAX_BYTES, Math.max(this.archiveSize, 1) * ARCHIVE_MAX_RATIO) - this.bytes;
+    return Math.min(ARCHIVE_MAX_BYTES - this.totals.bytes, Math.max(this.archiveSize, 1) * ARCHIVE_MAX_RATIO - this.bytes);
   }
 }
 
-function readZip(bytes: Buffer): Entry[] {
+function readZip(bytes: Buffer, totals: SourceTotals): Entry[] {
   let end = -1;
   for (let offset = bytes.length - 22; offset >= Math.max(0, bytes.length - 22 - 65535); offset--) {
     if (bytes.readUInt32LE(offset) === 0x06054b50) { end = offset; break; }
@@ -76,7 +90,7 @@ function readZip(bytes: Buffer): Entry[] {
   if (count === 0xffff || offset === 0xffffffff || directorySize === 0xffffffff) throw new PackdeckError("zip64 archives are not supported");
   if (bytes.readUInt16LE(end + 4) !== 0 || bytes.readUInt16LE(end + 8) !== count) throw new PackdeckError("split zip archives are not supported");
   if (offset + directorySize > end) throw new PackdeckError("invalid zip archive");
-  const budget = new Budget(bytes.length);
+  const budget = new Budget(bytes.length, totals);
   const entries: Entry[] = [];
   for (let index = 0; index < count; index++) {
     if (offset + 46 > end || bytes.readUInt32LE(offset) !== 0x02014b50) throw new PackdeckError("invalid zip archive");
@@ -108,7 +122,7 @@ function readZip(bytes: Buffer): Entry[] {
     const start = local + 30 + bytes.readUInt16LE(local + 26) + bytes.readUInt16LE(local + 28);
     if (start + compressedSize > bytes.length) throw new PackdeckError("invalid zip archive");
     const packed = bytes.subarray(start, start + compressedSize);
-    if (size > budget.remaining()) throw new PackdeckError(size > ARCHIVE_MAX_BYTES ? "archive is too large" : "archive expands more than 100 to 1");
+    if (size > budget.remaining()) throw new PackdeckError(size > ARCHIVE_MAX_BYTES - totals.bytes ? SOURCE_LIMIT_MESSAGE : "archive expands more than 100 to 1");
     let data: Buffer;
     if (method === 0) data = Buffer.from(packed);
     else if (method === 8) {
@@ -154,8 +168,8 @@ function paxRecords(data: Buffer): Record<string, string> {
   return records;
 }
 
-function readTar(compressed: Buffer): Entry[] {
-  const budget = new Budget(compressed.length);
+function readTar(compressed: Buffer, totals: SourceTotals): Entry[] {
+  const budget = new Budget(compressed.length, totals);
   let bytes: Buffer;
   try {
     bytes = zlib.gunzipSync(compressed, { maxOutputLength: budget.remaining() + 1024 * 1024 });
@@ -206,23 +220,29 @@ export function archiveKind(bytes: Buffer): ArchiveKind | null {
 
 // Writes the archive's files under target. When every entry sits in one top folder, as in the
 // archives GitHub, GitLab and most release tools produce, that folder is dropped.
-export function extractArchive(bytes: Buffer, target: string): void {
+export function extractArchive(bytes: Buffer, target: string, totals: SourceTotals = { files: 0, bytes: 0 }): void {
   const kind = archiveKind(bytes);
   if (!kind) throw new PackdeckError("download is not a zip or tar.gz archive");
-  const entries = kind === "zip" ? readZip(bytes) : readTar(bytes);
+  const entries = kind === "zip" ? readZip(bytes, totals) : readTar(bytes, totals);
   const parsed = entries.map((entry) => ({ ...entry, segments: safeSegments(entry.name) }));
   const tops = new Set(parsed.map((entry) => entry.segments[0]));
   const strip = tops.size === 1 && parsed.every((entry) => entry.segments.length > 1 || entry.directory) ? 1 : 0;
-  const seen = new Map<string, boolean>();
+  // Names that differ only by case or Unicode normalization land on one file on Windows and macOS,
+  // so each folded name may have one spelling, one kind, and at most one explicit entry.
+  const seen = new Map<string, { spelling: string; directory: boolean; explicit: boolean }>();
   for (const entry of parsed) {
     const segments = entry.segments.slice(strip);
     if (segments.length === 0) continue;
     for (let depth = 1; depth <= segments.length; depth++) {
-      const key = segments.slice(0, depth).join("/").normalize("NFC").toLowerCase();
-      const isDirectory = depth < segments.length || entry.directory;
+      const spelling = segments.slice(0, depth).join("/");
+      const key = spelling.normalize("NFC").toLowerCase();
+      const explicit = depth === segments.length;
+      const directory = !explicit || entry.directory;
       const earlier = seen.get(key);
-      if (earlier !== undefined && (!earlier || !isDirectory)) throw new PackdeckError(`archive has duplicate or case-colliding names: ${entry.name}`);
-      seen.set(key, isDirectory);
+      if (earlier && (earlier.spelling !== spelling || earlier.directory !== directory || !directory || (explicit && earlier.explicit))) {
+        throw new PackdeckError(`archive has duplicate or case-colliding names: ${entry.name}`);
+      }
+      seen.set(key, { spelling, directory, explicit: explicit || Boolean(earlier?.explicit) });
     }
   }
   fs.mkdirSync(target, { recursive: true });

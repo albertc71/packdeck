@@ -69,6 +69,13 @@ export function fingerprint(roots: string[]): { hash: string; files: number } {
   };
 }
 
+// The text between a SKILL.md's opening and closing --- lines, or null when either is missing.
+export function frontmatterBlock(text: string): string | null {
+  if (!text.startsWith("---\n") && !text.startsWith("---\r\n")) return null;
+  const end = text.indexOf("\n---", 3);
+  return end < 0 ? null : text.slice(0, end);
+}
+
 export function frontmatter(text: string, key: string): string | null {
   return frontMatterText(text, key);
 }

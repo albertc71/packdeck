@@ -19,6 +19,7 @@ export interface PackRecord {
   // writes pack.json, so a source cannot claim it.
   origin?: "installed";
   version?: string;
+  provenance?: string;
 }
 
 export interface ProfileMember {

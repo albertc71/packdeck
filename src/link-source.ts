@@ -3,19 +3,37 @@ import { safeSegments } from "./archive-reader.ts";
 import { PackdeckError } from "./store.ts";
 
 export type LinkSource =
-  | { kind: "git"; remote: string; packBase: string; author: string; github: boolean; refpath?: string; blob?: boolean; at?: string; ref?: string; subpath?: string; skill?: string }
+  | GitSource
   | { kind: "archive"; url: URL; sha256?: string; skill?: string }
   | { kind: "skill-file"; url: URL }
   | { kind: "skills-sh"; url: URL; owner: string; repo: string; skill: string }
   | { kind: "well-known"; url: URL; skill?: string }
   | { kind: "marketplace"; url: URL };
 
+// refpath is a link's "<ref>/<path>" tail, split once the remote's refs are known; fileDepth drops
+// that many trailing segments from the path it names (a marketplace file's own folder) before
+// subpath is joined on. sha pins the exact commit and is checked after the fetch.
+export interface GitSource {
+  kind: "git";
+  remote: string;
+  packBase: string;
+  author: string;
+  refpath?: string;
+  blob?: boolean;
+  fileDepth?: number;
+  at?: string;
+  ref?: string;
+  sha?: string;
+  subpath?: string;
+  skill?: string;
+}
+
 const segment = /^[A-Za-z0-9_.-]+$/;
 
-export function githubRepo(owner: string, repo: string, extra: Partial<Extract<LinkSource, { kind: "git" }>> = {}): LinkSource {
+export function githubRepo(owner: string, repo: string, extra: Partial<GitSource> = {}): GitSource {
   if (!segment.test(owner) || !segment.test(repo) || [owner, repo].some((part) => part === "." || part === "..")) throw new PackdeckError("invalid GitHub repository");
   const name = repo.replace(/\.git$/, "");
-  return { kind: "git", remote: `https://github.com/${owner}/${name}.git`, packBase: `${owner}/${name}`, author: owner, github: true, ...extra };
+  return { kind: "git", remote: `https://github.com/${owner}/${name}.git`, packBase: `${owner}/${name}`, author: owner, ...extra };
 }
 
 // Turns "rest@name" into its two parts; "@" is a ref when the remote has that branch, tag or
@@ -92,7 +110,7 @@ export function parseLink(input: string): LinkSource {
   const remotePath = cleanParts.map(encodeURIComponent).join("/");
   const remote = `${url.origin}/${remotePath}`;
   const packBase = `${host}/${cleanParts.join("/").replace(/\.git$/, "")}`;
-  const result: Extract<LinkSource, { kind: "git" }> = { kind: "git", remote, packBase, author: host, github: false };
+  const result: GitSource = { kind: "git", remote, packBase, author: host };
   if (last.at) result.at = last.at;
   if (marker >= 0) {
     const kind = parts[marker + 1];
@@ -103,15 +121,20 @@ export function parseLink(input: string): LinkSource {
   return result;
 }
 
+// Pack IDs become library folder names, so each URL segment keeps only characters that cannot
+// act as a path separator or a special name on any system; percent escapes are never decoded.
+function idSegments(url: URL): string[] {
+  return url.pathname.split("/").map((part) => part.replace(/%[0-9A-Fa-f]{2}|[^A-Za-z0-9._-]/g, "-").replace(/^\.+/, "")).filter(Boolean);
+}
+
 export function archivePackId(url: URL): string {
-  const parts = url.pathname.split("/").filter(Boolean).map((part) => decodeURIComponent(part));
+  const parts = idSegments(url);
   const last = (parts.pop() ?? "archive").replace(/\.(zip|tar\.gz|tgz)$/i, "");
   return [url.hostname.toLowerCase(), ...parts, last].filter(Boolean).join("/");
 }
 
 export function fileFolderPackId(url: URL): string {
-  const parts = url.pathname.split("/").filter(Boolean).map((part) => decodeURIComponent(part));
-  return [url.hostname.toLowerCase(), ...parts.slice(0, -1)].join("/");
+  return [url.hostname.toLowerCase(), ...idSegments(url).slice(0, -1)].join("/");
 }
 
 export function skillsShRepository(html: string, owner: string, repo: string, skill: string): { owner: string; repo: string; skill: string } {
@@ -130,7 +153,14 @@ export interface MarketplaceEntry {
   refused: string | null;
 }
 
-function marketplaceRoot(url: URL): { owner: string; repo: string; refAndRoot: string } | null {
+// A GitHub page link to a file serves HTML; the same file's bytes come from its raw link.
+export function rawGithubFile(url: URL): URL {
+  const parts = url.pathname.split("/");
+  if (url.hostname !== "github.com" || parts[3] !== "blob") return url;
+  return new URL(`https://raw.githubusercontent.com/${[...parts.slice(1, 3), ...parts.slice(4)].join("/")}`);
+}
+
+function marketplaceRoot(url: URL): { owner: string; repo: string; filePath: string; fileDepth: number } | null {
   const parts = url.pathname.split("/").filter(Boolean).map((part) => decodeURIComponent(part));
   let rest: string[];
   let owner: string;
@@ -141,7 +171,7 @@ function marketplaceRoot(url: URL): { owner: string; repo: string; refAndRoot: s
   // The marketplace file sits in .claude-plugin/ or .agents/plugins/ under the marketplace root.
   const tail = rest.slice(-3).join("/");
   const dropped = tail === ".agents/plugins/marketplace.json" ? 3 : rest.at(-2) === ".claude-plugin" ? 2 : 1;
-  return { owner, repo, refAndRoot: rest.slice(0, -dropped).join("/") };
+  return { owner, repo, filePath: rest.join("/"), fileDepth: dropped };
 }
 
 export function marketplaceEntries(url: URL, value: unknown): MarketplaceEntry[] {
@@ -171,33 +201,40 @@ export function marketplaceEntries(url: URL, value: unknown): MarketplaceEntry[]
         try { safeSegments(cleaned); } catch { return refuse(relative, "entry path leaves the marketplace"); }
       }
       if (!root) return refuse(relative, "a relative entry needs a GitHub link to the marketplace file");
-      const refpath = [root.refAndRoot, cleaned].filter(Boolean).join("/");
-      return { name, description, source: relative, stage: githubRepo(root.owner, root.repo, { refpath }), refused: null };
+      return { name, description, source: relative, stage: githubRepo(root.owner, root.repo, { refpath: root.filePath, fileDepth: root.fileDepth, ...(cleaned ? { subpath: cleaned } : {}) }), refused: null };
     }
     if (!object || !type) return refuse(String(sourceValue ?? ""), "entry source is not recognised");
     if (type === "npm") return refuse("npm", "npm entries are refused; Packdeck never runs a package manager");
     if (type === "command") return refuse("command", "command entries are refused; Packdeck never runs a source's commands");
-    const pin = (value: unknown) => typeof value === "string" && /^[0-9a-f]{40}$/.test(value) ? value : undefined;
-    const ref = pin(object.sha) ?? (typeof object.ref === "string" && /^[A-Za-z0-9_.\/-]+$/.test(object.ref) && !object.ref.startsWith("-") ? object.ref : undefined);
+    // A pin the entry gives but Packdeck cannot honour refuses the entry rather than widening it.
+    if (object.sha !== undefined && (typeof object.sha !== "string" || !/^[0-9a-f]{40}$/.test(object.sha))) return refuse(type, "entry sha is not a full 40-character commit");
+    if (object.ref !== undefined && (typeof object.ref !== "string" || !/^[A-Za-z0-9_.\/-]+$/.test(object.ref) || object.ref.startsWith("-") || object.ref.includes(".."))) return refuse(type, "entry ref is invalid");
+    const sha = object.sha as string | undefined;
+    const ref = object.ref as string | undefined;
+    const pins = { ...(ref ? { ref } : {}), ...(sha ? { sha } : {}) };
+    const label = sha ? `@${sha}` : ref ? `@${ref}` : "";
     try {
       if (type === "github" && typeof object.repo === "string") {
         const [owner, repo, ...extra] = object.repo.split("/");
         if (extra.length) throw new PackdeckError("invalid repository");
         const subpath = typeof object.path === "string" ? object.path.replace(/^\.\//, "") : "";
         if (subpath) safeSegments(subpath);
-        return { name, description, source: `github ${object.repo}${ref ? `@${ref}` : ""}`, stage: githubRepo(owner, repo, { ...(ref ? { ref } : {}), ...(subpath ? { subpath } : {}) }), refused: null };
+        return { name, description, source: `github ${object.repo}${label}`, stage: githubRepo(owner, repo, { ...pins, ...(subpath ? { subpath } : {}) }), refused: null };
       }
       if ((type === "url" || type === "git" || type === "git-subdir") && typeof object.url === "string") {
         const parsed = parseLink(object.url);
         if (parsed.kind !== "git") throw new PackdeckError("entry url is not a Git repository");
+        if (parsed.refpath !== undefined || parsed.at !== undefined) throw new PackdeckError("entry url must name the repository only, with ref, sha and path given separately");
         const subpath = typeof object.path === "string" ? object.path.replace(/^\.\//, "") : "";
         if (subpath) safeSegments(subpath);
-        return { name, description, source: `${type} ${object.url}${ref ? `@${ref}` : ""}`, stage: { ...parsed, ...(ref ? { ref } : {}), ...(subpath ? { subpath } : {}) }, refused: null };
+        return { name, description, source: `${type} ${object.url}${label}`, stage: { ...parsed, ...pins, ...(subpath ? { subpath } : {}) }, refused: null };
       }
       if (type === "archive" && typeof object.url === "string") {
         const parsed = parseLink(object.url);
         if (parsed.kind !== "archive") throw new PackdeckError("entry url is not a zip or tar.gz archive");
-        const sha256 = typeof object.sha256 === "string" && /^[0-9a-fA-F]{64}$/.test(object.sha256) ? object.sha256.toLowerCase() : parsed.sha256;
+        if (object.sha256 !== undefined && (typeof object.sha256 !== "string" || !/^[0-9a-fA-F]{64}$/.test(object.sha256))) throw new PackdeckError("entry sha256 is invalid");
+        const sha256 = typeof object.sha256 === "string" ? object.sha256.toLowerCase() : parsed.sha256;
+        if (parsed.sha256 && sha256 !== parsed.sha256) throw new PackdeckError("entry sha256 and its link pin differ");
         return { name, description, source: `archive ${object.url}`, stage: { ...parsed, sha256 }, refused: null };
       }
     } catch (error) {
