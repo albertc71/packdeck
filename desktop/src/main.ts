@@ -48,9 +48,13 @@ async function request(name: unknown, input: unknown): Promise<Answer> {
   if (quitting) return { ok: false, message: "Packdeck is closing." };
   const id = nextId++;
   const answer = new Promise<Answer>((resolve) => pending.set(id, resolve));
-  const env = await workerEnv;
-  worker ??= startWorker(env);
-  worker.postMessage({ id, name, input });
+  try {
+    const env = await workerEnv;
+    worker ??= startWorker(env);
+    worker.postMessage({ id, name, input });
+  } catch (error) {
+    settle(id, { ok: false, message: `The Packdeck engine could not start: ${error instanceof Error ? error.message : String(error)}` });
+  }
   return answer;
 }
 
@@ -104,6 +108,7 @@ else {
   });
   // Stopping the engine mid-request could leave an agent's settings half changed,
   // so quitting waits for requests already sent; settle() quits once they answer.
+  // The engine bounds its git and agent commands, so a stuck command cannot hold the quit forever.
   app.on("before-quit", (event) => {
     quitting = true;
     if (pending.size) event.preventDefault();

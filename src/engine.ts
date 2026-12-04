@@ -5,6 +5,7 @@ import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
 import { homesFromEnv, packDir, pluginSlug } from "./paths.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
+  COMMAND_TIMEOUT_MS,
   PackdeckError,
   addPackAtomic,
   assertUniqueNames,
@@ -232,6 +233,7 @@ function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
         env: agentEnvs.get(command),
+        timeout: COMMAND_TIMEOUT_MS,
       };
       try {
         let stdout: string;
