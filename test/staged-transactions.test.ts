@@ -130,10 +130,12 @@ test("captain choice includes names from GitHub packs added before staged import
   const repo = localGithubFixture(dir);
   const gitHome = path.join(dir, "git-home");
   fs.mkdirSync(gitHome);
-  const config = spawnSync("git", ["config", "--file", path.join(gitHome, ".gitconfig"), `url.${pathToFileURL(repo).href}.insteadOf`, "https://github.com/example/skills.git"], { encoding: "utf8" });
+  const { url: local, protocol } = localGitTransport(repo, pathToFileURL(repo).href);
+  const config = spawnSync("git", ["config", "--file", path.join(gitHome, ".gitconfig"), `url.${local}.insteadOf`, "https://github.com/example/skills.git"], { encoding: "utf8" });
   assert.equal(config.status, 0, config.stderr);
   env.HOME = gitHome;
   env.USERPROFILE = gitHome;
+  env.GIT_ALLOW_PROTOCOL = protocol;
   const added = run(env, "add", "example/skills");
   assert.equal(added.status, 0, added.stderr);
   assert.equal(run(env, "profile", "create", "Existing").status, 0);
