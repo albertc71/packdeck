@@ -187,17 +187,29 @@ const SHELL_GRAMMAR: Record<Dialect, Set<string>> = {
   cmd: new Set(["if", "for", "start", "goto", "set", "path", "cd", "chdir", "pushd"]),
   pwsh: new Set(["if", "elseif", "else", "foreach", "for", "while", "do", "until", "switch", "function", "filter", "trap", "try", "catch", "finally", "iex", "invoke-expression", "start-process", "invoke-command", ".", "set-alias", "new-alias", "set-location", "cd", "sl", "set-item", "set-variable", "sv"]),
 };
-// Variables a server's env may set that change how its program is found (PATH, PATHEXT, COMSPEC) or which files
+// Variables a server's env may set that change how its program is found (PATH, PATHEXT, COMSPEC), which files
 // a shell runs as it starts (BASH_ENV, ENV, ZDOTDIR, and the home folders that hold zsh and PowerShell startup
-// files), or the shell's own options. Windows names variables without regard to case.
-const STARTUP_ENV = /^(?:PATH|PATHEXT|COMSPEC|BASH_ENV|ENV|ZDOTDIR|HOME|USERPROFILE|XDG_CONFIG_HOME|SHELLOPTS|BASHOPTS|PSMODULEPATH)$/i;
+// files), the shell's own options, or what a runtime loads before the program (Node, Python, Perl, Ruby and Java
+// options and module paths, and the dynamic loader's preloads). Windows names variables without regard to case.
+const STARTUP_ENV = /^(?:PATH|PATHEXT|COMSPEC|BASH_ENV|ENV|ZDOTDIR|HOME|USERPROFILE|XDG_CONFIG_HOME|SHELLOPTS|BASHOPTS|PSMODULEPATH|NODE_OPTIONS|NODE_PATH|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|CLASSPATH|LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|DYLD_FRAMEWORK_PATH)$/i;
 // Options each shell may take before its inline-command flag, and those that take the next word as their value.
 // Only options that change neither startup nor where commands come from are known (sh: errexit, nounset, xtrace
-// and verbose, and skipping startup files); any other option first makes the launch unverified.
+// verbose and no globbing, and skipping startup files); any other option first makes the launch unverified.
 const SHELL_OPTIONS: Record<Dialect, { flag: RegExp; known: RegExp; takesValue: RegExp }> = {
-  sh: { flag: /^-[euxv]*c[euxv]*$/, known: /^(?:[-+][euxv]+|--(?:norc|noprofile))$/, takesValue: /^$/ },
+  sh: { flag: /^-[euxvf]*c[euxvf]*$/, known: /^(?:[-+][euxvf]+|--(?:norc|noprofile|no-rcs))$/, takesValue: /^$/ },
   cmd: { flag: /^\/[ck]$/i, known: /^\/(?:d|q|a|u|[ef]:(?:on|off))$/i, takesValue: /^$/ },
   pwsh: { flag: /^-(?:c|command)$/i, known: /^-(?:noprofile|nop|noninteractive|noni|nologo|nol|mta|sta)$/i, takesValue: /^-(?:executionpolicy|ep|ex|windowstyle|w)$/i },
+};
+
+// Options before the inline command that stop a shell running its own startup commands first: cmd runs the
+// registry's AutoRun commands unless given /d, PowerShell loads profile scripts unless given -NoProfile, and zsh
+// reads the user's startup files unless given -f (no_rcs). sh, bash, dash and ksh read none for an inline command
+// that is not interactive, apart from what their env names, which the config's env check covers.
+const NO_STARTUP: Partial<Record<string, RegExp>> = {
+  cmd: /^\/d$/i,
+  pwsh: /^-(?:noprofile|nop)$/i,
+  powershell: /^-(?:noprofile|nop)$/i,
+  zsh: /^(?:-[a-z]*f[a-z]*|--no-rcs)$/,
 };
 
 // Where the inline command starts: the word after the flag, when every word before the flag is an option this
@@ -327,6 +339,10 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
     const dialect: Dialect = name === "cmd" ? "cmd" : name === "pwsh" || name === "powershell" ? "pwsh" : "sh";
     const start = inlineScript(rest, dialect);
     if (start === null) return { runner: null, unverified: true };
+    // A runner the command names still blocks; startup commands Packdeck cannot read leave anything else unverified.
+    const skipsStartup = NO_STARTUP[name];
+    const startup = skipsStartup !== undefined && !rest.slice(0, start).some((option) => skipsStartup.test(option));
+    const settle = (found: Launch): Launch => (startup && !found.runner ? { runner: null, unverified: true } : found);
     const run = (script: string): Launch => {
       const commands = shellCommands(script.replaceAll("${CLAUDE_PLUGIN_ROOT}", "plugin-root"), dialect);
       if (!commands || commands.length === 0) return { runner: null, unverified: true };
@@ -355,17 +371,17 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
       return { runner: null, unverified };
     };
     // sh runs only the word after -c (later words are its $0 and arguments).
-    if (dialect === "sh") return run(rest[start] ?? "");
+    if (dialect === "sh") return settle(run(rest[start] ?? ""));
     const parts = rest.slice(start);
     const raw = run(parts.join(" "));
     // PowerShell documents that the words after -Command are joined with spaces into the script it runs.
-    if (dialect === "pwsh") return raw;
+    if (dialect === "pwsh") return settle(raw);
     // cmd /c reads the rest of its command line, and whether a word with spaces arrives quoted depends on the
     // program that starts it. A runner both readings name alike is confirmed; any other result with a runner is
     // unverified, never confirmed and never clear.
     const quoted = run(parts.map((part) => (/\s/.test(part) ? `"${part}"` : part)).join(" "));
     if (raw.runner && raw.runner === quoted.runner) return raw;
-    return { runner: null, unverified: Boolean(raw.runner || quoted.runner) || raw.unverified || quoted.unverified };
+    return settle({ runner: null, unverified: Boolean(raw.runner || quoted.runner) || raw.unverified || quoted.unverified });
   }
   return { runner: null, unverified: OPAQUE_SCRIPT.test(tokens[0]) };
 }
@@ -892,7 +908,8 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         // be a whole line or one program path with spaces, so it is a runner if either reading is one.
         const whole = [record.command.trim()];
         const read = record.args !== undefined || !/\s/.test(whole[0]) ? classifyLaunch([record.command, ...args]) : either(classifyLaunch(whole), classifyLaunch(words(whole[0])));
-        // The config's own env can change which program a name finds or which files a shell reads at startup.
+        // The config's own env can change which program a name finds, which files a shell reads at startup, or what
+        // the program's runtime loads before it.
         const env = record.env;
         const startup = env !== undefined && (!env || typeof env !== "object" || Array.isArray(env) || Object.keys(env).some((key) => STARTUP_ENV.test(key)));
         const launch = listed && !startup ? read : { runner: read.runner, unverified: true };
@@ -909,7 +926,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
             : launch.runner
             ? `The ${what} ${name} starts through the package runner ${launch.runner}, which downloads code each time; Packdeck will not switch it on: ${command}`
             : startup && !read.unverified
-            ? `The ${what} ${name} sets environment variables that change which program it starts or what its shell reads first, so Packdeck will not switch it on: ${command}`
+            ? `The ${what} ${name} sets environment variables that change which program it starts or what it loads first, so Packdeck will not switch it on: ${command}`
             : launch.unverified
               ? `The ${what} ${name} starts through a shell or script Packdeck cannot read, so it cannot rule out a package runner and will not switch it on: ${command}`
               : `The ${what} ${name} starts this program: ${command}`,

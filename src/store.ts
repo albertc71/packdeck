@@ -467,6 +467,7 @@ export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
       defaultBranch: null,
       skills,
       installedPluginNames: [],
+      origin: "installed",
     };
     savePack(home, pack);
   }

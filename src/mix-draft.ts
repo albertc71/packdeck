@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { insideRoot, libraryRoot, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { libraryRoot, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { assertUniqueNames, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
@@ -26,16 +26,15 @@ type Roots = Homes["skillRoots"];
 
 // The folder a pack's skills must stay inside, reached through no link: the configured harness skill root for
 // skills already on this computer, and the library for every other pack. A pack counts as already on this
-// computer by where its skills are kept, not by its name alone: scanInstalled registers those skills in place,
-// outside the pack's files folder, while a saved pack keeps them in that folder even when a folder import named it
-// installed:something. An installed pack whose root is no longer configured, or is configured blank (an empty
-// environment override), gets a blank boundary, which holds nothing: the library would still admit a skill
-// registered under it, and a blank path would resolve to the working folder.
+// computer by how it was registered (scanInstalled marks it), never by its name or where its skills sit: a folder
+// import can name a saved pack installed:something, and a configured root can be that pack's own files folder.
+// An installed pack whose root is no longer configured, or is configured blank (an empty environment override),
+// gets a blank boundary, which holds nothing: the library would still admit a skill registered under it, and a
+// blank path would resolve to the working folder. A record saved before the mark existed is held to the library
+// until the next scan marks it, so its skills outside the library block rather than being read.
 function boundaryFor(home: string, roots: Roots, packs: PackRecord[]): (packId: string) => string {
   return (packId) => {
-    const filesRoot = packFilesRoot(home, packId);
-    const inPlace = packs.find((pack) => pack.id === packId)?.skills.some((skill) => !insideRoot(skill.directory, [filesRoot]));
-    if (!packId.startsWith("installed:") || !inPlace) return libraryRoot(home);
+    if (packs.find((pack) => pack.id === packId)?.origin !== "installed") return libraryRoot(home);
     return roots.find((root) => `installed:${root.id}` === packId && root.path.trim())?.path ?? "";
   };
 }

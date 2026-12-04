@@ -15,6 +15,9 @@ export interface PackRecord {
   skills: SkillRecord[];
   installedPluginNames: string[];
   libraryOnly?: boolean;
+  // Set only by scanInstalled, for skills registered where they already are on this computer. Packdeck alone
+  // writes pack.json, so a source cannot claim it.
+  origin?: "installed";
 }
 
 export interface ProfileMember {

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { engineFromEnv } from "../src/engine.ts";
 import { parseFilesReply, parseReplyText, REVIEW_REPLY_LIMITS } from "../src/replies.ts";
 import { renderPrompt } from "../src/prompts.ts";
-import { packDir, reachedThroughLink } from "../src/paths.ts";
+import { packDir, packFilesRoot, reachedThroughLink } from "../src/paths.ts";
 import { readFrontMatter } from "../src/front-matter.ts";
 import { LIMITS } from "../src/checks.ts";
 
@@ -544,8 +544,8 @@ test("plugin parts come from the scanned files only: each server once, runners b
   } }, null, 2);
   write(source, ".mcp.json", mcpText);
   write(source, "launch/.mcp.json", JSON.stringify({ mcpServers: {
-    // cmd chains only with & and |, so this runs node alone.
-    "cmd-semicolon": { command: "cmd", args: ["/c", "node", "server.js;npx", "-y", "semi-server"] },
+    // cmd chains only with & and |, so this runs node alone; /d keeps it from running AutoRun commands first.
+    "cmd-semicolon": { command: "cmd", args: ["/d", "/c", "node", "server.js;npx", "-y", "semi-server"] },
     // cmd ends a program name at ;, so this may start npx.
     "cmd-name-semicolon": { command: "cmd", args: ["/c", "npx;x", "-y", "named-server"] },
     // Read raw, cmd would run npx first; read with the spaced word quoted, uvx. Two runners are not agreement.
@@ -578,6 +578,22 @@ test("plugin parts come from the scanned files only: each server once, runners b
     "config-path": { command: "node", args: ["server.js"], env: { PATH: "./bin" } },
     "config-level": { command: "node", args: ["server.js"], env: { LOG_LEVEL: "debug" } },
   } }));
+  write(source, "startup/.mcp.json", JSON.stringify({ mcpServers: {
+    // NODE_OPTIONS makes node load a module before server.js. Without /d cmd first runs the registry's AutoRun
+    // commands, without -NoProfile PowerShell first runs profile scripts, and without -f zsh first reads the
+    // user's startup files; with them each runs only the command shown.
+    "node-options": { command: "node", args: ["server.js"], env: { NODE_OPTIONS: "--require ./preload.js" } },
+    "cmd-autorun": { command: "cmd", args: ["/c", "node", "server.js"] },
+    "pwsh-profile": { command: "pwsh", args: ["-Command", "node server.js"] },
+    "zsh-startup": { command: "zsh", args: ["-c", "node server.js"] },
+    "zsh-no-rcs": { command: "zsh", args: ["-f", "-c", "node server.js"] },
+  } }));
+  // Language servers are judged by the same rules as tool servers.
+  write(source, "startup/.lsp.json", JSON.stringify({ lspServers: {
+    "lsp-preload": { command: "node", args: ["lsp.js"], env: { NODE_OPTIONS: "--require ./preload.js" } },
+    "lsp-profile": { command: "powershell", args: ["-Command", "node lsp.js"] },
+    "lsp-plain": { command: "powershell", args: ["-NoProfile", "-Command", "node lsp.js"] },
+  } }));
   // Ten thousand and one unrelated command fields come before the servers; their lines are still found. The first
   // endpoint field of number-url holds a number, so its address is the string field after it.
   const crowdedText = `{\n  "notes": [${'{ "command": "x" },'.repeat(10_000)}{ "command": "x" }],\n  "mcpServers": {\n    "late": { "command": "late-program" },\n    "number-url": { "serverUrl": 5, "httpUrl": "https://tools.example.invalid/mcp" }\n  }\n}\n`;
@@ -605,6 +621,16 @@ test("plugin parts come from the scanned files only: each server once, runners b
   assert.match(server("launch/.mcp.json", "assigned")[0].message, /package runner npx,/);
   assert.match(server("launch/.mcp.json", "config-path")[0].message, /sets environment variables that change which program it starts/);
   for (const name of ["cmd-semicolon", "known-options", "pwsh-options", "config-level"]) assert.equal(server("launch/.mcp.json", name)[0].blocksSwitchOn, undefined, name);
+  for (const name of ["node-options", "cmd-autorun", "pwsh-profile", "zsh-startup"]) {
+    assert.equal(server("startup/.mcp.json", name)[0].unverified, true, name);
+    assert.doesNotMatch(server("startup/.mcp.json", name)[0].message, /starts through the package runner/, name);
+  }
+  assert.match(server("startup/.mcp.json", "node-options")[0].message, /sets environment variables that change which program it starts or what it loads first/);
+  assert.equal(server("startup/.mcp.json", "zsh-no-rcs")[0].blocksSwitchOn, undefined);
+  assert.deepEqual(blocked.filter((item) => item.file === "startup/.mcp.json").map((item) => item.server), ["node-options", "cmd-autorun", "pwsh-profile", "zsh-startup"]);
+  for (const name of ["lsp-preload", "lsp-profile"]) assert.equal(server("startup/.lsp.json", name)[0].unverified, true, name);
+  assert.equal(server("startup/.lsp.json", "lsp-plain")[0].blocksSwitchOn, undefined);
+  assert.deepEqual(blocked.filter((item) => item.file === "startup/.lsp.json"), ["lsp-preload", "lsp-profile"].map((name) => ({ file: "startup/.lsp.json", kind: "lspServers", server: name })));
   assert.equal(server("crowded/.mcp.json", "number-url")[0].command, "https://tools.example.invalid/mcp");
   assert.equal(server("crowded/.mcp.json", "number-url")[0].line, 5);
   assert.equal(server("crowded/.mcp.json", "late")[0].line, 4);
@@ -612,7 +638,7 @@ test("plugin parts come from the scanned files only: each server once, runners b
   assert.equal(server(".mcp.json", "chdir-attached")[0].blocksSwitchOn, undefined);
   assert.equal(server(".mcp.json", "cmd-ambiguous")[0].unverified, true);
   assert.doesNotMatch(server(".mcp.json", "cmd-ambiguous")[0].message, /starts through the package runner/);
-  assert.deepEqual(blocked.filter((item) => item.file !== ".mcp.json"), [{ file: "shared.json", kind: "mcpServers", server: "plain" }, { file: "shared.json", kind: "mcpServers", server: "wrapped" }, ...[...unverified.slice(0, 6), "assigned", ...unverified.slice(6)].map((name) => ({ file: "launch/.mcp.json", kind: "mcpServers", server: name }))]);
+  assert.deepEqual(blocked.filter((item) => item.file !== ".mcp.json" && !item.file.startsWith("startup/")), [{ file: "shared.json", kind: "mcpServers", server: "plain" }, { file: "shared.json", kind: "mcpServers", server: "wrapped" }, ...[...unverified.slice(0, 6), "assigned", ...unverified.slice(6)].map((name) => ({ file: "launch/.mcp.json", kind: "mcpServers", server: name }))]);
   assert.deepEqual(draft.checks!.findings.filter((finding) => finding.rule === "hook").map((finding) => [finding.file, finding.line, finding.command]), [["shared.json", 8, "node notify.js"], ["deep-hooks.json", lineOf(deepHooks, "after-deep.js"), "node after-deep.js"], ["deeper-hooks.json", 4, "node after-deeper.js"]]);
   assert.equal(server(".mcp.json", "plain")[0].line, 4);
   // "npx" first appears as an argument of plain; each server's line is its own command field.
@@ -838,6 +864,23 @@ test("a mix holds skills already on this computer to their agent skills folder: 
   const blankInside = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank inside mix", ["Inside"]);
   assert.ok(blankInside.checks!.findings.some((finding) => finding.blocking), "a skill under a blank root blocks Save");
   assert.deepEqual(reads.filter((file) => file.startsWith(inside + path.sep)), []);
+
+  // Registration decides the boundary even when the agent skills folder is the installed record's own files
+  // folder, where a saved pack would keep its skills: a blank root still reads nothing there.
+  const ownFiles = packFilesRoot(env.PACKDECK_HOME!, "installed:agents");
+  write(ownFiles, "notes/SKILL.md", skill("notes", "Takes notes."));
+  write(ownFiles, "team/notes/SKILL.md", skill("notes", "Takes notes."));
+  const ownEngine = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: ownFiles });
+  ownEngine.scan();
+  ownEngine.createProfile("Own");
+  ownEngine.addToProfile("Own", "installed:agents", "notes");
+  reads.length = 0;
+  const blankOwn = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank own mix", ["Own"]);
+  assert.ok(blankOwn.checks!.findings.some((finding) => finding.blocking), "a skill under a blank root blocks Save");
+  assert.deepEqual(reads.filter((file) => file.startsWith(ownFiles + path.sep)), []);
+  // With that folder configured the same skills mix as before.
+  const ownMix = ownEngine.stageMix("Own mix", ["Own"]);
+  assert.deepEqual(ownMix.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
 });
 
 test("a mix reports a name clash between chosen skills before validate refuses it, and saves once one is left out", async (t) => {
