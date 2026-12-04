@@ -103,8 +103,10 @@ test("a Codex removal that may still be running keeps restore's rollback away fr
 });
 
 // A restore that removed one of Packdeck's plugins and then failed rolls back settings, but that plugin stays no
-// longer Packdeck's. One installed by hand before the next restore is someone else's, and that restore leaves it.
-test("a Codex plugin a failed restore already removed is not Packdeck's to remove again", (t) => {
+// longer Packdeck's, as does one whose own removal deleted it before failing. One installed by hand before the next
+// restore is someone else's, and that restore leaves it.
+const failures = { later: "a later removal failed", own: "its own removal failed after deleting it" };
+for (const failure of ["later", "own"] as const) test(`a Codex plugin a failed restore already removed is not Packdeck's to remove again when ${failures[failure]}`, (t) => {
   let fails = true;
   const context = withEngine(t, (args) => {
     const slug = args[2].split("@")[0];
@@ -115,7 +117,7 @@ test("a Codex plugin a failed restore already removed is not Packdeck's to remov
     }
     if (slug === "pd-matt-pocock" && fails) return { code: 1, stdout: "", stderr: "could not remove" };
     fs.rmSync(cache, { recursive: true });
-    return undefined;
+    return failure === "own" && fails ? { code: 1, stdout: "", stderr: "could not finish removing" } : undefined;
   });
   const { homes, commands, engine } = context;
   const pack = engine.add(path.join(fixtures, "matt"));
@@ -125,8 +127,13 @@ test("a Codex plugin a failed restore already removed is not Packdeck's to remov
     engine.on(name);
   }
   commands.length = 0;
-  assert.throws(() => engine.restore(), /Codex could not remove pd-matt-pocock@packdeck/);
-  assert.deepEqual(commands.splice(0), [["plugin", "remove", "pd-daily-mix@packdeck"], ["plugin", "remove", "pd-matt-pocock@packdeck"]]);
+  if (failure === "own") {
+    assert.throws(() => engine.restore(), /Codex could not remove pd-daily-mix@packdeck/);
+    assert.deepEqual(commands.splice(0), [["plugin", "remove", "pd-daily-mix@packdeck"]]);
+  } else {
+    assert.throws(() => engine.restore(), /Codex could not remove pd-matt-pocock@packdeck/);
+    assert.deepEqual(commands.splice(0), [["plugin", "remove", "pd-daily-mix@packdeck"], ["plugin", "remove", "pd-matt-pocock@packdeck"]]);
+  }
 
   const handInstalled = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
   fs.cpSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily-mix"), handInstalled, { recursive: true });
