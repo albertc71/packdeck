@@ -204,19 +204,20 @@ function readNamedSkillFolders(directory: string, packId: string, author: string
 
 const manifestFiles = ["plugin.json", path.join(".claude-plugin", "plugin.json"), path.join(".cursor-plugin", "plugin.json"), path.join(".codex-plugin", "plugin.json")];
 
-type Manifest = { name?: string; author?: { name?: string } };
+// The two fields attribution reads from a plugin manifest.
+type Attribution = { name?: string; author?: string };
 
-// One scan's manifests, read and parsed once by file however many folders share them, and the
-// scan's own check, called at every folder level walked.
-interface PluginScan { manifests: Map<string, Manifest | null>; check?: () => void }
+// One scan's manifests, read once by file however many folders share them and kept only as the
+// fields attribution reads, and the scan's own check, called at every folder level walked.
+interface PluginScan { manifests: Map<string, Attribution | null>; check?: () => void }
 
-function manifestAt(file: string, scan: PluginScan): Manifest | null {
+function manifestAt(file: string, scan: PluginScan): Attribution | null {
   if (scan.manifests.has(file)) return scan.manifests.get(file)!;
-  let manifest: Manifest | null = null;
+  let manifest: Attribution | null = null;
   if (fs.existsSync(file)) {
     try {
-      const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (parsed && typeof parsed === "object") manifest = parsed as Manifest;
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { name?: string; author?: { name?: string } } | null;
+      if (parsed && typeof parsed === "object") manifest = { name: parsed.name, author: parsed.author?.name };
     } catch {}
   }
   scan.manifests.set(file, manifest);
@@ -233,7 +234,7 @@ function pluginAt(directory: string, folder: string, scan: PluginScan): { name?:
       const parsed = manifestAt(path.join(current, relative), scan);
       if (!parsed) continue;
       if (!name && parsed.name) name = parsed.name;
-      if (parsed.author?.name) return { name: name ?? parsed.name, author: parsed.author.name };
+      if (parsed.author) return { name: name ?? parsed.name, author: parsed.author };
     }
     if (current === base) return name ? { name } : null;
     const parent = path.dirname(current);

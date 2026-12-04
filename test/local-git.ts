@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { execFile, spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
-import type { AddressInfo } from "node:net";
+import https from "node:https";
+import net, { type AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,20 +53,55 @@ export function answer(status: number, body: Buffer | string = "", headers: Reco
 // The ref-list request Packdeck makes through its guarded download before Git connects.
 export const refList = "https://github.com/example/skills.git/info/refs?service=git-upload-pack";
 
-// Serves `repo` over smart HTTP on this computer through Git's own http-backend. Git's file
-// transport starts upload-pack through sh.exe on Windows, which fails now and then before it
-// runs; http-backend starts upload-pack as Git itself, with no shell, on every platform.
-function serveRepository(repo: string): Promise<{ url: string; errors: string[]; close: () => Promise<void> }> {
+function der(tag: number, ...parts: Buffer[]): Buffer {
+  const body = Buffer.concat(parts);
+  const length = body.length < 128 ? [body.length] : body.length < 256 ? [0x81, body.length] : [0x82, body.length >> 8, body.length & 255];
+  return Buffer.concat([Buffer.from([tag, ...length]), body]);
+}
+
+// A certificate for github.com made for this run alone, which only the fixture's Git trusts, so
+// Git's https goes through Packdeck's tunnel to the fixture as it would to the real host.
+let certificate: { key: string; cert: string } | undefined;
+function githubCertificate() {
+  if (certificate) return certificate;
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const ecdsaSha256 = der(0x30, Buffer.from("06082a8648ce3d040302", "hex"));
+  const name = der(0x30, der(0x31, der(0x30, Buffer.from("0603550403", "hex"), der(0x0c, Buffer.from("github.com")))));
+  const time = (at: number) => der(0x17, Buffer.from(new Date(at).toISOString().replace(/[-:T]/g, "").slice(2, 14) + "Z"));
+  const extensions = der(0xa3, der(0x30,
+    der(0x30, Buffer.from("0603551d11", "hex"), der(0x04, der(0x30, der(0x82, Buffer.from("github.com"))))),
+    der(0x30, Buffer.from("0603551d13", "hex"), Buffer.from("0101ff", "hex"), der(0x04, der(0x30, Buffer.from("0101ff", "hex")))),
+  ));
+  const tbs = der(0x30, der(0xa0, Buffer.from("020102", "hex")), der(0x02, Buffer.from([1]), randomBytes(8)), ecdsaSha256, name, der(0x30, time(Date.now() - 86400000), time(Date.now() + 86400000)), name, publicKey.export({ type: "spki", format: "der" }), extensions);
+  const body = der(0x30, tbs, ecdsaSha256, der(0x03, Buffer.from([0]), sign("sha256", tbs, privateKey)));
+  certificate = { key: String(privateKey.export({ type: "pkcs8", format: "pem" })), cert: `-----BEGIN CERTIFICATE-----\n${body.toString("base64").match(/.{1,64}/g)!.join("\n")}\n-----END CERTIFICATE-----\n` };
+  return certificate;
+}
+
+// Serves `repo` as https://github.com/example/skills.git on this computer through Git's own
+// http-backend. Git's file transport starts upload-pack through sh.exe on Windows, which fails
+// now and then before it runs; http-backend starts upload-pack as Git itself, with no shell, on
+// every platform.
+function serveRepository(repo: string): Promise<{ port: number; errors: string[]; close: () => Promise<void> }> {
   const errors: string[] = [];
-  const server = http.createServer((request, response) => {
-    const url = new URL(request.url ?? "/", "http://fixture");
+  const running = new Set<Promise<unknown>>();
+  // http-backend starts upload-pack and pack-objects, which keep the repository open, so a
+  // backend is stopped with every program it started.
+  const stopBackend = (backend: ReturnType<typeof spawn>) => {
+    if (backend.exitCode !== null || backend.signalCode !== null || !backend.pid) return;
+    if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(backend.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    else try { process.kill(-backend.pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  };
+  const backends = new Set<ReturnType<typeof spawn>>();
+  const server = https.createServer(githubCertificate(), (request, response) => {
+    const url = new URL(request.url ?? "/", "https://github.com");
     const backend = spawn("git", ["http-backend"], {
       env: {
         ...fixtureGitEnv,
         GIT_PROJECT_ROOT: path.dirname(repo),
         GIT_HTTP_EXPORT_ALL: "1",
         REQUEST_METHOD: request.method ?? "GET",
-        PATH_INFO: `/${path.basename(repo)}${url.pathname.replace(/^\/skills\.git/, "")}`,
+        PATH_INFO: `/${path.basename(repo)}${url.pathname.replace(/^\/example\/skills\.git/, "")}`,
         QUERY_STRING: url.search.slice(1),
         CONTENT_TYPE: request.headers["content-type"] ?? "",
         ...(request.headers["content-length"] ? { CONTENT_LENGTH: request.headers["content-length"] } : {}),
@@ -73,7 +109,20 @@ function serveRepository(repo: string): Promise<{ url: string; errors: string[];
         GIT_PROTOCOL: String(request.headers["git-protocol"] ?? ""),
       },
       windowsHide: true,
+      detached: process.platform !== "win32",
     });
+    backends.add(backend);
+    const exited = new Promise((resolve) => backend.on("close", resolve));
+    running.add(exited);
+    void exited.then(() => {
+      backends.delete(backend);
+      running.delete(exited);
+    });
+    // A client that goes away, as Git does when a stage is stopped, ends the backend serving it.
+    // The backend may exit before it has read the whole request, which closes its input under the
+    // copy still writing to it; that is reported on the input stream.
+    response.on("close", () => stopBackend(backend));
+    backend.stdin.on("error", (error) => errors.push(`backend input: ${error.message}`));
     request.pipe(backend.stdin);
     backend.stderr.on("data", (chunk) => errors.push(String(chunk)));
     backend.on("error", (error) => {
@@ -101,38 +150,62 @@ function serveRepository(repo: string): Promise<{ url: string; errors: string[];
     });
     backend.stdout.on("end", () => response.end());
   });
+  const sockets = new Set<net.Socket>();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => {
     const { port } = server.address() as AddressInfo;
-    resolve({ url: `http://127.0.0.1:${port}/skills.git`, errors, close: () => new Promise((done) => server.close(() => done())) });
+    resolve({
+      port,
+      errors,
+      close: async () => {
+        for (const socket of sockets) socket.destroy();
+        for (const backend of backends) stopBackend(backend);
+        await Promise.all(running);
+        await new Promise<void>((done) => server.close(() => done()));
+      },
+    });
   }));
 }
 
+// What Git's trace, in its brief text form, shows of the fixture's last stagings in `dir`: each
+// command Git ran and each program it started. The text form is read because Packdeck takes Git's
+// event trace for its fetch.
+export function gitTrace(dir: string): { commands: string[]; started: string[] } {
+  const lines = fs.readFileSync(path.join(dir, "git-trace.txt"), "utf8").split(/\r?\n/);
+  return {
+    commands: lines.filter((line) => line.startsWith("cmd_name ")).map((line) => line.split(" ")[1]),
+    started: lines.filter((line) => /^child_start\[\d+\] /.test(line)).map((line) => line.slice(line.indexOf(" ") + 1)),
+  };
+}
+
 // Stages `source`, which must name https://github.com/example/skills, with Git reading the
-// local fixture instead. Only the draft's own Git home, which nothing else writes, carries the
-// redirect to the fixture's server, the allowance for its plain HTTP and the setting that keeps
-// it off Packdeck's tunnel; Packdeck's own settings stay as they are. `config` adds more of that
-// home's settings, standing in for a person's Git configuration. A failure other than Packdeck's
-// own refusal reports what the fixture saw, so a fixture fault is told apart from a product one.
+// local fixture instead: Packdeck's tunnel, which Git reaches as it would for the real host,
+// connects to the fixture's server rather than github.com's address. Only the draft's own Git
+// home, which nothing else writes, carries the trust in the fixture's certificate; Packdeck's
+// own settings stay as they are. `config` adds more of that home's settings, standing in for a
+// person's Git configuration. A failure other than Packdeck's own refusal reports what the
+// fixture saw, so a fixture fault is told apart from a product one.
 export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, source = "https://github.com/example/skills", options: StageOptions = {}, config: [string, string][] = []) {
-  const remote = "https://github.com/example/skills.git";
-  const trace = path.join(path.dirname(repo), "git-trace.json");
-  const capture = (args: string[], gitEnv: NodeJS.ProcessEnv = fixtureGitEnv) => new Promise<Record<string, unknown>>((resolve) => {
-    execFile("git", args, { encoding: "utf8", env: gitEnv, timeout: 10000, windowsHide: true }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, signal: error?.signal, stdout, stderr }));
-  });
+  const trace = path.join(path.dirname(repo), "git-trace.txt");
+  const trusted = path.join(path.dirname(repo), "github-fixture.pem");
+  fs.writeFileSync(trusted, githubCertificate().cert);
+  const served = await serveRepository(repo);
   // Nothing reaches the internet: the ref-list request gets github.com's success answer and any
   // other request goes to the caller's transport, or gets 404.
   const network: NetworkOptions = {
     lookup: async () => [githubAddress],
+    connect: () => net.connect(served.port, "127.0.0.1"),
     ...options.network,
     transport: async (url, address, signal) => url.href === refList ? answer(200) : options.network?.transport ? options.network.transport(url, address, signal) : answer(404),
   };
-  const served = await serveRepository(repo);
-  let home = "";
+  const settings: [string, string][] = [["http.sslCAInfo", trusted], ["trace2.normalTarget", trace], ["trace2.normalBrief", "true"], ["http.schannelUseSSLCAInfo", "true"], ["http.schannelCheckRevoke", "false"], ...config];
   try {
     return await stageImport(env.PACKDECK_HOME!, source, (id) => {
-      home = path.join(env.PACKDECK_HOME!, "drafts", id);
-      const file = path.join(home, ".gitconfig");
-      for (const [key, value] of [[`url.${served.url}.insteadOf`, remote], ["protocol.http.allow", "always"], [`http.${served.url}.proxy`, ""], ["trace2.eventTarget", trace], ...config]) {
+      const file = path.join(env.PACKDECK_HOME!, "drafts", id, ".gitconfig");
+      for (const [key, value] of settings) {
         const result = spawnSync("git", ["config", "--file", file, "--add", key, value], { encoding: "utf8", env: fixtureGitEnv });
         assert.equal(result.status, 0, result.stderr);
       }
@@ -140,10 +213,8 @@ export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, sou
   } catch (error) {
     if (error instanceof PackdeckError) throw error;
     const failure = error as { message?: string; stderr?: string; code?: number; signal?: string };
-    const direct = await capture(["ls-remote", "--symref", served.url, "HEAD"]);
-    const resolved = home ? await capture(["ls-remote", "--get-url", remote], { ...fixtureGitEnv, GIT_CONFIG_GLOBAL: path.join(home, ".gitconfig") }) : null;
     const events = fs.existsSync(trace) ? fs.readFileSync(trace, "utf8").slice(-131072) : "";
-    throw new Error(`local Git fixture failed: ${JSON.stringify({ failure: { message: failure.message, stderr: failure.stderr, code: failure.code, signal: failure.signal }, direct, resolved, backend: served.errors.join("").slice(-8192), events })}`, { cause: error });
+    throw new Error(`local Git fixture failed: ${JSON.stringify({ failure: { message: failure.message, stderr: failure.stderr, code: failure.code, signal: failure.signal }, backend: served.errors.join("").slice(-8192), events })}`, { cause: error });
   } finally {
     await served.close();
   }
