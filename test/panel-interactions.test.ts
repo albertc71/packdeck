@@ -7,6 +7,7 @@ import test from 'node:test';
 import { JSDOM } from 'jsdom';
 import { openEngine } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
+import { EFFECTS } from '../src/apply.ts';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const fixtures = path.join(root, 'test', 'fixtures');
@@ -96,4 +97,23 @@ test('search and profile selection retain focus while a request is pending', asy
     assert.equal(doc.activeElement, select);
     assert.equal(select.value, 'Review');
   } finally { release(); await tick(); }
+});
+
+// The approved panel tells people which agents to reload after a restore.
+test('restore shows the reload guidance', async t => {
+  const { doc, button, tick } = await setup(t);
+  button('Settings').click(); button('Restore settings').click(); button('Confirm restore').click(); await tick();
+  assert.equal(doc.querySelector('#messages .callout:not(.error)')?.firstChild?.textContent, EFFECTS.join('\n'));
+});
+
+// Copy must not replace the clipboard with nothing after a file failed to load.
+test('reader Copy is off after a failed read and on for a loaded file', async t => {
+  const { dir, doc, button, tick } = await setup(t);
+  button('Library 2').click(); button('› matt').click(); button('tdd').click(); await tick();
+  assert.equal(button('Copy').disabled, false);
+  const copy = fs.readdirSync(path.join(dir, 'packdeck', 'library'), { recursive: true, encoding: 'utf8' }).find(file => file.endsWith('settings.json'))!;
+  fs.rmSync(path.join(dir, 'packdeck', 'library', copy));
+  button('settings.json').click(); await tick();
+  assert.match(doc.querySelector('#messages .error')!.textContent!, /no file settings\.json/);
+  assert.equal(button('Copy').disabled, true);
 });
