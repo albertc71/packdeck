@@ -27,10 +27,13 @@ type Roots = Homes["skillRoots"];
 // The folder a pack's skills must stay inside, reached through no link: the configured harness skill root for
 // skills already on this computer, which scanInstalled registers where they are, and the library for every other
 // pack. An installed pack whose root is no longer configured, or is configured blank (an empty environment
-// override), gets the library, so its folders count as links: a blank root would otherwise resolve to the
-// working folder.
+// override), gets a blank boundary, which holds nothing: the library would still admit a skill registered under
+// it, and a blank path would resolve to the working folder.
 function boundaryFor(home: string, roots: Roots): (packId: string) => string {
-  return (packId) => roots.find((root) => `installed:${root.id}` === packId && root.path.trim())?.path ?? libraryRoot(home);
+  return (packId) => {
+    if (!packId.startsWith("installed:")) return libraryRoot(home);
+    return roots.find((root) => `installed:${root.id}` === packId && root.path.trim())?.path ?? "";
+  };
 }
 
 // Mix findings belong to library skills. Each choice covers the skills profileSkills would switch on for it,

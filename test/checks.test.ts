@@ -8,8 +8,9 @@ import { fileURLToPath } from "node:url";
 import { engineFromEnv } from "../src/engine.ts";
 import { parseFilesReply, parseReplyText, REVIEW_REPLY_LIMITS } from "../src/replies.ts";
 import { renderPrompt } from "../src/prompts.ts";
-import { packDir } from "../src/paths.ts";
+import { packDir, reachedThroughLink } from "../src/paths.ts";
 import { readFrontMatter } from "../src/front-matter.ts";
+import { LIMITS } from "../src/checks.ts";
 
 // Attack lines follow published malicious-skill patterns: fake prerequisites piping a download to a shell,
 // base64 decoded into a shell, credential paths, hidden comments and npx-started tool servers.
@@ -303,6 +304,11 @@ test("a SKILL.md is checked as text before anything else: unreadable or oversize
   write(source, "skills/block-literal/SKILL.md", `---\nname: block-literal\ndescription: |\n  ${"x".repeat(1024)}\n---\n\n# Literal\n`);
   write(source, "skills/block-folded/SKILL.md", `---\nname: block-folded\ndescription: >-\n  ${"a".repeat(600)}\n            ${"b".repeat(420)}\n---\n\n# Folded\n`);
   write(source, "skills/block-header/SKILL.md", "---\nname: block-header\ndescription: |0\n  Indented by zero.\n---\n\n# Header\n");
+  // Keep chomping counts every final empty line, and empty lines inside a block, however many, stay in it. A line
+  // of spaces past the content indentation is not empty: its extra four spaces are text.
+  write(source, "skills/block-kept/SKILL.md", `---\nname: block-kept\ndescription: |+\n  ${"k".repeat(1020)}\n\n\n\n\n---\n\n# Kept\n`);
+  write(source, "skills/block-gaps/SKILL.md", `---\nname: block-gaps\ndescription: |\n  ${"a".repeat(600)}\n\n\n  ${"b".repeat(421)}\n---\n\n# Gaps\n`);
+  write(source, "skills/block-spaces/SKILL.md", `---\nname: block-spaces\ndescription: |-\n  ${"c".repeat(1018)}\n      \n  d\n---\n\n# Spaces\n`);
   write(source, "skills/block-ok/SKILL.md", "---\nname: block-ok\ndescription: >2-\n  Reads notes\n  in two lines.\n---\n\n# Fine\n");
   const longName = "a".repeat(130);
   write(source, `skills/${longName}/SKILL.md`, skill(longName, "A name far over the limit."));
@@ -311,7 +317,7 @@ test("a SKILL.md is checked as text before anything else: unreadable or oversize
   const code = (name: string) => draft.choices.find((choice) => choice.name === name)!.code;
   const rules = (skillCode: string) => draft.checks!.findings.filter((finding) => finding.skill === skillCode && finding.severity === "blocker").map((finding) => `${finding.rule}:${finding.line}`).sort();
 
-  assert.deepEqual(draft.choices.map((choice) => choice.name).sort(), [longName, "anchored", "bare-quote", "block-folded", "block-header", "block-literal", "block-ok", "commented", "huge", "latin", "listed", "nul-notes", "plain-colon", "plain-indicator", "plain-ok", "quoted-keys", "repeated", "stray", "unclosed", "yaml-escapes"]);
+  assert.deepEqual(draft.choices.map((choice) => choice.name).sort(), [longName, "anchored", "bare-quote", "block-folded", "block-gaps", "block-header", "block-kept", "block-literal", "block-ok", "block-spaces", "commented", "huge", "latin", "listed", "nul-notes", "plain-colon", "plain-indicator", "plain-ok", "quoted-keys", "repeated", "stray", "unclosed", "yaml-escapes"]);
   assert.deepEqual(rules(code("yaml-escapes")), []);
   assert.equal(readFrontMatter(fs.readFileSync(path.join(source, "skills/yaml-escapes/SKILL.md"), "utf8")).fields.get("description")!.value, `Caf${String.fromCodePoint(0xe9)} ${String.fromCodePoint(0xa0)} notes / ${String.fromCodePoint(0x1f600)} done`);
   assert.deepEqual(rules(code("bare-quote")), ["skill-description:3"]);
@@ -322,6 +328,9 @@ test("a SKILL.md is checked as text before anything else: unreadable or oversize
   assert.deepEqual(rules(code("block-literal")), ["skill-description:3"]);
   assert.deepEqual(rules(code("block-folded")), ["skill-description:3"]);
   assert.deepEqual(rules(code("block-header")), ["skill-description:3"]);
+  assert.deepEqual(rules(code("block-kept")), ["skill-description:3"]);
+  assert.deepEqual(rules(code("block-gaps")), ["skill-description:3"]);
+  assert.deepEqual(rules(code("block-spaces")), ["skill-description:3"]);
   assert.deepEqual(rules(code("block-ok")), []);
   assert.equal(readFrontMatter(fs.readFileSync(path.join(source, "skills/block-ok/SKILL.md"), "utf8")).fields.get("description")!.value, "Reads notes in two lines.");
   assert.deepEqual(rules(code("nul-notes")), ["unreadable:null"]);
@@ -352,8 +361,10 @@ test("references are resolved before ownership: a link that normalizes outside b
     "``` not `a fence`",
     "See [after](../../after.md).",
     "[defined]: ../../defined.md",
-    // Windows and macOS open nested/ref.md for this link, so there it needs the nested skill too.
+    // A file system that ignores case opens nested/ref.md and the nested folder for these links, so there they
+    // need the nested skill too.
     "See [cased](NESTED/ref.md).",
+    "See [folder](NESTED/).",
     "",
   ].join("\n")));
   write(source, "skills/guide/notes/a.md", "A\n");
@@ -371,11 +382,12 @@ test("references are resolved before ownership: a link that normalizes outside b
   const code = (name: string) => draft.choices.find((choice) => choice.name === name)!.code;
   const references = (checks: typeof draft.checks) => checks!.findings.filter((finding) => finding.rule === "outside-skill" && finding.file === "skills/guide/SKILL.md").map((finding) => [finding.line, finding.blocking]);
 
-  const caseless = process.platform === "win32" || process.platform === "darwin";
+  // Whether this volume opens a name in another case decides what the cased links name.
+  const caseless = fs.existsSync(path.join(source, "skills/guide/NESTED/ref.md"));
   engine.validateDraft(draft.id, { selection: [code("guide")] });
-  assert.deepEqual(references(engine.check(draft.id)), [[7, true], [8, true], [10, true], [10, true], [15, true], [16, true], ...(caseless ? [[17, true]] : [])]);
+  assert.deepEqual(references(engine.check(draft.id)), [[7, true], [8, true], [10, true], [10, true], [15, true], [16, true], ...(caseless ? [[17, true], [18, true]] : [])]);
   const both = engine.validateDraft(draft.id, { selection: [code("guide"), code("nested")] });
-  assert.deepEqual(references(both.checks), [[7, true], [8, false], [10, true], [10, true], [15, true], [16, true], ...(caseless ? [[17, false]] : [])]);
+  assert.deepEqual(references(both.checks), [[7, true], [8, false], [10, true], [10, true], [15, true], [16, true], ...(caseless ? [[17, false], [18, false]] : [])]);
 
   const firstOnly = engine.validateDraft(draft.id, { selection: [code("index"), code("first")] });
   assert.deepEqual(firstOnly.checks!.findings.filter((finding) => finding.blocking).map((finding) => `${finding.file}:${finding.line}`), ["skills/index/SKILL.md:27"]);
@@ -407,6 +419,17 @@ test("on a file system that tells case apart, a file in a folder differing only 
   const alpha = draft.choices.find((choice) => choice.name === "alpha")!.code;
   const validated = engine.validateDraft(draft.id, { selection: [alpha] });
   assert.deepEqual(validated.checks!.findings.filter((finding) => finding.blocking).map((finding) => `${finding.rule} ${finding.file}:${finding.line}`), ["outside-skill skills/Kit/alpha/SKILL.md:7"]);
+});
+
+test("containment checks the folder a path names: a linked folder differing only in case from the boundary is outside it", async (t) => {
+  const { dir } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  if (!caseSensitive(dir)) return t.skip("no case-sensitive folder on this computer");
+  write(dir, "Lib/notes.md", "Inside\n");
+  write(dir, "outside/notes.md", "Outside\n");
+  fs.symlinkSync(path.join(dir, "outside"), path.join(dir, "lib"), "junction");
+  assert.equal(reachedThroughLink(path.join(dir, "Lib", "notes.md"), path.join(dir, "Lib")), false);
+  assert.equal(reachedThroughLink(path.join(dir, "lib", "notes.md"), path.join(dir, "Lib")), true);
 });
 
 test("Save blockers follow the files confirm keeps: the license always counts and a manifest-only source ignores files it leaves behind", async (t) => {
@@ -495,6 +518,16 @@ test("plugin parts come from the scanned files only: each server once, runners b
     assigned: { command: "sh", args: ["-c", "MODE=1 npx -y assigned-server"] },
     "known-options": { command: "bash", args: ["-e", "-c", "node server.js"] },
     "pwsh-options": { command: "pwsh", args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "node server.js"] },
+    // Fish has its own grammar, -i starts an interactive shell that reads startup files, a comment hides the rest
+    // of its line, PATH set for a command changes which program it finds, and an export or alias changes what a
+    // later command runs.
+    "fish-shell": { command: "fish", args: ["-c", "node server.js"] },
+    "interactive-option": { command: "bash", args: ["-i", "-c", "node server.js"] },
+    commented: { command: "sh", args: ["-c", "node server.js # npx"] },
+    "path-assigned": { command: "sh", args: ["-c", "PATH=./bin node server.js"] },
+    "env-path": { command: "env", args: ["PATH=./bin", "node", "server.js"] },
+    "path-exported": { command: "sh", args: ["-c", "export PATH=./bin; node server.js"] },
+    "pwsh-alias": { command: "pwsh", args: ["-Command", "Set-Alias node npx; node server.js"] },
   } }));
   // Ten thousand and one unrelated command fields come before the servers; their lines are still found. The first
   // endpoint field of number-url holds a number, so its address is the string field after it.
@@ -514,7 +547,7 @@ test("plugin parts come from the scanned files only: each server once, runners b
   assert.equal(server(".mcp.json", "plain")[0].blocksSwitchOn, undefined);
   assert.equal(server(".mcp.json", "scripted")[0].unverified, true);
   assert.deepEqual(blocked.filter((item) => item.file === ".mcp.json").map((item) => item.server).sort(), [...Object.keys(many), "cmd-ambiguous", "prefixed", "pwsh-command", "scripted", "split-attached", "split-short", "subshell", "unknown-option", "with-env", "wrapped"].sort());
-  const unverified = ["cmd-name-semicolon", "cmd-two-runners", "unsure-subcommand", "object-args", "flag-after-script", "control-flow"];
+  const unverified = ["cmd-name-semicolon", "cmd-two-runners", "unsure-subcommand", "object-args", "flag-after-script", "control-flow", "fish-shell", "interactive-option", "commented", "path-assigned", "env-path", "path-exported", "pwsh-alias"];
   for (const name of unverified) {
     assert.equal(server("launch/.mcp.json", name)[0].unverified, true, name);
     assert.doesNotMatch(server("launch/.mcp.json", name)[0].message, /starts through the package runner/, name);
@@ -529,7 +562,7 @@ test("plugin parts come from the scanned files only: each server once, runners b
   assert.equal(server(".mcp.json", "chdir-attached")[0].blocksSwitchOn, undefined);
   assert.equal(server(".mcp.json", "cmd-ambiguous")[0].unverified, true);
   assert.doesNotMatch(server(".mcp.json", "cmd-ambiguous")[0].message, /starts through the package runner/);
-  assert.deepEqual(blocked.filter((item) => item.file !== ".mcp.json"), [{ file: "shared.json", kind: "mcpServers", server: "plain" }, { file: "shared.json", kind: "mcpServers", server: "wrapped" }, ...[...unverified, "assigned"].map((name) => ({ file: "launch/.mcp.json", kind: "mcpServers", server: name }))]);
+  assert.deepEqual(blocked.filter((item) => item.file !== ".mcp.json"), [{ file: "shared.json", kind: "mcpServers", server: "plain" }, { file: "shared.json", kind: "mcpServers", server: "wrapped" }, ...[...unverified.slice(0, 6), "assigned", ...unverified.slice(6)].map((name) => ({ file: "launch/.mcp.json", kind: "mcpServers", server: name }))]);
   assert.deepEqual(draft.checks!.findings.filter((finding) => finding.rule === "hook").map((finding) => [finding.file, finding.line, finding.command]), [["shared.json", 8, "node notify.js"], ["deep-hooks.json", lineOf(deepHooks, "after-deep.js"), "node after-deep.js"], ["deeper-hooks.json", 4, "node after-deeper.js"]]);
   assert.equal(server(".mcp.json", "plain")[0].line, 4);
   // "npx" first appears as an argument of plain; each server's line is its own command field.
@@ -556,6 +589,32 @@ process.stdout.write(JSON.stringify(draft.checks.findings.filter((finding) => fi
   assert.equal(child.error, undefined, "staging finished within 20 seconds");
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout), ["skills/long/notes.md:2"]);
+});
+
+test("many configs are located in one pass each: kept servers carry their own lines and every server stays restricted past the display caps", async (t) => {
+  const { dir } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "many-configs-plugin");
+  const configs = 1600;
+  const perConfig = 200;
+  // One server per line: server n of a config is on line n + 2.
+  const config = (index: number) => `{\n"mcpServers": {\n${Array.from({ length: perConfig }, (_, server) => `"s${server + 1}": { "command": "npx", "args": ["c${index}-s${server + 1}"] }`).join(",\n")}\n}\n}\n`;
+  for (let index = 0; index < configs; index++) write(source, `c${String(index).padStart(4, "0")}/.mcp.json`, config(index));
+  // Matching every config against every server of every other config took about 25 seconds for these configs on a
+  // Windows PC, against under 3 for one pass per config, so the child scanning them is killed at 15 seconds.
+  const scan = `import { scanTree } from ${JSON.stringify(new URL("../src/checks.ts", import.meta.url).href)};
+const result = scanTree(process.argv[1], []);
+const servers = result.findings.filter((finding) => finding.rule === "tool-server");
+process.stdout.write(JSON.stringify({ first: servers.filter((finding) => finding.file === "c0000/.mcp.json").map((finding) => [finding.server, finding.line]), located: servers.every((finding) => finding.line === Number(finding.server.slice(1)) + 2), shown: servers.length, blocked: result.switchOnBlocked.length, files: new Set(result.switchOnBlocked.map((block) => block.file)).size }));`;
+  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", scan, source], { encoding: "utf8", timeout: 15_000, killSignal: "SIGKILL" });
+  assert.equal(child.error, undefined, "the scan finished within 15 seconds");
+  assert.equal(child.status, 0, child.stderr);
+  const result = JSON.parse(child.stdout);
+  assert.deepEqual(result.first, Array.from({ length: 20 }, (_, server) => [`s${server + 1}`, server + 3]));
+  assert.equal(result.located, true);
+  assert.equal(result.shown, LIMITS.findings);
+  assert.equal(result.blocked, configs * perConfig);
+  assert.equal(result.files, configs);
 });
 
 test("a legacy library pack's linked folder is reported and never read by a mix check", async (t) => {
@@ -716,6 +775,19 @@ test("a mix holds skills already on this computer to their agent skills folder: 
   const blank = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank root mix", ["Here"]);
   assert.ok(blank.checks!.findings.some((finding) => finding.blocking), "a skill under a blank root blocks Save");
   assert.deepEqual(reads.filter((file) => file.startsWith(agents + path.sep)), []);
+
+  // A skill folder registered under the library folder is still not readable once its root is blank.
+  const inside = path.join(env.PACKDECK_HOME!, "library", "inside-agents");
+  write(inside, "notes/SKILL.md", skill("notes", "Takes notes."));
+  write(inside, "team/notes/SKILL.md", skill("notes", "Takes notes."));
+  const insideEngine = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: inside });
+  insideEngine.scan();
+  insideEngine.createProfile("Inside");
+  insideEngine.addToProfile("Inside", "installed:agents", "notes");
+  reads.length = 0;
+  const blankInside = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank inside mix", ["Inside"]);
+  assert.ok(blankInside.checks!.findings.some((finding) => finding.blocking), "a skill under a blank root blocks Save");
+  assert.deepEqual(reads.filter((file) => file.startsWith(inside + path.sep)), []);
 });
 
 test("a mix reports a name clash between chosen skills before validate refuses it, and saves once one is left out", async (t) => {
