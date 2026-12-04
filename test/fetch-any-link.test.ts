@@ -218,6 +218,9 @@ test("refuses archives with unsafe paths, links, devices, colliding names or ext
     ["repeated top folder", tarGz([{ name: "wrapper/", type: "5" }, { name: "wrapper/", type: "5" }, { name: "wrapper/skills/tdd/SKILL.md", data: tddSkill }]), /duplicate or case-colliding/],
     ["folder case", tarGz([{ name: "skills/tdd/SKILL.md", data: tddSkill }, { name: "skills/TDD/notes.md", data: grillSkill }]), /duplicate or case-colliding/],
     ["folder normalization", tarGz([{ name: "skills/caf\u00e9/SKILL.md", data: tddSkill }, { name: "skills/cafe\u0301/notes.md", data: grillSkill }]), /duplicate or case-colliding/],
+    // Folder records are entries too, and count toward the 10,000 limit with files.
+    ["folder records", tarGz([{ name: "SKILL.md", data: tddSkill }, ...Array.from({ length: 10000 }, (_, index) => ({ name: `f${index}/`, type: "5" }))]), /10,000-file or 100 MB limit/],
+    ["long path", zipWithMode(`${"a/".repeat(600)}SKILL.md`, tddSkill, 0o100644), /longer than 1024 characters/],
   ];
   for (const [name, bytes, reason] of cases) {
     const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
@@ -339,14 +342,17 @@ test("lists marketplace entries, stages one entry as its own draft and refuses n
   for (const entry of ["from-npm", "from-command"]) {
     await assert.rejects(stageLocalGithub(env, repo, link, { network, entry }), /never runs/);
   }
-  // The served catalog came from another revision than the commit fetched. The entry is taken from
-  // the marketplace file in that commit, so its folder there decides, and an entry it lacks is refused.
-  const served = stubNetwork({ [link]: { body: marketplace.replace("./skills/grill-with-docs", "./skills/tdd").replace('"plugins":[', '"plugins":[{"name":"only-served","source":"./skills/tdd"},') } });
-  await assert.rejects(stageLocalGithub(env, repo, link, { network: served.network, entry: "only-served" }), /no relative entry named only-served/);
+  // The served catalog came from another revision than the commit fetched: there tdd-plugin points
+  // at another repository, and an entry the commit lacks is listed. Staging reads only the
+  // marketplace file in the commit fetched, so the commit's entries decide which exist and where
+  // each lies, and the served file is never read.
+  const served = stubNetwork({ [link]: { body: marketplace.replace('"source":"./skills/grill-with-docs"', '"source":{"source":"github","repo":"other/elsewhere"}').replace('"plugins":[', '"plugins":[{"name":"only-served","source":"./skills/tdd"},') } });
+  await assert.rejects(stageLocalGithub(env, repo, link, { network: served.network, entry: "only-served" }), /no entry named only-served/);
   fs.rmSync(path.join(env.PACKDECK_HOME, "drafts"), { recursive: true, force: true });
   const fromCommit = await stageLocalGithub(env, repo, link, { network: served.network, entry: "tdd-plugin" });
   assert.ok("choices" in fromCommit);
   assert.deepEqual(fromCommit.choices.map((choice) => choice.name), ["grill-with-docs"]);
+  assert.deepEqual(served.requests, []);
 });
 
 test("source@skill and skills.sh pages stage only the named skill, and @ref pins a branch", async (t) => {
@@ -591,7 +597,7 @@ test("Git's settings clear a credential helper that the person's Git configurati
   // would decide which helper runs before this configuration is read.
   const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: config, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "" };
   const ask = (args: string[]) => spawnSync("git", [...args, "credential", "fill"], { cwd: dir, env, input: "protocol=https\nhost=github.com\n\n", encoding: "utf8" });
-  const hardened = hardenedGit(new URL("https://github.com/example/skills.git"), { address: "140.82.112.3", family: 4 }, path.join(dir, "no-hooks"), "http://127.0.0.1:9");
+  const hardened = hardenedGit(new URL("https://github.com/example/skills.git"), { address: "140.82.112.3", family: 4 }, path.join(dir, "no-hooks"));
   ask(hardened);
   assert.equal(fs.existsSync(marker), false);
   // Without those settings the same configuration runs the helper, so the check above can fail.
@@ -599,23 +605,45 @@ test("Git's settings clear a credential helper that the person's Git configurati
   assert.equal(fs.existsSync(marker), true);
 });
 
-test("archive reading already under way stops at the two-minute limit and leaves no scratch", async (t) => {
+test("decompressing one large file stops at the two-minute limit part way through and leaves no scratch", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const bytes = gitArchive(plainRepository(dir), "zip");
+  // Eight megabytes of base64 text: it compresses about four to three, well inside the 100 to 1
+  // limit, and decompresses in 128 chunks of 64 KB.
+  const content = Buffer.from(randomBytes(6 * 1024 * 1024).toString("base64"));
+  const bytes = zipWithMode("skills/tdd/large.txt", content, 0o100644, true);
   const { network } = stubNetwork({ "https://example.com/skills.zip": { body: bytes } });
-  // The limit passes while the first compressed file is being read.
+  // The limit passes as soon as the first chunk of that one file comes out.
   const now = Date.now;
-  const inflate = zlib.inflateRawSync;
-  const inflated = t.mock.method(zlib, "inflateRawSync", (...args: Parameters<typeof zlib.inflateRawSync>) => {
-    t.mock.method(Date, "now", () => now() + 3 * 60 * 1000);
-    return inflate(...args);
+  const create = zlib.createInflateRaw;
+  let chunks = 0;
+  t.mock.method(zlib, "createInflateRaw", (options?: zlib.ZlibOptions) => {
+    const stream = create(options);
+    const push = stream.push.bind(stream);
+    stream.push = (chunk: Buffer | null, encoding?: BufferEncoding) => {
+      if (chunk && ++chunks === 1) t.mock.method(Date, "now", () => now() + 3 * 60 * 1000);
+      return push(chunk, encoding);
+    };
+    return stream;
   });
   const writes = t.mock.method(fs, "writeFileSync");
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.zip", undefined, { network }), /took too long/);
-  assert.equal(inflated.mock.callCount(), 1);
+  assert.ok(chunks > 0 && chunks < content.length / (64 * 1024) / 4, `${chunks} chunks`);
   assert.equal(writes.mock.calls.filter((call) => String(call.arguments[0]).includes(`${path.sep}files${path.sep}`)).length, 0);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+});
+
+test("Git keeps a fetched pack as received instead of unpacking it into loose objects", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // The fixture has fewer than 100 objects, which Git would otherwise write out one file each,
+  // so what it stores would no longer be bounded by what the tunnel let through.
+  const repo = localGithubFixture(dir);
+  const draft = await stageLocalGithub(env, repo);
+  assert.ok("choices" in draft);
+  const commands = fs.readFileSync(path.join(dir, "git-trace.json"), "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((event) => event.event === "cmd_name").map((event) => event.name);
+  assert.ok(commands.includes("index-pack"), commands.join(" "));
+  assert.equal(commands.includes("unpack-objects"), false);
 });
 
 test("a Git download over the size limit is refused before Git's tree is read", async (t) => {
@@ -640,13 +668,14 @@ test("Git's tunnel reaches only the named site at the checked address and closes
   await new Promise<void>((resolve) => host.listen(0, "127.0.0.1", resolve));
   t.after(() => host.close());
   const port = (host.address() as net.AddressInfo).port;
-  const through = async (maxBytes: number, authority: string) => {
+  const through = async (maxBytes: number, authority: string, signedIn = true) => {
     let over = false;
     const tunnel = await openTunnel("github.com:443", { address: "127.0.0.1", family: 4 }, port, maxBytes, () => { over = true; });
     try {
       const url = new URL(tunnel.url);
       const client = net.connect(Number(url.port), url.hostname);
-      client.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+      const password = signedIn ? `Proxy-Authorization: Basic ${Buffer.from(`${url.username}:${url.password}`).toString("base64")}\r\n` : "";
+      client.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n${password}\r\n`);
       const chunks: Buffer[] = [];
       client.on("data", (chunk) => chunks.push(chunk));
       await new Promise((resolve) => client.on("close", resolve));
@@ -665,5 +694,9 @@ test("Git's tunnel reaches only the named site at the checked address and closes
   const before = connections;
   const elsewhere = await through(5000, "example.com:443");
   assert.equal(elsewhere.status, "HTTP/1.1 403 Forbidden");
+  assert.equal(connections, before);
+  // Another program on this computer that can reach the port but was not given the password.
+  const stranger = await through(5000, "github.com:443", false);
+  assert.equal(stranger.status, "HTTP/1.1 407 Proxy Authentication Required");
   assert.equal(connections, before);
 });

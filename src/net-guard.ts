@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import dns from "node:dns";
 import https from "node:https";
 import net from "node:net";
@@ -153,8 +154,6 @@ export function stopReason(signal: AbortSignal): PackdeckError {
   return signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError("download took too long");
 }
 
-// sameOrigin keeps every hop, the first link and each redirect, on that one site. discardBody
-// returns as soon as the final answer succeeds, reading none of it.
 export interface Tunnel {
   url: string;
   close(): void;
@@ -163,9 +162,18 @@ export interface Tunnel {
 // A proxy on this computer that Git's https traffic goes through. It opens tunnels only to the
 // authority Git was given and only to the checked address, and it counts what the source sends:
 // once that passes maxBytes it closes every tunnel and calls overLimit, so Git cannot keep
-// writing past the limit while nothing is watching.
+// writing past the limit while nothing is watching. Other programs on this computer can reach
+// the port too, so a tunnel opens only for a request carrying the random password in url, which
+// is handed to Git alone.
 export function openTunnel(authority: string, address: ResolvedAddress, port: number, maxBytes: number, overLimit: () => void): Promise<Tunnel> {
   let received = 0;
+  const password = randomBytes(32).toString("hex");
+  const expected = Buffer.from(`packdeck:${password}`);
+  const authorized = (head: string) => {
+    const given = /^proxy-authorization:[ \t]*basic[ \t]+([A-Za-z0-9+/=]+)[ \t]*\r?$/im.exec(head)?.[1];
+    const decoded = given ? Buffer.from(given, "base64") : Buffer.alloc(0);
+    return decoded.length === expected.length && timingSafeEqual(decoded, expected);
+  };
   const sockets = new Set<net.Socket>();
   const track = (socket: net.Socket) => {
     sockets.add(socket);
@@ -187,6 +195,10 @@ export function openTunnel(authority: string, address: ResolvedAddress, port: nu
       const line = head.subarray(0, head.indexOf("\r\n")).toString("latin1");
       if (line !== `CONNECT ${authority} HTTP/1.1` && line !== `CONNECT ${authority} HTTP/1.0`) {
         client.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+        return;
+      }
+      if (!authorized(head.subarray(0, end).toString("latin1"))) {
+        client.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"packdeck\"\r\n\r\n");
         return;
       }
       client.pause();
@@ -219,11 +231,13 @@ export function openTunnel(authority: string, address: ResolvedAddress, port: nu
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
       const { port: local } = server.address() as net.AddressInfo;
-      resolve({ url: `http://127.0.0.1:${local}`, close() { server.close(); closeAll(); } });
+      resolve({ url: `http://packdeck:${password}@127.0.0.1:${local}`, close() { server.close(); closeAll(); } });
     });
   });
 }
 
+// sameOrigin keeps every hop, the first link and each redirect, on that one site. discardBody
+// returns as soon as the final answer succeeds, reading none of it.
 export async function fetchPublic(link: string | URL, network: NetworkOptions = {}, options: { maxBytes?: number; signal?: AbortSignal; sameOrigin?: string; discardBody?: boolean } = {}): Promise<FetchedFile> {
   const maxBytes = options.maxBytes ?? FETCH_LIMIT_BYTES;
   const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);

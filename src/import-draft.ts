@@ -12,7 +12,7 @@ import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
 import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS, resolvePublic, stopReason, type NetworkOptions, type ResolvedAddress } from "./net-guard.ts";
 import { ARCHIVE_MAX_BYTES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
-import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
+import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
 
 interface ImportDraft {
@@ -110,12 +110,12 @@ function treeHash(root: string, totals?: SourceTotals): string {
   let count = 0;
   function walk(folder: string) {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (totals) inTime(totals);
       if (entry.name === ".git") continue;
       const file = path.join(folder, entry.name);
       if (entry.isSymbolicLink()) throw new PackdeckError("links are not allowed in an imported source");
       if (entry.isDirectory()) walk(file);
       else if (entry.isFile()) {
-        if (totals) inTime(totals);
         const stat = fs.statSync(file);
         size += stat.size;
         if (++count > 10000 || size > 100 * 1024 * 1024) throw new PackdeckError("source is too large");
@@ -181,7 +181,7 @@ interface StageContext {
   signal: AbortSignal;
   abort: (reason: PackdeckError) => void;
   totals: SourceTotals;
-  git: (args: string[], cwd?: string, maxBuffer?: number) => Promise<string>;
+  git: (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv) => Promise<string>;
   cleanups: (() => void)[];
 }
 
@@ -215,13 +215,17 @@ function assertNewPack(home: string, packId: string): void {
 // Every Git command runs with these settings. They allow only https, stop redirects so the
 // address checked before the command is the only one Git talks to, and switch off everything
 // that could run a program or reach other places: hooks, credential helpers, LFS and other
-// filters, submodules and file-system monitors. Links are checked out as plain files.
-export function hardenedGit(remote: URL, address: ResolvedAddress, noHooks: string, proxy: string): string[] {
+// filters, submodules and file-system monitors. Links are checked out as plain files. Fetched
+// packs are kept as received rather than unpacked into loose objects, so what Git stores while
+// fetching grows only with what the tunnel lets through. The proxy, whose address carries the
+// tunnel's password, is passed in the environment rather than here, out of the command line.
+export function hardenedGit(remote: URL, address: ResolvedAddress, noHooks: string): string[] {
   const host = remote.hostname.replace(/^\[|\]$/g, "");
   const pinned = address.family === 6 ? `[${address.address}]` : address.address;
   const settings = [
     "protocol.allow=never", "protocol.https.allow=always", "protocol.ext.allow=never",
-    "http.followRedirects=false", `http.curloptResolve=${host}:${remote.port || 443}:${pinned}`, `http.proxy=${proxy}`,
+    "http.followRedirects=false", `http.curloptResolve=${host}:${remote.port || 443}:${pinned}`, "http.proxyAuthMethod=basic",
+    "fetch.unpackLimit=1", "transfer.unpackLimit=1",
     "credential.helper=", "core.askPass=", `core.hooksPath=${noHooks}`,
     "core.symlinks=false", "core.longpaths=true", "core.fsmonitor=false",
     "filter.lfs.required=false", "filter.lfs.smudge=", "filter.lfs.clean=", "filter.lfs.process=",
@@ -273,15 +277,17 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   const remote = remoteUrl.href;
   const address = await resolvePublic(remoteUrl, context.network, context.signal);
   const noHooks = path.join(context.dir, "no-hooks");
-  fs.mkdirSync(noHooks);
+  fs.mkdirSync(noHooks, { recursive: true });
   const port = Number(remoteUrl.port || 443);
   const tunnel = await openTunnel(`${remoteUrl.hostname}:${port}`, address, port, ARCHIVE_MAX_BYTES - context.totals.bytes, () => context.abort(new PackdeckError(SOURCE_LIMIT_MESSAGE)));
   context.cleanups.push(() => tunnel.close());
-  const hardened = hardenedGit(remoteUrl, address, noHooks, tunnel.url);
+  context.signal.addEventListener("abort", () => tunnel.close(), { once: true });
+  const hardened = hardenedGit(remoteUrl, address, noHooks);
+  const proxy = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.proxy", GIT_CONFIG_VALUE_0: tunnel.url };
   const git = async (args: string[], cwd?: string, maxBuffer?: number) => {
     // Commands without a checkout run in the draft folder, so Git never reads the configuration
     // of whatever repository Packdeck was started in.
-    try { return await context.git([...hardened, ...args], cwd ?? context.dir, maxBuffer); } catch (error) { throw gitFailure(error); }
+    try { return await context.git([...hardened, ...args], cwd ?? context.dir, maxBuffer, proxy); } catch (error) { throw gitFailure(error); }
   };
   const head = await git(["ls-remote", "--symref", remote, "HEAD"]);
   const defaultBranch = head.match(/ref: refs\/heads\/([^\s]+)\s+HEAD/)?.[1] ?? null;
@@ -351,7 +357,8 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   fs.mkdirSync(context.files);
   await git(["init", "--quiet", "--template="], context.files);
   await git(["fetch", "--no-tags", "--no-recurse-submodules", "--depth", "1", remote, wanted], context.files);
-  // The tunnel bounds what arrives over the network; this measures what Git kept.
+  // The tunnel bounds what arrives over the network and Git keeps it as one pack; this measures
+  // what Git kept, with its index.
   if (folderBytes(path.join(context.files, ".git")) > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
   // A pin names what was fetched, which for an annotated tag is the tag; the files checked out
   // are its commit's, so that commit is what the draft records.
@@ -359,14 +366,23 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   if (commitId.test(wanted) && fetched !== wanted.toLowerCase()) throw new PackdeckError("the fetched commit is not the pinned one");
   const commit = (await git(["rev-parse", "FETCH_HEAD^{commit}"], context.files)).trim();
   if (target.catalog !== undefined) {
-    // The selection comes from the marketplace file in the commit just fetched, so the entry
-    // and its files are read from that one commit whatever the listing showed earlier.
+    // The entry, its kind and its folder all come from the marketplace file in the commit just
+    // fetched, whatever a listing read earlier showed.
     const { link, entry } = target.catalog;
     const text = catalogPath ? await git(["cat-file", "blob", `FETCH_HEAD:${catalogPath}`], context.files).catch(() => null) : null;
-    let listed: GitSource | null = null;
-    try { listed = marketplaceEntries(new URL(link), JSON.parse(text ?? "")).find((item) => item.name === entry)?.stage as GitSource | null; } catch { listed = null; }
-    if (!listed?.catalog) throw new PackdeckError(`the fetched commit's marketplace file has no relative entry named ${entry}`);
-    if (listed.subpath) subpath = [...pathParts, ...listed.subpath.split("/")].join("/");
+    let entries: ReturnType<typeof marketplaceEntries>;
+    try { entries = marketplaceEntries(new URL(link), JSON.parse(text ?? "")); } catch { throw new PackdeckError("the fetched commit has no valid marketplace file"); }
+    const found = entries.find((item) => item.name === entry);
+    if (!found) throw new PackdeckError(`the marketplace has no entry named ${entry}`);
+    if (!found.stage) throw new PackdeckError(`${found.name}: ${found.refused}`);
+    if (found.stage.kind !== "git" || !found.stage.catalog) {
+      // An entry kept elsewhere is staged from its own source with its own pins; nothing
+      // fetched here stays.
+      tunnel.close();
+      fs.rmSync(context.files, { recursive: true, force: true });
+      return resolveStage(context, found.stage, undefined);
+    }
+    if (found.stage.subpath) subpath = [...pathParts, ...found.stage.subpath.split("/")].join("/");
     assertNewPack(context.home, packIdFor(subpath));
   }
   const packId = packIdFor(subpath);
@@ -402,7 +418,7 @@ async function stageArchive(context: StageContext, target: Extract<LinkSource, {
   const fetched = await fetchPublic(target.url, context.network, { signal: context.signal });
   const digest = sha256(fetched.bytes);
   if (target.sha256 && digest !== target.sha256) throw new PackdeckError(`archive SHA-256 is ${digest}, not the pinned ${target.sha256}`);
-  extractArchive(fetched.bytes, context.files, context.totals);
+  await extractArchive(fetched.bytes, context.files, context.totals);
   const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "", context.totals);
   draft.sourceKind = "archive";
   draft.version = `sha256:${digest}`;
@@ -474,7 +490,7 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
         countFile(context.totals, bytes.length);
         fs.mkdirSync(folder);
         fs.writeFileSync(path.join(folder, "SKILL.md"), bytes);
-      } else if (entry.type === "archive") extractArchive(bytes, folder, context.totals);
+      } else if (entry.type === "archive") await extractArchive(bytes, folder, context.totals);
       else throw new PackdeckError(`${name} has an unknown artifact type`);
     } else if (Array.isArray(entry.files) && entry.files.length <= 10000 && entry.files.every((file) => typeof file === "string")) {
       const files = entry.files as string[];
@@ -511,10 +527,17 @@ async function marketplace(url: URL, network: NetworkOptions, signal?: AbortSign
 
 async function resolveStage(context: StageContext, parsed: LinkSource, entry: string | undefined): Promise<ImportDraft> {
   if (parsed.kind === "marketplace") {
-    const found = (await marketplace(parsed.url, context.network, context.signal)).find((item) => item.name === entry);
-    if (!found) throw new PackdeckError(`the marketplace has no entry named ${entry}`);
-    if (!found.stage) throw new PackdeckError(`${found.name}: ${found.refused}`);
-    const draft = await resolveStage(context, found.stage, undefined);
+    // A marketplace file kept in a GitHub repository is read from the commit Git fetches, which
+    // then chooses the entry; any other marketplace file is read once and chosen from directly.
+    const repository = marketplaceRepository(parsed.url, entry ?? "");
+    let draft: ImportDraft;
+    if (repository) draft = await stageGit(context, repository);
+    else {
+      const found = (await marketplace(parsed.url, context.network, context.signal)).find((item) => item.name === entry);
+      if (!found) throw new PackdeckError(`the marketplace has no entry named ${entry}`);
+      if (!found.stage) throw new PackdeckError(`${found.name}: ${found.refused}`);
+      draft = await resolveStage(context, found.stage, undefined);
+    }
     return { ...draft, sourceKind: `marketplace ${draft.sourceKind}` };
   }
   if (entry !== undefined) throw new PackdeckError("--entry is only for marketplace links");
@@ -561,9 +584,9 @@ export async function stageImport(home: string, source: string, started?: (id: s
     // folder, and nothing may prompt.
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GCM_INTERACTIVE: "never", GIT_LFS_SKIP_SMUDGE: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_PROTOCOL_FROM_USER: "0", GIT_CEILING_DIRECTORIES: path.dirname(dir) };
     const execOptions = { encoding: "utf8" as const, env, timeout: FETCH_TIMEOUT_MS, maxBuffer: 1024 * 1024, windowsHide: true, detached: process.platform !== "win32" };
-    const git = (args: string[], cwd?: string, maxBuffer?: number) => new Promise<string>((resolve, reject) => {
+    const git = (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv) => new Promise<string>((resolve, reject) => {
       if (controller.signal.aborted) return reject(stopReason(controller.signal));
-      const child = execFile("git", args, { ...execOptions, cwd, maxBuffer: maxBuffer ?? execOptions.maxBuffer }, (error, stdout, stderr) => {
+      const child = execFile("git", args, { ...execOptions, env: { ...env, ...extraEnv }, cwd, maxBuffer: maxBuffer ?? execOptions.maxBuffer }, (error, stdout, stderr) => {
         controller.signal.removeEventListener("abort", stop);
         if (controller.signal.aborted) reject(stopReason(controller.signal));
         else if (error) reject(Object.assign(error, { stderr }));
@@ -583,11 +606,11 @@ export async function stageImport(home: string, source: string, started?: (id: s
       controller.signal.addEventListener("abort", stop, { once: true });
       child.stdin?.end();
     });
-    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS }, git, cleanups };
+    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal }, git, cleanups };
     const draft = await resolveStage(context, parsed, options.entry);
     draft.checks = runChecks(home, draft);
     cancelled();
-    // Extracting and hashing run without yielding, so the timer may not have fired yet.
+    // Hashing and skill discovery run without yielding, so the timer may not have fired yet.
     if (Date.now() - begun > FETCH_TIMEOUT_MS) abort(new PackdeckError("import took too long"));
     if (controller.signal.aborted) throw stopReason(controller.signal);
     save(home, draft);

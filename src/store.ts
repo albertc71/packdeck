@@ -227,10 +227,11 @@ function pluginAt(directory: string, folder: string): { name?: string; author?: 
   }
 }
 
-function authorFromFolders(directory: string, fallback: string, folders: string[]): { author: string; pluginNames: string[] } {
+function authorFromFolders(directory: string, fallback: string, folders: string[], check?: () => void): { author: string; pluginNames: string[] } {
   const names: string[] = [];
   let author = fallback;
   for (const folder of folders) {
+    check?.();
     const plugin = pluginAt(directory, folder);
     if (!plugin) continue;
     if (plugin.name) names.push(plugin.name);
@@ -258,11 +259,11 @@ export function describePack(
 ): PackRecord {
   const folders = foldersFor(skillFolders, subpath);
   if (folders.length > 0) {
-    const { author, pluginNames } = authorFromFolders(directory, fallback, folders);
+    const { author, pluginNames } = authorFromFolders(directory, fallback, folders, check);
     return { id, source, author, commit, branch, defaultBranch, skills: readNamedSkillFolders(directory, id, author, folders, check), installedPluginNames: pluginNames };
   }
   const discovered = discoverSkills(directory, id, fallback, false, check);
-  const { author, pluginNames, skills } = authorsFromSkills(directory, fallback, discovered);
+  const { author, pluginNames, skills } = authorsFromSkills(directory, fallback, discovered, check);
   return { id, source, author, commit, branch, defaultBranch, skills, installedPluginNames: pluginNames };
 }
 
@@ -270,10 +271,12 @@ function authorsFromSkills(
   directory: string,
   fallback: string,
   skills: SkillRecord[],
+  check?: () => void,
 ): { author: string; pluginNames: string[]; skills: SkillRecord[] } {
   const names: string[] = [];
   let author = fallback;
   const next = skills.map((skill) => {
+    check?.();
     const plugin = pluginAt(directory, path.relative(directory, skill.directory));
     if (!plugin) return skill;
     if (plugin.name) names.push(plugin.name);

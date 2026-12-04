@@ -6,6 +6,7 @@ import { PackdeckError } from "./store.ts";
 export const ARCHIVE_MAX_FILES = 10000;
 export const ARCHIVE_MAX_BYTES = 100 * 1024 * 1024;
 export const ARCHIVE_MAX_RATIO = 100;
+export const ARCHIVE_MAX_PATH = 1024;
 export const SOURCE_LIMIT_MESSAGE = "source is over the 10,000-file or 100 MB limit";
 
 interface Entry {
@@ -20,7 +21,8 @@ const reserved = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i;
 // or mean something special to Windows or macOS file systems. Repository metadata (.git, or its
 // Windows short name) is refused too: the preview hash skips it, so it would reach a pack unseen.
 export function safeSegments(name: string): string[] {
-  if (!name || name.includes("\0") || name.includes("\\") || /[\u0000-\u001f\u007f]/.test(name)) throw new PackdeckError(`unsafe archive path ${JSON.stringify(name)}`);
+  if (name.length > ARCHIVE_MAX_PATH) throw new PackdeckError(`archive path is longer than ${ARCHIVE_MAX_PATH} characters`);
+  if (!name ||name.includes("\0") || name.includes("\\") || /[\u0000-\u001f\u007f]/.test(name)) throw new PackdeckError(`unsafe archive path ${JSON.stringify(name)}`);
   if (name.startsWith("/") || /^[A-Za-z]:/.test(name)) throw new PackdeckError(`unsafe archive path ${JSON.stringify(name)}`);
   const trimmed = name.replace(/^(\.\/)+/, "").replace(/\/$/, "");
   const segments = trimmed.split("/");
@@ -43,23 +45,58 @@ function crcTable(): Uint32Array {
 }
 const table = crcTable();
 
-function crc32(data: Buffer): number {
-  let crc = 0xffffffff;
+// previous continues a checksum over data that follows bytes already summed.
+function crc32(data: Buffer, previous = 0): number {
+  let crc = (previous ^ 0xffffffff) >>> 0;
   for (const byte of data) crc = table[(crc ^ byte) & 0xff] ^ (crc >>> 8);
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-// The file and byte totals one staged source may write, shared by every archive and file it reads.
-// deadline is the time, in Date.now() milliseconds, by which the whole staging must finish. Work
-// that runs without yielding to the timer, such as reading an archive, checks it per file.
+// The entry and byte totals one staged source may write, shared by every archive and file it
+// reads; folder records count as entries too. deadline is the time, in Date.now() milliseconds,
+// by which the whole staging must finish, and signal is the stage's cancel or deadline signal.
+// Work that runs without yielding to the timer checks both between files and between chunks.
 export interface SourceTotals {
   files: number;
   bytes: number;
   deadline?: number;
+  signal?: AbortSignal;
 }
 
 export function inTime(totals: SourceTotals): void {
+  if (totals.signal?.aborted) throw totals.signal.reason instanceof PackdeckError ? totals.signal.reason : new PackdeckError("import cancelled");
   if (totals.deadline !== undefined && Date.now() > totals.deadline) throw new PackdeckError("import took too long");
+}
+
+const CHUNK_BYTES = 64 * 1024;
+
+// Decompresses chunk by chunk, checking the deadline between chunks and yielding to the stage's
+// timers, so one large entry cannot hold the stage past its limits. Returns null once the
+// output passes limit; a bad stream throws a zlib error the caller names.
+async function inflate(input: Buffer, gzip: boolean, limit: number, totals: SourceTotals): Promise<{ data: Buffer; crc: number } | null> {
+  const stream = gzip ? zlib.createGunzip({ chunkSize: CHUNK_BYTES }) : zlib.createInflateRaw({ chunkSize: CHUNK_BYTES });
+  stream.end(input);
+  const chunks: Buffer[] = [];
+  let length = 0;
+  let crc = 0;
+  for await (const chunk of stream as AsyncIterable<Buffer>) {
+    inTime(totals);
+    length += chunk.length;
+    if (length > limit) return null;
+    if (!gzip) crc = crc32(chunk, crc);
+    chunks.push(chunk);
+  }
+  return { data: Buffer.concat(chunks, length), crc };
+}
+
+async function storedChecksum(data: Buffer, totals: SourceTotals): Promise<number> {
+  let crc = 0;
+  for (let start = 0; start < data.length; start += CHUNK_BYTES) {
+    inTime(totals);
+    crc = crc32(data.subarray(start, start + CHUNK_BYTES), crc);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  return crc;
 }
 
 export function countFile(totals: SourceTotals, size: number): void {
@@ -86,7 +123,7 @@ class Budget {
   }
 }
 
-function readZip(bytes: Buffer, totals: SourceTotals): Entry[] {
+async function readZip(bytes: Buffer, totals: SourceTotals): Promise<Entry[]> {
   let end = -1;
   for (let offset = bytes.length - 22; offset >= Math.max(0, bytes.length - 22 - 65535); offset--) {
     if (bytes.readUInt32LE(offset) === 0x06054b50) { end = offset; break; }
@@ -98,9 +135,11 @@ function readZip(bytes: Buffer, totals: SourceTotals): Entry[] {
   if (count === 0xffff || offset === 0xffffffff || directorySize === 0xffffffff) throw new PackdeckError("zip64 archives are not supported");
   if (bytes.readUInt16LE(end + 4) !== 0 || bytes.readUInt16LE(end + 8) !== count) throw new PackdeckError("split zip archives are not supported");
   if (offset + directorySize > end) throw new PackdeckError("invalid zip archive");
+  if (totals.files + count > ARCHIVE_MAX_FILES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
   const budget = new Budget(bytes.length, totals);
   const entries: Entry[] = [];
   for (let index = 0; index < count; index++) {
+    inTime(totals);
     if (offset + 46 > end || bytes.readUInt32LE(offset) !== 0x02014b50) throw new PackdeckError("invalid zip archive");
     const madeBy = bytes.readUInt16LE(offset + 4) >> 8;
     const flags = bytes.readUInt16LE(offset + 8);
@@ -123,6 +162,7 @@ function readZip(bytes: Buffer, totals: SourceTotals): Entry[] {
     if (type === 0o120000) throw new PackdeckError(`archive links are refused: ${name}`);
     if (type !== 0 && type !== 0o100000 && type !== 0o040000) throw new PackdeckError(`archive devices and special files are refused: ${name}`);
     if (directory || type === 0o040000) {
+      countFile(totals, 0);
       entries.push({ name, directory: true });
       continue;
     }
@@ -131,17 +171,23 @@ function readZip(bytes: Buffer, totals: SourceTotals): Entry[] {
     if (start + compressedSize > bytes.length) throw new PackdeckError("invalid zip archive");
     const packed = bytes.subarray(start, start + compressedSize);
     if (size > budget.remaining()) throw new PackdeckError(size > ARCHIVE_MAX_BYTES - totals.bytes ? SOURCE_LIMIT_MESSAGE : "archive expands more than 100 to 1");
-    inTime(totals);
     let data: Buffer;
-    if (method === 0) data = Buffer.from(packed);
-    else if (method === 8) {
+    let sum: number;
+    if (method === 0) {
+      data = Buffer.from(packed);
+      sum = await storedChecksum(data, totals);
+    } else if (method === 8) {
+      let inflated: Awaited<ReturnType<typeof inflate>>;
       try {
-        data = zlib.inflateRawSync(packed, { maxOutputLength: Math.max(size, 1) });
-      } catch {
+        inflated = await inflate(packed, false, size, totals);
+      } catch (error) {
+        if (error instanceof PackdeckError) throw error;
         throw new PackdeckError(`invalid zip entry ${name}`);
       }
+      if (!inflated) throw new PackdeckError(`invalid zip entry ${name}`);
+      ({ data, crc: sum } = inflated);
     } else throw new PackdeckError(`unsupported zip compression in ${name}`);
-    if (data.length !== size || crc32(data) !== crc) throw new PackdeckError(`invalid zip entry ${name}`);
+    if (data.length !== size || sum !== crc) throw new PackdeckError(`invalid zip entry ${name}`);
     budget.add(data.length);
     entries.push({ name, directory: false, data });
   }
@@ -177,15 +223,17 @@ function paxRecords(data: Buffer): Record<string, string> {
   return records;
 }
 
-function readTar(compressed: Buffer, totals: SourceTotals): Entry[] {
+async function readTar(compressed: Buffer, totals: SourceTotals): Promise<Entry[]> {
   const budget = new Budget(compressed.length, totals);
-  let bytes: Buffer;
+  let inflated: Awaited<ReturnType<typeof inflate>>;
   try {
-    bytes = zlib.gunzipSync(compressed, { maxOutputLength: budget.remaining() + 1024 * 1024 });
+    inflated = await inflate(compressed, true, budget.remaining() + 1024 * 1024, totals);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE" || error instanceof RangeError) throw new PackdeckError("archive expands more than 100 to 1");
+    if (error instanceof PackdeckError) throw error;
     throw new PackdeckError("invalid gzip archive");
   }
+  if (!inflated) throw new PackdeckError("archive expands more than 100 to 1");
+  const bytes = inflated.data;
   const entries: Entry[] = [];
   let offset = 0;
   let longName: string | null = null;
@@ -211,7 +259,11 @@ function readTar(compressed: Buffer, totals: SourceTotals): Entry[] {
     longName = null;
     pax = {};
     if (type === "1" || type === "2" || type === "K") throw new PackdeckError(`archive links are refused: ${name}`);
-    if (type === "5") { entries.push({ name, directory: true }); continue; }
+    if (type === "5") {
+      countFile(totals, 0);
+      entries.push({ name, directory: true });
+      continue;
+    }
     if (type !== "0" && type !== "7") throw new PackdeckError(`archive devices and special files are refused: ${name}`);
     budget.add(size);
     entries.push({ name, directory: false, data: Buffer.from(data) });
@@ -230,28 +282,38 @@ export function archiveKind(bytes: Buffer): ArchiveKind | null {
 
 // Writes the archive's files under target. When every entry sits in one top folder, as in the
 // archives GitHub, GitLab and most release tools produce, that folder is dropped.
-export function extractArchive(bytes: Buffer, target: string, totals: SourceTotals = { files: 0, bytes: 0 }): void {
+export async function extractArchive(bytes: Buffer, target: string, totals: SourceTotals = { files: 0, bytes: 0 }): Promise<void> {
   const kind = archiveKind(bytes);
   if (!kind) throw new PackdeckError("download is not a zip or tar.gz archive");
-  const entries = kind === "zip" ? readZip(bytes, totals) : readTar(bytes, totals);
-  const parsed = entries.map((entry) => ({ ...entry, segments: safeSegments(entry.name) }));
+  const entries = kind === "zip" ? await readZip(bytes, totals) : await readTar(bytes, totals);
+  const parsed = entries.map((entry) => {
+    inTime(totals);
+    return { ...entry, segments: safeSegments(entry.name) };
+  });
   const tops = new Set(parsed.map((entry) => entry.segments[0]));
   const strip = tops.size === 1 && parsed.every((entry) => entry.segments.length > 1 || entry.directory) ? 1 : 0;
   // Names that differ only by case or Unicode normalization land on one file on Windows and macOS,
   // so each folded name may have one spelling, one kind, and at most one explicit entry. The check
-  // runs on whole names, before any top folder is dropped, so the top folder is checked too.
-  const seen = new Map<string, { spelling: string; directory: boolean; explicit: boolean }>();
+  // runs on whole names, before any top folder is dropped, so the top folder is checked too. It
+  // walks a tree of folded segments, so its work grows with the names' length, not its square.
+  interface Seen { spelling: string; directory: boolean; explicit: boolean; children: Map<string, Seen> }
+  const seen = new Map<string, Seen>();
   for (const { segments, ...entry } of parsed) {
-    for (let depth = 1; depth <= segments.length; depth++) {
-      const spelling = segments.slice(0, depth).join("/");
+    inTime(totals);
+    let level = seen;
+    for (let depth = 0; depth < segments.length; depth++) {
+      const spelling = segments[depth];
       const key = spelling.normalize("NFC").toLowerCase();
-      const explicit = depth === segments.length;
+      const explicit = depth === segments.length - 1;
       const directory = !explicit || entry.directory;
-      const earlier = seen.get(key);
+      const earlier = level.get(key);
       if (earlier && (earlier.spelling !== spelling || earlier.directory !== directory || !directory || (explicit && earlier.explicit))) {
         throw new PackdeckError(`archive has duplicate or case-colliding names: ${entry.name}`);
       }
-      seen.set(key, { spelling, directory, explicit: explicit || Boolean(earlier?.explicit) });
+      const node = earlier ?? { spelling, directory, explicit, children: new Map() };
+      node.explicit ||= explicit;
+      level.set(key, node);
+      level = node.children;
     }
   }
   fs.mkdirSync(target, { recursive: true });
