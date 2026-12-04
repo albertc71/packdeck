@@ -350,9 +350,10 @@ test(
         (effect) =>
           effect.includes("Codex: installed pd-daily-mix@packdeck") &&
           effect.includes("Packdeck does not manage it") &&
+          effect.includes("packdeck restore puts back Packdeck's other changes and leaves the copy installed") &&
           effect.includes(`CODEX_HOME set to ${path.resolve(homes.codex)}`),
       ),
-      "the switch tells the person Packdeck cannot manage the plugin it installed, naming its Codex home",
+      "the switch tells the person Packdeck cannot manage the plugin it installed, offering restore and naming its Codex home",
     );
     commands.length = 0;
     const version = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0");
@@ -429,8 +430,9 @@ test("Codex profile switching refuses a same-name install not owned by this Pack
     () => engine.on("Daily mix"),
     (error: Error) =>
       error.message.includes("this Packdeck library cannot verify it installed that copy") &&
+      error.message.includes("packdeck restore puts back Packdeck's other changes and leaves the copy installed") &&
       error.message.includes(`codex plugin remove pd-daily-mix@packdeck run with CODEX_HOME set to ${path.resolve(homes.codex)}`),
-    "the refusal names the Codex home its removal advice applies to",
+    "the refusal offers restore, which keeps the copy, and names the Codex home its removal advice applies to",
   );
   assert.deepEqual(commands, []);
   assert.equal(fs.readFileSync(config, "utf8"), baseline);

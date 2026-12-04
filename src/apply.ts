@@ -66,7 +66,7 @@ export function apply(
       const id = `${slug}@packdeck`;
       if (hasCodexVersion(options.homes.codex, slug) && !ownsCodexCopy(state.files[codex], options.homes.codex, id)) {
         throw new PackdeckError(
-          `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck changes no settings while it stays; ${codexRemoval(options.homes.codex, id)}`,
+          `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck switches nothing with agent commands on while it stays; ${codexChoices(options.homes.codex, id)}`,
         );
       }
     }
@@ -795,7 +795,7 @@ function registerCodex(
         // copy is there but this file system gives it no lasting identity, which a later switch does refuse.
         notices.push(
           copy === null
-            ? `Codex: installed ${id}, but this file system gives Packdeck no way to recognise that copy later, so Packdeck does not manage it: packdeck restore leaves it installed, and Packdeck changes no settings while it stays; ${codexRemoval(codex, id)}`
+            ? `Codex: installed ${id}, but this file system gives Packdeck no way to recognise that copy later, so Packdeck does not manage it and switches nothing with agent commands on while it stays; ${codexChoices(codex, id)}`
             : `Codex: reported installing ${id}, but Packdeck found no copy of it in the Codex home ${path.resolve(codex)}, so Packdeck does not manage it and packdeck restore will not uninstall it`,
         );
       }
@@ -805,9 +805,10 @@ function registerCodex(
 }
 
 // A codex command run by hand uses the terminal's own CODEX_HOME or Codex's default, which need not be the home
-// Packdeck manages through PACKDECK_CODEX_HOME, so the advice names the home Packdeck used.
-function codexRemoval(codex: string, id: string): string {
-  return `to let Packdeck change settings, you can remove it with codex plugin remove ${id} run with CODEX_HOME set to ${path.resolve(codex)}`;
+// Packdeck manages through PACKDECK_CODEX_HOME, so the advice names the home Packdeck used. Restore, which the refusal
+// does not block, is the way to undo Packdeck's other changes while keeping the copy.
+function codexChoices(codex: string, id: string): string {
+  return `packdeck restore puts back Packdeck's other changes and leaves the copy installed, or, to let Packdeck switch again, you can remove it with codex plugin remove ${id} run with CODEX_HOME set to ${path.resolve(codex)}`;
 }
 
 function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string]): void {
