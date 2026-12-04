@@ -759,10 +759,6 @@ function registerCodex(
     const id = `${slug}@packdeck`;
     // Codex enables a plugin on install. Off profiles use the settings switch without reinstalling.
     if (desired.get(id) !== true) continue;
-    // A plugin Packdeck installed whose copy has since gone from Codex's cache, or been replaced, is no longer
-    // Packdeck's. Its entry is dropped before this install starts, so an install whose success Packdeck does not see
-    // cannot take it over.
-    if (book.codexInstalls?.includes(id) && !ownsCodexCopy(book, codex, id)) retireCodexInstall(home, state, book, id);
     const args = ["plugin", "add", id];
     const result = runner.run("codex", args);
     commands.push({ command: ["codex", ...args].join(" "), ...result });
