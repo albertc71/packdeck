@@ -22,7 +22,11 @@ const shots = process.env.PACKDECK_DESKTOP_SHOTS;
 const windows = process.platform === "win32";
 const packaged = process.env.PACKDECK_DESKTOP_EXE;
 
-// The person's own Git configuration (signing, hooks, URL rewrites) must not reach the fixture or the app.
+// The person's own Git configuration (signing, hooks, URL rewrites) must not reach the fixture or the app:
+// every inherited GIT_ variable (a repository, inline -c settings, a template folder) is dropped,
+// and global and system configuration are replaced by an empty file.
+const inherited: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_")));
+
 function gitIsolation(root: string): NodeJS.ProcessEnv {
   const config = path.join(root, "gitconfig");
   if (!fs.existsSync(config)) fs.writeFileSync(config, "");
@@ -33,7 +37,7 @@ function git(root: string, cwd: string, ...args: string[]): void {
   const hooks = path.join(root, "no-hooks");
   fs.mkdirSync(hooks, { recursive: true });
   const settings = ["user.name=Packdeck test", "user.email=test@packdeck.invalid", "commit.gpgsign=false", `core.hooksPath=${hooks}`];
-  execFileSync("git", [...settings.flatMap((setting) => ["-c", setting]), ...args], { cwd, stdio: "ignore", env: { ...process.env, ...gitIsolation(root) } });
+  execFileSync("git", [...settings.flatMap((setting) => ["-c", setting]), ...args], { cwd, stdio: "ignore", env: { ...inherited, ...gitIsolation(root) } });
 }
 
 // Scratch Packdeck and agent homes, an installed skill to scan, and a local repository
@@ -77,11 +81,12 @@ function scratch(root: string): NodeJS.ProcessEnv {
 // An app opened from the Finder or a menu gets a short PATH; the login shell has the user's.
 // This login shell prints a greeting, as startup files can, and puts a logging git and
 // disposable agent commands first on PATH. The git sleeps while the slow marker exists so the test can quit during a request.
+// While the hang marker exists it never finishes and ignores SIGTERM, as a stuck command can.
 function loginShell(root: string): NodeJS.ProcessEnv {
   const tools = path.join(root, "tools");
   fs.mkdirSync(tools);
   const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
-  fs.writeFileSync(path.join(tools, "git"), `#!/bin/sh\necho "$1" >> '${root}/git.log'\n[ -e '${root}/slow' ] && sleep 3\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(tools, "git"), `#!/bin/sh\necho "$1" >> '${root}/git.log'\nif [ -e '${root}/hang' ]; then echo $$ > '${root}/git.pid'; trap '' TERM; exec sleep 600; fi\n[ -e '${root}/slow' ] && sleep 3\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
   for (const agent of ["claude", "codex", "agy"]) {
     fs.writeFileSync(path.join(tools, agent), `#!/bin/sh\necho "${agent} $*" >> '${root}/agents.log'\n`, { mode: 0o755 });
   }
@@ -108,7 +113,7 @@ async function launch(t: import("node:test").TestContext, root: string, env: Nod
   const userData = path.join(root, "user-data");
   // An AppImage starts the app as a child of its own runtime, so the test stops the whole process group.
   const child = spawn(exe, [...args, `--user-data-dir=${userData}`, `--remote-debugging-port=${port}`], {
-    env: { ...process.env, ...env },
+    env: { ...inherited, ...env },
     stdio: "ignore",
     detached: !windows,
   });
@@ -340,24 +345,46 @@ async function until(what: string, deadline: number, done: () => boolean): Promi
   }
 }
 
+function alive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+// Starts a GitHub-backed add with git in the given mode, then asks the app to quit while git runs.
 // SIGTERM asks Electron to quit the same way the app menu's Quit does, so it runs the before-quit wait.
 // The test signals the Electron main process itself, read from the debugger, since a packaged AppImage runs it as a child.
-test("quitting waits for a request already sent", { skip: windows && "the slow git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
+async function quitDuringGit(t: import("node:test").TestContext, mode: "slow" | "hang", env: NodeJS.ProcessEnv = {}): Promise<string> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
-  const app = await launch(t, root, scratch(root));
+  const app = await launch(t, root, { ...scratch(root), ...env });
   const cdp = await app.page.context().browser()!.newBrowserCDPSession();
   const { processInfo } = (await cdp.send("SystemInfo.getProcessInfo")) as { processInfo: Array<{ type: string; id: number }> };
   const main = processInfo.find((info) => info.type === "browser")!.id;
-  fs.writeFileSync(path.join(root, "slow"), "");
+  fs.writeFileSync(path.join(root, mode), "");
   const added = app.page.evaluate(() => (window as any).packdeckRequest("packdeck.add", { source: "https://github.com/example/ponytail", folders: [] })).catch(() => undefined);
   await until("the engine to start git", Date.now() + 20_000, () => fs.existsSync(path.join(root, "git.log")) || app.process.exitCode !== null);
   assert.equal(app.process.exitCode, null, "the app was still open when git started");
   process.kill(main, "SIGTERM");
-  const alive = () => { try { process.kill(main, 0); return true; } catch { return false; } };
-  await until("the app to quit", Date.now() + 30_000, () => !alive());
+  await until("the app to quit", Date.now() + 30_000, () => !alive(main));
   await added;
-  const packs = fs.readdirSync(path.join(root, "packdeck", "library"), { recursive: true, encoding: "utf8" });
-  assert.ok(packs.some((file) => file.endsWith(path.join("ponytail", "SKILL.md"))), "the pack finished saving before the app quit");
+  return root;
+}
+
+function savedPonytail(root: string): boolean {
+  const library = path.join(root, "packdeck", "library");
+  return fs.existsSync(library) && fs.readdirSync(library, { recursive: true, encoding: "utf8" }).some((file) => file.endsWith(path.join("ponytail", "SKILL.md")));
+}
+
+test("quitting waits for a request already sent", { skip: windows && "the slow git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
+  const root = await quitDuringGit(t, "slow");
+  assert.ok(savedPonytail(root), "the pack finished saving before the app quit");
+});
+
+// A stuck command must not keep the app open: the engine kills it at its time limit even though it ignores SIGTERM,
+// the request fails, and the app then quits.
+test("quitting during a stuck git command ends at the command's time limit", { skip: windows && "the stuck git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
+  const root = await quitDuringGit(t, "hang", { PACKDECK_COMMAND_TIMEOUT_MS: "3000" });
+  const stuck = Number(fs.readFileSync(path.join(root, "git.pid"), "utf8"));
+  assert.equal(alive(stuck), false, "the stuck git was killed");
+  assert.equal(savedPonytail(root), false, "the failed add saved nothing");
 });
 
 // A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
