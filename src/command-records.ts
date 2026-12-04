@@ -9,15 +9,12 @@ import { PackdeckError } from "./store.ts";
 // Packdeck writes "origin" first, before anything can start; a folder without it is not Packdeck's record, or is one
 // whose command never started, and is left alone. On macOS and Linux the folder holds the command's process group
 // in "group"; on Windows, its job's name in "job", "started" with the launcher's Windows session once the launcher
-// lets the command run, and the launcher's "result". "held" names the file the command held, if any, and the mark it
-// held; "released" is that file while the watcher removes it. A folder is removed only once it holds nothing but
-// those files and shows its command stopped.
+// lets the command run, and the launcher's "result". A folder is removed only once it holds nothing but those files
+// and shows its command stopped.
 // Anything Packdeck cannot read or confirm keeps settings untouched, and is left as it is.
 const recordName = /^command-[A-Za-z0-9]{6}(-claimed)?$/;
 // "origin" goes last, so a record interrupted while it is removed still shows it is Packdeck's.
-const recordFiles = ["group", "job", "started", "result", "released", "held", "origin"];
-// The only file a command may hold: the install mark in a plugin Packdeck offers Codex (see apply.ts).
-const heldName = "packdeck-install";
+const recordFiles = ["group", "job", "started", "result", "origin"];
 
 function recordsFolder(home: string): string {
   return path.join(home, "commands");
@@ -28,57 +25,17 @@ export function recordOrigin(record: string): string {
   return `Packdeck agent command record ${path.basename(record).replace(/-claimed$/, "")}`;
 }
 
-// held is an absolute path; the record keeps it with the mark the file holds now.
-export function newCommandRecord(home: string, held?: string): string {
+export function newCommandRecord(home: string): string {
   fs.mkdirSync(recordsFolder(home), { recursive: true });
   const record = fs.mkdtempSync(path.join(recordsFolder(home), "command-"));
   try {
     fs.writeFileSync(path.join(record, "origin"), recordOrigin(record), { flag: "wx" });
-    if (held) fs.writeFileSync(path.join(record, "held"), JSON.stringify({ file: held, mark: fs.readFileSync(held, "utf8") }), { flag: "wx" });
   } catch (error) {
     for (const file of recordFiles) fs.rmSync(path.join(record, file), { force: true });
     fs.rmdirSync(record);
     throw error;
   }
   return record;
-}
-
-// Once a record shows its command started and has stopped, the file it held goes. The runner removes it, or the
-// watcher, or a later Packdeck before it settles what that command did. Only the mark this record's command held,
-// in a plugin Packdeck offers under this Packdeck home and reached through no link, is ever removed: a later install
-// writes a new mark in the same place, which stays.
-export function releaseHeld(home: string, record: string): void {
-  let text: string;
-  try {
-    text = fs.readFileSync(path.join(record, "held"), "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
-  }
-  const refused = new PackdeckError(`${record} names a file Packdeck does not hold, so Packdeck left it alone`);
-  let held: { file?: unknown; mark?: unknown };
-  try {
-    held = JSON.parse(text) as typeof held;
-  } catch {
-    throw refused;
-  }
-  const { file, mark } = held ?? {};
-  const offered = path.join(path.resolve(home), "generated", "marketplace", "plugins");
-  if (typeof file !== "string" || typeof mark !== "string" || !path.isAbsolute(file) || path.basename(file) !== heldName || path.dirname(path.dirname(file)) !== offered) {
-    throw refused;
-  }
-  let real: string;
-  let stat: fs.Stats;
-  try {
-    real = fs.realpathSync(path.dirname(file));
-    stat = fs.lstatSync(file);
-    if (real !== path.join(fs.realpathSync(offered), path.basename(path.dirname(file)))) throw refused;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
-  }
-  if (!stat.isFile()) throw refused;
-  if (fs.readFileSync(file, "utf8") === mark) fs.rmSync(file);
 }
 
 function isPackdecks(record: string): boolean {
@@ -130,8 +87,6 @@ export function assertCommandsStopped(home: string): void {
       assertRecordOnly(record);
       record = claimed(record);
       if (process.platform === "win32" ? jobRunning(record) : groupRunning(record)) refuse(record);
-      // The command started only once its group, or on Windows "started", is in its record.
-      if (fs.existsSync(path.join(record, process.platform === "win32" ? "started" : "group"))) releaseHeld(home, record);
       removeCommandRecord(record);
     } catch (error) {
       if (error instanceof PackdeckError) throw error;

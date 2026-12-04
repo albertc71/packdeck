@@ -46,9 +46,6 @@ export interface FileJournal {
   created: boolean;
   entries: JournalEntry[];
   codexInstalls?: string[];
-  // Codex installs Packdeck started whose outcome it has not yet seen, each with the mark its copy of the plugin
-  // carries; see settlePendingInstalls.
-  codexPending?: { id: string; mark: string }[];
 }
 
 export interface StateFile {
@@ -86,7 +83,5 @@ export interface CommandResult {
 }
 
 export interface CommandRunner {
-  // held: a file the command may read, removed once the command and everything it started have stopped, however
-  // that happens. It stays if the command never started.
-  run(command: string, args: string[], held?: string): CommandResult;
+  run(command: string, args: string[]): CommandResult;
 }
