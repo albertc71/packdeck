@@ -2,13 +2,17 @@
 
 Packdeck switches skill and plugin profiles on this computer for Claude Code, Codex and Antigravity. Profiles stack: each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack. Grok Build profile and skill switching is unavailable until Packdeck can change its settings without risking concurrent edits. Packdeck refuses switches that include a skill from Grok Build's skills folder. If an identical skill also exists for a supported agent, use `--pack` to select that supported copy.
 
-The `packdeck` command and the Orca sidebar share the same engine. The desktop window is a separate piece.
+The `packdeck` command, the Orca sidebar and the desktop app share the same engine. The desktop app shows the Orca sidebar's panel in its own window.
 
 Packdeck keeps a library under `~/.packdeck`. It packages each profile with local copies of its skill files so agents can install it. It does not edit skill files you already have. It backs up each settings file before the first change, changes only its own entries, and re-reads each file just before writing. Packdeck keeps Windows line endings when it edits Claude Code and Codex settings. `packdeck restore` puts those entries back, turns saved profiles off, and releases individual skill switches. If an earlier Packdeck version recorded Grok settings, restore refuses without changing settings until Grok restore is safe.
 
 ## Orca panel
 
 Build the plugin with `npm install` and `npm run build:orca`, then install the `orca-plugin` folder in Orca. The panel can add and remove packs, scan existing skills, build and switch profiles, read skill files, and restore Packdeck's settings changes. Remove a pack's members from profiles before removing the pack. If Packdeck manages an individual skill switch from that pack, restore settings before removing it. Orca asks for trusted-worker access because the plugin runs the engine on this computer.
+
+## Desktop app
+
+The desktop app in `desktop` shows the same panel as the Orca sidebar, with the same actions, in its own window on Windows, macOS and Linux. See [desktop/README.md](desktop/README.md) to run it and build its installers.
 
 ## Commands
 
