@@ -86,5 +86,7 @@ export interface CommandResult {
 }
 
 export interface CommandRunner {
-  run(command: string, args: string[]): CommandResult;
+  // held: a file the command may read, removed once the command and everything it started have stopped, however
+  // that happens. It stays if the command never started.
+  run(command: string, args: string[], held?: string): CommandResult;
 }
