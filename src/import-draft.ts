@@ -184,7 +184,7 @@ interface StageContext {
   totals: SourceTotals;
   // Bytes this source has downloaded so far, over every hop; all of them share one allowance.
   received: number;
-  git: (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv, onStderr?: (text: string) => void) => Promise<string>;
+  git: (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv) => Promise<string>;
   cleanups: (() => void)[];
 }
 
@@ -228,9 +228,10 @@ function assertNewPack(home: string, packId: string): void {
 // Every Git command runs with these settings. They allow only https, stop redirects so the
 // address checked before the command is the only one Git talks to, and switch off everything
 // that could run a program or reach other places: hooks, credential helpers, LFS and other
-// filters, submodules and file-system monitors. Links are checked out as plain files. Fetched
-// packs are kept as received rather than unpacked into loose objects, so what Git stores while
-// fetching grows only with what the tunnel lets through. The proxy, whose address carries the
+// filters, submodules, file-system monitors and the background maintenance Git may start after a
+// fetch. Links are checked out as plain files. Fetched packs are kept as received rather than
+// unpacked into loose objects, so what Git stores while fetching grows only with what the tunnel
+// lets through. The proxy, whose address carries the
 // tunnel's password, is passed in the environment rather than here, out of the command line.
 export function hardenedGit(remote: URL, address: ResolvedAddress, noHooks: string): string[] {
   const host = remote.hostname.replace(/^\[|\]$/g, "");
@@ -243,6 +244,7 @@ export function hardenedGit(remote: URL, address: ResolvedAddress, noHooks: stri
     "core.symlinks=false", "core.longpaths=true", "core.fsmonitor=false",
     "filter.lfs.required=false", "filter.lfs.smudge=", "filter.lfs.clean=", "filter.lfs.process=",
     "submodule.recurse=false", "fetch.recurseSubmodules=false", "protocol.version=2",
+    "maintenance.auto=false", "gc.auto=0",
   ];
   return settings.flatMap((setting) => ["-c", setting]);
 }
@@ -287,13 +289,17 @@ function folderBytes(folder: string): number {
 // A depth-1 fetch within the 10,000-entry limit holds at most that many files and folders, plus
 // the commit, its top folder and an annotated tag. Git writes its index of what it fetched, at
 // most 36 bytes an object, only once the whole pack has arrived. The tunnel holds the pack after
-// its first GIT_COUNT_BYTES until Git has reported the pack's object count and the count is
+// its first GIT_COUNT_BYTES until the object count in the pack's header has been read and is
 // within GIT_MAX_OBJECTS, so an index is either for an allowed count or for a pack that fit in
 // GIT_COUNT_BYTES, whose objects take at least 9 bytes each. Room for the larger of the two is
 // kept back from the tunnel.
 const GIT_MAX_OBJECTS = ARCHIVE_MAX_FILES + 3;
 const GIT_COUNT_BYTES = 256 * 1024;
 const GIT_INDEX_RESERVE_BYTES = 64 * 1024 + 36 * Math.max(GIT_MAX_OBJECTS, Math.ceil(GIT_COUNT_BYTES / 9));
+// The index checkout writes takes 62 bytes an entry before its path, padded to 8, with room
+// kept here for the cache of folder hashes Git may add.
+const GIT_INDEX_ENTRY_BYTES = 128;
+const GIT_INDEX_FIXED_BYTES = 64 * 1024;
 
 async function stageGit(context: StageContext, target: GitSource): Promise<ImportDraft> {
   await requireGitPinning(context);
@@ -303,15 +309,15 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   const noHooks = path.join(context.dir, "no-hooks");
   fs.mkdirSync(noHooks, { recursive: true });
   const port = Number(remoteUrl.port || 443);
-  const tunnel = await openTunnel(`${remoteUrl.hostname}:${port}`, address, port, FETCH_LIMIT_BYTES - context.received - GIT_INDEX_RESERVE_BYTES, () => context.abort(new PackdeckError(SOURCE_LIMIT_MESSAGE)));
+  const tunnel = await openTunnel(`${remoteUrl.hostname}:${port}`, address, port, FETCH_LIMIT_BYTES - context.received - GIT_INDEX_RESERVE_BYTES, () => context.abort(new PackdeckError(SOURCE_LIMIT_MESSAGE)), context.network.connect);
   context.cleanups.push(() => tunnel.close());
   context.signal.addEventListener("abort", () => tunnel.close(), { once: true });
   const hardened = hardenedGit(remoteUrl, address, noHooks);
   const proxy = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.proxy", GIT_CONFIG_VALUE_0: tunnel.url };
-  const git = async (args: string[], cwd?: string, maxBuffer?: number, onStderr?: (text: string) => void) => {
+  const git = async (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv) => {
     // Commands without a checkout run in the draft folder, so Git never reads the configuration
     // of whatever repository Packdeck was started in.
-    try { return await context.git([...hardened, ...args], cwd ?? context.dir, maxBuffer, proxy, onStderr); } catch (error) { throw gitFailure(error); }
+    try { return await context.git([...hardened, ...args], cwd ?? context.dir, maxBuffer, { ...proxy, ...extraEnv }); } catch (error) { throw gitFailure(error); }
   };
   const head = await git(["ls-remote", "--symref", remote, "HEAD"]);
   const defaultBranch = head.match(/ref: refs\/heads\/([^\s]+)\s+HEAD/)?.[1] ?? null;
@@ -381,27 +387,44 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   if (!target.catalog) assertNewPack(context.home, packIdFor(subpath));
   fs.mkdirSync(context.files);
   await git(["init", "--quiet", "--template="], context.files);
-  // Git reports the pack's object count, from the pack's header, once the first object arrives.
-  // Only a line Git itself starts counts: Git puts "remote: " before every line the server sends.
-  // A pack that never gets a count reported stays held until the time limit.
+  // Git reads a pack's header, which holds its object count, as soon as the pack starts to arrive,
+  // and starts index-pack with that count as --pack_header. Git's event trace, whose every value
+  // is JSON-escaped so nothing the source sends can pose as an event, reports that start; the
+  // count is taken from it rather than from anything Git prints once it has worked through an
+  // object. The tunnel holds what the source sends past GIT_COUNT_BYTES until the count is read
+  // and within the limit.
+  const events = path.join(context.dir, "fetch-events.json");
   let objects: number | null = null;
+  let offset = 0;
   let partial = "";
-  const countObjects = (text: string) => {
-    if (objects !== null) return;
-    const lines = (partial + text).split(/[\r\n]/);
+  const readCount = () => {
+    if (objects !== null || !fs.existsSync(events)) return;
+    const added = fs.readFileSync(events).subarray(offset);
+    offset += added.length;
+    const lines = (partial + added.toString("utf8")).split("\n");
     partial = lines.pop()!;
-    // A line too long to be Git's own is dropped whole; reading from its middle could start at a
-    // server's words just after the "remote: " put before them.
-    if (partial.length > 512) partial = "\0";
-    const found = lines.map((line) => /^Receiving objects:\s+\d+% \(\d+\/(\d+)\)/.exec(line)).find(Boolean);
-    if (!found) return;
-    objects = Number(found[1]);
-    if (objects > GIT_MAX_OBJECTS) context.abort(new PackdeckError(`Git is sending ${objects} objects, more than a source within the 10,000-file limit holds`));
-    else tunnel.release();
+    for (const line of lines) {
+      let event: { event?: string; argv?: unknown };
+      try { event = JSON.parse(line); } catch { continue; }
+      if (event.event !== "child_start" || !Array.isArray(event.argv)) continue;
+      const found = event.argv.map((arg) => /^--pack_header=(\d+),(\d+)$/.exec(String(arg))).find(Boolean);
+      if (!found) continue;
+      objects = Number(found[2]);
+      if (objects > GIT_MAX_OBJECTS) context.abort(new PackdeckError(`Git is sending ${objects} objects, more than a source within the 10,000-file limit holds`));
+      else tunnel.release();
+      return;
+    }
   };
   tunnel.holdAfter(GIT_COUNT_BYTES);
-  await git(["fetch", "--progress", "--no-tags", "--no-recurse-submodules", "--depth", "1", remote, wanted], context.files, undefined, countObjects);
-  if (objects === null) throw new PackdeckError("Git did not report how many objects it fetched");
+  const watching = setInterval(readCount, 20);
+  try {
+    await git(["fetch", "--no-tags", "--no-recurse-submodules", "--depth", "1", remote, wanted], context.files, undefined, { GIT_TRACE2_EVENT: events });
+    readCount();
+  } finally {
+    clearInterval(watching);
+    fs.rmSync(events, { force: true });
+  }
+  if (objects === null) throw new PackdeckError("Git fetched no pack");
   // The tunnel bounds what arrives over the network and Git keeps it as one pack; this measures
   // what Git kept, with its index.
   if (folderBytes(path.join(context.files, ".git")) > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
@@ -432,7 +455,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
     assertNewPack(context.home, packIdFor(subpath));
   }
   const packId = packIdFor(subpath);
-  // The tree's file count and sizes are checked before anything is written out of Git's store.
+  // The tree's entry count and sizes are checked before anything is written out of Git's store.
   let tree: string;
   try {
     tree = await git(["ls-tree", "-r", "-t", "-l", "-z", "FETCH_HEAD"], context.files, 16 * 1024 * 1024);
@@ -441,15 +464,29 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
     throw error;
   }
   const links: string[] = [];
+  let treeBytes = 0;
+  let indexBytes = GIT_INDEX_FIXED_BYTES;
   for (const entry of tree.split("\0").filter(Boolean)) {
     const tab = entry.indexOf("\t");
     const [mode, type, , size] = entry.slice(0, tab).split(/ +/);
-    // Folders count toward the 10,000 entries, as an archive's do.
-    if (type === "tree") countFile(context.totals, 0);
-    if (type !== "blob") continue;
+    indexBytes += GIT_INDEX_ENTRY_BYTES + Buffer.byteLength(entry.slice(tab + 1));
+    // Folders and submodule placeholders, which Git lists as commits and checks out as empty
+    // folders, count toward the 10,000 entries, as an archive's folders do.
+    if (type !== "blob") {
+      countFile(context.totals, 0);
+      continue;
+    }
     countFile(context.totals, Number(size));
+    treeBytes += Number(size);
     if (mode === "120000") links.push(entry.slice(tab + 1));
   }
+  // Checkout writes the files and Git's index while the pack is still kept, so all three share
+  // the 100 MB. The attributes file, which outranks any in the source, turns off every conversion
+  // that would write a file larger than its blob: line endings, $Id$ expansion, filters and
+  // re-encoding.
+  if (folderBytes(path.join(context.files, ".git")) + treeBytes + indexBytes > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+  fs.mkdirSync(path.join(context.files, ".git", "info"), { recursive: true });
+  fs.writeFileSync(path.join(context.files, ".git", "info", "attributes"), "* -text -eol -ident -filter -working-tree-encoding\n");
   await git(["checkout", "--detach", "FETCH_HEAD"], context.files);
   removeTree(path.join(context.files, ".git"), true);
   const label = target.sha && !target.ref ? null : ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
@@ -642,7 +679,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
     // folder, and nothing may prompt.
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GCM_INTERACTIVE: "never", GIT_LFS_SKIP_SMUDGE: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_PROTOCOL_FROM_USER: "0", GIT_CEILING_DIRECTORIES: path.dirname(dir), LC_ALL: "C" };
     const execOptions = { encoding: "utf8" as const, env, timeout: FETCH_TIMEOUT_MS, maxBuffer: 1024 * 1024, windowsHide: true, detached: process.platform !== "win32" };
-    const git = (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv, onStderr?: (text: string) => void) => new Promise<string>((resolve, reject) => {
+    const git = (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv) => new Promise<string>((resolve, reject) => {
       if (controller.signal.aborted) return reject(stopReason(controller.signal));
       const child = execFile("git", args, { ...execOptions, env: { ...env, ...extraEnv }, cwd, maxBuffer: maxBuffer ?? execOptions.maxBuffer }, (error, stdout, stderr) => {
         controller.signal.removeEventListener("abort", stop);
@@ -662,7 +699,6 @@ export async function stageImport(home: string, source: string, started?: (id: s
         }
       };
       controller.signal.addEventListener("abort", stop, { once: true });
-      if (onStderr) child.stderr?.on("data", (chunk: Buffer | string) => onStderr(String(chunk)));
       child.stdin?.end();
     });
     const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile: path.join(dir, "cancel") }, received: 0, git, cleanups };

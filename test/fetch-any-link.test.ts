@@ -12,10 +12,11 @@ import test from "node:test";
 import zlib from "node:zlib";
 import { engineFromEnv } from "../src/engine.ts";
 import { cancelImport, hardenedGit, stageImport } from "../src/import-draft.ts";
+import { describePack } from "../src/store.ts";
 import { parseLink } from "../src/link-source.ts";
 import { fetchPublic, openTunnel, type NetworkOptions, type ResolvedAddress, type TransportResponse } from "../src/net-guard.ts";
 import net from "node:net";
-import { answer, fixture, fixtureGitEnv, githubAddress, localGithubFixture, refList, runGit, stageLocalGithub } from "./local-git.ts";
+import { answer, fixture, fixtureGitEnv, githubAddress, gitTrace, localGithubFixture, refList, runGit, stageLocalGithub } from "./local-git.ts";
 
 function workspace() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-link-"));
@@ -453,11 +454,12 @@ test("Git runs no hooks, LFS filters, credential helpers or submodules that the 
   assert.deepEqual(fs.readdirSync(markers), []);
   // Every program Git started is Git itself: its HTTP transport and its own helpers. A hook,
   // filter or credential helper would appear here under its own command.
-  const started = fs.readFileSync(path.join(dir, "git-trace.json"), "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((event) => event.event === "child_start");
+  const { started } = gitTrace(dir);
   assert.ok(started.length > 0);
   for (const child of started) {
-    assert.match(child.argv[0], /^git(-remote-http)?$/, JSON.stringify(child.argv));
-    assert.equal(child.argv.some((arg: string) => /^(submodule|clone|credential|lfs)$/.test(arg)), false, JSON.stringify(child.argv));
+    const words = child.split(" ");
+    assert.match(words[0], /^git(-remote-https)?$/, child);
+    assert.equal(words.some((word) => /^(submodule|clone|credential|lfs)$/.test(word)), false, child);
   }
   const files = path.join(env.PACKDECK_HOME, "drafts", draft.id, "files");
   // The link check only proves something where Git can write links: a control clone with links
@@ -576,7 +578,7 @@ test("refuses a Git source over the size limit before checking anything out", as
   // Zeros compress to almost nothing, so only the tree's listed sizes show the 101 MB file.
   const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), Buffer.alloc(101 * 1024 * 1024)));
   await assert.rejects(stageLocalGithub(env, repo), /10,000-file or 100 MB limit/);
-  const commands = fs.readFileSync(path.join(dir, "git-trace.json"), "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((event) => event.event === "cmd_name").map((event) => event.name);
+  const { commands } = gitTrace(dir);
   assert.ok(commands.includes("fetch"));
   assert.equal(commands.includes("checkout"), false);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
@@ -706,45 +708,41 @@ test("a cancel marker written while archive files are written without a pause st
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });
 
-test("finding plugin manifests reads each one once and stops at the time limit between folder levels", async (t) => {
-  const { dir, env } = workspace();
+test("finding the skills' plugin and author reads each manifest once and stops between folder levels", (t) => {
+  const { dir } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const manifest = (name: string, author?: string) => Buffer.from(JSON.stringify(author ? { name, author: { name: author } } : { name }));
-  const bytes = tarGz([
-    { name: "plugin.json", data: manifest("outer", "Outer Author") },
-    { name: "skills/.claude-plugin/plugin.json", data: manifest("inner") },
-    { name: "skills/tdd/SKILL.md", data: tddSkill },
-    { name: "skills/grill-with-docs/SKILL.md", data: grillSkill },
-  ]);
-  const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
+  const write = (relative: string, data: string | Buffer) => {
+    fs.mkdirSync(path.dirname(path.join(dir, relative)), { recursive: true });
+    fs.writeFileSync(path.join(dir, relative), data);
+  };
+  write("plugin.json", JSON.stringify({ name: "outer", author: { name: "Outer Author" } }));
+  write("skills/.claude-plugin/plugin.json", JSON.stringify({ name: "inner" }));
+  write("skills/tdd/SKILL.md", tddSkill);
+  write("skills/grill-with-docs/SKILL.md", grillSkill);
+  const inner = path.join(dir, "skills", ".claude-plugin", "plugin.json");
+  const outer = path.join(dir, "plugin.json");
   const read = fs.readFileSync;
   const reads: string[] = [];
-  let onRead = (_file: string) => {};
   t.mock.method(fs, "readFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-    if (String(file).endsWith("plugin.json")) {
-      reads.push(path.relative(env.PACKDECK_HOME, String(file)));
-      onRead(String(file));
-    }
+    if (String(file).endsWith("plugin.json")) reads.push(String(file));
     return (read as (...args: unknown[]) => unknown)(file, ...rest);
   });
-  // Both skills sit under the same two manifests. Each is read once when the source is hashed,
-  // once to find both skills' plugin and author, and once when the draft lists its manifests.
-  const draft = await stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", undefined, { network });
-  assert.ok("choices" in draft);
-  assert.equal(reads.filter((file) => file.endsWith(`skills${path.sep}.claude-plugin${path.sep}plugin.json`)).length, 3, reads.join(" "));
-  assert.equal(reads.filter((file) => file.endsWith(`files${path.sep}plugin.json`)).length, 3, reads.join(" "));
-  // The time limit passes while the inner manifest is read to find the skills' plugin, after the
-  // source was hashed; the outer one, a level further up, is not read again.
+  // Both skills sit under the same two manifests: the inner one names the plugin and the outer
+  // one, a level further up, gives the author.
+  const pack = describePack(dir, "skills", "https://example.com/skills.tar.gz", "Fallback", null, null, null, [], null);
+  assert.equal(pack.author, "Outer Author");
+  assert.deepEqual(pack.installedPluginNames, ["inner"]);
+  assert.equal(pack.skills.length, 2);
+  assert.deepEqual(reads.sort(), [outer, inner].sort());
+  // The time limit, which the check stands for, passes once the inner manifest is read; the
+  // check at the next level up stops the walk before the outer one is read.
   reads.length = 0;
-  const now = Date.now;
-  let inner = 0;
-  onRead = (file) => { if (file.endsWith(`.claude-plugin${path.sep}plugin.json`) && ++inner === 2) t.mock.method(Date, "now", () => now() + 3 * 60 * 1000); };
-  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", undefined, { network }), /took too long/);
-  assert.equal(inner, 2);
-  assert.equal(reads.filter((file) => file.endsWith(`files${path.sep}plugin.json`)).length, 1, reads.join(" "));
+  const check = () => { if (reads.includes(inner)) throw new Error("over the time limit"); };
+  assert.throws(() => describePack(dir, "skills", "https://example.com/skills.tar.gz", "Fallback", null, null, null, [], null, check), /over the time limit/);
+  assert.deepEqual(reads, [inner]);
 });
 
-test("Git's report of a pack with more objects than a source within the limits holds stops the stage before Git's tree is read", async (t) => {
+test("the object count in a Git pack's header, over what a source within the limits holds, stops the stage before Git's tree is read", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   // 10,010 files with different contents are as many objects, beyond the 10,003 that 10,000
@@ -753,8 +751,11 @@ test("Git's report of a pack with more objects than a source within the limits h
     fs.mkdirSync(path.join(folder, "many"));
     for (let index = 0; index < 10010; index++) fs.writeFileSync(path.join(folder, "many", `${index}.md`), String(index));
   });
-  await assert.rejects(stageLocalGithub(env, repo), /Git is sending \d+ objects, more than a source within the 10,000-file limit holds/);
-  const commands = fs.readFileSync(path.join(dir, "git-trace.json"), "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((event) => event.event === "cmd_name").map((event) => event.name);
+  // The fixture's own count of what a depth-1 fetch of its commit sends.
+  const objects = runGit(repo, ["rev-list", "--objects", "HEAD"]).split("\n").length;
+  assert.ok(objects > 10010, String(objects));
+  await assert.rejects(stageLocalGithub(env, repo), new RegExp(`Git is sending ${objects} objects, more than a source within the 10,000-file limit holds`));
+  const { commands } = gitTrace(dir);
   assert.ok(commands.includes("fetch"));
   assert.equal(commands.includes("ls-tree"), false);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
@@ -768,7 +769,7 @@ test("Git keeps a fetched pack as received instead of unpacking it into loose ob
   const repo = localGithubFixture(dir);
   const draft = await stageLocalGithub(env, repo);
   assert.ok("choices" in draft);
-  const commands = fs.readFileSync(path.join(dir, "git-trace.json"), "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((event) => event.event === "cmd_name").map((event) => event.name);
+  const { commands } = gitTrace(dir);
   assert.ok(commands.includes("index-pack"), commands.join(" "));
   assert.equal(commands.includes("unpack-objects"), false);
 });
@@ -779,10 +780,61 @@ test("a Git download over the size limit is refused before Git's tree is read", 
   // Random bytes do not compress, so Git's own store passes 100 MB during the fetch.
   const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), randomBytes(101 * 1024 * 1024)));
   await assert.rejects(stageLocalGithub(env, repo), /10,000-file or 100 MB limit/);
-  const commands = fs.readFileSync(path.join(dir, "git-trace.json"), "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((event) => event.event === "cmd_name").map((event) => event.name);
+  const { commands } = gitTrace(dir);
   assert.ok(commands.includes("fetch"));
   assert.equal(commands.includes("ls-tree"), false);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+});
+
+test("a Git source whose pack and files would pass 100 MB together is refused before checkout", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // 55 MB of random bytes stay 55 MB in Git's pack and again as the checked-out file, so each
+  // alone is within 100 MB and the two together are not.
+  const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), randomBytes(55 * 1024 * 1024)));
+  await assert.rejects(stageLocalGithub(env, repo), /10,000-file or 100 MB limit/);
+  const { commands } = gitTrace(dir);
+  assert.ok(commands.includes("ls-tree"), commands.join(" "));
+  assert.equal(commands.includes("checkout"), false);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+});
+
+test("Git writes each file exactly as stored, whatever line-ending or keyword conversion the source's attributes ask for", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Checked out as asked, every line would gain a carriage return and $Id$ would grow by the
+  // file's 40-character hash, so the files written would be larger than the sizes checked.
+  const notes = "$Id$\none\ntwo\n";
+  const repo = localGithubFixture(dir, (folder) => {
+    fs.writeFileSync(path.join(folder, ".gitattributes"), "* text eol=crlf ident\n");
+    fs.writeFileSync(path.join(folder, "skills", "tdd", "notes.md"), notes);
+  });
+  const draft = await stageLocalGithub(env, repo);
+  assert.ok("choices" in draft);
+  assert.equal(fs.readFileSync(path.join(env.PACKDECK_HOME, "drafts", draft.id, "files", "skills", "tdd", "notes.md"), "utf8"), notes);
+});
+
+test("submodule placeholders in a Git source count toward the 10,000 entries with its files and folders", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir);
+  // A placeholder Git lists as a commit and never fetches, then files sharing one blob until the
+  // tree holds 10,001 entries.
+  runGit(repo, ["update-index", "--add", "--cacheinfo", `160000,${runGit(repo, ["rev-parse", "HEAD"])},vendor`]);
+  const blob = runGit(repo, ["hash-object", "-w", "--stdin"], "same\n");
+  const entries = () => runGit(repo, ["ls-tree", "-r", "-t", "HEAD"]).split("\n").length;
+  runGit(repo, ["commit", "--quiet", "-m", "Vendor"]);
+  const missing = 10001 - entries() - 1;
+  runGit(repo, ["update-index", "--index-info"], Array.from({ length: missing }, (_, index) => `100644 ${blob}\tmany/${index}.md\n`).join(""));
+  runGit(repo, ["commit", "--quiet", "-m", "Many"]);
+  assert.equal(entries(), 10001);
+  await assert.rejects(stageLocalGithub(env, repo), /10,000-file or 100 MB limit/);
+  // One file fewer is exactly the limit, placeholder included.
+  runGit(repo, ["rm", "--quiet", "--cached", "many/0.md"]);
+  runGit(repo, ["commit", "--quiet", "-m", "One fewer"]);
+  assert.equal(entries(), 10000);
+  const draft = await stageLocalGithub(env, repo);
+  assert.ok("choices" in draft);
 });
 
 test("Git's tunnel reaches only the named site at the checked address and closes past the byte limit", async (t) => {
@@ -829,9 +881,15 @@ test("Git's tunnel reaches only the named site at the checked address and closes
 });
 
 test("Git's tunnel holds what the source sends past the counting allowance until released", async (t) => {
+  // Each wait fails with its phase named instead of hanging the run.
+  const within = <T>(promise: Promise<T>, what: string) => Promise.race([promise, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), 5000))]);
   // A stand-in for the Git host on this computer: 3,000 bytes, then it closes, as a source whose
-  // whole pack is sent before Git reports the pack's object count.
-  const host = net.createServer((socket) => socket.end(Buffer.alloc(3000, 7)));
+  // whole pack is sent before the pack's object count is read.
+  let hostClosed!: Promise<unknown>;
+  const host = net.createServer((socket) => {
+    hostClosed = new Promise((resolve) => socket.on("close", resolve));
+    socket.end(Buffer.alloc(3000, 7));
+  });
   await new Promise<void>((resolve) => host.listen(0, "127.0.0.1", resolve));
   t.after(() => host.close());
   const tunnel = await openTunnel("github.com:443", { address: "127.0.0.1", family: 4 }, (host.address() as net.AddressInfo).port, 5000, () => {});
@@ -839,6 +897,7 @@ test("Git's tunnel holds what the source sends past the counting allowance until
   tunnel.holdAfter(1000);
   const url = new URL(tunnel.url);
   const client = net.connect(Number(url.port), url.hostname);
+  const connected = new Promise((resolve) => host.once("connection", resolve));
   client.write(`CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\nProxy-Authorization: Basic ${Buffer.from(`${url.username}:${url.password}`).toString("base64")}\r\n\r\n`);
   const chunks: Buffer[] = [];
   client.on("data", (chunk) => chunks.push(chunk));
@@ -848,11 +907,14 @@ test("Git's tunnel holds what the source sends past the counting allowance until
     const split = answer.indexOf("\r\n\r\n");
     return split < 0 ? 0 : answer.length - split - 4;
   };
-  while (tunnel.received < 3000) await new Promise((resolve) => setImmediate(resolve));
+  await within(connected, "the tunnel to reach the host");
+  await within(hostClosed, "the host to send everything and close");
+  // The read that crosses the allowance is the one held, however the 3,000 bytes were split.
+  await within((async () => { while (tunnel.received <= 1000) await new Promise((resolve) => setTimeout(resolve, 5)); })(), "the tunnel to read past the allowance");
   // Fifty turns of the event loop give anything the tunnel wrote time to reach the client.
   for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setTimeout(resolve, 1));
   assert.ok(body() <= 1000, `${body()} bytes passed before release`);
   tunnel.release();
-  await closed;
+  await within(closed, "the client to receive everything after release");
   assert.equal(body(), 3000);
 });

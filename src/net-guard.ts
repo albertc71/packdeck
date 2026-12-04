@@ -23,6 +23,9 @@ export type Transport = (url: URL, address: ResolvedAddress, signal: AbortSignal
 export interface NetworkOptions {
   lookup?: (host: string) => Promise<ResolvedAddress[]>;
   transport?: Transport;
+  // Opens the Git tunnel's connection to the checked address; like transport, it must connect to
+  // exactly that address.
+  connect?: (address: ResolvedAddress, port: number) => net.Socket;
 }
 
 export const FETCH_LIMIT_BYTES = 100 * 1024 * 1024;
@@ -171,7 +174,7 @@ export interface Tunnel {
 // writing past the limit while nothing is watching. Other programs on this computer can reach
 // the port too, so a tunnel opens only for a request carrying the random password in url, which
 // is handed to Git alone.
-export function openTunnel(authority: string, address: ResolvedAddress, port: number, maxBytes: number, overLimit: () => void): Promise<Tunnel> {
+export function openTunnel(authority: string, address: ResolvedAddress, port: number, maxBytes: number, overLimit: () => void, connect = (to: ResolvedAddress, toPort: number) => net.connect({ host: to.address, port: toPort, family: to.family })): Promise<Tunnel> {
   let received = 0;
   let holdAt: number | null = null;
   const held: (() => void)[] = [];
@@ -210,7 +213,7 @@ export function openTunnel(authority: string, address: ResolvedAddress, port: nu
         return;
       }
       client.pause();
-      const upstream = net.connect({ host: address.address, port, family: address.family });
+      const upstream = connect(address, port);
       track(upstream);
       // What the source sent before it closed still reaches Git once a hold on it is released.
       let waiting = false;
