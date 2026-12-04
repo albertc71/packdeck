@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { libraryRoot, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { insideRoot, libraryRoot, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { assertUniqueNames, INSTALLED_AUTHOR, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
@@ -26,25 +26,31 @@ type Roots = Homes["skillRoots"];
 
 // The folder a pack's skills must stay inside, reached through no link: the configured harness skill root for
 // skills already on this computer, and the library for every other pack. A pack counts as already on this
-// computer by how it was registered, never by its name or where its skills sit: a folder import can name a saved
+// computer by how it was registered, never by its name or where its skills sit alone: a folder import can name a saved
 // pack installed:something, and a configured root can be that pack's own files folder. scanInstalled marks what it
-// registers; a record it saved before the mark existed is known by the fields it always writes (the author
-// "already on this computer", no commit, no branch). A copied pack carrying those same fields is held to the agent
-// skills folder too, where its library files lie outside and block, so a doubtful record fails closed.
+// registers. A record it saved before the mark existed carries the fields it always writes (the author
+// "already on this computer", no commit, no branch), but a copied pack can carry them too, since its author comes
+// from plugin metadata. A copy keeps its skills in its own files folder and records a source elsewhere, while a
+// scan records the folder it registered as the source; a labelled record that is not plainly a copy is held to the
+// agent skills folder, so a doubtful record fails closed.
 // An installed pack whose root is no longer configured, or is configured blank (an empty environment override),
 // gets a blank boundary, which holds nothing: the library would still admit a skill registered under it, and a
 // blank path would resolve to the working folder.
 function boundaryFor(home: string, roots: Roots, packs: PackRecord[]): (packId: string) => string {
   return (packId) => {
     const pack = packs.find((item) => item.id === packId);
-    const scanned = pack?.origin === "installed" || (packId.startsWith("installed:") && pack?.author === INSTALLED_AUTHOR && pack.commit === null && pack.branch === null);
+    const legacy = pack !== undefined && packId.startsWith("installed:") && pack.author === INSTALLED_AUTHOR && pack.commit === null && pack.branch === null;
+    const files = packFilesRoot(home, packId);
+    const copied = legacy && !insideRoot(pack.source, [files]) && pack.skills.every((skill) => insideRoot(skill.directory, [files]));
+    const scanned = pack?.origin === "installed" || (legacy && !copied);
     if (!scanned) return libraryRoot(home);
     return roots.find((root) => `installed:${root.id}` === packId && root.path.trim())?.path ?? "";
   };
 }
 
 // Mix findings belong to library skills. Each choice covers the skills profileSkills would switch on for it,
-// and every scan shares one collector, so the whole mix has one warning budget.
+// and every scan shares one collector, so the whole mix has one warning budget. A folder registered by two packs is
+// scanned once for each, since each pack's own boundary decides what it may read there.
 function runChecks(home: string, roots: Roots, draft: MixDraft): CheckReport {
   const packs = loadPacks(home);
   const within = boundaryFor(home, roots, packs);
@@ -54,12 +60,12 @@ function runChecks(home: string, roots: Roots, draft: MixDraft): CheckReport {
   const unusable: Finding[] = [];
   const keyOf = (skill: SkillRecord) => {
     const directory = path.resolve(skill.directory);
-    const known = keys.get(directory);
+    const known = keys.get(`${skill.packId}\0${directory}`);
     if (known) return known.key;
     const taken = new Set([...keys.values()].map((item) => item.key));
     let key = `${skill.packId}:${skill.name}`;
     for (let copy = 2; taken.has(key); copy++) key = `${skill.packId}:${skill.name}#${copy}`;
-    keys.set(directory, { key, name: skill.name });
+    keys.set(`${skill.packId}\0${directory}`, { key, name: skill.name });
     const filesRoot = packFilesRoot(home, skill.packId);
     const folderName = directory === path.resolve(filesRoot) ? null : path.basename(directory);
     scanTree(skill.directory, [{ key, folder: "", folderName }], { out, prefix: `${key}/`, within: within(skill.packId) });

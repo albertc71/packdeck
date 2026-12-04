@@ -471,6 +471,9 @@ test("a saved pack whose name starts with installed: is held to the library, not
   const engine = engineFromEnv(env);
   const source = path.join(dir, "notes-kit");
   write(source, "skills/notes/SKILL.md", skill("notes", "Takes notes."));
+  // Plugin metadata can give a copied pack the same author a scan writes, so with no commit or branch it carries
+  // every label an older scan record has.
+  write(source, "plugin.json", JSON.stringify({ name: "notes-kit", author: { name: "already on this computer" } }));
   engine.add(source);
   // A folder import on Linux or macOS names the pack after its folder, so a folder called installed:agents gives the
   // pack that id, saved in the library like any other; Windows refuses the colon, so the saved pack is renamed here.
@@ -480,11 +483,15 @@ test("a saved pack whose name starts with installed: is held to the library, not
   const record = JSON.parse(fs.readFileSync(path.join(renamed, "pack.json"), "utf8"));
   const pack = { ...record, id: "installed:agents", skills: record.skills.map((item: { directory: string }) => ({ ...item, packId: "installed:agents", directory: path.join(renamed, path.relative(saved, item.directory)) })) };
   fs.writeFileSync(path.join(renamed, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
+  assert.deepEqual([pack.author, pack.commit, pack.branch, pack.origin], ["already on this computer", null, null, undefined]);
   engine.createProfile("Saved");
   engine.addToProfile("Saved", "installed:agents");
   const mix = engine.stageMix("Saved mix", ["Saved"]);
   assert.deepEqual(mix.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
   assert.equal(engine.validateDraft(mix.id, { selection: mix.choices.map((choice) => choice.code) }).checks!.blocked, false);
+  // The copy keeps its skills in the library, so a blank agent skills folder does not touch it.
+  const blank = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank root mix", ["Saved"]);
+  assert.deepEqual(blank.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
 });
 
 test("Save blockers follow the files confirm keeps: the license always counts and a manifest-only source ignores files it leaves behind", async (t) => {
@@ -866,10 +873,7 @@ test("a mix holds skills already on this computer to their agent skills folder: 
 
   // A record scan saved before it marked its packs is still held to the agent skills folder: it mixes with the
   // folder set, and reads nothing there once the folder is blank.
-  const recordFile = path.join(packDir(env.PACKDECK_HOME!, "installed:agents"), "pack.json");
-  const { origin, ...unmarked } = JSON.parse(fs.readFileSync(recordFile, "utf8"));
-  assert.equal(origin, "installed");
-  fs.writeFileSync(recordFile, JSON.stringify(unmarked, null, 2) + "\n");
+  unmark(env.PACKDECK_HOME!);
   const legacy = engine.stageMix("Legacy mix", ["Here"]);
   assert.deepEqual(legacy.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
   reads.length = 0;
@@ -877,35 +881,86 @@ test("a mix holds skills already on this computer to their agent skills folder: 
   assert.ok(blankLegacy.checks!.findings.some((finding) => finding.blocking), "a skill under a blank root blocks Save");
   assert.deepEqual(reads.filter((file) => file.startsWith(agents + path.sep)), []);
 
-  // A skill folder registered under the library folder is still not readable once its root is blank.
-  const inside = path.join(env.PACKDECK_HOME!, "library", "inside-agents");
+  // Each later root gets a library of its own, so its scan cannot replace the record the steps above read.
+  // A skill folder registered under the library folder is still not readable once its root is blank, with or
+  // without the scan's mark.
+  const insideHome = path.join(dir, "inside-library");
+  const inside = path.join(insideHome, "library", "inside-agents");
   write(inside, "notes/SKILL.md", skill("notes", "Takes notes."));
   write(inside, "team/notes/SKILL.md", skill("notes", "Takes notes."));
-  const insideEngine = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: inside });
+  const insideEngine = engineFromEnv({ ...env, PACKDECK_HOME: insideHome, PACKDECK_AGENTS_SKILLS: inside });
   insideEngine.scan();
   insideEngine.createProfile("Inside");
   insideEngine.addToProfile("Inside", "installed:agents", "notes");
-  reads.length = 0;
-  const blankInside = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank inside mix", ["Inside"]);
-  assert.ok(blankInside.checks!.findings.some((finding) => finding.blocking), "a skill under a blank root blocks Save");
-  assert.deepEqual(reads.filter((file) => file.startsWith(inside + path.sep)), []);
+  for (const step of ["marked", "unmarked"]) {
+    if (step === "unmarked") unmark(insideHome);
+    reads.length = 0;
+    const blankInside = engineFromEnv({ ...env, PACKDECK_HOME: insideHome, PACKDECK_AGENTS_SKILLS: "" }).stageMix(`Blank inside ${step} mix`, ["Inside"]);
+    assert.ok(blankInside.checks!.findings.some((finding) => finding.blocking), `a ${step} skill under a blank root blocks Save`);
+    assert.deepEqual(reads.filter((file) => file.startsWith(inside + path.sep)), []);
+  }
 
   // Registration decides the boundary even when the agent skills folder is the installed record's own files
-  // folder, where a saved pack would keep its skills: a blank root still reads nothing there.
-  const ownFiles = packFilesRoot(env.PACKDECK_HOME!, "installed:agents");
+  // folder, where a saved pack would keep its skills: a blank root still reads nothing there. Without the mark the
+  // record names that folder as its source, which no copy does, so it is still held to the agent skills folder.
+  const ownHome = path.join(dir, "own-library");
+  const ownFiles = packFilesRoot(ownHome, "installed:agents");
   write(ownFiles, "notes/SKILL.md", skill("notes", "Takes notes."));
   write(ownFiles, "team/notes/SKILL.md", skill("notes", "Takes notes."));
-  const ownEngine = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: ownFiles });
+  const ownEnv = { ...env, PACKDECK_HOME: ownHome, PACKDECK_AGENTS_SKILLS: ownFiles };
+  const ownEngine = engineFromEnv(ownEnv);
   ownEngine.scan();
   ownEngine.createProfile("Own");
   ownEngine.addToProfile("Own", "installed:agents", "notes");
-  reads.length = 0;
-  const blankOwn = engineFromEnv({ ...env, PACKDECK_AGENTS_SKILLS: "" }).stageMix("Blank own mix", ["Own"]);
-  assert.ok(blankOwn.checks!.findings.some((finding) => finding.blocking), "a skill under a blank root blocks Save");
-  assert.deepEqual(reads.filter((file) => file.startsWith(ownFiles + path.sep)), []);
-  // With that folder configured the same skills mix as before.
-  const ownMix = ownEngine.stageMix("Own mix", ["Own"]);
-  assert.deepEqual(ownMix.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
+  for (const step of ["marked", "unmarked"]) {
+    if (step === "unmarked") unmark(ownHome);
+    reads.length = 0;
+    const blankOwn = engineFromEnv({ ...ownEnv, PACKDECK_AGENTS_SKILLS: "" }).stageMix(`Blank own ${step} mix`, ["Own"]);
+    assert.ok(blankOwn.checks!.findings.some((finding) => finding.blocking), `a ${step} skill under a blank root blocks Save`);
+    assert.deepEqual(reads.filter((file) => file.startsWith(ownFiles + path.sep)), []);
+    // With that folder configured the same skills mix as before.
+    const ownMix = ownEngine.stageMix(`Own ${step} mix`, ["Own"]);
+    assert.deepEqual(ownMix.checks!.findings.filter((finding) => finding.severity === "blocker"), []);
+  }
+});
+
+// Removes the mark scanInstalled writes, leaving the record as a scan by an earlier version saved it.
+function unmark(home: string) {
+  const recordFile = path.join(packDir(home, "installed:agents"), "pack.json");
+  const { origin, ...unmarked } = JSON.parse(fs.readFileSync(recordFile, "utf8"));
+  assert.equal(origin, "installed");
+  fs.writeFileSync(recordFile, JSON.stringify(unmarked, null, 2) + "\n");
+}
+
+test("a folder registered both as a saved pack and as skills already on this computer is judged once for each registration", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const home = env.PACKDECK_HOME!;
+  const engine = engineFromEnv(env);
+  const source = path.join(dir, "notes-kit");
+  write(source, "skills/notes/SKILL.md", skill("notes", "Takes notes."));
+  engine.add(source);
+  // The agent skills folder is the saved pack's own skills folder, so scan registers the same notes folder again.
+  const shared = path.join(packFilesRoot(home, "notes-kit"), "skills");
+  const sharedEnv = { ...env, PACKDECK_AGENTS_SKILLS: shared };
+  const sharedEngine = engineFromEnv(sharedEnv);
+  sharedEngine.scan();
+  sharedEngine.createProfile("Saved");
+  sharedEngine.addToProfile("Saved", "notes-kit");
+  sharedEngine.createProfile("Here");
+  sharedEngine.addToProfile("Here", "installed:agents", "notes");
+  const blankEngine = engineFromEnv({ ...sharedEnv, PACKDECK_AGENTS_SKILLS: "" });
+  for (const order of [["Saved", "Here"], ["Here", "Saved"]]) {
+    const mix = blankEngine.stageMix(`Blank ${order.join(" ")} mix`, order);
+    const code = (packId: string) => mix.choices.find((choice) => choice.member.packId === packId)!.code;
+    // Only the installed registration sits under the blank folder, so only its choice blocks Save.
+    assert.equal(blankEngine.validateDraft(mix.id, { selection: [code("notes-kit")] }).checks!.blocked, false, `saved choice after ${order.join(", ")}`);
+    assert.equal(blankEngine.validateDraft(mix.id, { selection: [code("installed:agents")] }).checks!.blocked, true, `installed choice after ${order.join(", ")}`);
+  }
+  // With the folder set, both registrations of the same folder are clear.
+  const setMix = sharedEngine.stageMix("Set mix", ["Here", "Saved"]);
+  const installed = setMix.choices.find((choice) => choice.member.packId === "installed:agents")!.code;
+  assert.equal(sharedEngine.validateDraft(setMix.id, { selection: [installed] }).checks!.blocked, false);
 });
 
 test("a mix reports a name clash between chosen skills before validate refuses it, and saves once one is left out", async (t) => {
