@@ -387,12 +387,21 @@ test("plugin parts come from the scanned files only: each server once, runners b
   const source = path.join(dir, "servers-plugin");
   const many = Object.fromEntries(Array.from({ length: 25 }, (_, index) => [`fetch-${index + 1}`, { command: "npx", args: ["-y", `server-${index + 1}`] }]));
   // shared.json is named both as hooks and as tool servers, and reuses the names plain and wrapped for runners.
-  write(source, ".claude-plugin/plugin.json", JSON.stringify({ name: "servers-plugin", description: "Servers.", version: "1.0.0", mcpServers: ["./.mcp.json", "./shared.json"], hooks: ["./shared.json", "./deep-hooks.json"], commands: [] }));
+  write(source, ".claude-plugin/plugin.json", JSON.stringify({ name: "servers-plugin", description: "Servers.", version: "1.0.0", mcpServers: ["./.mcp.json", "./shared.json"], hooks: ["./shared.json", "./deep-hooks.json", "./deeper-hooks.json"], commands: [] }));
   // A branch deeper than the hook walk's depth limit comes first; the hook after it is still listed.
   let deep: unknown = { type: "command", command: "node too-deep.js" };
   for (let level = 0; level < 20; level++) deep = { level: deep };
   const deepHooks = JSON.stringify({ hooks: { Deep: deep, PreToolUse: [{ hooks: [{ type: "command", command: "node after-deep.js" }] }] } }, null, 2);
   write(source, "deep-hooks.json", deepHooks);
+  // Nesting far deeper than a call stack, then a shallow hook whose line must still be found.
+  const nesting = 100_000;
+  write(source, "deeper-hooks.json", `{
+  "hooks": {
+    "Deep": ${"[".repeat(nesting)}${"]".repeat(nesting)},
+    "PreToolUse": [{ "hooks": [{ "type": "command", "command": "node after-deeper.js" }] }]
+  }
+}
+`);
   write(source, "shared.json", JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "node notify.js" }] }] }, mcpServers: { plain: { command: "npx", args: ["shared-server"] }, wrapped: { command: "uvx", args: ["shared-wrapped"] } } }, null, 2));
   write(source, "skills/helper/SKILL.md", skill("helper", "Helps."));
   const mcpText = JSON.stringify({ mcpServers: {
@@ -411,6 +420,8 @@ test("plugin parts come from the scanned files only: each server once, runners b
     "split-short": { command: "env", args: ["-Snpx -y short-server"] },
     "chdir-attached": { command: "env", args: ["-Ctools", "node", "server.js"] },
     "pwsh-command": { command: "pwsh", args: ["-Command", "npx -y pwsh-server"] },
+    // Read raw, cmd would run npx after the &; read with the spaced word quoted, it is one argument to node.
+    "cmd-ambiguous": { command: "cmd", args: ["/c", "node", "notes a&npx"] },
     ...many,
   } }, null, 2);
   write(source, ".mcp.json", mcpText);
@@ -426,12 +437,14 @@ test("plugin parts come from the scanned files only: each server once, runners b
   assert.equal(servers.some((finding) => finding.server === "hidden"), false);
   assert.equal(server(".mcp.json", "plain")[0].blocksSwitchOn, undefined);
   assert.equal(server(".mcp.json", "scripted")[0].unverified, true);
-  assert.deepEqual(blocked.filter((item) => item.file === ".mcp.json").map((item) => item.server).sort(), [...Object.keys(many), "prefixed", "pwsh-command", "scripted", "split-attached", "split-short", "subshell", "unknown-option", "with-env", "wrapped"].sort());
+  assert.deepEqual(blocked.filter((item) => item.file === ".mcp.json").map((item) => item.server).sort(), [...Object.keys(many), "cmd-ambiguous", "prefixed", "pwsh-command", "scripted", "split-attached", "split-short", "subshell", "unknown-option", "with-env", "wrapped"].sort());
   for (const name of ["split-attached", "split-short", "pwsh-command"]) assert.match(server(".mcp.json", name)[0].message, /package runner npx,/, name);
   assert.equal(server(".mcp.json", "chdir-attached")[0].blocksSwitchOn, undefined);
+  assert.equal(server(".mcp.json", "cmd-ambiguous")[0].unverified, true);
+  assert.doesNotMatch(server(".mcp.json", "cmd-ambiguous")[0].message, /starts through the package runner/);
   assert.deepEqual(blocked.filter((item) => item.file !== ".mcp.json"), [{ file: "shared.json", kind: "mcpServers", server: "plain" }, { file: "shared.json", kind: "mcpServers", server: "wrapped" }]);
   const lineOf = (text: string, needle: string) => text.split("\n").findIndex((line) => line.includes(needle)) + 1;
-  assert.deepEqual(draft.checks!.findings.filter((finding) => finding.rule === "hook").map((finding) => [finding.file, finding.line, finding.command]), [["shared.json", 8, "node notify.js"], ["deep-hooks.json", lineOf(deepHooks, "after-deep.js"), "node after-deep.js"]]);
+  assert.deepEqual(draft.checks!.findings.filter((finding) => finding.rule === "hook").map((finding) => [finding.file, finding.line, finding.command]), [["shared.json", 8, "node notify.js"], ["deep-hooks.json", lineOf(deepHooks, "after-deep.js"), "node after-deep.js"], ["deeper-hooks.json", 4, "node after-deeper.js"]]);
   assert.equal(server(".mcp.json", "plain")[0].line, 4);
   // "npx" first appears as an argument of plain; each server's line is its own command field.
   assert.equal(server(".mcp.json", "fetch-1")[0].line, lineOf(mcpText, '"fetch-1"') + 1);
@@ -511,8 +524,14 @@ test("a mix never reads through a linked skill folder or a linked parent folder,
   assert.equal(engine.validateDraft(late.id, { selection: late.choices.map((choice) => choice.code) }).checks!.blocked, false);
 
   const home = env.PACKDECK_HOME!;
-  const oversize = skill("big", "Big.", "a".repeat(300 * 1024));
-  for (const copy of ["skills", "extra"]) fs.writeFileSync(path.join(packDir(home, "big-pack"), "files", copy, "big", "SKILL.md"), oversize);
+  // Past the scanner's 5 MB file limit too, so the fingerprint and scan never open them and any read of them
+  // would come from the duplicate comparison alone.
+  const oversize = skill("big", "Big.", "a".repeat(5 * 1024 * 1024));
+  const bigCopies = ["skills", "extra"].map((copy) => path.join(packDir(home, "big-pack"), "files", copy, "big", "SKILL.md"));
+  for (const copy of bigCopies) fs.writeFileSync(copy, oversize);
+  // Existing profile operations still compare same-named copies as before; only a staged mix limits the read.
+  engine.createProfile("Existing");
+  engine.addToProfile("Existing", "big-pack", "big");
   // After adding, a skill folder, a parent folder, a pack's whole files folder, a whole pack folder and the late
   // pack's skill folder are swapped for links to folders outside the library.
   const linkedSkill = path.join(packDir(home, "root-pack"), "files", "extra", "helper");
@@ -541,6 +560,7 @@ test("a mix never reads through a linked skill folder or a linked parent folder,
   assert.throws(() => engine.stageMix("Whole mix", ["Whole"]), /unknown pack dir-pack/);
 
   assert.deepEqual(through(), []);
+  assert.deepEqual(reads.filter((file) => bigCopies.some((copy) => path.resolve(copy) === file)), []);
   assert.ok(reads.length > 0);
   assert.deepEqual(checked.findings.filter((finding) => finding.blocking).map((finding) => finding.file ? `${finding.rule} ${finding.file}` : `${finding.rule}: ${finding.message}`).sort(), [
     "link files-pack:files-pack",
@@ -548,6 +568,14 @@ test("a mix never reads through a linked skill folder or a linked parent folder,
     "unusable-choice: big is in files/extra/big and files/skills/big; name the folder with --skills",
     "unusable-choice: helper is in files/extra/helper and files/skills/helper; name the folder with --skills",
   ]);
+
+  // Last, the whole library folder becomes a link: it is neither listed nor read, so every pack is unknown.
+  const library = path.join(home, "library");
+  fs.renameSync(library, path.join(outside, "library"));
+  fs.symlinkSync(path.join(outside, "library"), library, "junction");
+  const from = reads.length;
+  assert.throws(() => engine.stageMix("Again", ["Late"]), /unknown pack late-pack/);
+  assert.deepEqual(reads.slice(from).filter((file) => file === library || file.startsWith(library + path.sep) || file.startsWith(outside + path.sep)), []);
 });
 
 test("a mix reports a name clash between chosen skills before validate refuses it, and saves once one is left out", async (t) => {

@@ -34,8 +34,9 @@ export function ensureHome(home: string): void {
 
 export function loadPacks(home: string): PackRecord[] {
   const root = libraryRoot(home);
-  if (!fs.existsSync(root)) return [];
-  // A pack folder or pack.json reached through a link is not one Packdeck saved, so it is not read.
+  // A library folder, pack folder or pack.json reached through a link is not one Packdeck saved, so it is
+  // neither listed nor read.
+  if (!fs.existsSync(root) || fs.lstatSync(root).isSymbolicLink()) return [];
   return fs
     .readdirSync(root)
     .filter((name) => !reachedThroughLink(path.join(root, name, "pack.json"), root))
@@ -494,12 +495,17 @@ function copiesOf(pack: PackRecord, skillName: string, home?: string): SkillReco
   throw new PackdeckError(`${skillName} is in ${folders.join(" and ")}; name the folder with --skills`);
 }
 
+// home is given only when a staged mix resolves its choices; existing profile operations compare copies as before.
 function sameSkillText(skills: SkillRecord[], home?: string): boolean {
-  // Each copy is read only when it is a regular file inside the library, reached through no link, and within the
-  // SKILL.md size limit; otherwise the copies are not treated as the same and the choice must name a folder.
   const files = skills.map((skill) => path.join(skill.directory, "SKILL.md"));
+  if (!home) {
+    const text = fs.existsSync(files[0]) ? fs.readFileSync(files[0], "utf8") : "";
+    return files.every((file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "") === text);
+  }
+  // A staged mix reads each copy only when it is a regular file inside the library, reached through no link, and
+  // within the SKILL.md size limit; otherwise the copies are not treated as the same and the choice must name a folder.
   const readable = (file: string) => {
-    if (home && reachedThroughLink(file, libraryRoot(home))) return false;
+    if (reachedThroughLink(file, libraryRoot(home))) return false;
     try {
       const stat = fs.lstatSync(file);
       return stat.isFile() && stat.size <= SKILL_MD_BYTES;
