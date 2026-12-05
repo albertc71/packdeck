@@ -134,7 +134,7 @@ interface Limits {
 // shown: like a provider's, they could repeat something private; an error is told by its code.
 function connect(program: AgyProgram, args: string[], cwd: string, onRequest: RequestHandler, onNotification: (method: string, params: unknown) => void, limits: Limits) {
   const child = spawn(program.command, [...program.args, ...args], { cwd, env: programEnv(program.env ?? process.env), stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
-  const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; onAnswer?: (result: unknown) => void }>();
   let nextId = 1;
   let buffer = "";
   let total = 0;
@@ -198,27 +198,31 @@ function connect(program: AgyProgram, args: string[], cwd: string, onRequest: Re
       if (!waiting) continue;
       pending.delete(message.id);
       if (isRecord(message.error)) waiting.reject(new AcpError(typeof message.error.code === "number" ? message.error.code : 0));
-      else waiting.resolve(message.result);
+      else {
+        // Read where the answer sits among the program's lines, before the lines after it.
+        waiting.onAnswer?.(message.result);
+        waiting.resolve(message.result);
+      }
     }
     if (buffer.length > limits.lineChars) overflow();
   });
   return {
-    request(method: string, params: unknown): Promise<unknown> {
+    request(method: string, params: unknown, onAnswer?: (result: unknown) => void): Promise<unknown> {
       if (limits.stop.aborted) return Promise.reject(limits.stop.reason);
       if (exited) return Promise.reject(new PackdeckError("Antigravity stopped before it answered"));
       const id = nextId++;
       return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
+        pending.set(id, { resolve, reject, onAnswer });
         write({ id, method, params });
       });
     },
     notify(method: string, params: unknown) {
       write({ method, params });
     },
-    // Ends the program: its input first, then a kill if it lingers. Resolves once it has exited and its last
-    // lines are read, waiting no longer than the grace for those lines, since a helper it started may hold
-    // the output open.
-    async close(graceMs = CANCEL_GRACE_MS): Promise<void> {
+    // Ends the program: its input first, then a kill if it lingers. Resolves once it has exited, true when its
+    // last lines were read, or false when a helper it started still held the output open after the grace:
+    // Packdeck then stops reading, and the lines it did not read may hold a tool report, so the caller refuses.
+    async close(graceMs = CANCEL_GRACE_MS): Promise<boolean> {
       if (!exited) {
         child.stdin.end();
         const soft = setTimeout(() => { if (!exited) child.kill(); }, graceMs);
@@ -228,13 +232,17 @@ function connect(program: AgyProgram, args: string[], cwd: string, onRequest: Re
         clearTimeout(hard);
       }
       let late: NodeJS.Timeout | undefined;
-      await Promise.race([drained, new Promise<void>((resolve) => { late = setTimeout(resolve, graceMs); })]);
+      const read = await Promise.race([drained.then(() => true), new Promise<boolean>((resolve) => { late = setTimeout(() => resolve(false), graceMs); })]);
       clearTimeout(late);
+      if (!read) child.stdout.destroy();
+      return read;
     },
   };
 }
 
 type Connection = ReturnType<typeof connect>;
+
+const UNREAD = "Antigravity kept its output open after it stopped; Packdeck stopped reading it and used nothing";
 
 function stopped(signal: AbortSignal, words: string): PackdeckError {
   return signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError(words);
@@ -461,11 +469,14 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
     let stage: Stage = "start";
     try {
       checkVersion(await bounded(connection.request("initialize", INITIALIZE), stop.signal, OPEN_WAIT_MS));
-      const opened = await bounded(connection.request("session/new", { cwd: scratch, mcpServers: [] }), stop.signal, OPEN_WAIT_MS);
-      sessionId = isRecord(opened) && typeof opened.sessionId === "string" ? opened.sessionId : "";
+      // The session and its first model are taken as its answer is read, so an update right behind it counts.
+      const opened = await bounded(connection.request("session/new", { cwd: scratch, mcpServers: [] }, (answer) => {
+        sessionId = isRecord(answer) && typeof answer.sessionId === "string" ? answer.sessionId : "";
+        model = modelChoice(answer).current;
+        if (spec.model && model === spec.model) wanted = true;
+      }), stop.signal, OPEN_WAIT_MS);
       if (!sessionId) throw new PackdeckError("Antigravity opened no session");
       const choice = modelChoice(opened);
-      model ??= choice.current;
       // From here on, an update naming another model than the one asked for stops the Send.
       if (spec.model) wanted = true;
       if (spec.model && spec.model !== model) {
@@ -502,7 +513,7 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
     // report or an overflow that comes while it stops still undoes the reply below.
     if (acp) {
       if (prompting && sessionId) acp.notify("session/cancel", { sessionId });
-      await acp.close();
+      if (!(await acp.close())) fail(UNREAD);
     }
     spec.signal.removeEventListener("abort", forward);
     if (scratch) {
@@ -547,7 +558,7 @@ export async function antigravitySignedIn(program: AgyProgram, folder: string, o
     if (stop.signal.aborted) throw stopped(stop.signal, "sign-in cancelled");
     if (!(error instanceof AcpError && error.code === AUTH_REQUIRED)) throw startupFailure(error, "check");
   } finally {
-    await acp?.close(500);
+    if (acp && !(await acp.close(500))) stop.abort(new PackdeckError(UNREAD));
     clearTimeout(timer);
     signal?.removeEventListener("abort", forward);
   }

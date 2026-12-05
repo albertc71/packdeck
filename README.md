@@ -110,7 +110,7 @@ A mix reply is limited to 64 KB, as a pasted one is, and Packdeck stops reading 
 | Codex | Your ChatGPT plan, through `chatgpt.com/backend-api/codex/responses` | `gpt-6.1-terra` |
 | Grok Build | Your SuperGrok or X plan, through `api.x.ai/v1/responses` | `grok-4.7` |
 | Claude Code | Not set up yet; copy the request instead | |
-| Antigravity | Your Google AI plan, through the Antigravity program you installed (`agy acp`); builds, fixes and mixes only | The program's own |
+| Antigravity | Your Google AI plan, through the Antigravity program you installed (`agy acp`); mix drafts only, never reviews | The program's own |
 
 `--model` asks for another model on the same route. The Codex and Grok Build routes are off until you connect an account with Packdeck's own sign-in; the Antigravity route uses the sign-in of the program you installed. There is no paid fallback. Packdeck never reads the Codex or Grok programs' logins, `~/.pi`, or API-key variables such as `OPENAI_API_KEY` or `XAI_API_KEY`.
 
