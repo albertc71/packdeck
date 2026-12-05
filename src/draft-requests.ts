@@ -226,7 +226,7 @@ function settingsExcerpts(text: string): { format: string; body: string }[] {
     if (open) {
       const { kept, rest } = enter(line, open.marks);
       const body = kept === open.marks.length ? rest.slice(Math.min(open.pad, /^ */.exec(rest)![0].length)) : null;
-      if (body !== null && !open.close.test(body)) { open.lines.push(body); continue; }
+      if (body !== null && !open.close.test(rest)) { open.lines.push(body); continue; }
       found.push({ format: open.format, body: open.lines.join("\n") });
       open = null;
       if (body !== null) continue;
@@ -247,9 +247,10 @@ function settingsExcerpts(text: string): { format: string; body: string }[] {
     const format = fence[3].toLowerCase() === "dotenv" ? "env" : fence[3].toLowerCase();
     // An opener indented four columns or more is indented code, which ends at the next written line indented less,
     // so it is read as a fence inside a four-column container: an example it shows is still screened, and a settings
-    // fence after it is read on its own.
+    // fence after it is read on its own. A closing marker, like an opener, is indented at most three columns within
+    // its containers, whatever the opener's own indent, so a marker indented further is a line of the block.
     const code = fence[1].length >= 4;
-    open = { close: new RegExp(String.raw`^[ \t]*${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks: code ? [...containers, { quote: false, width: 4 }] : [...containers], pad: code ? fence[1].length - 4 : fence[1].length, format, lines: [] };
+    open = { close: new RegExp(String.raw`^ {0,3}${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks: code ? [...containers, { quote: false, width: 4 }] : [...containers], pad: code ? fence[1].length - 4 : fence[1].length, format, lines: [] };
   }
   if (open) found.push({ format: open.format, body: open.lines.join("\n") });
   return found.filter((excerpt) => excerpt.format !== "" && LITERAL_FORMATS.test(`.${excerpt.format}`));
@@ -398,11 +399,11 @@ const QUOTED = 0;
 // at its closing bracket, so a local one is cleaned whole, however many folders it names. Markdown allows spaces and
 // one line break before the opening bracket, as in [notes]( </ledger.md>), and the next line may carry its block
 // quote markers. A backslash before a mark escapes it, so \> is part of the name, not its end, while a backslash
-// before a letter is a Windows separator. A destination that does not close on its line is not a link, and is read
+// before a letter is a Windows separator, so <\Plans.md> names a file at the root of the current drive. A destination that does not close on its line is not a link, and is read
 // as any other path, so a name running on after it has no known end.
 const ESCAPABLE = String.raw`[!-/:-@[-\x60{-~]`;
 const AT_ANGLE_LINK = String.raw`(?<=\](?:\(|:)[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)?<)`;
-const LOCAL_ROOT = String.raw`(?:/(?!${SYSTEM})(?=[^\s>])|${HOME}${SEP}|[A-Za-z]:${SEP}|\\{2,}|file:)`;
+const LOCAL_ROOT = String.raw`(?:/(?!${SYSTEM})(?=[^\s>])|${HOME}${SEP}|[A-Za-z]:${SEP}|\\{2,}|\\(?!${ESCAPABLE})(?=\S)|file:)`;
 const ANGLE_LINK = new RegExp(String.raw`${AT_ANGLE_LINK}(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])+(?=>)`, "g");
 // The whole destination is read first, then judged as written and with its escapes read, so <\/srv/plan.md> is
 // local too. One that opens with a local root, escaped or not, and does not close on its line has no known end.
