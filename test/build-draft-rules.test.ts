@@ -6,8 +6,9 @@ import test from "node:test";
 import { engineFromEnv } from "../src/engine.ts";
 
 // Intent: the approved plan's AI build and review part. A build reply may hold only safe relative paths and is
-// written into the draft's scratch; requests never carry credentials or paths outside the draft. Both are rules for
-// every input, so each is checked over generated inputs with a fixed seed, against the real engine.
+// written into the draft's scratch, and a refused reply leaves the earlier preview as it was; requests never carry
+// credentials or paths outside the draft. Both are rules for every input, so each is checked over generated inputs
+// with a fixed seed, against the real engine.
 
 function random(seed: number) {
   let state = seed >>> 0;
@@ -47,6 +48,7 @@ const SKILL = "---\nname: notes\ndescription: Keeps notes.\n---\n\nWrite notes.\
 const PIECES = ["notes", "SKILL.md", "reference", "guide.md", "a", "b.txt", "scripts", "run.sh", "Notes", "é.md",
   "..", ".", "", "C:", "c:", "con", "aux.md", "lpt1", "x.", "x ", "a:b", "a*b", "%2e%2e", "\\", "..\\..", "/", "~", "nul.txt",
   ".git", ".GIT", "hooks", "Docs", "docs"];
+const SAFE_PIECES = ["SKILL.md", "reference", "guide.md", "a", "b.txt", "scripts", "run.sh", "é.md", "hooks"];
 // Reply names: valid skill names and ones the name rule refuses.
 const NAMES = ["notes", "notes", "notes", "notes", "notes", "notes", "release-notes", "release-notes", "Notes", "notes-", "a--b", "-a", "n".repeat(65), "notes/x"];
 const CASES = 300;
@@ -61,16 +63,25 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
   for (let index = 0; index < CASES; index += 1) {
     const draft = pick(drafts);
     const folder = path.join(home, "drafts", draft.id);
-    const scratch = path.join(folder, "files");
-    const outside = () => new Map([...tree(path.dirname(home))].filter(([relative]) => !relative.startsWith(`library/drafts/${draft.id}/files`) && relative !== `library/drafts/${draft.id}/draft.json`));
+    // The preview's files sit in the folder draft.json names, a new one for each accepted reply.
+    const scratch = () => {
+      const preview = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8")).preview;
+      return preview ? path.join(folder, preview.filesFolder) : null;
+    };
+    const outside = () => new Map([...tree(path.dirname(home))].filter(([relative]) => relative !== `library/drafts/${draft.id}` && !relative.startsWith(`library/drafts/${draft.id}/`)));
     const name = pick(NAMES);
     const top = next() < 0.85 ? name : "notes";
     const files = [{ path: `${top}/SKILL.md`, text: SKILL }];
+    // Most plugin replies carry their manifest; one without is not a plugin.
+    if (draft.kind === "plugin" && next() < 0.85) files.push({ path: ".claude-plugin/plugin.json", text: JSON.stringify({ name, description: "Keeps notes.", version: "0.1.0" }) });
     const count = int(4) === 0 ? 38 + int(5) : int(5);
+    // In a third of the cases every path is safe, so replies also reach the checks made after writing: one skill in
+    // a skill reply, a plugin's manifest, and the names written back.
+    const safe = int(3) === 0;
     for (let file = 0; file < count; file += 1) {
       const depth = 1 + int(3);
-      const parts = Array.from({ length: depth }, () => pick(PIECES));
-      const joined = parts.join(int(6) === 0 ? "\\" : "/");
+      const parts = Array.from({ length: depth }, () => pick(safe ? SAFE_PIECES : PIECES));
+      const joined = parts.join(!safe && int(6) === 0 ? "\\" : "/");
       const relative = (next() < 0.75 ? `${top}/` : "") + joined;
       const size = int(10) === 0 ? 120 * 1024 + int(20 * 1024) : int(200);
       files.push({ path: relative, text: "n".repeat(size) });
@@ -81,13 +92,16 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
       files.push({ path: `${top}/${folder}/one.md`, text: "o" }, { path: `${top}/${pick([folder.toUpperCase(), folder.toLowerCase(), folder])}/two.md`, text: "t" });
     }
     const reply = JSON.stringify({ name, description: "Keeps notes.", files });
-    const before = { draft: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), scratch: tree(scratch), outside: outside() };
+    const before = { draft: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), folder: tree(folder), outside: outside() };
     let ok = true;
     try { engine.validateDraft(draft.id, reply); } catch { ok = false; }
     const label = `case ${index} ${draft.kind} ${name}: ${JSON.stringify(files.map((file) => file.path))}`;
     if (ok) {
       accepted += 1;
-      const written = tree(scratch);
+      const current = scratch()!;
+      // The draft keeps its record and the accepted reply's folder, nothing else.
+      assert.deepEqual(fs.readdirSync(folder).sort(), ["draft.json", path.basename(current)].sort(), label);
+      const written = tree(current);
       const expected = new Map<string, string>();
       for (const file of files) {
         const parts = file.path.split("/");
@@ -97,7 +111,7 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
       assert.deepEqual(written, expected, label);
       assert.deepEqual(outside(), before.outside, label);
     } else {
-      assert.deepEqual({ draft: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), scratch: tree(scratch), outside: outside() }, before, label);
+      assert.deepEqual({ draft: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), folder: tree(folder), outside: outside() }, before, label);
     }
   }
   // Both sides of the rule were reached.
@@ -136,13 +150,23 @@ function nameToken(pick: <T>(items: readonly T[]) => T, int: (max: number) => nu
 test("a request never carries a credential from the draft's files or this computer's home or library folders", (t) => {
   const { dir, env, engine } = workspace(t);
   const home = os.homedir();
-  const locals = [...spellings(home), ...spellings(env.PACKDECK_HOME)];
+  // Folders of other computers: a drive path, a network share, and Mac and Linux home folders.
+  const external = ["D:\\Work\\acme-notes", "\\\\fileserver\\team\\notes", "/Users/morgan/notes", "/home/morgan/notes"];
+  const locals = [...spellings(home), ...spellings(env.PACKDECK_HOME), ...spellings(os.tmpdir()), ...external.flatMap(spellings)];
   const { int, pick } = random(51220260);
-  const line = (secrets: string[]) => {
-    const roll = int(6);
+  const field = (secrets: string[]) => {
+    const value = `${Array.from({ length: 6 + int(10) }, () => pick([...TOKEN_ALPHABET])).join("")}${int(10)}x`;
+    secrets.push(value);
+    return pick([`password: ${value}`, `"client_secret": "${value}"`, `API_KEY=${value}`, `Authorization: Bearer ${value}`]);
+  };
+  // A credential field leaves its whole file out, so fields go only into files other than SKILL.md; otherwise
+  // most requests would be refused for having no skill file to share.
+  const line = (secrets: string[], also: string[] = [], fields = false) => {
+    const roll = int(fields ? 7 : 6);
     if (roll === 0) { const secret = token(pick, int); secrets.push(secret); return `key ${secret} here`; }
     if (roll === 1) { const secret = token(pick, int); secrets.push(secret); return `<!-- ${secret} -->`; }
-    if (roll === 2) return `See ${pick(locals)}${pick(["/notes", "\\notes", "\\\\notes", ""])}${pick([".", "", " for notes."])}`;
+    if (roll === 2) return `See ${pick([...locals, ...also])}${pick(["/notes", "\\notes", "\\\\notes", ""])}${pick([".", "", " for notes."])}`;
+    if (roll === 6) return field(secrets);
     return "Plain guidance line.";
   };
   // Nothing is sent when a request is refused, so a refusal also keeps the rule.
@@ -157,20 +181,24 @@ test("a request never carries a credential from the draft's files or this comput
       return "";
     }
   };
-  const holdsNothing = (text: string, secrets: string[], label: string) => {
+  const holdsNothing = (text: string, secrets: string[], label: string, also: string[] = []) => {
     for (const secret of secrets) assert.equal(text.includes(secret.toLowerCase()), false, `${label}: ${secret}`);
-    for (const local of locals) assert.equal(text.includes(local.toLowerCase()), false, `${label}: ${local}`);
+    for (const local of [...locals, ...also]) assert.equal(text.includes(local.toLowerCase()), false, `${label}: ${local}`);
   };
   for (let index = 0; index < 60; index += 1) {
     const secrets: string[] = [];
     // A build: credentials in file text, comments and file names, local folders in any spelling.
-    const draft = engine.stageBuild("Keep notes", [], pick(["skill", "plugin"])) as { id: string };
+    const kind = pick(["skill", "plugin"] as const);
+    const draft = engine.stageBuild("Keep notes", [], kind) as { id: string };
     const files = [{ path: "notes/SKILL.md", text: SKILL.replace("Write notes.", Array.from({ length: 1 + int(3) }, () => line(secrets)).join("\n")) }];
+    if (kind === "plugin") files.push({ path: ".claude-plugin/plugin.json", text: JSON.stringify({ name: "notes", description: "Keeps notes.", version: "0.1.0" }) });
     for (let file = 0; file < 1 + int(5); file += 1) {
       let name = `f${file}`;
       if (int(4) === 0) { name = nameToken(pick, int); secrets.push(name); }
-      files.push({ path: `notes/reference/${name}.md`, text: Array.from({ length: 1 + int(6) }, () => line(secrets)).join("\n") + "\n" });
+      files.push({ path: `notes/reference/${name}.md`, text: Array.from({ length: 1 + int(6) }, () => line(secrets, [], true)).join("\n") + "\n" });
     }
+    // A credential store by its usual place, whatever it holds.
+    if (int(4) === 0) { const value = field(secrets); files.push({ path: pick(["notes/.docker/config.json", "notes/.aws/credentials", "notes/auth.json"]), text: `${value}\n` }); }
     engine.validateDraft(draft.id, JSON.stringify({ name: "notes", description: "Keeps notes.", files }));
     for (const ask of [{ review: "security" as const }, { review: "compatibility" as const }, { fix: true }]) holdsNothing(request(draft.id, ask), secrets, `case ${index} build ${JSON.stringify(ask)}`);
     engine.cancelDraft(draft.id);
@@ -181,17 +209,23 @@ test("a request never carries a credential from the draft's files or this comput
       fs.mkdirSync(path.dirname(path.join(source, relative)), { recursive: true });
       fs.writeFileSync(path.join(source, relative), text);
     };
-    write("skills/notes/SKILL.md", SKILL.replace("Write notes.", line(secrets)));
+    // The imported folder itself is a local folder its files may name.
+    const sources = spellings(source);
+    write("skills/notes/SKILL.md", SKILL.replace("Write notes.", [line(secrets, sources), line(secrets, sources)].join("\n")));
     const leftOut = nameToken(pick, int);
     secrets.push(leftOut);
     for (const folder of ["first", "second"].slice(0, 1 + int(2))) write(`skills/${folder}/SKILL.md`, `---\nname: ${leftOut}\ndescription: Left out.\n---\n\nLeft out.\n`);
+    // Files outside the skills, which the file-sharing answer keeps on this computer.
+    const license = `MIT License ${index} ${line(secrets, sources, true)}`;
+    write("LICENSE", license);
     const staged = engine.stageFolder(source) as { id: string; choices: { code: string; name: string }[] };
     engine.validateDraft(staged.id, { selection: [staged.choices.find((choice) => choice.name === "notes")!.code] });
-    for (const review of ["security", "compatibility"] as const) holdsNothing(request(staged.id, { review }), secrets, `case ${index} import ${review}`);
+    for (const review of ["security", "compatibility"] as const) holdsNothing(request(staged.id, { review }), secrets, `case ${index} import ${review}`, [...sources, `mit license ${index} `]);
     engine.cancelDraft(staged.id);
 
     assert.throws(() => engine.stageBuild(`Use ${token(pick, int)} for access`, [], "skill"), /looks like it holds a credential/, `case ${index}`);
   }
-  // Most requests went out, so the rule was checked on real request text and not only on refusals.
-  assert.ok(sent > 150, `sent ${sent} of 300 requests`);
+  // Many requests went out, so the rule was checked on real request text and not only on refusals. A fix request
+  // is refused whenever a file holds a credential, so fewer than half go out.
+  assert.ok(sent > 100, `sent ${sent} of 300 requests`);
 });

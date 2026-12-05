@@ -31,6 +31,7 @@ import { cancelImport, checkImport, confirmImport, inspectImport, reviewFilesOfI
 import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, inspectBuild, reviewFilesOfBuild, stageBuild, validateBuild } from "./build-draft.ts";
 import { agentLabels, assertNoCredential, filesText, findingsText, finishRequest, type DraftRequest } from "./draft-requests.ts";
 import { parseReplyText } from "./replies.ts";
+import { compatibilityFor } from "./compatibility.ts";
 import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
 
 export interface EngineOptions extends ApplyOptions {
@@ -275,18 +276,20 @@ function draftKind(home: string, id: string): "import" | "build" | "mix" {
   return kind;
 }
 
-// Reviews share only the files Save would keep, shown whole, with Packdeck's current findings and nothing earlier.
+// Reviews share only the chosen skills' files, shown whole, with Packdeck's current findings about those files
+// and nothing earlier. Other plugin parts stay on this computer, so the compatibility table sent covers skills only.
 function reviewRequest(home: string, id: string, kind: "import" | "build" | "mix", review: "security" | "compatibility"): DraftRequest {
   if (kind === "mix") throw new PackdeckError("review requests are for imports and builds");
   const found = kind === "build" ? reviewFilesOfBuild(home, id) : reviewFilesOfImport(home, id);
   const checks = "preview" in found ? found.preview.checks : found.draft.checks;
-  const skills = "preview" in found ? found.preview.choices.map((choice) => choice.code) : found.draft.selection ?? found.draft.choices.map((choice) => choice.code);
   const agents: AgentId[] = "preview" in found ? found.draft.agents : ["claude", "codex", "antigravity", "grok"];
-  if (found.shared.length === 0) throw new PackdeckError("no file in this draft can be shared for review");
+  if (found.shared.length === 0) throw new PackdeckError("no skill file in this draft can be shared for review");
   const reply = `Save the reply, unchanged, as a JSON file and run packdeck check ${id} --review ${review} --reply <file>.`;
-  if (review === "security") return finishRequest(home, id, "security", "security-review", { findings: findingsText(checks, { files: found.shared.map((file) => file.path), skills }), files: filesText(found.shared) }, found.shared, found.omitted, reply);
-  const compatibility = checks ? JSON.stringify(checks.compatibility, null, 2) : "{}";
-  return finishRequest(home, id, "compatibility", "compatibility-review", { agents: agentLabels(agents), compatibility, files: filesText(found.shared) }, found.shared, found.omitted, reply);
+  // A folder import's source is a folder on this computer, which its files may name.
+  const folders = "preview" in found || found.draft.publicSource ? [] : [found.draft.source];
+  if (review === "security") return finishRequest(home, id, "security", "security-review", { findings: findingsText(checks, found.shared.map((file) => file.path)), files: filesText(found.shared) }, found.shared, found.omitted, reply, folders);
+  const compatibility = JSON.stringify(compatibilityFor(["skills"]), null, 2);
+  return finishRequest(home, id, "compatibility", "compatibility-review", { agents: agentLabels(agents), compatibility, files: filesText(found.shared) }, found.shared, found.omitted, reply, folders);
 }
 
 export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
