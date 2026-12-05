@@ -1,9 +1,9 @@
 // Rule, from the import's goal ("refuse loopback/private/link-local addresses, checked after DNS and on each
 // redirect") and the README ("It refuses an address on a loopback, private, link-local or other non-public
 // network"): Packdeck treats an address as public only when it lies outside every network the IANA special-purpose
-// registries mark as not globally reachable, with the registry's more-specific globally reachable entries staying
-// public, whether the address is written as IPv4 or as IPv6, including IPv6 forms that carry an IPv4 address
-// (mapped, compatible, NAT64 or 6to4).
+// registries mark as not globally reachable, whether the address is written as IPv4 or as IPv6, including IPv6 forms
+// that carry an IPv4 address (mapped, compatible, NAT64 or 6to4). Inside 2001::/23 the IPv6 registry's more-specific
+// globally reachable entries stay public; IPv4 refuses all of 192.0.0.0/24, its two reachable anycast entries too.
 //
 // Method: a property test with a fixed seed. No prover reads TypeScript, the rule is about values rather than
 // orders of events, and its cases - every IPv4 address and every 128-bit IPv6 address - are too many to run each
@@ -141,7 +141,7 @@ test("an IPv4 address is public only outside every network the IANA registry mar
   }
 });
 
-test("an IPv6 address is public only inside 2000::/3 and outside its special-purpose networks, in four spellings, and one carrying an IPv4 address follows that address", () => {
+test("an IPv6 address is public only inside 2000::/3 and outside its special-purpose networks, except the reachable entries inside 2001::/23, in four spellings, and one carrying an IPv4 address follows that address", () => {
   for (const value of v6Cases(random(SEED + 1))) {
     const expected = v6Public(value);
     for (const spelling of spellings(value)) assert.equal(isPublicAddress(spelling), expected, spelling);
