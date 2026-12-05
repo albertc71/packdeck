@@ -14,6 +14,7 @@ import { openAccounts, type Account } from "../src/accounts.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
+import { PASTED_DRAFT_BYTES } from "../src/replies.ts";
 import { CODEX_CLIENT_ID, connectCodex, connectGrok, freshAccount, XAI_CLIENT_ID, type SignInEvent } from "../src/sign-in.ts";
 import { codexAccess, json, providerStandIn, stream, token } from "./provider-stand-in.ts";
 
@@ -117,6 +118,20 @@ test("a Grok Send posts to the xAI Responses call with the Send prompt as its sy
   assert.deepEqual(sent.draft.selection, ["S1"]);
 });
 
+// The plan: "Never log a token". xAI's refusals carry free text in both code and error, which can repeat the key.
+test("an xAI refusal shows only its HTTP status, not the words it sent", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const provider = await providerStandIn({
+    "POST /v1/responses": json(400, { code: "Client specified an invalid argument", error: "Incorrect API key provided: xai-access-1. You can obtain an API key from https://console.x.ai." }),
+  });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  connected(accountsHome, homes.packdeck, "grok");
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  await assert.rejects(engine.send(mix.id, { agent: "grok", sha256: shown.sha256!, text: "Only testing skills" }), (error: Error) => error.message === "xAI refused the Send (HTTP 400)");
+});
+
 // Formal verification, property test: a Send reaches the provider only when its sha256 is the sha256 of the
 // request text shown for that draft and text, and what it sends is exactly that text. 40 cases from seed
 // 20261205, each varying the request text (length, spaces, quotes, non-ASCII, the data fence words) and which
@@ -172,7 +187,7 @@ test("a reply that is not one JSON object is refused and the draft keeps its sel
   assert.equal(saved.sends, undefined);
 });
 
-test("a reply over the output cap, a cut-off reply and a failed or cancelled reply are refused", async (t) => {
+test("a reply over the output cap, a cut-off reply, a failed or cancelled reply and an unfinished one are refused", async (t) => {
   const { homes, accountsHome } = scratch(t);
   let mode = "big";
   const answer = (_seen: unknown, response: import("node:http").ServerResponse) => {
@@ -183,9 +198,9 @@ test("a reply over the output cap, a cut-off reply and a failed or cancelled rep
     } else if (mode === "cut") {
       response.end(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "{\"selection\":" })}\n\n`);
     } else if (mode === "failed") {
-      response.end(`data: ${JSON.stringify({ type: "response.failed", response: { status: "failed", error: { code: "server_error", message: "The model failed" } } })}\n\n`);
+      response.end(`data: ${JSON.stringify({ type: "response.failed", response: { status: "failed", error: { code: "server_error", message: `Bearer ${codexAccess()} was refused` } } })}\n\n`);
     } else {
-      response.end(`data: ${JSON.stringify({ type: "response.done", response: { status: mode === "failed-done" ? "failed" : mode, error: mode === "failed-done" ? { message: "Overloaded" } : null, output: [{ type: "message", content: [{ type: "output_text", text: "{\"selection\":[\"S1\"]}" }] }] } })}\n\n`);
+      response.end(`data: ${JSON.stringify({ type: "response.done", response: { status: mode === "failed-done" ? "failed" : mode, error: mode === "failed-done" ? { code: "server_overloaded", message: "Overloaded" } : null, output: [{ type: "message", content: [{ type: "output_text", text: "{\"selection\":[\"S1\"]}" }] }] } })}\n\n`);
     }
   };
   const provider = await providerStandIn({ "POST /backend-api/codex/responses": answer });
@@ -195,15 +210,20 @@ test("a reply over the output cap, a cut-off reply and a failed or cancelled rep
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
   const send = () => engine.send(mix.id, { agent: "codex", sha256: shown.sha256!, text: "Only testing skills" });
-  await assert.rejects(send(), /over 1048576 bytes/);
+  // A mix reply is held to the pasted reply's size while it streams.
+  await assert.rejects(send(), new RegExp(`over ${PASTED_DRAFT_BYTES} bytes`));
   mode = "cut";
   await assert.rejects(send(), /ended before the AI finished/);
   mode = "failed";
-  await assert.rejects(send(), /The model failed/);
+  // The provider's words echo the token, so only its error code is shown (the plan: "Never log a token").
+  await assert.rejects(send(), (error: Error) => error.message === "the AI stopped with an error: server_error");
   mode = "failed-done";
-  await assert.rejects(send(), /the AI stopped with an error: Overloaded/);
+  await assert.rejects(send(), /the AI stopped with an error: server_overloaded$/);
   mode = "cancelled";
   await assert.rejects(send(), /the AI stopped with an error: response cancelled/);
+  // A done event that says the reply is still being made carries text that is not the answer.
+  mode = "in_progress";
+  await assert.rejects(send(), /the AI said the reply is not finished \(in_progress\)$/);
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
@@ -391,7 +411,7 @@ test("an expiring sign-in is refreshed once and written back whole, and a refuse
   let refuse = false;
   const provider = await providerStandIn({
     "POST /oauth/token": (seen, response) => refuse
-      ? json(400, { error: "invalid_grant", error_description: "refresh token reused" })(seen, response)
+      ? json(400, { error: "invalid_grant", error_description: "refresh token rt_codex_1 was already used" })(seen, response)
       : json(200, { access_token: codexAccess(), refresh_token: "rt_codex_2", expires_in: 864000 })(seen, response),
   });
   t.after(provider.close);
@@ -408,7 +428,8 @@ test("an expiring sign-in is refreshed once and written back whole, and a refuse
   const expiring = { ...fresh, expires: Date.now() + 1000 };
   store.save(expiring);
   refuse = true;
-  await assert.rejects(freshAccount(store, "codex", { endpoints: provider.endpoints }), /refresh token reused; run packdeck account connect codex again/);
+  // The provider's description repeats the refresh token, so only its error code is shown.
+  await assert.rejects(freshAccount(store, "codex", { endpoints: provider.endpoints }), (error: Error) => error.message === "ChatGPT token refresh failed (HTTP 400): invalid_grant; run packdeck account connect codex again");
   assert.deepEqual(store.read("codex"), expiring);
 });
 
@@ -436,7 +457,7 @@ test("processes that refresh one sign-in at once make one refresh call between t
     connected(accountsHome, homes.packdeck, "grok", Date.now() - 1000);
     if (leftByDead) {
       fs.mkdirSync(path.join(accountsHome, "grok.lock"));
-      fs.writeFileSync(path.join(accountsHome, "grok.lock", "owner.json"), JSON.stringify({ pid: dead }));
+      fs.writeFileSync(path.join(accountsHome, "grok.lock", "owner.json"), JSON.stringify({ pid: dead, token: "0b5c2a4e-dead-4c1a-9e1f-3f0c6a2b7d11" }));
     }
     const runs = await Promise.all(Array.from({ length: count }, () => new Promise<string>((resolve, reject) => {
       const child = spawn(process.execPath, ["--experimental-strip-types", worker, accountsHome, homes.packdeck, JSON.stringify(provider.endpoints)]);
@@ -479,6 +500,123 @@ test("the accounts folder is refused inside or around the library, through a lin
     assert.equal(fs.statSync(accountsHome).mode & 0o777, 0o700);
     assert.equal(fs.statSync(path.join(accountsHome, "grok.json")).mode & 0o777, 0o600);
   }
+});
+
+// Intent: the approved plan's "Folder owner-only, file owner-only": a reused folder or file that someone else
+// may open is refused for every use, and Packdeck leaves the access it found as it was.
+test("an accounts folder or account file that another account may open is refused for list, routes, Send, refresh and saving", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const icacls = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+  // Everyone (S-1-1-0) may read, as a folder shared by hand would allow; elsewhere, group and others may read.
+  const open = (target: string) => {
+    if (process.platform === "win32") assert.equal(spawnSync(icacls, [target, "/grant", "*S-1-1-0:(R)"]).status, 0);
+    else fs.chmodSync(target, fs.statSync(target).isDirectory() ? 0o755 : 0o644);
+  };
+  const access = (target: string) => (process.platform === "win32" ? spawnSync(icacls, [target], { encoding: "utf8" }).stdout : String(fs.statSync(target).mode & 0o777));
+  const provider = await providerStandIn({ "POST /oauth2/token": json(200, { access_token: "xai-access-2", refresh_token: "xai-refresh-2", expires_in: 3600 }) });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  for (const target of [accountsHome, path.join(accountsHome, "grok.json")]) {
+    fs.rmSync(accountsHome, { recursive: true, force: true });
+    connected(accountsHome, homes.packdeck, "grok", Date.now() - 1000);
+    open(target);
+    const found = access(target);
+    const store = openAccounts(accountsHome, homes.packdeck);
+    assert.throws(() => store.list(), /can be opened by other/, target);
+    assert.equal(engine.routes().find((route) => route.agent === "grok")!.state, "off");
+    assert.match(engine.routes().find((route) => route.agent === "grok")!.note, /can be opened by other/);
+    await assert.rejects(freshAccount(store, "grok", { endpoints: provider.endpoints }), /can be opened by other/);
+    await assert.rejects(engine.send(mix.id, { agent: "grok", sha256: shown.sha256!, text: "Only testing skills" }), /can be opened by other/);
+    if (target === accountsHome) assert.throws(() => store.save({ route: "codex", access: "a", refresh: "r", expires: 1, accountId: "x", connectedAt: 1 }), /can be opened by other/);
+    assert.equal(access(target), found);
+  }
+  assert.equal(provider.seen.length, 0);
+});
+
+// Intent: the approved plan's "one refresh per account at a time": these are the orders the written check of
+// the lock found unsafe in weaker designs, replayed step by step on the real lock in one process.
+test("recovering a dead holder's lock never retires a lock a live holder claimed meanwhile, and a recoverer that died does not stick it", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+  const lock = path.join(accountsHome, "grok.lock");
+  const leaveDead = (extra: Record<string, string> = {}) => {
+    fs.mkdirSync(lock, { recursive: true });
+    fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: dead, token: "dead-holder" }));
+    for (const [name, text] of Object.entries(extra)) fs.writeFileSync(path.join(lock, name), text);
+  };
+  let inside = 0;
+  let most = 0;
+  const hold = async (ms: number) => {
+    inside += 1;
+    most = Math.max(most, inside);
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    inside -= 1;
+  };
+  const token = () => JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")).token as string;
+  openAccounts(accountsHome, homes.packdeck).save({ route: "grok", access: "a", refresh: "r", expires: 1, connectedAt: 1 });
+
+  // 1. A judges the holder dead; before A claims, B recovers that lock and claims a new one. A must not retire B's.
+  leaveDead();
+  let release!: () => void;
+  const bInside = new Promise<void>((resolve) => { release = resolve; });
+  let aJudged = false;
+  const a = openAccounts(accountsHome, homes.packdeck, {
+    recovery: async (step) => {
+      if (step !== "judged" || aJudged) return;
+      aJudged = true;
+      const b = openAccounts(accountsHome, homes.packdeck);
+      void b.withLock("grok", undefined, async () => {
+        const held = token();
+        release();
+        await hold(400);
+        assert.equal(token(), held, "B's lock is still B's");
+      });
+      await bInside;
+    },
+  });
+  await a.withLock("grok", undefined, () => hold(50));
+  assert.equal(most, 1, "order 1: one holder at a time");
+
+  // 2. A claims recovery of the dead holder's lock and stops there; B, arriving then, must wait for A.
+  leaveDead();
+  most = 0;
+  let bDone: Promise<void> | undefined;
+  const a2 = openAccounts(accountsHome, homes.packdeck, {
+    recovery: async (step) => {
+      if (step !== "claimed" || bDone) return;
+      bDone = openAccounts(accountsHome, homes.packdeck).withLock("grok", undefined, () => hold(50));
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal(token(), "dead-holder", "B did not take the lock A is recovering");
+    },
+  });
+  await a2.withLock("grok", undefined, () => hold(50));
+  await bDone;
+  assert.equal(most, 1, "order 2: one holder at a time");
+
+  // 3. A recoverer died after claiming: its claim is passed over and the lock is recovered.
+  leaveDead({ "recovery-dead-holder-0": JSON.stringify({ pid: dead }) });
+  await openAccounts(accountsHome, homes.packdeck).withLock("grok", undefined, () => hold(10));
+  assert.equal(fs.existsSync(lock), false);
+
+  // 4. A judges the holder dead; meanwhile the lock is recovered and claimed by B, who dies too. A's claim then
+  // lands in B's folder and A backs off; though A lives, its claim is for another holder and must not stop A
+  // recovering B's lock on its next look.
+  leaveDead();
+  let replaced = false;
+  const a4 = openAccounts(accountsHome, homes.packdeck, {
+    recovery: (step) => {
+      if (step !== "judged" || replaced) return;
+      replaced = true;
+      fs.rmSync(lock, { recursive: true });
+      fs.mkdirSync(lock);
+      fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: dead, token: "later-holder" }));
+    },
+  });
+  await a4.withLock("grok", undefined, () => hold(10));
+  assert.equal(replaced, true);
+  assert.equal(fs.existsSync(lock), false);
 });
 
 test("the panel request table lists routes and accounts and disconnects an account", async (t) => {
@@ -583,6 +721,41 @@ test("a Send on an expired or changed preview is refused before any call", async
   assert.equal(provider.seen.length, 0);
 });
 
+// Intent: the same refusal holds when the preview expires, changes or is cancelled while the Send waits for its
+// sign-in to refresh: the request is not sent and no allowance is spent.
+test("a preview that expires or is cancelled while the sign-in refreshes is not sent", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  let release!: () => void;
+  let held = new Promise<void>((resolve) => { release = resolve; });
+  const provider = await providerStandIn({
+    "POST /oauth/token": async (seen, response) => {
+      await held;
+      json(200, { access_token: codexAccess(), refresh_token: "rt_codex_2", expires_in: 60 })(seen, response);
+    },
+    "POST /backend-api/codex/responses": stream("codex-mix-reply.sse"),
+  });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const file = path.join(homes.packdeck, "drafts", `${mix.id}.json`);
+  const draft = JSON.parse(fs.readFileSync(file, "utf8"));
+  const whileRefreshing = async (change: () => void, refused: RegExp) => {
+    fs.writeFileSync(file, JSON.stringify(draft));
+    connected(accountsHome, homes.packdeck, "codex", Date.now() + 1000);
+    held = new Promise<void>((resolve) => { release = resolve; });
+    provider.seen.length = 0;
+    const sending = engine.send(mix.id, { agent: "codex", sha256: shown.sha256!, text: "Only testing skills" });
+    while (provider.seen.length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+    change();
+    release();
+    await assert.rejects(sending, refused);
+    assert.deepEqual(provider.seen.map((seen) => seen.path), ["/oauth/token"]);
+  };
+  await whileRefreshing(() => fs.writeFileSync(file, JSON.stringify({ ...draft, expires: Date.now() - 1000 })), /preview expired; stage again/);
+  await whileRefreshing(() => engine.cancelDraft(mix.id), /Send cancelled: the draft was cancelled/);
+});
+
 test("a Grok refresh answer with a null refresh token keeps the one it has", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const provider = await providerStandIn({ "POST /oauth2/token": json(200, { access_token: "xai-access-2", refresh_token: null, expires_in: 3600 }) });
@@ -610,6 +783,34 @@ test("the Grok sign-in never polls sooner than the interval and stops at the cod
   assert.ok(gaps.every((gap) => gap >= 950), `polls at ${gaps.join(", ")} ms apart`);
 });
 
+// Intent: RFC 8628 as the approved plan cites it: slow_down adds five seconds to the wait, even when its answer
+// names a shorter interval, and no poll is made once the code has expired, even when a timer fires late.
+test("the Grok sign-in slows down by five seconds after slow_down and makes no poll after a late timer passes the expiry", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const pollAt: number[] = [];
+  const provider = await providerStandIn({
+    "POST /oauth2/device/code": json(200, { device_code: "dev-1", user_code: "ABCD-EFGH", verification_uri_complete: "https://accounts.x.ai/device?user_code=ABCD-EFGH", expires_in: 600, interval: 1 }),
+    "POST /oauth2/token": (seen, response) => {
+      pollAt.push(Date.now());
+      if (pollAt.length === 1) json(400, { error: "slow_down", interval: 1 })(seen, response);
+      else json(200, { access_token: "xai-access-1", refresh_token: "xai-refresh-1", expires_in: 3600 })(seen, response);
+    },
+  });
+  t.after(provider.close);
+  const store = openAccounts(accountsHome, homes.packdeck);
+  await connectGrok(store, { endpoints: provider.endpoints, emit: () => undefined });
+  assert.equal(pollAt.length, 2);
+  assert.ok(pollAt[1] - pollAt[0] >= 5950, `second poll ${pollAt[1] - pollAt[0]} ms after the first`);
+
+  // The clock jumps ten minutes while the first wait runs, as when the computer sleeps.
+  pollAt.length = 0;
+  let skipped = 0;
+  const late = setTimeout(() => { skipped = 10 * 60 * 1000; }, 500);
+  t.after(() => clearTimeout(late));
+  await assert.rejects(connectGrok(store, { endpoints: provider.endpoints, emit: () => undefined, now: () => Date.now() + skipped }), /the xAI sign-in code expired/);
+  assert.equal(pollAt.length, 0);
+});
+
 test("the ChatGPT return address answers a malformed request with a refusal and still finishes the sign-in", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const provider = await providerStandIn({ "POST /oauth/token": json(200, { access_token: codexAccess(), refresh_token: "rt", expires_in: 3600 }) });
@@ -632,6 +833,29 @@ test("the ChatGPT return address answers a malformed request with a refusal and 
   assert.match(answer, /^HTTP\/1\.1 400 /);
   assert.equal((await fetch(`http://127.0.0.1:${port}/auth/callback?code=c&state=${state}`)).status, 200);
   assert.equal((await connecting).route, "codex");
+});
+
+// Intent: the page the browser shows says only what is known then. The code is still to be exchanged and saved,
+// so a token refusal after it must not leave the browser saying the account is connected.
+test("the ChatGPT return page says the sign-in was received, not connected, and a refused exchange saves nothing", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const provider = await providerStandIn({ "POST /oauth/token": json(400, { error: "invalid_grant" }) });
+  t.after(provider.close);
+  const port = await freePort();
+  let state = "";
+  const store = openAccounts(accountsHome, homes.packdeck);
+  const connecting = connectCodex(store, {
+    endpoints: provider.endpoints,
+    callbackPort: port,
+    emit: (event) => { if (event.event === "link") state = new URL(event.url).searchParams.get("state")!; },
+  });
+  connecting.catch(() => undefined);
+  while (!state) await new Promise((resolve) => setTimeout(resolve, 10));
+  const page = await (await fetch(`http://127.0.0.1:${port}/auth/callback?code=c&state=${state}`)).text();
+  assert.match(page, /Packdeck received the sign-in\. Return to Packdeck, which says when the account is connected\./);
+  assert.doesNotMatch(page, /signed in/i);
+  await assert.rejects(connecting, (error: Error) => error.message === "ChatGPT sign-in failed (HTTP 400): invalid_grant");
+  assert.equal(store.read("codex"), null);
 });
 
 test("packdeck account connect codex ends when its input ends while the return port is taken", async (t) => {
@@ -673,7 +897,12 @@ test("the panel reports a taken ChatGPT return port and quitting stops a running
   const grok = await requests["packdeck.account.connect"]({ route: "grok" });
   while (!held) await new Promise((resolve) => setTimeout(resolve, 10));
   const stoppedAt = Date.now();
-  assert.deepEqual(requests["packdeck.stop-ai"](), { stopped: true });
+  const settled: string[] = [];
+  sending.catch(() => settled.push("send"));
+  requests["packdeck.account.connect.wait"]({ session: grok.session }).catch(() => settled.push("grok"));
+  // The quit goes ahead once stop-ai answers, so by then both must have finished stopping.
+  assert.deepEqual(await requests["packdeck.stop-ai"](), { stopped: true });
+  assert.deepEqual(settled.sort(), ["grok", "send"]);
   await assert.rejects(sending, /Send cancelled/);
   await assert.rejects(requests["packdeck.account.connect.wait"]({ session: grok.session }), /sign-in cancelled/);
   assert.ok(Date.now() - stoppedAt < 2000);

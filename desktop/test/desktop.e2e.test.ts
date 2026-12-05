@@ -15,6 +15,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type Page } from "playwright-core";
+import { openAccounts } from "../../src/accounts.ts";
+import { engineFromEnv } from "../../src/engine.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const fixtures = path.resolve(desktop, "..", "test", "fixtures");
@@ -467,6 +469,40 @@ test("a refused command time limit shows its reason in the panel", { timeout: 60
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
   const { page } = await launch(t, root, { ...scratch(root), PACKDECK_COMMAND_TIMEOUT_MS: "5m" });
   assert.equal(await errorText(page), "PACKDECK_COMMAND_TIMEOUT_MS must be a whole number of milliseconds above zero");
+});
+
+// Intent: the AI runner's plan: a Send can be cancelled, and quitting stops it and applies nothing. The Send
+// here waits for its sign-in's refresh, held by this test process, with no network call, so without the stop
+// the quit would wait for the lock's own one-minute limit. Closing the last window quits on every system.
+test("quitting during a running Send stops it at once and applies nothing", { timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
+  const engine = engineFromEnv({ ...inherited, ...env });
+  const imported = engine.stageFolder(path.join(root, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
+  engine.confirmDraft(imported.id);
+  engine.createProfile("Source");
+  engine.addToProfile("Source", "matt");
+  const mix = engine.stageMix("Mixed", ["Source"]);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const accounts = openAccounts(env.PACKDECK_ACCOUNTS_HOME!, env.PACKDECK_HOME!);
+  accounts.save({ route: "codex", access: "expired-access", refresh: "expired-refresh", expires: Date.now() - 1000, accountId: "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", connectedAt: Date.now() });
+  const lock = path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.lock");
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.pid, token: "held-by-the-test" }));
+  const app = await launch(t, root, env);
+  const main = await mainPid(app);
+  const sending = app.page.evaluate(([id, sha256]) => (window as any).packdeckRequest("packdeck.send", { id, agent: "codex", request: sha256, text: "Only testing skills" }), [mix.id, shown.sha256!]).catch(() => undefined);
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  assert.equal(alive(main), true, "the Send was still waiting when the window closed");
+  const closedAt = Date.now();
+  app.page.evaluate(() => window.close()).catch(() => undefined);
+  await until("the app to quit", Date.now() + 20_000, () => !alive(main));
+  assert.ok(Date.now() - closedAt < 10_000, `quit took ${Date.now() - closedAt} ms`);
+  await sending;
+  assert.equal(engine.inspectDraft(mix.id).selection, null);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")).token, "held-by-the-test");
+  assert.equal(accounts.read("codex")!.refresh, "expired-refresh");
 });
 
 // The packaging config's fuses must be what the packaged app carries.
