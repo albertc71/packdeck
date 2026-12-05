@@ -73,7 +73,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "account" && rest[0] === "disconnect") {
-    emit(engine.disconnect(required(rest[1], "account disconnect needs an account id: codex or grok")));
+    emit(await engine.disconnect(required(rest[1], "account disconnect needs an account id: codex or grok")));
     return;
   }
   if (command === "account" && rest[0] === "connect") {
@@ -81,18 +81,31 @@ async function main(): Promise<void> {
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
     const lines = readline.createInterface({ input: process.stdin, terminal: false });
+    let portBusy = false;
+    let inputEnded = false;
+    lines.once("close", () => { inputEnded = true; });
     // A pasted address finishes the ChatGPT sign-in when the browser cannot reach the local return address.
-    const pasted = (signal: AbortSignal) => new Promise<string>((resolve) => {
+    // When the return port is taken, the pasted address is the only way to finish, so input that ends first
+    // ends the sign-in; with the port free, the browser can still finish it.
+    const pasted = (signal: AbortSignal) => new Promise<string>((resolve, reject) => {
+      const noAddress = () => { if (portBusy) reject(new PackdeckError("input ended before an address was pasted; run account connect codex again and paste the address")); };
+      if (inputEnded) return noAddress();
       const take = (line: string) => {
         if (!line.trim()) return;
         lines.off("line", take);
+        lines.off("close", noAddress);
         resolve(line);
       };
       lines.on("line", take);
-      signal.addEventListener("abort", () => lines.off("line", take), { once: true });
+      lines.once("close", noAddress);
+      signal.addEventListener("abort", () => { lines.off("line", take); lines.off("close", noAddress); }, { once: true });
     });
+    const emitEvent = (event: SignInEvent) => {
+      if (event.event === "port-busy") portBusy = true;
+      signInEvent(event);
+    };
     try {
-      const account = await engine.connect(route, { signal: controller.signal, emit: signInEvent, pasted });
+      const account = await engine.connect(route, { signal: controller.signal, emit: emitEvent, pasted });
       if (!asJson) emit({ connected: account.route, account: account.label ?? null });
     } finally {
       lines.close();
