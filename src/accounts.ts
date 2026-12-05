@@ -92,6 +92,32 @@ function windowsUserSid(): string {
   return sid;
 }
 
+// Owner-only means no access entry for anyone else. Windows: the access list icacls saves, in SDDL, must
+// name only this account's security ID, and a folder's list must not inherit; macOS and Linux: owned by this
+// user with no group or other bits. Nothing is changed here, so a folder someone else opened is refused as it is.
+function assertPrivate(target: string, what: string): void {
+  if (process.platform === "win32") {
+    const sid = windowsUserSid();
+    const saved = path.join(os.tmpdir(), `packdeck-acl-${randomUUID()}.txt`);
+    try {
+      const run = spawnSync(system32("icacls"), [target, "/save", saved, "/q"], { encoding: "utf8", windowsHide: true });
+      if (run.status !== 0) throw new PackdeckError(`cannot read who may open ${what}`);
+      const dacl = fs.readFileSync(saved, "utf16le").match(/D:([A-Z]*)((?:\([^)]*\))*)/);
+      const entries = [...(dacl?.[2] ?? "").matchAll(/\(([^)]*)\)/g)].map((entry) => entry[1].split(";")[5]);
+      const folder = fs.lstatSync(target).isDirectory();
+      if (!dacl || entries.length === 0 || entries.some((entry) => entry !== sid) || (folder && !dacl[1].includes("P"))) {
+        throw new PackdeckError(`${what} can be opened by other accounts; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+      }
+    } finally {
+      fs.rmSync(saved, { force: true });
+    }
+    return;
+  }
+  const stat = fs.lstatSync(target);
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new PackdeckError(`${what} belongs to another user`);
+  if ((stat.mode & 0o077) !== 0) throw new PackdeckError(`${what} can be opened by other users; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+}
+
 function pause(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -128,7 +154,13 @@ export function isRoute(value: string): value is RouteId {
   return (ACCOUNT_ROUTES as string[]).includes(value);
 }
 
-export function openAccounts(home: string, library: string) {
+// recovery lets a test stop one process between the steps of recovering a dead holder's lock and run
+// others there, to replay an order of steps exactly.
+export interface AccountHooks {
+  recovery?: (step: "judged" | "claimed") => void | Promise<void>;
+}
+
+export function openAccounts(home: string, library: string, hooks?: AccountHooks) {
   if (overlaps(home, library)) throw new PackdeckError("the Packdeck accounts folder must be outside the Packdeck library; set PACKDECK_ACCOUNTS_HOME elsewhere");
   const file = (route: RouteId) => path.join(home, `${route}.json`);
 
@@ -142,13 +174,11 @@ export function openAccounts(home: string, library: string) {
     if (process.platform === "win32") {
       const sid = windowsUserSid();
       const run = spawnSync(system32("icacls"), [home, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`], { encoding: "utf8", windowsHide: true });
-      if (run.status !== 0) throw new PackdeckError(`cannot make the accounts folder private: ${(run.stdout || run.stderr || "").trim()}`);
-      return;
+      if (run.status !== 0) throw new PackdeckError("cannot make the accounts folder private");
+    } else if (typeof process.getuid !== "function" || fs.lstatSync(home).uid === process.getuid()) {
+      fs.chmodSync(home, 0o700);
     }
-    fs.chmodSync(home, 0o700);
-    const stat = fs.statSync(home);
-    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new PackdeckError(`the accounts folder ${home} belongs to another user`);
-    if ((stat.mode & 0o077) !== 0) throw new PackdeckError(`the accounts folder ${home} is readable by others`);
+    assertPrivate(home, `the accounts folder ${home}`);
   }
 
   function read(route: RouteId): Account | null {
@@ -156,6 +186,9 @@ export function openAccounts(home: string, library: string) {
     try {
       const stat = fs.lstatSync(file(route));
       if (!stat.isFile()) throw new PackdeckError(`the ${route} account file is not a plain file; disconnect and connect again`);
+      if (!fs.lstatSync(home).isDirectory()) throw new PackdeckError(`the accounts folder ${home} is a link; set PACKDECK_ACCOUNTS_HOME to a plain folder`);
+      assertPrivate(home, `the accounts folder ${home}`);
+      assertPrivate(file(route), `the ${route} account file`);
       text = fs.readFileSync(file(route), "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -190,17 +223,24 @@ export function openAccounts(home: string, library: string) {
     }
   }
 
-  // One holder per account across processes. A claim is a folder that already holds its owner record, renamed
-  // into place in one step, so a lock never exists without its owner. A holder that died leaves its folder;
-  // a waiter that sees its process gone first creates recovery inside it, which only one waiter can, then
-  // reads the owner again, so it never retires a lock a live process has just claimed.
+  // One holder per account across processes. A claim is a folder that already holds its owner record, with a
+  // token new to this claim, renamed into place in one step, so a lock never exists without its owner.
+  // A holder that died leaves its folder; recovering it is bound to that folder's token:
+  //   1. read the owner and see its process gone;
+  //   2. link a marker named for the token and a number into the lock, which only one process can do for a
+  //      name; a marker whose maker died too is passed over for the next number, so a crash cannot stick;
+  //   3. read the owner again: the same token means the dead holder's folder is still the one in place, and
+  //      no one else can retire it, so it is renamed away. Another token means the folder changed meanwhile;
+  //      the marker stays in that folder under the old token, where it blocks no one, and goes when it does.
   async function withLock<T>(route: RouteId, signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
     secureFolder();
     const lock = path.join(home, `${route}.lock`);
     const candidate = fs.mkdtempSync(path.join(home, `.${route}-claim-`));
+    const marker = path.join(home, `.${route}-recovery-${randomUUID()}`);
     const deadline = Date.now() + LOCK_WAIT_MS;
     try {
-      fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid }));
+      fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid, token: randomUUID() }));
+      fs.writeFileSync(marker, JSON.stringify({ pid: process.pid }));
       for (;;) {
         if (signal?.aborted) throw signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError("cancelled");
         try {
@@ -211,12 +251,13 @@ export function openAccounts(home: string, library: string) {
           // being retired at that moment; either way the next round looks again.
           if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
         }
-        if (recoverDeadHolder(lock)) continue;
+        if (await recoverDeadHolder(lock, marker)) continue;
         if (Date.now() > deadline) throw new PackdeckError(`another Packdeck process is refreshing or changing the ${route} sign-in; try again`);
         await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
       }
     } finally {
       fs.rmSync(candidate, { recursive: true, force: true });
+      fs.rmSync(marker, { force: true });
     }
     try {
       return await operation();
@@ -227,28 +268,26 @@ export function openAccounts(home: string, library: string) {
     }
   }
 
-  function recoverDeadHolder(lock: string): boolean {
-    const claim = path.join(lock, "recovery");
-    let fd: number;
-    try {
-      fd = fs.openSync(claim, "wx");
-    } catch {
-      return false;
+  async function recoverDeadHolder(lock: string, marker: string): Promise<boolean> {
+    const owner = readRecord(path.join(lock, "owner.json"));
+    if (!owner || typeof owner.token !== "string" || !processGone(owner.pid)) return false;
+    await hooks?.recovery?.("judged");
+    for (let number = 0; ; number++) {
+      const claim = path.join(lock, `recovery-${owner.token}-${number}`);
+      try {
+        fs.linkSync(marker, claim);
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+        if (!processGone(readRecord(claim)?.pid)) return false;
+      }
     }
-    let moved = false;
-    try {
-      if (!holderGone(lock)) return false;
-      fs.closeSync(fd);
-      fd = -1;
-      const retired = path.join(home, `.retired-lock-${randomUUID()}`);
-      renameRetrying(lock, retired);
-      moved = true;
-      fs.rmSync(retired, { recursive: true, force: true });
-      return true;
-    } finally {
-      if (fd >= 0) fs.closeSync(fd);
-      if (!moved) fs.rmSync(claim, { force: true });
-    }
+    await hooks?.recovery?.("claimed");
+    if (readRecord(path.join(lock, "owner.json"))?.token !== owner.token) return false;
+    const retired = path.join(home, `.retired-lock-${randomUUID()}`);
+    renameRetrying(lock, retired);
+    fs.rmSync(retired, { recursive: true, force: true });
+    return true;
   }
 
   return {
@@ -274,16 +313,20 @@ export function openAccounts(home: string, library: string) {
   };
 }
 
-function holderGone(lock: string): boolean {
-  let owner: { pid?: unknown };
+function readRecord(file: string): { pid?: unknown; token?: unknown } | null {
   try {
-    owner = JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8"));
+    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    return value && typeof value === "object" ? value : null;
   } catch {
-    return false;
+    return null;
   }
-  if (!Number.isSafeInteger(owner.pid) || (owner.pid as number) <= 0 || owner.pid === process.pid) return false;
+}
+
+// Only a process the system says does not exist is gone; an unreadable record or this process is not.
+function processGone(pid: unknown): boolean {
+  if (!Number.isSafeInteger(pid) || (pid as number) <= 0 || pid === process.pid) return false;
   try {
-    process.kill(owner.pid as number, 0);
+    process.kill(pid as number, 0);
     return false;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ESRCH";
