@@ -614,8 +614,8 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     const unfinishedBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](/Unfinished.md \"Secret plans for later.", agents: ["claude"], kind: "skill" }));
     // A drive root written with its colon escaped is still a local root once the escape is read.
     const escapedUnfinishedBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](C\\:\\EscapedUnfinished.md \"Secret plans for later.", agents: ["claude"], kind: "skill" }));
-    // A heading starts a new block, so its closing parenthesis cannot complete the link above it.
-    const crossedBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](/CrossedBlock.md\n# Secret plans)", agents: ["claude"], kind: "skill" }));
+    // A list item starts a new block, so the title and parenthesis on it cannot complete the link above it.
+    const crossedBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](/CrossedBlock.md \"Secret\n- plans\")", agents: ["claude"], kind: "skill" }));
     const plainLinkDraft = await request("packdeck.draft.build", { text: "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(2026(draft)).md \"Notes\"), [wrapped](/PlainWrapped.md\n\"Wrapped notes\"\n), [titled](/PlainTitled.md\n\"/Title Path.md\"\n) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md\nKeep \"/usr Private/SystemQuoted.md\" apart from /usr/bin/env.", agents: ["claude"], kind: "skill" });
     const plainLinkBuild = (await request("packdeck.draft.request", { id: plainLinkDraft.id })).prompt.text as string;
     const rootsDraft = await request("packdeck.draft.build", { text: "Keep roots", agents: ["claude"], kind: "skill" });

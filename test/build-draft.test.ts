@@ -801,8 +801,8 @@ test("a review request names no absolute path of any computer, and shares only t
   write("skills/unfinished-title/SKILL.md", skillText("unfinished-title", "Keeps links.", "Notes: [notes](/Unfinished.md \"Secret plans for later.\n"));
   // A drive root written with its colon escaped is still a local root once the escape is read.
   write("skills/escaped-drive/SKILL.md", skillText("escaped-drive", "Keeps links.", "Notes: [notes](C\\:\\EscapedDrive.md \"Secret plans for later.\n"));
-  // A heading starts a new block, so its closing parenthesis cannot complete the link above it.
-  write("skills/crossed-block/SKILL.md", skillText("crossed-block", "Keeps links.", "Notes: [notes](/CrossedBlock.md\n# Later heading)\n"));
+  // A list item starts a new block, so the title and parenthesis on it cannot complete the link above it.
+  write("skills/crossed-block/SKILL.md", skillText("crossed-block", "Keeps links.", "Notes: [notes](/CrossedBlock.md \"Later\n- plans\")\n"));
   write(".claude-plugin/plugin.json", JSON.stringify({ name: "paths-pack", description: `Built in ${source}`, version: "1.0.0" }));
   write("LICENSE", "MIT License\n");
   write("commands/notes.md", "Write notes.\n");
@@ -1326,8 +1326,8 @@ test("the packdeck command refuses nested credentials and punctuated paths, keep
   const plainLinkRequest = run(env, "request", JSON.parse(plainLink.stdout).id);
   assert.match(plainLinkRequest.stdout, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\), \[nested\]\(<local path> "Notes"\), \[wrapped\]\(<local path>\n"Wrapped notes"\n\), \[titled\]\(<local path>\n"<local path>"\n\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>\nKeep "<local path>" apart from \/usr\/bin\/env\./);
   assert.doesNotMatch(`${plainLinkRequest.stdout}${plainLinkRequest.stderr}`, /PlainRoot|PlainDrive|PlainRef|PlainNested|PlainWrapped|PlainTitled|Title Path|SystemQuoted|Private|2026|draft\)/);
-  // A heading starts a new block, so its closing parenthesis cannot complete the link above it.
-  for (const text of ["Keep [notes](/Unfinished.md \"Secret plans for later.", "Keep [notes](C\\:\\Unfinished.md \"Secret plans for later.", "Keep [notes](/Unfinished.md\n# Secret plans)"]) {
+  // A list item starts a new block, so the title and parenthesis on it cannot complete the link above it.
+  for (const text of ["Keep [notes](/Unfinished.md \"Secret plans for later.", "Keep [notes](C\\:\\Unfinished.md \"Secret plans for later.", "Keep [notes](/Unfinished.md \"Secret\n- plans for later\")"]) {
     const unfinished = run(env, "stage", "build", "--text", text, "--json");
     assert.equal(unfinished.status, 1);
     assert.match(unfinished.stderr, /names a local path without quotes whose end cannot be told apart/);
