@@ -161,11 +161,14 @@ export interface Tunnel {
   url: string;
   // The bytes the source has sent through every tunnel so far.
   readonly received: number;
+  // Whether something the source sent is waiting for release.
+  readonly holding: boolean;
   // Holds what the source sends once `bytes` more have arrived, until release, so Git can finish
   // nothing past that point before the caller has read what it needs from Git first. From then on
   // the tunnel closes once the source has sent maxBytes in all.
   holdAfter(bytes: number, maxBytes: number): void;
-  release(): void;
+  // Passes on what is held; with `more`, holds again once that many more bytes have arrived.
+  release(more?: number): void;
   close(): void;
 }
 
@@ -217,11 +220,16 @@ export function openTunnel(authority: string, address: ResolvedAddress, port: nu
       const upstream = connect(address, port);
       track(upstream);
       // What the source sent before it closed still reaches Git once a hold on it is released.
+      // A source that closes normally has everything already written reach Git before the
+      // client's end; a failed connection ends the client at once. A cutoff or a cancel closes
+      // every socket itself.
       let waiting = false;
       let ended = false;
-      upstream.on("close", () => {
+      upstream.on("close", (failed) => {
         ended = true;
-        if (!waiting) client.destroy();
+        if (waiting) return;
+        if (failed) client.destroy();
+        else client.end();
       });
       client.on("close", () => upstream.destroy());
       upstream.once("connect", () => {
@@ -259,12 +267,13 @@ export function openTunnel(authority: string, address: ResolvedAddress, port: nu
       resolve({
         url: `http://packdeck:${password}@127.0.0.1:${local}`,
         get received() { return received; },
+        get holding() { return held.length > 0; },
         holdAfter(bytes, limit) {
           holdAt = received + bytes;
           maxBytes = limit;
         },
-        release() {
-          holdAt = null;
+        release(more = Infinity) {
+          holdAt = more === Infinity ? null : received + more;
           for (const send of held.splice(0)) send();
         },
         close() { server.close(); closeAll(); },

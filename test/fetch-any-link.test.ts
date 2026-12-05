@@ -16,12 +16,22 @@ import { describePack } from "../src/store.ts";
 import { parseLink } from "../src/link-source.ts";
 import { fetchPublic, openTunnel, type NetworkOptions, type ResolvedAddress, type TransportResponse } from "../src/net-guard.ts";
 import net from "node:net";
-import { answer, fixture, fixtureGitEnv, githubAddress, gitTrace, localGithubFixture, refList, runGit, stageLocalGithub } from "./local-git.ts";
+import { answer, fixture, fixtureGitEnv, githubAddress, gitTrace, localGithubFixture, refList, runGit, stageLocalGithub, type FixtureServer } from "./local-git.ts";
 
 function workspace() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-link-"));
   const env = { ...process.env, PACKDECK_HOME: path.join(dir, "library"), PACKDECK_CLAUDE_HOME: path.join(dir, "claude"), PACKDECK_CODEX_HOME: path.join(dir, "codex"), PACKDECK_GEMINI_HOME: path.join(dir, "gemini"), PACKDECK_GROK_HOME: path.join(dir, "grok"), PACKDECK_AGENTS_SKILLS: path.join(dir, "agents"), PACKDECK_REGISTER_CLI: "0" };
   return { dir, env };
+}
+
+// Takes away this account's right to read a file's contents; a program that already has the file
+// open keeps writing to it.
+function denyReading(file: string) {
+  if (process.platform !== "win32") return fs.chmodSync(file, 0o200);
+  const account = /"(S-1-[\d-]+)"/.exec(spawnSync("whoami", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true }).stdout)?.[1];
+  assert.ok(account, "this account's security identifier");
+  const result = spawnSync("icacls", [file, "/deny", `*${account}:(RD)`], { encoding: "utf8", windowsHide: true });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
 }
 
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -761,14 +771,27 @@ test("the object count in a Git pack's header, over what a source within the lim
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });
 
-test("a Git trace Packdeck cannot read stops the stage and removes its scratch", async (t) => {
+test("a Git trace Packdeck cannot read stops the stage, the fetch waiting on the host and its tunnel, and removes its scratch", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const repo = localGithubFixture(dir);
-  // A folder where Packdeck's trace file goes: Git writes its trace files inside it, and reading
-  // it as a file fails.
-  const seen = { sent: 0, atStart: (draft: string) => fs.mkdirSync(path.join(draft, "fetch-events.json")) };
+  let events = "";
+  const seen: FixtureServer = {
+    sent: 0,
+    atStart: (draft) => { events = path.join(draft, "fetch-events.json"); },
+    // Only Packdeck's fetch writes this trace, so the first request made once it exists is the
+    // fetch's. The fixture leaves it unanswered and, while Git waits on it, makes the trace
+    // unreadable to Packdeck; Git, which already has it open, can still write to it.
+    hold: () => {
+      if (seen.held || !events || !fs.existsSync(events)) return false;
+      denyReading(events);
+      return true;
+    },
+  };
   await assert.rejects(stageLocalGithub(env, repo, undefined, {}, [], seen), /could not read Git's trace/);
+  assert.equal(seen.held, 1);
+  // The stopped fetch's connection closed before the fixture's teardown would have closed it.
+  assert.equal(seen.openAtTeardown, 0);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });
 
@@ -853,27 +876,37 @@ test("submodule placeholders in a Git source count toward the 10,000 entries wit
   assert.ok("choices" in draft);
 });
 
-test("a Git source with more than a megabyte of refs stages its default branch and a branch named in a link", async (t) => {
+test("a Git source with more than a megabyte of refs stages its default branch and the branch a long tree link names, under both protocol versions", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const repo = localGithubFixture(dir);
-  // 16,000 branches list as about 1.2 MB, more than Git's output may be when Packdeck reads it.
-  // A server speaking version 0 of Git's protocol sends every ref before the pack, in the fetch's
-  // own negotiation as well as in each listing.
   const head = runGit(repo, ["rev-parse", "HEAD"]);
-  const refs = Array.from({ length: 16000 }, (_, index) => `${head} refs/heads/topic/branch-number-${String(index).padStart(5, "0")}\n`);
+  // A branch whose commit adds the tdd skill 150 folders down. A link to it names 155 folders,
+  // and the branch names their leading runs could be, two each, are more than a command line
+  // holds.
+  const deep = `skills/${"a/".repeat(150)}tdd`;
+  const blob = runGit(repo, ["hash-object", "-w", "--stdin"], tddSkill.toString("utf8"));
+  runGit(repo, ["update-index", "--add", "--cacheinfo", `100644,${blob},${deep}/SKILL.md`]);
+  const branch = runGit(repo, ["commit-tree", runGit(repo, ["write-tree"]), "-p", head, "-m", "Deep"]);
+  runGit(repo, ["read-tree", "HEAD"]);
+  runGit(repo, ["update-ref", "refs/heads/topic/branch-number-15999", branch]);
+  // 16,000 more branches, about 1.6 MB of refs, whose names all end in that branch's name: Git's
+  // listing prints each of them for it too. A host speaking version 0 of Git's protocol sends
+  // every ref before the pack, in the fetch's own negotiation as well as in each listing.
+  const refs = Array.from({ length: 16000 }, (_, index) => `${head} refs/heads/topic/${String(index).padStart(5, "0")}/refs/heads/topic/branch-number-15999\n`);
   fs.appendFileSync(path.join(repo, ".git", "packed-refs"), refs.join(""));
   assert.ok(refs.join("").length > 1024 * 1024);
-  assert.equal(runGit(repo, ["rev-parse", "--verify", "refs/heads/topic/branch-number-15999"]), head);
+  assert.equal(runGit(repo, ["rev-parse", "--verify", "refs/heads/topic/15999/refs/heads/topic/branch-number-15999"]), head);
   for (const oldProtocol of [true, false]) {
+    const what = oldProtocol ? "protocol version 0" : "protocol version 2";
     const draft = await stageLocalGithub(env, repo, undefined, {}, [], { sent: 0, oldProtocol });
-    assert.ok("choices" in draft, oldProtocol ? "protocol version 0" : "protocol version 2");
-    fs.rmSync(path.join(env.PACKDECK_HOME, "drafts", draft.id), { recursive: true, force: true });
+    assert.equal("choices" in draft && draft.version, head, what);
+    // A listing that fails is reported as what the link resolved to, with its message, so the
+    // assertion below names it.
+    const resolved = await stageLocalGithub(env, repo, `https://github.com/example/skills/tree/topic/branch-number-15999/${deep}`, {}, [], { sent: 0, oldProtocol }).then((named) => "choices" in named ? named.version : "no draft", (error: Error) => error.message.slice(0, 400));
+    assert.equal(resolved, branch, what);
+    fs.rmSync(path.join(env.PACKDECK_HOME, "drafts"), { recursive: true, force: true });
   }
-  // Packdeck lists only the refs a link could name, here the folders the link's path begins with.
-  const named = await stageLocalGithub(env, repo, "https://github.com/example/skills/tree/topic/branch-number-15999/skills");
-  assert.ok("choices" in named);
-  assert.equal(named.version, head);
 });
 
 test("Git's tunnel reaches only the named site at the checked address and closes past the byte limit", async (t) => {

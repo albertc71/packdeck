@@ -82,7 +82,7 @@ function githubCertificate() {
 // http-backend. Git's file transport starts upload-pack through sh.exe on Windows, which fails
 // now and then before it runs; http-backend starts upload-pack as Git itself, with no shell, on
 // every platform.
-type FixtureServer = { sent: number; oldProtocol?: boolean; atStart?: (draft: string) => void };
+export type FixtureServer = { sent: number; oldProtocol?: boolean; atStart?: (draft: string) => void; hold?: () => boolean; held?: number; openAtTeardown?: number };
 
 function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: number; errors: string[]; close: () => Promise<void> }> {
   const errors: string[] = [];
@@ -95,7 +95,15 @@ function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: num
     else try { process.kill(-backend.pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
   };
   const backends = new Set<ReturnType<typeof spawn>>();
+  const heldOpen = new Set<unknown>();
   const server = https.createServer(githubCertificate(), (request, response) => {
+    if (seen.hold?.()) {
+      seen.held = (seen.held ?? 0) + 1;
+      heldOpen.add(response);
+      response.on("close", () => heldOpen.delete(response));
+      request.resume();
+      return;
+    }
     const url = new URL(request.url ?? "/", "https://github.com");
     const backend = spawn("git", ["http-backend"], {
       env: {
@@ -181,6 +189,11 @@ function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: num
       port,
       errors,
       close: async () => {
+        // A held request is left to its client for up to ten seconds, so a client that stops
+        // without closing its connection is seen here rather than hidden by the teardown.
+        const deadline = Date.now() + 10000;
+        while (heldOpen.size > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+        seen.openAtTeardown = heldOpen.size;
         for (const socket of sockets) socket.destroy();
         for (const backend of backends) stopBackend(backend);
         await Promise.all(running);
@@ -208,7 +221,9 @@ export function gitTrace(dir: string): { commands: string[]; started: string[] }
 // own settings stay as they are. `config` adds more of that home's settings, standing in for a
 // person's Git configuration. `seen.sent` counts the bytes the fixture's server has sent, and
 // `seen.oldProtocol` makes it answer as a host that speaks only version 0 of Git's protocol.
-// `seen.atStart` is given the draft's folder before Git runs. A
+// `seen.atStart` is given the draft's folder before Git runs. Each request for which `seen.hold`
+// answers true is never answered: `seen.held` counts them, and `seen.openAtTeardown` how many
+// were still open when the fixture's server was stopped. A
 // failure other than Packdeck's own refusal reports what the fixture saw, so a fixture fault is
 // told apart from a product one.
 export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, source = "https://github.com/example/skills", options: StageOptions = {}, config: [string, string][] = [], seen: FixtureServer = { sent: 0 }) {
