@@ -173,10 +173,14 @@ function settingsCredential(text: string, relative: string, continuedOnly = fals
   const lines = text.split(/\r?\n/);
   const indent = (line: string) => /^[ \t]*/.exec(line)![0].length;
   const keys = (line: string) => [...line.matchAll(SETTINGS_KEY), ...(!continuedOnly && SPACED_FORMATS.test(relative) ? line.matchAll(SPACED_KEY) : [])];
+  // YAML may also write a list under a key at the key's own indent, as in password:\n- hunter2, when the key starts
+  // its line; prose such as "Set the token:" before a list does not.
+  const listUnder = (line: string, at: number, next: string) =>
+    /^[ \t]*["']?$/.test(line.slice(0, at)) && indent(next) === indent(line) && /^[ \t]*-(?:[ \t]|$)/.test(next);
   return lines.some((line, at) => keys(line).some((match) => {
     const rest = line.slice(match.index + match[0].length).trim();
     const next = lines.slice(at + 1).find((later) => later.trim() !== "");
-    if (rest === "" || /^[|>][-+0-9]*$/.test(rest)) return next !== undefined && (indent(next) > indent(line) || (rest === "" && /^[ \t]*[{["']/.test(next)));
+    if (rest === "" || /^[|>][-+0-9]*$/.test(rest)) return next !== undefined && (indent(next) > indent(line) || (rest === "" && (/^[ \t]*[{["']/.test(next) || listUnder(line, match.index, next))));
     if (rest.endsWith("\\")) return true;
     const quote = rest[0] === '"' ? /^"((?:[^"\\]|\\.)*)"(.*)$/.exec(rest) : rest[0] === "'" ? /^'((?:[^']|'')*)'(.*)$/.exec(rest) : null;
     if (rest[0] === '"' || rest[0] === "'") return quote === null || (!continuedOnly && (!/^\s*(?:$|[,}\]#])/.test(quote[2]) || settingsValueReal(quote[1])));
@@ -408,7 +412,8 @@ const QUOTED = 0;
 // before a letter is a Windows separator, so <\Plans.md> names a file at the root of the current drive. A destination that does not close on its line is not a link, and is read
 // as any other path, so a name running on after it has no known end.
 const ESCAPABLE = String.raw`[!-/:-@[-\x60{-~]`;
-const AT_ANGLE_LINK = String.raw`(?<=\](?:\(|:)[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)?<)`;
+const AT_LINK = String.raw`\](?:\(|:)[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)?`;
+const AT_ANGLE_LINK = String.raw`(?<=${AT_LINK}<)`;
 const LOCAL_ROOT = String.raw`(?:/(?!${SYSTEM})(?=[^\s>])|${HOME}${SEP}|[A-Za-z]:${SEP}|\\{2,}|\\(?!${ESCAPABLE})(?=\S)|file:)`;
 const ANGLE_LINK = new RegExp(String.raw`${AT_ANGLE_LINK}(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])+(?=>)`, "g");
 // The whole destination is read first, then judged as written and with its escapes read, so <\/srv/plan.md> is
@@ -417,7 +422,12 @@ const LOCAL_START = new RegExp(String.raw`^${LOCAL_ROOT}`, "i");
 const ANGLE_OPEN = new RegExp(String.raw`${AT_ANGLE_LINK}\\?${LOCAL_ROOT}`, "i");
 const localDestination = (destination: string) =>
   LOCAL_START.test(destination) || LOCAL_START.test(destination.replace(new RegExp(String.raw`\\(${ESCAPABLE})`, "g"), "$1"));
-const angleLinks = (text: string) => text.replace(ANGLE_LINK, (destination) => localDestination(destination) ? "<local path>" : destination);
+// A destination written without angle brackets, as in [notes](/Plans.md) or [notes]: \Plans.md, holds no space, so
+// it is read whole too, one folder or many, when what follows it closes a link: the closing parenthesis, a title or
+// the line's end. Text such as [x](/srv/My Plans.md) is no link, and is read as any other path.
+const PLAIN_LINK = new RegExp(String.raw`(?<=${AT_LINK})(?![<\s])(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|\([^\s()\\]*\)|[^\s<>()\\])+(?=[ \t]*(?:[)"']|\r?\n|$)|[ \t]+\()`, "g");
+const angleLinks = (text: string) => text.replace(ANGLE_LINK, (destination) => localDestination(destination) ? "<local path>" : destination)
+  .replace(PLAIN_LINK, (destination) => localDestination(destination) ? "<local path>" : destination);
 const FILE_URL = 1;
 // The paths that may run on into words, for the ambiguity rule below: file URL, drive, network, Unix, home and
 // drive-root.

@@ -574,7 +574,7 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/notes/registry.md", `Log in with:\n\n    ${JSON.stringify({ auth: Buffer.from("deploy:Pa55word-2026").toString("base64") })}\n`);
   write("skills/deploy/notes/api.md", "Call it with\n\nAuthorization: Bearer 9f8e7d6c5b4a39281706\n");
   write("skills/deploy/notes/settings.yaml", "client_secret: q8Zr2mXk7Lw4\n");
-  write("skills/deploy/notes/template.md", "Set api_key: <your key> and password: ${DEPLOY_PASSWORD} first.\n");
+  write("skills/deploy/notes/template.md", "Set api_key: <your key> and password: ${DEPLOY_PASSWORD} first.\nRotate the token:\n- weekly\n");
   // A JSON Authorization field and a password of letters only are credentials as much as a token is.
   write("skills/deploy/notes/client.json", JSON.stringify({ headers: { Authorization: "Bearer abcdefghijklmnopqrstuvwx" } }));
   write("skills/deploy/notes/database.md", "Connect with password = \"correcthorsebatterystaple\".\n");
@@ -598,6 +598,9 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/settings/split.yaml", "password: required, hunter2\n");
   write("skills/deploy/settings/block.yaml", "token: >\n  folded-hunter2\n");
   write("skills/deploy/settings/below.yaml", "secret:\n  nested-hunter2\n");
+  // YAML may write a list under a key at the key's own indent; prose before a list, as in the template, is no key.
+  write("skills/deploy/settings/aligned.yaml", "token:\n- aligned-hunter2\n");
+  write("skills/deploy/notes/aligned-excerpt.md", "```yaml\npassword:\n- aligned-excerpt-hunter2\n```\n");
   write("skills/deploy/settings/next-line.json", "{\n  \"password\":\n    \"json-hunter2\"\n}\n");
   write("skills/deploy/settings/continued.properties", "db.password=\\\n  continued-hunter2\n");
   // A JSON value is judged whole, a list or object under a credential key included, and a properties key may be
@@ -650,6 +653,7 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/.kube/config", "a file that holds credentials by name"],
     ["skills/deploy/auth.json", "a file that holds credentials by name"],
     ["skills/deploy/notes/after-quote.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/aligned-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/api.md", "looks like it holds a credential"],
     ["skills/deploy/notes/client.json", "looks like it holds a credential"],
     ["skills/deploy/notes/continued-excerpt.md", "looks like it holds a credential"],
@@ -675,6 +679,7 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/short.md", "looks like it holds a credential"],
     ["skills/deploy/notes/tabbed-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/team.md", "looks like it holds a credential"],
+    ["skills/deploy/settings/aligned.yaml", "looks like it holds a credential"],
     ["skills/deploy/settings/app.properties", "looks like it holds a credential"],
     ["skills/deploy/settings/app.yaml", "looks like it holds a credential"],
     ["skills/deploy/settings/below.yaml", "looks like it holds a credential"],
@@ -700,7 +705,8 @@ test("credential stores and fields stay out of a request whatever their names or
     "> - Notes:\n>   ```md\n>   Notes.\n> After the list.\n> ```properties\n> db.password   pasted-hunter2\n> ```",
     "- Notes:\n  > ```md\n  > Notes.\n> After the list.\n> ```properties\n> db.password   pasted-hunter2\n> ```",
     "- Notes:\n\n\t> ```properties\n\t> db.password   pasted-hunter2\n\t> ```",
-    "Example:\n\n    ```md\n    Notes.\nAfter the example.\n```properties\ndb.password   pasted-hunter2\n```"]) {
+    "Example:\n\n    ```md\n    Notes.\nAfter the example.\n```properties\ndb.password   pasted-hunter2\n```",
+    "Use these settings:\n```yaml\npassword:\n- pasted-hunter2\n```"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), /looks like it holds a credential/, text);
   }
 });
@@ -745,6 +751,9 @@ test("a review request names no absolute path of any computer, and shares only t
     "Web link: [site](<https://example.com/Public Page>).",
     // A quoted name straight under the root is a path, though a quoted slash command is not.
     "Quoted root file: \"/Quoted Root.md\" and '\\Quoted Drive.md', run `/review`.",
+    // A link destination without angle brackets is read whole too, though a web link and a slash command are not paths.
+    "Plain link: [notes](/PlainRoot.md), [drive](\\PlainDrive.md) and [site](https://example.com/public), run /review.",
+    "[ref]: /PlainRef.md",
     "Short: /Morgan Archive/budget.md.",
     "Program: C:\\Program Files\\Acme Corp\\morgan private\\secret plan.md.",
     // A home path, a path from the drive's root and a file URL name local files as the checks read them.
@@ -786,14 +795,14 @@ test("a review request names no absolute path of any computer, and shares only t
   }
   assert.doesNotMatch(security.prompt.text, /Secret|Plans live|Escaped Plans|Short Plans|Drive Plans/);
   assert.match(security.prompt.text, /Source: ~\./);
-  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget", "team:alpha", "it's mine", "angle ledger", "/srv", "Angle Budget", "Padded Budget", "Quoted Budget", "Escaped Budget", "Escaped Root", "Drive Root", "Quoted Root", "Quoted Drive"]) {
+  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget", "team:alpha", "it's mine", "angle ledger", "/srv", "Angle Budget", "Padded Budget", "Quoted Budget", "Escaped Budget", "Escaped Root", "Drive Root", "Quoted Root", "Quoted Drive", "PlainRoot", "PlainDrive", "PlainRef"]) {
     assert.equal(security.prompt.text.includes(local), false, local);
   }
   // The checks name a link target only up to its first space, so a finding about </Angle Budget.md> would name /Angle.
   assert.deepEqual([...new Set(security.prompt.text.match(/refers to [^,]*/g))], ["refers to <local path>"]);
   assert.match(security.prompt.text, /Runs \/usr\/bin\/env node with \.\/scripts\/run\.sh\./);
   assert.match(security.prompt.text, /Program: <local path>\./);
-  assert.match(security.prompt.text, /Quoted angle link: \[notes\]\(\\n> <<local path>>\)\.\\nEscaped angle link: \[notes\]\(<<local path>>\)\.\\nEscaped root link: \[notes\]\(<<local path>>\)\.\\nDrive root link: \[notes\]\(<<local path>>\)\.\\nWeb link: \[site\]\(<https:\/\/example\.com\/Public Page>\)\.\\nQuoted root file: \\"<local path>\\" and '<local path>', run `\/review`\./);
+  assert.match(security.prompt.text, /Quoted angle link: \[notes\]\(\\n> <<local path>>\)\.\\nEscaped angle link: \[notes\]\(<<local path>>\)\.\\nEscaped root link: \[notes\]\(<<local path>>\)\.\\nDrive root link: \[notes\]\(<<local path>>\)\.\\nWeb link: \[site\]\(<https:\/\/example\.com\/Public Page>\)\.\\nQuoted root file: \\"<local path>\\" and '<local path>', run `\/review`\.\\nPlain link: \[notes\]\(<local path>\), \[drive\]\(<local path>\) and \[site\]\(https:\/\/example\.com\/public\), run \/review\.\\n\[ref\]: <local path>\\n/);
   assert.match(security.prompt.text, /Home: <local path>\.\\nUser home: <local path>\.\\nDrive root: <local path>\./);
   assert.match(security.prompt.text, /Link: <local path>\.\\nHost link: <local path>\./);
   assert.match(security.prompt.text, /Quoted Unix: \\"<local path>\\" and '<local path>'\./);
@@ -1284,6 +1293,15 @@ test("the packdeck command refuses nested credentials and punctuated paths, keep
   const quotedRootRequest = run(env, "request", JSON.parse(quotedRoot.stdout).id);
   assert.match(quotedRootRequest.stdout, /Keep "<local path>" and '<local path>' as `\/review` says\./);
   assert.doesNotMatch(`${quotedRootRequest.stdout}${quotedRootRequest.stderr}`, /Quoted Root|Quoted Drive/);
+  const alignedList = run(env, "stage", "build", "--text", "Use these settings:\n```yaml\npassword:\n- cli-hunter2\n```", "--json");
+  assert.equal(alignedList.status, 1);
+  assert.match(alignedList.stderr, /looks like it holds a credential/);
+  assert.doesNotMatch(`${alignedList.stdout}${alignedList.stderr}`, /hunter2/);
+  const plainLink = run(env, "stage", "build", "--text", "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md", "--json");
+  assert.equal(plainLink.status, 0, plainLink.stderr);
+  const plainLinkRequest = run(env, "request", JSON.parse(plainLink.stdout).id);
+  assert.match(plainLinkRequest.stdout, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>/);
+  assert.doesNotMatch(`${plainLinkRequest.stdout}${plainLinkRequest.stderr}`, /PlainRoot|PlainDrive|PlainRef/);
   const unclosedDrive = run(env, "stage", "build", "--text", "Keep notes like [notes](<\\Drive Plans.md) for later.", "--json");
   assert.equal(unclosedDrive.status, 1);
   assert.match(unclosedDrive.stderr, /names a local path without quotes whose end cannot be told apart/);
