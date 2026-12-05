@@ -32,6 +32,7 @@ import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
 import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from "./accounts.ts";
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
+import { antigravityLogin, antigravitySignedIn, findAgy, type AgyProgram } from "./antigravity.ts";
 import { parseReplyText, PASTED_DRAFT_BYTES } from "./replies.ts";
 
 export interface EngineOptions extends ApplyOptions {
@@ -39,6 +40,8 @@ export interface EngineOptions extends ApplyOptions {
   // Packdeck's own sign-ins; without it every AI route is off.
   accountsHome?: string;
   endpoints?: Endpoints;
+  // The installed Antigravity program; without it the Antigravity route is off.
+  agy?: () => AgyProgram | null;
 }
 
 export interface SendRecord {
@@ -72,7 +75,7 @@ export function openEngine(options: EngineOptions) {
     accounts ??= openAccounts(options.accountsHome, options.home);
     return accounts;
   };
-  const runner = () => createRunner({ accounts: options.accountsHome ? accountStore() : null, endpoints: options.endpoints });
+  const runner = () => createRunner({ accounts: options.accountsHome ? accountStore() : null, endpoints: options.endpoints, agy: options.agy });
   const engine = {
     add(source: string, skillFolders: string[] = []) {
       return addPackAtomic(options.home, source, skillFolders);
@@ -132,11 +135,23 @@ export function openEngine(options: EngineOptions) {
       return accountStore().remove(id);
     },
     connect(route: string, signIn: SignInOptions) {
-      if (!isRoute(route)) throw new PackdeckError("account connect needs codex or grok");
+      if (!isRoute(route)) throw new PackdeckError("account connect needs codex, grok or antigravity");
       const store = accountStore();
       store.check();
       const withEndpoints = { ...signIn, endpoints: signIn.endpoints ?? options.endpoints };
       return route === "codex" ? connectCodex(store, withEndpoints) : connectGrok(store, withEndpoints);
+    },
+    // Antigravity keeps its own sign-in, one for the whole user; Packdeck only asks the program whether it is
+    // signed in, and runs the program's own Google sign-in when it is not.
+    async connectAntigravity(signal: AbortSignal): Promise<{ connected: "antigravity"; alreadySignedIn: boolean }> {
+      const program = options.agy?.() ?? null;
+      if (!program) throw new PackdeckError("the installed Antigravity program (agy) was not found; install Antigravity first");
+      if (signal.aborted) throw new PackdeckError("sign-in cancelled");
+      const folder = accountStore().antigravityFolder();
+      if (await antigravitySignedIn(program, folder, { signal })) return { connected: "antigravity", alreadySignedIn: true };
+      await antigravityLogin(program, folder, signal);
+      if (!(await antigravitySignedIn(program, folder, { signal }))) throw new PackdeckError("Antigravity is still not signed in");
+      return { connected: "antigravity", alreadySignedIn: false };
     },
     // A Send replaces only the copy and paste: the text sent is the one request showed for this sha256, and the
     // reply goes through the same validate step as a pasted reply. The library lock is held only to read the
@@ -167,7 +182,7 @@ export function openEngine(options: EngineOptions) {
       let result;
       try {
         // A mix reply is held to the same size as a pasted one, while it streams.
-        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes: PASTED_DRAFT_BYTES, beforeCall: () => { current(); } });
+        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes: PASTED_DRAFT_BYTES, purpose: { prompt: prompt.id, draft: "mix" }, beforeCall: () => { current(); } });
       } catch (error) {
         if (!draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
         throw error;
@@ -335,6 +350,7 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
   return openEngine({
     home: homes.packdeck,
     accountsHome: accountsHomeFromEnv(env),
+    agy: () => findAgy(env),
     homes,
     allowRoots,
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",

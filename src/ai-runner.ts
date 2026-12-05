@@ -4,6 +4,7 @@
 import { PackdeckError } from "./store.ts";
 import { isRoute, type AccountStore, type RouteId } from "./accounts.ts";
 import { errorCode, freshAccount, PROVIDER_ENDPOINTS, readLimited, stopReason, type Endpoints } from "./sign-in.ts";
+import { antigravitySend, type AgyProgram, type SendPurpose } from "./antigravity.ts";
 
 export type AgentId = "codex" | "grok" | "claude" | "antigravity";
 export const AGENTS: AgentId[] = ["codex", "grok", "claude", "antigravity"];
@@ -34,10 +35,13 @@ export interface SendSpec {
   // Called once the sign-in is fresh, just before the request goes out; throwing stops the Send there. The
   // refresh can wait on another process, so what was true when the Send started is checked again.
   beforeCall?: () => void;
+  // Which built-in prompt the request was rendered from and for which kind of draft; the Antigravity route
+  // refuses any it is not allowed to take.
+  purpose?: SendPurpose;
 }
 
 export interface SendResult {
-  route: RouteId;
+  route: RouteId | "antigravity";
   model: string;
   text: string;
   usage: Record<string, number> | null;
@@ -55,7 +59,7 @@ export interface RouteState {
 }
 
 export interface Backend {
-  route: RouteId;
+  route: RouteId | "antigravity";
   send(spec: SendSpec): Promise<SendResult>;
 }
 
@@ -63,15 +67,33 @@ export interface RunnerOptions {
   accounts: AccountStore | null;
   endpoints?: Endpoints;
   now?: () => number;
+  // The installed Antigravity program, looked up when asked; null when it is not installed.
+  agy?: () => AgyProgram | null;
 }
 
 export function createRunner(options: RunnerOptions) {
   const endpoints = options.endpoints ?? PROVIDER_ENDPOINTS;
+  // Whether the person is signed in shows only when a Send or packdeck account connect antigravity asks the
+  // program, so a listing never starts it.
+  const antigravityRoute = (): RouteState => {
+    const found = options.agy?.() ?? null;
+    const base = { agent: "antigravity" as const, label: LABELS.antigravity, route: "antigravity" as const, model: null, account: null, signIn: "Your Google sign-in in the installed Antigravity program; Packdeck holds none" };
+    if (!found) return { ...base, state: "off", note: "The Antigravity program (agy) was not found; install Antigravity to Send through it" };
+    if (!options.accounts) return { ...base, state: "off", note: "No Packdeck accounts folder" };
+    try {
+      options.accounts.checkAntigravity();
+    } catch (error) {
+      if (!(error instanceof PackdeckError)) throw error;
+      return { ...base, state: "off", note: error.message };
+    }
+    return { ...base, state: "ready", note: "packdeck send sends mix drafts through it; reviews and imported drafts are refused, and Packdeck stops a Send at the first tool the program reports; if it says Antigravity is not signed in, run packdeck account connect antigravity" };
+  };
   return {
     routes(): RouteState[] {
       return AGENTS.map((agent) => {
+        if (agent === "antigravity") return antigravityRoute();
         if (!isRoute(agent)) {
-          return { agent, label: LABELS[agent], route: agent === "claude" ? "claude-code" : "antigravity", state: "not set up", model: null, account: null, signIn: null, note: "Send through this agent is not set up yet; copy the request instead" };
+          return { agent, label: LABELS[agent], route: "claude-code", state: "not set up", model: null, account: null, signIn: null, note: "Send through this agent is not set up yet; copy the request instead" };
         }
         let account = null;
         let note = `No Packdeck sign-in; run packdeck account connect ${agent}`;
@@ -97,6 +119,16 @@ export function createRunner(options: RunnerOptions) {
     // Refuses an agent without a ready route before anything is read or sent.
     backend(agent: string): Backend {
       if (!(AGENTS as string[]).includes(agent)) throw new PackdeckError(`--agent needs ${AGENTS.join(", ")}`);
+      if (agent === "antigravity") {
+        const program = options.agy?.() ?? null;
+        if (!program) throw new PackdeckError("the antigravity route is off: the installed Antigravity program (agy) was not found");
+        const store = options.accounts;
+        if (!store) throw new PackdeckError("the antigravity route is off: no Packdeck accounts folder");
+        return {
+          route: "antigravity",
+          send: (spec) => callAntigravity(program, store, spec),
+        };
+      }
       if (!isRoute(agent)) throw new PackdeckError(`Send through ${LABELS[agent as AgentId]} is not set up yet; copy the request instead`);
       const store = options.accounts;
       if (!store || !store.read(agent)) throw new PackdeckError(`the ${agent} route is off: no Packdeck sign-in; run packdeck account connect ${agent}`);
@@ -109,6 +141,32 @@ export function createRunner(options: RunnerOptions) {
 }
 
 export type Runner = ReturnType<typeof createRunner>;
+
+async function callAntigravity(program: AgyProgram, store: AccountStore, spec: SendSpec): Promise<SendResult> {
+  const controller = new AbortController();
+  const timeoutMs = spec.timeoutMs ?? SEND_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(new PackdeckError(`Send timed out after ${seconds(timeoutMs)}`)), timeoutMs);
+  const forward = () => controller.abort(new PackdeckError("Send cancelled"));
+  spec.signal?.addEventListener("abort", forward, { once: true });
+  if (spec.signal?.aborted) forward();
+  try {
+    const reply = await antigravitySend({
+      program,
+      folder: () => store.antigravityFolder(),
+      purpose: spec.purpose,
+      system: spec.system,
+      request: spec.request,
+      model: spec.model,
+      maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES,
+      signal: controller.signal,
+      beforeCall: spec.beforeCall,
+    });
+    return { route: "antigravity", ...reply };
+  } finally {
+    clearTimeout(timer);
+    spec.signal?.removeEventListener("abort", forward);
+  }
+}
 
 async function callRoute(store: AccountStore, route: RouteId, spec: SendSpec, endpoints: Endpoints, now?: () => number): Promise<SendResult> {
   const controller = new AbortController();

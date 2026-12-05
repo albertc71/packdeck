@@ -76,8 +76,14 @@ async function main(): Promise<void> {
     emit(await engine.disconnect(required(rest[1], "account disconnect needs an account id: codex or grok")));
     return;
   }
+  if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") {
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    emit(await engine.connectAntigravity(controller.signal));
+    return;
+  }
   if (command === "account" && rest[0] === "connect") {
-    const route = required(rest[1], "account connect needs codex or grok");
+    const route = required(rest[1], "account connect needs codex, grok or antigravity");
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
     const lines = readline.createInterface({ input: process.stdin, terminal: false });
@@ -117,7 +123,7 @@ async function main(): Promise<void> {
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
     emit(await engine.send(id, {
-      agent: required(flag(rest, "--agent"), "send needs --agent codex or grok"),
+      agent: required(flag(rest, "--agent"), "send needs --agent codex, grok or antigravity"),
       sha256: required(flag(rest, "--request"), "send needs --request with the sha256 that packdeck request showed"),
       text: required(flag(rest, "--text"), "send needs the same --text as packdeck request"),
       model: flag(rest, "--model"),
