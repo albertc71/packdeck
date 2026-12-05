@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-import fs from "node:fs";
 import { PackdeckError } from "./store.ts";
 import { engineFromEnv } from "./engine.ts";
-import { readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
+import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
 const asJson = process.argv.includes("--json");
@@ -19,6 +18,11 @@ async function main(): Promise<void> {
     emit(engine.stageFolder(required(rest[1], "folder import needs a folder"), (id) => console.error(`draft ${id} is running`)));
     return;
   }
+  if (command === "stage" && rest[0] === "build") {
+    const agents = (flag(rest, "--for") ?? "").split(",").map((agent) => agent.trim()).filter(Boolean);
+    emit(engine.stageBuild(required(flag(rest, "--text"), "build needs --text"), agents, flag(rest, "--kind") ?? "skill"));
+    return;
+  }
   if (command === "stage" && rest[0] === "mix") {
     emit(engine.stageMix(required(flag(rest, "--name"), "mix needs --name"), flags(rest, "--profile")));
     return;
@@ -28,14 +32,25 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "request") {
-    emit(engine.draftRequest(required(rest[0], "request needs a draft id"), required(flag(rest, "--text"), "request needs --text")));
+    const id = required(rest[0], "request needs a draft id");
+    const review = flag(rest, "--review");
+    if (rest.includes("--review") && review !== "security" && review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
+    const request = engine.draftRequest(id, flag(rest, "--text"), { fix: rest.includes("--fix"), review: review as "security" | "compatibility" | undefined });
+    // Build, fix and review requests print the prompt itself, whole, so it can be read before it is copied.
+    if (!asJson && request && typeof request === "object" && "prompt" in request && "shared" in request) {
+      const { prompt, omitted, reply } = request as { prompt: { text: string }; omitted: { path: string; reason: string }[]; reply: string };
+      process.stdout.write(prompt.text + "\n");
+      for (const item of omitted) console.error(`left out ${item.path}: ${item.reason}`);
+      console.error(reply);
+      return;
+    }
+    emit(request);
     return;
   }
   if (command === "validate") {
     const id = required(rest[0], "validate needs a draft id");
     const draft = required(flag(rest, "--draft"), "validate needs --draft");
-    if (fs.statSync(draft).size > 65536) throw new PackdeckError("draft is too large");
-    emit(engine.validateDraft(id, JSON.parse(fs.readFileSync(draft, "utf8"))));
+    emit(engine.validateDraft(id, readReplyFile(draft, FILES_REPLY_LIMITS.replyBytes)));
     return;
   }
   if (command === "confirm") {
@@ -157,7 +172,7 @@ async function main(): Promise<void> {
     emit({ restored: true });
     return;
   }
-  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage mix, inspect, check, prompts, request, validate, confirm, cancel, list, scan, profile create, profile add, profile remove, on, off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, validate, confirm, cancel, list, scan, profile create, profile add, profile remove, on, off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
 }
 
 function brief(skill: { name: string; author: string; packId: string }): { name: string; author: string; packId: string } {

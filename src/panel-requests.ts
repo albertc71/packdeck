@@ -16,5 +16,14 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.setting": ({ enabled }: { enabled: boolean }) => engine.setSingleSkillSwitch(enabled),
     "packdeck.read": ({ pack, skill, file }: { pack: string; skill: string; file?: string }) => engine.read(pack, skill, file),
     "packdeck.restore": () => { engine.restore(); return { restored: true, effects: EFFECTS }; },
+    // Drafts: build with AI, review and save. A build or fix reply is the pasted text, parsed strictly by the engine.
+    "packdeck.draft.build": ({ text, agents, kind }: { text: string; agents: string[]; kind: string }) => engine.stageBuild(text, agents ?? [], kind),
+    "packdeck.draft.inspect": ({ id }: { id: string }) => engine.inspectDraft(id),
+    "packdeck.draft.request": ({ id, text, fix, review }: { id: string; text?: string; fix?: boolean; review?: "security" | "compatibility" }) => engine.draftRequest(id, text, { fix, review }),
+    "packdeck.draft.validate": ({ id, reply }: { id: string; reply: unknown }) => engine.validateDraft(id, reply),
+    "packdeck.draft.check": ({ id, review }: { id: string; review?: { kind: "security" | "compatibility"; reply: unknown } }) => engine.check(id, review),
+    "packdeck.draft.confirm": ({ id }: { id: string }) => engine.confirmDraft(id),
+    "packdeck.draft.cancel": ({ id }: { id: string }) => engine.cancelDraft(id),
+    "packdeck.prompts": ({ id }: { id?: string } = {}) => engine.prompts(id),
   };
 }
