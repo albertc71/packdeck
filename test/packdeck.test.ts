@@ -688,6 +688,28 @@ test("turning single-skill-switch off restores the installed plugin's original s
   assert.match(calls.join("\n"), /agy plugin enable pstack/);
 });
 
+// An installed Antigravity plugin has its own folder; a profile that takes it over still switches its setting, and
+// restore puts that setting back, since only a profile's generated copy is guarded as Packdeck's.
+test("an installed Antigravity plugin with its folder present is switched and restored", (t) => {
+  const calls: string[] = [];
+  const { engine, homes } = engineFor(t, { calls });
+  const geminiPath = path.join(homes.gemini, "config.json");
+  const geminiBefore = JSON.parse(fs.readFileSync(geminiPath, "utf8"));
+  geminiBefore.plugins.pstack = { enabled: true, note: "kept" };
+  fs.writeFileSync(geminiPath, JSON.stringify(geminiBefore));
+  fs.mkdirSync(path.join(homes.gemini, "plugins", "pstack"), { recursive: true });
+  fs.copyFileSync(path.join(fixtures, "pstack", "plugin.json"), path.join(homes.gemini, "plugins", "pstack", "plugin.json"));
+  engine.add(path.join(fixtures, "pstack"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", "pstack", "blast-radius");
+  engine.on("Daily mix");
+  engine.setSingleSkillSwitch(true);
+  assert.equal(JSON.parse(fs.readFileSync(geminiPath, "utf8")).plugins.pstack.enabled, false);
+  assert.match(calls.join("\n"), /agy plugin disable pstack/);
+  engine.restore();
+  assert.deepEqual(JSON.parse(fs.readFileSync(geminiPath, "utf8")).plugins.pstack, { enabled: true, note: "kept" });
+});
+
 test("restore keeps a blank line at the end of a settings file", (t) => {
   const { engine, homes } = engineFor(t);
   const file = path.join(homes.codex, "config.toml");
