@@ -120,22 +120,25 @@
   // description, because each can change a pack's files.
   const descriptions = new Map()
   const descriptionKey = (pack, skill) => `${pack}\n${skill}`
-  let wanted = [], reading = false, generation = 0
+  // A redraw while a read is in flight queues that skill again; it is skipped once its answer is in. A read from before
+  // Refresh is stale, so its skill stays unread and is read afresh. cells holds this render's description cells by key.
+  let wanted = [], reading = false, generation = 0, cells = new Map()
   function forgetDescriptions() { descriptions.clear(); generation++ }
   function loadDescriptions(pack, skills) {
     wanted = skills.filter(s => !descriptions.has(descriptionKey(pack.id, s.name))).map(s => ({ pack: pack.id, skill: s.name }))
     void readDescription()
   }
   async function readDescription() {
+    while (wanted.length && descriptions.has(descriptionKey(wanted[0].pack, wanted[0].skill))) wanted.shift()
     if (reading || state.busy || !wanted.length) return
-    reading = true
     const { pack, skill } = wanted.shift(), key = descriptionKey(pack, skill), at = generation
+    reading = true
     let description = ''
     try { description = frontMatter((await request('packdeck.read', { pack, skill, file: 'SKILL.md' }))?.text ?? '').description } catch {}
     if (at === generation) {
       descriptions.set(key, description)
-      const cell = [...document.querySelectorAll('td[data-skill]')].find(node => node.dataset.skill === key)
-      if (description && cell && !cell.querySelector('.sub')) cell.append(div('sub', description))
+      const cell = cells.get(key)
+      if (description && cell?.isConnected && !cell.querySelector('.sub')) cell.append(div('sub', description))
     }
     reading = false
     void readDescription()
@@ -176,7 +179,7 @@
     const createRow = state.create ? el('form', { class: 'row', onSubmit: e => { e.preventDefault(); create() } }, field('New profile name', 'name'), el('button', { type: 'submit', class: 'btn primary sm', disabled: state.busy }, 'Create')) : null
     const create = () => void run(async () => { const name = state.name.trim(); if (!name) throw new Error('Enter a profile name.'); await request('packdeck.profile.create', { name }); state.name = ''; state.create = false; state.selected = state.target = name })
     if (!profiles().length) return state.create ? [div('list', div('list-head', span('cap', '0 profiles'), createRow)), div('detail', empty('profiles'))] : [empty('profiles')]
-    const p = profileFor(state.selected) || profiles()[0]; state.selected = p.name
+    const p = profileFor(state.selected) || profiles()[0]; state.selected = p.name; listShows = profiles().map(q => q.name).join('\n')
     const rows = el('ul', { class: 'rows', 'aria-label': 'Profiles' }, ...profiles().map(q => el('li', { class: q.name === p.name ? 'selected' : '' },
       button([el('b', null, q.name), span('sub', summary(q))], () => { state.selected = state.target = q.name; render() }, { class: 'row-main', 'aria-current': q.name === p.name ? 'true' : null, 'data-focus-key': `profile:${q.name}` }),
       clashes().some(c => c.profiles.includes(q.name)) ? badge('clash', 'warn') : null,
@@ -205,6 +208,7 @@
       shown.push({ pack: p, skills: query || state.filter === 'overrides' ? matches : p.skills })
     }
     const head = div('list-head', div('search', icon('search', 13), field('Search packs and skills', 'search', 'search')), div('filters', ...[['all', 'All'], ['github', 'GitHub'], ['installed', 'Installed'], ['overrides', 'Overrides']].map(([value, name]) => button(name, () => { state.filter = value; render() }, { 'aria-pressed': String(state.filter === value), 'data-focus-key': `filter:${value}` }))))
+    listShows = shown.map(x => `${x.pack.id}:${x.skills.length}`).join(' ')
     const selected = shown.find(x => x.pack.id === state.pack) || shown[0]
     if (selected) state.pack = selected.pack.id
     const rows = shown.length ? el('ul', { class: 'rows', 'aria-label': 'Packs' }, ...shown.map(({ pack: q }) => el('li', { class: q.id === state.pack ? 'selected' : '' }, button([el('b', null, q.id), span('sub', `${q.author} · ${count(q.skills.length, 'skill')}`)], () => { state.pack = q.id; state.confirmPack = ''; render() }, { class: 'row-main', 'aria-current': q.id === state.pack ? 'true' : null, 'data-focus-key': `pack:${q.id}` }), packBadge(q)))) : div('rows', div('note', 'No packs or skills match this filter.'))
@@ -224,7 +228,9 @@
       const inside = inProfile(target, p.id, s.name), taken = !inside && target && memberSkills(target).some(x => x.name === s.name)
       const add = grokOnly(p) || !target ? null : inside ? badge(`In ${target.name}`, 'ok wrap') : taken ? el('span', { class: 'badge warn', title: 'This profile already holds a skill with this name' }, 'Name taken') : button([icon('plus', 12), 'Add'], () => addMember(p.id, s.name), { class: 'btn sm', 'aria-label': `Add ${s.name} to ${target.name}`, 'data-focus-key': `skill-add:${p.id}:${s.name}` })
       const description = descriptions.get(descriptionKey(p.id, s.name))
-      return el('tr', null, el('td', { 'data-skill': descriptionKey(p.id, s.name) }, button(s.name, () => void openReader(p.id, s.name), { class: 'link', 'data-focus-key': `library-reader:${p.id}:${s.name}` }), enabled(p.id, s.name) ? null : badge('off'), description ? div('sub', description) : null), el('td', { class: 'end' }, add), el('td', { class: 'end' }, switcher(enabled(p.id, s.name), grokOnly(p) ? `${s.name} is locked to protect Grok settings` : `Switch ${s.name}`, () => toggleSkill(p.id, s.name), grokOnly(p))))
+      const cell = el('td', null, button(s.name, () => void openReader(p.id, s.name), { class: 'link', 'data-focus-key': `library-reader:${p.id}:${s.name}` }), enabled(p.id, s.name) ? null : badge('off'), description ? div('sub', description) : null)
+      cells.set(descriptionKey(p.id, s.name), cell)
+      return el('tr', null, cell, el('td', { class: 'end' }, add), el('td', { class: 'end' }, switcher(enabled(p.id, s.name), grokOnly(p) ? `${s.name} is locked to protect Grok settings` : `Switch ${s.name}`, () => toggleSkill(p.id, s.name), grokOnly(p))))
     })))))
     const lock = profiles().find(profile => profile.members.some(m => m.packId === p.id))
     const switched = state.data?.switches.some(s => s.packId === p.id)
@@ -252,7 +258,7 @@
     const more = []
     for (const item of rest) { if (item.trim() && !/^\s/.test(item)) break; more.push(item.trim()) }
     while (more.length && !more[more.length - 1]) more.pop()
-    const block = /^([|>])[+-]?\d*\s*$/.exec(first)
+    const block = /^([|>])(?:[+-]?\d?|\d[+-])\s*(?:#.*)?$/.exec(first)
     if (block?.[1] === '|') return more.join('\n')
     const fold = items => items.join('\n').split(/\n{2,}/).map(part => part.replace(/\n/g, ' ')).join('\n')
     return block ? fold(more) : fold([first.trim(), ...more]).replace(/^(['"])([\s\S]*)\1$/, '$2')
@@ -344,11 +350,12 @@
   // Every render replaces the panes, so each scrolling pane keeps its position while it shows the same thing; a pane
   // showing another view, profile, pack, skill or file starts at the top.
   const SCROLLERS = ['.rows', '.detail', '.meta', '.doc-scroll', '.settings', '.fingerprints']
-  let scrollShown = {}
+  // listShows names the rows the list holds, so a new search or filter starts the list at the top.
+  let scrollShown = {}, listShows = ''
   function scrollShows() {
     const view = state.reader ? `reader:${state.reader.pack}\n${state.reader.skill}` : state.view
     const item = state.reader ? state.file : state.view === 'profiles' ? state.selected : state.view === 'library' ? state.pack : ''
-    return { '.rows': view, '.detail': `${view}\n${item}`, '.meta': view, '.doc-scroll': `${view}\n${item}`, '.settings': view, '.fingerprints': view }
+    return { '.rows': `${view}\n${listShows}`, '.detail': `${view}\n${item}`, '.meta': view, '.doc-scroll': `${view}\n${item}`, '.settings': view, '.fingerprints': view }
   }
   let pendingFocus = null
   function render() {
@@ -361,7 +368,7 @@
     $('add-form').replaceChildren(...addForm())
     messages()
     const content = $('content'), before = scrollShown, scrolled = SCROLLERS.map(selector => content.querySelector(selector)?.scrollTop ?? 0)
-    wanted = []
+    wanted = []; cells = new Map()
     content.replaceChildren(...(state.reader ? readerView() : state.view === 'profiles' ? profileView() : state.view === 'library' ? libraryView() : settingsView()).filter(Boolean))
     scrollShown = scrollShows()
     SCROLLERS.forEach((selector, i) => { const node = content.querySelector(selector); if (node && scrolled[i] && before[selector] === scrollShown[selector]) node.scrollTop = scrolled[i] })

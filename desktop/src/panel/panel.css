@@ -67,7 +67,7 @@ button.chip:hover:not(:disabled){border-color:var(--ab);color:var(--af)}
 .btn.primary:hover:not(:disabled){background:var(--pri);opacity:.9}
 .btn.ghost{background:transparent;border-color:transparent;color:var(--fg2)}
 .btn.danger{background:var(--ds);border-color:var(--db);color:var(--df)}
-.btn.danger:hover:not(:disabled){background:var(--dg);border-color:var(--dg);color:#fff}
+.btn.danger:hover:not(:disabled){background:var(--dg);border-color:var(--dg);color:var(--pf)}
 .notice .btn,.notice .icon-btn{color:var(--fg)}
 .badge{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:500;padding:1px 7px;border-radius:999px;border:1px solid var(--bd);background:var(--m);color:var(--fg2);white-space:nowrap}
 .badge.ok{background:var(--os);border-color:var(--ob);color:var(--of)}
@@ -115,6 +115,7 @@ select.field{width:auto;padding:4px 8px}
 .card{border:1px solid var(--bd);border-radius:9px;background:var(--card)}
 .card.danger{border-color:var(--db)}
 .card-head{display:flex;align-items:center;gap:8px;padding:9px 12px;flex-wrap:wrap}
+.card-head>b{min-width:0;overflow-wrap:anywhere}
 .card-body{padding:0 12px 11px;display:flex;flex-wrap:wrap;gap:6px}
 .table{width:100%;border-collapse:collapse}
 .table td{padding:8px 12px;border-top:1px solid var(--bd);vertical-align:middle}
@@ -168,6 +169,10 @@ select.field{width:auto;padding:4px 8px}
 .setting .text b{font-weight:600}
 .setting .actions{display:flex;gap:6px;flex-shrink:0}
 .fingerprints{margin:0 14px 12px;padding:10px;border-radius:7px;background:var(--m);font:11.5px/1.5 var(--mono);color:var(--fg2);white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto}
+
+/* On the light theme's tinted fills the green and amber text tokens fall below 4.5:1, so those labels use the body
+   text colour and keep their tinted fill and border; the sidebar's counts use the secondary text colour. */
+@media (prefers-color-scheme:light){.badge.ok,.badge.warn,.agent.warn em{color:var(--fg)}.nav .count{color:var(--fg2)}}
 
 /* A window near its 760 px minimum keeps the panes and shrinks the sidebar to icons. */
 @media (max-width:900px){
