@@ -1,11 +1,12 @@
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { activeCopies, activeLine, apply, clashes, discoverTakeovers, restore, stillActive, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
+import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
-import { configHarnessesForRoot, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
@@ -1453,8 +1454,14 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   ]);
   // The folder each agent's command writes its settings in.
   const agentHomes = new Map([["claude", homes.claude], ["codex", homes.codex]]);
+  // agy reads no setting for its home and keeps the one under the account's home folder, so when Packdeck looks at
+  // another Antigravity home, agy would change copies Packdeck neither checks nor records; it is not run then.
+  const agyElsewhere = env.PACKDECK_GEMINI_HOME !== undefined && path.resolve(env.PACKDECK_GEMINI_HOME) !== path.resolve(defaultHomes(os.homedir()).gemini);
   return {
     run(command: string, args: string[]): Result {
+      if (command === "agy" && agyElsewhere) {
+        return { code: 1, stdout: "", stderr: `Packdeck did not run agy ${args.join(" ")}: agy changes the Antigravity home under your home folder, while PACKDECK_GEMINI_HOME points Packdeck at ${path.resolve(env.PACKDECK_GEMINI_HOME!)}, so Packdeck could not check what it did` };
+      }
       const run = process.platform === "win32" ? runInJob : runInGroup;
       return run(command, args, agentEnvs.get(command) ?? process.env, commandLimit(env), agentHomes.get(command) ?? homes.gemini, homes.packdeck);
     },
