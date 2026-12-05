@@ -1,0 +1,156 @@
+// Intent: the approved plan's part 2 (Send through the installed Claude Code with tools off): Packdeck runs the
+// person's claude once per Send with -p --output-format json --tools "" --setting-sources "" --strict-mcp-config
+// --no-session-persistence and the built-in Send prompt, the request on standard input, in an empty scratch folder,
+// with auto memory off and no API key, token or cloud-provider switch; it checks the program has --tools and is
+// signed in to a Claude plan, tells the person to sign in inside Claude Code when not, and Cancel ends the child.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { openEngine } from "../src/engine.ts";
+import { getPrompt } from "../src/prompts.ts";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const fixtures = path.join(here, "fixtures");
+const standIn = path.join(here, "claude-stand-in.ts");
+
+function scratch(t: import("node:test").TestContext, mode = "signed-in", extraEnv: Record<string, string> = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-test-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] };
+  const record = path.join(root, "claude-run.json");
+  const env = { ...process.env, CLAUDE_STAND_IN: mode, CLAUDE_STAND_IN_RECORD: record, ...extraEnv };
+  const claude = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", standIn], env };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome: path.join(root, "accounts"), claude });
+  return { engine, record };
+}
+
+// A mix draft is the draft whose request carries a full prompt today; its codes start at S1.
+function mixDraft(engine: ReturnType<typeof openEngine>) {
+  const imported = engine.stageFolder(path.join(fixtures, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice) => choice.code) });
+  engine.confirmDraft(imported.id);
+  engine.createProfile("Source");
+  engine.addToProfile("Source", "matt");
+  return engine.stageMix("Mixed", ["Source"]);
+}
+
+function sha(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function claudeRoute(engine: ReturnType<typeof openEngine>) {
+  return engine.routes().find((route) => route.agent === "claude")!;
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test("a Claude Code Send runs claude once with tools, settings and tool servers off, the request on standard input, and validates and records the reply", async (t) => {
+  const { engine, record } = scratch(t, "signed-in", {
+    ANTHROPIC_API_KEY: "sk-ant-test-key",
+    ANTHROPIC_AUTH_TOKEN: "sk-ant-test-token",
+    anthropic_base_url: "http://127.0.0.1:9",
+    CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat-test",
+    CLAUDE_CODE_USE_BEDROCK: "1",
+    CLAUDE_CODE_USE_VERTEX: "1",
+    CLAUDE_CODE_USE_FOUNDRY: "1",
+    AWS_PROFILE: "test-profile",
+    CLAUDE_CODE_DISABLE_AUTO_MEMORY: "0",
+    CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), "person-claude-home"),
+  });
+  const route = claudeRoute(engine);
+  assert.deepEqual([route.route, route.state, route.model, route.account], ["claude-code", "ready", "sonnet", "person@example.com"]);
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const sent = await engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills" });
+
+  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { args: string[]; env: Record<string, string>; cwd: string; cwdEntries: string[]; stdin: string };
+  assert.deepEqual(run.args, ["-p", "--output-format", "json", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--model", "sonnet", "--system-prompt", getPrompt("send").text]);
+  assert.equal(run.stdin, shown.prompt!.text);
+  assert.deepEqual(run.cwdEntries, []);
+  assert.equal(fs.existsSync(run.cwd), false);
+  assert.equal(run.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1");
+  assert.equal(run.env.CLAUDE_CONFIG_DIR, path.join(os.tmpdir(), "person-claude-home"));
+  const names = Object.keys(run.env).map((name) => name.toUpperCase());
+  for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "AWS_PROFILE"]) {
+    assert.equal(names.includes(name), false, `${name} reached claude`);
+  }
+
+  assert.deepEqual(sent.draft.selection, ["S1"]);
+  assert.equal((sent.draft as { name?: string }).name, "Testing mix");
+  assert.equal(sent.send.route, "claude-code");
+  assert.equal(sent.send.model, "claude-sonnet-5-5");
+  assert.deepEqual(sent.send.prompt, { id: "send", version: getPrompt("send").version, sha256: sha(getPrompt("send").text) });
+  assert.equal(sent.send.request.sha256, shown.sha256);
+  assert.equal(sent.send.replySha256, sha('{"selection":["S1"],"name":"Testing mix"}'));
+  assert.deepEqual(sent.send.usage, { input_tokens: 1184, output_tokens: 21, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 });
+});
+
+test("the Claude Code route is off, with the fix named, when claude is missing, has no --tools, is signed out or is signed in with an API key, and Send refuses before running it", async (t) => {
+  const cases: Array<[string, RegExp]> = [
+    ["no-tools-flag", /this Claude Code has no --tools, which a Send with tools off needs; update Claude Code/],
+    ["signed-out", /Claude Code is not signed in; open Claude Code and sign in there with your Claude account \(\/login\)/],
+    ["api-key", /Claude Code is signed in with api_key rather than a Claude plan; Send uses only a Claude plan sign-in/],
+  ];
+  for (const [mode, note] of cases) {
+    const { engine, record } = scratch(t, mode);
+    const route = claudeRoute(engine);
+    assert.equal(route.state, "off", mode);
+    assert.match(route.note, note);
+    const mix = mixDraft(engine);
+    const shown = engine.draftRequest(mix.id, "Only testing skills");
+    await assert.rejects(engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills" }), new RegExp(`the Claude Code route is off: ${note.source}`));
+    assert.equal(fs.existsSync(record), false, mode);
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-test-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] };
+  const missing = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, claude: { command: [path.join(root, "no-such-claude")], env: process.env } });
+  assert.deepEqual([claudeRoute(missing).state, claudeRoute(missing).note], ["off", "Claude Code was not found on this computer; install it, or copy the request instead"]);
+});
+
+test("a Claude Code Send that claude answers as not signed in tells the person to sign in inside Claude Code and applies nothing", async (t) => {
+  const { engine } = scratch(t, "no-credential");
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  await assert.rejects(engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills" }), /Claude Code is not signed in; open Claude Code and sign in there/);
+  assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
+});
+
+test("cancelling a Claude Code Send, by its signal or by cancelling the draft, ends the claude program and applies nothing", { timeout: 60_000 }, async (t) => {
+  for (const how of ["signal", "cancel draft"]) {
+    const { engine, record } = scratch(t, "hang");
+    const mix = mixDraft(engine);
+    const shown = engine.draftRequest(mix.id, "Only testing skills");
+    const controller = new AbortController();
+    const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: controller.signal });
+    while (!fs.existsSync(record) || !fs.readFileSync(record, "utf8")) await new Promise((resolve) => setTimeout(resolve, 20));
+    const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; cwd: string };
+    assert.equal(alive(run.pid), true, how);
+    if (how === "signal") controller.abort();
+    else engine.cancelDraft(mix.id);
+    await assert.rejects(sending, how === "signal" ? /Send cancelled$/ : /Send cancelled: the draft was cancelled$/);
+    assert.equal(alive(run.pid), false, how);
+    assert.equal(fs.existsSync(run.cwd), false, how);
+    if (how === "signal") assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
+  }
+});
+
+test("a Claude Code Send that claude does not answer in time ends the program and reports the time limit", { timeout: 60_000 }, async (t) => {
+  const { engine, record } = scratch(t, "hang");
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  await assert.rejects(engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 3000 }), /Send timed out after 3 seconds$/);
+  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number };
+  assert.equal(alive(run.pid), false);
+});
