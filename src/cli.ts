@@ -186,8 +186,9 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "remove") {
-    engine.removePack(required(rest[0], "remove needs a pack"));
+    const notices = engine.removePack(required(rest[0], "remove needs a pack"));
     emit({ removed: rest[0] });
+    for (const notice of notices) console.error(notice);
     return;
   }
   if (command === "list") {
@@ -309,7 +310,14 @@ async function main(): Promise<void> {
     // Every word from the pack is printed as a literal, so a control or direction character cannot redraw the prompt.
     console.error(`${literal(part.packId)}: ${literal(part.label)} in ${literal(part.config)}`);
     console.error(part.host ? `connects to ${literal(part.host)}: ${literal(part.command)}` : `runs: ${literal(part.command)}`);
-    if (part.launch) console.error(`program: ${literal(part.launch[0])}; arguments: ${part.launch.slice(1).map(literal).join(" ") || "none"}`);
+    // Each argument sits on its own numbered line, so where one ends and the next begins cannot be disguised.
+    if (part.launch) {
+      console.error(`program: ${literal(part.launch[0])}${part.program ? ` (starts ${literal(part.program)})` : ""}`);
+      part.launch.slice(1).forEach((word, index) => console.error(`  argument ${index + 1}: ${literal(word)}`));
+    }
+    // What Claude Code is given, with environment and header values hidden; Codex and Antigravity get the same program,
+    // arguments and files in their own forms.
+    if (part.writes) console.error(`written for Claude Code: ${literal(JSON.stringify(part.writes))}`);
     if (part.files.length > 0) console.error(`with these files from the pack: ${part.files.map(literal).join(", ")}`);
     if (part.nativePlugins) console.error(`also installed as its own plugin, which runs without this yes: ${part.nativePlugins.map((item) => `${item.agent} ${literal(item.pluginId)}`).join(", ")}`);
     console.error(`loaded by: ${part.loadedBy.join(", ")}`);

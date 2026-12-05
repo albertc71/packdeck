@@ -37,7 +37,7 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
     skills: { support: "loads" },
     commands: { support: "as-skill", note: "Codex deprecated custom prompts; a command can be offered as a skill." },
     agents: { support: "no", note: "Codex plugins do not document subagents." },
-    hooks: { support: "desktop-only", runsCode: true, note: "Codex runs plugin hooks in the desktop app only." },
+    hooks: { support: "loads", runsCode: true, note: "Codex runs a plugin hook, in its app and its command line, only after you review and trust it in Codex as well." },
     mcpServers: { support: "loads", runsCode: true },
     lspServers: { support: "no" },
   },
@@ -63,12 +63,12 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
 // person's yes to each. Language servers are listed but left alone.
 export const PACKDECK_SWITCHES: PartKind[] = ["skills", "commands", "agents", "hooks", "mcpServers"];
 
-// What Packdeck writes into a profile's plugin for each agent, as each agent was seen loading it. Codex desktop hooks
-// were not seen running, so Packdeck makes no claim for them; Antigravity gets its own hooks.json, only for the events
-// and tools it names, and its own mcp_config.json. Grok Build profile switches are unavailable.
+// What Packdeck writes into a profile's plugin for each agent, as each agent was seen loading it. Codex gets its own
+// hooks file, for the events it names, and Antigravity its own hooks.json, only for the events and tools it names, and
+// its own mcp_config.json. Grok Build profile switches are unavailable.
 export const PACKDECK_WRITES_FOR: Record<AgentId, PartKind[]> = {
   claude: ["skills", "commands", "agents", "hooks", "mcpServers"],
-  codex: ["skills", "commands", "mcpServers"],
+  codex: ["skills", "commands", "hooks", "mcpServers"],
   antigravity: ["skills", "commands", "agents", "hooks", "mcpServers"],
   grok: [],
 };
@@ -80,13 +80,16 @@ export const PACKDECK_WRITES: Record<"command" | "agent" | "hook" | "server", st
   (Object.keys(KIND_PART) as (keyof typeof KIND_PART)[]).map((kind) => [
     kind,
     AGENTS.filter(({ id }) => PACKDECK_WRITES_FOR[id].includes(KIND_PART[kind])).map(({ id, label }) =>
-      RULES[id][KIND_PART[kind]].support === "as-skill" ? `${label} as a skill` : id === "antigravity" && kind === "hook" ? `${label} for the events and tools it names` : label,
+      RULES[id][KIND_PART[kind]].support === "as-skill" ? `${label} as a skill`
+      : id === "antigravity" && kind === "hook" ? `${label} for the events and tools it names`
+      : id === "codex" && kind === "hook" ? `${label} for the events it names, once you also trust the hook in Codex`
+      : label,
     ),
   ]),
 ) as Record<"command" | "agent" | "hook" | "server", string[]>;
-// Codex documents plugin hooks for its desktop app only, which was not available to check, and may read the same
-// hooks file; the yes prompt says so rather than leaving it out.
-PACKDECK_WRITES.hook.push("possibly the Codex desktop app, which Packdeck has not checked");
+// Hooks and tool servers a command, subagent or skill declares in its own front matter run only while it is in use,
+// and only in Claude Code, which reads them there.
+export const PACKDECK_WRITES_IN_TEXT = ["Claude Code, while the command, subagent or skill that declares it is in use"];
 
 export interface AgentFit {
   agent: AgentId;
