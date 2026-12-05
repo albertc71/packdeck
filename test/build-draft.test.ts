@@ -174,6 +174,50 @@ test("a fix reply gets a file's own line back only where the shown line matches 
   assert.equal(saved, skillText("release-notes", "Writes notes.", "Read the log.\nTemplate: <local path>.\nTemplate: <local path>.\nTwice: <local path>.\nTwice: <local path>.\nOnce: /home/morgan/once.md.\n"));
 });
 
+// Intent: the review of the AI build part asked that a fix reply handing a whole file back exactly as the request
+// showed it keeps that file as it was, even where several of its lines are shown the same way.
+test("a fix reply that hands a whole file back as shown keeps it, however many of its lines read the same", (t) => {
+  const { env, engine } = workspace(t);
+  const draft = engine.stageBuild("Release notes", [], "skill") as Build;
+  const reference = "Drafts: /home/morgan/drafts.md.\nDrafts: /srv/shared/drafts.md.\n";
+  engine.validateDraft(draft.id, JSON.stringify({ ...RELEASE_NOTES, files: [{ path: "release-notes/SKILL.md", text: skillText("release-notes", "Writes notes.", `Read the log${String.fromCodePoint(0x200b)}.\n`) }, { path: "release-notes/reference/drafts.md", text: reference }] }));
+  const request = engine.draftRequest(draft.id, undefined, { fix: true }) as Request;
+  const shown = JSON.parse(/\nFiles:\nBEGIN DATA\n([^]*?)\nEND DATA\n/.exec(request.prompt.text)![1]) as { path: string; text: string }[];
+  assert.equal(shown.find((file) => file.path === "release-notes/reference/drafts.md")!.text, "Drafts: <local path>.\nDrafts: <local path>.\n");
+  const files = shown.map((file) => ({ path: file.path, text: file.text.replaceAll(String.fromCodePoint(0x200b), "") }));
+  engine.validateDraft(draft.id, JSON.stringify({ fix: true, name: "release-notes", description: "Writes release notes.", files }));
+  assert.equal(fs.readFileSync(path.join(previewFiles(env.PACKDECK_HOME, draft.id), "release-notes", "reference", "drafts.md"), "utf8"), reference);
+});
+
+// Intent: the review of the AI build part asked that a reply saved as the preview is never reported refused because
+// what an earlier validate left could not be removed afterwards.
+test("a saved reply is reported saved even when what an earlier validate left cannot be removed", (t) => {
+  const { env, engine } = workspace(t);
+  const draft = engine.stageBuild("Release notes", [], "skill") as Build;
+  engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES));
+  const folder = path.resolve(env.PACKDECK_HOME, "drafts", draft.id);
+  const earlier = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8")).preview.filesFolder;
+  const second = { ...RELEASE_NOTES, description: "Writes release notes, second round." };
+  const list = fs.readdirSync;
+  // Listing the draft folder is the cleanup's first step, after the save.
+  fs.readdirSync = ((target: fs.PathLike, ...rest: unknown[]) => {
+    if (path.resolve(String(target)) === folder) throw Object.assign(new Error("I/O error"), { code: "EIO" });
+    return (list as (...values: unknown[]) => unknown)(target, ...rest);
+  }) as typeof fs.readdirSync;
+  let saved: Build & { cleanupWarning?: string };
+  try {
+    saved = engine.validateDraft(draft.id, JSON.stringify(second)) as Build & { cleanupWarning?: string };
+  } finally {
+    fs.readdirSync = list;
+  }
+  assert.equal(saved.preview!.description, "Writes release notes, second round.");
+  assert.equal(saved.cleanupWarning, "Saved; the next validate removes what an earlier one left in the draft's scratch");
+  assert.equal((engine.inspectDraft(draft.id) as Build).preview!.description, "Writes release notes, second round.");
+  assert.ok(fs.readdirSync(folder).includes(earlier));
+  engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES));
+  assert.ok(!fs.readdirSync(folder).includes(earlier));
+});
+
 test("a refused reply names its reason and leaves the earlier preview, files and findings as they were", (t) => {
   const { env, engine } = workspace(t);
   const draft = engine.stageBuild("Release notes", [], "skill") as Build;
@@ -388,6 +432,8 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/settings/qualified.json", "{\"spring.datasource.password\":\n  {\"value\": \"qualified-hunter2\"}}\n");
   // A settings excerpt pasted into a skill's Markdown holds its value below the key just as a settings file does.
   write("skills/deploy/notes/excerpt.md", "Use these settings:\n\n```yaml\ndatabase:\n  password:\n    excerpt-hunter2\n```\n");
+  // A fenced excerpt named as a properties file is read as one, so a key parted from its value by spaces counts.
+  write("skills/deploy/notes/excerpt-properties.md", "Use these settings:\n\n```properties\ndb.password   fenced-hunter2\n```\n");
   write("skills/deploy/notes/excerpt-json.md", "Use these settings:\n\n```json\n{\"spring.datasource.password\":\n{\"value\": \"excerpt-json-hunter2\"}}\n```\n");
   // Whole placeholders in settings stay shared.
   write("skills/deploy/settings/template.yaml", "token: <your token>\npassword: ''\nsecret:\nname: deploy\n");
@@ -405,6 +451,7 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/client.json", "looks like it holds a credential"],
     ["skills/deploy/notes/database.md", "looks like it holds a credential"],
     ["skills/deploy/notes/excerpt-json.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/excerpt-properties.md", "looks like it holds a credential"],
     ["skills/deploy/notes/excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/first-word.md", "looks like it holds a credential"],
     ["skills/deploy/notes/passphrase.md", "looks like it holds a credential"],
@@ -429,7 +476,7 @@ test("credential stores and fields stay out of a request whatever their names or
   assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|correct horse|dbpassword2026|hunter2|p@ss|7Qz2k/);
   for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in", "Open it with passphrase: correct horse battery staple", "Set password: dbpassword2026", "Set secret: required hunter2 first",
     // Settings pasted into the request hold a value below its key, or continued past its line, as a file does.
-    "Use these settings:\ndatabase:\n  password:\n    pasted-hunter2", "Use these settings:\n\"spring.datasource.password\":\n{\"value\": \"pasted-hunter2\"}", "Use db.password=\\\n  pasted-hunter2"]) {
+    "Use these settings:\ndatabase:\n  password:\n    pasted-hunter2", "Use these settings:\n\"spring.datasource.password\":\n{\"value\": \"pasted-hunter2\"}", "Use db.password=\\\n  pasted-hunter2", "Use these settings:\n```properties\ndb.password   pasted-hunter2\n```"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), /looks like it holds a credential/, text);
   }
 });
@@ -743,7 +790,9 @@ test("a local path whose end cannot be told apart from the words after it is nev
   // A last name with spaces may run on even after an extension, and a version number is no extension.
   for (const text of ["Keep the notes in /home/morgan/Secret Plans for later", "Keep the notes in C:\\Notes\\Secret Plans.md for later", "Keep the notes in /home/morgan/Plans v1.2 for later", "Keep the notes in /home/morgan/plans-v1.2 for later", "Keep the notes in /home/morgan/plans.md for later", "Keep the notes in /Morgan Files/notes/plan for later", "Keep the notes in /Morgan Files/plan for later", "Keep the notes in ~/Secret Plans for later", "Keep the notes in file:///home/morgan/Secret Plans for later",
     // A comma or semicolon may sit inside a name, so one followed by more words leaves the end unknown too.
-    "Keep the notes in file:///home/morgan/Secret, Plans for later", "Keep the notes in /home/morgan/plans.md, for later", "Keep the notes in C:\\Notes\\Secret; Plans for later"]) {
+    "Keep the notes in file:///home/morgan/Secret, Plans for later", "Keep the notes in /home/morgan/plans.md, for later", "Keep the notes in C:\\Notes\\Secret; Plans for later",
+    // A word may start with a dot, so a dot joined to more text after the space is no sentence's end.
+    "Keep the notes in file:///home/morgan/Secret .plans for later", "Keep the notes in /home/morgan/Secret .plans for later"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), ambiguous, text);
   }
   // Quoted, or ending its line or a sentence, the whole path is known and is replaced.

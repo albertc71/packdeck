@@ -273,6 +273,7 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
   const files = path.join(dir, folder);
   fileStep("make the draft's scratch folder", () => fs.mkdirSync(files));
   let saved = false;
+  let result: BuildDraft;
   try {
     writeFiles(files, merged, label);
     // A file system that changes names, such as one storing another Unicode form, would save other names than
@@ -294,16 +295,23 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
       const added = reply.files.findIndex((file) => newParts.has(file.path) && !keptPaths.has(file.path));
       if (added >= 0) throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${added}] is a part of the plugin`);
     }
-    save(home, { ...draft, preview: { ...preview, name: reply.name, description: reply.description }, rounds: draft.rounds + 1 });
+    result = { ...draft, preview: { ...preview, name: reply.name, description: reply.description }, rounds: draft.rounds + 1 };
+    save(home, result);
     saved = true;
   } finally {
     // A folder left behind is removed by the next validate, so a failed removal never hides why this one stopped.
     if (!saved) try { removeTree(files, true); } catch { /* left for the next validate */ }
   }
   // Leftovers, the earlier preview among them, are removed only once the new preview is saved, so a refused reply,
-  // whatever step refuses it, leaves the draft folder as it was.
-  removeLeftovers(dir, folder);
-  return read(home, id);
+  // whatever step refuses it, leaves the draft folder as it was. The saved reply is then the preview: trouble
+  // removing them is reported beside it, as confirm reports its own, never as a refusal, and the saved record is
+  // returned as written rather than read again.
+  try {
+    removeLeftovers(dir, folder);
+  } catch {
+    return { ...result, cleanupWarning: "Saved; the next validate removes what an earlier one left in the draft's scratch" } as BuildDraft;
+  }
+  return result;
 }
 
 // Every file of a build, .git folders included, in one sorted list. The root must be a real folder, not a link or

@@ -343,43 +343,51 @@ test("a validate stopped or failing at any file-system step keeps the earlier pr
 });
 
 // The order-of-events spec of the same design, written from the rule rather than read from the code: a validate
-// removes leftovers, writes its revision folder, saves a copy of the record and renames it over draft.json (the one
-// commit point), then removes the earlier folder. A failed step before the commit removes the new folder; a stopped
-// process does nothing more. Every order of up to three validates, each whole or cut at any of its steps, failing or
-// stopped, is explored and the rule checked after each.
-type SpecState = { record: string | null; folders: Map<string, "partial" | "whole">; copy: boolean };
+// writes its revision folder, saves a copy of the record and renames it over draft.json (the one commit point), then
+// removes every other folder and record copy, the earlier preview and what an earlier stopped validate left among
+// them. A failed step before the commit removes the new folder and its own copy; a stopped process does nothing
+// more. Every order of up to three validates, each whole or cut at any of its steps, failing or stopped, is
+// explored and the rule checked after each.
+type SpecState = { record: string | null; folders: Map<string, "partial" | "whole">; copies: Set<string> };
 type Cut = { at: number; mode: "fails" | "stops" } | null;
+// The breaks this spec must catch: the record saved before the files are whole, and leftovers removed before the
+// commit, as an earlier design did, so a validate refused before its commit changes what an earlier one left.
+type Break = "record-first" | "cleanup-first" | null;
 
-function specValidate(state: SpecState, name: string, cut: Cut, broken = false): { state: SpecState; steps: number } {
-  const next: SpecState = { record: state.record, folders: new Map(state.folders), copy: state.copy };
+function specValidate(state: SpecState, name: string, cut: Cut, broken: Break = null): { state: SpecState; steps: number; committed: boolean } {
+  const next: SpecState = { record: state.record, folders: new Map(state.folders), copies: new Set(state.copies) };
+  const leftovers = [
+    ...[...state.folders.keys()].filter((folder) => folder !== state.record).map((folder) => ({ act: () => { next.folders.delete(folder); } })),
+    ...[...state.copies].map((item) => ({ act: () => { next.copies.delete(item); } })),
+  ];
+  const earlier = state.record;
+  const retire = earlier ? [{ act: () => { next.folders.delete(earlier); } }] : [];
   const steps: { act: () => void; commit?: boolean }[] = [];
-  for (const folder of [...next.folders.keys()].filter((folder) => folder !== next.record)) steps.push({ act: () => next.folders.delete(folder) });
-  if (next.copy) steps.push({ act: () => { next.copy = false; } });
+  if (broken === "cleanup-first") steps.push(...leftovers);
   steps.push({ act: () => next.folders.set(name, "partial") });
   const write = { act: () => next.folders.set(name, "whole") };
   let made = false;
-  const save = [{ act: () => { next.copy = true; made = true; } }, { act: () => { next.record = name; next.copy = false; }, commit: true }];
-  // The break this spec must catch: the record saved before the files are whole.
-  steps.push(...(broken ? [...save, { act: () => {} }, write] : [{ act: () => {} }, write, ...save]));
-  const earlier = state.record;
-  if (earlier) steps.push({ act: () => next.folders.delete(earlier) });
+  const copy = `${name}.tmp`;
+  const save = [{ act: () => { next.copies.add(copy); made = true; } }, { act: () => { next.record = name; next.copies.delete(copy); }, commit: true }];
+  steps.push(...(broken === "record-first" ? [...save, { act: () => {} }, write] : [{ act: () => {} }, write, ...save]));
+  steps.push(...(broken === "cleanup-first" ? retire : [...leftovers, ...retire]));
   let committed = false;
   for (let index = 0; index < steps.length; index += 1) {
     if (cut && cut.at === index + 1) {
       // A failed step is undone where the code undoes it: the copy of the record, then the new folder.
       if (cut.mode === "fails" && !committed) {
-        if (made) next.copy = false;
+        if (made) next.copies.delete(copy);
         next.folders.delete(name);
       }
-      return { state: next, steps: steps.length };
+      return { state: next, steps: steps.length, committed };
     }
     steps[index].act();
     if (steps[index].commit) committed = true;
   }
-  return { state: next, steps: steps.length };
+  return { state: next, steps: steps.length, committed };
 }
 
-function specOrders(broken: boolean): { orders: number; failures: string[] } {
+function specOrders(broken: Break): { orders: number; failures: string[] } {
   const failures: string[] = [];
   let orders = 0;
   const explore = (state: SpecState, depth: number, trail: string[], previous: string | null) => {
@@ -388,19 +396,26 @@ function specOrders(broken: boolean): { orders: number; failures: string[] } {
     // A whole validate after any of them leaves only the record and its folder.
     const after = specValidate(state, `v${depth}-clean`, null, broken).state;
     orders += 1;
-    if (after.copy || [...after.folders.keys()].join() !== after.record) failures.push(`${trail.join(", ")}, then a whole validate: leaves ${[...after.folders.keys()].join(" ")}`);
+    if (after.copies.size > 0 || [...after.folders.keys()].join() !== after.record) failures.push(`${trail.join(", ")}, then a whole validate: leaves ${[...after.folders.keys(), ...after.copies].join(" ")}`);
     if (depth === 3) return;
     const name = `v${depth}`;
     const { steps } = specValidate(state, name, null, broken);
     for (const mode of ["fails", "stops"] as const) {
       for (let at = 1; at <= steps; at += 1) {
-        const { state: cut } = specValidate(state, name, { at, mode }, broken);
+        const { state: cut, committed } = specValidate(state, name, { at, mode }, broken);
         if (![previous, name].includes(cut.record)) failures.push(`${trail.join(", ")}, ${name} ${mode} at ${at}: record ${cut.record}`);
+        // A validate that stops or fails before its commit leaves every folder and record copy that was there before
+        // it, as it was.
+        if (!committed) {
+          const lost = [...state.folders].filter(([folder, kind]) => cut.folders.get(folder) !== kind).map(([folder]) => folder);
+          lost.push(...[...state.copies].filter((item) => !cut.copies.has(item)));
+          if (lost.length > 0) failures.push(`${trail.join(", ")}, ${name} ${mode} at ${at} before its commit: removed ${lost.join(" ")}`);
+        }
         explore(cut, depth + 1, [...trail, `${name} ${mode} at step ${at} of ${steps}`], cut.record);
       }
     }
   };
-  const start: SpecState = { record: null, folders: new Map(), copy: false };
+  const start: SpecState = { record: null, folders: new Map(), copies: new Set() };
   explore(start, 0, ["no preview"], null);
   const earlier = specValidate(start, "first", null, broken).state;
   explore(earlier, 0, ["a preview"], "first");
@@ -408,11 +423,13 @@ function specOrders(broken: boolean): { orders: number; failures: string[] } {
 }
 
 test("the order-of-events spec of validate keeps a whole preview across any order of up to three cut validates", () => {
-  const good = specOrders(false);
+  const good = specOrders(null);
   assert.deepEqual(good.failures, []);
   assert.ok(good.orders > 1000, `${good.orders} orders`);
-  // The spec can fail: with the record saved before the files are whole, it finds the order that loses the preview.
-  assert.ok(specOrders(true).failures.length > 0);
+  // The spec can fail: with the record saved before the files are whole, it finds the order that loses the preview,
+  // and with leftovers removed before the commit, the order whose refused validate removes what an earlier one left.
+  assert.ok(specOrders("record-first").failures.some((failure) => failure.includes("record names a partial folder")));
+  assert.ok(specOrders("cleanup-first").failures.some((failure) => failure.includes("before its commit: removed")));
 });
 
 // The spec's orders on the real engine: a first validate cut at any write, failing or stopped, then a recovering
@@ -454,8 +471,13 @@ test("a validate cut while recovering from an earlier cut validate still keeps a
             const label = `${earlier ? "with" : "without"} an earlier preview, ${firstMode} at write ${first}, then ${secondMode} at write ${second}`;
             if (cut(id, 2, first, firstMode, label) < first) reached = false;
             const after = holds(id, folder, earlier ? ["Round 1.", "Round 2."] : [null, "Round 2."], label);
+            const before = tree(folder);
             const made = cut(id, 3, second, secondMode, label);
-            holds(id, folder, [after, "Round 3."], label);
+            // A cut before the commit leaves every entry the first cut left, leftovers included, as it was.
+            if (holds(id, folder, [after, "Round 3."], label) === after) {
+              const now = tree(folder);
+              for (const [entry, content] of before) assert.equal(now.get(entry), content, `${label}: ${entry}`);
+            }
             engine.validateDraft(id, reply(4));
             const kept = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8")).preview.filesFolder;
             assert.deepEqual(fs.readdirSync(folder).sort(), ["draft.json", kept].sort(), label);

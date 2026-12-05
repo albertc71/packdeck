@@ -184,10 +184,30 @@ function settingsCredential(text: string, relative: string, continuedOnly = fals
   }));
 }
 
+// A fenced block in other text that names a settings format, as in ```properties or ```yaml, is an excerpt of such
+// a file, so it is judged the way that file is, a key parted from its value by spaces included.
+function settingsExcerpts(text: string): { format: string; body: string }[] {
+  const found: { format: string; body: string }[] = [];
+  let open: { close: RegExp; format: string; lines: string[] } | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (open) {
+      if (open.close.test(line)) { found.push({ format: open.format, body: open.lines.join("\n") }); open = null; } else open.lines.push(line);
+      continue;
+    }
+    const fence = /^ {0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(line);
+    if (!fence) continue;
+    const format = fence[2].toLowerCase() === "dotenv" ? "env" : fence[2].toLowerCase();
+    open = { close: new RegExp(String.raw`^ {0,3}${fence[1][0] === "`" ? "`" : "~"}{${fence[1].length},}[ \t]*$`), format, lines: [] };
+  }
+  if (open) found.push({ format: open.format, body: open.lines.join("\n") });
+  return found.filter((excerpt) => excerpt.format !== "" && LITERAL_FORMATS.test(`.${excerpt.format}`));
+}
+
 // relative names the file the text comes from, when there is one, so its format decides how a value reads.
 export function credentialIn(text: string, relative?: string): boolean {
   const literal = relative !== undefined && LITERAL_FORMATS.test(relative);
-  return CREDENTIAL_TEXT.some((pattern) => pattern.test(text)) || credentialField(text, literal) || settingsCredential(text, relative ?? "", !literal);
+  return CREDENTIAL_TEXT.some((pattern) => pattern.test(text)) || credentialField(text, literal) || settingsCredential(text, relative ?? "", !literal)
+    || (!literal && settingsExcerpts(text).some((excerpt) => credentialIn(excerpt.body, `excerpt.${excerpt.format}`)));
 }
 
 export function credentialName(relative: string): boolean {
@@ -336,10 +356,11 @@ const LOCAL_PATHS = [
 // more, or /home/ann/plan.md for later: the words may be the rest of the name or the sentence, since a name may hold
 // spaces and dots anywhere, so no cleaning can tell which part is private. Such text is never sent: a build or fix
 // request is refused and a review leaves the file or finding out. A comma or semicolon may sit inside a name, as in
-// file:///home/ann/Secret, Plans for later, so one followed by more words leaves the end unknown too. A path that
-// ends its line or meets other punctuation, such as a sentence's closing dot, and a quoted path, cleaned whole, are
-// not ambiguous.
-const AFTER_PATH = /^[,;]?[ \t]+[^\s"'<>|*?\\/:,;.!?)\]}]/;
+// file:///home/ann/Secret, Plans for later, so one followed by more words leaves the end unknown too. A word may
+// start with a dot or other punctuation, as in /home/ann/Secret .plans, so punctuation joined to more text after
+// the space is a word as well. A path that ends its line or meets other punctuation, such as a sentence's closing
+// dot, and a quoted path, cleaned whole, are not ambiguous.
+const AFTER_PATH = /^[,;]?[ \t]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s"'<>|*?\\/:,;.!?)\]}])/;
 
 export function ambiguousPathIn(text: string): boolean {
   const rest = text.replace(LOCAL_PATHS[QUOTED], "<local path>");
@@ -376,17 +397,26 @@ export function withoutLocalPaths(text: string, home: string, others: string[] =
 // reply line gets the file's own line back only when the match is certain: it reads exactly as one cleaned line, no
 // other line of the shown file reads the same, such as a line that was written as <local path> to begin with, and
 // no other reply line reads the same. Any other line stays as the reply wrote it, so a restore never fills a
-// placeholder the file holds as text or writes one private line twice.
+// placeholder the file holds as text or writes one private line twice. A reply that hands the whole file back
+// exactly as shown is certain at once: the file keeps its own text, however many of its lines read the same.
 export function restoreCleanedLines(original: string, reply: string, home: string, folders: string[] = []): string {
+  const rendered = withoutLocalPaths(original, home, folders);
+  if (reply === rendered) return original;
   const lines = original.split("\n");
-  const shown = withoutLocalPaths(original, home, folders).split("\n");
+  const shown = rendered.split("\n");
   if (shown.length !== lines.length) return reply;
-  const count = (list: string[], line: string) => list.reduce((total, item) => total + (item === line ? 1 : 0), 0);
   const replyLines = reply.split("\n");
+  const index = (list: string[]) => {
+    const found = new Map<string, { at: number; count: number }>();
+    list.forEach((line, at) => { const seen = found.get(line); found.set(line, { at: seen?.at ?? at, count: (seen?.count ?? 0) + 1 }); });
+    return found;
+  };
+  const shownAt = index(shown);
+  const replyCount = index(replyLines);
   return replyLines.map((line) => {
-    const at = shown.indexOf(line);
-    if (at < 0 || lines[at] === line || count(shown, line) !== 1 || count(replyLines, line) !== 1) return line;
-    return lines[at];
+    const match = shownAt.get(line);
+    if (!match || match.count !== 1 || replyCount.get(line)!.count !== 1) return line;
+    return lines[match.at];
   }).join("\n");
 }
 
