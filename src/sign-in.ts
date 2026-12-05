@@ -1,5 +1,5 @@
-// Packdeck's own sign-ins for its AI routes. Written fresh with Pi 1.5.0 (MIT) as the reference for the
-// endpoints, client IDs and scopes: auth/oauth/openai-codex.js and auth/oauth/xai.js.
+// Packdeck's own sign-ins for its AI routes, with no sign-in package: the endpoints, client IDs and scopes
+// match the ones Pi 1.5.0 (MIT) uses in auth/oauth/openai-codex.js and auth/oauth/xai.js.
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { PackdeckError } from "./store.ts";
@@ -19,7 +19,8 @@ export const PROVIDER_ENDPOINTS: Endpoints = {
   xaiResponses: "https://api.x.ai/v1/responses",
 };
 
-// The Codex program's own client: ChatGPT accepts it for the Codex backend, which is the route Infinitary uses.
+// The Codex program's own client: the Codex backend accepts tokens only from it, and its sign-in draws on the
+// person's ChatGPT plan rather than API credit.
 export const CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_SCOPE = "openid profile email offline_access";
 // The Codex program listens on this port too, and OpenAI accepts only this return address for its client.
@@ -77,32 +78,75 @@ function emailOf(idToken: unknown): string | undefined {
   return typeof email === "string" && email.length > 0 && email.length <= 320 ? email : undefined;
 }
 
-function aborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw new PackdeckError("sign-in cancelled");
+// Whoever stops a sign-in or a Send aborts with the error that says why, such as a timeout or a cancel;
+// anything waiting on that signal throws that error, so the person reads why it stopped.
+export function stopReason(signal: AbortSignal, fallback: string): PackdeckError {
+  return signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError(fallback);
 }
 
+function aborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw stopReason(signal, "sign-in cancelled");
+}
+
+// One token call: a provider that does not answer within this is reported, not waited on.
+const TOKEN_CALL_MS = 30_000;
+const TOKEN_ANSWER_BYTES = 64 * 1024;
+
 async function postForm(url: string, fields: Record<string, string>, signal: AbortSignal): Promise<{ status: number; ok: boolean; body: Record<string, unknown> }> {
+  const limit = AbortSignal.timeout(TOKEN_CALL_MS);
+  const both = AbortSignal.any([signal, limit]);
+  const host = new URL(url).host;
+  const stopped = () => {
+    if (signal.aborted) return stopReason(signal, "sign-in cancelled");
+    return new PackdeckError(`${host} did not answer within ${TOKEN_CALL_MS / 1000} seconds`);
+  };
   let response: Response;
   try {
     response = await fetch(url, {
       method: "POST",
       headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams(fields),
-      signal,
+      signal: both,
       redirect: "error",
     });
   } catch (error) {
-    if (signal.aborted) throw new PackdeckError("sign-in cancelled");
-    throw new PackdeckError(`cannot reach ${new URL(url).host}: ${(error as Error).message}`);
+    if (both.aborted) throw stopped();
+    throw new PackdeckError(`cannot reach ${host}: ${(error as Error).message}`);
   }
   let body: Record<string, unknown> = {};
+  let text: string;
   try {
-    const parsed = await response.json();
+    text = await readLimited(response, TOKEN_ANSWER_BYTES);
+  } catch (error) {
+    if (both.aborted) throw stopped();
+    throw error;
+  }
+  try {
+    const parsed = JSON.parse(text);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) body = parsed as Record<string, unknown>;
   } catch {
-    if (signal.aborted) throw new PackdeckError("sign-in cancelled");
+    body = {};
   }
   return { status: response.status, ok: response.ok, body };
+}
+
+// The first maxBytes of an answer's body; the rest is never read, so a huge or endless answer costs nothing.
+export async function readLimited(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    while (bytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      bytes += value.byteLength;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return Buffer.concat(chunks).subarray(0, maxBytes).toString("utf8");
 }
 
 // The provider's own error words, never anything a token could be in.
@@ -137,8 +181,8 @@ function codexTokens(body: Record<string, unknown>, now: number, previous?: Acco
 
 function xaiTokens(body: Record<string, unknown>, now: number, previous?: Account): Account {
   const access = body.access_token;
-  // xAI may leave the refresh token out of a refresh answer when it does not rotate it.
-  const refresh = body.refresh_token === undefined && previous ? previous.refresh : body.refresh_token;
+  // xAI may leave the refresh token out of a refresh answer, or send null, when it does not rotate it.
+  const refresh = body.refresh_token ?? previous?.refresh;
   const expiresIn = body.expires_in === undefined ? XAI_DEFAULT_LIFETIME_S : body.expires_in;
   if (typeof access !== "string" || !access || typeof refresh !== "string" || !refresh || typeof expiresIn !== "number" || !(expiresIn > 0)) {
     throw new PackdeckError("xAI answered the sign-in without a usable token");
@@ -181,11 +225,16 @@ function listen(port: number, state: string): Promise<{ server: Server; code: Pr
   code.catch(() => undefined);
   let claimed = false;
   const server = createServer((request, response) => {
-    const url = new URL(request.url ?? "/", "http://localhost");
     const send = (status: number, message: string) => {
       response.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
       response.end(PAGE(message));
     };
+    let url: URL;
+    try {
+      url = new URL(request.url ?? "/", "http://localhost");
+    } catch {
+      return send(400, "Not a sign-in address.");
+    }
     if (request.method !== "GET" || url.pathname !== "/auth/callback") return send(404, "Not found.");
     if (url.searchParams.get("state") !== state) return send(400, "This sign-in link does not belong to the running Packdeck sign-in.");
     if (claimed) return send(409, "This sign-in has already been handled.");
@@ -215,9 +264,9 @@ export async function connectCodex(store: AccountStore, options: SignInOptions):
   const now = options.now ?? Date.now;
   const controller = new AbortController();
   const outer = options.signal;
-  const stop = () => controller.abort();
+  const stop = () => controller.abort(stopReason(outer!, "sign-in cancelled"));
   outer?.addEventListener("abort", stop, { once: true });
-  const timer = setTimeout(stop, SIGN_IN_LIMIT_MS);
+  const timer = setTimeout(() => controller.abort(new PackdeckError("sign-in timed out")), SIGN_IN_LIMIT_MS);
   const verifier = base64url(randomBytes(32));
   const challenge = base64url(createHash("sha256").update(verifier).digest());
   const state = randomBytes(16).toString("hex");
@@ -242,7 +291,7 @@ export async function connectCodex(store: AccountStore, options: SignInOptions):
     if (!listener && !options.pasted) throw new PackdeckError(`port ${options.callbackPort ?? CODEX_CALLBACK_PORT} is in use, often by the Codex program; close it or paste the address`);
     options.emit({ event: "link", route: "codex", url: url.toString(), paste: Boolean(options.pasted) });
     const cancelled = new Promise<never>((_resolve, reject) => {
-      const fail = () => reject(new PackdeckError(outer?.aborted ? "sign-in cancelled" : "sign-in timed out"));
+      const fail = () => reject(stopReason(controller.signal, "sign-in cancelled"));
       if (controller.signal.aborted) fail();
       controller.signal.addEventListener("abort", fail, { once: true });
     });
@@ -254,6 +303,7 @@ export async function connectCodex(store: AccountStore, options: SignInOptions):
         return parsed.code;
       })
       : new Promise<string>(() => undefined);
+    fromPaste.catch(() => undefined);
     const code = await Promise.race([listener ? listener.code : new Promise<string>(() => undefined), fromPaste, cancelled]);
     const response = await postForm(new URL("/oauth/token", endpoints.openaiAuth).toString(), {
       grant_type: "authorization_code",
@@ -264,7 +314,7 @@ export async function connectCodex(store: AccountStore, options: SignInOptions):
     }, controller.signal);
     if (!response.ok) throw failure("ChatGPT sign-in", response);
     const account = codexTokens(response.body, now());
-    store.save(account);
+    await store.withLock("codex", controller.signal, async () => store.save(account));
     options.emit({ event: "connected", route: "codex", label: account.label ?? null });
     return account;
   } finally {
@@ -290,9 +340,9 @@ function httpsLink(value: unknown): string {
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (signal.aborted) return reject(new PackdeckError("sign-in cancelled"));
+    if (signal.aborted) return reject(stopReason(signal, "sign-in cancelled"));
     const timer = setTimeout(() => { signal.removeEventListener("abort", stop); resolve(); }, ms);
-    const stop = () => { clearTimeout(timer); reject(new PackdeckError("sign-in cancelled")); };
+    const stop = () => { clearTimeout(timer); reject(stopReason(signal, "sign-in cancelled")); };
     signal.addEventListener("abort", stop, { once: true });
   });
 }
@@ -300,45 +350,56 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 export async function connectGrok(store: AccountStore, options: SignInOptions): Promise<Account> {
   const endpoints = options.endpoints ?? PROVIDER_ENDPOINTS;
   const now = options.now ?? Date.now;
-  const signal = options.signal ?? new AbortController().signal;
-  const started = await postForm(new URL("/oauth2/device/code", endpoints.xaiAuth).toString(), { client_id: XAI_CLIENT_ID, scope: XAI_SCOPE, referrer: "packdeck" }, signal);
-  if (!started.ok) throw failure("xAI sign-in", started);
-  const { device_code: deviceCode, user_code: userCode, expires_in: expiresIn } = started.body;
-  if (typeof deviceCode !== "string" || !deviceCode || typeof userCode !== "string" || !userCode || typeof expiresIn !== "number" || !(expiresIn > 0)) {
-    throw new PackdeckError("xAI answered the sign-in without a device code");
-  }
-  const link = httpsLink(typeof started.body.verification_uri_complete === "string" && started.body.verification_uri_complete ? started.body.verification_uri_complete : started.body.verification_uri);
-  options.emit({ event: "device-code", route: "grok", url: link, code: userCode, expiresIn });
-  const interval = started.body.interval;
-  let waitMs = Math.max(1000, (typeof interval === "number" && interval > 0 ? interval : DEFAULT_DEVICE_INTERVAL_S) * 1000);
-  const deadline = now() + Math.min(expiresIn * 1000, SIGN_IN_LIMIT_MS);
-  // RFC 8628: wait one interval before the first poll, and add five seconds after each slow_down answer
-  // unless the answer names a new interval.
-  while (now() < deadline) {
-    await sleep(Math.min(waitMs, Math.max(0, deadline - now())), signal);
-    const polled = await postForm(new URL("/oauth2/token", endpoints.xaiAuth).toString(), {
-      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-      client_id: XAI_CLIENT_ID,
-      device_code: deviceCode,
-    }, signal);
-    if (polled.ok) {
-      const account = xaiTokens(polled.body, now());
-      store.save(account);
-      options.emit({ event: "connected", route: "grok", label: account.label ?? null });
-      return account;
+  const controller = new AbortController();
+  const outer = options.signal;
+  const stop = () => controller.abort(stopReason(outer!, "sign-in cancelled"));
+  outer?.addEventListener("abort", stop, { once: true });
+  if (outer?.aborted) stop();
+  const timer = setTimeout(() => controller.abort(new PackdeckError("sign-in timed out")), SIGN_IN_LIMIT_MS);
+  const signal = controller.signal;
+  try {
+    const started = await postForm(new URL("/oauth2/device/code", endpoints.xaiAuth).toString(), { client_id: XAI_CLIENT_ID, scope: XAI_SCOPE, referrer: "packdeck" }, signal);
+    if (!started.ok) throw failure("xAI sign-in", started);
+    const { device_code: deviceCode, user_code: userCode, expires_in: expiresIn } = started.body;
+    if (typeof deviceCode !== "string" || !deviceCode || typeof userCode !== "string" || !userCode || typeof expiresIn !== "number" || !(expiresIn > 0)) {
+      throw new PackdeckError("xAI answered the sign-in without a device code");
     }
-    const error = polled.body.error;
-    if (error === "authorization_pending") continue;
-    if (error === "slow_down") {
-      const next = polled.body.interval;
-      waitMs = typeof next === "number" && next > 0 ? Math.max(1000, next * 1000) : waitMs + SLOW_DOWN_STEP_MS;
-      continue;
+    const link = httpsLink(typeof started.body.verification_uri_complete === "string" && started.body.verification_uri_complete ? started.body.verification_uri_complete : started.body.verification_uri);
+    options.emit({ event: "device-code", route: "grok", url: link, code: userCode, expiresIn });
+    const interval = started.body.interval;
+    let waitMs = Math.max(1000, (typeof interval === "number" && interval > 0 ? interval : DEFAULT_DEVICE_INTERVAL_S) * 1000);
+    const deadline = now() + Math.min(expiresIn * 1000, SIGN_IN_LIMIT_MS);
+    // RFC 8628: wait a whole interval before every poll, never less, and add five seconds after each slow_down
+    // answer unless the answer names a new interval. A poll that would fall after the code expires is not made.
+    while (now() + waitMs <= deadline) {
+      await sleep(waitMs, signal);
+      const polled = await postForm(new URL("/oauth2/token", endpoints.xaiAuth).toString(), {
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+        client_id: XAI_CLIENT_ID,
+        device_code: deviceCode,
+      }, signal);
+      if (polled.ok) {
+        const account = xaiTokens(polled.body, now());
+        await store.withLock("grok", signal, async () => store.save(account));
+        options.emit({ event: "connected", route: "grok", label: account.label ?? null });
+        return account;
+      }
+      const error = polled.body.error;
+      if (error === "authorization_pending") continue;
+      if (error === "slow_down") {
+        const next = polled.body.interval;
+        waitMs = typeof next === "number" && next > 0 ? Math.max(1000, next * 1000) : waitMs + SLOW_DOWN_STEP_MS;
+        continue;
+      }
+      if (error === "access_denied" || error === "authorization_denied") throw new PackdeckError("the xAI sign-in was declined");
+      if (error === "expired_token") throw new PackdeckError("the xAI sign-in code expired; connect again");
+      throw failure("xAI sign-in", polled);
     }
-    if (error === "access_denied" || error === "authorization_denied") throw new PackdeckError("the xAI sign-in was declined");
-    if (error === "expired_token") throw new PackdeckError("the xAI sign-in code expired; connect again");
-    throw failure("xAI sign-in", polled);
+    throw new PackdeckError("the xAI sign-in code expired; connect again");
+  } finally {
+    clearTimeout(timer);
+    outer?.removeEventListener("abort", stop);
   }
-  throw new PackdeckError("the xAI sign-in code expired; connect again");
 }
 
 // Shortly before the access token stops working, so it never dies in the middle of a Send.
