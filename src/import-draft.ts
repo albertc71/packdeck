@@ -45,14 +45,17 @@ interface ImportDraft {
   hidden?: string[];
 }
 
-function runChecks(home: string, draft: ImportDraft): CheckReport {
+function runChecks(home: string, draft: ImportDraft, step?: () => void): CheckReport {
   const files = path.join(directory(home, draft.id), "files");
-  const skills = draft.choices.map((choice) => ({ key: choice.code, folder: choice.folder, folderName: choice.folder ? path.posix.basename(choice.folder) : null }));
+  // Skills a source@skill choice hid keep their own keys, never chosen: their findings stay theirs instead of
+  // landing on a chosen skill whose folder holds them, and a reference into them still blocks as one into a skill left out.
+  const skills = [...draft.choices.map((choice) => ({ key: choice.code, folder: choice.folder })), ...(draft.hidden ?? []).map((folder, index) => ({ key: `hidden-${index + 1}`, folder }))]
+    .map((skill) => ({ ...skill, folderName: skill.folder ? path.posix.basename(skill.folder) : null }));
   const library = loadPacks(home).flatMap((pack) => pack.skills.map((skill) => ({ name: skill.name, packId: pack.id })));
   const manifests = draft.manifests.map((manifest) => manifest.replaceAll("\\", "/"));
   // Confirm always copies the license, and copies the manifests when the source has no skills.
   const kept = new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? manifests : [])]);
-  const scan = scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests } });
+  const scan = scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests }, step });
   return buildReport({
     scan,
     extra: clashFindings(draft.choices, library),
@@ -755,7 +758,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
     });
     const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile: path.join(dir, "cancel") }, received: 0, git, cleanups };
     const draft = await resolveStage(context, parsed, options.entry);
-    draft.checks = runChecks(home, draft);
+    draft.checks = runChecks(home, draft, () => inTime(context.totals));
     cancelled();
     // Hashing and skill discovery run without yielding, so the timer may not have fired yet.
     if (Date.now() - begun > FETCH_TIMEOUT_MS) abort(new PackdeckError("import took too long"));

@@ -403,10 +403,11 @@ export interface Walked {
   link: boolean;
 }
 
-function walk(root: string): Walked[] {
+function walk(root: string, step?: () => void): Walked[] {
   const found: Walked[] = [];
   const visit = (folder: string) => {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      step?.();
       if (entry.name === ".git") continue;
       const absolute = path.join(folder, entry.name);
       const relative = posix(path.relative(root, absolute));
@@ -422,9 +423,9 @@ function walk(root: string): Walked[] {
 // The regular files and links a scan and a mix fingerprint may use, or null when the root itself is reached
 // through a link and nothing under it may be read. Only an omitted boundary skips the containment check; a blank
 // one is still checked and holds nothing.
-export function containedInventory(root: string, within: string | undefined): Walked[] | null {
+export function containedInventory(root: string, within: string | undefined, step?: () => void): Walked[] | null {
   const linked = within === undefined ? fs.lstatSync(root).isSymbolicLink() : !within.trim() || reachedThroughLink(root, within);
-  return linked ? null : walk(root);
+  return linked ? null : walk(root, step);
 }
 
 // Ownership compares scanned paths exactly: two folders may differ only in case on a file system that tells them
@@ -515,6 +516,9 @@ export interface ScanOptions {
   prefix?: string;
   // The folder the root must sit in without passing through a link.
   within?: string;
+  // Runs before each entry walked, file read and plugin config visited: a staging scan passes its deadline and
+  // cancel check here, since the whole scan runs without yielding to the stage's timer.
+  step?: () => void;
 }
 
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
@@ -528,7 +532,7 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
   const label = (file: string) => (file === "." ? prefix.replace(/\/$/, "") || "." : prefix + file);
   const sink: Sink = { add: (finding) => out.add(prefix && finding.file !== null ? { ...finding, file: label(finding.file) } : finding) };
   const skillOf = (relative: string) => owner(relative, skills)?.key ?? null;
-  const inventory = containedInventory(root, options.within);
+  const inventory = containedInventory(root, options.within, options.step);
   const rootLinked = inventory === null;
   const files = inventory ?? [];
   const links = new Set([...(options.links ?? []).map(posix), ...files.filter((file) => file.link).map((file) => file.relative)]);
@@ -540,6 +544,7 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
   const texts = new Map<string, string>();
   const skillBytes = new Map<string, number>();
   for (const file of files) {
+    options.step?.();
     if (file.link) continue;
     const skill = skillOf(file.relative);
     if (skill) skillBytes.set(skill, (skillBytes.get(skill) ?? 0) + file.size);
@@ -585,7 +590,7 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
   for (const [skill, total] of skillBytes) {
     if (total > LIMITS.skillBytes) sink.add({ rule: "oversize", severity: "blocker", file: skills.find((item) => item.key === skill)!.folder || ".", line: null, message: `The skill holds ${total} bytes; the limit is ${LIMITS.skillBytes}.`, skill });
   }
-  scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts, label);
+  scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts, label, options.step);
   return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts] };
 }
 
@@ -801,7 +806,7 @@ function parseConfig(text: string): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
-function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"], label: (relative: string) => string): void {
+function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"], label: (relative: string) => string, step?: () => void): void {
   // One file may be named for more than one role, such as hooks and tool servers; each role is read once.
   const seen = new Set<string>();
   const parsed = new Map<string, Record<string, unknown> | null>();
@@ -822,6 +827,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     const role = kind !== "any" ? kind : base === "plugin.json" ? "manifest" : base === "hooks.json" ? "hooks" : base === ".lsp.json" ? "lspServers" : "mcpServers";
     if (seen.has(`${relative}\0${role}`)) return;
     seen.add(`${relative}\0${role}`);
+    step?.();
     const text = texts.get(relative);
     if (text === undefined) return;
     if (!parsed.has(relative)) parsed.set(relative, parseConfig(text));

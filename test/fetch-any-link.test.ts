@@ -33,11 +33,16 @@ function denyReading(file: string) {
   if (process.platform !== "win32") return fs.chmodSync(file, 0o200);
   // Named by full path: a PATH from Git Bash puts its own whoami, which takes no /user, ahead of Windows'.
   const system = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
-  const whoami = spawnSync(path.join(system, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true });
-  const account = /"(S-1-[\d-]+)"/.exec(whoami.stdout)?.[1];
-  assert.ok(account, `this account's security identifier: ${whoami.stdout}${whoami.stderr}${whoami.error?.message ?? ""}`);
-  const result = spawnSync(path.join(system, "icacls.exe"), [file, "/deny", `*${account}:(RD)`], { encoding: "utf8", windowsHide: true });
-  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const run = (program: string, args: string[]) => {
+    const result = spawnSync(path.join(system, program), args, { encoding: "utf8", windowsHide: true });
+    assert.equal(result.error, undefined, `${program} did not start`);
+    assert.equal(result.status, 0, `${program} exited with ${result.status}: ${result.stdout}${result.stderr}`);
+    return result.stdout;
+  };
+  const listed = run("whoami.exe", ["/user", "/fo", "csv", "/nh"]);
+  const account = /"(S-1-[\d-]+)"/.exec(listed)?.[1];
+  assert.ok(account, `no security identifier in whoami's answer: ${listed}`);
+  run("icacls.exe", [file, "/deny", `*${account}:(RD)`]);
 }
 
 // Each wait fails with its phase named instead of hanging the run, and clears its timer either way.
@@ -553,6 +558,41 @@ test("a source@skill choice saves none of the other skills, even one inside the 
   assert.equal(fs.existsSync(path.join(saved.skills[0].directory, "extra", "nested")), false);
 });
 
+test("a blocker in a skill a source@skill choice leaves out stays off the chosen skill, while a reference into it still blocks", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // The nested skill holds a hidden right-to-left override, a built-in blocker; confirming leaves its folder out.
+  const nested = Buffer.from("---\nname: nested\ndescription: A skill inside another skill's folder\n---\nRead ‮slow‬ carefully.\n");
+  const stage = async (parent: Buffer) => {
+    const archive = tarGz([
+      { name: "skills/grill-with-docs/SKILL.md", data: parent },
+      { name: "skills/grill-with-docs/extra/nested/SKILL.md", data: nested },
+    ]);
+    const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: archive } });
+    const draft = await stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz#@grill-with-docs", undefined, { network });
+    assert.ok("choices" in draft);
+    return draft;
+  };
+  const engine = engineFromEnv(env);
+  const plain = await stage(grillSkill);
+  const hidden = plain.checks!.findings.find((finding) => finding.rule === "hidden-character");
+  // The archive's one top folder is dropped.
+  assert.equal(hidden?.file, "grill-with-docs/extra/nested/SKILL.md");
+  assert.notEqual(hidden?.skill, "S1");
+  assert.equal(hidden?.blocking, false);
+  engine.validateDraft(plain.id, { selection: ["S1"] });
+  const saved = engine.confirmDraft(plain.id) as { id: string; skills: { directory: string }[] };
+  assert.equal(fs.existsSync(path.join(saved.skills[0].directory, "extra", "nested")), false);
+  engine.removePack(saved.id);
+
+  const referring = await stage(Buffer.concat([grillSkill, Buffer.from("\nSee [the nested notes](extra/nested/SKILL.md).\n")]));
+  const reference = referring.checks!.findings.find((finding) => finding.rule === "outside-skill");
+  assert.equal(reference?.skill, "S1");
+  assert.equal(reference?.blocking, true);
+  engine.validateDraft(referring.id, { selection: ["S1"] });
+  assert.throws(() => engine.confirmDraft(referring.id), /fix or drop the blockers first: outside-skill/);
+});
+
 test("one source's archives share the 10,000-file limit and stop before writing past it", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -602,6 +642,43 @@ test("one source's downloads share the 100 MB allowance, so a download that fits
   const left = 100 * 1024 * 1024 - large * chunk.length - (pulled["index.json"] + pulled["tdd/SKILL.md"]);
   assert.ok(pulled["tdd/second.bin"] <= left + chunk.length, `the second file sent ${pulled["tdd/second.bin"]} bytes`);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+});
+
+test("a marketplace entry kept elsewhere is staged after the marketplace's read-only Git objects are removed", { skip: process.platform !== "win32" && "Git's read-only object files stop a removal only on Windows" }, async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const archive = "https://archive.example.com/skills.tar.gz";
+  const marketplace = JSON.stringify({ name: "example", owner: { name: "Example" }, plugins: [{ name: "away", source: { source: "archive", url: archive } }] });
+  const repo = localGithubFixture(dir, (folder) => {
+    fs.mkdirSync(path.join(folder, ".claude-plugin"));
+    fs.writeFileSync(path.join(folder, ".claude-plugin", "marketplace.json"), marketplace);
+  });
+  const { network } = stubNetwork({ [archive]: { body: tarGz([{ name: "tdd/SKILL.md", data: tddSkill }]) } });
+  // Some Node versions on Windows fail a recursive removal with EPERM at a read-only file, as Git
+  // writes its object files; this stand-in fails the same way so the staging's own removal must
+  // make them writable first.
+  const remove = fs.rmSync;
+  let refused = 0;
+  const readOnly = (entry: string): boolean => {
+    const stat = fs.lstatSync(entry, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (stat.isDirectory()) return fs.readdirSync(entry).some((child) => readOnly(path.join(entry, child)));
+    return stat.isFile() && !(stat.mode & 0o200);
+  };
+  t.mock.method(fs, "rmSync", (target: fs.PathLike, options?: fs.RmOptions) => {
+    if (options?.recursive && String(target).includes(`${path.sep}drafts${path.sep}`) && readOnly(String(target))) {
+      refused++;
+      throw Object.assign(new Error(`EPERM: operation not permitted, unlink '${target}'`), { code: "EPERM" });
+    }
+    return remove(target, options);
+  });
+  const link = `https://github.com/example/skills/blob/${runGit(repo, ["branch", "--show-current"])}/.claude-plugin/marketplace.json`;
+  const draft = await stageLocalGithub(env, repo, link, { network, entry: "away" });
+  assert.ok("choices" in draft);
+  assert.deepEqual(draft.choices.map((choice) => choice.name), ["tdd"]);
+  assert.equal(draft.sourceKind, "marketplace archive");
+  // The marketplace's fetched repository held read-only object files when it was removed.
+  assert.equal(refused, 1);
 });
 
 test("a marketplace entry kept elsewhere draws on what is left after Git fetched the marketplace's repository", async (t) => {
@@ -799,6 +876,45 @@ test("a cancel marker written while archive files are written without a pause st
   assert.equal(written, 10);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });
+
+// The built-in checks read every staged file again after download, without a pause, so a cancel or the
+// two-minute limit arriving then must still stop the stage before the next file is read.
+for (const stop of [
+  { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
+  { name: "the two-minute limit", jump: 3 * 60 * 1000, expected: /took too long/, cancel: false },
+]) {
+  test(`${stop.name} arriving while the built-in checks read the staged files stops them at the next file, and removes its scratch`, async (t) => {
+    const { dir, env } = workspace();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const files = 2000;
+    const bytes = tarGz([{ name: "SKILL.md", data: tddSkill }, ...Array.from({ length: files - 1 }, (_, index) => ({ name: `notes/${index}.md`, data: Buffer.from(String(index)) }))]);
+    const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
+    let id = "";
+    const notes = `${path.sep}files${path.sep}notes${path.sep}`;
+    const seen = new Set<string>();
+    let checkReads = 0;
+    const read = fs.readFileSync;
+    const now = Date.now;
+    // Hashing the tree reads each staged file once; the checks read it a second time, so the first file
+    // read twice marks the checks under way.
+    t.mock.method(fs, "readFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      const name = String(file);
+      if (name.includes(notes)) {
+        if (checkReads > 0 || seen.has(name)) {
+          if (++checkReads === 10) {
+            if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);
+            t.mock.method(Date, "now", () => now() + stop.jump);
+          }
+        }
+        seen.add(name);
+      }
+      return (read as (...args: unknown[]) => unknown)(file, ...rest);
+    });
+    await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }), stop.expected);
+    assert.equal(checkReads, 10);
+    assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+  });
+}
 
 test("finding the skills' plugin and author reads each manifest once and stops between folder levels", (t) => {
   const { dir } = workspace();
