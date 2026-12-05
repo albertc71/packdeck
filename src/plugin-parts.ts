@@ -1042,7 +1042,8 @@ export type PayloadSource = {
 };
 
 // Visits a folder's entries one at a time, stopping when visit answers false, so a folder past a limit is never read
-// whole; false when it stopped.
+// whole; false when it stopped. Entries come in the file system's own order, so callers sort what they keep by byName.
+export const byName = (a: { name: string }, b: { name: string }) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 export function eachEntry(folder: string, visit: (entry: fs.Dirent) => boolean): boolean {
   const dir = fs.opendirSync(folder);
   try {
@@ -1105,7 +1106,7 @@ export function folderSource(folder: string): PayloadSource {
           entries.push({ name: entry.name, folder: entry.isDirectory() });
           return count(`${relative}/${entry.name}`);
         });
-        return whole ? entries : "unreadable";
+        return whole ? entries.sort(byName) : "unreadable";
       } catch {
         return "unreadable";
       }
