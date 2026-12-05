@@ -77,8 +77,9 @@ const PLACEHOLDER_FORMS = [/^<[^<>]*>$/, /^\$\{[^{}]*\}$/, /^\$?\{\{[^{}]*\}\}$/
 const PLACEHOLDER_WORDS = new Set(["your", "my", "the", "a", "an", "example", "sample", "dummy", "placeholder", "changeme", "change", "me", "redacted", "here", "goes", "replace", "with", "fake", "test", "api", "key", "token", "secret", "password", "pass", "value", "access", "auth", "client", "private", "bearer"]);
 const PLACEHOLDER_MARKS = new Set(["your", "my", "example", "sample", "dummy", "placeholder", "changeme", "change", "redacted", "replace", "fake"]);
 const TYPE_WORDS = /^(?:required|optional|string|str|boolean|bool|number|int|integer|undefined|null|nil|none|true|false|empty|unset)$/i;
-// A whole field name, with any prefix, as the last part of a member read such as user.token or cfg.api_key.
-const FIELD_IDENTIFIER = new RegExp(`^(?:[A-Za-z0-9]+[_-])*(?:${FIELD_NAMES})$`, "i");
+// A whole field name with any prefix, as a settings key such as db.password or api_key spells it, or as the last
+// part of a member read such as user.token or cfg.api_key.
+const FIELD_IDENTIFIER = new RegExp(`^(?:[A-Za-z0-9]+[_.-])*(?:${FIELD_NAMES})$`, "i");
 // Unquoted code that reads the value from elsewhere: process.env.KEY, os.environ["KEY"], config.apiKey, getToken(),
 // a member read whose last part is a field name, as in token: user.token, or the field's own name, as in
 // password = password.
@@ -311,8 +312,9 @@ const SYSTEM = "(?:usr|bin|sbin|etc|dev|proc|sys|lib|lib64)(?![^/\\s])";
 const HOME = String.raw`~[A-Za-z0-9_.-]*`;
 const QUOTED = 0;
 const FILE_URL = 1;
-// The paths that may run on into words, for the ambiguity rule below: drive, network, Unix, home and drive-root.
-const UNQUOTED = [2, 3, 4, 5, 6];
+// The paths that may run on into words, for the ambiguity rule below: file URL, drive, network, Unix, home and
+// drive-root.
+const UNQUOTED = [FILE_URL, 2, 3, 4, 5, 6];
 const LOCAL_PATHS = [
   new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})(?=\S)[^"'<>|*?\\/:\r\n]+/|/root(?![\w-])|${HOME}${SEP}|\\(?!\\)[A-Za-z0-9_$][A-Za-z0-9_$.-]+\\|file:)(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
   new RegExp(String.raw`\bfile:(?://[^\s/"'<>]*)?/[^\s"'<>]*?(?=[.,;:!?)\]]*(?:[\s"'<>]|$))`, "gi"),
@@ -334,7 +336,7 @@ const LOCAL_PATHS = [
 const AFTER_PATH = /^[ \t]+[^\s"'<>|*?\\/:,;.!?)\]}]/;
 
 export function ambiguousPathIn(text: string): boolean {
-  const rest = text.replace(LOCAL_PATHS[QUOTED], "<local path>").replace(LOCAL_PATHS[FILE_URL], "<local path>");
+  const rest = text.replace(LOCAL_PATHS[QUOTED], "<local path>");
   return UNQUOTED.some((at) => [...rest.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(match.index + match[0].length))));
 }
 
@@ -361,6 +363,24 @@ export function withoutLocalPaths(text: string, home: string, others: string[] =
   }
   for (const pattern of LOCAL_PATHS.slice(FILE_URL + 1)) result = result.replace(pattern, "<local path>");
   return result;
+}
+
+// A fix request shows a skill file with its local paths cleaned, and the reply hands the file back. Cleaning never
+// crosses a line, so each reply line that reads exactly as a cleaned line of the file gets the file's own line back:
+// what the reply did not change stays as it was on this computer. Lines that clean to the same text come back in
+// their order in the file.
+export function restoreCleanedLines(original: string, reply: string, home: string): string {
+  const waiting = new Map<string, string[]>();
+  for (const line of original.split("\n")) {
+    const cleaned = withoutLocalPaths(line, home);
+    if (cleaned !== line) waiting.set(cleaned, [...(waiting.get(cleaned) ?? []), line]);
+  }
+  if (waiting.size === 0) return reply;
+  return reply.split("\n").map((line) => {
+    const lines = waiting.get(line);
+    if (!lines) return line;
+    return lines.length > 1 ? lines.shift()! : lines[0];
+  }).join("\n");
 }
 
 // Characters a reader cannot see are written as escapes, so the text shown is every character that is copied.
@@ -412,7 +432,10 @@ export function finishRequest(
     : Array.isArray(value) ? value.map(leaves)
     : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [local(key), leaves(item)]))
     : value;
-  const placed = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, JSON_VALUES.has(key) ? JSON.stringify(leaves(JSON.parse(value)), null, 2) : local(value)]));
+  // In JSON text a data fence's words can only sit inside a string, where   is the same space once read: the
+  // fence is broken without changing the files a fix reply hands back.
+  const json = (value: string) => JSON.stringify(leaves(JSON.parse(value)), null, 2).replace(/\b(BEGIN|END) DATA\b/g, "$1\\u0020DATA");
+  const placed = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, JSON_VALUES.has(key) ? json(value) : local(value)]));
   const rendered = renderPrompt(promptId, placed);
   const clean = (value: string) => safePathLabel(home, value, folders);
   const text = visible(rendered.text);

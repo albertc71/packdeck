@@ -16,6 +16,18 @@ export class PackdeckError extends Error {
   }
 }
 
+// A file system error's message holds the path it failed on. A draft step names what it was doing and the system's
+// error code instead, since a draft's paths may hold names a request never shows.
+export function fileStep<T>(operation: string, run: () => T): T {
+  try {
+    return run();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (error instanceof PackdeckError || typeof code !== "string") throw error;
+    throw new PackdeckError(`this computer cannot ${operation}${/^[A-Z0-9_]+$/.test(code) ? ` (${code})` : ""}`, { cause: error });
+  }
+}
+
 // An agent command Packdeck could not confirm stopped. It may still write files in its agent's home.
 export class CommandStillRunning extends PackdeckError {
   readonly home: string;

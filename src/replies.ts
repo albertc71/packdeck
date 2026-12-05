@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { PackdeckError } from "./store.ts";
+import { fileStep, PackdeckError } from "./store.ts";
 import type { AgentId } from "./types.ts";
 
 export const FILES_REPLY_LIMITS = { files: 40, fileBytes: 128 * 1024, totalBytes: 512 * 1024, replyBytes: 1024 * 1024 };
@@ -89,11 +89,13 @@ export function reviewReply(raw: unknown): unknown {
 
 // Reads at most one byte past the cap, so a file that grows or is huge is refused without reading all of it.
 export function readReplyFile(file: string, maxBytes: number): Buffer {
-  const handle = fs.openSync(file, "r");
+  const handle = fileStep("open the reply file", () => fs.openSync(file, "r"));
   try {
     const buffer = Buffer.alloc(maxBytes + 1);
     let length = 0;
-    for (let read = -1; read !== 0 && length < buffer.length; length += read) read = fs.readSync(handle, buffer, length, buffer.length - length, null);
+    fileStep("read the reply file", () => {
+      for (let read = -1; read !== 0 && length < buffer.length; length += read) read = fs.readSync(handle, buffer, length, buffer.length - length, null);
+    });
     if (length > maxBytes) fail(`over ${maxBytes} bytes`);
     return buffer.subarray(0, length);
   } finally {
