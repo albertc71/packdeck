@@ -74,10 +74,14 @@ export function withWriteLock<T>(home: string, operation: () => T): T {
 
 export function atomicWrite(file: string, contents: string): void {
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
+  let renamed = false;
   try {
     fs.writeFileSync(temporary, contents, { flag: "wx" });
     fs.renameSync(temporary, file);
+    renamed = true;
   } finally {
-    fs.rmSync(temporary, { force: true });
+    // Once renamed, the file is written: a later step must not report the write as failed, since a caller would
+    // then undo what the new file already names.
+    if (!renamed) fs.rmSync(temporary, { force: true });
   }
 }

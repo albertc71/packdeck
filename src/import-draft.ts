@@ -389,15 +389,23 @@ export function reviewFilesOfImport(home: string, id: string) {
   const files = path.join(dir, "files");
   if (treeHash(files) !== draft.hash) throw new PackdeckError("preview changed; stage again");
   const chosen = draft.selection ?? draft.choices.map((choice) => choice.code);
-  const wanted = listTree(files).filter((relative) => skillFileOf(draft.choices, relative, chosen));
+  // Git writes a link as a plain file holding its target, a path that may name a place on the author's computer.
+  const links = new Set((draft.links ?? []).map((link) => link.replaceAll("\\", "/")));
+  const wanted = listTree(files).filter((relative) => !links.has(relative) && skillFileOf(draft.choices, relative, chosen));
   return { draft, skills: chosen, ...shareFiles(files, wanted) };
 }
 
+// Files at the top of a source that belong to the plugin or the repository rather than to a skill kept there:
+// licenses, plugin manifests, tool server settings, and commands, subagents and hooks.
+const SOURCE_PART = /^(?:(?:licen[cs]e|copying|notice)(?:[.-][^/]*)?|plugin\.json|\.mcp\.json|\.lsp\.json)$|^(?:commands|agents|hooks)\/|(?:^|\/)\.(?:claude|codex|cursor)-plugin(?:\/|$)/i;
+
 // True when the file sits in a chosen skill's folder; a file of a nested skill belongs to that nested skill only.
+// A skill at the source's top owns the whole tree by folder, so there only the skill's own files count.
 export function skillFileOf(choices: ImportDraft["choices"], relative: string, chosen: string[]): boolean {
   const inside = (folder: string) => folder === "" || relative === folder || relative.startsWith(folder + "/");
   const owner = choices.filter((choice) => inside(choice.folder)).sort((left, right) => right.folder.length - left.folder.length)[0];
-  return owner !== undefined && chosen.includes(owner.code);
+  if (owner === undefined || !chosen.includes(owner.code)) return false;
+  return owner.folder !== "" || !SOURCE_PART.test(relative);
 }
 
 export function confirmImport(home: string, id: string) {
