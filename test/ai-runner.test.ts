@@ -706,12 +706,12 @@ test("with no Packdeck sign-in the routes are off and Send refuses before any ca
   const run = (...args: string[]) => spawnSync(process.execPath, ["--experimental-strip-types", cli, ...args, "--json"], { encoding: "utf8", env });
   const routes = JSON.parse(run("routes").stdout) as { agent: string; state: string }[];
   // The Antigravity route follows the installed program, not a Packdeck sign-in; its own tests find it.
-  assert.deepEqual(routes.filter((route) => route.agent !== "antigravity").map((route) => [route.agent, route.state]), [["codex", "off"], ["grok", "off"], ["claude", "not set up"]]);
+  assert.deepEqual(routes.filter((route) => route.agent !== "antigravity").map((route) => [route.agent, route.state]), [["codex", "off"], ["grok", "off"], ["claude", "off"]]);
   const refused = run("send", "00000000-0000-4000-8000-000000000000", "--agent", "codex", "--request", "0".repeat(64), "--text", "x");
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /the codex route is off: no Packdeck sign-in/);
   assert.doesNotMatch(refused.stderr + refused.stdout, /sk-test|xai-test|pi-refresh|codex-refresh|grok-program-token/);
-  assert.match(run("send", "00000000-0000-4000-8000-000000000000", "--agent", "claude", "--request", "0".repeat(64), "--text", "x").stderr, /Send through Claude Code is not set up yet/);
+  assert.match(run("send", "00000000-0000-4000-8000-000000000000", "--agent", "claude", "--request", "0".repeat(64), "--text", "x").stderr, /the Claude Code route is off: /);
 });
 
 test("the ChatGPT sign-in sends the Codex program's PKCE request and saves the account its token names", async (t) => {
@@ -1229,7 +1229,7 @@ test("the panel request table lists routes and accounts and disconnects an accou
   assert.deepEqual(requests["packdeck.routes"]().map((route) => [route.agent, route.state, route.model, route.account]), [
     ["codex", "ready", "gpt-6.1-terra", "person@example.com"],
     ["grok", "off", "grok-4.7", null],
-    ["claude", "not set up", null, null],
+    ["claude", "off", "sonnet", null],
     ["antigravity", "off", null, null],
   ]);
   assert.deepEqual(requests["packdeck.account.list"]().map((account) => account.id), ["codex"]);

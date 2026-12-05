@@ -5,6 +5,7 @@ import { PackdeckError } from "./store.ts";
 import { isRoute, type AccountStore, type RouteId } from "./accounts.ts";
 import { errorCode, freshAccount, PROVIDER_ENDPOINTS, readLimited, stopReason, type Endpoints } from "./sign-in.ts";
 import { antigravitySend, type AgyProgram, type SendPurpose } from "./antigravity.ts";
+import { CLAUDE_DEFAULT_MODEL, claudeState, sendWithClaude, type ClaudeProgram } from "./claude-code.ts";
 
 export type AgentId = "codex" | "grok" | "claude" | "antigravity";
 export const AGENTS: AgentId[] = ["codex", "grok", "claude", "antigravity"];
@@ -40,8 +41,10 @@ export interface SendSpec {
   purpose?: SendPurpose;
 }
 
+export type SendRoute = RouteId | "claude-code" | "antigravity";
+
 export interface SendResult {
-  route: RouteId | "antigravity";
+  route: SendRoute;
   model: string;
   text: string;
   usage: Record<string, number> | null;
@@ -59,7 +62,7 @@ export interface RouteState {
 }
 
 export interface Backend {
-  route: RouteId | "antigravity";
+  route: SendRoute;
   send(spec: SendSpec): Promise<SendResult>;
 }
 
@@ -69,6 +72,8 @@ export interface RunnerOptions {
   now?: () => number;
   // The installed Antigravity program, looked up when asked; null when it is not installed.
   agy?: () => AgyProgram | null;
+  // The installed Claude Code to run for a Send; without it the Claude Code route is off.
+  claude?: ClaudeProgram | null;
 }
 
 export function createRunner(options: RunnerOptions) {
@@ -92,6 +97,10 @@ export function createRunner(options: RunnerOptions) {
     routes(): RouteState[] {
       return AGENTS.map((agent) => {
         if (agent === "antigravity") return antigravityRoute();
+        if (agent === "claude") {
+          const claude = claudeState(options.claude);
+          return { agent, label: LABELS[agent], route: "claude-code", state: claude.state, model: CLAUDE_DEFAULT_MODEL, account: claude.account, signIn: "Your Claude plan, through Claude Code's own sign-in", note: claude.note };
+        }
         if (!isRoute(agent)) {
           return { agent, label: LABELS[agent], route: "claude-code", state: "not set up", model: null, account: null, signIn: null, note: "Send through this agent is not set up yet; copy the request instead" };
         }
@@ -127,6 +136,21 @@ export function createRunner(options: RunnerOptions) {
         return {
           route: "antigravity",
           send: (spec) => callAntigravity(program, store, spec),
+        };
+      }
+      if (agent === "claude") {
+        const claude = claudeState(options.claude);
+        if (claude.state !== "ready") throw new PackdeckError(`the Claude Code route is off: ${claude.note}`);
+        const program = options.claude!;
+        return {
+          route: "claude-code",
+          send: async (spec) => {
+            const reply = await withLimits(spec, (signal) => {
+              spec.beforeCall?.();
+              return sendWithClaude(program, { system: spec.system, request: spec.request, model: spec.model ?? CLAUDE_DEFAULT_MODEL, maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES, signal });
+            });
+            return { route: "claude-code", ...reply };
+          },
         };
       }
       if (!isRoute(agent)) throw new PackdeckError(`Send through ${LABELS[agent as AgentId]} is not set up yet; copy the request instead`);
@@ -168,54 +192,19 @@ async function callAntigravity(program: AgyProgram, store: AccountStore, spec: S
   }
 }
 
-async function callRoute(store: AccountStore, route: RouteId, spec: SendSpec, endpoints: Endpoints, now?: () => number): Promise<SendResult> {
+// Runs one Send under its time limit and the caller's cancel; either one aborts the signal the work is given.
+async function withLimits<T>(spec: SendSpec, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
   const timeoutMs = spec.timeoutMs ?? SEND_TIMEOUT_MS;
   const timer = setTimeout(() => controller.abort(new PackdeckError(`Send timed out after ${seconds(timeoutMs)}`)), timeoutMs);
   const forward = () => controller.abort(new PackdeckError("Send cancelled"));
   spec.signal?.addEventListener("abort", forward, { once: true });
   if (spec.signal?.aborted) forward();
-  const model = spec.model ?? DEFAULT_MODELS[route];
-  const maxBytes = spec.maxOutputBytes ?? SEND_OUTPUT_BYTES;
   try {
-    const account = await freshAccount(store, route, { endpoints, signal: controller.signal, now });
-    spec.beforeCall?.();
-    const headers: Record<string, string> = {
-      authorization: `Bearer ${account.access}`,
-      accept: "text/event-stream",
-      "content-type": "application/json",
-    };
-    let url: string;
-    let body: Record<string, unknown>;
-    const userMessage = { type: "message", role: "user", content: [{ type: "input_text", text: spec.request }] };
-    if (route === "codex") {
-      url = endpoints.codexResponses;
-      headers["chatgpt-account-id"] = account.accountId!;
-      headers["OpenAI-Beta"] = "responses=experimental";
-      headers.originator = "packdeck";
-      body = { model, instructions: spec.system, input: [userMessage], store: false, stream: true };
-    } else {
-      url = endpoints.xaiResponses;
-      body = {
-        model,
-        input: [{ type: "message", role: "system", content: spec.system }, userMessage],
-        store: false,
-        stream: true,
-        max_output_tokens: GROK_OUTPUT_TOKENS,
-      };
-    }
-    let response: Response;
-    try {
-      response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: controller.signal, redirect: "error" });
-    } catch (error) {
-      if (controller.signal.aborted) throw error;
-      throw new PackdeckError(`cannot reach ${new URL(url).host}: ${(error as Error).message}`);
-    }
-    if (!response.ok) throw await httpFailure(route, response);
-    return { route, ...(await readStream(response, maxBytes, model)) };
+    return await work(controller.signal);
   } catch (error) {
-    // Whatever was waiting when the Send was stopped - the refresh lock, a token call, the reply - reports why
-    // the Send stopped, not its own words for an abort.
+    // Whatever was waiting when the Send was stopped - the refresh lock, a token call, the reply, the claude
+    // program - reports why the Send stopped, not its own words for an abort.
     if (controller.signal.aborted) throw stopReason(controller.signal, "Send cancelled");
     throw error;
   } finally {
@@ -223,6 +212,50 @@ async function callRoute(store: AccountStore, route: RouteId, spec: SendSpec, en
     spec.signal?.removeEventListener("abort", forward);
     controller.abort();
   }
+}
+
+function callRoute(store: AccountStore, route: RouteId, spec: SendSpec, endpoints: Endpoints, now?: () => number): Promise<SendResult> {
+  return withLimits(spec, (signal) => callProvider(store, route, spec, endpoints, signal, now));
+}
+
+async function callProvider(store: AccountStore, route: RouteId, spec: SendSpec, endpoints: Endpoints, signal: AbortSignal, now?: () => number): Promise<SendResult> {
+  const model = spec.model ?? DEFAULT_MODELS[route];
+  const maxBytes = spec.maxOutputBytes ?? SEND_OUTPUT_BYTES;
+  const account = await freshAccount(store, route, { endpoints, signal, now });
+  spec.beforeCall?.();
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${account.access}`,
+    accept: "text/event-stream",
+    "content-type": "application/json",
+  };
+  let url: string;
+  let body: Record<string, unknown>;
+  const userMessage = { type: "message", role: "user", content: [{ type: "input_text", text: spec.request }] };
+  if (route === "codex") {
+    url = endpoints.codexResponses;
+    headers["chatgpt-account-id"] = account.accountId!;
+    headers["OpenAI-Beta"] = "responses=experimental";
+    headers.originator = "packdeck";
+    body = { model, instructions: spec.system, input: [userMessage], store: false, stream: true };
+  } else {
+    url = endpoints.xaiResponses;
+    body = {
+      model,
+      input: [{ type: "message", role: "system", content: spec.system }, userMessage],
+      store: false,
+      stream: true,
+      max_output_tokens: GROK_OUTPUT_TOKENS,
+    };
+  }
+  let response: Response;
+  try {
+    response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    throw new PackdeckError(`cannot reach ${new URL(url).host}: ${(error as Error).message}`);
+  }
+  if (!response.ok) throw await httpFailure(route, response);
+  return { route, ...(await readStream(response, maxBytes, model)) };
 }
 
 async function httpFailure(route: RouteId, response: Response): Promise<PackdeckError> {

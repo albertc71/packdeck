@@ -45,6 +45,7 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { antigravityLogin, antigravitySignedIn, findAgy, type AgyProgram } from "./antigravity.ts";
+import type { ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 
 export interface EngineOptions extends ApplyOptions {
@@ -54,6 +55,8 @@ export interface EngineOptions extends ApplyOptions {
   endpoints?: Endpoints;
   // The installed Antigravity program; without it the Antigravity route is off.
   agy?: () => AgyProgram | null;
+  // The installed Claude Code a Send runs; without it the Claude Code route is off.
+  claude?: ClaudeProgram;
 }
 
 export interface SendRecord {
@@ -89,7 +92,7 @@ export function openEngine(options: EngineOptions) {
     accounts ??= openAccounts(options.accountsHome, options.home);
     return accounts;
   };
-  const runner = () => createRunner({ accounts: options.accountsHome ? accountStore() : null, endpoints: options.endpoints, agy: options.agy });
+  const runner = () => createRunner({ accounts: options.accountsHome ? accountStore() : null, endpoints: options.endpoints, agy: options.agy, claude: options.claude });
   // A draft step's file system failure is named by the step and the system's error code, never by a path: a draft's
   // paths and the library's may hold names a request never shows. A step that finished keeps its result when
   // releasing the write lock fails afterwards, with the trouble reported beside it.
@@ -904,6 +907,8 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
     home: homes.packdeck,
     accountsHome: accountsHomeFromEnv(env),
     agy: () => findAgy(env),
+    // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
+    claude: { command: ["claude"], env: env.PACKDECK_CLAUDE_HOME ? { ...env, CLAUDE_CONFIG_DIR: path.resolve(homes.claude) } : env },
     homes,
     allowRoots,
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
