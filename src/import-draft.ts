@@ -819,6 +819,11 @@ export function inspectImport(home: string, id: string) {
   return read(home, id);
 }
 
+// Validate and confirm share this list, so a link validate refuses is one confirm would save.
+function leftOut(draft: ImportDraft, selection: string[]): string[] {
+  return [...draft.choices.filter((choice) => !selection.includes(choice.code)).map((choice) => choice.folder), ...(draft.hidden ?? [])];
+}
+
 export function validateImport(home: string, id: string, value: unknown) {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
@@ -843,9 +848,12 @@ export function validateImport(home: string, id: string, value: unknown) {
     return process.platform === "win32" ? resolved.toLowerCase() : resolved;
   };
   const links = draft.links.map(canonical);
+  const within = (child: string, parent: string) => child === parent || child.startsWith(parent + path.sep);
+  // Only links confirm would save are refused: confirm skips a skill left out that sits inside a chosen one.
+  const omitted = leftOut(draft, selection).map(canonical);
   if (selected.some((choice) => {
     const folder = canonical(choice.folder);
-    return links.some((link) => link === folder || link.startsWith(folder + path.sep));
+    return links.some((link) => within(link, folder) && !omitted.some((skipped) => skipped !== folder && within(skipped, folder) && within(link, skipped)));
   })) throw new PackdeckError("links are not allowed inside selected skills");
   const names = selected.map((choice) => skillLinkName(choice.name).toLowerCase());
   if (new Set(names).size !== names.length) throw new PackdeckError("selected skills have conflicting names");
@@ -893,7 +901,7 @@ export function confirmImport(home: string, id: string) {
   try {
     const output = path.join(temporary, "files");
     fs.mkdirSync(output);
-    const unselected = new Set([...valid.choices.filter((choice) => !valid.selection!.includes(choice.code)).map((choice) => choice.folder), ...(valid.hidden ?? [])].map((folder) => path.resolve(sourceFiles, folder)));
+    const unselected = new Set(leftOut(valid, valid.selection!).map((folder) => path.resolve(sourceFiles, folder)));
     for (const choice of selected) {
       const from = path.resolve(sourceFiles, choice.folder);
       if (from !== sourceFiles && !from.startsWith(sourceFiles + path.sep)) throw new PackdeckError("skill is outside the source");

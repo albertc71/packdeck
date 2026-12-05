@@ -821,7 +821,22 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     placed.set(finding.file!, items);
   };
   const resolve = (base: string, item: string) => path.posix.normalize(path.posix.join(base === "." ? "" : base, posix(item).replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "")));
-  const holdsFiles = (target: string) => target !== ".." && !target.startsWith("../") && inventory.some((file) => file === target || file.startsWith(target === "." ? "" : target + "/"));
+  // Every file and folder the inventory holds, built once on first use so a config naming many paths
+  // looks each one up instead of walking the inventory for each.
+  let present: Set<string> | null = null;
+  const holdsFiles = (target: string) => {
+    step?.();
+    if (target === ".." || target.startsWith("../")) return false;
+    if (target === ".") return inventory.length > 0;
+    if (!present) {
+      present = new Set();
+      for (const file of inventory) {
+        step?.();
+        for (let at = file; at !== "." && !present.has(at); at = path.posix.dirname(at)) present.add(at);
+      }
+    }
+    return present.has(target);
+  };
   const visit = (relative: string, kind: ConfigKind) => {
     const base = path.posix.basename(relative);
     const role = kind !== "any" ? kind : base === "plugin.json" ? "manifest" : base === "hooks.json" ? "hooks" : base === ".lsp.json" ? "lspServers" : "mcpServers";
@@ -850,7 +865,10 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
       for (const part of ["commands", "agents"] as const) {
         const declared = record[part];
         const inline = Boolean(declared) && typeof declared === "object" && !Array.isArray(declared) && Object.keys(declared as object).length > 0;
-        const named = (Array.isArray(declared) ? declared : [declared]).filter((item): item is string => typeof item === "string" && item.trim() !== "").map((item) => resolve(pluginRoot, item));
+        const named = (Array.isArray(declared) ? declared : [declared]).filter((item): item is string => typeof item === "string" && item.trim() !== "").map((item) => {
+          step?.();
+          return resolve(pluginRoot, item);
+        });
         if (inline || [...named, resolve(pluginRoot, part)].some(holdsFiles)) out.parts.add(part);
       }
       if (record.hooks) follow(record.hooks, "hooks");
