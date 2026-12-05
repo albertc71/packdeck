@@ -94,8 +94,9 @@ function windowsUserSid(): string {
 
 // Whether `ls -lde` on macOS shows anything but deny entries: an allow entry grants access the mode bits do
 // not show, so even a mode-700 folder with one is open to whoever it names, and an entry listed as inherited
-// grants the same. Deny entries take nothing from the owner and are allowed. A listing that marks an access
-// list (+) whose entries cannot all be read counts as open, so a format this does not know is refused.
+// grants the same. A deny entry grants nobody access, so it does not open the folder to anyone else and is
+// allowed. A listing that marks an access list (+) whose entries cannot all be read counts as open, so a
+// format this does not know is refused.
 export function macAclAllows(listing: string): boolean {
   const [first = "", ...rest] = listing.split("\n");
   const entries = rest.filter((line) => line.trim() !== "");
@@ -131,9 +132,10 @@ function windowsDescriptors(targets: string[], hooks?: PrivacyHooks): string[] {
 }
 
 // Owner-only, read as each file or folder stands now, every time. Windows: owned by this account, since an
-// owner may change who can open it, and an access list naming only this account, which on a folder must not
-// inherit. macOS and Linux: owned by this user with no group or other bits, and on macOS no access entry that
-// allows anything. Nothing is changed here, so a folder someone else opened is refused as it is.
+// owner may change who can open it, and an access list made only of plain allow entries for this account,
+// which on a folder must not inherit. The whole descriptor must have that shape: an entry of another kind,
+// such as a conditional one with its own parentheses, is refused rather than read around. macOS and Linux:
+// owned by this user with no group or other bits, and on macOS no access entry that allows anything. Nothing is changed here, so a folder someone else opened is refused as it is.
 function assertPrivate(items: [target: string, what: string][], hooks?: PrivacyHooks): void {
   for (const [target] of items) hooks?.checking?.(target);
   if (process.platform === "win32") {
@@ -143,9 +145,8 @@ function assertPrivate(items: [target: string, what: string][], hooks?: PrivacyH
       if (descriptors[index] === undefined) throw new PackdeckError(`cannot read who owns or may open ${what}`);
       const sddl = descriptors[index];
       if (sddl.match(/^O:(S-1-[0-9-]+|[A-Z]{2})/)?.[1] !== sid) throw new PackdeckError(`${what} belongs to another account; set PACKDECK_ACCOUNTS_HOME to a new folder`);
-      const dacl = sddl.match(/D:([A-Z]*)((?:\([^)]*\))*)/);
-      const entries = [...(dacl?.[2] ?? "").matchAll(/\(([^)]*)\)/g)].map((entry) => entry[1].split(";")[5]);
-      if (!dacl || entries.length === 0 || entries.some((entry) => entry !== sid) || (fs.lstatSync(target).isDirectory() && !dacl[1].includes("P"))) {
+      const dacl = new RegExp(`^O:${sid}D:([A-Z]*)(?:\\(A;[A-Z]*;\\w+;;;${sid}\\))+$`).exec(sddl);
+      if (!dacl || (fs.lstatSync(target).isDirectory() && !dacl[1].includes("P"))) {
         throw new PackdeckError(`${what} can be opened by other accounts; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
       }
     });
@@ -253,13 +254,32 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     assertPrivate([[home, `the accounts folder ${home}`]], hooks);
   }
 
-  function read(route: RouteId): Account | null {
-    let text: string;
+  // The folder and each of these account files that exist, checked as they stand; answers which exist. Run
+  // before a sign-in starts too, so a store that would be refused is found before the person signs in.
+  function check(routes: RouteId[] = ACCOUNT_ROUTES): RouteId[] {
     try {
       assertPlainFolder();
-      const stat = fs.lstatSync(file(route));
-      if (!stat.isFile()) throw new PackdeckError(`the ${route} account file is not a plain file; disconnect and connect again`);
-      assertPrivate([[home, `the accounts folder ${home}`], [file(route), `the ${route} account file`]], hooks);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+    const present = routes.filter((route) => {
+      try {
+        if (!fs.lstatSync(file(route)).isFile()) throw new PackdeckError(`the ${route} account file is not a plain file; disconnect and connect again`);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw error;
+      }
+    });
+    assertPrivate([[home, `the accounts folder ${home}`], ...present.map((route): [string, string] => [file(route), `the ${route} account file`])], hooks);
+    return present;
+  }
+
+  function read(route: RouteId): Account | null {
+    if (check([route]).length === 0) return null;
+    let text: string;
+    try {
       text = fs.readFileSync(file(route), "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -394,6 +414,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
 
   return {
     home,
+    check,
     read,
     save,
     withLock,

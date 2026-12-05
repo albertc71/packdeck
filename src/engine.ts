@@ -134,6 +134,7 @@ export function openEngine(options: EngineOptions) {
     connect(route: string, signIn: SignInOptions) {
       if (!isRoute(route)) throw new PackdeckError("account connect needs codex or grok");
       const store = accountStore();
+      store.check();
       const withEndpoints = { ...signIn, endpoints: signIn.endpoints ?? options.endpoints };
       return route === "codex" ? connectCodex(store, withEndpoints) : connectGrok(store, withEndpoints);
     },
