@@ -417,7 +417,8 @@ test("the agent file is left alone when it already says the same, replaced whole
   const dir = path.join(accountsHome, "antigravity", "config", "agents", "packdeck-send");
   const file = path.join(dir, "agent.md");
   const written = fs.readFileSync(file, "utf8");
-  const old = new Date(Date.now() - 3_600_000);
+  // A whole second, which every file system keeps exactly.
+  const old = new Date(Math.floor(Date.now() / 1000) * 1000 - 3_600_000);
   fs.utimesSync(file, old, old);
   await send();
   assert.equal(fs.statSync(file).mtimeMs, old.getTime(), "an unchanged file is not written again");
