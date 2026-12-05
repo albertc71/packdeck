@@ -1118,7 +1118,8 @@ export function folderSource(folder: string): PayloadSource {
     const known = spellings.get(plain);
     if (known !== undefined) return known;
     let spelled = plain;
-    const stats = look(plain);
+    // A path past the reading limit keeps its own spelling unasked; reading it then says it cannot be read.
+    const stats = count(plain) ? look(plain) : null;
     if (stats !== null && stats !== "unreadable") {
       try {
         base ??= fs.realpathSync.native(folder);
@@ -1142,11 +1143,14 @@ export function folderSource(folder: string): PayloadSource {
   };
   return {
     spell,
+    // A path counts against the limit before the file system is asked about it, so a manifest naming more places than
+    // the limit, there or not, costs no more than the limit.
     read: (relative) => once(reads, relative, () => {
+      if (!count(relative)) return "unreadable";
       const stats = look(relative);
       if (stats === null || stats === "unreadable") return stats;
       const key = samePath(relative);
-      if (!stats.isFile() || (!weighed.has(key) && stats.size > budget.bytes) || !count(relative)) return "unreadable";
+      if (!stats.isFile() || (!weighed.has(key) && stats.size > budget.bytes)) return "unreadable";
       if (!weighed.has(key)) {
         weighed.add(key);
         budget.bytes -= stats.size;
@@ -1158,6 +1162,7 @@ export function folderSource(folder: string): PayloadSource {
       }
     }),
     list: (relative) => once(lists, relative, () => {
+      if (!count(relative)) return "unreadable";
       const stats = look(relative);
       if (stats === null || stats === "unreadable") return stats;
       if (!stats.isDirectory()) return "unreadable";
@@ -1213,7 +1218,14 @@ export function readPayload(source: PayloadSource): Payload {
   };
   // An agent reads hooks and tool servers where a plugin manifest points it, as well as at the usual places, so each
   // manifest is followed: a declaration it holds is read as its own, and a file or folder it names is read too.
-  const configs = DECLARATION_FILES.map((item) => ({ ...item, file: spell(item.file) }));
+  // A place a manifest names again, in any spelling, is followed once: it is spelled, counted and read only the first time.
+  const configs = new Map<string, { file: string; form: Target; kind: string }>();
+  const config = (item: { file: string; form: Target; kind: string }) => {
+    if (!configs.has(`${item.kind}\0${item.file}`)) configs.set(`${item.kind}\0${item.file}`, item);
+  };
+  for (const item of DECLARATION_FILES) config({ ...item, file: spell(item.file) });
+  const named = new Set<string>();
+  const routed = new Set<string>();
   const textPlaces: { key: string; place: string }[] = [];
   for (const manifest of MANIFESTS) {
     const bytes = source.read(manifest);
@@ -1232,7 +1244,10 @@ export function readPayload(source: PayloadSource): Payload {
       for (const item of items) {
         const relative = typeof item === "string" ? underRoot(item) : null;
         if (relative === null || relative === ".") payload.unreadable.push({ what: `a ${key} place Packdeck cannot follow`, file: manifest });
-        else found(spell(relative));
+        else if (!named.has(`${key}\0${samePath(relative)}`)) {
+          named.add(`${key}\0${samePath(relative)}`);
+          found(spell(relative));
+        }
       }
     };
     for (const [key, kind] of [["hooks", "hook"], ["mcpServers", "server"]] as const) {
@@ -1240,13 +1255,14 @@ export function readPayload(source: PayloadSource): Payload {
       if (value && typeof value === "object" && !Array.isArray(value)) {
         const inline = value as Record<string, unknown>;
         add(readDeclarations(form, kind, kind === "hook" ? { hooks: inline.hooks ?? inline } : { mcpServers: value }, false), manifest, false);
-      } else places(key, (file) => {
-        if (!configs.some((item) => item.file === file && item.kind === kind)) configs.push({ file, form, kind });
-      });
+      } else places(key, (file) => config({ file, form, kind }));
     }
-    for (const key of ["commands", "agents", "skills"]) places(key, (place) => textPlaces.push({ key, place }));
+    for (const key of ["commands", "agents", "skills"]) places(key, (place) => {
+      if (!routed.has(`${key}\0${place}`)) textPlaces.push({ key, place });
+      routed.add(`${key}\0${place}`);
+    });
   }
-  for (const { file, form, kind } of configs) {
+  for (const { file, form, kind } of configs.values()) {
     const bytes = source.read(file);
     if (bytes === null) continue;
     const value = bytes === "unreadable" ? null : parseObject(bytes);
@@ -1285,6 +1301,8 @@ export function readPayload(source: PayloadSource): Payload {
   for (const top of TEXT_FOLDERS) walkAs(top, top);
   // A place a manifest names is a folder of such files, or one file read whatever its name.
   for (const { key, place } of textPlaces) {
+    // A place already walked as this kind of file, or a file already read, is not asked about again.
+    if (walked.has(`${key}\0${place}`) || visited.has(place)) continue;
     if (Array.isArray(source.list(place))) walkAs(place, key);
     else if (source.read(place) !== null) readText("file")(place);
   }
