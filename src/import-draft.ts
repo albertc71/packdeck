@@ -16,6 +16,7 @@ import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS
 import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
 import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
+import { pluginRoots, readPluginParts } from "./plugin-parts.ts";
 
 export interface ImportDraft {
   kind: "import";
@@ -52,6 +53,13 @@ export interface ImportDraft {
   sends?: unknown[];
 }
 
+// The plugin part files Save keeps beside the chosen skills: the commands, subagents, hook and tool server configs, and
+// the files those parts run, of each plugin that holds a chosen skill. Relative to the staged files, with forward slashes.
+function partFiles(files: string, draft: ImportDraft, selection: string[]): string[] {
+  const chosen = draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => path.join(files, choice.folder));
+  return pluginRoots(files, chosen).flatMap((root) => readPluginParts(draft.packId, root, files).files.map((file) => path.relative(files, path.join(root, file)).split(path.sep).join("/")));
+}
+
 function scanDraft(home: string, draft: ImportDraft, step?: () => void) {
   const files = path.join(directory(home, draft.id), draft.filesFolder ?? "files");
   // Skills a source@skill choice hid keep their own keys, never chosen: their findings stay theirs instead of
@@ -73,7 +81,7 @@ export function runChecks(home: string, draft: ImportDraft, step?: () => void): 
   // Confirm always copies the license, and copies the manifests when the source has no skills.
   const kept = draft.keepsAll
     ? new Set(listTree(files))
-    : new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? manifests : [])]);
+    : new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? manifests : []), ...partFiles(files, draft, draft.selection ?? draft.choices.map((choice) => choice.code))]);
   return buildReport({
     scan,
     extra: clashFindings(draft.choices, library),
@@ -990,6 +998,11 @@ export function confirmImport(home: string, id: string) {
       fs.cpSync(from, to, { recursive: true, filter: (entry) => entry === from || (path.basename(entry).toLowerCase() !== ".git" && !unselected.has(path.resolve(entry))) });
     }
     if (valid.license) fs.copyFileSync(path.join(sourceFiles, valid.license), path.join(output, valid.license));
+    for (const relative of partFiles(sourceFiles, valid, valid.selection!)) {
+      const to = path.join(output, relative);
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.copyFileSync(path.join(sourceFiles, relative), to);
+    }
     if (valid.choices.length === 0) {
       for (const manifest of valid.manifests) {
         const targetManifest = path.join(output, manifest);

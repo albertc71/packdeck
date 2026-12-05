@@ -185,7 +185,8 @@ test("warnings name each risky line, hooks and tool servers with their exact com
   engine.validateDraft(draft.id, { selection: [draft.choices[0].code] });
   const saved = engine.confirmDraft(draft.id);
   assert.deepEqual(saved.skills.map((item) => item.name), ["helper"]);
-  assert.deepEqual(listFiles(path.join(packDir(env.PACKDECK_HOME!, "helper-plugin"), "files")), ["skills/helper/SKILL.md", "skills/helper/scripts/sync.py"]);
+  // Save keeps the plugin's commands, subagents and hook and tool server configs beside the chosen skill.
+  assert.deepEqual(listFiles(path.join(packDir(env.PACKDECK_HOME!, "helper-plugin"), "files")), [".claude-plugin/plugin.json", ".mcp.json", "agents/reviewer.md", "commands/tidy.md", "hooks/hooks.json", "skills/helper/SKILL.md", "skills/helper/scripts/sync.py"]);
   assert.deepEqual(harnessFiles(env), harnessesBefore);
   assert.deepEqual(engine.status().profiles, []);
 });
