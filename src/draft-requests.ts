@@ -135,6 +135,10 @@ const LITERAL_FORMATS = /\.(?:ya?ml|properties|ini|toml|cfg|conf|env|json|jsonc)
 // lines (an empty value before more-indented lines, a YAML | or > block, a line ending in a backslash, a quote not
 // closed on its line) cannot be read safely, so it counts as a credential.
 const SETTINGS_KEY = new RegExp(String.raw`(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_.-])*(?:${FIELD_NAMES})["']?[ \t]*[:=]`, "gi");
+// A properties file, and the many .conf and .cfg formats written the same way, may also part a key from its value
+// with spaces alone, as in db.password hunter2, when the key starts the line.
+const SPACED_KEY = new RegExp(String.raw`^[ \t]*(?:[A-Za-z0-9]+[_.-])*(?:${FIELD_NAMES})[ \t]+(?=[^ \t:=])`, "gi");
+const SPACED_FORMATS = /\.(?:properties|conf|cfg)$/i;
 const AUTH_SCHEME = /^(?:Bearer|Basic|Token)[ \t]+/i;
 
 function settingsValueReal(value: string): boolean {
@@ -142,10 +146,19 @@ function settingsValueReal(value: string): boolean {
   return bare !== "" && !placeholder(bare);
 }
 
+// A credential key's value is judged whole, a list or object under it included: any number or text in it that is not
+// a whole placeholder counts, as in "token": {"value": "..."} or "password": ["..."].
+function writtenValue(value: unknown): boolean {
+  if (typeof value === "number") return true;
+  if (typeof value === "string") return settingsValueReal(value);
+  if (value && typeof value === "object") return Object.values(value).some(writtenValue);
+  return false;
+}
+
 function jsonCredential(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(jsonCredential);
   if (!value || typeof value !== "object") return false;
-  return Object.entries(value).some(([key, item]) => (FIELD_IDENTIFIER.test(key) && (typeof item === "number" || (typeof item === "string" && settingsValueReal(item)))) || jsonCredential(item));
+  return Object.entries(value).some(([key, item]) => (FIELD_IDENTIFIER.test(key) && writtenValue(item)) || jsonCredential(item));
 }
 
 function settingsCredential(text: string, relative: string): boolean {
@@ -154,7 +167,8 @@ function settingsCredential(text: string, relative: string): boolean {
   }
   const lines = text.split(/\r?\n/);
   const indent = (line: string) => /^[ \t]*/.exec(line)![0].length;
-  return lines.some((line, at) => [...line.matchAll(SETTINGS_KEY)].some((match) => {
+  const keys = (line: string) => [...line.matchAll(SETTINGS_KEY), ...(SPACED_FORMATS.test(relative) ? line.matchAll(SPACED_KEY) : [])];
+  return lines.some((line, at) => keys(line).some((match) => {
     const rest = line.slice(match.index + match[0].length).trim();
     const next = lines.slice(at + 1).find((later) => later.trim() !== "");
     if (rest === "" || /^[|>][-+0-9]*$/.test(rest)) return next !== undefined && indent(next) > indent(line);
@@ -228,6 +242,11 @@ export function agentLabels(agents: AgentId[]): string {
 // A clash with a skill already in the library names that other pack, which is not part of this draft: the request
 // keeps what to do about it and leaves the other pack out.
 const LIBRARY_CLASH = "The library already has another skill with this name, and one profile cannot hold both. A fix reply keeps this name, so leave the name as it is; renaming the skill takes a whole new reply without the fix mark.";
+// A file's link into another skill names that skill's folder, which a request may not share; the request keeps what
+// to do about the link and leaves the folder out. The match starts at the first such phrase, so a link written to
+// look like one loses more words, never fewer.
+const NEEDED_FOLDER = /, which belongs to the skill in [^]*$/;
+const NEEDED_SKILL = ", which belongs to another skill and is saved only when that skill is chosen too.";
 const libraryClash = (finding: CheckReport["findings"][number]) => finding.rule === "name-clash" && finding.file === null && !finding.clash;
 
 // A fix request, given the skills whose files it shares, also takes the name clashes among those skills or with the
@@ -254,7 +273,7 @@ export function findingsText(checks: CheckReport | null, sharedFiles?: string[],
     blocking: Boolean(finding.blocking),
     file: finding.file,
     line: finding.line,
-    message: libraryClash(finding) ? LIBRARY_CLASH : finding.message,
+    message: libraryClash(finding) ? LIBRARY_CLASH : finding.needs ? finding.message.replace(NEEDED_FOLDER, NEEDED_SKILL) : finding.message,
   })), null, 2);
 }
 
@@ -275,7 +294,7 @@ export interface DraftRequest {
 // absolute Unix path of two or more parts outside the shared system folders, so /usr/bin/env stays. After a Unix
 // path's first part a backslash also separates, since a name may follow it written either way. A folder inside
 // a path may hold spaces, as in C:\Program Files\Acme Corp\notes or /My Files/notes/plan, since a separator follows
-// it. The last part ends
+// it, the first folder of a Unix path included. The last part ends
 // at a space, quote or bracket, unless up to three more spaced words end in a file extension, as in
 // C:\Notes\secret plan.md; a sentence's closing dot stays. An extension holds a letter, so v1.2 is not one. A home
 // path such as ~/notes/plan or ~morgan/notes, a path from the root of the current drive such as \Users\morgan\notes,
@@ -299,9 +318,9 @@ const LOCAL_PATHS = [
   new RegExp(String.raw`\bfile:(?://[^\s/"'<>]*)?/[^\s"'<>]*?(?=[.,;:!?)\]]*(?:[\s"'<>]|$))`, "gi"),
   new RegExp(String.raw`(?<![\w~])[A-Za-z]:${SEP}(?:${INNER}${SEP})*(?:${LAST})?`, "g"),
   new RegExp(String.raw`(?<![\w:/\\~])(?:\\{2,}|//)(?:(?=\S)${INNER}(?=[\\/])|${FIRST})(?:${SEP}${INNER}(?=[\\/]))*(?:${SEP}${LAST})?`, "g"),
-  // A first folder with spaces, as in /My Files/notes/plan.md, needs two more parts, so a slash command in prose
-  // followed by one slash, as in /review then A/B, is not read as a path.
-  new RegExp(String.raw`(?<![\w.~$/\\-])/(?!${SYSTEM})(?:${FIRST}(?:${SEP}${INNER}(?=[\\/]))*|(?=\S)${INNER}(?:${SEP}${INNER}(?=[\\/]))+)${SEP}${LAST}`, "g"),
+  // A first folder may hold spaces, as in /My Files/plan.md. Prose with a slash command and a later slash, as in
+  // /review then A/B, reads the same way and is cleaned or held back as a path: a private path is never let through.
+  new RegExp(String.raw`(?<![\w.~$/\\-])/(?!${SYSTEM})(?=\S)${INNER}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\-])${HOME}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\:-])\\(?!\\)[A-Za-z0-9_$][A-Za-z0-9_$.-]+(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\-])/root(?![\w-])`, "g"),

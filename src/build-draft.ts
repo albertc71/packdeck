@@ -117,14 +117,20 @@ export function fixRequest(home: string, id: string): DraftRequest {
   if (!draft.preview) throw new PackdeckError("validate a reply before asking for fixes");
   const preview = currentPreview(home, draft);
   const { files, shareable } = skillFilesOfBuild(home, draft, preview);
-  const { shared, omitted } = shareFiles(files, shareable);
-  // A fix reply replaces every skill file, so a skill file left out of the request would be lost.
-  if (omitted.length > 0) throw new PackdeckError(`a fix request must carry every skill file; ${safePathLabel(home, omitted[0].path)} cannot be shared (${omitted[0].reason})`);
+  const { shared, omitted } = everySkillFileShared(home, files, shareable, "");
   const sharedPaths = shared.map((file) => file.path);
   const sharedSkills = preview.choices.filter((choice) => sharedPaths.includes(choice.folder ? `${choice.folder}/SKILL.md` : "SKILL.md")).map((choice) => choice.code);
   const findings = findingsText(preview.checks, sharedPaths, sharedSkills);
   if (findings === "[]") throw new PackdeckError(preview.checks && preview.checks.findings.length > 0 ? "the checks found nothing to fix in the skill files; change the plugin's other parts on this computer" : "the checks found nothing to fix");
   return finishRequest(home, id, "fix", "fix-findings", { name: preview.name, findings, files: filesText(shared) }, shared, omitted, replyHint(id));
+}
+
+// A fix reply replaces every skill file, so a skill file a fix request cannot share would be lost: the request is
+// refused, and so is a marked reply to a preview whose request would be.
+function everySkillFileShared(home: string, files: string, shareable: string[], prefix: string): ReturnType<typeof shareFiles> {
+  const found = shareFiles(files, shareable);
+  if (found.omitted.length > 0) throw new PackdeckError(`${prefix}a fix request must carry every skill file; ${safePathLabel(home, found.omitted[0].path)} cannot be shared (${found.omitted[0].reason})`);
+  return found;
 }
 
 // The preview's files a request may share: the skill files, never a part the checks read as a plugin part.
@@ -146,6 +152,7 @@ function keptParts(home: string, draft: BuildDraft, reply: FilesReply): { path: 
   if (draft.preview.name !== reply.name) throw new PackdeckError(`invalid reply: a fix reply keeps the name ${draft.preview.name}`);
   const preview = currentPreview(home, draft);
   const { files, all, shareable, parts, standalone } = skillFilesOfBuild(home, draft, preview);
+  everySkillFileShared(home, files, shareable, "invalid reply: ");
   const left = all.filter((relative) => !shareable.includes(relative));
   const leftFolded = new Set(left.map((relative) => relative.toLowerCase()));
   const skills = preview.choices.map((choice) => choice.code);
@@ -185,25 +192,32 @@ function checkReply(reply: FilesReply, kind: BuildKind): void {
   });
   if (kind === "skill") {
     const outside = reply.files.findIndex((file) => !file.path.startsWith(`${reply.name}/`));
-    if (outside >= 0) throw new PackdeckError(`invalid reply: files[${outside}] is outside the skill folder ${reply.name}/`);
-    if (!reply.files.some((file) => file.path === `${reply.name}/SKILL.md`)) throw new PackdeckError(`invalid reply: a skill needs ${reply.name}/SKILL.md`);
+    if (outside >= 0) throw new PackdeckError(`invalid reply: files[${outside}] is outside the skill folder that name gives`);
+    if (!reply.files.some((file) => file.path === `${reply.name}/SKILL.md`)) throw new PackdeckError("invalid reply: a skill needs a SKILL.md in the folder its name gives");
   }
 }
 
-function writeFiles(folder: string, files: FilesReply["files"]): void {
+// A file system may refuse a name the path rules allow, such as one too long for it; the refusal names the file by
+// its label and the system's error code, never by the path the error message holds.
+function writeFiles(folder: string, files: FilesReply["files"], label: (index: number) => string): void {
   const root = path.resolve(folder);
   for (const [index, file] of files.entries()) {
     const target = path.resolve(root, ...file.path.split("/"));
-    if (!target.startsWith(root + path.sep)) throw new PackdeckError(`invalid reply: files[${index}] is outside the draft`);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, file.text, { encoding: "utf8", flag: "wx" });
+    if (!target.startsWith(root + path.sep)) throw new PackdeckError(`invalid reply: ${label(index)} is outside the draft`);
+    try {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, file.text, { encoding: "utf8", flag: "wx" });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      throw new PackdeckError(`invalid reply: this computer cannot write ${label(index)}${typeof code === "string" && /^[A-Z0-9_]+$/.test(code) ? ` (${code})` : ""}`);
+    }
   }
 }
 
 // A skill reply holds exactly the one skill it names; a plugin reply has a plugin manifest at its top.
 function checkKind(preview: ImportDraft, reply: FilesReply, kind: BuildKind): void {
   if (kind === "skill") {
-    if (preview.choices.length !== 1 || preview.choices[0].folder !== reply.name) throw new PackdeckError(`invalid reply: a skill reply must hold exactly one skill, in ${reply.name}/`);
+    if (preview.choices.length !== 1 || preview.choices[0].folder !== reply.name) throw new PackdeckError("invalid reply: a skill reply must hold exactly one skill, in the folder its name gives");
     return;
   }
   const top = new Set(["plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"]);
@@ -234,14 +248,15 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
   const reply = parseFilesReply(replyValue(raw));
   checkReply(reply, draft.buildKind);
   const packId = builtPackId(reply.name);
-  if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError(`the library already has a pack built with AI named ${reply.name}`);
+  if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("the library already has a pack built with AI under the reply's name");
   const dir = directory(home, id);
   const earlier = draft.preview ? draft.preview.filesFolder ?? "files" : null;
   removeLeftovers(dir, earlier);
   const kept = reply.fix ? keptParts(home, draft, reply) : [];
   const merged = [...reply.files, ...kept];
+  const label = (index: number) => (index < reply.files.length ? `files[${index}]` : "a kept part of the plugin");
   // The kept parts and the reply's files must keep the path rules together, on every file system.
-  checkReplyPaths(merged, (index) => (index < reply.files.length ? `files[${index}]` : "a kept part of the plugin"));
+  checkReplyPaths(merged, label);
   if (merged.length > FILES_REPLY_LIMITS.files) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.files} files`);
   if (merged.reduce((total, file) => total + Buffer.byteLength(file.text, "utf8"), 0) > FILES_REPLY_LIMITS.totalBytes) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.totalBytes} bytes`);
   const folder = `rev-${randomUUID()}`;
@@ -249,7 +264,7 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
   fs.mkdirSync(files);
   let saved = false;
   try {
-    writeFiles(files, merged);
+    writeFiles(files, merged, label);
     // A file system that changes names, such as one storing another Unicode form, would save other names than
     // the ones checked and shown.
     const written = buildInventory(files);

@@ -460,11 +460,14 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       { path: "release-notes/SKILL.md", text: "---\nname: release-notes\ndescription: Writes release notes from the git log.\n---\n\nGroup changes by type.\n" },
       // A credential field keeps its file out of every request; a local path is sent only as a placeholder.
       { path: "release-notes/reference/publish.md", text: "api_key: rn-live-4f8a2c91\n" },
-      { path: "release-notes/reference/paths.md", text: "Drafts are kept in /home/morgan/release-drafts.md.\nNotes: ~/morgan-notes/ledger.md, then file:///home/morgan/ledger.md.\n" },
+      { path: "release-notes/reference/paths.md", text: "Drafts are kept in /home/morgan/release-drafts.md.\nNotes: ~/morgan-notes/ledger.md, then file:///home/morgan/ledger.md.\nShort: /Morgan Archive/budget.md.\n" },
       // A settings file is read as written, so a value that looks like code still counts as a credential, and so does
       // a value written on the lines below its key.
       { path: "release-notes/reference/settings.yaml", text: "auth:\n  token: session.token\n" },
       { path: "release-notes/reference/block.yaml", text: "deploy:\n  password: |\n    hunter-two-9\n" },
+      // A credential held in a list or an object, or set by a space in a properties file, is a credential too.
+      { path: "release-notes/reference/nested.json", text: "{\"auth\": {\"token\":\n  {\"value\": \"nested-hunter2\"}}}\n" },
+      { path: "release-notes/reference/db.properties", text: "db.password   spaced-hunter2\n" },
     ],
   });
   // A plugin's fix request carries only its skill files; its command stays on this computer.
@@ -499,7 +502,11 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   });
   // A refusal names the reply's part by its place, never by the reply's own words.
   const unsafeLabel = JSON.stringify({ name: "plans", description: "Keeps plans.", "/home/morgan/Secret Plans": true, files: [{ path: "plans/SKILL.md", text: "x" }] });
-  const result = await page.evaluate(async ([reply, plugin, plans, hooks, unsafeLabel]) => {
+  // A file system refuses a name longer than about 255 characters; the refusal names the file by place.
+  const longName = JSON.stringify({ name: "plans", description: "Keeps plans.", files: [{ path: "plans/SKILL.md", text: "---\nname: plans\ndescription: Keeps plans.\n---\n\nKeep plans short.\n" }, { path: `plans/${"n".repeat(260)}.md`, text: "x\n" }] });
+  // A reply marked as a fix answers a fix request, so it is refused while that request would be.
+  const markedFix = JSON.stringify({ fix: true, ...JSON.parse(plans) });
+  const result = await page.evaluate(async ([reply, plugin, plans, hooks, unsafeLabel, longName, markedFix]) => {
     const request = (window as any).packdeckRequest;
     const draft = await request("packdeck.draft.build", { text: "Write release notes", agents: ["claude", "codex"], kind: "skill" });
     const build = await request("packdeck.draft.request", { id: draft.id });
@@ -518,23 +525,29 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     const plansReview = await request("packdeck.draft.request", { id: kept.id, review: "security" });
     const plansFix = await refuse(request("packdeck.draft.request", { id: kept.id, fix: true }));
     const unsafeRefusal = await refuse(request("packdeck.draft.validate", { id: kept.id, reply: unsafeLabel }));
+    const longRefusal = await refuse(request("packdeck.draft.validate", { id: kept.id, reply: longName }));
+    const markedRefusal = await refuse(request("packdeck.draft.validate", { id: kept.id, reply: markedFix }));
+    const plansAgain = await request("packdeck.draft.request", { id: kept.id, review: "security" });
     const hooksDraft = await request("packdeck.draft.build", { text: "Explain hooks", agents: ["claude"], kind: "skill" });
     await request("packdeck.draft.validate", { id: hooksDraft.id, reply: hooks });
     const hooksReview = await request("packdeck.draft.request", { id: hooksDraft.id, review: "compatibility" });
     return {
       unsafeRefusal,
+      longRefusal,
+      markedRefusal,
+      plansUnchanged: plansAgain.prompt.text === plansReview.prompt.text && JSON.stringify(plansAgain.omitted) === JSON.stringify(plansReview.omitted),
       hooksShared: hooksReview.shared.map((file: { path: string }) => file.path),
       ambiguousBuild,
       plansShared: plansReview.shared.map((file: { path: string }) => file.path),
       plansOmitted: plansReview.omitted,
       plansText: plansReview.prompt.text,
       plansFix, build: build.prompt.text, review: review.shared, reviewOmitted: review.omitted.map((item: { path: string }) => item.path), reviewText: review.prompt.text, fixShared: fix.shared.map((file: { path: string }) => file.path), fixText: fix.prompt.text, checked: [checked.blocked, checked.aiFindings.map((finding: { rule: string }) => finding.rule)], packs: snapshot.packs.map((pack: { id: string; builtWithAi?: { agents: string[] } }) => [pack.id, pack.builtWithAi?.agents]), profiles: snapshot.profiles };
-  }, [reply, plugin, plans, hooks, unsafeLabel]);
+  }, [reply, plugin, plans, hooks, unsafeLabel, longName, markedFix]);
   assert.match(result.build, /installs skills into these agents: Claude Code, Codex\./);
   assert.deepEqual(result.review.map((file: { path: string }) => file.path), ["release-notes/SKILL.md", "release-notes/reference/paths.md"]);
-  assert.deepEqual(result.reviewOmitted.sort(), ["release-notes/reference/block.yaml", "release-notes/reference/publish.md", "release-notes/reference/settings.yaml"]);
-  assert.match(result.reviewText, /Drafts are kept in <local path>\.\\nNotes: <local path>, then <local path>\./);
-  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan|session\.token|hunter-two-9/);
+  assert.deepEqual(result.reviewOmitted.sort(), ["release-notes/reference/block.yaml", "release-notes/reference/db.properties", "release-notes/reference/nested.json", "release-notes/reference/publish.md", "release-notes/reference/settings.yaml"]);
+  assert.match(result.reviewText, /Drafts are kept in <local path>\.\\nNotes: <local path>, then <local path>\.\\nShort: <local path>\./);
+  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan|session\.token|hunter-two-9|nested-hunter2|spaced-hunter2|Archive|budget/);
   assert.deepEqual(result.fixShared, ["skills/release-notes/SKILL.md"]);
   assert.match(result.fixText, /"rule": "hidden-character"/);
   assert.doesNotMatch(result.fixText, /Tag the release|plugin\.json|private-notes|Private/);
@@ -545,6 +558,10 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.deepEqual(result.hooksShared, ["hooks/SKILL.md"]);
   assert.match(result.unsafeRefusal, /invalid reply: reply has a key other than fix, name, description, files/);
   assert.doesNotMatch(result.unsafeRefusal, /morgan|Secret/);
+  assert.match(result.longRefusal, /invalid reply: this computer cannot write files\[1\](?: \([A-Z0-9_]+\))?$/);
+  assert.match(result.markedRefusal, /invalid reply: a fix request must carry every skill file; plans\/reference\/ledger\.md cannot be shared/);
+  assert.doesNotMatch(result.markedRefusal, /morgan|Secret/);
+  assert.equal(result.plansUnchanged, true);
   const ambiguous = "names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it";
   assert.equal(result.ambiguousBuild.includes(`the request ${ambiguous}`), true, result.ambiguousBuild);
   assert.deepEqual(result.plansShared, ["plans/SKILL.md"]);

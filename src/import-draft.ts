@@ -401,7 +401,7 @@ export function reviewFilesOfImport(home: string, id: string) {
   // Git writes a link as a plain file holding its target, a path that may name a place on the author's computer.
   const links = new Set((draft.links ?? []).map((link) => link.replaceAll("\\", "/")));
   const parts = partFilesOf(home, draft);
-  const wanted = listTree(files).filter((relative) => !links.has(relative) && skillFileOf(draft.choices, relative, chosen, parts));
+  const wanted = listTree(files).filter((relative) => !links.has(relative) && skillFileOf(draft.choices, relative, chosen, parts, false, draft.subpath));
   return { draft, skills: chosen, ...shareFiles(files, wanted) };
 }
 
@@ -416,9 +416,12 @@ const PLUGIN_FOLDER = /(?:^|\/)\.(?:claude|codex|cursor)-plugin(?:\/|$)/i;
 // conventional parts at the top stay out too, since a source without a manifest the checks can read still has them.
 // They stay out before any skill owns them, so a SKILL.md inside commands/, agents/ or hooks/ does not bring that
 // folder in. A skill build is known to hold one skill and nothing else, so standalone is true for it and its folder
-// may be named commands, agents or hooks.
-export function skillFileOf(choices: ImportDraft["choices"], relative: string, chosen: string[], parts: Set<string>, standalone = false): boolean {
-  if (parts.has(relative) || PLUGIN_FOLDER.test(relative) || (!standalone && SOURCE_PART.test(relative))) return false;
+// may be named commands, agents or hooks. root is the folder the source was imported from, such as a repository's
+// subfolder, whose files keep their repository paths: the conventional parts sit at the top of that folder.
+export function skillFileOf(choices: ImportDraft["choices"], relative: string, chosen: string[], parts: Set<string>, standalone = false, root = ""): boolean {
+  const top = root.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+  const local = top && relative.startsWith(`${top}/`) ? relative.slice(top.length + 1) : relative;
+  if (parts.has(relative) || PLUGIN_FOLDER.test(relative) || (!standalone && SOURCE_PART.test(local))) return false;
   const inside = (folder: string) => folder === "" || relative === folder || relative.startsWith(folder + "/");
   const owner = choices.filter((choice) => inside(choice.folder)).sort((left, right) => right.folder.length - left.folder.length)[0];
   return owner !== undefined && chosen.includes(owner.code);
