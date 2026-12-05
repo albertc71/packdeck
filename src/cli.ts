@@ -39,10 +39,11 @@ async function main(): Promise<void> {
     const request = engine.draftRequest(id, flag(rest, "--text"), { fix: rest.includes("--fix"), review: review as "security" | "compatibility" | undefined });
     // Build, fix and review requests print the prompt itself, whole, so it can be read before it is copied.
     if (!asJson && request && typeof request === "object" && "prompt" in request && "shared" in request) {
-      const { prompt, omitted, reply } = request as { prompt: { text: string }; omitted: { path: string; reason: string }[]; reply: string };
+      const { prompt, omitted, reply, cleanupWarning } = request as { prompt: { text: string }; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
       process.stdout.write(prompt.text + "\n");
       for (const item of omitted) console.error(`left out ${pathLabel(item.path)}: ${item.reason}`);
       console.error(reply);
+      if (cleanupWarning) console.error(cleanupWarning);
       return;
     }
     emit(request);

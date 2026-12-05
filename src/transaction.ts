@@ -11,7 +11,18 @@ function busy(lock: string): never {
 // could not release, so the next write retires it as it would a dead process's.
 let held = 0;
 
-function recoverDeadWriter(home: string, lock: string): void {
+function alive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+// Returns whether the retired lock's folder was left behind, for the next write to remove.
+function recoverDeadWriter(home: string, lock: string): boolean {
   const claim = path.join(lock, "recovery");
   let fd: number;
   try {
@@ -24,24 +35,24 @@ function recoverDeadWriter(home: string, lock: string): void {
   try {
     const owner = JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")) as { pid: number };
     if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return busy(lock);
-    if (owner.pid !== process.pid || held > 0) {
-      try {
-        process.kill(owner.pid, 0);
-        return busy(lock);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") return busy(lock);
-      }
-    }
+    if ((owner.pid !== process.pid || held > 0) && alive(owner.pid)) return busy(lock);
     const retired = path.join(home, `.retired-lock-${randomUUID()}`);
     fs.closeSync(fd);
     closed = true;
     fs.renameSync(lock, retired);
     moved = true;
-    fs.rmSync(retired, { recursive: true, force: true });
+    // The lock is retired once moved; a retired folder left behind is removed by the next write.
+    try {
+      fs.rmSync(retired, { recursive: true, force: true });
+      return false;
+    } catch {
+      return true;
+    }
   } finally {
     if (!moved) {
       if (!closed) fs.closeSync(fd);
-      fs.rmSync(claim, { force: true });
+      // A claim left behind keeps the lock busy for a person to inspect; it must not replace why recovery stopped.
+      try { fs.rmSync(claim, { force: true }); } catch { /* the lock reads as busy */ }
     }
   }
 }
@@ -51,13 +62,15 @@ function recoverDeadWriter(home: string, lock: string): void {
 export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T): T {
   const lock = path.join(home, ".write-lock");
   const candidate = fs.mkdtempSync(path.join(home, ".lock-"));
+  // Set when a write that finishes leaves its lock, or a dead writer's retired lock, for the next write to remove.
+  let troubled = false;
   try {
     fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid }));
     try {
       fs.renameSync(candidate, lock);
     } catch (error) {
       if (!fs.existsSync(lock)) throw error;
-      recoverDeadWriter(home, lock);
+      troubled = recoverDeadWriter(home, lock);
       try {
         fs.renameSync(candidate, lock);
       } catch (next) {
@@ -66,7 +79,6 @@ export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrou
       }
     }
     let finished = false;
-    let troubled = false;
     let result: T;
     held += 1;
     try {
@@ -75,6 +87,14 @@ export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrou
         // A released lock whose removal failed. Another process retiring its own lock may be removing it too.
         if (entry.isDirectory() && /^\.retired-lock-[0-9a-f-]{36}$/.test(entry.name)) {
           try { removeTree(path.join(home, entry.name), true); } catch { /* the next write tries again */ }
+        }
+        // A candidate lock a write could not remove. Only one whose owner has ended, or one this process made while
+        // it holds the lock, is removed: another process's candidate may still be about to take the lock.
+        if (entry.isDirectory() && /^\.lock-[A-Za-z0-9]{6}$/.test(entry.name) && path.join(home, entry.name) !== candidate) {
+          try {
+            const owner = JSON.parse(fs.readFileSync(path.join(home, entry.name, "owner.json"), "utf8")) as { pid: number };
+            if (owner.pid === process.pid || !alive(owner.pid)) removeTree(path.join(home, entry.name), true);
+          } catch { /* unreadable, or not removed: the next write tries again */ }
         }
       }
       result = operation();
@@ -86,13 +106,16 @@ export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrou
         fs.renameSync(lock, retired);
         fs.rmSync(retired, { recursive: true, force: true });
       } catch (error) {
-        if (!finished || !onReleaseTrouble) throw error;
+        // A write that failed keeps its own error, and the next write retires the lock it could not release.
+        if (finished && !onReleaseTrouble) throw error;
         troubled = true;
       }
     }
-    return troubled ? onReleaseTrouble!(result!) : result!;
+    return troubled && onReleaseTrouble ? onReleaseTrouble(result!) : result!;
   } finally {
-    fs.rmSync(candidate, { recursive: true, force: true });
+    // Once the lock is taken the candidate is gone. One left after a refusal must not replace its reason; the next
+    // write removes it.
+    try { fs.rmSync(candidate, { recursive: true, force: true }); } catch { /* the next write tries again */ }
   }
 }
 
