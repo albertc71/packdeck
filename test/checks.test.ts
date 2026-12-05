@@ -178,7 +178,8 @@ test("warnings name each risky line, hooks and tool servers with their exact com
   assert.deepEqual(draft.checks!.compatibility.parts, ["skills", "commands", "agents", "hooks", "mcpServers"]);
   assert.equal(rows.get("codex")!.get("commands"), "as-skill");
   assert.equal(rows.get("codex")!.get("agents"), "no");
-  assert.equal(rows.get("codex")!.get("hooks"), "desktop-only");
+  // Codex runs plugin hooks in its app and command line once trusted there too, as the Codex desktop hooks choice asked.
+  assert.equal(rows.get("codex")!.get("hooks"), "loads");
   assert.equal(rows.get("grok")!.get("commands"), "unconfirmed");
   assert.equal(draft.checks!.compatibility.agents.find((agent) => agent.agent === "claude")!.works, "yes");
 

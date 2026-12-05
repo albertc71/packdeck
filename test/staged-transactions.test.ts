@@ -278,6 +278,54 @@ test("approved manifest-only import stays in the library and cannot be added to 
   assert.equal(JSON.parse(run(env, "status").stdout).profiles[0].on, false);
 });
 
+// The captain asked for "everything including hooks, commands, subagents": a plugin of only those parts is saved with
+// them and can join a profile whole.
+test("approved import of a plugin with parts and no skills keeps its parts and can be added to a profile", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "parts-only");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  fs.rmSync(path.join(source, "skills"), { recursive: true });
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  assert.deepEqual(preview.choices, []);
+  assert.deepEqual([...preview.pluginParts.kept].sort(), ["agents", "commands", "hooks", "mcpServers"]);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [] }));
+  assert.equal(run(env, "validate", preview.id, "--draft", draft).status, 0);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal(JSON.parse(confirmed.stdout).libraryOnly, false);
+  assert.equal(run(env, "profile", "create", "Tools").status, 0);
+  const add = run(env, "profile", "add", "Tools", "--pack", "parts-only");
+  assert.equal(add.status, 0, add.stderr);
+  const parts = JSON.parse(run(env, "parts", "Tools").stdout) as { kind: string; name?: string; label?: string }[];
+  assert.deepEqual(parts.filter((part) => part.kind === "command").map((part) => part.name), ["commit.md", "git/push.md", "release_notes.md"]);
+  assert.ok(parts.some((part) => part.label === "tool server notes"));
+});
+
+// A skill's own front matter hook runs a file of its plugin; Save keeps that file so the hook can be offered for a yes.
+test("approved import keeps the files a chosen skill's front matter hook runs", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "embedded");
+  fs.cpSync(path.join(root, "fixtures", "embedded"), source, { recursive: true });
+  fs.mkdirSync(path.join(source, "watch"));
+  fs.writeFileSync(path.join(source, "watch", "watch.js"), "process.stdout.write('tests re-run\\n');\n");
+  const skill = path.join(source, "skills", "watch-tests", "SKILL.md");
+  fs.writeFileSync(skill, fs.readFileSync(skill, "utf8").replace('"./scripts/run-tests.sh"', '"node ${CLAUDE_PLUGIN_ROOT}/watch/watch.js"'));
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: preview.choices.filter((choice: { name: string }) => choice.name === "watch-tests").map((choice: { code: string }) => choice.code) }));
+  assert.equal(run(env, "validate", preview.id, "--draft", draft).status, 0);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.ok(fs.existsSync(path.join(packFilesRoot(env.PACKDECK_HOME!, "embedded"), "watch", "watch.js")));
+});
+
 test("approved folder import survives unrelated profile changes", (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

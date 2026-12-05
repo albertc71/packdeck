@@ -56,22 +56,45 @@ export interface ImportDraft {
   sends?: unknown[];
 }
 
-// The plugin part files Save keeps beside the chosen skills: the commands, subagents, hook and tool server configs, and
-// the files those parts run, of each plugin that holds a chosen skill. Relative to the staged files, with forward slashes.
+// What Save keeps of a draft's plugin parts: the commands, subagents, hook and tool server configs, and the files
+// those parts run, of each plugin that holds a chosen skill, or of each plugin a manifest names when the source has no
+// skills; and the part kinds those files bring. Paths are relative to the staged files, with forward slashes.
 // The reader takes each file only by its exact spelling and never through a link, so a kept path is the file the scan
 // read. A link in the repository arrives as a plain file holding its target's path; such a file is never kept as a part.
-function partFiles(files: string, draft: ImportDraft, selection: string[]): string[] {
-  const chosen = draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => path.join(files, choice.folder));
+function retainedParts(files: string, draft: ImportDraft, selection: string[]): { files: string[]; kinds: string[] } {
   const reader = new PackReader(files);
   const fold = (relative: string) => (process.platform === "win32" ? relative.toLowerCase() : relative);
   const links = draft.links.map((link) => fold(link.replaceAll("\\", "/")));
   const linked = (relative: string) => links.some((link) => fold(relative) === link || fold(relative).startsWith(`${link}/`));
-  return pluginRoots(files, chosen, reader)
-    .flatMap((root) => readPluginParts(draft.packId, root, files, reader).files.map((file) => path.relative(files, path.join(root, file)).split(path.sep).join("/")))
-    .filter((relative) => !linked(relative));
+  const chosen = draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => path.join(files, choice.folder));
+  const roots =
+    draft.choices.length > 0
+      ? pluginRoots(files, chosen, reader)
+      : [...new Set(draft.manifests.map((manifest) => {
+          const parent = path.dirname(path.join(files, manifest));
+          return path.basename(parent).startsWith(".") ? path.dirname(parent) : parent;
+        }))].sort();
+  const kept: string[] = [];
+  const kinds = new Set<string>();
+  for (const root of roots) {
+    // The chosen skills under this root are read too, so the files their own front matter's hooks and tool servers run
+    // are kept with them.
+    const skillFiles = chosen
+      .filter((folder) => !path.relative(root, folder).startsWith(".."))
+      .map((folder) => path.relative(root, path.join(folder, "SKILL.md")).split(path.sep).join("/"));
+    const parts = readPluginParts(draft.packId, root, files, reader, skillFiles);
+    const relative = (file: string) => path.relative(files, path.join(root, file)).split(path.sep).join("/");
+    const keep = new Set(parts.files.map(relative).filter((item) => !linked(item)));
+    kept.push(...keep);
+    if (parts.commands.some((part) => keep.has(relative(part.file)))) kinds.add("commands");
+    if (parts.agents.some((part) => keep.has(relative(part.file)))) kinds.add("agents");
+    if (parts.hooks.some((part) => keep.has(relative(part.config)))) kinds.add("hooks");
+    if (parts.servers.some((part) => keep.has(relative(part.config)))) kinds.add("mcpServers");
+  }
+  return { files: [...new Set(kept)].sort(), kinds: SAVED_PARTS.filter((kind) => kinds.has(kind)) };
 }
 
-// The part kinds partFiles keeps; language servers are listed only.
+// The part kinds Save can keep; language servers are listed only.
 const SAVED_PARTS = ["commands", "agents", "hooks", "mcpServers"];
 
 function scanDraft(home: string, draft: ImportDraft, step?: () => void) {
@@ -95,7 +118,7 @@ export function runChecks(home: string, draft: ImportDraft, step?: () => void): 
   // Confirm always copies the license, and copies the manifests when the source has no skills.
   const kept = draft.keepsAll
     ? new Set(listTree(files))
-    : new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? manifests : []), ...partFiles(files, draft, draft.selection ?? draft.choices.map((choice) => choice.code))]);
+    : new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? manifests : []), ...retainedParts(files, draft, draft.selection ?? draft.choices.map((choice) => choice.code)).files]);
   return buildReport({
     scan,
     extra: clashFindings(draft.choices, library),
@@ -872,7 +895,10 @@ export function inspectImport(home: string, id: string) {
     }
     return { kind: "import" as const, id, state: fs.existsSync(path.join(dir, "cancel")) ? "cancelling" : "running" };
   }
-  return read(home, id);
+  const draft = read(home, id);
+  // What Save would keep follows the current selection, or every skill before one is made.
+  const kept = retainedParts(path.join(dir, "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code)).kinds;
+  return { ...draft, pluginParts: { kept, listedOnly: draft.ignored.filter((kind) => !kept.includes(kind)) } };
 }
 
 // Validate and confirm share this list, so a link validate refuses is one confirm would save.
@@ -997,7 +1023,9 @@ export function confirmImport(home: string, id: string) {
   const selectedRoot = path.resolve(sourceFiles, valid.subpath);
   const folders = selected.map((choice) => path.relative(selectedRoot, path.resolve(sourceFiles, choice.folder)));
   const described = describePack(sourceFiles, valid.packId, valid.source, valid.publicSource ? valid.packId.split("/")[0] : valid.packId, valid.commit, valid.branch, valid.defaultBranch, folders, valid.subpath || null);
-  const pack = { ...described, ...(valid.version && valid.version !== valid.commit ? { version: valid.version } : {}), ...(valid.provenance ? { provenance: valid.provenance } : {}), skills: selected.map((choice) => ({ packId: valid.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: valid.choices.length === 0 };
+  const retained = retainedParts(sourceFiles, valid, valid.selection!);
+  // A plugin without skills joins profiles whole when it brings parts; a bare manifest stays in the library.
+  const pack = { ...described, ...(valid.version && valid.version !== valid.commit ? { version: valid.version } : {}), ...(valid.provenance ? { provenance: valid.provenance } : {}), skills: selected.map((choice) => ({ packId: valid.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: valid.choices.length === 0 && retained.kinds.length === 0 };
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
   try {
     const output = path.join(temporary, "files");
@@ -1012,7 +1040,7 @@ export function confirmImport(home: string, id: string) {
       fs.cpSync(from, to, { recursive: true, filter: (entry) => entry === from || (path.basename(entry).toLowerCase() !== ".git" && !unselected.has(path.resolve(entry))) });
     }
     if (valid.license) fs.copyFileSync(path.join(sourceFiles, valid.license), path.join(output, valid.license));
-    for (const relative of partFiles(sourceFiles, valid, valid.selection!)) {
+    for (const relative of retained.files) {
       const to = path.join(output, relative);
       fs.mkdirSync(path.dirname(to), { recursive: true });
       fs.copyFileSync(path.join(sourceFiles, relative), to);
