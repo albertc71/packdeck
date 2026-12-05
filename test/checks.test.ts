@@ -278,8 +278,9 @@ test("AI-written file replies are refused past 40 files, 128 KB a file, 512 KB i
   for (const unsafe of ["../escape.md", "/abs.md", "C:/drive.md", "skill\\back.md", "skill/./x.md", "skill/CON.md", "skill/aux", "skill/com1.txt", "skill/notes.", "skill/notes ", "skill./x.md"]) {
     assert.throws(() => parseFilesReply(reply([{ path: unsafe, text: "x" }])), /unsafe path/);
   }
-  assert.throws(() => parseFilesReply({ ...reply([file(1)]), install: "npx something" }), /unknown key install/);
-  assert.throws(() => parseFilesReply(reply([{ path: "skill/notes", text: "x" }, { path: "Skill/Notes/a.md", text: "y" }])), /skill\/notes is both a file and a folder/);
+  // A refusal names a reply's part by its place, never by the reply's own words.
+  assert.throws(() => parseFilesReply({ ...reply([file(1)]), install: "npx something" }), (error: Error) => /reply has a key other than fix, name, description, files/.test(error.message) && !/install|npx/.test(error.message));
+  assert.throws(() => parseFilesReply(reply([{ path: "skill/notes", text: "x" }, { path: "Skill/Notes/a.md", text: "y" }])), /files\[0\] is both a file and another file's folder/);
 });
 
 test("a SKILL.md is checked as text before anything else: unreadable or oversized files block, YAML comments do not rename it, and non-text fields block", async (t) => {

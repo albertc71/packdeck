@@ -460,9 +460,11 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       { path: "release-notes/SKILL.md", text: "---\nname: release-notes\ndescription: Writes release notes from the git log.\n---\n\nGroup changes by type.\n" },
       // A credential field keeps its file out of every request; a local path is sent only as a placeholder.
       { path: "release-notes/reference/publish.md", text: "api_key: rn-live-4f8a2c91\n" },
-      { path: "release-notes/reference/paths.md", text: "Drafts are kept in /home/morgan/release-drafts.md before review.\nNotes: ~/morgan-notes/ledger.md and file:///home/morgan/ledger.md.\n" },
-      // A settings file is read as written, so a value that looks like code still counts as a credential.
+      { path: "release-notes/reference/paths.md", text: "Drafts are kept in /home/morgan/release-drafts.md.\nNotes: ~/morgan-notes/ledger.md, then file:///home/morgan/ledger.md.\n" },
+      // A settings file is read as written, so a value that looks like code still counts as a credential, and so does
+      // a value written on the lines below its key.
       { path: "release-notes/reference/settings.yaml", text: "auth:\n  token: session.token\n" },
+      { path: "release-notes/reference/block.yaml", text: "deploy:\n  password: |\n    hunter-two-9\n" },
     ],
   });
   // A plugin's fix request carries only its skill files; its command stays on this computer.
@@ -473,7 +475,15 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       { path: ".claude-plugin/plugin.json", text: JSON.stringify({ name: "release-tools", description: "Release helpers.", version: "0.1.0" }) },
       { path: "commands/ship.md", text: "Tag the release and push the tag.\n" },
       { path: "skills/release-notes/SKILL.md", text: "---\nname: release-notes\ndescription: Writes release notes.\n---\n\nRead the log\u200b.\n" },
+      // A skill inside the commands folder is a plugin part: it stays here, and so does the name clash it makes.
+      { path: "commands/private-notes/SKILL.md", text: "---\nname: release-notes\ndescription: Private copy.\n---\n\nPrivate helper steps.\n" },
     ],
+  });
+  // A skill build holds one skill, so a skill named hooks is shared as a skill.
+  const hooks = JSON.stringify({
+    name: "hooks",
+    description: "Explains hooks.",
+    files: [{ path: "hooks/SKILL.md", text: "---\nname: hooks\ndescription: Explains hooks.\n---\n\nHooks run in order.\n" }],
   });
   // A local path whose end runs into more words is never sent: build text is refused, a review leaves its file out
   // and a fix request that would need the file is refused.
@@ -483,9 +493,13 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     files: [
       { path: "plans/SKILL.md", text: "---\nname: plans\ndescription: Keeps plans.\n---\n\nKeep plans short.\n" },
       { path: "plans/reference/where.md", text: "Plans live in /home/morgan/Secret Plans for later.\n" },
+      // A dotted word may end a folder name as well as a file's, so this path's end is not known either.
+      { path: "plans/reference/ledger.md", text: "The ledger is /home/morgan/ledger.md for now.\n" },
     ],
   });
-  const result = await page.evaluate(async ([reply, plugin, plans]) => {
+  // A refusal names the reply's part by its place, never by the reply's own words.
+  const unsafeLabel = JSON.stringify({ name: "plans", description: "Keeps plans.", "/home/morgan/Secret Plans": true, files: [{ path: "plans/SKILL.md", text: "x" }] });
+  const result = await page.evaluate(async ([reply, plugin, plans, hooks, unsafeLabel]) => {
     const request = (window as any).packdeckRequest;
     const draft = await request("packdeck.draft.build", { text: "Write release notes", agents: ["claude", "codex"], kind: "skill" });
     const build = await request("packdeck.draft.request", { id: draft.id });
@@ -503,26 +517,39 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     await request("packdeck.draft.validate", { id: kept.id, reply: plans });
     const plansReview = await request("packdeck.draft.request", { id: kept.id, review: "security" });
     const plansFix = await refuse(request("packdeck.draft.request", { id: kept.id, fix: true }));
+    const unsafeRefusal = await refuse(request("packdeck.draft.validate", { id: kept.id, reply: unsafeLabel }));
+    const hooksDraft = await request("packdeck.draft.build", { text: "Explain hooks", agents: ["claude"], kind: "skill" });
+    await request("packdeck.draft.validate", { id: hooksDraft.id, reply: hooks });
+    const hooksReview = await request("packdeck.draft.request", { id: hooksDraft.id, review: "compatibility" });
     return {
+      unsafeRefusal,
+      hooksShared: hooksReview.shared.map((file: { path: string }) => file.path),
       ambiguousBuild,
       plansShared: plansReview.shared.map((file: { path: string }) => file.path),
       plansOmitted: plansReview.omitted,
       plansText: plansReview.prompt.text,
       plansFix, build: build.prompt.text, review: review.shared, reviewOmitted: review.omitted.map((item: { path: string }) => item.path), reviewText: review.prompt.text, fixShared: fix.shared.map((file: { path: string }) => file.path), fixText: fix.prompt.text, checked: [checked.blocked, checked.aiFindings.map((finding: { rule: string }) => finding.rule)], packs: snapshot.packs.map((pack: { id: string; builtWithAi?: { agents: string[] } }) => [pack.id, pack.builtWithAi?.agents]), profiles: snapshot.profiles };
-  }, [reply, plugin, plans]);
+  }, [reply, plugin, plans, hooks, unsafeLabel]);
   assert.match(result.build, /installs skills into these agents: Claude Code, Codex\./);
   assert.deepEqual(result.review.map((file: { path: string }) => file.path), ["release-notes/SKILL.md", "release-notes/reference/paths.md"]);
-  assert.deepEqual(result.reviewOmitted, ["release-notes/reference/publish.md", "release-notes/reference/settings.yaml"]);
-  assert.match(result.reviewText, /Drafts are kept in <local path> before review\.\\nNotes: <local path> and <local path>\./);
-  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan|session\.token/);
+  assert.deepEqual(result.reviewOmitted.sort(), ["release-notes/reference/block.yaml", "release-notes/reference/publish.md", "release-notes/reference/settings.yaml"]);
+  assert.match(result.reviewText, /Drafts are kept in <local path>\.\\nNotes: <local path>, then <local path>\./);
+  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan|session\.token|hunter-two-9/);
   assert.deepEqual(result.fixShared, ["skills/release-notes/SKILL.md"]);
   assert.match(result.fixText, /"rule": "hidden-character"/);
-  assert.doesNotMatch(result.fixText, /Tag the release|plugin\.json/);
+  assert.doesNotMatch(result.fixText, /Tag the release|plugin\.json|private-notes|Private/);
+  // The pack saved above clashes with the shared skill, so that clash is sent; the clash with the commands folder's
+  // skill is not.
+  assert.equal(result.fixText.match(/"rule": "name-clash"/g)?.length, 1);
+  assert.match(result.fixText, /The library already has another skill with this name/);
+  assert.deepEqual(result.hooksShared, ["hooks/SKILL.md"]);
+  assert.match(result.unsafeRefusal, /invalid reply: reply has a key other than fix, name, description, files/);
+  assert.doesNotMatch(result.unsafeRefusal, /morgan|Secret/);
   const ambiguous = "names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it";
   assert.equal(result.ambiguousBuild.includes(`the request ${ambiguous}`), true, result.ambiguousBuild);
   assert.deepEqual(result.plansShared, ["plans/SKILL.md"]);
-  assert.deepEqual(result.plansOmitted, [{ path: "plans/reference/where.md", reason: `it ${ambiguous}` }]);
-  assert.equal(result.plansFix.includes(`a fix request must carry every skill file; plans/reference/where.md cannot be shared (it ${ambiguous})`), true, result.plansFix);
+  assert.deepEqual(result.plansOmitted, [{ path: "plans/reference/ledger.md", reason: `it ${ambiguous}` }, { path: "plans/reference/where.md", reason: `it ${ambiguous}` }]);
+  assert.equal(result.plansFix.includes(`a fix request must carry every skill file; plans/reference/ledger.md cannot be shared (it ${ambiguous})`), true, result.plansFix);
   for (const text of [result.ambiguousBuild, result.plansText, result.plansFix]) assert.doesNotMatch(text, /morgan|Secret|Plans live/);
   assert.deepEqual(result.checked, [false, ["no-tests"]]);
   assert.deepEqual(result.packs, [["built:release-notes", ["claude", "codex"]]]);
