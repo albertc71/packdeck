@@ -8,8 +8,8 @@ import { buildInstalledInventory, type InstalledSkillView } from "./harness-stat
 import { configHarnessesForRoot, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { PACKDECK_WRITES } from "./compatibility.ts";
-import { packParts, type ExecPart } from "./plugin-parts.ts";
+import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
+import { packParts, shownEntry, type ExecPart } from "./plugin-parts.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
   commandLimit,
@@ -387,16 +387,19 @@ export function openEngine(options: EngineOptions) {
       saveProfiles(options.home, profiles);
       return { profile, report };
     },
-    removePack(packId: string): void {
+    // Returns notices for agent copies that still hold one of its hooks or tool servers.
+    removePack(packId: string): string[] {
       const pack = loadPacks(options.home).find((item) => item.id === packId);
       if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
       const used = loadProfiles(options.home).find((profile) => profile.members.some((member) => member.packId === packId));
       if (used) throw new PackdeckError(`remove ${packId} from profile ${used.name} first`);
       if (loadSwitches(options.home).some((item) => item.packId === packId)) throw new PackdeckError(`restore settings before removing ${packId}`);
-      saveApprovals(options.home, loadApprovals(options.home).filter((approval) => approval.packId !== packId));
       const target = path.resolve(packDir(options.home, packId));
       if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
+      const approvals = loadApprovals(options.home).filter((approval) => approval.packId !== packId);
+      saveApprovals(options.home, approvals);
       removeTree(target);
+      return stillActive(options.home, options.homes, approvals);
     },
     on(name: string): ApplyReport {
       return setProfile(options, name, true);
@@ -873,7 +876,8 @@ export function openEngine(options: EngineOptions) {
             root,
             name: part.name,
             file: part.file,
-            ...(part.embedded.length > 0 ? { leftOut: part.embedded } : {}),
+            // Declarations Packdeck can read are listed as hooks and tool servers of their own; the rest are left out.
+            ...(part.written === null ? { notWritten: "its front matter is in a form Packdeck does not read" } : part.unreadable.length > 0 ? { leftOut: part.unreadable } : {}),
             loadedBy: PACKDECK_WRITES[part.kind],
           }));
           return [...text, ...[...parts.hooks, ...parts.servers].map((part) => describePart(part, approvals, active, native))];
@@ -1468,6 +1472,8 @@ function describePart(part: ExecPart, approvals: Approval[], active: { id: strin
     config: part.config,
     command: part.command,
     ...(part.launch ? { launch: part.launch } : {}),
+    ...(part.program ? { program: part.program } : {}),
+    ...(part.refused ? {} : { writes: shownEntry(part) }),
     ...(part.host !== null ? { host: part.host } : {}),
     files: [...part.support.keys()],
     hash: part.hash,
@@ -1475,7 +1481,8 @@ function describePart(part: ExecPart, approvals: Approval[], active: { id: strin
     ...(part.refused ? { refused: part.refused } : {}),
     ...(activeIn.length > 0 ? { activeIn } : {}),
     ...(native.length > 0 ? { nativePlugins: native } : {}),
-    loadedBy: PACKDECK_WRITES[part.kind],
+    ...(part.inText ? { declaredIn: part.config } : {}),
+    loadedBy: part.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES[part.kind],
   };
 }
 
