@@ -211,9 +211,10 @@ test("cancelling a Claude Code Send after claude answered in full and exited, wh
   while (alive(run.pid)) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(alive(run.descendant), true, "the group is still ending when the cancel comes");
   controller.abort();
-  await assert.rejects(sending, /Send cancelled$/);
+  const outcome = await sending.then(() => "the Send finished", (error: unknown) => String(error));
+  assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null, "the reply is not applied");
+  assert.match(outcome, /Send cancelled$/);
   assert.equal(alive(run.descendant), false);
-  assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
 // Intent: Cancel ends the child; when Packdeck cannot confirm it did, it says so and still exits, rather than hanging
