@@ -625,6 +625,7 @@ test("credential stores and fields stay out of a request whatever their names or
   // A fence on a list item's continuation line ends with the item, so a settings fence after the list is read alone.
   write("skills/deploy/notes/continued-excerpt.md", "- Notes:\n  ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   continued-hunter2\n```\n");
   write("skills/deploy/notes/quoted-list-excerpt.md", "> - Notes:\n>   ```md\n>   Notes.\n> After the list.\n> ```properties\n> db.password   quoted-list-hunter2\n> ```\n");
+  write("skills/deploy/notes/listed-quote-excerpt.md", "- Notes:\n  > ```md\n  > Notes.\n> After the list.\n> ```properties\n> db.password   listed-quote-hunter2\n> ```\n");
   write("skills/deploy/notes/excerpt-json.md", "Use these settings:\n\n```json\n{\"spring.datasource.password\":\n{\"value\": \"excerpt-json-hunter2\"}}\n```\n");
   // Whole placeholders in settings stay shared.
   write("skills/deploy/settings/template.yaml", "token: <your token>\npassword: ''\nsecret:\nname: deploy\n");
@@ -650,6 +651,7 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/indented-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/item-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/listed-excerpt.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/listed-quote-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/padded-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/passphrase.md", "looks like it holds a credential"],
     ["skills/deploy/notes/punctuated.md", "looks like it holds a credential"],
@@ -681,7 +683,8 @@ test("credential stores and fields stay out of a request whatever their names or
     // A fence left open in a quote or list item ends with it, so a later settings fence is read on its own.
     "> ```md\n> Notes.\n\n```properties\ndb.password   pasted-hunter2\n```", "- ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   pasted-hunter2\n```",
     "> ```properties\n>db.password   pasted-hunter2\n> ```", "   ```properties\ndb.password   pasted-hunter2\n   ```", "- Notes:\n  ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   pasted-hunter2\n```",
-    "> - Notes:\n>   ```md\n>   Notes.\n> After the list.\n> ```properties\n> db.password   pasted-hunter2\n> ```"]) {
+    "> - Notes:\n>   ```md\n>   Notes.\n> After the list.\n> ```properties\n> db.password   pasted-hunter2\n> ```",
+    "- Notes:\n  > ```md\n  > Notes.\n> After the list.\n> ```properties\n> db.password   pasted-hunter2\n> ```"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), /looks like it holds a credential/, text);
   }
 });
@@ -716,6 +719,7 @@ test("a review request names no absolute path of any computer, and shares only t
     // A path in angle brackets, as a Markdown link writes one with spaces, is a path, though a closing tag is not.
     "Angle link: [notes](</srv/acme/angle ledger.md>).",
     "Short angle link: [notes](</Angle Budget.md>).",
+    "Padded angle link: [notes]( </Padded Budget.md>).",
     "Short: /Morgan Archive/budget.md.",
     "Program: C:\\Program Files\\Acme Corp\\morgan private\\secret plan.md.",
     // A home path, a path from the drive's root and a file URL name local files as the checks read them.
@@ -753,7 +757,7 @@ test("a review request names no absolute path of any computer, and shares only t
   }
   assert.doesNotMatch(security.prompt.text, /Secret|Plans live/);
   assert.match(security.prompt.text, /Source: ~\./);
-  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget", "team:alpha", "it's mine", "angle ledger", "/srv", "Angle Budget"]) {
+  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget", "team:alpha", "it's mine", "angle ledger", "/srv", "Angle Budget", "Padded Budget"]) {
     assert.equal(security.prompt.text.includes(local), false, local);
   }
   assert.match(security.prompt.text, /Runs \/usr\/bin\/env node with \.\/scripts\/run\.sh\./);
@@ -1217,12 +1221,16 @@ test("the packdeck command refuses nested credentials and punctuated paths, keep
   assert.equal(quotedList.status, 1);
   assert.match(quotedList.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${quotedList.stdout}${quotedList.stderr}`, /hunter2/);
-  const angled = run(env, "stage", "build", "--text", "Keep notes like [ledger](</srv/acme/angle ledger.md>) and [budget](</Angle Budget.md>), in <b>bold</b>.", "--json");
+  const listedQuote = run(env, "stage", "build", "--text", "- Notes:\n  > ```md\n  > Notes.\n> After the list.\n> ```properties\n> db.password   cli-hunter2\n> ```", "--json");
+  assert.equal(listedQuote.status, 1);
+  assert.match(listedQuote.stderr, /looks like it holds a credential/);
+  assert.doesNotMatch(`${listedQuote.stdout}${listedQuote.stderr}`, /hunter2/);
+  const angled = run(env, "stage", "build", "--text", "Keep notes like [ledger](</srv/acme/angle ledger.md>), [budget](</Angle Budget.md>) and [plan]( </Padded Budget.md>), in <b>bold</b>.", "--json");
   assert.equal(angled.status, 0, angled.stderr);
   const angledRequest = run(env, "request", JSON.parse(angled.stdout).id);
   assert.equal(angledRequest.status, 0, angledRequest.stderr);
-  assert.match(angledRequest.stdout, /\[ledger\]\(<<local path>>\) and \[budget\]\(<<local path>>\), in <b>bold<\/b>\./);
-  assert.doesNotMatch(`${angledRequest.stdout}${angledRequest.stderr}`, /acme|angle ledger|Angle Budget/);
+  assert.match(angledRequest.stdout, /\[ledger\]\(<<local path>>\), \[budget\]\(<<local path>>\) and \[plan\]\( <<local path>>\), in <b>bold<\/b>\./);
+  assert.doesNotMatch(`${angledRequest.stdout}${angledRequest.stderr}`, /acme|angle ledger|Angle Budget|Padded Budget/);
 
   const staged = run(env, "stage", "build", "--text", "Release notes", "--json");
   const id = JSON.parse(staged.stdout).id;
