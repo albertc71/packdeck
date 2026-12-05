@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { commandLine, hookWords, launchOf, LIMITS, programKind, setsStartupEnv } from "./checks.ts";
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
-import { reachedThroughLink } from "./paths.ts";
+import { missingPlainly, reachedThroughLink } from "./paths.ts";
 import { readBlockValue } from "./yaml-block.ts";
 import type { PackRecord } from "./types.ts";
 
@@ -1104,7 +1104,8 @@ export function folderSource(folder: string): PayloadSource {
     try {
       stats = fs.lstatSync(target);
     } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : "unreadable";
+      // Absent only where the folders on the way were seen plainly; a link or an error there leaves it unknown.
+      return (error as NodeJS.ErrnoException).code === "ENOENT" && missingPlainly(target, folder) && !reachedThroughLink(folder, path.dirname(folder)) ? null : "unreadable";
     }
     return reachedThroughLink(target, folder) || reachedThroughLink(folder, path.dirname(folder)) ? "unreadable" : stats;
   };
