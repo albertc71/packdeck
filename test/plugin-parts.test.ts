@@ -4,6 +4,7 @@
 // and all of them removed on restore.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,11 +13,16 @@ import { fileURLToPath } from "node:url";
 import { saveApprovals, type Approval } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { literal, withoutEmbedded } from "../src/plugin-parts.ts";
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
+const embedded = fileURLToPath(new URL("fixtures/embedded/", import.meta.url));
+// A part's files sit under a folder named for its pack and plugin root, worked out from both: the toolkit fixture is
+// its own plugin root.
+const alias = createHash("sha256").update("toolkit\0.").digest("hex").slice(0, 12);
 
-type Part = { id?: string; kind: string; label?: string; command?: string; host?: string; hash?: string; status?: string; refused?: string; name?: string };
+type Part = { id?: string; kind: string; label?: string; command?: string; launch?: string[]; host?: string; hash?: string; status?: string; refused?: string; name?: string; leftOut?: string[]; activeIn?: string[] };
 
 function setup(t: test.TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
@@ -42,7 +48,11 @@ function setup(t: test.TestContext) {
     assert.ok(found?.id, `no part ${label}`);
     return found as Required<Pick<Part, "id" | "hash">> & Part;
   };
-  return { root, homes, engine, pack, plugin, files, servers, hookCommands, parts, byLabel };
+  const json = (relative: string) => {
+    const file = path.join(plugin, relative);
+    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+  };
+  return { root, homes, engine, pack, plugin, files, servers, hookCommands, parts, byLabel, json };
 }
 
 function listFiles(directory: string): string[] {
@@ -98,15 +108,17 @@ test("a profile holding single skills from a pack carries none of its plugin par
 
 test("parts lists each hook and tool server with its exact command, refusing package runners and missing programs", (t) => {
   const { engine, parts } = setup(t);
-  const listed = parts().filter((part) => part.id).map(({ label, command, host, status, refused }) => ({ label, command, host, status, refused }));
+  const listed = parts().filter((part) => part.id).map(({ label, command, launch, host, status, refused }) => ({ label, command, launch, host, status, refused }));
+  // guard.sh is run directly: on macOS and Linux its executable bit and first line decide, which Windows does not read.
+  const guard = process.platform === "win32" ? { status: "needs-yes", refused: undefined } : listed[1];
   assert.deepEqual(listed, [
-    { label: "hook on PostToolUse matching Edit|Write", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/format.js", host: undefined, status: "needs-yes", refused: undefined },
-    { label: "hook on PreToolUse matching Bash", command: "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh", host: undefined, status: "needs-yes", refused: undefined },
-    { label: "hook on PreToolUse matching Bash", command: "npx -y toolkit-guard", host: undefined, status: "refused", refused: "it starts through the package runner npx, which downloads code each time" },
-    { label: "tool server notes", command: "node ${CLAUDE_PLUGIN_ROOT}/servers/notes.js", host: undefined, status: "needs-yes", refused: undefined },
-    { label: "tool server github", command: "npx -y @modelcontextprotocol/server-github", host: undefined, status: "refused", refused: "it starts through the package runner npx, which downloads code each time" },
-    { label: "tool server linter", command: "toolkit-lint-server --stdio", host: undefined, status: "refused", refused: "it runs toolkit-lint-server, which is neither inside the pack nor installed on this computer" },
-    { label: "tool server docs", command: "https://docs.example.com/mcp", host: "docs.example.com", status: "needs-yes", refused: undefined },
+    { label: "hook on PostToolUse matching Edit|Write", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/format.js", launch: ["node", "${CLAUDE_PLUGIN_ROOT}/hooks/format.js"], host: undefined, status: "needs-yes", refused: undefined },
+    { label: "hook on PreToolUse matching Bash", command: "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh", launch: ["${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh"], host: undefined, ...guard },
+    { label: "hook on PreToolUse matching Bash", command: "npx -y toolkit-guard", launch: ["npx", "-y", "toolkit-guard"], host: undefined, status: "refused", refused: "it starts through the package runner npx, which downloads code each time" },
+    { label: "tool server notes", command: "node ${CLAUDE_PLUGIN_ROOT}/servers/notes.js", launch: ["node", "${CLAUDE_PLUGIN_ROOT}/servers/notes.js"], host: undefined, status: "needs-yes", refused: undefined },
+    { label: "tool server github", command: "npx -y @modelcontextprotocol/server-github", launch: ["npx", "-y", "@modelcontextprotocol/server-github"], host: undefined, status: "refused", refused: "it starts through the package runner npx, which downloads code each time" },
+    { label: "tool server linter", command: "toolkit-lint-server --stdio", launch: ["toolkit-lint-server", "--stdio"], host: undefined, status: "refused", refused: "it runs toolkit-lint-server, which is neither inside the pack nor installed on this computer" },
+    { label: "tool server docs", command: "https://docs.example.com/mcp", launch: undefined, host: "docs.example.com", status: "needs-yes", refused: undefined },
   ]);
   for (const part of parts().filter((item) => item.status === "refused")) {
     assert.throws(() => engine.allowPart(part.id!, part.hash!), new RegExp(`cannot be switched on: ${part.refused}`));
@@ -126,13 +138,13 @@ test("a yes switches on exactly that hook or tool server, with the files it was 
   const docs = byLabel("tool server docs");
   engine.allowPart(docs.id, docs.hash);
 
-  assert.deepEqual(hookCommands(), ["PostToolUse: node ${CLAUDE_PLUGIN_ROOT}/parts/toolkit/hooks/format.js"]);
+  assert.deepEqual(hookCommands(), [`PostToolUse: node \${CLAUDE_PLUGIN_ROOT}/parts/${alias}/hooks/format.js`]);
   assert.deepEqual(servers(), {
-    notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/parts/toolkit/servers/notes.js"] },
+    notes: { command: "node", args: [`\${CLAUDE_PLUGIN_ROOT}/parts/${alias}/servers/notes.js`] },
     docs: { type: "http", url: "https://docs.example.com/mcp" },
   });
-  assert.deepEqual(fs.readFileSync(path.join(plugin, "parts", "toolkit", "hooks", "format.js")), fs.readFileSync(path.join(toolkit, "hooks", "format.js")));
-  assert.ok(files().includes("parts/toolkit/servers/notes.js"));
+  assert.deepEqual(fs.readFileSync(path.join(plugin, "parts", alias, "hooks", "format.js")), fs.readFileSync(path.join(toolkit, "hooks", "format.js")));
+  assert.ok(files().includes(`parts/${alias}/servers/notes.js`));
   assert.equal(byLabel("tool server notes").status, "allowed");
   assert.equal(byLabel("hook on PreToolUse matching Bash", "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh").status, "needs-yes");
   // The yes is for the hash the person was shown.
@@ -162,10 +174,17 @@ test("a changed file asks again and its new bytes are never written", (t) => {
   assert.equal(changed.status, "changed");
   assert.notEqual(changed.hash, format.hash);
   assert.deepEqual(hookCommands(), []);
-  assert.ok(!fs.existsSync(path.join(plugin, "parts", "toolkit", "hooks")));
+  assert.ok(!fs.existsSync(path.join(plugin, "parts", alias, "hooks")));
   assert.deepEqual(Object.keys(servers()), ["notes"], "an unchanged server keeps its yes");
   engine.allowPart(changed.id, changed.hash);
   assert.equal(hookCommands().length, 1);
+
+  // The other way round: a changed server file takes back only that server's yes.
+  fs.appendFileSync(path.join(homes.packdeck, "library", "toolkit", "files", "servers", "notes.js"), "process.stdout.write('changed');\n");
+  engine.on("Work");
+  assert.equal(byLabel("tool server notes").status, "changed");
+  assert.deepEqual(servers(), {});
+  assert.equal(hookCommands().length, 1, "an unchanged hook keeps its yes");
 });
 
 test("restore takes every hook and tool server out and forgets each yes", (t) => {
@@ -219,10 +238,10 @@ test("bounded check: only a current yes on a part that is not refused reaches th
   assert.equal(all.length, 7);
   // Typed from the fixture's files: these start through npx or a program that is not installed.
   const refused = new Set(["npx -y toolkit-guard", "npx -y @modelcontextprotocol/server-github", "toolkit-lint-server --stdio"]);
-  // What each part looks like once written, typed from the fixture with its files under parts/toolkit.
+  // What each part looks like once written, typed from the fixture with its files under its parts folder.
   const written = new Map([
-    ["node ${CLAUDE_PLUGIN_ROOT}/hooks/format.js", "hook PostToolUse: node ${CLAUDE_PLUGIN_ROOT}/parts/toolkit/hooks/format.js"],
-    ["${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh", "hook PreToolUse: ${CLAUDE_PLUGIN_ROOT}/parts/toolkit/hooks/guard.sh"],
+    ["node ${CLAUDE_PLUGIN_ROOT}/hooks/format.js", `hook PostToolUse: node \${CLAUDE_PLUGIN_ROOT}/parts/${alias}/hooks/format.js`],
+    ["${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh", `hook PreToolUse: \${CLAUDE_PLUGIN_ROOT}/parts/${alias}/hooks/guard.sh`],
     ["npx -y toolkit-guard", "hook PreToolUse: npx -y toolkit-guard"],
     ["node ${CLAUDE_PLUGIN_ROOT}/servers/notes.js", "server notes"],
     ["npx -y @modelcontextprotocol/server-github", "server github"],
@@ -258,4 +277,147 @@ test("bounded check: only a current yes on a part that is not refused reaches th
   assert.equal(seen().length, 4);
   engine.restore();
   assert.deepEqual(seen(), []);
+});
+
+// Antigravity reads its own hooks.json and mcp_config.json at the plugin root; the same yes switches a part on there.
+test("a yes writes Antigravity's own hook and tool server files with its tool names", (t) => {
+  const { engine, pack, json, byLabel } = setup(t);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const format = byLabel("hook on PostToolUse matching Edit|Write");
+  const notes = byLabel("tool server notes");
+  const docs = byLabel("tool server docs");
+  for (const part of [format, notes, docs]) engine.allowPart(part.id, part.hash);
+
+  assert.deepEqual(json("hooks.json"), {
+    [format.id]: {
+      PostToolUse: [{ matcher: "replace_file_content|edit_file|write_to_file|write_file", hooks: [{ type: "command", command: `node ./parts/${alias}/hooks/format.js` }] }],
+    },
+  });
+  assert.deepEqual(json("mcp_config.json"), {
+    mcpServers: {
+      notes: { command: "node", args: [`\${PLUGIN_ROOT}/parts/${alias}/servers/notes.js`] },
+      docs: { url: "https://docs.example.com/mcp" },
+    },
+  });
+  assert.deepEqual(json(".packdeck-parts.json").parts.map((part: { id: string }) => part.id).sort(), [format.id, notes.id, docs.id].sort());
+  engine.denyPart(format.id);
+  assert.equal(json("hooks.json"), null);
+});
+
+test("hooks and tool servers a command, subagent or skill declares in its front matter are taken out and the rest is kept", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const pack = engine.add(embedded);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  const report = engine.on("Work");
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const read = (relative: string) => fs.readFileSync(path.join(plugin, relative), "utf8");
+  // Typed from the fixture files with their hooks and mcpServers blocks taken out.
+  assert.equal(read("commands/deploy.md"), "---\ndescription: Deploy the current branch to staging\n---\n\nBuild the branch, deploy it to staging and report the address.\n");
+  assert.equal(read("agents/release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release and checks the changelog.\n---\n\nYou prepare releases. Check the changelog, bump the version and list what ships.\n");
+  assert.equal(read("skills/watch-tests/SKILL.md"), "---\nname: watch-tests\ndescription: Re-run the test file after every edit while you work on it.\n---\n\nAfter each edit, read the test output and fix the first failure.\n");
+  assert.deepEqual(fs.readFileSync(path.join(plugin, "skills", "changelog", "SKILL.md")), fs.readFileSync(path.join(embedded, "skills", "changelog", "SKILL.md")));
+  assert.ok(!fs.existsSync(path.join(plugin, "hooks")) && !fs.existsSync(path.join(plugin, ".mcp.json")) && !fs.existsSync(path.join(plugin, "hooks.json")));
+  const why = "declares in its front matter, which Packdeck cannot ask about one by one";
+  assert.deepEqual(report.effects.filter((line) => line.endsWith(why)), [
+    `Work: left out the hooks that the skill watch-tests from embedded ${why}`,
+    `Work: left out the hooks that the command deploy.md from embedded ${why}`,
+    `Work: left out the mcpServers that the subagent release-manager.md from embedded ${why}`,
+  ]);
+  assert.deepEqual((engine.parts() as Part[]).map(({ name, leftOut }) => ({ name, leftOut })), [
+    { name: "deploy.md", leftOut: ["hooks"] },
+    { name: "release-manager.md", leftOut: ["mcpServers"] },
+  ]);
+});
+
+// A declaration written in a form the reader does not take out leaves the whole file out rather than half of it.
+test("a front matter declaration Packdeck cannot take out cleanly leaves its file out", () => {
+  const flow = Buffer.from("---\ndescription: Deploy\n\"hooks\": {Stop: [{hooks: [{type: command, command: ./notify.sh}]}]}\n---\nBody\n");
+  assert.equal(withoutEmbedded(flow)?.toString(), "---\ndescription: Deploy\n---\nBody\n");
+  const unclosed = Buffer.from("---\ndescription: Deploy\nhooks:\n  Stop: []\n");
+  assert.equal(withoutEmbedded(unclosed), null);
+});
+
+// Two plugins in one repository can hold the same hooks file; a yes to one is not a yes to the other.
+test("each plugin in a pack has its own parts and yeses", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const market = path.join(root, "market");
+  fs.cpSync(toolkit, path.join(market, "plugins", "toolkit"), { recursive: true });
+  fs.cpSync(toolkit, path.join(market, "plugins", "toolkit-lite"), { recursive: true });
+  const lite = path.join(market, "plugins", "toolkit-lite");
+  fs.renameSync(path.join(lite, "skills", "review-pr"), path.join(lite, "skills", "review-diff"));
+  const skill = path.join(lite, "skills", "review-diff", "SKILL.md");
+  fs.writeFileSync(skill, fs.readFileSync(skill, "utf8").replace("name: review-pr", "name: review-diff"));
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const pack = engine.add(market);
+  const notes = (engine.parts() as Part[]).filter((part) => part.label === "tool server notes") as (Part & { id: string; hash: string; root: string })[];
+  assert.deepEqual(notes.map((part) => part.root), ["plugins/toolkit", "plugins/toolkit-lite"]);
+  assert.notEqual(notes[0].id, notes[1].id);
+  assert.notEqual(notes[0].hash, notes[1].hash);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  engine.allowPart(notes[1].id, notes[1].hash);
+  const statuses = (engine.parts() as Part[]).filter((part) => part.label === "tool server notes").map((part) => part.status);
+  assert.deepEqual(statuses, ["needs-yes", "allowed"]);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const liteAlias = createHash("sha256").update(`${pack.id}\0plugins/toolkit-lite`).digest("hex").slice(0, 12);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(plugin, ".mcp.json"), "utf8")).mcpServers, {
+    notes: { command: "node", args: [`\${CLAUDE_PLUGIN_ROOT}/parts/${liteAlias}/servers/notes.js`] },
+  });
+});
+
+// A server name is written as a plain key of the generated config, even one an object would otherwise inherit.
+test("tool server names such as __proto__ and constructor are written as their own keys", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "toolkit");
+  fs.cpSync(toolkit, source, { recursive: true });
+  const notes = JSON.stringify({ command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/servers/notes.js"] });
+  fs.writeFileSync(path.join(source, ".mcp.json"), `{"mcpServers": {"__proto__": ${notes}, "constructor": ${notes}}}\n`);
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const pack = engine.add(source);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  for (const part of (engine.parts() as Part[]).filter((item) => item.kind === "server")) engine.allowPart(part.id!, part.hash!);
+  const written = JSON.parse(fs.readFileSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work", ".mcp.json"), "utf8")).mcpServers;
+  assert.deepEqual(Object.keys(written), ["__proto__", "constructor"]);
+  assert.ok(Object.hasOwn(written, "__proto__"));
+});
+
+// Taking a yes back cannot reach a copy an agent made of the plugin; Packdeck names that copy until it is gone.
+test("a copy an agent still holds is named after a yes is taken back and after restore", (t) => {
+  const { homes, engine, pack, plugin, byLabel } = setup(t);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const notes = byLabel("tool server notes");
+  engine.allowPart(notes.id, notes.hash);
+  // Antigravity's plugin install copies the folder as it is.
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+
+  const report = engine.denyPart(notes.id);
+  const notice = `${notes.id} is still in ${copy}; remove that copy or reinstall the plugin there to take it out`;
+  assert.ok(report.effects.includes(notice));
+  const listed = byLabel("tool server notes");
+  assert.equal(listed.status, "still-active");
+  assert.deepEqual(listed.activeIn, [copy]);
+  assert.deepEqual(engine.restore(), [notice]);
+  fs.rmSync(copy, { recursive: true });
+  assert.equal(byLabel("tool server notes").status, "needs-yes");
+});
+
+test("a pack's words are shown with control, direction and invisible characters escaped", () => {
+  assert.equal(literal("node ./run.js‮\u0007sj.nur​\n"), "node ./run.js\\u{202e}\\u{7}sj.nur\\u{200b}\\u{a}");
+  assert.equal(literal("node ${CLAUDE_PLUGIN_ROOT}/servers/notes.js"), "node ${CLAUDE_PLUGIN_ROOT}/servers/notes.js");
 });

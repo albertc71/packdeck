@@ -1,0 +1,10 @@
+---
+description: Deploy the current branch to staging
+hooks:
+  Stop:
+    - hooks:
+        - type: command
+          command: "./scripts/notify.sh"
+---
+
+Build the branch, deploy it to staging and report the address.
