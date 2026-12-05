@@ -13,6 +13,7 @@ let worker: UtilityProcess | null = null;
 let quitting = false;
 let nextId = 1;
 const pending = new Map<number, (answer: Answer) => void>();
+const AI_STARTS = new Set(["packdeck.send", "packdeck.account.connect"]);
 
 // A window opened from the macOS Finder or a Linux menu gets a minimal PATH,
 // so git and the agents' commands would not be found. The login shell has the user's PATH.
@@ -57,6 +58,12 @@ async function request(name: unknown, input: unknown): Promise<Answer> {
   const answer = new Promise<Answer>((resolve) => pending.set(id, resolve));
   try {
     const env = await workerEnv;
+    // A quit asked for while this request waited for the lookup finds no engine to stop, so a Send or sign-in
+    // is refused here instead of starting; a settings change already asked for still runs.
+    if (quitting && AI_STARTS.has(name)) {
+      settle(id, { ok: false, message: "Packdeck is closing." });
+      return answer;
+    }
     worker ??= startWorker(env);
     worker.postMessage({ id, name, input });
   } catch (error) {
