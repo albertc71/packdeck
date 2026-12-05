@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { openAccounts, type Account } from "../src/accounts.ts";
+import { macAclAllows, openAccounts, type Account } from "../src/accounts.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
@@ -546,57 +546,106 @@ test("an accounts folder or account file that another account may open is refuse
   assert.deepEqual(fs.readdirSync(reused), []);
 });
 
+// Intent: the approved plan's "Folder owner-only, file owner-only" before any token is written. On Windows a
+// reused folder can name only this account yet pass nothing down, so a new file in it gets the account's
+// default access, which also names SYSTEM; the new file is refused while still empty and nothing is left.
+test("a new account file that would not be private is refused before any token is written", { skip: process.platform !== "win32" && "only Windows lets a private folder hand a new file wider access" }, (t) => {
+  const { root, homes } = scratch(t);
+  const icacls = path.join(process.env.SystemRoot!, "System32", "icacls.exe");
+  const sid = spawnSync(path.join(process.env.SystemRoot!, "System32", "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8" }).stdout.match(/"(S-1-[0-9-]+)"/)![1];
+  const reused = path.join(root, "reused-accounts");
+  fs.mkdirSync(reused);
+  assert.equal(spawnSync(icacls, [reused, "/inheritance:r", "/grant:r", `*${sid}:F`]).status, 0);
+  const found = spawnSync(icacls, [reused], { encoding: "utf8" }).stdout;
+  assert.throws(() => openAccounts(reused, homes.packdeck).save({ route: "grok", access: "xai-access-1", refresh: "xai-refresh-1", expires: 1, connectedAt: 1 }), /the new grok account file can be opened by other/);
+  assert.deepEqual(fs.readdirSync(reused), []);
+  assert.equal(spawnSync(icacls, [reused], { encoding: "utf8" }).stdout, found);
+});
+
+// Intent: the approved plan's "Folder owner-only, file owner-only": whoever owns a folder may open it to
+// others, so a folder another account owns is refused even before its access is looked at. The Windows
+// System32 folder is owned by TrustedInstaller on every install, which an ordinary account can read but not change.
+test("an accounts folder another Windows account owns is refused", { skip: process.platform !== "win32" && "folder owners apart from access are a Windows matter" }, (t) => {
+  const { homes } = scratch(t);
+  const store = openAccounts(path.join(process.env.SystemRoot!, "System32"), homes.packdeck);
+  assert.throws(() => store.save({ route: "grok", access: "a", refresh: "r", expires: 1, connectedAt: 1 }), /belongs to another account/);
+  assert.equal(fs.existsSync(path.join(process.env.SystemRoot!, "System32", "grok.json")), false);
+});
+
+// Intent: the approved plan's "Folder owner-only, file owner-only" on macOS, where an access entry can open a
+// mode-700 folder to others. These are listings as macOS ls -lde prints them.
+test("a macOS access entry that allows anyone anything counts as open, and a deny entry does not", () => {
+  assert.equal(macAclAllows("drwx------  2 person  staff  64 Dec  5 10:00 accounts\n"), false);
+  assert.equal(macAclAllows("drwx------+ 2 person  staff  64 Dec  5 10:00 accounts\n 0: group:everyone deny delete\n"), false);
+  assert.equal(macAclAllows("drwx------+ 2 person  staff  64 Dec  5 10:00 accounts\n 0: group:everyone deny delete\n 1: user:visitor allow list,search,readattr\n"), true);
+  assert.equal(macAclAllows("-rw-------+ 1 person  staff  412 Dec  5 10:00 grok.json\n 0: group:staff allow read\n"), true);
+});
+
 // Intent: the approved plan keeps sign-ins outside the library. A store opened earlier, as the desktop engine
 // keeps one, must not follow a folder above the accounts folder that was later replaced by a link into it.
 test("a store opened earlier refuses to read once a folder above it is replaced by a link into the library", (t) => {
   const { root, homes } = scratch(t);
   fs.mkdirSync(homes.packdeck, { recursive: true });
   const outer = path.join(root, "outer");
-  const accountsHome = path.join(outer, "accounts");
+  const accountsHome = path.join(outer, "packdeck", "accounts");
   const store = openAccounts(accountsHome, homes.packdeck);
   connected(accountsHome, homes.packdeck, "grok");
   assert.equal(store.read("grok")!.refresh, "xai-refresh-1");
   fs.renameSync(outer, path.join(root, "outer-moved"));
-  fs.mkdirSync(path.join(homes.packdeck, "accounts"));
   fs.symlinkSync(homes.packdeck, outer, "junction");
   assert.throws(() => store.read("grok"), /outside the Packdeck library/);
   assert.throws(() => store.list(), /outside the Packdeck library/);
+  assert.throws(() => store.save({ route: "grok", access: "a", refresh: "r", expires: 1, connectedAt: 1 }), /outside the Packdeck library/);
+  assert.deepEqual(fs.readdirSync(homes.packdeck), [], "nothing was made in the library");
 });
 
-// Intent: the approved plan's "one refresh per account at a time": when removing a lock's leftovers fails
-// after the holder finished, the lock is already released, so the next holder is not kept waiting.
-test("a failure removing a lock's leftovers still releases the lock", async (t) => {
+// Intent: the approved plan's "one refresh per account at a time" and its recorded Send: when removing a lock's
+// leftovers fails after the holder finished, the call still reports what it did, or the error it ended with,
+// and the lock is already released, so the next holder is not kept waiting.
+test("a failure removing a lock's leftovers neither changes the call's outcome nor keeps the lock", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const failing = openAccounts(accountsHome, homes.packdeck, { cleanup: () => { throw new Error("EBUSY: resource busy or locked"); } });
-  await assert.rejects(failing.withLock("grok", undefined, async () => "done"), /EBUSY/);
+  assert.equal(await failing.withLock("grok", undefined, async () => "done"), "done");
+  await assert.rejects(failing.withLock("grok", undefined, async () => { throw new Error("the provider refused"); }), /the provider refused/);
   assert.equal(fs.existsSync(path.join(accountsHome, "grok.lock")), false);
   const started = Date.now();
   assert.equal(await openAccounts(accountsHome, homes.packdeck).withLock("grok", undefined, async () => "next"), "next");
   assert.ok(Date.now() - started < 1000, `the next holder waited ${Date.now() - started} ms`);
 });
 
-// Intent: the approved plan's "one refresh per account at a time" holds when the provider refuses: a second
-// process waits for the first's refused call to end before it makes its own.
+// Intent: the approved plan's "one refresh per account at a time" holds when the provider refuses: of two
+// Packdeck processes that find the sign-in expiring, the second waits for the first's refused call to end
+// before it makes its own. Each call is held a second, so two calls that overlap show in the trace.
 test("when a refresh is refused, the next process's refresh call starts only after it ended", async (t) => {
   const { homes, accountsHome } = scratch(t);
-  let open = 0;
-  let most = 0;
+  const calls: { start: number; end?: number }[] = [];
   const provider = await providerStandIn({
     "POST /oauth2/token": async (seen, response) => {
-      open += 1;
-      most = Math.max(most, open);
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      open -= 1;
+      const call: { start: number; end?: number } = { start: Date.now() };
+      calls.push(call);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      call.end = Date.now();
       json(400, { error: "invalid_grant" })(seen, response);
     },
   });
   t.after(provider.close);
   connected(accountsHome, homes.packdeck, "grok", Date.now() - 1000);
-  const refresh = () => freshAccount(openAccounts(accountsHome, homes.packdeck), "grok", { endpoints: provider.endpoints });
-  const results = await Promise.allSettled([refresh(), refresh()]);
-  assert.deepEqual(results.map((result) => result.status), ["rejected", "rejected"]);
-  assert.equal(provider.seen.length, 2);
-  assert.equal(most, 1);
+  const worker = path.join(here, "refresh-worker.ts");
+  const runs = await Promise.all([0, 1].map(() => new Promise<{ code: number; out: string }>((resolve) => {
+    const child = spawn(process.execPath, ["--experimental-strip-types", worker, accountsHome, homes.packdeck, JSON.stringify(provider.endpoints)]);
+    let out = "";
+    child.stdout.on("data", (chunk: Buffer) => { out += chunk; });
+    child.stderr.on("data", (chunk: Buffer) => { out += chunk; });
+    child.on("exit", (code: number) => resolve({ code, out }));
+  })));
+  for (const run of runs) {
+    assert.notEqual(run.code, 0, run.out);
+    assert.match(run.out, /xAI token refresh failed \(HTTP 400\)/);
+  }
+  assert.equal(calls.length, 2);
+  const [first, second] = [...calls].sort((a, b) => a.start - b.start);
+  assert.ok(second.start >= first.end!, `the calls overlapped: ${JSON.stringify(calls)}`);
+  assert.equal(openAccounts(accountsHome, homes.packdeck).read("grok")!.refresh, "xai-refresh-1");
 });
 
 // Intent: the approved plan's "one refresh per account at a time": these are the orders the written check of
