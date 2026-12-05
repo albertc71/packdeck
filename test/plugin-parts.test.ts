@@ -2849,3 +2849,111 @@ test("restore sends no Codex removal when the settings change after the install 
   assert.deepEqual(sent, [["plugin", "remove", "pd-work@packdeck"]]);
   assert.match(fs.readFileSync(config, "utf8"), /# mine/);
 });
+
+// Whether a call is made on behalf of the named function in src/apply.ts, so a stand-in file system change lands at one
+// exact step of a switch or restore.
+const calledFrom = (name: string) => (new Error().stack ?? "").includes(name);
+
+// Points the Codex home at another folder holding the same settings bytes; returns how to put it back.
+function moveCodexHome(homes: ReturnType<typeof defaultHomes>): () => void {
+  const other = path.join(path.dirname(homes.codex), "codex-other");
+  const moved = path.join(path.dirname(homes.codex), "codex-moved");
+  fs.mkdirSync(other);
+  fs.copyFileSync(path.join(homes.codex, "config.toml"), path.join(other, "config.toml"));
+  fs.renameSync(homes.codex, moved);
+  fs.symlinkSync(other, homes.codex, "junction");
+  return () => {
+    fs.unlinkSync(homes.codex);
+    fs.renameSync(moved, homes.codex);
+    fs.rmSync(other, { recursive: true });
+  };
+}
+
+// The settings file's place is checked after Codex's cache, just before add: a settings route replaced meanwhile, even
+// by a file with the same bytes, gets no install.
+test("codex plugin add is not sent once Codex's settings file is reached elsewhere after the cache check", (t) => {
+  const sent: string[][] = [];
+  const { homes, engine } = withRunner(t, (homes, agent, args) => {
+    if (agent === "codex") sent.push(args);
+    if (agent === "codex" && args[1] === "add") codexAdd(homes, args[2]);
+  });
+  const lstat = fs.lstatSync;
+  let swapped = false;
+  // The swap lands as add's own cache check reads a version folder, after that reading.
+  t.mock.method(fs, "lstatSync", (target: fs.PathLike, options?: fs.StatSyncOptions) => {
+    const stats = lstat(target, options);
+    if (!swapped && path.basename(path.dirname(String(target))) === "pd-work" && calledFrom("registerCodex")) {
+      swapped = true;
+      moveCodexHome(homes);
+    }
+    return stats;
+  });
+  sent.length = 0;
+  const { effects } = engine.on("Work");
+  assert.equal(swapped, true);
+  assert.deepEqual(sent.filter((args) => args[1] === "add"), []);
+  assert.ok(effects.some((line) => line.startsWith("Codex: did not install pd-work@packdeck, since Codex's settings file is no longer at")), effects.join("\n"));
+});
+
+// Restore checks the settings file's place after its last look at the cache, just before remove: a settings route
+// replaced then, even by a file with the same bytes, gets no removal, and the install stays for a later restore.
+test("restore sends no Codex removal once the settings file is reached elsewhere after the cache check", (t) => {
+  const sent: string[][] = [];
+  const { homes, engine } = withRunner(t, (homes, agent, args) => {
+    if (agent === "codex") sent.push(args);
+    if (agent === "codex" && args[1] === "add") codexAdd(homes, args[2]);
+    if (agent === "codex" && args[1] === "remove") fs.rmSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work"), { recursive: true, force: true });
+  });
+  const lstat = fs.lstatSync;
+  let reads = 0;
+  let putBack: (() => void) | null = null;
+  // Restore reads the version folder once to decide, then once more just before the removal; the swap lands after that
+  // second reading.
+  const mocked = t.mock.method(fs, "lstatSync", (target: fs.PathLike, options?: fs.StatSyncOptions) => {
+    const stats = lstat(target, options);
+    if (!putBack && path.basename(path.dirname(String(target))) === "pd-work" && calledFrom("restoreCodex") && ++reads === 2) putBack = moveCodexHome(homes);
+    return stats;
+  });
+  sent.length = 0;
+  assert.throws(() => engine.restore(), /config\.toml is no longer at/);
+  assert.ok(putBack, "the settings route was replaced");
+  assert.deepEqual(sent, []);
+  mocked.mock.restore();
+  putBack!();
+  engine.restore();
+  assert.deepEqual(sent, [["plugin", "remove", "pd-work@packdeck"]]);
+});
+
+// An install restore puts off because its copy could not be read keeps its Codex settings by that decision, even when
+// the cache reads differently by the time the settings are put back.
+test("restore keeps the settings of a Codex install it put off, though the cache then reads as empty", (t) => {
+  const sent: string[][] = [];
+  const { homes, engine } = withRunner(t, (homes, agent, args) => {
+    if (agent === "codex") sent.push(args);
+    if (agent === "codex" && args[1] === "add") codexAdd(homes, args[2]);
+    if (agent === "codex" && args[1] === "remove") fs.rmSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work"), { recursive: true, force: true });
+  });
+  const config = path.join(homes.codex, "config.toml");
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work");
+  const readdir = fs.readdirSync;
+  const lstat = fs.lstatSync;
+  // Restore's own look at the cache cannot list it; the settings step then finds the folder missing.
+  const listing = t.mock.method(fs, "readdirSync", (target: fs.PathLike, options?: unknown) => {
+    if (path.resolve(String(target)) === path.resolve(cache) && calledFrom("restoreCodex")) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    return readdir(target, options as never);
+  });
+  const looking = t.mock.method(fs, "lstatSync", (target: fs.PathLike, options?: fs.StatSyncOptions) => {
+    if (path.resolve(String(target)) === path.resolve(cache) && calledFrom("keptCodexTables")) throw Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" });
+    return lstat(target, options);
+  });
+  sent.length = 0;
+  const notices = engine.restore();
+  assert.ok(notices.some((line) => line.startsWith("Codex's copy of pd-work@packdeck could not be checked")), notices.join("\n"));
+  assert.deepEqual(sent, []);
+  assert.match(fs.existsSync(config) ? fs.readFileSync(config, "utf8") : "", /\[plugins\."pd-work@packdeck"\]/);
+  listing.mock.restore();
+  looking.mock.restore();
+  engine.restore();
+  assert.deepEqual(sent, [["plugin", "remove", "pd-work@packdeck"]]);
+  assert.doesNotMatch(fs.existsSync(config) ? fs.readFileSync(config, "utf8") : "", /pd-work@packdeck/);
+});

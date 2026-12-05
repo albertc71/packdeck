@@ -119,7 +119,7 @@ export function apply(
   const commands =
     options.registerWithCli && options.runner
       ? [
-          ...registerCodex(home, codexPlace, state, options.runner, profiles, singleSkillSwitch, notices),
+          ...registerCodex(home, codexPlace, state, options.runner, profiles, singleSkillSwitch, notices, options.allowRoots),
           ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch, {
             mayChange,
             // One Packdeck has just installed is recorded as its own, and saved at once, whatever the commands after do.
@@ -1504,6 +1504,7 @@ function registerCodex(
   profiles: Profile[],
   singleSkillSwitch: boolean,
   notices: string[],
+  roots: string[],
 ): ApplyReport["commands"] {
   const desired = desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch);
   const book = state.files[place] ?? (state.files[place] = { path: place, backup: null, created: false, entries: [] });
@@ -1517,6 +1518,12 @@ function registerCodex(
     // Checked again here, after the settings writes, so a copy put there meanwhile is not installed over.
     if (foreignCodexCopy(book, verified, id)) {
       notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
+      continue;
+    }
+    // After the cache is checked, the settings file must still be the one written, at its place, so Codex is not
+    // pointed at a home whose settings route was replaced meanwhile, even by one holding the same bytes.
+    if (placeIf(place, roots) !== place) {
+      notices.push(`Codex: did not install ${id}, since Codex's settings file is no longer at ${place} as Packdeck wrote it`);
       continue;
     }
     const args = ["plugin", "add", id];
@@ -1535,10 +1542,15 @@ function registerCodex(
       } else {
         if (copy !== UNCHECKED && book.codexInstalls?.includes(id)) retireCodexInstall(home, state, book, id);
         // An empty listing means Codex left no cached copy at all, which a later switch does not refuse; null means a
-        // copy is there but this file system gives it no lasting identity, which a later switch does refuse.
+        // copy is there but this file system gives it no lasting identity, and UNCHECKED that Packdeck could not read it,
+        // both of which a later switch refuses.
+        const why =
+          copy === null
+            ? "this file system gives it no lasting identity"
+            : "Packdeck could not check it, since the Codex home now leads elsewhere, a folder on the way to it is a link, or its folder in Codex's cache cannot be read";
         notices.push(
           copy !== ""
-            ? `Codex: installed ${id}, but Packdeck has no way to recognise that copy later, since this file system gives it no lasting identity or a folder on the way to it is a link, so Packdeck does not manage it and switches nothing with agent commands on while it stays; ${codexChoices(verified, id)}`
+            ? `Codex: installed ${id}, but Packdeck has no way to recognise that copy later, since ${why}, so Packdeck does not manage it and switches nothing with agent commands on while it stays; ${codexChoices(verified, id)}`
             : `Codex: reported installing ${id}, but Packdeck found no copy of it in the Codex home ${verified}, so Packdeck does not manage it and packdeck restore will not uninstall it`,
         );
       }
@@ -1567,7 +1579,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
     const copy = codexVersions(codex, slug);
     if (copy === UNCHECKED) {
       deferred.push(id);
-      notices.push(`Codex's copy of ${id} could not be checked, since the Codex home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it and its Codex settings as they are; run packdeck restore again once that folder is a plain folder in the Codex home ${codex}`);
+      notices.push(`Codex's copy of ${id} could not be checked, since the Codex home now leads elsewhere, a folder on the way to it is a link, or its folder in Codex's cache cannot be read, so Packdeck left it and its Codex settings as they are; a later packdeck restore removes it only once Packdeck can read it in the Codex home ${codex} and it is still the copy Packdeck installed`);
       continue;
     }
     const original = book.codexCopies?.[id];
@@ -1596,8 +1608,8 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       // Checked again after the record is saved, just before Codex is sent the removal: the settings file at its place,
       // the copy and the settings as read. A change meanwhile sends nothing and keeps the install for a later restore.
       try {
-        samePlace(book.path, book.path, options);
         if (codexVersions(codex, slug) !== original) throw new PackdeckError(`Codex's copy of ${id} changed while Packdeck was checking it; it was not removed`);
+        samePlace(book.path, book.path, options);
         if (readIf(book.path) !== current) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
       } catch (error) {
         giveBack();
