@@ -1111,15 +1111,18 @@ export function folderSource(folder: string): PayloadSource {
   // The spelling the file system keeps for a path, so on a volume that ignores letter case Commands and commands are one
   // folder to a reader that asks for paths by it, as readPayload does; it is asked for only once a path is found with no
   // link on the way, so it never leads outside the copy.
+  // Looking up a spelling has a limit of its own, apart from the files counted, so a name spelled another way and the
+  // file it names cost one place against the reading limit, not two.
   const spellings = new Map<string, string>();
+  let probes = SOURCE_LIMITS.files;
   let base: string | null = null;
   const spell = (relative: string): string => {
     const plain = samePath(relative);
     const known = spellings.get(plain);
     if (known !== undefined) return known;
     let spelled = plain;
-    // A path past the reading limit keeps its own spelling unasked; reading it then says it cannot be read.
-    const stats = count(plain) ? look(plain) : null;
+    // A path past the lookup limit keeps its own spelling unasked; reading it then counts it as any other.
+    const stats = probes > 0 ? (probes -= 1, look(plain)) : null;
     if (stats !== null && stats !== "unreadable") {
       try {
         base ??= fs.realpathSync.native(folder);
@@ -1144,7 +1147,7 @@ export function folderSource(folder: string): PayloadSource {
   return {
     spell,
     // A path counts against the limit before the file system is asked about it, so a manifest naming more places than
-    // the limit, there or not, costs no more than the limit.
+    // the limit, there or not, costs no more than the limit in reads, as in spelling lookups.
     read: (relative) => once(reads, relative, () => {
       if (!count(relative)) return "unreadable";
       const stats = look(relative);
