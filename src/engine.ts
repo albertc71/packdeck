@@ -1054,8 +1054,8 @@ function emptyGroup(leader: number, deadline: number, command: string, home: str
 // holds no process, and at the time limit ends the whole job and waits for that. The job also ends if the launcher
 // itself is stopped. Packdeck tracks nothing by process id. The job is named, so a later Packdeck can tell whether
 // it still holds a program, and the launcher writes how the command ended to a file only once that is confirmed:
-// "exited", "stopped" at the time limit or on a cancel, or "not-started", also when a cancel came before the
-// command was let run. A launcher that ends any other way confirms nothing.
+// "exited", "stopped" at the time limit or on a cancel, or "not-started", also when the cancel marker was already
+// there at the check just before the command would be let run. A launcher that ends any other way confirms nothing.
 export const jobLauncher = `$ErrorActionPreference = 'Stop'
 # Progress records would reach the command's error output, which Packdeck reads.
 $ProgressPreference = 'SilentlyContinue'
@@ -1162,7 +1162,8 @@ public static class PackdeckJob {
     // This check acts only on a cancel marker present when it runs. Packdeck's cancel is a file it never removes,
     // so a marker written earlier, even while PowerShell was still starting, is still here, and the command stays
     // suspended without running any of its own code; the wait below then ends the job. A marker written after
-    // this check is the wait's to act on: the command has started by then, and the wait ends the job.
+    // this check, even before ResumeThread, does not stop the command from running; the wait below acts on it and
+    // ends the job.
     if (cancel != null && File.Exists(cancel)) NeverRan = true;
     else ResumeThread(info.thread);
     IntPtr accounting = Marshal.AllocHGlobal(48);
