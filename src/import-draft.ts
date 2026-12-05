@@ -289,16 +289,21 @@ function folderBytes(folder: string): number {
 // A depth-1 fetch within the 10,000-entry limit holds at most that many files and folders, plus
 // the commit, its top folder and an annotated tag. Git writes its index of what it fetched, at
 // most 36 bytes an object, only once the whole pack has arrived, and every object takes at least
-// 9 bytes of the pack. Until Packdeck has read the pack's object count, the tunnel holds what the
-// fetch receives past a fifth of what is left, so a pack within that and an index for as many
-// objects as it can hold fit together. Git reads the count from the pack's first bytes, so a held
-// fetch waits for Packdeck rather than failing. A count within GIT_MAX_OBJECTS releases the rest,
-// up to what is left less room for that many objects' index; a larger count stops Git. Git fetches
-// a commit or tag by its id, so before the pack it receives only the host's fixed preamble, not a
-// list of its refs, from a host that speaks version 2 of Git's protocol.
+// 9 bytes of the pack, so a pack whose count is never checked could have an index four times its
+// size. Git records in its trace that it has read a pack's header, which holds the count, before
+// it starts the program that stores the pack. Until Packdeck has read the count, the tunnel holds
+// what the fetch receives a step at a time, and lets the next step through only when the trace
+// shows no pack begun: what comes before the pack, such as a long list of refs, goes through
+// whatever its size, while at most two steps of a pack, and what the connection between the
+// tunnel and Git buffers, reach Git before its count is read. A count within GIT_MAX_OBJECTS
+// releases the rest, up to the 100 MB less room for that many objects' index; a larger count
+// stops Git.
 const GIT_MAX_OBJECTS = ARCHIVE_MAX_FILES + 3;
 const GIT_INDEX_RESERVE_BYTES = 64 * 1024 + 36 * GIT_MAX_OBJECTS;
-const gitCountAllowance = (left: number) => Math.floor((left - 64 * 1024) / 5);
+const GIT_HOLD_STEP_BYTES = 1024 * 1024;
+// The branch and tag names one listing of refs passes to Git, in characters: well within the
+// shortest command line a supported platform allows, beside Packdeck's own settings.
+const REF_NAMES_PER_LISTING = 8 * 1024;
 // The index checkout writes takes 62 bytes an entry before its path, padded to 8, with room
 // kept here for the cache of folder hashes Git may add.
 const GIT_INDEX_ENTRY_BYTES = 128;
@@ -330,15 +335,27 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   if (headId) ids.set("HEAD", headId);
   // A name already qualified, as raw GitHub links can carry, must be advertised exactly as given.
   const candidatesFor = (name: string) => /^refs\/(heads|tags)\//.test(name) ? [name] : [`refs/heads/${name}`, `refs/tags/${name}`];
-  // Lists only the branches and tags the names could mean, so Git's output stays small however
-  // many refs the source has. A name with a wildcard is no ref, and is left out rather than
-  // matching others.
+  // Asks for the branches and tags the names could mean, a command line's worth at a time, and
+  // keeps only exact matches: Git also prints refs that merely end in one of the names, and a host
+  // speaking version 0 of Git's protocol sends every ref, so the output is read up to the 100 MB a
+  // source may send. A name with a wildcard is no ref, and is left out rather than matching others,
+  // as is a name longer than a listing holds.
   const listRefs = async (names: string[]) => {
-    const candidates = names.flatMap(candidatesFor).filter((name) => !/[*?[\\]/.test(name));
-    if (candidates.length === 0) return;
-    for (const line of (await git(["ls-remote", "--heads", "--tags", remote, ...candidates])).split(/\r?\n/)) {
-      const [id, name] = line.split("\t");
-      if (name && !name.endsWith("^{}")) ids.set(name, id);
+    const candidates = names.flatMap(candidatesFor).filter((name) => !/[*?[\\]/.test(name) && name.length < REF_NAMES_PER_LISTING);
+    const exact = new Set(candidates);
+    for (let start = 0, end = 0; start < candidates.length; start = end) {
+      for (let length = 0; end < candidates.length && length + candidates[end].length < REF_NAMES_PER_LISTING; end++) length += candidates[end].length + 1;
+      let listed: string;
+      try {
+        listed = await git(["ls-remote", "--heads", "--tags", remote, ...candidates.slice(start, end)], undefined, FETCH_LIMIT_BYTES);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+        throw error;
+      }
+      for (const line of listed.split(/\r?\n/)) {
+        const [id, name] = line.split("\t");
+        if (exact.has(name)) ids.set(name, id);
+      }
     }
   };
   const fullRefFor = (name: string) => candidatesFor(name).find((full) => ids.has(full));
@@ -429,11 +446,17 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
       return;
     }
   };
-  tunnel.holdAfter(gitCountAllowance(FETCH_LIMIT_BYTES - context.received - tunnel.received), FETCH_LIMIT_BYTES - context.received - GIT_INDEX_RESERVE_BYTES);
+  tunnel.holdAfter(GIT_HOLD_STEP_BYTES, FETCH_LIMIT_BYTES - context.received - GIT_INDEX_RESERVE_BYTES);
   // A trace that cannot be read stops the stage through its own abort, which stops Git and
-  // removes the scratch, rather than escaping from the timer.
+  // removes the scratch, rather than escaping from the timer. Only a trace read whole, with no
+  // event half written, shows that no pack has begun.
   const watching = setInterval(() => {
-    try { readCount(); } catch (error) { context.abort(new PackdeckError(`could not read Git's trace: ${(error as Error).message}`)); }
+    try {
+      readCount();
+      if (objects === null && tunnel.holding && fs.existsSync(events) && partial === "") tunnel.release(GIT_HOLD_STEP_BYTES);
+    } catch (error) {
+      context.abort(new PackdeckError(`could not read Git's trace: ${(error as Error).message}`));
+    }
   }, 20);
   try {
     await git(["fetch", "--no-tags", "--no-recurse-submodules", "--depth", "1", remote, wanted], context.files, undefined, { GIT_TRACE2_EVENT: events });
