@@ -80,6 +80,12 @@ export function createRunner(options: RunnerOptions) {
     const base = { agent: "antigravity" as const, label: LABELS.antigravity, route: "antigravity" as const, model: null, account: null, signIn: "Your Google sign-in in the installed Antigravity program; Packdeck holds none" };
     if (!found) return { ...base, state: "off", note: "The Antigravity program (agy) was not found; install Antigravity to Send through it" };
     if (!options.accounts) return { ...base, state: "off", note: "No Packdeck accounts folder" };
+    try {
+      options.accounts.checkAntigravity();
+    } catch (error) {
+      if (!(error instanceof PackdeckError)) throw error;
+      return { ...base, state: "off", note: error.message };
+    }
     return { ...base, state: "ready", note: "Send takes build, fix and mix requests of AI-built drafts, never reviews, with Antigravity's own tools left out; if it says Antigravity is not signed in, run packdeck account connect antigravity" };
   };
   return {
@@ -87,7 +93,7 @@ export function createRunner(options: RunnerOptions) {
       return AGENTS.map((agent) => {
         if (agent === "antigravity") return antigravityRoute();
         if (!isRoute(agent)) {
-          return { agent, label: LABELS[agent], route: agent === "claude" ? "claude-code" : "antigravity", state: "not set up", model: null, account: null, signIn: null, note: "Send through this agent is not set up yet; copy the request instead" };
+          return { agent, label: LABELS[agent], route: "claude-code", state: "not set up", model: null, account: null, signIn: null, note: "Send through this agent is not set up yet; copy the request instead" };
         }
         let account = null;
         let note = `No Packdeck sign-in; run packdeck account connect ${agent}`;

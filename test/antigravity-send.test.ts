@@ -5,14 +5,16 @@
 // draft only; security review, compatibility review and fixes of imported drafts are refused, as Infinitary
 // keeps Antigravity off untrusted readers. The person's Google sign-in stays with the program.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { openAccounts } from "../src/accounts.ts";
 import { createRunner } from "../src/ai-runner.ts";
+import { findAgy } from "../src/antigravity.ts";
 import { openEngine } from "../src/engine.ts";
 import { getPrompt, listPrompts } from "../src/prompts.ts";
 
@@ -31,6 +33,14 @@ interface Scenario {
   offered?: string[];
   signedInFile?: string;
   loginExit?: number;
+  loginSays?: string;
+  modelShape?: "grouped" | "models";
+  ignoreSwitch?: boolean;
+  earlyChunk?: string;
+  thought?: number;
+  promptError?: number;
+  openError?: number;
+  hangOpen?: boolean;
 }
 
 function setUp(t: import("node:test").TestContext, scenario: Scenario = {}) {
@@ -193,9 +203,16 @@ test("cancelling the draft or the time limit stops a running Antigravity Send an
   assert.ok(reads().some((message) => message.method === "session/cancel"));
   assert.ok(entries().some((entry) => entry.inputEnded));
 
+  // The limit is long enough for the folder checks before the program starts, so the time runs out while the
+  // program is answering, and it is stopped there.
   const second = engine.stageMix("Second", ["Source"]);
   const shown = engine.draftRequest(second.id, "Only testing skills");
-  await assert.rejects(engine.send(second.id, { agent: "antigravity", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 1000 }), /Send timed out after 1 second$/);
+  const startedBefore = entries().filter((entry) => entry.started).length;
+  const readsBefore = reads().length;
+  await assert.rejects(engine.send(second.id, { agent: "antigravity", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 8000 }), /Send timed out after 8 seconds$/);
+  assert.equal(entries().filter((entry) => entry.started).length, startedBefore + 1, "the program started");
+  assert.deepEqual(reads().slice(readsBefore).map((message) => message.method), ["initialize", "session/new", "session/prompt", "session/cancel"]);
+  assert.equal(entries().filter((entry) => entry.inputEnded).length, 2, "the program is stopped");
   assert.equal((engine.inspectDraft(second.id) as { selection: unknown }).selection, null);
 });
 
@@ -209,6 +226,171 @@ test("routes show Antigravity ready when its program is installed and off when i
   const off = missing.routes().find((route) => route.agent === "antigravity")!;
   assert.equal(off.state, "off");
   assert.match(off.note, /agy\) was not found/);
+});
+
+// Intent: part 1's rule that an accounts folder another account may open is refused, which the Antigravity
+// folder inside it keeps: the route says so instead of reading ready, and nothing is changed.
+test("routes show Antigravity off when the accounts folder or its Antigravity folder may be opened by other accounts", (t) => {
+  const { homes, accountsHome, program } = setUp(t);
+  const icacls = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+  const open = (target: string) => {
+    if (process.platform === "win32") assert.equal(spawnSync(icacls, [target, "/grant", "*S-1-1-0:(R)"]).status, 0);
+    else fs.chmodSync(target, 0o755);
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, agy: () => program });
+  const row = () => engine.routes().find((route) => route.agent === "antigravity")!;
+  const folder = openAccounts(accountsHome, homes.packdeck).antigravityFolder();
+  assert.equal(row().state, "ready");
+  for (const target of [folder, accountsHome]) {
+    open(target);
+    assert.equal(row().state, "off", target);
+    assert.match(row().note, /can be opened by other/, target);
+  }
+});
+
+test("--model switches the session's model through its model option or the older model choice, and a program that does not switch is refused", async (t) => {
+  const { engine, reads, write } = setUp(t);
+  const { mix, send } = mixDraft(engine);
+  const recorded = () => (engine.inspectDraft(mix.id) as unknown as { sends: { model: string }[] }).sends.at(-1)!.model;
+  const switches = () => reads().filter((message) => message.method === "session/set_config_option" || message.method === "session/set_model");
+
+  write({ offered: ["gemini-4-hydrogen", "gemini-4-neon"] });
+  await send({ model: "gemini-4-neon" });
+  assert.deepEqual(switches().at(-1), { jsonrpc: "2.0", id: switches().at(-1).id, method: "session/set_config_option", params: { sessionId: "6d1f6f0e-0000-4000-8000-000000000001", configId: "model", value: "gemini-4-neon" } });
+  assert.equal(recorded(), "gemini-4-neon");
+
+  write({ offered: ["gemini-4-hydrogen", "gemini-4-neon"], modelShape: "grouped" });
+  await send({ model: "gemini-4-neon" });
+  assert.deepEqual(switches().at(-1).params, { sessionId: "6d1f6f0e-0000-4000-8000-000000000001", configId: "llm", value: "gemini-4-neon" });
+  assert.equal(recorded(), "gemini-4-neon");
+  write({ offered: ["gemini-4-hydrogen", "gemini-4-neon"], modelShape: "grouped" });
+  await send();
+  assert.equal(recorded(), "gemini-4-hydrogen", "with no --model the program's own choice is recorded");
+
+  write({ offered: ["gemini-4-hydrogen", "gemini-4-neon"], modelShape: "models" });
+  await send({ model: "gemini-4-neon" });
+  assert.deepEqual(switches().at(-1).params, { sessionId: "6d1f6f0e-0000-4000-8000-000000000001", modelId: "gemini-4-neon" });
+  assert.equal(recorded(), "gemini-4-neon");
+
+  const sends = (engine.inspectDraft(mix.id) as unknown as { sends: unknown[] }).sends.length;
+  for (const modelShape of [undefined, "models"] as const) {
+    write({ offered: ["gemini-4-hydrogen", "gemini-4-neon"], modelShape, ignoreSwitch: true });
+    await assert.rejects(send({ model: "gemini-4-neon" }), /^PackdeckError: Antigravity did not switch to the model gemini-4-neon$/, modelShape ?? "option");
+  }
+  assert.equal((engine.inspectDraft(mix.id) as unknown as { sends: unknown[] }).sends.length, sends, "a Send on the wrong model is not recorded");
+});
+
+test("a reply chunk the program sends before the prompt is not part of the reply", async (t) => {
+  const { engine } = setUp(t, { earlyChunk: "Welcome back. ", offered: ["gemini-4-hydrogen", "gemini-4-neon"] });
+  const { send } = mixDraft(engine);
+  const sent = await send({ model: "gemini-4-neon" });
+  assert.deepEqual(sent.draft.selection, ["S1"]);
+});
+
+test("a message too long for the reply limit stops the program, even one that is not part of the reply", async (t) => {
+  const { engine, entries } = setUp(t, { thought: 500 * 1024 });
+  const { mix, send } = mixDraft(engine);
+  await assert.rejects(send(), /^PackdeckError: Antigravity sent a message over 458752 characters, or over 7340032 in all; Packdeck stopped it$/);
+  assert.ok(entries().some((entry) => entry.started));
+  assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
+});
+
+test("the program's own words are never shown: only its version's numbers, and which step refused with which error", async (t) => {
+  const { engine, write } = setUp(t);
+  const { send } = mixDraft(engine);
+  write({ version: "1.5.6+build.7" });
+  await assert.rejects(send(), /^PackdeckError: Antigravity 1\.5\.6 is too old for Send; update agy to 1\.5\.20 or later$/);
+  write({ version: "1.5.6 token ya29.secret-words" });
+  await assert.rejects(send(), /^PackdeckError: Antigravity did not name its version; Send needs agy 1\.5\.20 or later$/);
+  write({ openError: -32603 });
+  await assert.rejects(send(), /^PackdeckError: Antigravity refused to start the Send \(error -32603\)$/);
+  write({ promptError: -32603 });
+  await assert.rejects(send(), /^PackdeckError: Antigravity stopped the Send with error -32603$/);
+  write({ openError: -32603 });
+  await assert.rejects(engine.connectAntigravity(new AbortController().signal), /^PackdeckError: Antigravity refused the sign-in check \(error -32603\)$/);
+});
+
+test("a Send or a sign-in cancelled before or while it checks starts no program or Google sign-in", async (t) => {
+  const { accountsHome, homes, program, engine, entries, write } = setUp(t);
+  const runner = createRunner({ accounts: openAccounts(accountsHome, homes.packdeck), agy: () => program });
+  const cancelled = new AbortController();
+  cancelled.abort();
+  await assert.rejects(runner.backend("antigravity").send({ system: "s", request: "r", purpose: { prompt: "mix", draft: "mix" }, signal: cancelled.signal }), /^PackdeckError: Send cancelled$/);
+  await assert.rejects(engine.connectAntigravity(cancelled.signal), /^PackdeckError: sign-in cancelled$/);
+  assert.deepEqual(entries(), [], "no program started");
+  assert.equal(fs.existsSync(path.join(accountsHome, "antigravity")), false, "nothing is made for a cancelled Send");
+
+  write({ hangOpen: true });
+  const stopping = new AbortController();
+  const connecting = engine.connectAntigravity(stopping.signal);
+  while (!entries().some((entry) => entry.read?.method === "session/new")) await new Promise((resolve) => setTimeout(resolve, 20));
+  stopping.abort();
+  await assert.rejects(connecting, /^PackdeckError: sign-in cancelled$/);
+  assert.ok(entries().some((entry) => entry.inputEnded), "the sign-in check is stopped");
+  assert.ok(!entries().some((entry) => entry.started?.includes("--login")), "no Google sign-in starts");
+});
+
+test("the agent file is left alone when it already says the same, replaced whole when it does not, and refused behind a link", async (t) => {
+  const { root, accountsHome, engine, entries } = setUp(t);
+  const { send } = mixDraft(engine);
+  await send();
+  const dir = path.join(accountsHome, "antigravity", "config", "agents", "packdeck-send");
+  const file = path.join(dir, "agent.md");
+  const written = fs.readFileSync(file, "utf8");
+  const old = new Date(Date.now() - 3_600_000);
+  fs.utimesSync(file, old, old);
+  await send();
+  assert.equal(fs.statSync(file).mtimeMs, old.getTime(), "an unchanged file is not written again");
+
+  fs.writeFileSync(file, "---\nname: packdeck-send\n---\nan older prompt\n");
+  await send();
+  assert.equal(fs.readFileSync(file, "utf8"), written);
+  assert.deepEqual(fs.readdirSync(dir), ["agent.md"], "no temporary file is left");
+
+  const config = path.join(accountsHome, "antigravity", "config");
+  const elsewhere = path.join(root, "elsewhere");
+  fs.renameSync(config, elsewhere);
+  fs.symlinkSync(elsewhere, config, "junction");
+  const before = entries().length;
+  await assert.rejects(send(), /config is not a plain folder; remove it$/);
+  assert.equal(entries().length, before, "the program does not start");
+});
+
+test("findAgy reads Windows variables without regard to case and takes a quoted search path entry", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-find-agy-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const installed = path.join(root, "Local", "agy", "bin");
+  const listed = path.join(root, "Program Files", "agy");
+  for (const dir of [installed, listed]) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "agy.exe"), "");
+  }
+  const home = path.join(root, "home");
+  assert.equal(findAgy({ USERPROFILE: home, LocalAppData: path.join(root, "Local") }, "win32")?.command, path.join(installed, "agy.exe"));
+  assert.equal(findAgy({ USERPROFILE: home, Path: `${path.join(root, "none")};"${listed}"` }, "win32")?.command, path.join(listed, "agy.exe"));
+  assert.equal(findAgy({ USERPROFILE: home, Path: path.join(root, "none") }, "win32"), null);
+});
+
+test("account connect antigravity keeps the program's sign-in words off the JSON output, and an unknown account is named", (t) => {
+  const { root, accountsHome, program, write } = setUp(t);
+  const signedIn = path.join(root, "signed-in");
+  write({ signedInFile: signedIn, loginSays: "Open https://accounts.google.com/o/oauth2/auth to sign in" });
+  const script = path.join(root, "connect.ts");
+  fs.writeFileSync(script, [
+    `import { openEngine } from ${JSON.stringify(pathToFileURL(path.resolve(here, "../src/engine.ts")).href)};`,
+    `const homes = ${JSON.stringify({ packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] })};`,
+    `const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome: ${JSON.stringify(accountsHome)}, agy: () => (${JSON.stringify(program)}) });`,
+    "process.stdout.write(JSON.stringify(await engine.connectAntigravity(new AbortController().signal)));",
+  ].join("\n"));
+  const run = spawnSync(process.execPath, ["--experimental-strip-types", script], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), { connected: "antigravity", alreadySignedIn: false });
+  assert.match(run.stderr, /accounts\.google\.com/);
+
+  const env = { ...process.env, PACKDECK_HOME: path.join(root, "library"), PACKDECK_CLAUDE_HOME: path.join(root, "claude"), PACKDECK_CODEX_HOME: path.join(root, "codex"), PACKDECK_GEMINI_HOME: path.join(root, "gemini"), PACKDECK_GROK_HOME: path.join(root, "grok"), PACKDECK_AGENTS_SKILLS: path.join(root, "agents"), PACKDECK_ACCOUNTS_HOME: accountsHome, PACKDECK_REGISTER_CLI: "0" };
+  const unknown = spawnSync(process.execPath, ["--experimental-strip-types", path.resolve(here, "../src/cli.ts"), "account", "connect", "gemini", "--json"], { encoding: "utf8", env });
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /account connect needs codex, grok or antigravity/);
 });
 
 test("account connect antigravity uses a sign-in the program already has, and otherwise runs the program's own sign-in", async (t) => {

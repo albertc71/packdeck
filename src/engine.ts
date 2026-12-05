@@ -135,7 +135,7 @@ export function openEngine(options: EngineOptions) {
       return accountStore().remove(id);
     },
     connect(route: string, signIn: SignInOptions) {
-      if (!isRoute(route)) throw new PackdeckError("account connect needs codex or grok");
+      if (!isRoute(route)) throw new PackdeckError("account connect needs codex, grok or antigravity");
       const store = accountStore();
       store.check();
       const withEndpoints = { ...signIn, endpoints: signIn.endpoints ?? options.endpoints };
@@ -146,10 +146,11 @@ export function openEngine(options: EngineOptions) {
     async connectAntigravity(signal: AbortSignal): Promise<{ connected: "antigravity"; alreadySignedIn: boolean }> {
       const program = options.agy?.() ?? null;
       if (!program) throw new PackdeckError("the installed Antigravity program (agy) was not found; install Antigravity first");
+      if (signal.aborted) throw new PackdeckError("sign-in cancelled");
       const folder = accountStore().antigravityFolder();
-      if (await antigravitySignedIn(program, folder)) return { connected: "antigravity", alreadySignedIn: true };
+      if (await antigravitySignedIn(program, folder, { signal })) return { connected: "antigravity", alreadySignedIn: true };
       await antigravityLogin(program, folder, signal);
-      if (!(await antigravitySignedIn(program, folder))) throw new PackdeckError("Antigravity is still not signed in");
+      if (!(await antigravitySignedIn(program, folder, { signal }))) throw new PackdeckError("Antigravity is still not signed in");
       return { connected: "antigravity", alreadySignedIn: false };
     },
     // A Send replaces only the copy and paste: the text sent is the one request showed for this sha256, and the
