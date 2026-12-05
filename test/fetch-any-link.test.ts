@@ -31,9 +31,12 @@ function workspace() {
 // open keeps writing to it.
 function denyReading(file: string) {
   if (process.platform !== "win32") return fs.chmodSync(file, 0o200);
-  const account = /"(S-1-[\d-]+)"/.exec(spawnSync("whoami", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true }).stdout)?.[1];
-  assert.ok(account, "this account's security identifier");
-  const result = spawnSync("icacls", [file, "/deny", `*${account}:(RD)`], { encoding: "utf8", windowsHide: true });
+  // Named by full path: a PATH from Git Bash puts its own whoami, which takes no /user, ahead of Windows'.
+  const system = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+  const whoami = spawnSync(path.join(system, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true });
+  const account = /"(S-1-[\d-]+)"/.exec(whoami.stdout)?.[1];
+  assert.ok(account, `this account's security identifier: ${whoami.stdout}${whoami.stderr}${whoami.error?.message ?? ""}`);
+  const result = spawnSync(path.join(system, "icacls.exe"), [file, "/deny", `*${account}:(RD)`], { encoding: "utf8", windowsHide: true });
   assert.equal(result.status, 0, result.stdout + result.stderr);
 }
 
