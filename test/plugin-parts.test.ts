@@ -316,7 +316,8 @@ test("hooks and tool servers a command, subagent or skill declares in its front 
   engine.addToProfile("Work", pack.id);
   const report = engine.on("Work");
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
-  const read = (relative: string) => fs.readFileSync(path.join(plugin, relative), "utf8");
+  // A checkout with core.autocrlf gives the fixture Windows line endings, which the written file keeps.
+  const read = (relative: string) => fs.readFileSync(path.join(plugin, relative), "utf8").replaceAll("\r\n", "\n");
   // Typed from the fixture files with their hooks and mcpServers blocks taken out.
   assert.equal(read("commands/deploy.md"), "---\ndescription: Deploy the current branch to staging\n---\n\nBuild the branch, deploy it to staging and report the address.\n");
   assert.equal(read("agents/release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release and checks the changelog.\n---\n\nYou prepare releases. Check the changelog, bump the version and list what ships.\n");
