@@ -706,6 +706,7 @@ test("a review request names no absolute path of any computer, and shares only t
     // A Mac or Linux folder name may hold a colon or quote, the first folder included.
     "Colon folder: /team:alpha/ledger.md.",
     "Quoted mark: \"/it's mine/budget.md\".",
+    "Quoted colon: \"/team:alpha/Secret Plans\".",
     "Short: /Morgan Archive/budget.md.",
     "Program: C:\\Program Files\\Acme Corp\\morgan private\\secret plan.md.",
     // A home path, a path from the drive's root and a file URL name local files as the checks read them.
