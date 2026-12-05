@@ -14,12 +14,13 @@ try {
   refused = error;
 }
 
-process.parentPort.on("message", ({ data }: { data: Message }) => {
+// A Send or sign-in answers later, so requests are awaited; others keep arriving meanwhile, such as a cancel.
+process.parentPort.on("message", async ({ data }: { data: Message }) => {
   const { id, name, input } = data;
   try {
     if (refused) throw refused;
     if (!Object.hasOwn(handlers, name)) throw new Error(`Unknown Packdeck request: ${name}`);
-    process.parentPort.postMessage({ id, ok: true, value: handlers[name](input) });
+    process.parentPort.postMessage({ id, ok: true, value: await handlers[name](input) });
   } catch (error) {
     process.parentPort.postMessage({ id, ok: false, message: error instanceof Error ? error.message : String(error) });
   }
