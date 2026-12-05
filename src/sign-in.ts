@@ -388,7 +388,7 @@ export async function connectGrok(store: AccountStore, options: SignInOptions): 
     let waitMs = Math.max(1000, (typeof interval === "number" && interval > 0 ? interval : DEFAULT_DEVICE_INTERVAL_S) * 1000);
     const deadline = now() + Math.min(expiresIn * 1000, SIGN_IN_LIMIT_MS);
     // RFC 8628: wait a whole interval before every poll, never less, and add five seconds after each slow_down
-    // answer unless the answer names a new interval. A poll that would fall after the code expires is not made.
+    // answer; an interval the answer names can only make that wait longer. A poll that would fall after the code expires is not made.
     while (now() + waitMs <= deadline) {
       await sleep(waitMs, signal);
       // A timer can fire late, as when the computer sleeps; a poll after the code expired is never made.
