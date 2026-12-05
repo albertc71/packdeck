@@ -40,7 +40,9 @@ export interface EngineOptions extends ApplyOptions {
 }
 
 export function openEngine(options: EngineOptions) {
-  ensureHome(options.home);
+  // The CLI and the desktop app both open the engine here, before any draft step: a failure names the step and its
+  // system code, never the home folder's path.
+  fileStep("set up the Packdeck folder", () => ensureHome(options.home));
   const engine = {
     add(source: string, skillFolders: string[] = []) {
       return addPackAtomic(options.home, source, skillFolders);

@@ -57,9 +57,14 @@ function previewFiles(home: string, id: string): string {
   return path.join(home, "drafts", id, record.preview.filesFolder);
 }
 
-// Every file under the folder with its bytes, so a comparison sees a changed file as well as a missing one.
+// Every entry under the folder: a file with its bytes, a folder, or a link with its target, so a comparison sees a
+// changed or missing file as well as an empty folder or a link left behind.
 function snapshot(folder: string): Record<string, string> {
-  return Object.fromEntries(listTree(folder).map((relative) => [relative, fs.readFileSync(path.join(folder, relative)).toString("base64")]));
+  return Object.fromEntries(fs.readdirSync(folder, { recursive: true, withFileTypes: true }).map((entry) => {
+    const full = path.join(entry.parentPath, entry.name);
+    const kind = entry.isSymbolicLink() ? `link ${fs.readlinkSync(full)}` : entry.isDirectory() ? "folder" : entry.isFile() ? fs.readFileSync(full).toString("base64") : "other";
+    return [path.relative(folder, full).replaceAll("\\", "/"), kind];
+  }));
 }
 
 type Build = { id: string; rounds: number; preview: null | { checks: { blocked: boolean; findings: { rule: string; file: string | null; blocking: boolean }[] } } };
@@ -144,6 +149,29 @@ test("a fix reply that hands back what the request showed keeps the file's own l
   const fixed = engine.validateDraft(draft.id, JSON.stringify(reply)) as Build;
   assert.equal(fixed.preview!.checks.blocked, false);
   assert.equal(fs.readFileSync(path.join(previewFiles(env.PACKDECK_HOME, draft.id), "release-notes", "SKILL.md"), "utf8"), skillText("release-notes", "Writes notes.", body.replace(String.fromCodePoint(0x200b), "")));
+});
+
+test("a fix reply gets a file's own line back only where the shown line matches that one line", (t) => {
+  const { env, engine } = workspace(t);
+  const draft = engine.stageBuild("Release notes", [], "skill") as Build;
+  // The file holds <local path> as words on one line, and a private path on another that the request shows the same
+  // way; a third path's line the reply writes twice; a fourth line is unique.
+  const body = [
+    `Read the log${String.fromCodePoint(0x200b)}.`,
+    "Template: <local path>.",
+    "Template: /home/morgan/template.md.",
+    "Twice: /home/morgan/twice.md.",
+    "Once: /home/morgan/once.md.",
+    "",
+  ].join("\n");
+  engine.validateDraft(draft.id, JSON.stringify({ ...RELEASE_NOTES, files: [{ path: "release-notes/SKILL.md", text: skillText("release-notes", "Writes notes.", body) }] }));
+  const request = engine.draftRequest(draft.id, undefined, { fix: true }) as Request;
+  const shown = JSON.parse(/\nFiles:\nBEGIN DATA\n([^]*?)\nEND DATA\n/.exec(request.prompt.text)![1]) as { path: string; text: string }[];
+  const text = shown[0].text.replaceAll(String.fromCodePoint(0x200b), "").replace("Twice: <local path>.", "Twice: <local path>.\nTwice: <local path>.");
+  engine.validateDraft(draft.id, JSON.stringify({ fix: true, name: "release-notes", description: "Writes release notes.", files: [{ path: shown[0].path, text }] }));
+  const saved = fs.readFileSync(path.join(previewFiles(env.PACKDECK_HOME, draft.id), "release-notes", "SKILL.md"), "utf8");
+  // Only the one certain line comes back; the placeholder stays words, and no private path is written twice.
+  assert.equal(saved, skillText("release-notes", "Writes notes.", "Read the log.\nTemplate: <local path>.\nTemplate: <local path>.\nTwice: <local path>.\nTwice: <local path>.\nOnce: /home/morgan/once.md.\n"));
 });
 
 test("a refused reply names its reason and leaves the earlier preview, files and findings as they were", (t) => {
@@ -358,6 +386,9 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/settings/spaced.properties", "db.password   spaced-hunter2\n");
   // A JSON key spelled as a settings key, with dotted parts before the field name, is a credential key too.
   write("skills/deploy/settings/qualified.json", "{\"spring.datasource.password\":\n  {\"value\": \"qualified-hunter2\"}}\n");
+  // A settings excerpt pasted into a skill's Markdown holds its value below the key just as a settings file does.
+  write("skills/deploy/notes/excerpt.md", "Use these settings:\n\n```yaml\ndatabase:\n  password:\n    excerpt-hunter2\n```\n");
+  write("skills/deploy/notes/excerpt-json.md", "Use these settings:\n\n```json\n{\"spring.datasource.password\":\n{\"value\": \"excerpt-json-hunter2\"}}\n```\n");
   // Whole placeholders in settings stay shared.
   write("skills/deploy/settings/template.yaml", "token: <your token>\npassword: ''\nsecret:\nname: deploy\n");
   write("skills/deploy/settings/template.json", JSON.stringify({ token: null, password: "<your password>" }));
@@ -373,6 +404,8 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/api.md", "looks like it holds a credential"],
     ["skills/deploy/notes/client.json", "looks like it holds a credential"],
     ["skills/deploy/notes/database.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/excerpt-json.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/first-word.md", "looks like it holds a credential"],
     ["skills/deploy/notes/passphrase.md", "looks like it holds a credential"],
     ["skills/deploy/notes/punctuated.md", "looks like it holds a credential"],
@@ -394,7 +427,9 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/settings/split.yaml", "looks like it holds a credential"],
   ]);
   assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|correct horse|dbpassword2026|hunter2|p@ss|7Qz2k/);
-  for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in", "Open it with passphrase: correct horse battery staple", "Set password: dbpassword2026", "Set secret: required hunter2 first"]) {
+  for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in", "Open it with passphrase: correct horse battery staple", "Set password: dbpassword2026", "Set secret: required hunter2 first",
+    // Settings pasted into the request hold a value below its key, or continued past its line, as a file does.
+    "Use these settings:\ndatabase:\n  password:\n    pasted-hunter2", "Use these settings:\n\"spring.datasource.password\":\n{\"value\": \"pasted-hunter2\"}", "Use db.password=\\\n  pasted-hunter2"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), /looks like it holds a credential/, text);
   }
 });
@@ -412,8 +447,10 @@ test("a review request names no absolute path of any computer, and shares only t
     "Data: D:\\Projects\\client-acme\\notes.db.",
     "Drive share: E:/share/notes.",
     "Share: \\\\fileserver\\team\\notes.",
-    "Mac: /Users/morgan/notes, Linux: /home/morgan/notes, /root/.notes.",
-    "Volume: /Volumes/Backup/notes, /mnt/c/Users/morgan.",
+    "Mac: /Users/morgan/notes.",
+    "Linux: /home/morgan/notes; /root/.notes.",
+    "Volume: /Volumes/Backup/notes.",
+    "Mount: /mnt/c/Users/morgan.",
     "Runs /usr/bin/env node with ./scripts/run.sh.",
     // Any other absolute Unix path names someone's files, and a Windows folder or file name may hold spaces.
     "Server: /srv/acme/client-ledger.db.",
@@ -704,13 +741,15 @@ test("a local path whose end cannot be told apart from the words after it is nev
   const { env, engine } = workspace(t);
   const ambiguous = /names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it/;
   // A last name with spaces may run on even after an extension, and a version number is no extension.
-  for (const text of ["Keep the notes in /home/morgan/Secret Plans for later", "Keep the notes in C:\\Notes\\Secret Plans.md for later", "Keep the notes in /home/morgan/Plans v1.2 for later", "Keep the notes in /home/morgan/plans-v1.2 for later", "Keep the notes in /home/morgan/plans.md for later", "Keep the notes in /Morgan Files/notes/plan for later", "Keep the notes in /Morgan Files/plan for later", "Keep the notes in ~/Secret Plans for later", "Keep the notes in file:///home/morgan/Secret Plans for later"]) {
+  for (const text of ["Keep the notes in /home/morgan/Secret Plans for later", "Keep the notes in C:\\Notes\\Secret Plans.md for later", "Keep the notes in /home/morgan/Plans v1.2 for later", "Keep the notes in /home/morgan/plans-v1.2 for later", "Keep the notes in /home/morgan/plans.md for later", "Keep the notes in /Morgan Files/notes/plan for later", "Keep the notes in /Morgan Files/plan for later", "Keep the notes in ~/Secret Plans for later", "Keep the notes in file:///home/morgan/Secret Plans for later",
+    // A comma or semicolon may sit inside a name, so one followed by more words leaves the end unknown too.
+    "Keep the notes in file:///home/morgan/Secret, Plans for later", "Keep the notes in /home/morgan/plans.md, for later", "Keep the notes in C:\\Notes\\Secret; Plans for later"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), ambiguous, text);
   }
-  // Quoted, or ending its line or meeting punctuation, the whole path is known and is replaced.
-  const quoted = engine.stageBuild("Keep the notes in \"C:\\Users\\Morgan\\Secret Plans\" and in /home/morgan/plans.md, for later", [], "skill") as Build;
+  // Quoted, or ending its line or a sentence, the whole path is known and is replaced.
+  const quoted = engine.stageBuild("Keep the notes in \"C:\\Users\\Morgan\\Secret Plans\" and in /home/morgan/plans.md. Keep them short", [], "skill") as Build;
   const text = engine.draftRequest(quoted.id).prompt.text;
-  assert.match(text, /Keep the notes in "<local path>" and in <local path>, for later/);
+  assert.match(text, /Keep the notes in "<local path>" and in <local path>\. Keep them short/);
   assert.doesNotMatch(text, /Morgan|morgan|Secret/);
 
   const draft = engine.stageBuild("Release notes", [], "skill") as Build;
@@ -720,8 +759,12 @@ test("a local path whose end cannot be told apart from the words after it is nev
   const printed = run(env, "request", draft.id, "--fix");
   assert.equal(printed.status, 1);
   assert.doesNotMatch(`${printed.stdout}${printed.stderr}`, /morgan|Release Log/);
-  // A reply marked as a fix answers a fix request, so it is refused while that request would be, and changes nothing.
+  // A reply marked as a fix answers a fix request, so it is refused while that request would be, and changes nothing:
+  // not even what an interrupted earlier validate left behind, which only a reply that passes its checks clears.
   const folder = path.join(env.PACKDECK_HOME, "drafts", draft.id);
+  fs.mkdirSync(path.join(folder, "rev-0b6a8a5e-5b44-4d1a-9f3e-2c1d7e9a4b10", "release-notes"), { recursive: true });
+  fs.writeFileSync(path.join(folder, "rev-0b6a8a5e-5b44-4d1a-9f3e-2c1d7e9a4b10", "release-notes", "SKILL.md"), "Interrupted.\n");
+  fs.writeFileSync(path.join(folder, ".draft.json.0b6a8a5e.tmp"), "{}");
   const kept = { record: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), files: snapshot(folder) };
   assert.throws(() => engine.validateDraft(draft.id, JSON.stringify({ fix: true, ...RELEASE_NOTES })), /^PackdeckError: invalid reply: a fix request must carry every skill file; release-notes\/SKILL\.md cannot be shared/);
   assert.deepEqual({ record: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), files: snapshot(folder) }, kept);
@@ -857,6 +900,12 @@ test("the build prompt and request steps work from the packdeck command", (t) =>
   const missing = run(env, "validate", id, "--draft", path.join(dir, "Morgan Private", "reply.json"));
   assert.equal(missing.status, 1);
   assert.equal(missing.stderr.trim(), "this computer cannot open the reply file (ENOENT)");
+  // A Packdeck folder that cannot be made, here because a file holds its place, is named by the step, never the path.
+  const blocker = path.join(dir, "Morgan Private Home");
+  fs.writeFileSync(blocker, "");
+  const unopened = run({ ...env, PACKDECK_HOME: path.join(blocker, "packdeck") }, "request", id);
+  assert.equal(unopened.status, 1);
+  assert.match(unopened.stderr.trim(), /^this computer cannot set up the Packdeck folder \([A-Z]+\)$/);
   fs.writeFileSync(reply, JSON.stringify(plugin));
   const validated = run(env, "validate", id, "--draft", reply, "--json");
   assert.equal(validated.status, 0, validated.stderr);

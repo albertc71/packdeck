@@ -162,28 +162,32 @@ function jsonCredential(value: unknown): boolean {
   return Object.entries(value).some(([key, item]) => (FIELD_IDENTIFIER.test(key) && writtenValue(item)) || jsonCredential(item));
 }
 
-function settingsCredential(text: string, relative: string): boolean {
-  if (/\.json$/i.test(relative)) {
+// Other text, such as build words or a skill's Markdown, can hold a settings excerpt too. There a value on its key's
+// line is judged by the prose rules above, and only a value the prose rules cannot see is read here: one on the
+// lines below its key, one continued past its line, or a quoted one never closed. A JSON value that opens on the
+// line below its key, as in "password":\n{"value": ...}, is one of them whatever its indent.
+function settingsCredential(text: string, relative: string, continuedOnly = false): boolean {
+  if (!continuedOnly && /\.json$/i.test(relative)) {
     try { return jsonCredential(JSON.parse(text.replace(/^﻿/, ""))); } catch { /* read line by line below */ }
   }
   const lines = text.split(/\r?\n/);
   const indent = (line: string) => /^[ \t]*/.exec(line)![0].length;
-  const keys = (line: string) => [...line.matchAll(SETTINGS_KEY), ...(SPACED_FORMATS.test(relative) ? line.matchAll(SPACED_KEY) : [])];
+  const keys = (line: string) => [...line.matchAll(SETTINGS_KEY), ...(!continuedOnly && SPACED_FORMATS.test(relative) ? line.matchAll(SPACED_KEY) : [])];
   return lines.some((line, at) => keys(line).some((match) => {
     const rest = line.slice(match.index + match[0].length).trim();
     const next = lines.slice(at + 1).find((later) => later.trim() !== "");
-    if (rest === "" || /^[|>][-+0-9]*$/.test(rest)) return next !== undefined && indent(next) > indent(line);
+    if (rest === "" || /^[|>][-+0-9]*$/.test(rest)) return next !== undefined && (indent(next) > indent(line) || (rest === "" && /^[ \t]*[{["']/.test(next)));
     if (rest.endsWith("\\")) return true;
     const quote = rest[0] === '"' ? /^"((?:[^"\\]|\\.)*)"(.*)$/.exec(rest) : rest[0] === "'" ? /^'((?:[^']|'')*)'(.*)$/.exec(rest) : null;
-    if (rest[0] === '"' || rest[0] === "'") return quote === null || !/^\s*(?:$|[,}\]#])/.test(quote[2]) || settingsValueReal(quote[1]);
-    return settingsValueReal(rest.replace(/[,}\]]+$/, ""));
+    if (rest[0] === '"' || rest[0] === "'") return quote === null || (!continuedOnly && (!/^\s*(?:$|[,}\]#])/.test(quote[2]) || settingsValueReal(quote[1])));
+    return !continuedOnly && settingsValueReal(rest.replace(/[,}\]]+$/, ""));
   }));
 }
 
 // relative names the file the text comes from, when there is one, so its format decides how a value reads.
 export function credentialIn(text: string, relative?: string): boolean {
   const literal = relative !== undefined && LITERAL_FORMATS.test(relative);
-  return CREDENTIAL_TEXT.some((pattern) => pattern.test(text)) || credentialField(text, literal) || (literal && settingsCredential(text, relative));
+  return CREDENTIAL_TEXT.some((pattern) => pattern.test(text)) || credentialField(text, literal) || settingsCredential(text, relative ?? "", !literal);
 }
 
 export function credentialName(relative: string): boolean {
@@ -331,9 +335,11 @@ const LOCAL_PATHS = [
 // A local path written without quotes and followed on its line by more words, as in C:\Notes\Secret Plans then
 // more, or /home/ann/plan.md for later: the words may be the rest of the name or the sentence, since a name may hold
 // spaces and dots anywhere, so no cleaning can tell which part is private. Such text is never sent: a build or fix
-// request is refused and a review leaves the file or finding out. A path that ends its line or meets punctuation,
-// and a quoted path, cleaned whole, are not ambiguous.
-const AFTER_PATH = /^[ \t]+[^\s"'<>|*?\\/:,;.!?)\]}]/;
+// request is refused and a review leaves the file or finding out. A comma or semicolon may sit inside a name, as in
+// file:///home/ann/Secret, Plans for later, so one followed by more words leaves the end unknown too. A path that
+// ends its line or meets other punctuation, such as a sentence's closing dot, and a quoted path, cleaned whole, are
+// not ambiguous.
+const AFTER_PATH = /^[,;]?[ \t]+[^\s"'<>|*?\\/:,;.!?)\]}]/;
 
 export function ambiguousPathIn(text: string): boolean {
   const rest = text.replace(LOCAL_PATHS[QUOTED], "<local path>");
@@ -365,21 +371,22 @@ export function withoutLocalPaths(text: string, home: string, others: string[] =
   return result;
 }
 
-// A fix request shows a skill file with its local paths cleaned, and the reply hands the file back. Cleaning never
-// crosses a line, so each reply line that reads exactly as a cleaned line of the file gets the file's own line back:
-// what the reply did not change stays as it was on this computer. Lines that clean to the same text come back in
-// their order in the file.
-export function restoreCleanedLines(original: string, reply: string, home: string): string {
-  const waiting = new Map<string, string[]>();
-  for (const line of original.split("\n")) {
-    const cleaned = withoutLocalPaths(line, home);
-    if (cleaned !== line) waiting.set(cleaned, [...(waiting.get(cleaned) ?? []), line]);
-  }
-  if (waiting.size === 0) return reply;
-  return reply.split("\n").map((line) => {
-    const lines = waiting.get(line);
-    if (!lines) return line;
-    return lines.length > 1 ? lines.shift()! : lines[0];
+// A fix request shows a skill file with its local paths cleaned, as finishRequest cleans the whole text, and the
+// reply hands the file back. Cleaning never crosses a line, so the shown file has the original's lines in order. A
+// reply line gets the file's own line back only when the match is certain: it reads exactly as one cleaned line, no
+// other line of the shown file reads the same, such as a line that was written as <local path> to begin with, and
+// no other reply line reads the same. Any other line stays as the reply wrote it, so a restore never fills a
+// placeholder the file holds as text or writes one private line twice.
+export function restoreCleanedLines(original: string, reply: string, home: string, folders: string[] = []): string {
+  const lines = original.split("\n");
+  const shown = withoutLocalPaths(original, home, folders).split("\n");
+  if (shown.length !== lines.length) return reply;
+  const count = (list: string[], line: string) => list.reduce((total, item) => total + (item === line ? 1 : 0), 0);
+  const replyLines = reply.split("\n");
+  return replyLines.map((line) => {
+    const at = shown.indexOf(line);
+    if (at < 0 || lines[at] === line || count(shown, line) !== 1 || count(replyLines, line) !== 1) return line;
+    return lines[at];
   }).join("\n");
 }
 
