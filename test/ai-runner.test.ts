@@ -821,9 +821,10 @@ async function freePort(): Promise<number> {
 test("the panel signs in to Grok as a session: start answers with the device code, wait with the account, cancel stops it", async (t) => {
   const { homes, accountsHome } = scratch(t);
   let approve = false;
+  let polls = 0;
   const provider = await providerStandIn({
     "POST /oauth2/device/code": json(200, { device_code: "dev-9", user_code: "QXRT-PLMN", verification_uri_complete: "https://accounts.x.ai/device?user_code=QXRT-PLMN", expires_in: 600, interval: 1 }),
-    "POST /oauth2/token": (seen, response) => approve
+    "POST /oauth2/token": (seen, response) => ++polls && approve
       ? json(200, { access_token: "xai-access", refresh_token: "xai-refresh", expires_in: 3600 })(seen, response)
       : json(400, { error: "authorization_pending" })(seen, response),
   });
@@ -831,6 +832,9 @@ test("the panel signs in to Grok as a session: start answers with the device cod
   const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints }));
   const cancelled = await requests["packdeck.account.connect"]({ route: "grok" });
   requests["packdeck.account.connect.cancel"]({ session: cancelled.session });
+  // A cancelled sign-in must stop polling: wait past two of its one-second intervals and count the polls.
+  await new Promise((resolve) => setTimeout(resolve, 2500));
+  assert.equal(polls, 0);
   await assert.rejects(requests["packdeck.account.connect.wait"]({ session: cancelled.session }), /sign-in cancelled/);
   assert.equal(requests["packdeck.routes"]()[1].state, "off");
   const started = await requests["packdeck.account.connect"]({ route: "grok" });
