@@ -1513,6 +1513,21 @@ function marketplaceAsWritten(text: string, marketplace: string): boolean {
   return tableIsEmpty(rest, CODEX_MARKETPLACE);
 }
 
+// Codex's settings are opened only once their place is confirmed and only as a plain file, so a moved or linked file
+// is refused before it is read.
+function readCodexSettings(place: string, roots: string[]): string {
+  if (placeIf(place, roots) !== place) throw new PackdeckError(`${path.basename(place)} is no longer at ${path.dirname(place)}; nothing was read there`);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(place);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw error;
+  }
+  if (!stat.isFile()) throw new PackdeckError(`${place} is not a plain file; nothing was read there`);
+  return fs.readFileSync(place, "utf8");
+}
+
 // place is where this switch wrote Codex's settings: Codex runs there, and its copies there are checked and recorded,
 // however the Codex home is spelled or leads by now.
 function registerCodex(
@@ -1535,20 +1550,20 @@ function registerCodex(
     const id = `${slug}@packdeck`;
     // Codex enables a plugin on install. Off profiles use the settings switch without reinstalling.
     if (desired.get(id) !== true) continue;
-    // Checked again here, after the settings writes, so a copy put there meanwhile is not installed over.
+    // The settings are read first, then the cache is checked, after the settings writes and that read, so a copy put
+    // there meanwhile is not installed over; the settings file's place is checked last of all, so the text read is the
+    // one at the place Codex runs from, not one reached through a route replaced meanwhile, even by a file holding the
+    // same bytes. The settings were already written by now, so settings Packdeck cannot read stop only this install,
+    // never the switch.
+    let asWritten: boolean;
+    try {
+      asWritten = marketplaceAsWritten(readCodexSettings(place, roots), marketplace);
+    } catch {
+      asWritten = false;
+    }
     if (foreignCodexCopy(book, verified, id)) {
       notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
       continue;
-    }
-    // The settings are read after the cache is checked, and the settings file's place is checked last of all, so the
-    // text read is the one at the place Codex runs from, not one reached through a route replaced meanwhile, even by a
-    // file holding the same bytes. The settings were already written by now, so settings Packdeck cannot read stop only
-    // this install, never the switch.
-    let asWritten: boolean;
-    try {
-      asWritten = marketplaceAsWritten(readIf(place), marketplace);
-    } catch {
-      asWritten = false;
     }
     if (placeIf(place, roots) !== place) {
       notices.push(`Codex: did not install ${id}, since Codex's settings file is no longer at ${place} as Packdeck wrote it`);
@@ -1620,8 +1635,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
         throw new PackdeckError("restore needs plugin commands to remove installed Codex plugins");
       }
       const header = `[plugins."${id}"]`;
-      samePlace(book.path, book.path, options);
-      const current = readIf(book.path);
+      const current = readCodexSettings(book.path, options.allowRoots);
       const childPrefix = `${header.slice(0, -1)}.`;
       const hasChildTable = [...tomlTableHeaders(current)].some((name) => name.startsWith(childPrefix) || name.startsWith(`[${childPrefix}`));
       // Codex's uninstall removes the entire plugin table, not just Packdeck's enabled flag.
@@ -1637,12 +1651,12 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
         saveState(home, state);
       };
       retireCodexInstall(home, state, book, id);
-      // Checked again after the record is saved, just before Codex is sent the removal: the copy, the settings as read,
-      // and last the settings file at its place, so the text compared is the one at the place Codex runs from. A change
-      // meanwhile sends nothing and keeps the install for a later restore.
+      // Checked again after the record is saved, just before Codex is sent the removal: the settings as read, then the
+      // copy, after that read, and last the settings file at its place, so the text compared is the one at the place
+      // Codex runs from. A change meanwhile sends nothing and keeps the install for a later restore.
       try {
+        if (readCodexSettings(book.path, options.allowRoots) !== current) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
         if (codexVersions(codex, slug) !== original) throw new PackdeckError(`Codex's copy of ${id} changed while Packdeck was checking it; it was not removed`);
-        if (readIf(book.path) !== current) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
         samePlace(book.path, book.path, options);
       } catch (error) {
         giveBack();
