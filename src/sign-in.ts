@@ -149,11 +149,23 @@ export async function readLimited(response: Response, maxBytes: number): Promise
   return Buffer.concat(chunks).subarray(0, maxBytes).toString("utf8");
 }
 
-// A provider's error code, such as invalid_grant, and nothing else it sent: free text from a provider, or a
-// code that is not lowercase words joined by underscores, could repeat a token or code from the request, and
-// Packdeck never shows one. Tokens mix cases and symbols, so none passes this shape.
+// The codes Packdeck shows from a provider's answer: OAuth's and device sign-in's (RFC 6749 and 8628), the
+// Responses call's error codes and types, its reasons for an incomplete reply and its reply statuses.
+const KNOWN_CODES = new Set([
+  "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type", "invalid_scope",
+  "access_denied", "unsupported_response_type", "server_error", "temporarily_unavailable", "authorization_pending",
+  "slow_down", "expired_token", "login_required", "consent_required", "interaction_required",
+  "rate_limit_exceeded", "insufficient_quota", "usage_limit_reached", "usage_not_included", "context_length_exceeded",
+  "invalid_prompt", "invalid_api_key", "model_not_found", "unsupported_model", "server_overloaded",
+  "invalid_request_error", "authentication_error", "permission_error", "not_found_error", "rate_limit_error", "api_error", "overloaded_error",
+  "max_output_tokens", "content_filter",
+  "queued", "in_progress", "incomplete", "failed", "cancelled",
+]);
+
+// A provider's error code, such as invalid_grant, and nothing else it sent: free text, or any other value,
+// could repeat a token or code from the request, and Packdeck never shows one. Only a code named above passes.
 export function errorCode(value: unknown): string | undefined {
-  return typeof value === "string" && /^[a-z]+(?:_[a-z0-9]+)*$/.test(value) && value.length <= 48 ? value : undefined;
+  return typeof value === "string" && KNOWN_CODES.has(value) ? value : undefined;
 }
 
 function failure(action: string, response: { status: number; body: Record<string, unknown> }): PackdeckError {
