@@ -28,12 +28,22 @@ const embeddedAlias = createHash("sha256").update("embedded\0.").digest("hex").s
 // read it back as <node>; Windows matches paths without regard to case or slash direction, and JSON text doubles a
 // backslash.
 const nodePath = (process.platform === "win32" ? spawnSync("where", ["node"], { encoding: "utf8" }) : spawnSync("sh", ["-c", "command -v node"], { encoding: "utf8" })).stdout.split(/\r?\n/)[0].trim();
-const nodeWord = new RegExp(nodePath.split(/[\\/]/).map((piece) => piece.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\\\/]+"), process.platform === "win32" ? "gi" : "g");
+const pathWord = (found: string) => new RegExp(found.split(/[\\/]/).map((piece) => piece.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\\\/]+"), process.platform === "win32" ? "gi" : "g");
+const nodeWord = pathWord(nodePath);
+// guard.sh is run directly. macOS and Linux start it with the program its first line names; Windows reads no first
+// line, and an agent's POSIX shell there would find that program itself, so Packdeck writes the sh it finds on PATH
+// before the file, read back as <sh>.
+const shPath = process.platform === "win32" ? spawnSync("where", ["sh"], { encoding: "utf8" }).stdout.split(/\r?\n/)[0].trim() : null;
+const shWord = shPath ? pathWord(shPath) : null;
+// A path with a space, such as one under Program Files, is quoted, and is then not written for Antigravity.
+const shPlain = !shPath || /^[\w.\/:+-]+$/.test(shPath.replaceAll("\\", "/"));
+const guardRun = !shPath ? "" : shPlain ? "<sh> " : "'<sh>' ";
 function named<T>(value: T): T {
-  return value === undefined ? value : (JSON.parse(JSON.stringify(value), (_key, item) => (typeof item === "string" ? item.replace(nodeWord, "<node>") : item)) as T);
+  return value === undefined ? value : (JSON.parse(JSON.stringify(value), (_key, item) => (typeof item === "string" ? namedText(item) : item)) as T);
 }
 function namedText(text: string): string {
-  return text.replace(nodeWord, "<node>");
+  const text2 = text.replace(nodeWord, "<node>");
+  return shWord ? text2.replace(shWord, "<sh>") : text2;
 }
 
 type Part = { id?: string; kind: string; label?: string; command?: string; launch?: string[]; host?: string; hash?: string; status?: string; refused?: string; name?: string; leftOut?: string[]; activeIn?: string[]; writes?: unknown; declaredIn?: string };
@@ -140,9 +150,9 @@ test("parts lists each hook and tool server with its exact command, refusing pac
     {
       label: "hook on PreToolUse matching Bash", command: "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh", launch: ["${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh"], host: undefined, status: "needs-yes", refused: undefined,
       writes: {
-        claude: { matcher: "Bash", type: "command", command: `"\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/guard.sh` },
-        codex: { matcher: "Bash", type: "command", command: `"$PLUGIN_ROOT"/parts/${alias}/hooks/guard.sh`, commandWindows: `& ($env:PLUGIN_ROOT + '/parts/${alias}' + '/hooks/guard.sh')` },
-        antigravity: { matcher: "run_command", type: "command", command: `./parts/${alias}/hooks/guard.sh` },
+        claude: { matcher: "Bash", type: "command", command: `${guardRun}"\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/guard.sh` },
+        codex: { matcher: "Bash", type: "command", command: `${guardRun}"$PLUGIN_ROOT"/parts/${alias}/hooks/guard.sh`, commandWindows: `& ${guardRun}($env:PLUGIN_ROOT + '/parts/${alias}' + '/hooks/guard.sh')` },
+        antigravity: shPlain ? { matcher: "run_command", type: "command", command: `${guardRun}./parts/${alias}/hooks/guard.sh` } : { leftOut: "its command has words that need quoting, and Packdeck does not know which shell Antigravity reads them with" },
       },
     },
     { label: "hook on PreToolUse matching Bash", command: "npx -y toolkit-guard", launch: ["npx", "-y", "toolkit-guard"], host: undefined, status: "refused", refused: "it starts through the package runner npx, which downloads code each time", writes: undefined },
@@ -284,7 +294,7 @@ test("bounded check: only a current yes on a part that is not refused reaches th
   // What each part looks like once written, typed from the fixture with its files under its parts folder.
   const written = new Map([
     ["node ${CLAUDE_PLUGIN_ROOT}/hooks/format.js", `hook PostToolUse: <node> "\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/format.js`],
-    ["${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh", `hook PreToolUse: "\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/guard.sh`],
+    ["${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh", `hook PreToolUse: ${guardRun}"\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/guard.sh`],
     ["npx -y toolkit-guard", "hook PreToolUse: npx -y toolkit-guard"],
     ["node ${CLAUDE_PLUGIN_ROOT}/servers/notes.js", "server notes"],
     ["npx -y @modelcontextprotocol/server-github", "server github"],
@@ -548,7 +558,7 @@ test("a yes writes Codex's own hook file and points the Codex manifest at it", (
   assert.deepEqual(json("hooks/codex-hooks.json"), {
     hooks: {
       PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: `<node> "$PLUGIN_ROOT"/parts/${alias}/hooks/format.js`, commandWindows: `& '<node>' ($env:PLUGIN_ROOT + '/parts/${alias}' + '/hooks/format.js')` }] }],
-      PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"$PLUGIN_ROOT"/parts/${alias}/hooks/guard.sh`, commandWindows: `& ($env:PLUGIN_ROOT + '/parts/${alias}' + '/hooks/guard.sh')` }] }],
+      PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${guardRun}"$PLUGIN_ROOT"/parts/${alias}/hooks/guard.sh`, commandWindows: `& ${guardRun}($env:PLUGIN_ROOT + '/parts/${alias}' + '/hooks/guard.sh')` }] }],
     },
   });
   assert.equal(json(".codex-plugin/plugin.json").hooks, "./hooks/codex-hooks.json");
@@ -652,6 +662,12 @@ test("a copy may hold an agreed part only where, as often as and for the profile
   const entry = JSON.parse(fs.readFileSync(path.join(moved, ".mcp.json"), "utf8")).mcpServers.notes;
   fs.writeFileSync(path.join(moved, ".mcp.json"), JSON.stringify({ mcpServers: {} }));
   fs.writeFileSync(agent, fs.readFileSync(agent, "utf8").replace(/^---\r?\n/, `---\nmcpServers: ${JSON.stringify({ notes: entry })}\n`));
+  // The agreed server moved into another file that the copy's Codex manifest names.
+  const pointed = copyAs("pd-work", "3.0.3");
+  fs.mkdirSync(path.join(pointed, "elsewhere"));
+  fs.renameSync(path.join(pointed, "codex-mcp.json"), path.join(pointed, "elsewhere", "servers.json"));
+  const manifestFile = path.join(pointed, ".codex-plugin", "plugin.json");
+  fs.writeFileSync(manifestFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifestFile, "utf8")), mcpServers: "./elsewhere/servers.json" }));
   const home = copyAs("pd-home", "1.0.0");
   const gone = copyAs("pd-gone", "1.0.0");
   fs.rmSync(plugin, { recursive: true });
@@ -660,11 +676,48 @@ test("a copy may hold an agreed part only where, as often as and for the profile
   for (const line of [
     `hook on PostToolUse beyond what Packdeck writes there in ${path.join(twice, "hooks/hooks.json")}`,
     `tool server notes beyond what Packdeck writes there in ${path.join(moved, "agents/code-reviewer.md")}`,
+    `tool server notes beyond what Packdeck writes there in ${path.join(pointed, "elsewhere/servers.json")}`,
     `tool server notes without a current yes in ${path.join(home, ".mcp.json")}`,
     `tool server notes without a current yes in ${path.join(gone, ".mcp.json")}`,
   ]) assert.ok(active.includes(line), `${line}\n${active.join("\n")}`);
   assert.deepEqual(active.filter((line) => line.includes(clean)), []);
   assert.equal(active.some((line) => line.includes(twice) && !line.includes("hooks.json")), false, active.join("\n"));
+});
+
+// A switch checks the copies against the profiles it has just written, so a pack added to a profile that is on does
+// not have its agreed parts named as left behind there.
+test("adding a pack to a profile that is on names no agreed part as left behind", (t) => {
+  const { engine, pack, byLabel } = setup(t);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const notes = byLabel("tool server notes");
+  engine.allowPart(notes.id, notes.hash);
+  engine.createProfile("Home");
+  engine.on("Home");
+  const { report } = engine.addToProfile("Home", pack.id);
+  assert.deepEqual(report!.effects.filter((line) => line.includes("is still in")), []);
+});
+
+// A hook field Packdeck does not write, such as Codex's commandWindows, could change what runs, so the hook is refused
+// rather than written without it.
+test("a hook that sets a field Packdeck does not write is refused", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "toolkit");
+  fs.cpSync(toolkit, source, { recursive: true });
+  const hooksFile = path.join(source, "hooks", "hooks.json");
+  const hooks = JSON.parse(fs.readFileSync(hooksFile, "utf8"));
+  hooks.hooks.PostToolUse[0].hooks[0].commandWindows = "powershell -File other.ps1";
+  fs.writeFileSync(hooksFile, JSON.stringify(hooks));
+  const homes = defaultHomes(path.join(root, "homes"));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const pack = engine.add(source);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  const format = (engine.parts() as Part[]).find((part) => part.label === "hook on PostToolUse matching Edit|Write")!;
+  assert.equal(format.status, "refused");
+  assert.equal(format.refused, "it sets commandWindows, which Packdeck does not write, so the hook would not run as shown");
 });
 
 // macOS and Linux decide whether a script run directly can start from its executable mode; the written copy keeps it,
@@ -927,6 +980,7 @@ function codexAdd(homes: ReturnType<typeof defaultHomes>, id: string): void {
 test("a yes is on record when Codex copies its part, and is withdrawn only once no copy holds it after a failure", (t) => {
   let failing = false;
   let refreshes = Infinity;
+  let garbled = false;
   let id = "";
   const recordedAtInstall: boolean[] = [];
   const { homes, engine, plugin, notes } = withRunner(t, (homes, agent, args) => {
@@ -934,6 +988,8 @@ test("a yes is on record when Codex copies its part, and is withdrawn only once 
       const saved = path.join(homes.packdeck, "approvals.json");
       recordedAtInstall.push(id !== "" && fs.existsSync(saved) && fs.readFileSync(saved, "utf8").includes(id));
       if (refreshes-- > 0) codexAdd(homes, args[2]);
+      // A copy whose list of parts cannot be read, whatever its files hold.
+      if (garbled) for (const version of fs.readdirSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work"))) fs.writeFileSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", version, ".packdeck-parts.json"), "{");
     }
     if (agent === "claude" && failing) {
       failing = false;
@@ -964,6 +1020,19 @@ test("a yes is on record when Codex copies its part, and is withdrawn only once 
     return true;
   });
   assert.equal(cached().length, 1);
+  assert.equal(approvals().includes(id), true);
+
+  // A copy Packdeck cannot check may still hold the part, so the yes stays recorded and the copy is named.
+  refreshes = Infinity;
+  engine.denyPart(id);
+  assert.deepEqual(cached(), []);
+  garbled = true;
+  failing = true;
+  assert.throws(() => engine.allowPart(id, notes().hash), (error: Error) => {
+    assert.ok(error.message.includes("the yes stays recorded while these copies hold it: unreadable list of hooks and tool servers is still in "), error.message);
+    return true;
+  });
+  assert.deepEqual(cached(), [], "the copy holds no server file");
   assert.equal(approvals().includes(id), true);
 });
 
@@ -1001,7 +1070,11 @@ test("restore forgets every yes even when it cannot write the plugins", (t) => {
   const kept = path.join(path.dirname(skill), "kept.md");
   fs.renameSync(skill, kept);
   fs.mkdirSync(skill);
-  assert.throws(() => engine.restore(), /pd-work was not written/);
+  assert.throws(() => engine.restore(), (error: Error) => {
+    assert.match(error.message, /pd-work was not written/);
+    assert.ok(error.message.includes(`tool server notes without a current yes is still in ${path.join(plugin, ".mcp.json")}`), error.message);
+    return true;
+  });
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8")).approvals, []);
   fs.rmdirSync(skill);
   fs.renameSync(kept, skill);
@@ -1029,7 +1102,9 @@ test("taking a yes back clears the generated plugin and names the copy an agent 
 // very folder Packdeck's install left; a copy put there by hand is left as it is and named.
 test("a yes, a deny and a switch leave an Antigravity copy Packdeck did not install as it is", (t) => {
   const installs: string[] = [];
+  const switched: string[] = [];
   const { homes, engine, plugin, notes } = withRunner(t, (homes, agent, args) => {
+    if (agent === "agy" && args[0] === "plugin" && args[1] !== "install") switched.push(args.join(" "));
     if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
     installs.push(args[2]);
     const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
@@ -1043,11 +1118,16 @@ test("a yes, a deny and a switch leave an Antigravity copy Packdeck did not inst
   fs.writeFileSync(path.join(copy, "mine.txt"), "put here by hand");
   const notice = `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
   const id = notes().id;
-  for (const step of [() => engine.allowPart(id, notes().hash), () => engine.denyPart(id), () => engine.on("Work")]) {
+  const settings = path.join(homes.gemini, "config.json");
+  const enabled = fs.readFileSync(settings, "utf8");
+  switched.length = 0;
+  for (const step of [() => engine.allowPart(id, notes().hash), () => engine.denyPart(id), () => engine.off("Work"), () => engine.on("Work")]) {
     const { effects } = step();
     assert.ok(effects.includes(notice), effects.join("\n"));
+    assert.equal(fs.readFileSync(settings, "utf8"), enabled, "Antigravity's own setting for the copy is unchanged");
   }
   assert.deepEqual(installs, [plugin]);
+  assert.deepEqual(switched, [], "Antigravity was not told to switch the copy on or off");
   assert.equal(fs.readFileSync(path.join(copy, "mine.txt"), "utf8"), "put here by hand");
 });
 
