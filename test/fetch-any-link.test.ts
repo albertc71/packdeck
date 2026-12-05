@@ -990,41 +990,71 @@ for (const stop of [
   });
 }
 
-// Working out which plugin parts Save keeps reads the staged plugin's files before the checks do, so a cancel or the
-// two-minute limit arriving partway through that walk stops it at the next file.
-for (const stop of [
-  { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
-  { name: "the two-minute limit", jump: 3 * 60 * 1000, expected: /took too long/, cancel: false },
-]) {
-  test(`${stop.name} arriving while the plugin parts Save keeps are worked out stops that walk at the next file, and removes its scratch`, async (t) => {
-    const { dir, env } = workspace();
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const commands = 2000;
-    const bytes = tarGz([
-      { name: "SKILL.md", data: tddSkill },
-      { name: ".claude-plugin/plugin.json", data: Buffer.from(JSON.stringify({ name: "many" })) },
-      ...Array.from({ length: commands }, (_, index) => ({ name: `commands/${index}.md`, data: Buffer.from(`Command ${index}`) })),
-    ]);
-    const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
-    let id = "";
-    let reads = 0;
-    const read = fs.readFileSync;
-    const now = Date.now;
-    const limit = Error.stackTraceLimit;
-    Error.stackTraceLimit = 40;
-    t.after(() => { Error.stackTraceLimit = limit; });
-    t.mock.method(fs, "readFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-      if (String(file).includes(`${path.sep}commands${path.sep}`) && /\bat retainedParts \(/.test(new Error().stack ?? "") && ++reads === 10) {
-        if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);
-        t.mock.method(Date, "now", () => now() + stop.jump);
-      }
-      return (read as (...args: unknown[]) => unknown)(file, ...rest);
+// Working out which plugin parts Save keeps lists the staged plugin's folders, reads its files and matches each kept
+// file against the links and the skills left out, once per stage, before the checks. A cancel or the two-minute limit
+// arriving partway through any of those stops the walk at its next step. Each kind of step is counted by the call it
+// makes once per folder or file within the walk.
+const retentionPlugin = (commands: number) => tarGz([
+  { name: "SKILL.md", data: tddSkill },
+  { name: ".claude-plugin/plugin.json", data: Buffer.from(JSON.stringify({ name: "many" })) },
+  ...Array.from({ length: commands }, (_, index) => ({ name: `commands/group${index}/command${index}.md`, data: Buffer.from(`Command ${index}`) })),
+]);
+const retentionSteps: { name: string; spy: [object, string]; counts: (target: string) => boolean }[] = [
+  { name: "the folder listings", spy: [fs, "readdirSync"], counts: (target) => target.includes(`${path.sep}commands${path.sep}group`) },
+  { name: "the file reads", spy: [fs, "readFileSync"], counts: (target) => target.includes(`${path.sep}commands${path.sep}group`) },
+  { name: "the matching against links and skills left out", spy: [fs.realpathSync, "native"], counts: (target) => target.includes(`${path.sep}commands${path.sep}group`) },
+];
+for (const step of retentionSteps) {
+  for (const stop of [
+    { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
+    { name: "the two-minute limit", jump: 3 * 60 * 1000, expected: /took too long/, cancel: false },
+  ]) {
+    test(`${stop.name} arriving during ${step.name} that work out the plugin parts Save keeps stops that walk at its next step, and removes its scratch`, async (t) => {
+      const { dir, env } = workspace();
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: retentionPlugin(2000) } });
+      let id = "";
+      let units = 0;
+      const now = Date.now;
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 40;
+      t.after(() => { Error.stackTraceLimit = limit; });
+      const [owner, name] = step.spy;
+      const original = (owner as Record<string, (...args: unknown[]) => unknown>)[name];
+      t.mock.method(owner, name, function (this: unknown, target: unknown, ...rest: unknown[]) {
+        if (step.counts(String(target)) && /\bat retainedParts \(|\bat leftBehind \(/.test(new Error().stack ?? "") && ++units === 10) {
+          if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);
+          t.mock.method(Date, "now", () => now() + stop.jump);
+        }
+        return original.call(this, target, ...rest);
+      });
+      await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }), stop.expected);
+      assert.equal(units, 10);
+      assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
     });
-    await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }), stop.expected);
-    assert.equal(reads, 10);
-    assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
-  });
+  }
 }
+
+// The plugin parts Save keeps are worked out once per stage, and the checks use that result: each command file is read
+// for it once.
+test("staging works out the plugin parts Save keeps in one walk", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const commands = 50;
+  const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: retentionPlugin(commands) } });
+  const limit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 40;
+  t.after(() => { Error.stackTraceLimit = limit; });
+  let reads = 0;
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (String(file).includes(`${path.sep}commands${path.sep}group`) && /\bat retainedParts \(/.test(new Error().stack ?? "")) reads++;
+    return (read as (...args: unknown[]) => unknown)(file, ...rest);
+  });
+  const draft = await stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", undefined, { network });
+  assert.deepEqual(draft.pluginParts?.kept, ["commands"]);
+  assert.equal(reads, commands);
+});
 
 // One plugin config can hold thousands of entries, so a cancel or the limit arriving partway through any walk of
 // one config must stop the checks inside that walk. Each walk is counted by a call it makes once per entry, in the
