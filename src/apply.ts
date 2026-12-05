@@ -173,7 +173,9 @@ export function restore(home: string, options: ApplyOptions): string[] {
   if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
     throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored");
   }
-  assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path));
+  // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind a
+  // link that leads nowhere, is named by restore rather than keeping every yes and generated part in place.
+  assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
   // Every yes is withdrawn on record first, so a failure on the way can never bring a part back with a later switch;
   // Claude Code loads Packdeck's plugins where they are, so every hook and tool server leaves them next.
   saveApprovals(home, []);
@@ -216,10 +218,9 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
   settingsTransaction(home, options, (writeOptions) => {
     const moved: StateFile["files"] = {};
     for (const [key, journal] of Object.entries(state.files)) {
-      // A settings file reached now through a link that was not there when Packdeck wrote it, or that is now a link
-      // itself, is another file: restore writes nothing there and keeps the journal for when the file is back.
-      if (placeIf(journal.path, options.allowRoots) !== journal.path) {
-        notices.push(`${journal.path} is no longer where Packdeck wrote it, so Packdeck restored nothing there; put it back and run restore again`);
+      const trouble = restoreTrouble(journal.path, options.allowRoots);
+      if (trouble) {
+        notices.push(trouble);
         moved[key] = journal;
         continue;
       }
@@ -263,6 +264,16 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
   });
   // A copy named above also appears among the still active ones; each line is said once.
   return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory)])];
+}
+
+// Why restore writes nothing at the place Packdeck recorded for a settings file, or null when it can write there. A
+// file reached now through a link that was not there when Packdeck wrote it, or that is now a link itself, is another
+// file; one still in place but outside the agent homes Packdeck uses now needs its home given again. Either way the
+// journal is kept for a later restore.
+function restoreTrouble(file: string, roots: string[]): string | null {
+  if (placeIf(file, roots) === file) return null;
+  if (placeIf(file, [file]) === file) return `${file} is not in an agent home Packdeck uses now, so Packdeck restored nothing there; run restore again with ${path.dirname(file)} set as that agent's home`;
+  return `${file} is no longer where Packdeck wrote it, so Packdeck restored nothing there; put it back and run restore again`;
 }
 
 function assertGrokSettingsProtected(options: ApplyOptions, files: string[]): void {
@@ -320,7 +331,8 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
     const failures: unknown[] = [];
     const left: string[] = [];
     // A command still running may write its agent's files during the rollback, so those files stay as they are.
-    const busy = error instanceof CommandStillRunning ? error.home : null;
+    // Written places are resolved, so the command's home is compared as it resolves too.
+    const busy = error instanceof CommandStillRunning ? placeKey(error.home) : null;
     for (const write of transaction.reverse()) {
       if (busy && insideRoot(write.file, [busy])) {
         if (!left.includes(write.file)) left.push(write.file);
@@ -685,7 +697,16 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   // earlier ones are the places they were when written to, taken as they are rather than looked up again.
   const known = (now: string, before: string[] = []) => {
     const kept = new Map<string, string>([[placeKey(now), placeKey(now)]]);
-    for (const item of before) if (!kept.has(item)) kept.set(item, item);
+    for (const item of before) {
+      if (kept.has(item)) continue;
+      // A saved home now reached through a link that was not on its way then is another place: what is there is named,
+      // not read as that home's copies.
+      if (resolvedPlace(item) !== item) {
+        found.push({ id: "copies Packdeck cannot check, since a folder on the way to this agent home Packdeck wrote to is now a link or cannot be read", where: item, unverified: true });
+        continue;
+      }
+      kept.set(item, item);
+    }
     return [...kept.values()];
   };
   const codexHomes = known(homes.codex, state.agentHomes?.codex);
@@ -781,7 +802,9 @@ function releasePlugins(
     const entry = book?.entries.find((item) => item.pointer === pointer);
     if (!entry) continue;
     let restored = false;
-    editOwned(home, state, file, options, (text) => {
+    editOwned(home, state, file, options, (text, place) => {
+      // The entry undone is the one recorded for the file about to be written.
+      if (place !== book.path) return text;
       if (pointer.startsWith("json:") && entry.wrote !== undefined) {
         const parts = pointer.slice(5).split("/");
         const key = parts.pop()!;
@@ -789,13 +812,13 @@ function releasePlugins(
       }
       restored = true;
       return undoEntry(text, entry.pointer, entry.before, entry.wrote);
-    }, taken.agent === "antigravity" ? () => confirmAntigravity(options.homes.gemini, state, [id]) : undefined);
+    }, taken.agent === "antigravity" ? (place) => confirmAntigravity(path.dirname(place), state, [id]) : undefined);
     if (!restored) continue;
     book.entries = book.entries.filter((item) => item !== entry);
     if (taken.agent === "codex") {
       const table = book.entries.find((item) => item.pointer === `toml-present:[plugins."${id}"]`);
       if (table && table.before === "absent") {
-        editOwned(home, state, file, options, (text) => undoEntry(text, table.pointer, table.before));
+        editOwned(home, state, file, options, (text, place) => (place === book.path ? undoEntry(text, table.pointer, table.before) : text));
         book.entries = book.entries.filter((item) => item !== table);
       }
     }
@@ -826,62 +849,62 @@ function writeAgentSettings(
   const geminiSkills = path.join(options.homes.gemini, "skills.json");
   const routed = routeSwitches(switches, packs);
 
-  editOwned(home, state, claudeSettings, options, (text) => {
+  editOwned(home, state, claudeSettings, options, (text, place) => {
     let next = text;
-    next = rememberJsonKey(state, claudeSettings, next, ["extraKnownMarketplaces"], "packdeck", {
+    next = rememberJsonKey(state, place, next, ["extraKnownMarketplaces"], "packdeck", {
       source: { source: "directory", path: marketplace },
     });
     for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers, singleSkillSwitch)) {
-      next = rememberJsonKey(state, claudeSettings, next, ["enabledPlugins"], id, enabled);
+      next = rememberJsonKey(state, place, next, ["enabledPlugins"], id, enabled);
     }
-    for (const name of routed.claude.off) next = rememberJsonKey(state, claudeSettings, next, ["skillOverrides"], name, "off");
-    for (const name of routed.claude.on) next = restoreClaudeOverride(state, claudeSettings, next, name);
+    for (const name of routed.claude.off) next = rememberJsonKey(state, place, next, ["skillOverrides"], name, "off");
+    for (const name of routed.claude.on) next = restoreClaudeOverride(state, place, next, name);
     return next;
   });
 
-  editOwned(home, state, codex, options, (text) => {
-    let next = rememberTomlTable(state, codex, text, "[marketplaces.packdeck]", {
+  editOwned(home, state, codex, options, (text, place) => {
+    let next = rememberTomlTable(state, place, text, "[marketplaces.packdeck]", {
       source_type: '"local"',
       source: JSON.stringify(path.resolve(marketplace).replaceAll("\\", "/")),
     });
     for (const [id, enabled] of desiredPlugins("codex", profiles, takeovers, singleSkillSwitch)) {
-      next = rememberTomlTable(state, codex, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
+      next = rememberTomlTable(state, place, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
     }
     for (const { skillMd, enabled } of routed.codex) {
       if (!enabled) {
-        next = rememberSkillsConfig(state, codex, next, skillMd, false);
+        next = rememberSkillsConfig(state, place, next, skillMd, false);
       } else {
-        next = restoreCodexSkillConfig(state, codex, next, skillMd);
+        next = restoreCodexSkillConfig(state, place, next, skillMd);
       }
     }
     return next;
   });
 
   const changed: string[] = [];
-  editOwned(home, state, gemini, options, (text) => {
+  editOwned(home, state, gemini, options, (text, place) => {
     let next = text.trim() === "" ? "{}\n" : text;
     for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
       const slug = id.split("@")[0];
       if (!mayChange(slug)) continue;
       changed.push(slug);
-      next = rememberJsonKey(state, gemini, next, ["plugins"], slug, { enabled });
+      next = rememberJsonKey(state, place, next, ["plugins"], slug, { enabled });
     }
     return next;
-  }, () => confirmAntigravity(options.homes.gemini, state, changed));
+  }, (place) => confirmAntigravity(path.dirname(place), state, changed));
 
   if (routed.antigravity.off.length > 0 || routed.antigravity.on.length > 0) {
-    editOwned(home, state, geminiSkills, options, (text) => {
+    editOwned(home, state, geminiSkills, options, (text, place) => {
       let next = text.trim() === "" ? "{}\n" : text;
-      if (text.trim() === "") markCreated(state, geminiSkills);
-      next = rememberJsonArray(state, geminiSkills, next, [], "exclude", routed.antigravity.off, routed.antigravity.on);
+      if (text.trim() === "") markCreated(state, place);
+      next = rememberJsonArray(state, place, next, [], "exclude", routed.antigravity.off, routed.antigravity.on);
       for (const folder of routed.antigravity.on) {
-        const book = state.files[geminiSkills];
+        const book = state.files[place];
         if (book) {
           book.entries = book.entries.filter((entry) => !(entry.pointer === `jarray:exclude/${folder}` && entry.before === "absent"));
         }
       }
       if (routed.antigravity.off.length === 0 && jsonArray(next, [], "exclude").length === 0) {
-        const book = state.files[geminiSkills];
+        const book = state.files[place];
         const excludeEntry = book?.entries.find((entry) => entry.pointer === "json:exclude");
         if (excludeEntry?.before === "absent") {
           next = setJsonKey(next, [], "exclude", undefined);
@@ -973,16 +996,18 @@ function editOwned(
   state: StateFile,
   file: string,
   options: ApplyOptions,
-  mutate: (text: string) => string,
-  confirm?: () => void,
+  mutate: (text: string, place: string) => string,
+  confirm?: (place: string) => void,
 ): void {
+  // mutate and confirm are given the place read here, so the journal it records to and the Antigravity copies it
+  // checks belong to the file written, not to the home's spelling.
   const place = settingsPlace(file, options.allowRoots);
   fs.mkdirSync(path.dirname(place), { recursive: true });
   const existed = fs.existsSync(place);
   const first = existed ? fs.readFileSync(place, "utf8") : "";
   let next: string;
   try {
-    next = mutate(first);
+    next = mutate(first, place);
   } catch (error) {
     if (error instanceof PackdeckError) throw error;
     const message = error instanceof Error ? error.message : String(error);
@@ -990,9 +1015,9 @@ function editOwned(
   }
   // Restore removes a file Packdeck created once nothing but Packdeck's entries was in it, so a file that was not
   // there before is marked created rather than backed up.
-  if (existed) backupFirst(home, state, file, first, options);
-  else markCreated(state, file);
-  commitWrite(file, place, next, options, existed ? first : null, confirm);
+  if (existed) backupFirst(home, state, place, first, options);
+  else markCreated(state, place);
+  commitWrite(file, place, next, options, existed ? first : null, confirm && (() => confirm(place)));
   saveState(home, state);
 }
 
@@ -1006,7 +1031,9 @@ const bookKey = (file: string): string => copyKey(file);
 // one of Packdeck's homes as they resolve, and the file there must not itself be a link, so the place checked is the
 // place written, whatever spelling led to it.
 function settingsPlace(file: string, roots: string[]): string {
-  const place = copyKey(file);
+  const folder = resolvedPlace(path.dirname(file));
+  if (folder === null) throw new PackdeckError(`${file} cannot be reached, since a folder on the way to it is a link that leads nowhere or cannot be read`);
+  const place = path.join(folder, path.basename(file));
   if (!insideRoot(place, roots.map(placeKey))) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`);
   let link = false;
   try {
@@ -1308,19 +1335,27 @@ function wholeCopyHash(copy: string): string | null {
 // The place target names, as the file system spells it, so two spellings of one folder, such as another letter case on
 // a volume that ignores it or a path through a link, are one key. A place not made yet is named under the nearest
 // folder that is there, resolved, so a link on the way to it is followed now rather than recorded and followed again
-// later.
-function placeKey(target: string): string {
+// later. null when something on the way is there but cannot be resolved, such as a link that leads nowhere.
+function resolvedPlace(target: string): string | null {
   const rest: string[] = [];
+  const missing = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
   for (let current = path.resolve(target); ; current = path.dirname(current)) {
     try {
       return path.join(fs.realpathSync.native(current), ...rest);
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if ((code !== "ENOENT" && code !== "ENOTDIR") || path.dirname(current) === current) return path.resolve(target);
+      if (!missing(error) || path.dirname(current) === current) return null;
+      try {
+        fs.lstatSync(current);
+        return null;
+      } catch (entryError) {
+        if (!missing(entryError)) return null;
+      }
       rest.unshift(path.basename(current));
     }
   }
 }
+
+const placeKey = (target: string): string => resolvedPlace(target) ?? path.resolve(target);
 
 // A copy is keyed by its Antigravity home's place and its own name, so the key is the same however the home is spelled
 // and whether or not the copy is there.
@@ -1355,15 +1390,19 @@ function sameFile(a: string, b: string): boolean {
 // its copy in another as it was.
 function foreignAntigravityCopy(geminiHome: string, state: StateFile, slug: string): string | null {
   if (!isPluginSlug(slug)) return null;
-  const copy = path.join(geminiHome, "plugins", slug);
+  // The copy is looked at from the home's place down, by the rule the audit reads copies by: a link on the way, even
+  // one leading to a copy Packdeck installed, leaves it unchecked.
+  const home = placeKey(geminiHome);
+  const copy = path.join(home, "plugins", slug);
   try {
     fs.lstatSync(copy);
   } catch (error) {
     // No copy, so nothing to leave alone, only when the plugins folder on the way was seen plainly.
-    if ((error as NodeJS.ErrnoException).code === "ENOENT" && missingPlainly(path.join(placeKey(geminiHome), "plugins", slug), path.join(placeKey(geminiHome), "plugins"))) return null;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && missingPlainly(copy, path.join(home, "plugins"))) return null;
     return `Antigravity's copy at ${copy} could not be checked (${errorMessage(error)}), so Packdeck left it as it is; it may still run hooks or tool servers`;
   }
-  if (ownsAntigravityCopy(state.antigravityCopies?.[copyKey(copy)], copy)) return null;
+  if (reachedThroughLink(copy, home)) return `Antigravity's copy at ${copy} could not be checked, since a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  if (ownsAntigravityCopy(state.antigravityCopies?.[copy], copy)) return null;
   return `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
 }
 
@@ -1400,6 +1439,8 @@ function registerCodex(
 ): ApplyReport["commands"] {
   const desired = desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch);
   const book = journal(state, path.join(codex, "config.toml"));
+  // Codex runs in, and its copy is read from, the home whose settings Packdeck wrote: the place its journal is for.
+  const verified = path.dirname(book.path);
   const commands: ApplyReport["commands"] = [];
   for (const profile of profiles) {
     const slug = pluginSlug(profile.name);
@@ -1407,14 +1448,14 @@ function registerCodex(
     // Codex enables a plugin on install. Off profiles use the settings switch without reinstalling.
     if (desired.get(id) !== true) continue;
     const args = ["plugin", "add", id];
-    const result = runner.run("codex", args);
+    const result = runner.run("codex", args, verified);
     commands.push({ command: ["codex", ...args].join(" "), ...result });
     // An install is Packdeck's only once Codex reports it succeeded. One whose outcome Packdeck did not see, because
     // the command failed, timed out or could not be confirmed stopped, or Packdeck itself was stopped, may have put
     // the plugin in Codex's cache, but so may an install by hand from the same marketplace, and nothing in the copy
     // tells them apart. Such a plugin is left alone, and a later switch refuses it as a copy Packdeck cannot verify.
     if (result.code === 0) {
-      const copy = codexVersions(codex, slug);
+      const copy = codexVersions(verified, slug);
       if (copy) {
         if (!book.codexInstalls?.includes(id)) book.codexInstalls = [...(book.codexInstalls ?? []), id];
         book.codexCopies = { ...book.codexCopies, [id]: copy };
@@ -1446,7 +1487,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
     throw new PackdeckError("restore needs the Codex home Packdeck installed into");
   }
   for (const id of book.codexInstalls ?? []) {
-    if (ownsCodexCopy(book, options.homes.codex, id)) {
+    if (ownsCodexCopy(book, path.dirname(book.path), id)) {
       if (!options.registerWithCli || !options.runner) {
         throw new PackdeckError("restore needs plugin commands to remove installed Codex plugins");
       }
@@ -1464,11 +1505,11 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       // left every version directory of the original copy in place gives the install back.
       const original = book.codexCopies![id];
       retireCodexInstall(home, state, book, id);
-      const result = options.runner.run("codex", ["plugin", "remove", id]);
+      const result = options.runner.run("codex", ["plugin", "remove", id], path.dirname(book.path));
       const after = fs.existsSync(book.path) ? fs.readFileSync(book.path, "utf8") : null;
       if (after !== current) options[writes]?.push({ file: book.path, before: current, after });
       if (result.code !== 0) {
-        if (codexVersions(options.homes.codex, id.split("@")[0]) === original) {
+        if (codexVersions(path.dirname(book.path), id.split("@")[0]) === original) {
           book.codexInstalls = [...(book.codexInstalls ?? []), id];
           book.codexCopies = { ...book.codexCopies, [id]: original };
           saveState(home, state);
