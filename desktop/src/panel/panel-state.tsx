@@ -47,7 +47,7 @@ function usePanelState() {
   // form can be followed at once by one inside it, and a new list replaces the description queue before a read that
   // is already answering picks its next skill. set is never called while React renders or runs effects.
   const set = React.useCallback((patch: Patch) => flushSync(() => setState((s) => ({ ...s, ...(typeof patch === "function" ? patch(s) : patch) }))), [])
-  // keep stores what a screen already shows without drawing again, so a layout effect may call it.
+  // keep changes state without flushSync, which React refuses inside a layout effect; the change is drawn before paint.
   const keep = React.useCallback((patch: Partial<State>) => setState((s) => ({ ...s, ...patch })), [])
   const busy = React.useRef(false)
 
@@ -177,11 +177,13 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
   return <PanelContext.Provider value={panel}>{children}</PanelContext.Provider>
 }
 // A list that shows its first row because the chosen one is hidden or gone makes that row the choice, as the
-// hand-built panel did, so clearing a search or filter later does not jump back to the hidden one.
+// hand-built panel did, so clearing a search or filter later does not jump back to the hidden one. While a request
+// runs the list may still be the snapshot from before it, without the pack or profile that request just added and
+// chose, so the choice is settled only once the request and its new snapshot are in.
 export function useKeepShown(field: "pack" | "selected", shown: string | undefined) {
   const { state, keep } = usePanel()
-  const chosen = state[field]
-  React.useLayoutEffect(() => { if (shown !== undefined && chosen !== shown) keep({ [field]: shown }) }, [field, shown, chosen, keep])
+  const chosen = state[field], busy = state.busy
+  React.useLayoutEffect(() => { if (!busy && shown !== undefined && chosen !== shown) keep({ [field]: shown }) }, [field, shown, chosen, busy, keep])
 }
 
 // The description a Library row shows for a skill, once its read has answered.
