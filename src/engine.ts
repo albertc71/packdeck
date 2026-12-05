@@ -1486,6 +1486,7 @@ function describePart(part: ExecPart, approvals: Approval[], active: { id: strin
     command: part.command,
     ...(part.launch ? { launch: part.launch } : {}),
     ...(part.program ? { program: part.program } : {}),
+    ...(part.runWith ? { runWith: part.runWith } : {}),
     ...(part.refused ? {} : { writes: shownEntries(part) }),
     ...(part.host !== null ? { host: part.host } : {}),
     files: [...part.support.keys()],
@@ -1509,16 +1510,17 @@ function findPart(home: string, id: string): ExecPart {
   throw new PackdeckError(`no hook or tool server ${id}`);
 }
 
-// The saved yeses always cover every copy an agent can run. A yes given is saved before any plugin holding it is
-// written, and taken back again, with the plugins rewritten without it, when writing fails. A yes taken back leaves
-// every generated plugin first, a profile that is off included, and is forgotten only then; refreshing the agents'
-// own copies comes after, and when that fails the copies still holding the part are named rather than the taking back
-// undone.
+// A yes given is saved before any plugin holding it is written, so it is on record whenever an agent can run the part.
+// When writing fails part way, an installer may already have left a copy holding the part, so the plugins and the
+// agents' copies are first put back without it, and the yes is withdrawn only when no copy still holds the part;
+// otherwise it stays recorded and the copies holding it are named. A yes taken back is withdrawn on record first, so a
+// failure on the way can never bring the part back with a later switch, and the copies still holding it are named.
 function reapply(options: EngineOptions, packId: string, approvals: Approval[]): ApplyReport | { effects: string[] } {
   const previous = loadApprovals(options.home);
   const holds = loadProfiles(options.home).some((profile) => profile.on && profile.members.some((member) => member.packId === packId && member.skillName === undefined));
   const grants = approvals.some((approval) => !previous.some((item) => item.id === approval.id && item.hash === approval.hash));
   const inventory: Inventory = new Map();
+  const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
   if (grants) {
     saveApprovals(options.home, approvals);
     try {
@@ -1526,25 +1528,29 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
       const effects = writeProfilePlugins(options.home, approvals, inventory);
       return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
     } catch (error) {
-      saveApprovals(options.home, previous);
+      const problems: string[] = [];
       try {
-        writeProfilePlugins(options.home, previous);
-      } catch (rewriteError) {
-        throw new AggregateError([error, rewriteError], `The yes was taken back, but the plugins could not be written without it: ${error instanceof Error ? error.message : String(error)}; ${rewriteError instanceof Error ? rewriteError.message : String(rewriteError)}`);
+        if (holds) apply(options.home, options, { approvals: previous });
+        else writeProfilePlugins(options.home, previous);
+      } catch (reconcileError) {
+        problems.push(`the plugins could not all be put back without it: ${message(reconcileError)}`);
       }
-      const left = stillActive(options.home, options.homes, previous);
-      if (left.length > 0 && error instanceof Error) error.message += `; ${left.join("; ")}`;
+      // Only the copies that hold a part because of this yes keep it; a copy that was already stale says nothing here.
+      const before = new Set(stillActive(options.home, options.homes, approvals));
+      const held = stillActive(options.home, options.homes, previous).filter((line) => !before.has(line));
+      if (held.length === 0) saveApprovals(options.home, previous);
+      else problems.push(`the yes stays recorded while these copies hold it: ${held.join("; ")}`);
+      if (problems.length > 0 && error instanceof Error) error.message += `; ${problems.join("; ")}`;
       throw error;
     }
   }
-  const effects = writeProfilePlugins(options.home, approvals, inventory);
   saveApprovals(options.home, approvals);
-  if (holds) {
-    try {
-      return apply(options.home, options, { approvals });
-    } catch (error) {
-      return { effects: [...effects, `Packdeck took the yes back, but could not refresh the agents' copies: ${error instanceof Error ? error.message : String(error)}`, ...stillActive(options.home, options.homes, approvals)] };
-    }
+  let effects: string[] = [];
+  try {
+    effects = writeProfilePlugins(options.home, approvals, inventory);
+    if (holds) return apply(options.home, options, { approvals });
+  } catch (error) {
+    return { effects: [...effects, `Packdeck took the yes back, but could not refresh the agents' copies: ${message(error)}`, ...stillActive(options.home, options.homes, approvals)] };
   }
   return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
 }
