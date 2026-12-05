@@ -513,7 +513,7 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   const roots = JSON.stringify({
     name: "roots",
     description: "Keeps roots.",
-    files: [{ path: "roots/SKILL.md", text: "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](/PlainRoot.md) and [site](https://example.com/public), then run /review.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </usr>, </b> and <svg:path d=\"M0\"></svg:path>.\n" }],
+    files: [{ path: "roots/SKILL.md", text: "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](/PlainRoot.md) and [site](https://example.com/public), then run /review.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </ Wide Standalone>.\nKeep \"/ Quoted Lead.md\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\n" }],
   });
   // A link into a nested skill's folder is reported naming that skill by kind, never by its folder.
   const nested = JSON.stringify({
@@ -619,7 +619,7 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     // A backslash before the line break does not carry the title past the new block either.
     const crossedEscapeBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](/CrossedEscape.md \"Secret\\\n- plans\")", agents: ["claude"], kind: "skill" }));
     const crossedHtmlBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](/CrossedHtml.md \"Secret\n<!-- plans\")", agents: ["claude"], kind: "skill" }));
-    const plainLinkDraft = await request("packdeck.draft.build", { text: "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(2026(draft)).md \"Notes\"), [wrapped](/PlainWrapped.md\n\"Wrapped notes\"\n), [titled](/PlainTitled.md\n\"/Title Path.md\"\n) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md\nKeep \"/usr Private/SystemQuoted.md\" apart from /usr/bin/env.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </usr>, </b> and <svg:path d=\"M0\"></svg:path>.\nKeep [escaped](/EscapedWrap.md \"Wrapped\\\nnotes\").", agents: ["claude"], kind: "skill" });
+    const plainLinkDraft = await request("packdeck.draft.build", { text: "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(2026(draft)).md \"Notes\"), [wrapped](/PlainWrapped.md\n\"Wrapped notes\"\n), [titled](/PlainTitled.md\n\"/Title Path.md\"\n) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md\nKeep \"/usr Private/SystemQuoted.md\" apart from /usr/bin/env.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </ Wide Standalone>.\nKeep \"/ Quoted Lead.md\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\nKeep [escaped](/EscapedWrap.md \"Wrapped\\\nnotes\").\nKeep [bang](/BangTitle.md \"Wrapped\n<! wow\").", agents: ["claude"], kind: "skill" });
     const plainLinkBuild = (await request("packdeck.draft.request", { id: plainLinkDraft.id })).prompt.text as string;
     const rootsDraft = await request("packdeck.draft.build", { text: "Keep roots", agents: ["claude"], kind: "skill" });
     await request("packdeck.draft.validate", { id: rootsDraft.id, reply: roots });
@@ -767,11 +767,11 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     assert.match(text, /names a local path without quotes whose end cannot be told apart/);
     assert.doesNotMatch(text, /Unfinished|CrossedBlock|CrossedEscape|CrossedHtml|Secret/);
   }
-  assert.match(result.plainLinkBuild, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\), \[nested\]\(<local path> "Notes"\), \[wrapped\]\(<local path>\n"Wrapped notes"\n\), \[titled\]\(<local path>\n"<local path>"\n\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>\nKeep "<local path>" apart from \/usr\/bin\/env\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep <\/usr>, <\/b> and <svg:path d="M0"><\/svg:path>\.\nKeep \[escaped\]\(<local path> "Wrapped\\\nnotes"\)\./);
-  assert.doesNotMatch(result.plainLinkBuild, /PlainRoot|PlainDrive|PlainRef|PlainNested|PlainWrapped|PlainTitled|Title Path|SystemQuoted|Private|Standalone|EscapedWrap|2026|draft\)/);
-  assert.equal(result.rootsFile, "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](<local path>) and [site](https://example.com/public), then run /review.\nKeep <<local path>>.\nKeep <<local path>>.\nKeep </usr>, </b> and <svg:path d=\"M0\"></svg:path>.\n");
+  assert.match(result.plainLinkBuild, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\), \[nested\]\(<local path> "Notes"\), \[wrapped\]\(<local path>\n"Wrapped notes"\n\), \[titled\]\(<local path>\n"<local path>"\n\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>\nKeep "<local path>" apart from \/usr\/bin\/env\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep "<local path>"\.\nKeep <\/usr>, <\/b> and <svg:g><svg:path d="M0"><\/svg:path><\/svg:g> beside \/usr\/bin\/env\.\nKeep \[escaped\]\(<local path> "Wrapped\\\nnotes"\)\.\nKeep \[bang\]\(<local path> "Wrapped\n<! wow"\)\./);
+  assert.doesNotMatch(result.plainLinkBuild, /PlainRoot|PlainDrive|PlainRef|PlainNested|PlainWrapped|PlainTitled|Title Path|SystemQuoted|Private|Standalone|EscapedWrap|Quoted Lead|BangTitle|2026|draft\)/);
+  assert.equal(result.rootsFile, "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](<local path>) and [site](https://example.com/public), then run /review.\nKeep <<local path>>.\nKeep <<local path>>.\nKeep <<local path>>.\nKeep \"<local path>\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\n");
   assert.match(result.rootsFindings, /Line \d+ refers to <local path>, which is outside the skill and is not saved with it\./);
-  assert.doesNotMatch(result.rootsFindings, /PlainRoot|Standalone/);
+  assert.doesNotMatch(result.rootsFindings, /PlainRoot|Standalone|Quoted Lead/);
   assert.match(result.angledBuild, /Keep notes like \[notes\]\(<<local path>>\), \[budget\]\(<<local path>>\) and \[plan\]\( <<local path>>\),\n> \[quoted\]\(\n> <<local path>>\), \[escaped\]\(<<local path>>\) and \[root\]\(<<local path>>\),\n> \[drive\]\(<<local path>>\) and \[site\]\(<https:\/\/example\.com\/Public Page>\), in <b>bold<\/b>\./);
   assert.doesNotMatch(result.angledBuild, /acme|angle ledger|Angle Budget|Padded Budget|Quoted Budget|Escaped Budget|Escaped Root|Drive Root/);
   assert.equal(result.firstColonBuild.includes(`the request ${ambiguous}`), true, result.firstColonBuild);
