@@ -119,7 +119,7 @@ export function apply(
   const commands =
     options.registerWithCli && options.runner
       ? [
-          ...registerCodex(home, codexPlace, state, options.runner, profiles, singleSkillSwitch, notices, options.allowRoots),
+          ...registerCodex(home, codexPlace, state, options.runner, profiles, singleSkillSwitch, notices, options.allowRoots, marketplace),
           ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch, {
             mayChange,
             // One Packdeck has just installed is recorded as its own, and saved at once, whatever the commands after do.
@@ -240,7 +240,9 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
         if (retry) moved[key] = { ...retry, entries: [] };
         continue;
       }
-      const kept = sameFile(journal.path, path.join(options.homes.codex, "config.toml")) ? keptCodexTables(path.dirname(journal.path), journal, deferred) : [];
+      // A journal holding Codex installs is Codex's by its own verified record, whatever the Codex home leads to now.
+      const codexJournal = journal.codexInstalls !== undefined || sameFile(journal.path, path.join(options.homes.codex, "config.toml"));
+      const kept = codexJournal ? keptCodexTables(path.dirname(journal.path), journal, deferred) : [];
       const read = fs.readFileSync(journal.path, "utf8");
       let next = read;
       const undone: string[] = [];
@@ -881,10 +883,7 @@ function writeAgentSettings(
   });
 
   const codexPlace = editOwned(home, state, codex, options, (text, place) => {
-    let next = rememberTomlTable(state, place, text, "[marketplaces.packdeck]", {
-      source_type: '"local"',
-      source: JSON.stringify(path.resolve(marketplace).replaceAll("\\", "/")),
-    });
+    let next = rememberTomlTable(state, place, text, CODEX_MARKETPLACE, codexMarketplace(marketplace));
     for (const [id, enabled] of desiredPlugins("codex", profiles, takeovers, singleSkillSwitch)) {
       next = rememberTomlTable(state, place, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
     }
@@ -1494,6 +1493,26 @@ function foreignCodexCopy(book: FileJournal | undefined, codex: string, id: stri
   return !(book?.codexInstalls?.includes(id) && recorded && copy === recorded);
 }
 
+const CODEX_MARKETPLACE = "[marketplaces.packdeck]";
+const codexMarketplace = (marketplace: string) => ({
+  source_type: '"local"',
+  source: JSON.stringify(path.resolve(marketplace).replaceAll("\\", "/")),
+});
+
+// Codex installs a plugin from the marketplace its settings name, so add is sent only while Packdeck's marketplace table
+// is exactly as the switch wrote it: one table, only its two assignments, no tables under it. Other settings may change.
+function marketplaceAsWritten(text: string, marketplace: string): boolean {
+  const headers = [...tomlTableHeaders(text)];
+  if (headers.filter((header) => header === CODEX_MARKETPLACE).length !== 1) return false;
+  if (headers.some((header) => header.startsWith("[marketplaces.packdeck.") || header.startsWith("[[marketplaces.packdeck"))) return false;
+  let rest = text;
+  for (const [key, value] of Object.entries(codexMarketplace(marketplace))) {
+    if (assignmentValue(rest, CODEX_MARKETPLACE, key) !== value) return false;
+    rest = removeAssignment(rest, CODEX_MARKETPLACE, key);
+  }
+  return tableIsEmpty(rest, CODEX_MARKETPLACE);
+}
+
 // place is where this switch wrote Codex's settings: Codex runs there, and its copies there are checked and recorded,
 // however the Codex home is spelled or leads by now.
 function registerCodex(
@@ -1505,6 +1524,7 @@ function registerCodex(
   singleSkillSwitch: boolean,
   notices: string[],
   roots: string[],
+  marketplace: string,
 ): ApplyReport["commands"] {
   const desired = desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch);
   const book = state.files[place] ?? (state.files[place] = { path: place, backup: null, created: false, entries: [] });
@@ -1524,6 +1544,10 @@ function registerCodex(
     // pointed at a home whose settings route was replaced meanwhile, even by one holding the same bytes.
     if (placeIf(place, roots) !== place) {
       notices.push(`Codex: did not install ${id}, since Codex's settings file is no longer at ${place} as Packdeck wrote it`);
+      continue;
+    }
+    if (!marketplaceAsWritten(readIf(place), marketplace)) {
+      notices.push(`Codex: did not install ${id}, since Packdeck's marketplace settings in ${place} changed after Packdeck wrote them`);
       continue;
     }
     const args = ["plugin", "add", id];
