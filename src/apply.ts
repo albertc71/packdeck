@@ -84,7 +84,7 @@ export function apply(
   // An Antigravity copy Packdeck did not install is left as it is: neither installed over nor switched on or off.
   const foreignNotices: string[] = [];
   const foreign = new Set(profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => {
-    const refusal = options.registerWithCli && options.runner ? foreignAntigravityCopy(options.homes, state, slug) : null;
+    const refusal = foreignAntigravityCopy(options.homes, state, slug);
     if (refusal) foreignNotices.push(refusal);
     return refusal !== null;
   }));
@@ -174,6 +174,9 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
   writeProfilePlugins(home, [], inventory);
   const notices: string[] = [];
   const nothing: Payload = { declarations: [], files: new Map(), unreadable: [] };
+  // Antigravity's own setting for a copy Packdeck did not install is left as it is, like the copy.
+  const gemini = path.join(options.homes.gemini, "config.json");
+  const foreign = loadProfiles(home).map((profile) => pluginSlug(profile.name)).filter((slug) => foreignAntigravityCopy(options.homes, state, slug) !== null);
   const holding = (copy: string) => unexpectedPayload(readPayload(folderSource(copy)), nothing, true);
   for (const profile of loadProfiles(home)) {
     const slug = pluginSlug(profile.name);
@@ -200,6 +203,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
       let next = fs.readFileSync(journal.path, "utf8");
       for (const entry of [...journal.entries].reverse()) {
         if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) continue;
+        if (journal.path === gemini && foreign.some((slug) => entry.pointer === `json:plugins/${slug}`)) continue;
         next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
       }
       if (journal.backup && fs.existsSync(journal.backup)) {
@@ -415,9 +419,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     };
     const group = (written: { entry: Record<string, unknown>; matcher?: string }) => ({ ...(written.matcher !== undefined ? { matcher: written.matcher } : {}), hooks: [written.entry] });
     // Parts come with a whole pack only: a profile that picks single skills from a pack picks only those skills.
-    const whole = profile.members
-      .filter((member) => member.skillName === undefined)
-      .map((member) => packs.find((pack) => pack.id === member.packId)!)
+    const whole = [...new Set(profile.members.filter((member) => member.skillName === undefined).map((member) => member.packId))]
+      .map((packId) => packs.find((pack) => pack.id === packId)!)
       .map((pack) => ({ pack, roots: packParts(packFilesRoot(home, pack.id), pack, inventory) }));
     for (const { pack, roots } of whole) {
       for (const parts of roots) {
@@ -560,15 +563,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (antigravityHooks.size > 0) write("hooks.json", JSON.stringify(Object.fromEntries(antigravityHooks), null, 2) + "\n");
     if (antigravityServers.size > 0) write("mcp_config.json", JSON.stringify({ mcpServers: Object.fromEntries(antigravityServers) }, null, 2) + "\n");
     if (written.length > 0) write(PARTS_RECORD, JSON.stringify({ parts: written }, null, 2) + "\n");
-    if (dry) return notices;
     const manifest = { name, version: "0.0.0", description: describe(profile, packs), skills: "./skills/" };
     const text = JSON.stringify(manifest, null, 2) + "\n";
     write(".claude-plugin/plugin.json", text);
     write("plugin.json", text);
     // Codex keeps its own copy of a plugin and replaces it only for a new version, so the version follows the content.
     const codexSkills = taken.commandSkill.size > 0 ? ["./skills/", "./command-skills/"] : "./skills/";
-    const codexManifest = { ...manifest, version: `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: codexSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
+    // A dry render compares routes, not versions, so it needs no content hash.
+    const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: codexSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
     write(".codex-plugin/plugin.json", JSON.stringify(codexManifest, null, 2) + "\n");
+    if (dry) return notices;
     removeTree(directory, true);
     fs.renameSync(staging, directory);
   } catch (error) {
@@ -598,7 +602,9 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const found: { id: string; where: string; unverified?: true }[] = [];
   const children = (folder: string) => {
     try {
-      return fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => path.join(folder, entry.name));
+      const entries = fs.readdirSync(folder, { withFileTypes: true });
+      for (const entry of entries) if (!entry.isDirectory() && !entry.isFile()) found.push({ id: "a copy Packdeck does not follow, since it is a link", where: path.join(folder, entry.name), unverified: true });
+      return entries.filter((entry) => entry.isDirectory()).map((entry) => path.join(folder, entry.name));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push({ id: "copies Packdeck cannot list", where: folder, unverified: true });
       return [];
