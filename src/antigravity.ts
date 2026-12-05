@@ -8,14 +8,19 @@
 // first tool call, and Antigravity never reads untrusted files: reviews and fixes of imported drafts are
 // refused before the program starts, as Infinitary keeps Antigravity off untrusted readers.
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PackdeckError } from "./store.ts";
+import { renameRetrying } from "./accounts.ts";
 
 export interface AgyProgram {
   command: string;
   args: string[];
+  // The environment the program starts from, before Packdeck removes the paid-billing keys; the process's own
+  // when absent.
+  env?: NodeJS.ProcessEnv;
 }
 
 // What a Send carries: the built-in prompt its request was rendered from and the kind of draft it serves.
@@ -45,24 +50,36 @@ const AUTH_REQUIRED = -32000;
 const OPEN_WAIT_MS = 2 * 60 * 1000;
 const CHECK_WAIT_MS = 20_000;
 const CANCEL_GRACE_MS = 2_000;
+// The longest line the sign-in check reads. A Send reads lines up to six times its reply limit, since JSON
+// can spell one character in six, and SEND_LINES such lines in all; past either the program is stopped, so a
+// runaway answer cannot fill memory.
+const CHECK_LINE_CHARS = 1024 * 1024;
+const SEND_LINES = 16;
 // Keys that could move the program off the person's plan onto paid API billing.
 const PAID_KEYS = ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"];
 
-// The folders an install puts agy in, then the search path. Windows installs it under %LOCALAPPDATA%\agy\bin.
+// The folders an install puts agy in, then the search path. Windows installs it under %LOCALAPPDATA%\agy\bin;
+// Windows names its variables without regard to case (Path, LocalAppData) and lets a search path entry be quoted.
 export function findAgy(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): AgyProgram | null {
-  const name = platform === "win32" ? "agy.exe" : "agy";
-  const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
-  const known = platform === "win32"
-    ? [path.join(env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "agy", "bin")]
+  const windows = platform === "win32";
+  const read = (name: string): string | undefined => {
+    if (!windows) return env[name];
+    const key = Object.keys(env).find((candidate) => candidate.toUpperCase() === name && env[candidate] !== undefined);
+    return key === undefined ? undefined : env[key];
+  };
+  const name = windows ? "agy.exe" : "agy";
+  const home = read("HOME") ?? read("USERPROFILE") ?? os.homedir();
+  const known = windows
+    ? [path.join(read("LOCALAPPDATA") || path.join(home, "AppData", "Local"), "agy", "bin")]
     : [path.join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
-  const searchPath = (platform === "win32" ? env.Path ?? env.PATH : env.PATH) ?? "";
-  for (const dir of [...known, ...searchPath.split(path.delimiter)]) {
+  const searchPath = (read("PATH") ?? "").split(windows ? ";" : ":").map((entry) => (windows ? entry.trim().replace(/^"(.*)"$/, "$1") : entry));
+  for (const dir of [...known, ...searchPath]) {
     if (!dir || !path.isAbsolute(dir)) continue;
     const candidate = path.join(dir, name);
     try {
       if (fs.statSync(candidate).isFile()) {
-        if (platform !== "win32") fs.accessSync(candidate, fs.constants.X_OK);
-        return { command: candidate, args: [] };
+        if (!windows) fs.accessSync(candidate, fs.constants.X_OK);
+        return { command: candidate, args: [], env };
       }
     } catch {
       continue;
@@ -102,13 +119,23 @@ class AcpError extends Error {
 
 type RequestHandler = (method: string, params: unknown) => unknown;
 
+interface Limits {
+  // The longest line and the most characters in all read from the program; past either, overflow is called
+  // with the words to stop on, the program is stopped and nothing more is read.
+  lineChars: number;
+  totalChars: number;
+  overflow: (words: string) => void;
+}
+
 // One program and its JSON-RPC lines. The program's own words, on stderr or in an error message, are never
 // shown: like a provider's, they could repeat something private; an error is told by its code.
-function connect(program: AgyProgram, args: string[], cwd: string, env: NodeJS.ProcessEnv, onRequest: RequestHandler, onNotification: (method: string, params: unknown) => void) {
-  const child = spawn(program.command, [...program.args, ...args], { cwd, env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+function connect(program: AgyProgram, args: string[], cwd: string, onRequest: RequestHandler, onNotification: (method: string, params: unknown) => void, limits: Limits) {
+  const child = spawn(program.command, [...program.args, ...args], { cwd, env: programEnv(program.env ?? process.env), stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
   const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   let nextId = 1;
   let buffer = "";
+  let total = 0;
+  let overflowed = false;
   let exited = false;
   const exit = new Promise<void>((resolve) => {
     const done = () => {
@@ -124,12 +151,22 @@ function connect(program: AgyProgram, args: string[], cwd: string, env: NodeJS.P
   const write = (message: Record<string, unknown>) => {
     if (!exited) child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
   };
+  const overflow = () => {
+    overflowed = true;
+    buffer = "";
+    limits.overflow(`Antigravity sent a message over ${limits.lineChars} characters, or over ${limits.totalChars} in all; Packdeck stopped it`);
+    child.kill();
+  };
   child.stdin.on("error", () => undefined);
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
+    if (overflowed) return;
+    total += chunk.length;
+    if (total > limits.totalChars) return overflow();
     buffer += chunk;
     let newline: number;
     while ((newline = buffer.indexOf("\n")) >= 0) {
+      if (newline > limits.lineChars) return overflow();
       const line = buffer.slice(0, newline).trim();
       buffer = buffer.slice(newline + 1);
       if (!line) continue;
@@ -159,6 +196,7 @@ function connect(program: AgyProgram, args: string[], cwd: string, env: NodeJS.P
       if (isRecord(message.error)) waiting.reject(new AcpError(typeof message.error.code === "number" ? message.error.code : 0));
       else waiting.resolve(message.result);
     }
+    if (buffer.length > limits.lineChars) overflow();
   });
   return {
     request(method: string, params: unknown): Promise<unknown> {
@@ -182,24 +220,25 @@ function connect(program: AgyProgram, args: string[], cwd: string, env: NodeJS.P
       clearTimeout(soft);
       clearTimeout(hard);
     },
-    get alive() {
-      return !exited;
-    },
   };
 }
 
 type Connection = ReturnType<typeof connect>;
 
+function stopped(signal: AbortSignal, words: string): PackdeckError {
+  return signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError(words);
+}
+
 // Races a step against the Send's stop; the program keeps running until the caller closes it.
 function bounded<T>(step: Promise<T>, stop: AbortSignal, waitMs?: number, slow?: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const stopped = () => reject(stop.reason instanceof PackdeckError ? stop.reason : new PackdeckError("Send cancelled"));
-    if (stop.aborted) return stopped();
+    const onStop = () => reject(stopped(stop, "Send cancelled"));
+    if (stop.aborted) return onStop();
     const timer = waitMs === undefined ? undefined : setTimeout(() => reject(new PackdeckError(slow ?? "Antigravity did not answer in time")), waitMs);
-    stop.addEventListener("abort", stopped, { once: true });
+    stop.addEventListener("abort", onStop, { once: true });
     step.then(resolve, reject).finally(() => {
       clearTimeout(timer);
-      stop.removeEventListener("abort", stopped);
+      stop.removeEventListener("abort", onStop);
     });
   });
 }
@@ -213,27 +252,67 @@ const INITIALIZE = {
 
 const SIGNED_OUT = "Antigravity is not signed in; run packdeck account connect antigravity";
 
-function startupFailure(error: unknown): unknown {
+type Stage = "start" | "reply" | "check";
+const REFUSED: Record<Stage, (code: number) => string> = {
+  start: (code) => `Antigravity refused to start the Send (error ${code})`,
+  reply: (code) => `Antigravity stopped the Send with error ${code}`,
+  check: (code) => `Antigravity refused the sign-in check (error ${code})`,
+};
+
+function startupFailure(error: unknown, stage: Stage): unknown {
   if (error instanceof AcpError && error.code === AUTH_REQUIRED) return new PackdeckError(SIGNED_OUT);
-  if (error instanceof AcpError) return new PackdeckError(`Antigravity refused to start the Send (error ${error.code})`);
+  if (error instanceof AcpError) return new PackdeckError(REFUSED[stage](error.code));
   return error;
 }
 
+// Only the numbers of the version are ever shown, never the program's other words.
 function checkVersion(init: unknown): void {
   const info = isRecord(init) && isRecord(init.agentInfo) ? init.agentInfo : {};
-  const version = typeof info.version === "string" ? info.version : "";
-  if (!/^\d+\.\d+(\.\d+)?/.test(version)) throw new PackdeckError(`Antigravity did not name its version; Send needs agy ${AGY_OLDEST} or later`);
-  if (!versionAtLeast(version, AGY_OLDEST)) throw new PackdeckError(`Antigravity ${version} is too old for Send; update agy to ${AGY_OLDEST} or later`);
+  const named = /^(\d{1,6}\.\d{1,6}(?:\.\d{1,6})?)(?:[-+][0-9A-Za-z.-]{1,64})?$/.exec(typeof info.version === "string" ? info.version : "");
+  if (!named) throw new PackdeckError(`Antigravity did not name its version; Send needs agy ${AGY_OLDEST} or later`);
+  if (!versionAtLeast(named[1], AGY_OLDEST)) throw new PackdeckError(`Antigravity ${named[1]} is too old for Send; update agy to ${AGY_OLDEST} or later`);
 }
 
-// The model the opened session runs on, by the program's model choice or its model option.
-function currentModel(opened: unknown): { current: string | null; offered: string[] } {
-  if (!isRecord(opened)) return { current: null, offered: [] };
-  const models = isRecord(opened.models) ? opened.models : {};
-  const option = Array.isArray(opened.configOptions) ? opened.configOptions.find((item) => isRecord(item) && item.id === "model") as Record<string, unknown> | undefined : undefined;
-  const offered = Array.isArray(option?.options) ? option.options.flatMap((item) => (isRecord(item) && typeof item.value === "string" ? [item.value] : [])) : [];
-  const current = typeof option?.currentValue === "string" ? option.currentValue : typeof models.currentModelId === "string" ? models.currentModelId : null;
-  return { current, offered };
+interface ModelChoice {
+  current: string | null;
+  offered: string[];
+  // How this session switches its model: its model option, or the older model choice.
+  select: ((sessionId: string, model: string) => [method: string, params: unknown]) | null;
+}
+
+// The session's model, from its model option (found by id or by category, its values flat or in groups) or,
+// from a program that has none, its model choice. An answer that names neither leaves current null.
+function modelChoice(source: unknown): ModelChoice {
+  const none: ModelChoice = { current: null, offered: [], select: null };
+  if (!isRecord(source)) return none;
+  const options = Array.isArray(source.configOptions) ? source.configOptions.filter(isRecord) : [];
+  const option = options.find((item) => item.id === "model") ?? options.find((item) => item.category === "model");
+  if (option && typeof option.id === "string") {
+    const configId = option.id;
+    const values = (items: unknown): string[] => (Array.isArray(items) ? items.flatMap((item) => (!isRecord(item) ? [] : typeof item.value === "string" ? [item.value] : values(item.options))) : []);
+    return {
+      current: typeof option.currentValue === "string" ? option.currentValue : null,
+      offered: values(option.options),
+      select: (sessionId, model) => ["session/set_config_option", { sessionId, configId, value: model }],
+    };
+  }
+  if (isRecord(source.models)) {
+    const models = source.models;
+    const available = Array.isArray(models.availableModels) ? models.availableModels.filter(isRecord) : [];
+    return {
+      current: typeof models.currentModelId === "string" ? models.currentModelId : null,
+      offered: available.flatMap((item) => (typeof item.modelId === "string" ? [item.modelId] : [])),
+      select: (sessionId, model) => ["session/set_model", { sessionId, modelId: model }],
+    };
+  }
+  return none;
+}
+
+// The model a session update says now answers, or null for an update about something else.
+function modelUpdate(update: Record<string, unknown>): string | null {
+  if (update.sessionUpdate === "config_option_update") return modelChoice(update).current;
+  if (update.sessionUpdate === "current_model_update") return typeof update.currentModelId === "string" ? update.currentModelId : typeof update.modelId === "string" ? update.modelId : null;
+  return null;
 }
 
 function usageOf(result: unknown): Record<string, number> | null {
@@ -246,13 +325,37 @@ function usageOf(result: unknown): Record<string, number> | null {
   return Object.keys(picked).length > 0 ? picked : null;
 }
 
-// The custom agent's file, rewritten before each Send: its body is the Send prompt, the agent's whole system
-// prompt, and it leaves out the program's own tools, the person's rules, skills and hooks, and tool servers.
+// The custom agent's file: its body is the Send prompt, the agent's whole system prompt, and it leaves out the
+// program's own tools, the person's rules, skills and hooks, and tool servers. Another Send's program may be
+// reading it at this moment, and one that finds it half written falls back to its default agent with its own
+// tools; so a file that already says this is left alone, and a changed one is written beside it and renamed
+// over it, which a reader sees whole or not at all.
 function writeAgent(folder: string, system: string): void {
-  const dir = path.join(folder, "config", "agents", ANTIGRAVITY_AGENT);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let dir = folder;
+  for (const part of ["config", "agents", ANTIGRAVITY_AGENT]) {
+    dir = path.join(dir, part);
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    if (!fs.lstatSync(dir).isDirectory()) throw new PackdeckError(`${dir} is not a plain folder; remove it`);
+  }
+  const file = path.join(dir, "agent.md");
   const agent = `---\nname: ${ANTIGRAVITY_AGENT}\ndescription: Answers one Packdeck request with one JSON object.\nexcludeDefaultComponents: true\ninheritCustomizations: false\ninheritMcp: false\n---\n${system}\n`;
-  fs.writeFileSync(path.join(dir, "agent.md"), agent, { mode: 0o600 });
+  try {
+    if (fs.lstatSync(file).isFile() && fs.readFileSync(file, "utf8") === agent) return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const temporary = path.join(dir, `.agent-${process.pid}-${randomUUID()}.tmp`);
+  fs.writeFileSync(temporary, agent, { mode: 0o600, flag: "wx" });
+  try {
+    renameRetrying(temporary, file);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
 }
 
 export interface AntigravitySpec {
@@ -267,7 +370,6 @@ export interface AntigravitySpec {
   maxOutputBytes: number;
   signal: AbortSignal;
   beforeCall?: () => void;
-  env?: NodeJS.ProcessEnv;
 }
 
 export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: string; text: string; usage: Record<string, number> | null }> {
@@ -275,69 +377,94 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
     const what = spec.purpose ? `a ${spec.purpose.prompt} request of a ${spec.purpose.draft} draft` : "a request without a named prompt";
     throw new PackdeckError(`Antigravity takes only build, fix and mix requests of AI-built drafts, never reviews or imported files; ${what} is refused. Copy the request into your own AI app instead`);
   }
+  if (spec.signal.aborted) throw stopped(spec.signal, "Send cancelled");
   const folder = spec.folder();
   writeAgent(folder, spec.system);
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-agy-"));
   const stop = new AbortController();
   const fail = (words: string) => stop.abort(new PackdeckError(words));
   const forward = () => stop.abort(spec.signal.reason);
-  spec.signal.addEventListener("abort", forward, { once: true });
-  if (spec.signal.aborted) forward();
+  let scratch: string | undefined;
+  let acp: Connection | undefined;
   let sessionId = "";
+  let model: string | null = null;
+  let switched: string | null = null;
+  let wanted = false;
+  let prompting = false;
   let text = "";
   let bytes = 0;
   const toolWords = "Antigravity tried to use a tool; Packdeck refused it and stopped the Send, so nothing was applied";
-  const acp: Connection = connect(
-    spec.program,
-    ["acp", "--gemini-dir", folder, "--agent", ANTIGRAVITY_AGENT, "--include-default-customizations=false", "--disable-telemetry"],
-    scratch,
-    programEnv(spec.env ?? process.env),
-    (method, params) => {
-      // Every question is refused, with the program's own reject option when it offers one; any question at
-      // all means the program meant to run something, so the Send stops.
-      if (method === "session/request_permission") {
+  const lineChars = spec.maxOutputBytes * 6 + 64 * 1024;
+  try {
+    spec.signal.addEventListener("abort", forward, { once: true });
+    if (spec.signal.aborted) forward();
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-agy-"));
+    acp = connect(
+      spec.program,
+      ["acp", "--gemini-dir", folder, "--agent", ANTIGRAVITY_AGENT, "--include-default-customizations=false", "--disable-telemetry"],
+      scratch,
+      (method, params) => {
+        // Every question is refused, with the program's reject-once option when it offers one, otherwise as
+        // cancelled, which leaves no lasting rule in the program's settings; any question at all means the
+        // program meant to run something, so the Send stops.
         fail(toolWords);
+        if (method !== "session/request_permission") throw new Error("refused");
         const options = isRecord(params) && Array.isArray(params.options) ? params.options.filter(isRecord) : [];
-        const reject = options.find((option) => option.kind === "reject_once") ?? options.find((option) => option.kind === "reject_always");
+        const reject = options.find((option) => option.kind === "reject_once");
         return typeof reject?.optionId === "string" ? { outcome: { outcome: "selected", optionId: reject.optionId } } : { outcome: { outcome: "cancelled" } };
-      }
-      fail(toolWords);
-      throw new Error("refused");
-    },
-    (method, params) => {
-      if (method !== "session/update" || !isRecord(params) || !isRecord(params.update)) return;
-      if (!sessionId || params.sessionId !== sessionId) return;
-      const update = params.update;
-      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-        fail(toolWords);
-        return;
-      }
-      if (update.sessionUpdate === "agent_message_chunk" && isRecord(update.content) && update.content.type === "text" && typeof update.content.text === "string") {
-        bytes += Buffer.byteLength(update.content.text, "utf8");
-        if (bytes > spec.maxOutputBytes) {
-          fail(`the reply is over ${spec.maxOutputBytes} bytes`);
+      },
+      (method, params) => {
+        if (method !== "session/update" || !isRecord(params) || !isRecord(params.update)) return;
+        if (!sessionId || params.sessionId !== sessionId) return;
+        const update = params.update;
+        if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+          fail(toolWords);
           return;
         }
-        text += update.content.text;
-      }
-    },
-  );
-  let prompting = false;
-  try {
+        const named = modelUpdate(update);
+        if (named !== null) {
+          model = named;
+          switched = named;
+          // An update can come after the switch's answer: one naming another model stops the Send there.
+          if (spec.model && wanted && named !== spec.model) fail(`Antigravity did not switch to the model ${spec.model}`);
+          return;
+        }
+        if (!prompting) return;
+        if (update.sessionUpdate === "agent_message_chunk" && isRecord(update.content) && update.content.type === "text" && typeof update.content.text === "string") {
+          bytes += Buffer.byteLength(update.content.text, "utf8");
+          if (bytes > spec.maxOutputBytes) {
+            fail(`the reply is over ${spec.maxOutputBytes} bytes`);
+            return;
+          }
+          text += update.content.text;
+        }
+      },
+      { lineChars, totalChars: lineChars * SEND_LINES, overflow: fail },
+    );
+    const connection = acp;
+    let stage: Stage = "start";
     try {
-      checkVersion(await bounded(acp.request("initialize", INITIALIZE), stop.signal, OPEN_WAIT_MS));
-      const opened = await bounded(acp.request("session/new", { cwd: scratch, mcpServers: [] }), stop.signal, OPEN_WAIT_MS);
+      checkVersion(await bounded(connection.request("initialize", INITIALIZE), stop.signal, OPEN_WAIT_MS));
+      const opened = await bounded(connection.request("session/new", { cwd: scratch, mcpServers: [] }), stop.signal, OPEN_WAIT_MS);
       sessionId = isRecord(opened) && typeof opened.sessionId === "string" ? opened.sessionId : "";
       if (!sessionId) throw new PackdeckError("Antigravity opened no session");
-      let { current: model, offered } = currentModel(opened);
+      const choice = modelChoice(opened);
+      model ??= choice.current;
       if (spec.model && spec.model !== model) {
-        if (!offered.includes(spec.model)) throw new PackdeckError(`Antigravity does not offer the model ${spec.model} on this sign-in${offered.length ? `; it offers ${offered.join(", ")}` : ""}`);
-        await bounded(acp.request("session/set_config_option", { sessionId, configId: "model", value: spec.model }), stop.signal, OPEN_WAIT_MS);
+        if (!choice.select || !choice.offered.includes(spec.model)) throw new PackdeckError(`Antigravity does not offer the model ${spec.model} on this sign-in${choice.offered.length ? `; it offers ${choice.offered.join(", ")}` : ""}`);
+        switched = null;
+        wanted = true;
+        const [method, params] = choice.select(sessionId, spec.model);
+        const answer = await bounded(connection.request(method, params), stop.signal, OPEN_WAIT_MS);
+        // The program's answer or an update names the model it now runs; one that answers with neither took the
+        // choice without saying more, so the chosen model is the one recorded.
+        const reported = modelChoice(answer).current ?? switched;
+        if (reported !== null && reported !== spec.model) throw new PackdeckError(`Antigravity did not switch to the model ${spec.model}`);
         model = spec.model;
       }
       spec.beforeCall?.();
+      stage = "reply";
       prompting = true;
-      const result = await bounded(acp.request("session/prompt", { sessionId, prompt: [{ type: "text", text: spec.request }] }), stop.signal);
+      const result = await bounded(connection.request("session/prompt", { sessionId, prompt: [{ type: "text", text: spec.request }] }), stop.signal);
       prompting = false;
       if (stop.signal.aborted) throw stop.signal.reason;
       const reason = isRecord(result) ? result.stopReason : undefined;
@@ -348,49 +475,67 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
       if (!text) throw new PackdeckError("the reply was empty");
       return { model: model ?? "antigravity default", text, usage: usageOf(result) };
     } catch (error) {
-      if (stop.signal.aborted) throw stop.signal.reason instanceof PackdeckError ? stop.signal.reason : new PackdeckError("Send cancelled");
-      throw startupFailure(error);
+      if (stop.signal.aborted) throw stopped(stop.signal, "Send cancelled");
+      throw startupFailure(error, stage);
     }
   } finally {
     spec.signal.removeEventListener("abort", forward);
-    if (prompting && sessionId) acp.notify("session/cancel", { sessionId });
-    await acp.close();
-    try {
-      fs.rmSync(scratch, { recursive: true, force: true });
-    } catch {
-      // An empty folder the stopped program's helper may still hold; the system's temporary folder keeps it.
+    if (acp) {
+      if (prompting && sessionId) acp.notify("session/cancel", { sessionId });
+      await acp.close();
+    }
+    if (scratch) {
+      try {
+        fs.rmSync(scratch, { recursive: true, force: true });
+      } catch {
+        // An empty folder the stopped program's helper may still hold; the system's temporary folder keeps it.
+      }
     }
   }
 }
 
+export interface SignInCheck {
+  waitMs?: number;
+  signal?: AbortSignal;
+}
+
 // Asks the program whether it is signed in by opening and closing a session, with no prompt, so it spends
 // nothing of the plan. Only an opened session counts as signed in.
-export async function antigravitySignedIn(program: AgyProgram, folder: string, env: NodeJS.ProcessEnv = process.env, waitMs = CHECK_WAIT_MS): Promise<boolean> {
+export async function antigravitySignedIn(program: AgyProgram, folder: string, options: SignInCheck = {}): Promise<boolean> {
+  const signal = options.signal;
+  if (signal?.aborted) throw stopped(signal, "sign-in cancelled");
   const stop = new AbortController();
-  const timer = setTimeout(() => stop.abort(new PackdeckError("Antigravity did not answer in time")), waitMs);
-  const acp = connect(program, ["acp", "--gemini-dir", folder, "--include-default-customizations=false", "--disable-telemetry"], folder, programEnv(env), () => {
-    throw new Error("refused");
-  }, () => undefined);
+  const timer = setTimeout(() => stop.abort(new PackdeckError("Antigravity did not answer in time")), options.waitMs ?? CHECK_WAIT_MS);
+  const forward = () => stop.abort(stopped(signal!, "sign-in cancelled"));
+  signal?.addEventListener("abort", forward, { once: true });
+  let acp: Connection | undefined;
   try {
+    acp = connect(program, ["acp", "--gemini-dir", folder, "--include-default-customizations=false", "--disable-telemetry"], folder, () => {
+      throw new Error("refused");
+    }, () => undefined, { lineChars: CHECK_LINE_CHARS, totalChars: CHECK_LINE_CHARS * SEND_LINES, overflow: (words) => stop.abort(new PackdeckError(words)) });
     checkVersion(await bounded(acp.request("initialize", INITIALIZE), stop.signal));
     const opened = await bounded(acp.request("session/new", { cwd: folder, mcpServers: [] }), stop.signal);
     const sessionId = isRecord(opened) && typeof opened.sessionId === "string" ? opened.sessionId : "";
     if (sessionId) await bounded(acp.request("session/close", { sessionId }), stop.signal, 2_000).catch(() => undefined);
     return sessionId !== "";
   } catch (error) {
+    if (stop.signal.aborted) throw stopped(stop.signal, "sign-in cancelled");
     if (error instanceof AcpError && error.code === AUTH_REQUIRED) return false;
-    throw startupFailure(error);
+    throw startupFailure(error, "check");
   } finally {
     clearTimeout(timer);
-    await acp.close(500);
+    signal?.removeEventListener("abort", forward);
+    await acp?.close(500);
   }
 }
 
 // The program's own sign-in through Google's page: it prints the link and reads the code the page shows from
-// the person's terminal, so its input and output are the person's. Its exit says whether it signed in.
-export function antigravityLogin(program: AgyProgram, folder: string, signal: AbortSignal, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+// the person's terminal. Its output goes to Packdeck's error stream, so a command's --json output stays one
+// JSON object. Its exit says whether it signed in.
+export function antigravityLogin(program: AgyProgram, folder: string, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new PackdeckError("sign-in cancelled"));
   return new Promise((resolve, reject) => {
-    const child = spawn(program.command, [...program.args, "acp", "--gemini-dir", folder, "--login"], { cwd: folder, env: programEnv(env), stdio: "inherit" });
+    const child = spawn(program.command, [...program.args, "acp", "--gemini-dir", folder, "--login"], { cwd: folder, env: programEnv(program.env ?? process.env), stdio: ["inherit", 2, "inherit"] });
     const stopChild = () => child.kill();
     signal.addEventListener("abort", stopChild, { once: true });
     child.once("error", () => {

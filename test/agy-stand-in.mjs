@@ -25,6 +25,8 @@ log({
 });
 
 if (argv.includes("--login")) {
+  if (scenario.loginSays) process.stdout.write(`${scenario.loginSays}
+`);
   if (signedInFile) fs.writeFileSync(signedInFile, "yes");
   process.exit(scenario.loginExit ?? 0);
 }
@@ -34,12 +36,23 @@ const signedIn = () => !signedInFile || fs.existsSync(signedInFile);
 let nextId = 1000;
 const waiting = new Map();
 let prompt = null;
+let current = null;
 const sessionId = "6d1f6f0e-0000-4000-8000-000000000001";
 const update = (value) => send({ method: "session/update", params: { sessionId, update: value } });
 
 function answerPrompt(id) {
+  if (scenario.thought) update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "t".repeat(scenario.thought) } });
   for (const text of scenario.chunks ?? []) update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
   send({ id, result: { stopReason: scenario.stopReason ?? "end_turn", ...(scenario.usage ? { usage: scenario.usage } : {}) } });
+}
+
+// The session's model as the scenario's program shapes it: a model option with flat values (the default), a
+// model option found by category with values in groups, or the older model choice.
+function modelState() {
+  const offered = scenario.offered ?? ["gemini-4-hydrogen"];
+  if (scenario.modelShape === "models") return { models: { currentModelId: current, availableModels: offered.map((modelId) => ({ modelId, name: modelId })) } };
+  if (scenario.modelShape === "grouped") return { configOptions: [{ id: "mode", category: "mode", currentValue: "agent", options: [{ value: "agent", name: "Agent" }] }, { id: "llm", category: "model", type: "select", currentValue: current, options: [{ group: "fast", name: "Fast", options: offered.slice(0, 1).map((value) => ({ value, name: value })) }, { group: "smart", name: "Smart", options: offered.slice(1).map((value) => ({ value, name: value })) }] }] };
+  return { configOptions: [{ id: "model", category: "model", type: "select", currentValue: current, options: offered.map((value) => ({ value, name: value })) }] };
 }
 
 async function onRequest(message) {
@@ -53,16 +66,39 @@ async function onRequest(message) {
       send({ id, error: { code: -32000, message: "Authentication required: token ya29.secret-words" } });
       return;
     }
+    if (scenario.hangOpen) return;
+    if (scenario.openError) {
+      send({ id, error: { code: scenario.openError, message: "no session: token ya29.secret-words" } });
+      return;
+    }
     const offered = scenario.offered ?? ["gemini-4-hydrogen"];
-    send({ id, result: { sessionId, configOptions: [{ id: "model", category: "model", type: "select", currentValue: offered[0], options: offered.map((value) => ({ value, name: value })) }] } });
+    current = offered[0];
+    send({ id, result: { sessionId, ...modelState() } });
     return;
   }
-  if (method === "session/set_config_option" || method === "session/close") {
+  if (method === "session/set_config_option") {
+    if (!scenario.ignoreSwitch) current = params.value;
+    // Words the program sends while it switches, before the prompt exists.
+    if (scenario.earlyChunk) update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: scenario.earlyChunk } });
+    send({ id, result: modelState() });
+    return;
+  }
+  if (method === "session/set_model") {
+    if (!scenario.ignoreSwitch) current = params.modelId;
+    send({ id, result: {} });
+    update({ sessionUpdate: "current_model_update", currentModelId: current });
+    return;
+  }
+  if (method === "session/close") {
     send({ id, result: {} });
     return;
   }
   if (method === "session/prompt") {
     prompt = id;
+    if (scenario.promptError) {
+      send({ id, error: { code: scenario.promptError, message: "failed: token ya29.secret-words" } });
+      return;
+    }
     if (scenario.ask === "permission") {
       const asked = nextId++;
       waiting.set(asked, (answer) => log({ permissionAnswer: answer }));
