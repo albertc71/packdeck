@@ -691,6 +691,9 @@ test("a copy may hold an agreed part only where, as often as and for the profile
   const linkedInside = copyAs("pd-work", "3.0.6");
   fs.rmSync(path.join(linkedInside, "hooks"), { recursive: true });
   fs.symlinkSync(path.join(twice, "hooks"), path.join(linkedInside, "hooks"), "junction");
+  // A copy without its Codex manifest, so Codex falls back to another file than the one Packdeck writes.
+  const unmanifested = copyAs("pd-work", "3.0.7");
+  fs.rmSync(path.join(unmanifested, ".codex-plugin", "plugin.json"));
   const home = copyAs("pd-home", "1.0.0");
   const gone = copyAs("pd-gone", "1.0.0");
   fs.rmSync(plugin, { recursive: true });
@@ -704,6 +707,7 @@ test("a copy may hold an agreed part only where, as often as and for the profile
     `tool server notes without a current yes in ${path.join(gone, ".mcp.json")}`,
     `a plugin manifest that points an agent elsewhere than Packdeck writes in ${path.join(routed, ".codex-plugin/plugin.json")}`,
     `a copy Packdeck does not follow, since it is a link in ${linkedCopy}`,
+    `a missing plugin manifest, so an agent looks elsewhere than Packdeck writes in ${path.join(unmanifested, ".codex-plugin/plugin.json")}`,
   ]) assert.ok(active.includes(line), `${line}\n${active.join("\n")}`);
   assert.ok(active.includes(`hooks or tool servers Packdeck cannot read in ${path.join(linkedInside, "hooks/hooks.json")}`), active.join("\n"));
   const lines = (engine.parts() as Part[]).flatMap((part) => (part.activeIn ?? []).map(() => part.status));
@@ -843,6 +847,46 @@ test("on Windows a first line's program and option are written before the script
   const hook = JSON.parse(fs.readFileSync(path.join(plugin, "hooks", "codex-hooks.json"), "utf8")).hooks.PreToolUse[0].hooks[0];
   assert.equal(namedText(hook.command), `${guardRun}-e "$PLUGIN_ROOT"/parts/${alias}/hooks/guard.sh`);
   assert.equal(namedText(hook.commandWindows), `& '<sh>' '-e' ($env:PLUGIN_ROOT + '/parts/${alias}' + '/hooks/guard.sh')`);
+});
+
+// Windows reads no first line, so Packdeck starts the program the line names only when it is a Windows program: a
+// Windows path names that very file, and a batch file or a file with only the first bytes of a program is refused.
+test("on Windows a first line names its program exactly and only a Windows program runs a script", { skip: process.platform !== "win32" && "only Windows writes a first line's program" }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const tools = path.join(root, "tools");
+  fs.mkdirSync(tools);
+  // An sh.exe of its own, not the one first on PATH, named by its Windows path.
+  const exact = path.join(tools, "sh.exe");
+  fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), exact);
+  const batch = path.join(tools, "run.cmd");
+  fs.writeFileSync(batch, "@echo off\r\n");
+  const fake = path.join(tools, "fake.exe");
+  fs.writeFileSync(fake, "MZ this is text, not a program\n");
+  const source = path.join(root, "toolkit");
+  fs.cpSync(toolkit, source, { recursive: true });
+  const lines = { exact, batch, fake };
+  const hooksFile = path.join(source, "hooks", "hooks.json");
+  const hooks = JSON.parse(fs.readFileSync(hooksFile, "utf8"));
+  hooks.hooks.Stop = Object.entries(lines).map(([name, program]) => {
+    fs.writeFileSync(path.join(source, "hooks", `${name}.sh`), `#!${program.replaceAll("\\", "/")} -e\necho ${name}\n`);
+    return { hooks: [{ type: "command", command: `\${CLAUDE_PLUGIN_ROOT}/hooks/${name}.sh` }] };
+  });
+  fs.writeFileSync(hooksFile, JSON.stringify(hooks));
+  const homes = defaultHomes(path.join(root, "homes"));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const pack = engine.add(source);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  const all = engine.parts() as (Part & { runWith?: string[] })[];
+  const part = (name: string) => all.find((item) => item.command === `\${CLAUDE_PLUGIN_ROOT}/hooks/${name}.sh`)!;
+  assert.notEqual(part("exact").status, "refused", part("exact").refused);
+  assert.equal(path.resolve(part("exact").runWith![0]).toLowerCase(), exact.toLowerCase());
+  assert.deepEqual(part("exact").runWith!.slice(1), ["-e"]);
+  assert.equal(part("batch").status, "refused");
+  assert.equal(part("batch").refused, `its first line starts ${batch.replaceAll("\\", "/")}, which is ${batch}, not a Windows program Packdeck can check`);
+  assert.equal(part("fake").status, "refused");
+  assert.equal(part("fake").refused, `its first line starts ${fake.replaceAll("\\", "/")}, which is ${fake}, not a Windows program Packdeck can check`);
 });
 
 // macOS and Linux decide whether a script run directly can start from its executable mode; the written copy keeps it,
@@ -1105,7 +1149,7 @@ function codexAdd(homes: ReturnType<typeof defaultHomes>, id: string): void {
 test("a yes is on record when Codex copies its part, and is withdrawn only once no copy holds it after a failure", (t) => {
   let failing = false;
   let refreshes = Infinity;
-  let garbled = false;
+  let garbled: "" | "list" | "payload" = "";
   let id = "";
   const recordedAtInstall: boolean[] = [];
   const { homes, engine, plugin, notes } = withRunner(t, (homes, agent, args) => {
@@ -1113,8 +1157,18 @@ test("a yes is on record when Codex copies its part, and is withdrawn only once 
       const saved = path.join(homes.packdeck, "approvals.json");
       recordedAtInstall.push(id !== "" && fs.existsSync(saved) && fs.readFileSync(saved, "utf8").includes(id));
       if (refreshes-- > 0) codexAdd(homes, args[2]);
-      // A copy whose list of parts cannot be read, whatever its files hold.
-      if (garbled) for (const version of fs.readdirSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work"))) fs.writeFileSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", version, ".packdeck-parts.json"), "{");
+      for (const version of garbled ? fs.readdirSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work")) : []) {
+        const copy = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", version);
+        // A copy whose list of parts cannot be read, whatever its files hold.
+        if (garbled === "list") fs.writeFileSync(path.join(copy, ".packdeck-parts.json"), "{");
+        // A copy whose server's file is a link Packdeck does not follow, so what that server runs cannot be read.
+        if (garbled === "payload") {
+          const file = path.join(copy, "parts", alias, "servers", "notes.js");
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.rmSync(file, { force: true });
+          fs.symlinkSync(path.join(toolkit, "servers"), file, "junction");
+        }
+      }
     }
     if (agent === "claude" && failing) {
       failing = false;
@@ -1151,10 +1205,23 @@ test("a yes is on record when Codex copies its part, and is withdrawn only once 
   refreshes = Infinity;
   engine.denyPart(id);
   assert.deepEqual(cached(), []);
-  garbled = true;
+  garbled = "list";
   failing = true;
   assert.throws(() => engine.allowPart(id, notes().hash), (error: Error) => {
     assert.ok(error.message.includes("the yes stays recorded while these copies hold it: unreadable list of hooks and tool servers is still in "), error.message);
+    return true;
+  });
+  assert.deepEqual(cached(), [], "the copy holds no server file");
+  assert.equal(approvals().includes(id), true);
+
+  // A part file Packdeck cannot read may be what a server runs, so the yes stays recorded and the file is named.
+  garbled = "";
+  engine.denyPart(id);
+  assert.equal(approvals().includes(id), false);
+  garbled = "payload";
+  failing = true;
+  assert.throws(() => engine.allowPart(id, notes().hash), (error: Error) => {
+    assert.ok(error.message.includes(`the yes stays recorded while these copies hold it: a part file Packdeck cannot read is still in ${path.join(cache, fs.readdirSync(cache)[0], `parts/${alias}/servers/notes.js`)}`), error.message);
     return true;
   });
   assert.deepEqual(cached(), [], "the copy holds no server file");
@@ -1259,9 +1326,38 @@ test("a yes, a deny and a switch leave an Antigravity copy Packdeck did not inst
     step();
     assert.equal(fs.readFileSync(settings, "utf8"), enabled, "Antigravity's own setting for the copy is unchanged without agent commands");
   }
-  engine.restore();
+  // The same Antigravity home spelled relative to the current folder names the same settings file.
+  const relative = { ...homes, gemini: path.relative(process.cwd(), homes.gemini) };
+  assert.ok(!path.isAbsolute(relative.gemini), relative.gemini);
+  openEngine({ home: homes.packdeck, homes: relative, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: false }).restore();
   assert.equal(fs.readFileSync(settings, "utf8"), enabled, "restore leaves Antigravity's own setting for the copy");
   assert.equal(fs.readFileSync(path.join(copy, "mine.txt"), "utf8"), "put here by hand");
+});
+
+// Packdeck's install is known by every file and folder it left, so a copy changed in place, or holding a link whose
+// target Packdeck cannot see change, is no longer the one Packdeck installed.
+test("an Antigravity copy changed in place or holding a link is left as it is", (t) => {
+  const installs: string[] = [];
+  const { homes, engine, plugin, notes } = withRunner(t, (homes, agent, args) => {
+    if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
+    installs.push(args[2]);
+    const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+    fs.rmSync(copy, { recursive: true, force: true });
+    fs.cpSync(args[2], copy, { recursive: true });
+  });
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const notice = `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  const id = notes().id;
+  const nested = path.join(copy, "skills", "review-pr", "notes.txt");
+  fs.writeFileSync(nested, "added by hand");
+  assert.ok(engine.allowPart(id, notes().hash).effects.includes(notice));
+  assert.deepEqual(installs, [plugin]);
+  fs.rmSync(nested);
+  engine.denyPart(id);
+  assert.deepEqual(installs, [plugin, plugin], "the copy as installed is Packdeck's again");
+  fs.symlinkSync(path.join(toolkit, "servers"), path.join(copy, "linked"), "junction");
+  assert.ok(engine.allowPart(id, notes().hash).effects.includes(notice));
+  assert.deepEqual(installs, [plugin, plugin]);
 });
 
 // agy changes the Antigravity home under the account's home folder whatever Packdeck looks at, so when Packdeck is
@@ -1270,8 +1366,25 @@ test("agy is not run while Packdeck looks at another Antigravity home", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
+  fs.mkdirSync(homes.gemini, { recursive: true });
+  // A stand-in agy first on PATH, so the real one is never reached either way. Elsewhere it leaves a marker if it is
+  // started; Packdeck starts only .com and .exe programs on Windows, so there it is a copy of a system program whose
+  // answer is not Packdeck's refusal.
+  const bin = path.join(root, "bin");
+  const marker = path.join(root, "agy-ran");
+  fs.mkdirSync(bin);
+  if (process.platform === "win32") fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), path.join(bin, "agy.exe"));
+  else fs.writeFileSync(path.join(bin, "agy"), `#!/bin/sh\necho ran > '${marker}'\n`, { mode: 0o755 });
+  const key = Object.keys(process.env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
+  const saved = process.env[key];
+  process.env[key] = `${bin}${path.delimiter}${saved ?? ""}`;
+  t.after(() => {
+    process.env[key] = saved;
+  });
   const result = commandRunner({ ...process.env, PACKDECK_GEMINI_HOME: homes.gemini }, homes).run("agy", ["plugin", "install", path.join(root, "plugin")]);
+  assert.equal(fs.existsSync(marker), false, "agy was not started");
   assert.equal(result.code, 1);
+  assert.equal(result.stdout, "");
   assert.equal(result.stderr, `Packdeck did not run agy plugin install ${path.join(root, "plugin")}: agy changes the Antigravity home under your home folder, while PACKDECK_GEMINI_HOME points Packdeck at ${homes.gemini}, so Packdeck could not check what it did`);
 });
 

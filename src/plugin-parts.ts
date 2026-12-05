@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { commandLine, hookWords, launchOf, LIMITS, setsStartupEnv } from "./checks.ts";
+import { commandLine, hookWords, launchOf, LIMITS, programKind, setsStartupEnv } from "./checks.ts";
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
 import { reachedThroughLink } from "./paths.ts";
 import { readBlockValue } from "./yaml-block.ts";
@@ -304,6 +304,23 @@ function programName(token: string): string {
   return path.basename(posix(token)).toLowerCase().replace(/\.(?:cmd|exe|bat|ps1|com)$/, "");
 }
 
+const WINDOWS_PROGRAM = "a Windows program (PE)";
+
+// Whether a file is a Windows program, read by its header as the pack checks read program files.
+function windowsProgram(file: string): boolean {
+  try {
+    const handle = fs.openSync(file, "r");
+    try {
+      const head = Buffer.alloc(4096);
+      return programKind(head.subarray(0, fs.readSync(handle, head, 0, head.length, 0))) === WINDOWS_PROGRAM;
+    } finally {
+      fs.closeSync(handle);
+    }
+  } catch {
+    return false;
+  }
+}
+
 // Where an already installed program is: an absolute path to a file, or a bare name found on PATH as the system would
 // start it. A relative path depends on the folder the agent starts in, so it is neither. Packdeck writes the path it
 // found, so the agent starts the program that was checked rather than whatever its own PATH finds first.
@@ -388,7 +405,10 @@ function interpreterLine(bytes: Buffer): { refused: string } | { program: string
   const name = programName(words[at]);
   if (launchOf(words.slice(at)).runner || FETCHERS.has(name) || WRAPPERS.has(name)) return { refused: `its first line starts ${words[at]}, which can run code Packdeck cannot see` };
   const windows = process.platform === "win32";
-  const found = installedAt(windows ? name : words[at]);
+  // Windows has no /bin or /usr/bin, and an agent's POSIX shell there maps such a path itself, so a POSIX path is
+  // found by its name on PATH; a Windows path names its program exactly.
+  const found = installedAt(windows && !/^[A-Za-z]:[\\/]/.test(words[at]) ? name : words[at]);
+  if (found && windows && !windowsProgram(found)) return { refused: `its first line starts ${words[at]}, which is ${found}, not a Windows program Packdeck can check` };
   return found ? { program: found, options: words.slice(at + 1), ...(at === 1 || windows ? { pinned: true as const } : {}) } : { refused: `its first line starts ${words[at]}, which is not installed on this computer` };
 }
 
@@ -417,7 +437,7 @@ function judgeLaunch(tokens: string[], context: RootContext): Judged {
     if ("refused" in first) return refuse(first.refused);
     // Windows starts a file without a first line by its type, through whichever program the agent's shell picks, so
     // only a program file of its own is started that way.
-    if (process.platform === "win32" && first.program === null && bytes.subarray(0, 2).toString("latin1") !== "MZ") return refuse(`it runs ${program.inside} directly, which Windows would start by its file type rather than a program Packdeck can check`);
+    if (process.platform === "win32" && first.program === null && programKind(bytes) !== WINDOWS_PROGRAM) return refuse(`it runs ${program.inside} directly, which Windows would start by its file type rather than a program Packdeck can check`);
     return { refused: null, named, entryPoints: [program.inside], program: null, interpreter: first.program, runWith: first.pinned ? [first.program!, ...(first.options ?? [])] : null };
   }
   const name = programName(tokens[0]);
@@ -1040,7 +1060,10 @@ export function folderSource(folder: string): PayloadSource {
       if (stats === null || stats === "unreadable") return stats;
       if (!stats.isDirectory()) return "unreadable";
       try {
-        return fs.readdirSync(path.join(folder, relative), { withFileTypes: true }).map((entry) => ({ name: entry.name, folder: entry.isDirectory() }));
+        const entries = fs.readdirSync(path.join(folder, relative), { withFileTypes: true });
+        if (entries.length > budget.files) return "unreadable";
+        budget.files -= entries.length;
+        return entries.map((entry) => ({ name: entry.name, folder: entry.isDirectory() }));
       } catch {
         return "unreadable";
       }
@@ -1156,7 +1179,8 @@ export function readPayload(source: PayloadSource): Payload {
   }
   walk("parts", (file) => {
     const bytes = source.read(file);
-    payload.files.set(file, bytes && bytes !== "unreadable" ? digestOf(bytes) : "");
+    if (bytes === "unreadable") payload.unreadable.push({ what: "a part file Packdeck cannot read", file });
+    else if (bytes !== null) payload.files.set(file, digestOf(bytes));
   });
   return payload;
 }
@@ -1169,11 +1193,17 @@ export function readPayload(source: PayloadSource): Payload {
 // copy whose list is missing or wrong is still checked.
 export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere = false): { what: string; file: string }[] {
   const found = [...copy.unreadable];
-  // A manifest can send an agent to another file than Packdeck's for the same parts, such as another agent's form, so
-  // a copy's manifests must route as Packdeck's do. The plain payload of nothing has no routes to keep to.
+  // A manifest can send an agent to another file than Packdeck's for the same parts, such as another agent's form, and
+  // one taken away lets an agent fall back to another manifest or its usual places, so a copy's manifests must be the
+  // ones Packdeck writes and route as Packdeck's do. A copy an installer moved keeps only the manifests that installer
+  // keeps, so only those it holds are compared. The plain payload of nothing has no routes to keep to.
   if (expected.routes) {
-    for (const [manifest, route] of copy.routes ?? []) {
-      if (expected.routes.get(manifest) !== route) found.push({ what: "a plugin manifest that points an agent elsewhere than Packdeck writes", file: manifest });
+    const manifests = new Set([...(textAnywhere ? [] : expected.routes.keys()), ...(copy.routes ?? new Map()).keys()]);
+    for (const manifest of manifests) {
+      const route = copy.routes?.get(manifest);
+      if (route === undefined) {
+        if (!copy.unreadable.some((item) => item.file === manifest)) found.push({ what: "a missing plugin manifest, so an agent looks elsewhere than Packdeck writes", file: manifest });
+      } else if (expected.routes.get(manifest) !== route) found.push({ what: "a plugin manifest that points an agent elsewhere than Packdeck writes", file: manifest });
     }
   }
   const place = (item: Payload["declarations"][number]) => (textAnywhere && item.inText ? item.text : `${item.file}\0${item.text}`);
@@ -1185,7 +1215,7 @@ export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere
     if (count > 0) left.set(place(item), count - 1);
     else found.push({ what: `${item.name} ${known.has(item.text) ? "beyond what Packdeck writes there" : "without a current yes"}`, file: item.file });
   }
-  for (const [file, digest] of copy.files) if (digest === "" || expected.files.get(file) !== digest) found.push({ what: "a file no part with a current yes brings", file });
+  for (const [file, digest] of copy.files) if (expected.files.get(file) !== digest) found.push({ what: "a file no part with a current yes brings", file });
   return found;
 }
 
