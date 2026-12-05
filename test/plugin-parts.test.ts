@@ -2801,3 +2801,51 @@ test("a restore that left a Codex copy it could not check removes it once the ca
   assert.deepEqual(sent, [["plugin", "remove", "pd-work@packdeck"]]);
   assert.doesNotMatch(fs.existsSync(config) ? fs.readFileSync(config, "utf8") : "", /pd-work@packdeck|marketplaces\.packdeck/);
 });
+
+// Codex's profile folder in its cache being something Packdeck cannot list, such as a file in its place, is not an
+// absent copy: a switch with agent commands on changes nothing while it stays, as for any copy it cannot verify.
+test("a file in place of Codex's profile cache folder counts as a copy Packdeck cannot verify", (t) => {
+  const sent: string[][] = [];
+  const { homes, engine } = withRunner(t, (homes, agent, args) => {
+    if (agent === "codex") sent.push(args);
+    if (agent === "codex" && args[1] === "add") codexAdd(homes, args[2]);
+  });
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work");
+  fs.rmSync(cache, { recursive: true });
+  fs.writeFileSync(cache, "not a folder");
+  sent.length = 0;
+  assert.throws(() => engine.off("Work"), /Codex plugin pd-work@packdeck is installed, but this Packdeck library cannot verify it installed that copy/);
+  assert.deepEqual(sent, []);
+});
+
+// Restore gives up a Codex install on record before sending its removal, then checks the settings once more: an edit
+// made meanwhile sends nothing, keeps the edit and keeps the install, so a later restore removes it.
+test("restore sends no Codex removal when the settings change after the install is given up, and finishes later", (t) => {
+  const sent: string[][] = [];
+  const { homes, engine } = withRunner(t, (homes, agent, args) => {
+    if (agent === "codex") sent.push(args);
+    if (agent === "codex" && args[1] === "add") codexAdd(homes, args[2]);
+    if (agent === "codex" && args[1] === "remove") fs.rmSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work"), { recursive: true, force: true });
+  });
+  const config = path.join(homes.codex, "config.toml");
+  const stateFile = path.join(homes.packdeck, "state.json");
+  const rename = fs.renameSync;
+  let armed = true;
+  // The edit lands as the state that gives up the install is saved, between restore's checks and its removal.
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (!armed || path.resolve(String(to)) !== path.resolve(stateFile)) return;
+    const files = Object.values(JSON.parse(fs.readFileSync(stateFile, "utf8")).files ?? {}) as Array<{ codexInstalls?: string[] }>;
+    if (files.some((book) => book.codexInstalls?.includes("pd-work@packdeck"))) return;
+    armed = false;
+    fs.writeFileSync(config, `# mine\n${fs.readFileSync(config, "utf8")}`);
+  });
+  sent.length = 0;
+  assert.throws(() => engine.restore(), /config\.toml changed while Packdeck was reading it; Codex's copy of pd-work@packdeck was not removed/);
+  assert.deepEqual(sent, []);
+  assert.equal(armed, false);
+  assert.match(fs.readFileSync(config, "utf8"), /# mine/);
+  engine.restore();
+  assert.deepEqual(sent, [["plugin", "remove", "pd-work@packdeck"]]);
+  assert.match(fs.readFileSync(config, "utf8"), /# mine/);
+});
