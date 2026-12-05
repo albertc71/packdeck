@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { saveApprovals, type Approval } from "../src/approvals.ts";
+import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes, missingPlainly } from "../src/paths.ts";
 import { declareIn, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS } from "../src/plugin-parts.ts";
@@ -2362,4 +2362,157 @@ test("a place below a link that leads nowhere is not counted as missing", (t) =>
   assert.equal(missingPlainly(path.join(home, "plugins", "pd-work"), path.join(home, "plugins")), false);
   const plain = path.join(root, "plain", "gemini");
   assert.equal(missingPlainly(path.join(plain, "plugins", "pd-work"), path.join(plain, "plugins")), true);
+});
+
+// A settings file still where Packdeck wrote it, in a home the library is not opened with now, is named with the home
+// restore needs, and restore through that home puts it back.
+test("restore names the agent home it needs for a settings file outside the homes it uses now", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(path.join(root, "user"));
+  const [first, second] = [path.join(root, "gemini-first"), path.join(root, "gemini-second")];
+  const original = `${JSON.stringify({ theme: "light" }, null, 2)}\n`;
+  fs.mkdirSync(first, { recursive: true });
+  fs.writeFileSync(path.join(first, "config.json"), original);
+  const open = (gemini: string) => {
+    const opened = { ...homes, gemini };
+    return openEngine({ home: homes.packdeck, homes: opened, allowRoots: [opened.packdeck, opened.claude, opened.codex, opened.gemini, opened.grok], registerWithCli: false });
+  };
+  const pack = open(first).add(toolkit);
+  open(first).createProfile("Work");
+  open(first).addToProfile("Work", pack.id);
+  open(first).on("Work");
+  const written = fs.readFileSync(path.join(first, "config.json"), "utf8");
+  const place = path.join(fs.realpathSync.native(first), "config.json");
+  const notices = open(second).restore();
+  assert.equal(fs.readFileSync(path.join(first, "config.json"), "utf8"), written);
+  assert.ok(notices.includes(`${place} is not in an agent home Packdeck uses now, so Packdeck restored nothing there; run restore again with ${fs.realpathSync.native(first)} set as that agent's home`), notices.join("\n"));
+  open(first).restore();
+  assert.equal(fs.readFileSync(path.join(first, "config.json"), "utf8"), original);
+});
+
+// Restore is how every yes is taken back: a settings file it cannot reach, behind a link that leads nowhere, is named
+// and kept for later, while the yeses and generated parts are still taken back.
+test("restore takes every yes back when a settings file sits behind a link that leads nowhere", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  assert.ok(loadApprovals(homes.packdeck).length > 0);
+  const gone = path.join(path.dirname(homes.gemini), "gemini-gone");
+  fs.renameSync(homes.gemini, gone);
+  fs.symlinkSync(gone, homes.gemini, "junction");
+  fs.renameSync(gone, `${gone}-moved`);
+  const notices = engine.restore();
+  assert.deepEqual(loadApprovals(homes.packdeck), []);
+  assert.ok(notices.some((line) => line === `${path.join(homes.gemini, "config.json")} is no longer where Packdeck wrote it, so Packdeck restored nothing there; put it back and run restore again`), notices.join("\n"));
+});
+
+// Undoing a write checks the Antigravity copy beside the settings file undone, not the copy the home's spelling leads to
+// by then, so a rollback puts back the setting of the copy Packdeck checked when it wrote it.
+test("a rollback checks the Antigravity copy beside the settings file it undoes", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const [first, second] = [path.join(root, "gemini-first"), path.join(root, "gemini-second")];
+  for (const folder of [first, second]) fs.mkdirSync(folder);
+  const link = path.join(root, "gemini-link");
+  fs.symlinkSync(first, link, "junction");
+  const linked = { ...homes, gemini: link };
+  const runner: CommandRunner = { run: (agent, args) => (agyInstall(linked, agent, args), success) };
+  const engine = openEngine({ home: homes.packdeck, homes: linked, allowRoots: [root], registerWithCli: true, runner });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const settings = path.join(first, "config.json");
+  const on = fs.readFileSync(settings, "utf8");
+  assert.deepEqual(JSON.parse(on).plugins["pd-work"], { enabled: true });
+  let other = "";
+  const hooked = openEngine({
+    home: homes.packdeck,
+    homes: linked,
+    allowRoots: [root],
+    registerWithCli: false,
+    beforeWrite: (file) => {
+      if (path.basename(file) !== "skills.json") return;
+      // The home's spelling now leads to a folder whose copy Packdeck did not install.
+      other = fs.readFileSync(settings, "utf8");
+      fs.writeFileSync(path.join(second, "config.json"), other);
+      fs.mkdirSync(path.join(second, "plugins", "pd-work"), { recursive: true });
+      fs.writeFileSync(path.join(second, "plugins", "pd-work", "mine.txt"), "put here by hand");
+      fs.unlinkSync(link);
+      fs.symlinkSync(second, link, "junction");
+      throw new Error("stopped after the Antigravity settings write");
+    },
+  });
+  assert.throws(() => hooked.off("Work"), (error: Error) => error.message === "stopped after the Antigravity settings write");
+  assert.equal(fs.readFileSync(settings, "utf8"), on);
+  assert.equal(fs.readFileSync(path.join(second, "config.json"), "utf8"), other);
+});
+
+// Codex's own install runs in the Codex home whose settings Packdeck wrote, as that home resolves, so a spelling that
+// leads elsewhere later cannot send it to another home.
+test("codex plugin add is pointed at the Codex home whose settings Packdeck wrote", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const real = path.join(root, "codex-real");
+  fs.mkdirSync(real);
+  fs.mkdirSync(path.dirname(homes.codex), { recursive: true });
+  fs.symlinkSync(real, homes.codex, "junction");
+  const sent: { args: string[]; home?: string }[] = [];
+  const runner: CommandRunner = {
+    run: (agent, args, home) => {
+      if (agent === "codex") sent.push({ args, home });
+      return success;
+    },
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  assert.deepEqual(sent.filter((item) => item.args[1] === "add"), [{ args: ["plugin", "add", "pd-work@packdeck"], home: fs.realpathSync.native(real) }]);
+});
+
+// The Antigravity guard reads a copy by the audit's rule: a plugins folder that is a link, even to a copy Packdeck
+// installed, leaves that copy unchecked and its setting as it is.
+test("a plugins folder linked to a copy Packdeck installed does not pass the Antigravity guard", (t) => {
+  const { homes } = withRunner(t, agyInstall);
+  const other = path.join(path.dirname(homes.gemini), "gemini-other");
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, "config.json"), "{}\n");
+  fs.symlinkSync(path.join(homes.gemini, "plugins"), path.join(other, "plugins"), "junction");
+  const engine = openEngine({ home: homes.packdeck, homes: { ...homes, gemini: other }, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: false });
+  const { effects } = engine.off("Work");
+  const copy = path.join(fs.realpathSync.native(other), "plugins", "pd-work");
+  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(other, "config.json"), "utf8")).plugins?.["pd-work"], undefined);
+});
+
+// An agent home Packdeck wrote to before is read as the place it was: once a folder above it is a link, what is there
+// now is named as unchecked rather than read as that home's copies.
+test("an earlier agent home with a folder above it now a link is named rather than read", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const agents = path.join(root, "agents");
+  const earlier = path.join(agents, "gemini");
+  fs.mkdirSync(earlier, { recursive: true });
+  const open = (gemini: string) => openEngine({ home: homes.packdeck, homes: { ...homes, gemini }, allowRoots: [root], registerWithCli: false });
+  const pack = open(earlier).add(toolkit);
+  open(earlier).createProfile("Work");
+  open(earlier).addToProfile("Work", pack.id);
+  open(earlier).on("Work");
+  open(earlier).restore();
+  const place = path.join(fs.realpathSync.native(agents), "gemini");
+  const elsewhere = path.join(root, "elsewhere");
+  const copy = path.join(elsewhere, "gemini", "plugins", "pd-work");
+  fs.mkdirSync(copy, { recursive: true });
+  fs.writeFileSync(path.join(copy, "mcp_config.json"), JSON.stringify({ mcpServers: { stray: { command: "node", args: ["stray.js"] } } }));
+  fs.renameSync(agents, path.join(root, "agents-moved"));
+  fs.symlinkSync(elsewhere, agents, "junction");
+  const notices = open(homes.gemini).restore();
+  assert.ok(notices.includes(`copies Packdeck cannot check, since a folder on the way to this agent home Packdeck wrote to is now a link or cannot be read is still in ${place}; remove that copy or reinstall the plugin there to take it out`), notices.join("\n"));
+  assert.ok(!notices.some((line) => line.includes("mcp_config.json")), notices.join("\n"));
 });

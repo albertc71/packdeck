@@ -1458,12 +1458,15 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   // another Antigravity home, agy would change copies Packdeck neither checks nor records; it is not run then.
   const agyElsewhere = env.PACKDECK_GEMINI_HOME !== undefined && path.resolve(env.PACKDECK_GEMINI_HOME) !== path.resolve(defaultHomes(os.homedir()).gemini);
   return {
-    run(command: string, args: string[]): Result {
+    run(command: string, args: string[], home?: string): Result {
       if (command === "agy" && agyElsewhere) {
         return { code: 1, stdout: "", stderr: `Packdeck did not run agy ${args.join(" ")}: agy changes the Antigravity home under your home folder, while PACKDECK_GEMINI_HOME points Packdeck at ${path.resolve(env.PACKDECK_GEMINI_HOME!)}, so Packdeck could not check what it did` };
       }
       const run = process.platform === "win32" ? runInJob : runInGroup;
-      return run(command, args, agentEnvs.get(command) ?? process.env, commandLimit(env), agentHomes.get(command) ?? homes.gemini, homes.packdeck);
+      // A Codex command given the home Packdeck checked is pointed at that place, so a home spelling that leads
+      // elsewhere by now cannot send it to another home, and a command left running is known by that place.
+      const agentEnv = command === "codex" && home ? { ...env, CODEX_HOME: home } : agentEnvs.get(command) ?? process.env;
+      return run(command, args, agentEnv, commandLimit(env), (command === "codex" && home) || (agentHomes.get(command) ?? homes.gemini), homes.packdeck);
     },
   };
 }
