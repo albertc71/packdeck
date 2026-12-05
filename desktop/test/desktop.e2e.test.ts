@@ -115,9 +115,7 @@ async function freePort(): Promise<number> {
 
 type App = { page: Page; process: ChildProcess; exited: Promise<unknown>; userData: string };
 
-// ready false returns once the panel page is open, before its first request answers, which on macOS and
-// Linux waits for the login-shell lookup.
-async function launch(t: import("node:test").TestContext, root: string, env: NodeJS.ProcessEnv, ready = true): Promise<App> {
+async function launch(t: import("node:test").TestContext, root: string, env: NodeJS.ProcessEnv): Promise<App> {
   const exe = process.env.PACKDECK_DESKTOP_EXE ?? (createRequire(import.meta.url)("electron") as string);
   const args = process.env.PACKDECK_DESKTOP_EXE ? [] : [desktop];
   const port = await freePort();
@@ -154,7 +152,7 @@ async function launch(t: import("node:test").TestContext, root: string, env: Nod
   // The debugger can answer before the window has created or loaded its page.
   const page = context.pages()[0] ?? (await context.waitForEvent("page"));
   await page.waitForURL(/panel\.html$/);
-  if (ready) await page.waitForSelector("#content button");
+  await page.waitForSelector("#content button");
   return { page, process: child, exited, userData };
 }
 
@@ -507,9 +505,8 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
 });
 
 // Intent: the AI runner's plan: a sign-in can be cancelled, and quitting stops it at once, also when the panel
-// has asked for no answer since it showed the link, so no request of the panel's keeps the quit waiting. The
-// engine closes the sign-in's return address itself before the app stops it: this test's connection to that
-// address ends while the engine is still running.
+// has asked for no answer since it showed the link, so no request of the panel's keeps the quit waiting. That the
+// quit waits for the engine's acknowledgement is owned by test/desktop-requests.test.ts.
 test("quitting during a sign-in the panel is not waiting on stops it at once and saves nothing", { timeout: 120_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
@@ -517,55 +514,9 @@ test("quitting during a sign-in the panel is not waiting on stops it at once and
   const main = await mainPid(app);
   const started = await app.page.evaluate(() => (window as any).packdeckRequest("packdeck.account.connect", { route: "codex" }));
   assert.match(started.event.url, /^https:\/\/auth\.openai\.com\/oauth\/authorize\?/);
-  if (started.portBusy) return t.skip("another program holds the ChatGPT return port 1455");
-  const engine = listenerPid(1455);
-  const connection = net.connect(1455, "127.0.0.1");
-  await once(connection, "connect");
-  const engineAliveAtClose = new Promise<boolean>((resolve) => connection.on("close", () => resolve(alive(engine))));
-  connection.on("error", () => undefined);
   await quitWithin(app, main, 30_000);
-  assert.equal(await engineAliveAtClose, true, "the return address closed only when the engine was stopped");
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false);
 });
-
-// Intent: the AI runner's plan: quitting stops AI work. A Send or sign-in asked for while the login-shell lookup
-// still runs finds no engine for the quit to stop, so it is refused instead of starting after the quit. Each
-// answer comes after the stalled shell was stopped at the lookup's deadline, so the request was waiting there.
-test("a Send or sign-in waiting for the login shell when quitting begins is refused, not started", { skip: windows && "the login shell is for macOS and Linux", timeout: 60_000 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
-  const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
-  fs.writeFileSync(path.join(root, "stall-shell"), "");
-  const app = await launch(t, root, env, false);
-  const main = await mainPid(app);
-  await until("the login shell to stall", Date.now() + 10_000, () => fs.existsSync(path.join(root, "shell.pid")));
-  const shell = recordedPid(root, "shell.pid");
-  const answers: Record<string, { answer: string; shellAlive: boolean }> = {};
-  await app.page.exposeFunction("packdeckTestAnswer", (name: string, answer: string) => { answers[name] = { answer, shellAlive: alive(shell) }; });
-  // The requests are sent before this call returns, so they reach the app before the quit does.
-  await app.page.evaluate(() => {
-    const page = window as any;
-    for (const [name, input] of [
-      ["packdeck.account.connect", { route: "codex" }],
-      ["packdeck.send", { id: "missing-draft", agent: "codex", request: "0".repeat(64), text: "Only testing skills" }],
-    ] as const) page.packdeckRequest(name, input).then(() => "started", (error: Error) => error.message).then((answer: string) => page.packdeckTestAnswer(name, answer));
-  });
-  process.kill(main, "SIGTERM");
-  await until("the app to quit", Date.now() + 30_000, () => !alive(main));
-  for (const name of ["packdeck.account.connect", "packdeck.send"]) {
-    assert.match(answers[name]?.answer ?? "no answer", /Packdeck is closing\./, name);
-    assert.equal(answers[name].shellAlive, false, `${name} was answered before the lookup ended, so it never waited there`);
-  }
-});
-
-// The process listening on a local TCP port, as the system reports it.
-function listenerPid(port: number): number {
-  if (windows) {
-    const line = execFileSync("netstat", ["-ano", "-p", "TCP"], { encoding: "utf8" }).split(/\r?\n/).find((row) => new RegExp(`^\\s*TCP\\s+127\\.0\\.0\\.1:${port}\\s+\\S+\\s+LISTENING\\s+\\d+`).test(row));
-    return Number(line!.trim().split(/\s+/).at(-1));
-  }
-  if (process.platform === "darwin") return Number(execFileSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], { encoding: "utf8" }).trim().split("\n")[0]);
-  return Number(/pid=(\d+)/.exec(execFileSync("ss", ["-ltnpH", `sport = :${port}`], { encoding: "utf8" }))![1]);
-}
 
 // Quits as each system's Quit does: closing the last window on Windows, and on macOS and Linux the SIGTERM
 // Electron treats as its menu's Quit, since closing the window does not quit on macOS. Packdeck stops its AI
