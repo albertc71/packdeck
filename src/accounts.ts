@@ -92,9 +92,17 @@ function windowsUserSid(): string {
   return sid;
 }
 
+// Whether `ls -lde` on macOS lists an access entry that allows something: such an entry grants access the
+// mode bits do not show, so even a mode-700 folder with one is open to whoever it names. Deny entries take
+// nothing from the owner and are allowed.
+export function macAclAllows(listing: string): boolean {
+  return listing.split("\n").slice(1).some((line) => /^\s*\d+: \S+ allow /.test(line));
+}
+
 // Owner-only means no access entry for anyone else. Windows: the access list icacls saves, in SDDL, must
 // name only this account's security ID, and a folder's list must not inherit; macOS and Linux: owned by this
-// user with no group or other bits. Nothing is changed here, so a folder someone else opened is refused as it is.
+// user with no group or other bits, and on macOS no access entry that allows anything. Nothing is changed
+// here, so a folder someone else opened is refused as it is.
 function assertPrivate(target: string, what: string): void {
   if (process.platform === "win32") {
     const sid = windowsUserSid();
@@ -116,32 +124,60 @@ function assertPrivate(target: string, what: string): void {
   const stat = fs.lstatSync(target);
   if (typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new PackdeckError(`${what} belongs to another user`);
   if ((stat.mode & 0o077) !== 0) throw new PackdeckError(`${what} can be opened by other users; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+  if (process.platform === "darwin") {
+    const run = spawnSync("/bin/ls", ["-lde", target], { encoding: "utf8" });
+    if (run.status !== 0) throw new PackdeckError(`cannot read who may open ${what}`);
+    if (macAclAllows(run.stdout)) throw new PackdeckError(`${what} can be opened by other users through an access entry; remove it or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+  }
 }
 
-const ownedFolders = new Set<string>();
+// Each file or folder, by identity, with its change time when this process last read or set its owner.
+const ownedAt = new Map<string, bigint>();
 
-// Whoever owns a Windows folder may change who can open it, so a folder someone else owns is refused even
-// while its access list names only this account. icacls cannot show an owner and PowerShell takes seconds to
-// start, so each folder is checked once per process, by its identity, and a folder this process made is its own.
-function assertOwnedFolder(folder: string, what: string): void {
+function identity(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+}
+
+// Whoever owns a Windows file or folder may change who can open it, so one someone else owns is refused even
+// while its access list names only this account. icacls cannot show an owner and PowerShell takes half a
+// second to start, so the owner is read again only after a change that can carry a new owner. NTFS moves a
+// change time alone when the owner or access list changes, and moves it together with the modify time when a
+// folder's entries change, as every lock does. So a folder whose two times agree changed only its entries;
+// an account file is never written in place, so any change to it is read again.
+function assertOwned(target: string, what: string): void {
   if (process.platform !== "win32") return;
-  const stat = fs.lstatSync(folder, { bigint: true });
-  const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
-  if (ownedFolders.has(identity)) return;
-  const run = spawnSync(system32("WindowsPowerShell\\v1.0\\powershell"), ["-NoProfile", "-NonInteractive", "-Command", "(New-Object System.Security.AccessControl.DirectorySecurity($env:PACKDECK_OWNED_FOLDER, 'Owner')).GetSecurityDescriptorSddlForm('Owner')"], {
+  const stat = fs.lstatSync(target, { bigint: true });
+  const known = ownedAt.get(identity(stat));
+  if (known === stat.ctimeNs || (known !== undefined && stat.isDirectory() && stat.ctimeNs === stat.mtimeNs)) {
+    ownedAt.set(identity(stat), stat.ctimeNs);
+    return;
+  }
+  const kind = stat.isDirectory() ? "DirectorySecurity" : "FileSecurity";
+  const run = spawnSync(system32("WindowsPowerShell\\v1.0\\powershell"), ["-NoProfile", "-NonInteractive", "-Command", `(New-Object System.Security.AccessControl.${kind}($env:PACKDECK_OWNED_PATH, 'Owner')).GetSecurityDescriptorSddlForm('Owner')`], {
     encoding: "utf8",
     windowsHide: true,
-    env: { SystemRoot: process.env.SystemRoot, PACKDECK_OWNED_FOLDER: folder },
+    env: { SystemRoot: process.env.SystemRoot, PACKDECK_OWNED_PATH: target },
   });
   const owner = run.stdout?.match(/^O:(S-1-[0-9-]+)/m)?.[1];
   if (run.status !== 0 || !owner) throw new PackdeckError(`cannot read who owns ${what}`);
   if (owner !== windowsUserSid()) throw new PackdeckError(`${what} belongs to another account; set PACKDECK_ACCOUNTS_HOME to a new folder`);
-  ownedFolders.add(identity);
+  ownedAt.set(identity(stat), stat.ctimeNs);
 }
 
-function markOwned(folder: string): void {
-  const stat = fs.lstatSync(folder, { bigint: true });
-  ownedFolders.add(`${stat.dev}:${stat.ino}:${stat.birthtimeNs}`);
+// For a file this process just made its own and moved into place, which moves its change time.
+function rememberOwned(target: string): void {
+  if (process.platform !== "win32") return;
+  const stat = fs.lstatSync(target, { bigint: true });
+  ownedAt.set(identity(stat), stat.ctimeNs);
+}
+
+// A new file or folder belongs to the default owner the process token names, which for an elevated
+// administrator is the Administrators group, so Packdeck names this account owner of what it makes.
+function takeOwnership(target: string, what: string): void {
+  if (process.platform !== "win32") return;
+  const run = spawnSync(system32("icacls"), [target, "/setowner", `*${windowsUserSid()}`, "/q"], { encoding: "utf8", windowsHide: true });
+  if (run.status !== 0) throw new PackdeckError(`cannot make this account the owner of ${what}`);
+  rememberOwned(target);
 }
 
 function pause(ms: number): void {
@@ -181,21 +217,25 @@ export function isRoute(value: string): value is RouteId {
 }
 
 // recovery lets a test stop one process between the steps of recovering a dead holder's lock and run
-// others there, to replay an order of steps exactly; cleanup runs just before a lock's leftovers are removed,
-// so a test can make that removal fail.
+// others there, to replay an order of steps exactly; cleanup runs just before each of a lock's leftovers is
+// removed, so a test can make that removal fail.
 export interface AccountHooks {
   recovery?: (step: "judged" | "claimed") => void | Promise<void>;
-  cleanup?: () => void;
+  cleanup?: (leftover: string) => void;
 }
 
 export function openAccounts(home: string, library: string, hooks?: AccountHooks) {
-  if (overlaps(home, library)) throw new PackdeckError("the Packdeck accounts folder must be outside the Packdeck library; set PACKDECK_ACCOUNTS_HOME elsewhere");
   const file = (route: RouteId) => path.join(home, `${route}.json`);
 
-  // The folder is checked where it stands before every read and write: a cached store would otherwise follow
-  // a folder above it that was replaced by a link into the library.
-  function assertPlainFolder(): void {
+  // The boundary is checked where the folder stands before every read and write, and before any folder is
+  // made: a cached store would otherwise follow a folder above it that was replaced by a link into the library.
+  function assertOutsideLibrary(): void {
     if (overlaps(home, library)) throw new PackdeckError("the Packdeck accounts folder must be outside the Packdeck library; set PACKDECK_ACCOUNTS_HOME elsewhere");
+  }
+  assertOutsideLibrary();
+
+  function assertPlainFolder(): void {
+    assertOutsideLibrary();
     if (!fs.lstatSync(home).isDirectory()) throw new PackdeckError(`the accounts folder ${home} is a link; set PACKDECK_ACCOUNTS_HOME to a plain folder`);
   }
 
@@ -203,6 +243,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
   // with inheritance off, so files created inside get the same single entry. Only a folder made here is
   // given that access; an existing one is checked as it stands and refused if open, never changed.
   function secureFolder(): void {
+    assertOutsideLibrary();
     fs.mkdirSync(path.dirname(home), { recursive: true });
     let made = true;
     try {
@@ -216,9 +257,9 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       const sid = windowsUserSid();
       const run = spawnSync(system32("icacls"), [home, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`], { encoding: "utf8", windowsHide: true });
       if (run.status !== 0) throw new PackdeckError("cannot make the accounts folder private");
-      markOwned(home);
+      takeOwnership(home, `the accounts folder ${home}`);
     }
-    assertOwnedFolder(home, `the accounts folder ${home}`);
+    assertOwned(home, `the accounts folder ${home}`);
     assertPrivate(home, `the accounts folder ${home}`);
   }
 
@@ -228,8 +269,9 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       assertPlainFolder();
       const stat = fs.lstatSync(file(route));
       if (!stat.isFile()) throw new PackdeckError(`the ${route} account file is not a plain file; disconnect and connect again`);
-      assertOwnedFolder(home, `the accounts folder ${home}`);
+      assertOwned(home, `the accounts folder ${home}`);
       assertPrivate(home, `the accounts folder ${home}`);
+      assertOwned(file(route), `the ${route} account file`);
       assertPrivate(file(route), `the ${route} account file`);
       text = fs.readFileSync(file(route), "utf8");
     } catch (error) {
@@ -247,21 +289,28 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
   }
 
   // A reader never sees half a file: the whole account goes to a new file, which then replaces the old one.
-  // An account file others may open is refused, not replaced, as the folder is.
+  // An account file others may own or open is refused, not replaced, as the folder is. The new file is
+  // checked while still empty, since a reused folder need not pass its single access entry down to it.
   function save(account: Account): void {
     secureFolder();
     const target = file(account.route);
-    if (fs.existsSync(target)) assertPrivate(target, `the ${account.route} account file`);
+    if (fs.existsSync(target)) {
+      assertOwned(target, `the ${account.route} account file`);
+      assertPrivate(target, `the ${account.route} account file`);
+    }
     const temporary = path.join(home, `.${account.route}.${randomUUID()}.tmp`);
     try {
       const fd = fs.openSync(temporary, "wx", 0o600);
       try {
+        takeOwnership(temporary, `the new ${account.route} account file`);
+        assertPrivate(temporary, `the new ${account.route} account file`);
         fs.writeFileSync(fd, JSON.stringify(account));
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
       }
       renameRetrying(temporary, target);
+      rememberOwned(target);
     } finally {
       fs.rmSync(temporary, { force: true });
     }
@@ -283,6 +332,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     const marker = path.join(home, `.${route}-recovery-${randomUUID()}`);
     const deadline = Date.now() + LOCK_WAIT_MS;
     let held = false;
+    let failed = false;
     try {
       fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid, token: randomUUID() }));
       fs.writeFileSync(marker, JSON.stringify({ pid: process.pid }));
@@ -302,19 +352,36 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
         await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
       }
       return await operation();
+    } catch (error) {
+      failed = true;
+      throw error;
     } finally {
-      // The lock is released before the leftovers go, so a failure removing them cannot keep it held.
+      // Releasing the lock must happen; its failure is reported unless the call already failed, whose own
+      // error then stands. Removing the leftovers is housekeeping that cannot fail the call.
       try {
         if (held) {
           const retired = path.join(home, `.retired-${route}-lock-${randomUUID()}`);
           renameRetrying(lock, retired);
-          fs.rmSync(retired, { recursive: true, force: true });
+          removeLeftover(retired);
         }
+      } catch (error) {
+        if (!failed) throw error;
       } finally {
-        hooks?.cleanup?.();
-        fs.rmSync(candidate, { recursive: true, force: true });
-        fs.rmSync(marker, { force: true });
+        removeLeftover(candidate);
+        removeLeftover(marker);
       }
+    }
+  }
+
+  // A leftover is a hidden name no lock reads, so one that cannot be removed now, such as a folder a virus
+  // scanner holds open, stays: failing for it would report a finished connect, refresh or disconnect as
+  // failed, or hide the error the call itself ended with.
+  function removeLeftover(target: string): void {
+    try {
+      hooks?.cleanup?.(target);
+      fs.rmSync(target, { recursive: true, force: true });
+    } catch {
+      return;
     }
   }
 
@@ -336,7 +403,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     if (readRecord(path.join(lock, "owner.json"))?.token !== owner.token) return false;
     const retired = path.join(home, `.retired-lock-${randomUUID()}`);
     renameRetrying(lock, retired);
-    fs.rmSync(retired, { recursive: true, force: true });
+    removeLeftover(retired);
     return true;
   }
 
