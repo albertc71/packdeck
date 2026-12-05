@@ -7,8 +7,8 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PackdeckError } from "./store.ts";
-import { jobLauncher, quoteWindowsArgument, windowsEnv } from "./engine.ts";
+import { PackdeckError, StopNotConfirmed } from "./store.ts";
+import { jobLauncher, launcherEnv, quoteWindowsArgument } from "./engine.ts";
 
 // The program to start, with any arguments before Packdeck's own, and the environment it would inherit.
 export interface ClaudeProgram {
@@ -110,6 +110,7 @@ export async function claudeState(program: ClaudeProgram | null | undefined, sig
   try {
     return await inScratch((cwd) => checkProgram(program, cwd, limits, off));
   } catch (error) {
+    if (error instanceof StopNotConfirmed) throw error;
     if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new PackdeckError("Send cancelled");
     if (timeout.signal.aborted) return off((timeout.signal.reason as Error).message);
     if (error instanceof StartFailure) return off(error.notFound ? NOT_FOUND : `Claude Code did not start (${error.code})`);
@@ -222,8 +223,8 @@ function cancelReason(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new PackdeckError("Send cancelled");
 }
 
-function unconfirmed(): PackdeckError {
-  return new PackdeckError("Packdeck could not confirm that Claude Code and the programs it started have stopped");
+function unconfirmed(): StopNotConfirmed {
+  return new StopNotConfirmed("Packdeck could not confirm that Claude Code and the programs it started have stopped");
 }
 
 // Gathers standard output up to its limit; over is called once when the limit is passed.
@@ -246,7 +247,7 @@ function collect(stream: NodeJS.ReadableStream, limit: number, over: () => void)
 // Windows: claude runs in a job object through the launcher Packdeck's settings commands use, so it and every
 // program it starts can be ended together, and the launcher confirms in its result file that the job is empty.
 function runInJob(program: ClaudeProgram, args: string[], options: RunOptions): Promise<Finished> {
-  const env = windowsEnv(claudeEnv(program.env));
+  const env = launcherEnv(claudeEnv(program.env));
   const file = windowsProgram(program.command[0], env);
   if (!file) return Promise.reject(new StartFailure("ENOENT", true));
   const line = [file, ...program.command.slice(1), ...args].map(quoteWindowsArgument).join(" ");
@@ -400,6 +401,15 @@ function runInGroup(program: ClaudeProgram, args: string[], options: RunOptions)
           }
           if (!send(0)) {
             groupGone = true;
+            // Output still open once the group is gone belongs to a program that left the group, which Packdeck
+            // cannot end or see; the run reports that instead of waiting on it.
+            if (!closed) {
+              setTimeout(() => {
+                if (closed) return;
+                child.stdout.destroy();
+                settle(() => reject(unconfirmed()));
+              }, STOP_CONFIRM_MS).unref();
+            }
             return finish();
           }
         } catch {

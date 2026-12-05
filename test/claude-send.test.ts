@@ -4,6 +4,7 @@
 // with auto memory off and no API key, token or cloud-provider switch; it checks the program has --tools and is
 // signed in to a Claude plan, tells the person to sign in inside Claude Code when not, and Cancel ends the child.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -11,8 +12,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
-import { installedClaude } from "../src/claude-code.ts";
+import { installedClaude, sendWithClaude } from "../src/claude-code.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.join(here, "fixtures");
@@ -108,15 +110,8 @@ test("a Claude Code Send runs claude once with tools, settings and tool servers 
   assert.deepEqual(sent.send.usage, { input_tokens: 1184, output_tokens: 21, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 });
 });
 
-test("the Claude Code route is off, with the fix named, when claude is missing, has no --tools, is signed out, is signed in with an API key or does not confirm a Claude plan sign-in, and Send refuses before running it", async (t) => {
-  const cases: Array<[string, RegExp]> = [
-    ["no-tools-flag", /this Claude Code has no --tools, which a Send with tools off needs; update Claude Code/],
-    ["signed-out", /Claude Code is not signed in; open Claude Code and sign in there with your Claude account \(\/login\)/],
-    ["api-key", /Claude Code is signed in with api_key rather than a Claude plan; Send uses only a Claude plan sign-in/],
-    // A signed-in status from a sign-in check that failed, and one that names no provider, confirm nothing.
-    ["status-failed", /Claude Code did not say whether it is signed in \(exit code 1\)/],
-    ["no-provider", /Claude Code did not name Anthropic as its provider \(none named\); Send uses only a Claude plan sign-in/],
-  ];
+// Each case's route reads off with its note, and its Send is refused with that note before claude runs a Send.
+async function assertRouteOff(t: import("node:test").TestContext, cases: Array<[string, RegExp]>) {
   for (const [mode, note] of cases) {
     const { engine, record } = scratch(t, mode);
     const route = await claudeRoute(engine);
@@ -127,12 +122,30 @@ test("the Claude Code route is off, with the fix named, when claude is missing, 
     await assert.rejects(engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills" }), new RegExp(`the Claude Code route is off: ${note.source}`));
     assert.equal(fs.existsSync(record), false, mode);
   }
+}
+
+test("the Claude Code route is off, with the fix named, when claude is missing, has no --tools, is signed out, is signed in with an API key or does not confirm a Claude plan sign-in, and Send refuses before running it", async (t) => {
+  const cases: Array<[string, RegExp]> = [
+    ["no-tools-flag", /this Claude Code has no --tools, which a Send with tools off needs; update Claude Code/],
+    ["signed-out", /Claude Code is not signed in; open Claude Code and sign in there with your Claude account \(\/login\)/],
+    ["api-key", /Claude Code is signed in with api_key rather than a Claude plan; Send uses only a Claude plan sign-in/],
+  ];
+  await assertRouteOff(t, cases);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] };
   const missing = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, claude: { command: [path.join(root, "no-such-claude")], env: process.env } });
   const missingRoute = await claudeRoute(missing);
   assert.deepEqual([missingRoute.state, missingRoute.note], ["off", "Claude Code was not found on this computer; install it, or copy the request instead"]);
+});
+
+// Intent: Send uses only the person's Claude plan sign-in. A signed-in status from a sign-in check that failed,
+// and one that names no provider, confirm nothing, so the route stays off.
+test("the Claude Code route is off when the sign-in check fails or names no provider, even if it says signed in", async (t) => {
+  await assertRouteOff(t, [
+    ["status-failed", /Claude Code did not say whether it is signed in \(exit code 1\)/],
+    ["no-provider", /Claude Code did not name Anthropic as its provider \(none named\); Send uses only a Claude plan sign-in/],
+  ]);
 });
 
 test("a Claude Code Send that claude answers as not signed in tells the person to sign in inside Claude Code and applies nothing", async (t) => {
@@ -163,6 +176,65 @@ test("cancelling a Claude Code Send, by its signal or by cancelling the draft, e
     assert.equal(alive(run.descendant), false, how);
     assert.equal(fs.existsSync(run.cwd), false, how);
     if (how === "signal") assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
+  }
+});
+
+// Intent: Cancel ends the child, and a cancelled Send never applies a reply, even one claude wrote in full.
+test("cancelling a Claude Code Send after claude wrote its whole reply ends the program and applies nothing", { timeout: 60_000 }, async (t) => {
+  const { engine, record } = scratch(t, "reply-then-hang");
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const controller = new AbortController();
+  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: controller.signal });
+  while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
+  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; descendant: number };
+  endAfter(t, run.pid);
+  endAfter(t, run.descendant);
+  controller.abort();
+  await assert.rejects(sending, /Send cancelled$/);
+  assert.equal(alive(run.pid), false);
+  assert.equal(alive(run.descendant), false);
+  assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
+});
+
+// Intent: Cancel ends the child. On Windows a Send's program starts only after PowerShell has started and built
+// its job, a second or more after the Send began; a cancel in that time means claude never starts.
+test("a Claude Code Send cancelled while Windows is still starting its program never starts claude", { skip: process.platform !== "win32", timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-test-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const record = path.join(root, "claude-run.json");
+  const program = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", standIn], env: { ...process.env, CLAUDE_STAND_IN: "signed-in", CLAUDE_STAND_IN_RECORD: record } };
+  const controller = new AbortController();
+  const sending = sendWithClaude(program, { system: "Send prompt", request: "Only testing skills", model: "sonnet", maxOutputBytes: 64 * 1024, signal: controller.signal });
+  controller.abort(new Error("cancelled for the test"));
+  await assert.rejects(sending, /^Error: cancelled for the test$/);
+  assert.equal(fs.existsSync(`${record}.launches`), false);
+});
+
+// Intent: Cancel ends the child, and when Packdeck cannot tell that it did, the person hears that rather than that
+// the Send was cancelled. Ending the launcher that holds claude's job from outside leaves no confirmation.
+test("when Packdeck cannot confirm claude stopped, a cancelled Send, a cancelled draft, a cancelled check and the quit's stop say so and apply nothing", { skip: process.platform !== "win32", timeout: 120_000 }, async (t) => {
+  const unconfirmed = /^PackdeckError: Packdeck could not confirm that Claude Code and the programs it started have stopped$/;
+  const taskkill = path.join(process.env.SystemRoot ?? "C:\Windows", "System32", "taskkill.exe");
+  for (const how of ["signal", "cancel draft", "check", "stop-ai"]) {
+    const { engine, record } = scratch(t, how === "check" ? "hang-help" : "hang");
+    const requests = createPanelRequests(engine);
+    const mix = mixDraft(engine);
+    const shown = engine.draftRequest(mix.id, "Only testing skills");
+    const controller = new AbortController();
+    const sending = how === "stop-ai"
+      ? requests["packdeck.send"]({ id: mix.id, agent: "claude", request: shown.sha256!, text: "Only testing skills" })
+      : engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: controller.signal });
+    while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
+    const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; parent: number; descendant?: number };
+    endAfter(t, run.pid);
+    if (run.descendant) endAfter(t, run.descendant);
+    execFileSync(taskkill, ["/F", "/PID", String(run.parent)], { stdio: "ignore" });
+    if (how === "cancel draft") engine.cancelDraft(mix.id);
+    else if (how === "stop-ai") await assert.rejects(requests["packdeck.stop-ai"](), unconfirmed, how);
+    else controller.abort();
+    await assert.rejects(sending, unconfirmed, how);
+    if (how !== "cancel draft") assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null, how);
   }
 });
 

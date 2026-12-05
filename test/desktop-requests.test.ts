@@ -18,19 +18,20 @@ function setup() {
   const env = new Promise<NodeJS.ProcessEnv>((resolve) => { resolveEnv = resolve; });
   const engines: Engine[] = [];
   let quits = 0;
+  const shown: string[] = [];
   const requests = createRequests({
     env,
     fork: () => { const engine = new Engine(); engines.push(engine); return engine; },
     quit: () => { quits++; },
+    stopFailed: (message) => { shown.push(`${message} (quits so far: ${quits})`); },
   });
-  return { requests, resolveEnv, engines, quits: () => quits };
+  return { requests, resolveEnv, engines, quits: () => quits, shown };
 }
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-// Review finding: a Send or sign-in asked for while the login-shell lookup was still running, then a quit,
-// must be refused rather than started in an engine nothing will stop. A routes check runs Claude Code, so it is
-// refused the same way.
+// A Send, a sign-in and a routes check each can start an AI program, here Claude Code; one asked for while the
+// login-shell lookup still runs, once a quit began, would start in an engine the quit no longer stops.
 test("a Send, sign-in or routes check waiting for the login shell when quitting begins is refused and starts no engine", async () => {
   const { requests, resolveEnv, engines, quits } = setup();
   const send = requests.request("packdeck.send", { draftId: "d1", agent: "codex", request: "a".repeat(64) });
@@ -65,7 +66,7 @@ test("a settings change waiting for the login shell when quitting begins still r
 // Review finding: a sign-in waits in the engine between the panel's requests, so quitting must ask the engine to stop
 // its AI work and wait for its acknowledgement, which comes after each Send and sign-in has cleaned up.
 test("quitting with a running engine and nothing pending asks it to stop AI work and quits only after it answers", async () => {
-  const { requests, resolveEnv, engines, quits } = setup();
+  const { requests, resolveEnv, engines, quits, shown } = setup();
   resolveEnv({});
   const started = requests.request("packdeck.account.connect", { route: "codex" });
   await tick();
@@ -81,6 +82,7 @@ test("quitting with a running engine and nothing pending asks it to stop AI work
 
   engine.answer(engine.sent[1].id, { ok: true, value: null });
   assert.equal(quits(), 1, "the quit goes ahead once the engine acknowledged the stop");
+  assert.deepEqual(shown, []);
   assert.equal(requests.beginQuit(), false, "nothing is left to wait for");
   requests.stop();
   assert.equal(engine.killed, true);
@@ -100,5 +102,22 @@ test("an engine that exits answers every waiting request and lets the quit go ah
   assert.equal(requests.beginQuit(), true);
   engines[0].emit("exit", 3);
   assert.deepEqual(await send, { ok: false, message: "The Packdeck engine stopped (exit code 3)." });
+  assert.equal(quits(), 1);
+});
+
+// Intent: Cancel ends the child, and when Packdeck cannot tell that it did, the person is told so before the app
+// quits.
+test("a quit whose stop of AI work could not be confirmed shows the engine's message before quitting", async () => {
+  const { requests, resolveEnv, engines, quits, shown } = setup();
+  resolveEnv({});
+  const sending = requests.request("packdeck.send", { draftId: "d1" });
+  await tick();
+  const engine = engines[0];
+  assert.equal(requests.beginQuit(), true);
+  const message = "Packdeck could not confirm that Claude Code and the programs it started have stopped";
+  engine.answer(engine.sent[0].id, { ok: false, message });
+  engine.answer(engine.sent[1].id, { ok: false, message });
+  assert.deepEqual(await sending, { ok: false, message, id: engine.sent[0].id });
+  assert.deepEqual(shown, [`${message} (quits so far: 0)`]);
   assert.equal(quits(), 1);
 });

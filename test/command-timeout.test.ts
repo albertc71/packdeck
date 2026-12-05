@@ -88,6 +88,19 @@ test("a codex command that exits early is not finished until the program it left
   assert.equal(fs.existsSync(settings), false, "nothing wrote Codex's settings after the command returned");
 });
 
+// The job launcher also runs Claude Code for a Send, with controls that end the job early. Settings commands must
+// keep waiting for what they left running, whatever Packdeck itself inherited, in any spelling.
+test("a Windows agent command waits for the program it left running even when Packdeck inherited the launcher's controls", { skip: !windows && "the job launcher runs only on Windows" }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-timeout-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { env, homes, settings } = slowCodex(root, "leaves", 1000);
+  const cancel = path.join(root, "cancel");
+  fs.writeFileSync(cancel, "");
+  const result = commandRunner({ ...env, PACKDECK_COMMAND_TIMEOUT_MS: "20000", PACKDECK_JOB_END_WITH_COMMAND: "1", packdeck_job_cancel: cancel }, homes).run("codex", ["plugin", "add", "pd-daily@packdeck"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(fs.readFileSync(settings, "utf8"), "late write", "the command finished only after the program it left wrote");
+});
+
 // A terminal's Ctrl+C reaches Packdeck's process group, not the agent command's own group.
 // Stopping Packdeck must still stop the command before it writes settings, as it did before commands had their own group,
 // both while the codex runs and while Packdeck waits for the program a codex that already exited left behind,

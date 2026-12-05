@@ -1,6 +1,6 @@
 import { engineFromEnv } from "./engine.ts";
 import { EFFECTS } from "./apply.ts";
-import { PackdeckError } from "./store.ts";
+import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import type { HarnessId } from "./types.ts";
 
@@ -65,7 +65,8 @@ export function createPanelRequests(engine = engineFromEnv()) {
   async function tracked<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const controller = new AbortController();
     const running = work(controller.signal);
-    sends.set(controller, running.catch(() => undefined));
+    // Kept for the quit: an error saying a program may still run, and nothing else.
+    sends.set(controller, running.then(() => undefined, (error) => (error instanceof StopNotConfirmed ? error : undefined)));
     try {
       return await running;
     } finally {
@@ -133,10 +134,13 @@ export function createPanelRequests(engine = engineFromEnv()) {
       tracked((signal) => engine.send(id, { agent, sha256: request, text, fix, review, model, signal })),
     // Asked when the app quits: a Send or sign-in stops at once and applies nothing. The answer comes only
     // after each has finished stopping, so the quit never ends one halfway through writing an account or
-    // draft; settings changes, which must not be cut off, keep the quit waiting on their own.
+    // draft; settings changes, which must not be cut off, keep the quit waiting on their own. When Packdeck
+    // could not confirm a program it started has stopped, the answer is that error instead.
     "packdeck.stop-ai": async () => {
       for (const controller of sends.keys()) controller.abort();
-      await Promise.allSettled([...sends.values(), signIns.stopAll()]);
+      const [outcomes] = await Promise.all([Promise.all([...sends.values()]), Promise.allSettled([signIns.stopAll()])]);
+      const unconfirmed = outcomes.find((outcome) => outcome !== undefined);
+      if (unconfirmed) throw unconfirmed;
       return { stopped: true };
     },
   };

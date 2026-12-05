@@ -31,6 +31,7 @@ import {
   saveProfiles,
   saveSwitches,
   scanInstalled,
+  StopNotConfirmed,
 } from "./store.ts";
 import type { AgentId, ApplyReport, HarnessId, Homes, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 import { withWriteLock } from "./transaction.ts";
@@ -259,7 +260,7 @@ export function openEngine(options: EngineOptions) {
       try {
         result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, purpose: { prompt: prompt.id, draft: kind }, beforeCall: () => { current(); } });
       } catch (error) {
-        if (!draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
+        if (!(error instanceof StopNotConfirmed) && !draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
         throw error;
       } finally {
         clearInterval(watch);
@@ -1120,6 +1121,11 @@ public static class PackdeckJob {
   // left running as soon as the command itself exits. Settings commands set neither.
   public static int Run(string line, uint limit, string name, string record, string cancel, bool endWithCommand) {
     if (string.IsNullOrEmpty(cancel)) cancel = null;
+    // A cancel can arrive while PowerShell is still starting; then the command never starts.
+    if (cancel != null && File.Exists(cancel)) {
+      Outcome = 1;
+      return 1;
+    }
     Stopwatch clock = Stopwatch.StartNew();
     IntPtr job = CreateJobObject(IntPtr.Zero, name);
     if (job == IntPtr.Zero) throw new Win32Exception();
@@ -1156,7 +1162,8 @@ public static class PackdeckJob {
       if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
       throw;
     }
-    ResumeThread(info.thread);
+    // One that arrived while the command was being created leaves it suspended; the wait below ends the job.
+    if (cancel == null || !File.Exists(cancel)) ResumeThread(info.thread);
     IntPtr accounting = Marshal.AllocHGlobal(48);
     uint code = 1;
     bool exited;
@@ -1241,9 +1248,15 @@ function isFile(file: string): boolean {
   }
 }
 
+// The environment for the job launcher: none of its own controls is inherited in any spelling, so each caller's
+// launcher waits as that caller sets it, whatever Packdeck itself was started with.
+export function launcherEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return windowsEnv(Object.fromEntries(Object.entries(env).filter(([name]) => !name.toUpperCase().startsWith("PACKDECK_JOB_"))));
+}
+
 // Windows variable names ignore case. When two names differ only in case, Node passes a child the first in
 // sorted order, so the launcher, its command and the PATH lookup below all use that one.
-export function windowsEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+function windowsEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const seen = new Set<string>();
   const kept: NodeJS.ProcessEnv = {};
   for (const key of Object.keys(env).sort()) {
@@ -1273,7 +1286,7 @@ function windowsCommandLine(command: string, args: string[], env: NodeJS.Process
 }
 
 function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string, records: string): Result {
-  const childEnv = windowsEnv(env);
+  const childEnv = launcherEnv(env);
   const line = windowsCommandLine(command, args, childEnv);
   const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const record = newCommandRecord(records);
