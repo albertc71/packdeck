@@ -94,6 +94,7 @@ export function openEngine(options: EngineOptions) {
       return { request: text, choices, response: { selection: ["selection codes"] }, ...prompt };
     },
     check(id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
+      if (review !== undefined && (review === null || typeof review !== "object" || (review.kind !== "security" && review.kind !== "compatibility"))) throw new PackdeckError("--review needs security or compatibility");
       const kind = draftKind(options.home, id);
       if (kind === "build") return checkBuild(options.home, id, review);
       return kind === "import" ? checkImport(options.home, id, review) : checkMix(options.home, options.homes.skillRoots, id, review);
@@ -116,7 +117,8 @@ export function openEngine(options: EngineOptions) {
       return kind === "import" ? confirmImport(options.home, id) : confirmMix(options.home, options.homes.skillRoots, id);
     },
     cancelDraft(id: string) {
-      const kind = draftKind(options.home, id);
+      const kind = findDraftKind(options.home, id);
+      if (kind === null) return { cancelled: true };
       if (kind === "build") return cancelBuild(options.home, id);
       return kind === "import" ? cancelImport(options.home, id) : cancelMix(options.home, id);
     },
@@ -254,15 +256,23 @@ export function openEngine(options: EngineOptions) {
 }
 
 // Imports and builds keep a folder with draft.json (an import also while it is fetching); a mix keeps one file.
-function draftKind(home: string, id: string): "import" | "build" | "mix" {
+// Null when there is no such draft, such as one cancelled, saved or expired.
+function findDraftKind(home: string, id: string): "import" | "build" | "mix" | null {
   if (!/^[0-9a-f-]{36}$/.test(id)) throw new PackdeckError("invalid draft id");
   const folder = path.join(home, "drafts", id);
   if (fs.existsSync(path.join(folder, "running"))) return "import";
   try {
     return JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8")).kind === "build" ? "build" : "import";
   } catch {
-    return fs.existsSync(path.join(folder, "draft.json")) ? "import" : "mix";
+    if (fs.existsSync(path.join(folder, "draft.json"))) return "import";
+    return fs.existsSync(path.join(home, "drafts", `${id}.json`)) ? "mix" : null;
   }
+}
+
+function draftKind(home: string, id: string): "import" | "build" | "mix" {
+  const kind = findDraftKind(home, id);
+  if (kind === null) throw new PackdeckError("no such draft");
+  return kind;
 }
 
 // Reviews share only the files Save would keep, shown whole, with Packdeck's current findings and nothing earlier.
@@ -270,10 +280,11 @@ function reviewRequest(home: string, id: string, kind: "import" | "build" | "mix
   if (kind === "mix") throw new PackdeckError("review requests are for imports and builds");
   const found = kind === "build" ? reviewFilesOfBuild(home, id) : reviewFilesOfImport(home, id);
   const checks = "preview" in found ? found.preview.checks : found.draft.checks;
+  const skills = "preview" in found ? found.preview.choices.map((choice) => choice.code) : found.draft.selection ?? found.draft.choices.map((choice) => choice.code);
   const agents: AgentId[] = "preview" in found ? found.draft.agents : ["claude", "codex", "antigravity", "grok"];
   if (found.shared.length === 0) throw new PackdeckError("no file in this draft can be shared for review");
   const reply = `Save the reply, unchanged, as a JSON file and run packdeck check ${id} --review ${review} --reply <file>.`;
-  if (review === "security") return finishRequest(home, id, "security", "security-review", { findings: findingsText(checks, found.shared.map((file) => file.path)), files: filesText(found.shared) }, found.shared, found.omitted, reply);
+  if (review === "security") return finishRequest(home, id, "security", "security-review", { findings: findingsText(checks, { files: found.shared.map((file) => file.path), skills }), files: filesText(found.shared) }, found.shared, found.omitted, reply);
   const compatibility = checks ? JSON.stringify(checks.compatibility, null, 2) : "{}";
   return finishRequest(home, id, "compatibility", "compatibility-review", { agents: agentLabels(agents), compatibility, files: filesText(found.shared) }, found.shared, found.omitted, reply);
 }

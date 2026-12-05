@@ -139,6 +139,18 @@ export function parseFilesReply(value: unknown): FilesReply {
   }));
   const both = files.find((file) => folders.has(file.path.toLowerCase()));
   if (both) fail(`${both.path} is both a file and a folder`);
+  // On Windows and macOS two spellings of one folder name the same folder, so the files would land beside each other
+  // under whichever spelling came first, unlike on Linux.
+  const spelled = new Map<string, string>();
+  for (const file of files) {
+    const parts = file.path.split("/");
+    for (let end = 1; end < parts.length; end++) {
+      const folder = parts.slice(0, end).join("/");
+      const earlier = spelled.get(folder.toLowerCase());
+      if (earlier !== undefined && earlier !== folder) fail(`${earlier} and ${folder} differ only in case`);
+      spelled.set(folder.toLowerCase(), folder);
+    }
+  }
   return { name, description, files };
 }
 
