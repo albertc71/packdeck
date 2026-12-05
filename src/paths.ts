@@ -158,6 +158,25 @@ export function reachedThroughLink(target: string, within: string): boolean {
   return false;
 }
 
+// True only when nothing is at target as seen from within: lstat finds no entry there, and the nearest folder on the
+// way that is there is reached from within without a link. A link or any other error on the way leaves it unknown,
+// since what is missing at the end of a link says nothing about the place target names. lstat only, as above.
+export function missingPlainly(target: string, within: string): boolean {
+  const base = path.resolve(within);
+  const full = path.resolve(target);
+  if (full !== base && !full.startsWith(base.endsWith(path.sep) ? base : base + path.sep)) return false;
+  for (let current = full; ; current = path.dirname(current)) {
+    try {
+      fs.lstatSync(current);
+      return current !== full && !reachedThroughLink(current, base);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+    }
+    // within itself missing: nothing below it is there either.
+    if (current === base) return true;
+  }
+}
+
 // Two spellings of one plain folder: the file system gives both the same identity, and every folder the other
 // spelling names from where it first differs is a plain folder, not a link, since lstat on the last folder alone
 // would not see a link earlier on the way. lstat only, as above.
