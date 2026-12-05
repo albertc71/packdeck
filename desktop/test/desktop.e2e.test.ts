@@ -513,7 +513,7 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   const roots = JSON.stringify({
     name: "roots",
     description: "Keeps roots.",
-    files: [{ path: "roots/SKILL.md", text: "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](/PlainRoot.md) and [site](https://example.com/public), then run /review.\n" }],
+    files: [{ path: "roots/SKILL.md", text: "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](/PlainRoot.md) and [site](https://example.com/public), then run /review.\nKeep </Standalone Private> apart from </usr>.\n" }],
   });
   // A link into a nested skill's folder is reported naming that skill by kind, never by its folder.
   const nested = JSON.stringify({
@@ -616,7 +616,9 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     const escapedUnfinishedBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](C\\:\\EscapedUnfinished.md \"Secret plans for later.", agents: ["claude"], kind: "skill" }));
     // A list item starts a new block, so the title and parenthesis on it cannot complete the link above it.
     const crossedBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](/CrossedBlock.md \"Secret\n- plans\")", agents: ["claude"], kind: "skill" }));
-    const plainLinkDraft = await request("packdeck.draft.build", { text: "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(2026(draft)).md \"Notes\"), [wrapped](/PlainWrapped.md\n\"Wrapped notes\"\n), [titled](/PlainTitled.md\n\"/Title Path.md\"\n) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md\nKeep \"/usr Private/SystemQuoted.md\" apart from /usr/bin/env.", agents: ["claude"], kind: "skill" });
+    // A backslash before the line break does not carry the title past the new block either.
+    const crossedEscapeBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](/CrossedEscape.md \"Secret\\\n- plans\")", agents: ["claude"], kind: "skill" }));
+    const plainLinkDraft = await request("packdeck.draft.build", { text: "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(2026(draft)).md \"Notes\"), [wrapped](/PlainWrapped.md\n\"Wrapped notes\"\n), [titled](/PlainTitled.md\n\"/Title Path.md\"\n) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md\nKeep \"/usr Private/SystemQuoted.md\" apart from /usr/bin/env.\nKeep </Standalone Private> apart from </usr>, and [escaped](/EscapedWrap.md \"Wrapped\\\nnotes\").", agents: ["claude"], kind: "skill" });
     const plainLinkBuild = (await request("packdeck.draft.request", { id: plainLinkDraft.id })).prompt.text as string;
     const rootsDraft = await request("packdeck.draft.build", { text: "Keep roots", agents: ["claude"], kind: "skill" });
     await request("packdeck.draft.validate", { id: rootsDraft.id, reply: roots });
@@ -676,6 +678,7 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       unfinishedBuild,
       escapedUnfinishedBuild,
       crossedBuild,
+      crossedEscapeBuild,
       plainLinkBuild,
       rootsFile,
       rootsFindings,
@@ -758,19 +761,19 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.equal(result.unclosedDriveBuild.includes(`the request ${ambiguous}`), true, result.unclosedDriveBuild);
   assert.match(result.alignedBuild, /the request looks like it holds a credential/);
   assert.match(result.commentedBuild, /the request looks like it holds a credential/);
-  for (const text of [result.unfinishedBuild, result.escapedUnfinishedBuild, result.crossedBuild]) {
+  for (const text of [result.unfinishedBuild, result.escapedUnfinishedBuild, result.crossedBuild, result.crossedEscapeBuild]) {
     assert.match(text, /names a local path without quotes whose end cannot be told apart/);
-    assert.doesNotMatch(text, /Unfinished|CrossedBlock|Secret/);
+    assert.doesNotMatch(text, /Unfinished|CrossedBlock|CrossedEscape|Secret/);
   }
-  assert.match(result.plainLinkBuild, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\), \[nested\]\(<local path> "Notes"\), \[wrapped\]\(<local path>\n"Wrapped notes"\n\), \[titled\]\(<local path>\n"<local path>"\n\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>\nKeep "<local path>" apart from \/usr\/bin\/env\./);
-  assert.doesNotMatch(result.plainLinkBuild, /PlainRoot|PlainDrive|PlainRef|PlainNested|PlainWrapped|PlainTitled|Title Path|SystemQuoted|Private|2026|draft\)/);
-  assert.equal(result.rootsFile, "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](<local path>) and [site](https://example.com/public), then run /review.\n");
+  assert.match(result.plainLinkBuild, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\), \[nested\]\(<local path> "Notes"\), \[wrapped\]\(<local path>\n"Wrapped notes"\n\), \[titled\]\(<local path>\n"<local path>"\n\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>\nKeep "<local path>" apart from \/usr\/bin\/env\.\nKeep <<local path>> apart from <\/usr>, and \[escaped\]\(<local path> "Wrapped\\\nnotes"\)\./);
+  assert.doesNotMatch(result.plainLinkBuild, /PlainRoot|PlainDrive|PlainRef|PlainNested|PlainWrapped|PlainTitled|Title Path|SystemQuoted|Private|Standalone|EscapedWrap|2026|draft\)/);
+  assert.equal(result.rootsFile, "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](<local path>) and [site](https://example.com/public), then run /review.\nKeep <<local path>> apart from </usr>.\n");
   assert.match(result.rootsFindings, /Line \d+ refers to <local path>, which is outside the skill and is not saved with it\./);
-  assert.doesNotMatch(result.rootsFindings, /PlainRoot/);
+  assert.doesNotMatch(result.rootsFindings, /PlainRoot|Standalone/);
   assert.match(result.angledBuild, /Keep notes like \[notes\]\(<<local path>>\), \[budget\]\(<<local path>>\) and \[plan\]\( <<local path>>\),\n> \[quoted\]\(\n> <<local path>>\), \[escaped\]\(<<local path>>\) and \[root\]\(<<local path>>\),\n> \[drive\]\(<<local path>>\) and \[site\]\(<https:\/\/example\.com\/Public Page>\), in <b>bold<\/b>\./);
   assert.doesNotMatch(result.angledBuild, /acme|angle ledger|Angle Budget|Padded Budget|Quoted Budget|Escaped Budget|Escaped Root|Drive Root/);
   assert.equal(result.firstColonBuild.includes(`the request ${ambiguous}`), true, result.firstColonBuild);
-  for (const text of [result.commaBuild, result.dottedBuild, result.pastedBuild, result.fencedBuild, result.nestedBuild, result.punctuatedBuild, result.afterQuoteBuild, result.colonBuild, result.paddedBuild, result.firstColonBuild, result.continuedBuild, result.quotedListBuild, result.listedQuoteBuild, result.tabbedBuild, result.unclosedBuild, result.unclosedShortBuild, result.indentedCodeBuild, result.overindentedBuild, result.unclosedDriveBuild, result.inlineBackticksBuild, result.alignedBuild, result.commentedBuild, result.unfinishedBuild, result.escapedUnfinishedBuild, result.crossedBuild]) assert.doesNotMatch(text, /morgan|Secret|Plans|plans|hunter2|team:alpha/);
+  for (const text of [result.commaBuild, result.dottedBuild, result.pastedBuild, result.fencedBuild, result.nestedBuild, result.punctuatedBuild, result.afterQuoteBuild, result.colonBuild, result.paddedBuild, result.firstColonBuild, result.continuedBuild, result.quotedListBuild, result.listedQuoteBuild, result.tabbedBuild, result.unclosedBuild, result.unclosedShortBuild, result.indentedCodeBuild, result.overindentedBuild, result.unclosedDriveBuild, result.inlineBackticksBuild, result.alignedBuild, result.commentedBuild, result.unfinishedBuild, result.escapedUnfinishedBuild, result.crossedBuild, result.crossedEscapeBuild]) assert.doesNotMatch(text, /morgan|Secret|Plans|plans|hunter2|team:alpha/);
   assert.equal(result.echoShown, "\uFEFFDrafts: <local path>.\nDrafts: <local path>.\n");
   const echoRecord = JSON.parse(fs.readFileSync(path.join(env.PACKDECK_HOME!, "drafts", result.echoId, "draft.json"), "utf8"));
   assert.deepEqual(fs.readFileSync(path.join(env.PACKDECK_HOME!, "drafts", result.echoId, echoRecord.preview.filesFolder, "echo-notes", "reference", "drafts.md")), Buffer.from(echoReference, "utf8"));

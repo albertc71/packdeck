@@ -425,6 +425,11 @@ const ANGLE_LINK = new RegExp(String.raw`${AT_ANGLE_LINK}(?:\\${ESCAPABLE}|\\(?!
 const LOCAL_START = new RegExp(String.raw`^${LOCAL_ROOT}`, "i");
 const localDestination = (destination: string) =>
   LOCAL_START.test(destination) || LOCAL_START.test(destination.replace(new RegExp(String.raw`\\(${ESCAPABLE})`, "g"), "$1"));
+const cleanAngle = (destination: string) => localDestination(destination) ? "<local path>" : destination;
+// A path in angle brackets outside a link, as in </My Private>, ends at its bracket too, so a local one is cleaned
+// whole even when it names a single folder; a closing tag such as </b> is a tag name alone and stays.
+const ANGLE_PATH = new RegExp(String.raw`(?<=<)(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])+(?=>)`, "g");
+const CLOSING_TAG = /^\/[A-Za-z][A-Za-z0-9-]*[ \t]*$/;
 // A destination written without angle brackets, as in [notes](/Plans.md) or [notes]: \Plans.md, holds no space and
 // may hold parentheses that balance, nested as deep as they go, as in [notes](/Plans(2026(draft)).md). It is read
 // whole, one folder or many, only when the link is complete after it: an inline link closes, after an optional title
@@ -437,7 +442,6 @@ const localDestination = (destination: string) =>
 // deeper quote, a heading, a fence, a list item or a rule - whose punctuation could otherwise close the link.
 const PLAIN_START = new RegExp(String.raw`${AT_LINK}(?![<\s])`, "g");
 const ESCAPED = new RegExp(String.raw`^${ESCAPABLE}$`);
-const QUOTE_MARKS = /(?:[ \t]*>)*/y;
 const ENDS = new Map<string, RegExp>();
 function linkEnd(reference: boolean, depth: number): RegExp {
   const key = `${reference}:${depth}`;
@@ -445,7 +449,8 @@ function linkEnd(reference: boolean, depth: number): RegExp {
   if (cached) return cached;
   const line = String.raw`\r?\n(?:(?:[ \t]*>){${depth}}|(?![ \t]*>))(?![ \t]*(?:\r?\n|$|>|#{1,6}(?:[ \t]|$)|\x60{3}|~{3}|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|[-=]+[ \t]*(?:\r?\n|$)|(?:[*_][ \t]*){3,}(?:\r?\n|$)))`;
   const space = String.raw`[ \t]*(?:${line}[ \t]*)?`;
-  const title = String.raw`(?:"(?:\\[^]|[^"\\\r\n]|${line})*"|'(?:\\[^]|[^'\\\r\n]|${line})*'|\((?:\\[^]|[^()\\\r\n]|${line})*\))`;
+  // A backslash escapes a mark but not a line break, which passes the block check like any other.
+  const title = String.raw`(?:"(?:\\[^\r\n]|\\(?=\r?\n)|[^"\\\r\n]|${line})*"|'(?:\\[^\r\n]|\\(?=\r?\n)|[^'\\\r\n]|${line})*'|\((?:\\[^\r\n]|\\(?=\r?\n)|[^()\\\r\n]|${line})*\))`;
   const end = new RegExp(String.raw`(?:(?=\s)${space}${title})?${reference ? String.raw`[ \t]*(?:\r?\n|$)` : String.raw`${space}\)`}`, "y");
   ENDS.set(key, end);
   return end;
@@ -460,6 +465,14 @@ function localStart(text: string, from: number): boolean {
   return localDestination(LINK_PREFIX.exec(text)?.[0] ?? "");
 }
 type Links = { open: boolean };
+function quoteDepth(text: string, at: number): number {
+  let depth = 0;
+  for (let i = at; i < text.length; i++) {
+    if (text[i] === ">") depth++;
+    else if (text[i] !== " " && text[i] !== "\t") break;
+  }
+  return depth;
+}
 // An angle-bracket link that starts with a local root and was not cleaned, as one that closes is, has no known end.
 const AT_ANGLE_OPEN = new RegExp(String.raw`${AT_LINK}<`, "g");
 const openAngleLink = (text: string) => [...text.matchAll(AT_ANGLE_OPEN)].some((match) => localStart(text, match.index + match[0].length));
@@ -472,15 +485,17 @@ function plainLinks(text: string, links: Links): string {
   let read = -1;
   let lineStart = 0;
   let lineEnd = text.indexOf("\n");
+  let quotes = -1;
   for (const start of text.matchAll(PLAIN_START)) {
     const from = start.index + start[0].length;
     if (from <= read || !localStart(text, from)) continue;
     while (lineEnd !== -1 && lineEnd < from) {
       lineStart = lineEnd + 1;
       lineEnd = text.indexOf("\n", lineStart);
+      quotes = -1;
     }
-    QUOTE_MARKS.lastIndex = lineStart;
-    const quotes = (QUOTE_MARKS.exec(text)?.[0].match(/>/g) ?? []).length;
+    // A line's quote markers are counted once, however many links it holds.
+    if (quotes === -1) quotes = quoteDepth(text, lineStart);
     let depth = 0;
     let at = from;
     for (; at < text.length; at++) {
@@ -503,7 +518,7 @@ function plainLinks(text: string, links: Links): string {
   return result + text.slice(done);
 }
 const angleLinks = (text: string, links: Links = { open: false }) =>
-  plainLinks(text.replace(ANGLE_LINK, (destination) => localDestination(destination) ? "<local path>" : destination), links);
+  plainLinks(text.replace(ANGLE_LINK, cleanAngle).replace(ANGLE_PATH, (destination) => CLOSING_TAG.test(destination) ? destination : cleanAngle(destination)), links);
 // A quoted path keeps its opening quote, so a link title holding one still reads as a title.
 const quotedPaths = (text: string) => text.replace(LOCAL_PATHS[QUOTED], (...args) => `${(args.at(-1) as { q: string }).q}<local path>`);
 const FILE_URL = 1;
