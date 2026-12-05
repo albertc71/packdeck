@@ -34,6 +34,24 @@ function denyReading(file: string) {
   assert.equal(result.status, 0, result.stdout + result.stderr);
 }
 
+// Each wait fails with its phase named instead of hanging the run, and clears its timer either way.
+async function within<T>(promise: Promise<T>, what: string) {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), 5000); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function until(ready: () => boolean, what: string) {
+  const deadline = Date.now() + 5000;
+  while (!ready()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const tddSkill = fs.readFileSync(path.join(fixture, "skills", "tdd", "SKILL.md"));
 const grillSkill = fs.readFileSync(path.join(fixture, "skills", "grill-with-docs", "SKILL.md"));
@@ -876,35 +894,37 @@ test("submodule placeholders in a Git source count toward the 10,000 entries wit
   assert.ok("choices" in draft);
 });
 
-test("a Git source with more than a megabyte of refs stages its default branch and the branch a long tree link names, under both protocol versions", async (t) => {
+test("a Git source whose refs list as more than a fifth of 100 MB stages its default branch and the branch a long tree link names, under both protocol versions", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const repo = localGithubFixture(dir);
   const head = runGit(repo, ["rev-parse", "HEAD"]);
-  // A branch whose commit adds the tdd skill 150 folders down. A link to it names 155 folders,
-  // and the branch names their leading runs could be, two each, are more than a command line
-  // holds.
+  // A branch whose commit adds the tdd skill 150 folders down, so a link to it names 155 folders
+  // and the branch is the longest leading part that names one.
   const deep = `skills/${"a/".repeat(150)}tdd`;
   const blob = runGit(repo, ["hash-object", "-w", "--stdin"], tddSkill.toString("utf8"));
   runGit(repo, ["update-index", "--add", "--cacheinfo", `100644,${blob},${deep}/SKILL.md`]);
   const branch = runGit(repo, ["commit-tree", runGit(repo, ["write-tree"]), "-p", head, "-m", "Deep"]);
   runGit(repo, ["read-tree", "HEAD"]);
   runGit(repo, ["update-ref", "refs/heads/topic/branch-number-15999", branch]);
-  // 16,000 more branches, about 1.6 MB of refs, whose names all end in that branch's name: Git's
-  // listing prints each of them for it too. A host speaking version 0 of Git's protocol sends
-  // every ref before the pack, in the fetch's own negotiation as well as in each listing.
-  const refs = Array.from({ length: 16000 }, (_, index) => `${head} refs/heads/topic/${String(index).padStart(5, "0")}/refs/heads/topic/branch-number-15999\n`);
-  fs.appendFileSync(path.join(repo, ".git", "packed-refs"), refs.join(""));
-  assert.ok(refs.join("").length > 1024 * 1024);
+  // 300,000 branches whose names end in HEAD and 16,000 whose names end in that branch's name, all
+  // at the first commit: Git prints each of them when asked for HEAD or that branch by name. A host
+  // speaking version 0 of Git's protocol sends every ref before the pack, in the fetch's own
+  // negotiation as well as in each listing: here more than a fifth of the 100 MB.
+  const refs = [
+    ...Array.from({ length: 300000 }, (_, index) => `${head} refs/heads/n/${String(index).padStart(6, "0")}/HEAD\n`),
+    ...Array.from({ length: 16000 }, (_, index) => `${head} refs/heads/topic/${String(index).padStart(5, "0")}/refs/heads/topic/branch-number-15999\n`),
+  ].join("");
+  fs.appendFileSync(path.join(repo, ".git", "packed-refs"), refs);
+  assert.ok(refs.length > 20 * 1024 * 1024);
   assert.equal(runGit(repo, ["rev-parse", "--verify", "refs/heads/topic/15999/refs/heads/topic/branch-number-15999"]), head);
   for (const oldProtocol of [true, false]) {
     const what = oldProtocol ? "protocol version 0" : "protocol version 2";
-    const draft = await stageLocalGithub(env, repo, undefined, {}, [], { sent: 0, oldProtocol });
-    assert.equal("choices" in draft && draft.version, head, what);
-    // A listing that fails is reported as what the link resolved to, with its message, so the
-    // assertion below names it.
-    const resolved = await stageLocalGithub(env, repo, `https://github.com/example/skills/tree/topic/branch-number-15999/${deep}`, {}, [], { sent: 0, oldProtocol }).then((named) => "choices" in named ? named.version : "no draft", (error: Error) => error.message.slice(0, 400));
-    assert.equal(resolved, branch, what);
+    // A stage that fails is reported as what it resolved to, with its message, so the assertions
+    // below name it.
+    const resolve = (link?: string) => stageLocalGithub(env, repo, link, {}, [], { sent: 0, oldProtocol }).then((draft) => "choices" in draft ? draft.version : "no draft", (error: Error) => error.message.slice(0, 400));
+    assert.equal(await resolve(), head, what);
+    assert.equal(await resolve(`https://github.com/example/skills/tree/topic/branch-number-15999/${deep}`), branch, what);
     fs.rmSync(path.join(env.PACKDECK_HOME, "drafts"), { recursive: true, force: true });
   }
 });
@@ -960,22 +980,6 @@ test("Git's tunnel reaches only the named site at the checked address and closes
 });
 
 test("Git's tunnel holds what the source sends past the counting allowance until released", async (t) => {
-  // Each wait fails with its phase named instead of hanging the run, and clears its timer either way.
-  const within = async <T>(promise: Promise<T>, what: string) => {
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), 5000); })]);
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-  const until = async (ready: () => boolean, what: string) => {
-    const deadline = Date.now() + 5000;
-    while (!ready()) {
-      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-  };
   // A stand-in for the Git host on this computer: 3,000 bytes, then it closes, as a source whose
   // whole pack is sent before the pack's object count is read.
   let hostClosed!: Promise<unknown>;
@@ -1010,4 +1014,43 @@ test("Git's tunnel holds what the source sends past the counting allowance until
   tunnel.release();
   await within(closed, "the client to receive everything after release");
   assert.equal(body(), 3000);
+});
+
+test("Git's tunnel passes the answer to Git's first request whatever its size and allows each later request the counting allowance, but no smaller record", async (t) => {
+  // A stand-in for the Git host on this computer, answering each thing the client sends in turn:
+  // a list of refs longer than the allowance, then 800 bytes each time.
+  const answers = [2000, 800, 800];
+  const host = net.createServer((socket) => socket.on("data", () => socket.write(Buffer.alloc(answers.shift() ?? 0, 7))));
+  await new Promise<void>((resolve) => host.listen(0, "127.0.0.1", resolve));
+  t.after(() => host.close());
+  const tunnel = await openTunnel("github.com:443", { address: "127.0.0.1", family: 4 }, (host.address() as net.AddressInfo).port, 100000, () => {});
+  t.after(() => tunnel.close());
+  tunnel.holdAfter(1000, 100000);
+  const url = new URL(tunnel.url);
+  const client = net.connect(Number(url.port), url.hostname);
+  t.after(() => client.destroy());
+  client.write(`CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\nProxy-Authorization: Basic ${Buffer.from(`${url.username}:${url.password}`).toString("base64")}\r\n\r\n`);
+  const chunks: Buffer[] = [];
+  client.on("data", (chunk) => chunks.push(chunk));
+  const body = () => {
+    const answer = Buffer.concat(chunks);
+    const split = answer.indexOf("\r\n\r\n");
+    return split < 0 ? -1 : answer.length - split - 4;
+  };
+  await until(() => body() === 0, "the tunnel to connect");
+  // A TLS record as Git's TLS sends it: type 23 is application data, 22 a handshake message.
+  const record = (type: number, length: number) => Buffer.concat([Buffer.from([type, 3, 3, length >> 8, length & 255]), Buffer.alloc(length)]);
+  // The answer to the first request passes whatever its size.
+  client.write(record(23, 300));
+  await until(() => body() === 2000, "the answer to the first request");
+  client.write(record(23, 300));
+  await until(() => body() === 2800, "the answer to the second request");
+  // A key update or a closing alert is far smaller than a request, and a handshake message is no
+  // request, so the next answer crosses the 1,000 bytes allowed after the second request.
+  client.write(Buffer.concat([record(23, 40), record(22, 300)]));
+  await until(() => tunnel.received === 3600, "the tunnel to read the third answer");
+  for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setTimeout(resolve, 1));
+  assert.equal(body(), 2800);
+  tunnel.release();
+  await until(() => body() === 3600, "the third answer after release");
 });
