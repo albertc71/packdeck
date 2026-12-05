@@ -298,6 +298,34 @@ async function main(): Promise<void> {
     emit(engine.fingerprint());
     return;
   }
+  if (command === "parts" && rest[0] === "allow") {
+    const id = required(rest[1], "parts allow needs a hook or tool server id");
+    const part = engine.parts().find((item) => "id" in item && item.id === id);
+    if (!part || !("id" in part)) throw new PackdeckError(`no hook or tool server ${id}`);
+    if (part.refused) throw new PackdeckError(`the ${part.label} cannot be switched on: ${part.refused}`);
+    // The yes is a person's: a script or an agent without a terminal cannot give it.
+    if (!process.stdin.isTTY || !process.stderr.isTTY) throw new PackdeckError("parts allow asks you in a terminal; run it yourself, not from a script or an agent");
+    console.error(`${part.packId}: ${part.label} in ${part.config}`);
+    console.error(part.host ? `connects to ${part.host}: ${part.command}` : `runs: ${part.command}`);
+    if (part.files.length > 0) console.error(`with these files from the pack: ${part.files.join(", ")}`);
+    console.error(`loaded by: ${part.loadedBy.join(", ")}`);
+    console.error("Type yes to switch it on whenever a profile holding this pack is on:");
+    if (readLine().trim() !== "yes") throw new PackdeckError("nothing was switched on");
+    const report = engine.allowPart(id, part.hash);
+    emit({ allowed: id, hash: part.hash });
+    if (report) printReport(report);
+    return;
+  }
+  if (command === "parts" && rest[0] === "deny") {
+    const report = engine.denyPart(required(rest[1], "parts deny needs a hook or tool server id"));
+    emit({ denied: rest[1] });
+    if (report) printReport(report);
+    return;
+  }
+  if (command === "parts") {
+    emit(engine.parts(rest[0]));
+    return;
+  }
   if (command === "restore") {
     engine.restore();
     emit({ restored: true });
@@ -309,7 +337,7 @@ async function main(): Promise<void> {
     printReport(report);
     return;
   }
-  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
@@ -389,6 +417,23 @@ function positionalArgs(argv: string[]): string[] {
     out.push(argv[i]);
   }
   return out;
+}
+
+function readLine(): string {
+  const bytes: number[] = [];
+  const one = Buffer.alloc(1);
+  while (bytes.length < 64) {
+    let read: number;
+    try {
+      read = fs.readSync(0, one, 0, 1, null);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EAGAIN") continue;
+      throw error;
+    }
+    if (read === 0 || one[0] === 0x0a) break;
+    bytes.push(one[0]);
+  }
+  return Buffer.from(bytes).toString("utf8");
 }
 
 function flag(argv: string[], name: string): string | undefined {
