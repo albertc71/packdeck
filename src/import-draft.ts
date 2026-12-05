@@ -63,19 +63,23 @@ export interface ImportDraft {
 // read. A link in the repository arrives as a plain file holding its target's path; such a file is never kept as a part.
 // Links are matched as the disk spells each path, as validate matches them, so a folder that tells case apart keeps a
 // file whose name differs from a link's only in case. A file in the folder of a skill left out is not kept, unless a
-// chosen skill inside that folder holds it, as the skills' own copy leaves it out. step is the import's cancel and
-// time limit check.
+// chosen skill inside that folder holds it, as the skills' own copy leaves it out. A file a hook or tool server runs
+// is kept only with a declaration that is kept, so a part left out brings none of its files. step is the import's
+// cancel and time limit check, run before each path is spelled as the disk spells it.
 function retainedParts(files: string, draft: ImportDraft, selection: string[], step: () => void = () => {}): { files: string[]; kinds: string[] } {
   const reader = new PackReader(files, step);
   const within = (child: string, parent: string) => child === parent || child.startsWith(parent + path.sep);
-  const links = draft.links.map((link) => onDisk(files, link));
+  const spell = (relative: string) => {
+    step();
+    return onDisk(files, relative);
+  };
+  const links = draft.links.map(spell);
   const folders = [
-    ...draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => ({ folder: onDisk(files, choice.folder), saved: true })),
-    ...leftOut(draft, selection).map((folder) => ({ folder: onDisk(files, folder), saved: false })),
+    ...draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => ({ folder: spell(choice.folder), saved: true })),
+    ...leftOut(draft, selection).map((folder) => ({ folder: spell(folder), saved: false })),
   ];
   const leftBehind = (relative: string) => {
-    step();
-    const spelled = onDisk(files, relative);
+    const spelled = spell(relative);
     if (links.some((link) => within(spelled, link))) return true;
     const holder = folders.filter((skill) => within(spelled, skill.folder)).sort((a, b) => b.folder.length - a.folder.length)[0];
     return holder !== undefined && !holder.saved;
@@ -98,7 +102,17 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
       .map((folder) => path.relative(root, path.join(folder, "SKILL.md")).split(path.sep).join("/"));
     const parts = readPluginParts(draft.packId, root, files, reader, skillFiles);
     const relative = (file: string) => path.relative(files, path.join(root, file)).split(path.sep).join("/");
-    const keep = new Set(parts.files.map(relative).filter((item) => !leftBehind(item)));
+    const keep = new Set(parts.declarations.map(relative).filter((item) => !leftBehind(item)));
+    const declaredHere = new Set([...keep, ...skillFiles.map(relative)]);
+    const judged = new Set(keep);
+    for (const part of [...parts.hooks, ...parts.servers]) {
+      if (!declaredHere.has(relative(part.config))) continue;
+      for (const item of [...part.support.keys()].map(relative)) {
+        if (judged.has(item)) continue;
+        judged.add(item);
+        if (!leftBehind(item)) keep.add(item);
+      }
+    }
     kept.push(...keep);
     if (parts.commands.some((part) => keep.has(relative(part.file)))) kinds.add("commands");
     if (parts.agents.some((part) => keep.has(relative(part.file)))) kinds.add("agents");
