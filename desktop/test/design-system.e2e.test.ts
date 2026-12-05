@@ -59,11 +59,17 @@ before(async () => {
 });
 
 after(async () => {
-  await browser?.close().catch(() => undefined);
-  if (child && child.exitCode === null && child.signalCode === null) {
-    const exited = once(child, "exit");
-    child.kill();
+  const exited = child && child.exitCode === null && child.signalCode === null ? once(child, "exit") : undefined;
+  // Killing only the main process leaves Electron's helper processes holding the profile folder on Windows
+  // for a moment, so the folder cannot be deleted; asking the app to close ends them with it.
+  if (browser) {
+    const session = await browser.newBrowserCDPSession().catch(() => undefined);
+    await session?.send("Browser.close").catch(() => undefined);
+  }
+  if (exited) {
+    const timer = setTimeout(() => child.kill(), 10_000);
     await exited;
+    clearTimeout(timer);
   }
   if (root) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
 });
@@ -121,7 +127,7 @@ test("the switch is Packdeck's green with a white thumb when on, in both themes,
   await off.click();
 });
 
-test("status, information and error labels keep 4.5:1 contrast on their fills in both themes", async () => {
+test("status, error, tab and sidebar labels keep 4.5:1 contrast on what is drawn behind them in both themes", async () => {
   // WCAG AA for body text, which the panel already meets for the same labels. Each colour is painted on a
   // canvas over the colours behind it, so translucent fills and colour-mix values are measured as drawn.
   const low = await page.evaluate(() => {
@@ -148,6 +154,8 @@ test("status, information and error labels keep 4.5:1 contrast on their fills in
       "[data-theme] [data-slot=alert] [data-slot=alert-description]",
       "[data-theme] [data-slot=button][class*=destructive]",
       "[data-slot=packdeck-brand] [data-slot=badge]",
+      "[data-theme] [data-slot=tabs-trigger]",
+      "[data-slot=sidebar-group-label]",
     ];
     const results: string[] = [];
     for (const element of document.querySelectorAll(selectors.join(","))) {
