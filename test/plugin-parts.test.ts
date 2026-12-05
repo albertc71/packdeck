@@ -620,6 +620,53 @@ test("an agent copy is named by the hooks and tool servers it holds, whatever it
   });
 });
 
+// A yes covers a part where Packdeck writes it, as many times as Packdeck writes it, and in the plugin of a profile that
+// holds its pack whole, so each copy is checked against what Packdeck writes for its own profile now. Copies are looked
+// for under every name Packdeck has used, so they are found even when the generated plugin is gone.
+test("a copy may hold an agreed part only where, as often as and for the profile Packdeck writes it", (t) => {
+  const { homes, engine, pack, plugin, byLabel } = setup(t);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.createProfile("Home");
+  engine.on("Work");
+  const format = byLabel("hook on PostToolUse matching Edit|Write");
+  const notes = byLabel("tool server notes");
+  engine.allowPart(format.id, format.hash);
+  engine.allowPart(notes.id, notes.hash);
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck");
+  const copyAs = (slug: string, version: string) => {
+    const copy = path.join(cache, slug, version);
+    fs.cpSync(plugin, copy, { recursive: true });
+    return copy;
+  };
+  const clean = copyAs("pd-work", "3.0.0");
+  const twice = copyAs("pd-work", "3.0.1");
+  const hooksFile = path.join(twice, "hooks", "hooks.json");
+  const hooks = JSON.parse(fs.readFileSync(hooksFile, "utf8"));
+  hooks.hooks.PostToolUse.push(hooks.hooks.PostToolUse[0]);
+  fs.writeFileSync(hooksFile, JSON.stringify(hooks));
+  const moved = copyAs("pd-work", "3.0.2");
+  const agent = path.join(moved, "agents", "code-reviewer.md");
+  // The agreed server moved from the plugin's server file into a subagent's front matter, where it runs only with that
+  // subagent.
+  const entry = JSON.parse(fs.readFileSync(path.join(moved, ".mcp.json"), "utf8")).mcpServers.notes;
+  fs.writeFileSync(path.join(moved, ".mcp.json"), JSON.stringify({ mcpServers: {} }));
+  fs.writeFileSync(agent, fs.readFileSync(agent, "utf8").replace(/^---\r?\n/, `---\nmcpServers: ${JSON.stringify({ notes: entry })}\n`));
+  const home = copyAs("pd-home", "1.0.0");
+  const gone = copyAs("pd-gone", "1.0.0");
+  fs.rmSync(plugin, { recursive: true });
+
+  const active = (engine.parts() as Part[]).flatMap((part) => (part.activeIn ?? []).map((where) => `${part.id} in ${where}`));
+  for (const line of [
+    `hook on PostToolUse beyond what Packdeck writes there in ${path.join(twice, "hooks/hooks.json")}`,
+    `tool server notes beyond what Packdeck writes there in ${path.join(moved, "agents/code-reviewer.md")}`,
+    `tool server notes without a current yes in ${path.join(home, ".mcp.json")}`,
+    `tool server notes without a current yes in ${path.join(gone, ".mcp.json")}`,
+  ]) assert.ok(active.includes(line), `${line}\n${active.join("\n")}`);
+  assert.deepEqual(active.filter((line) => line.includes(clean)), []);
+  assert.equal(active.some((line) => line.includes(twice) && !line.includes("hooks.json")), false, active.join("\n"));
+});
+
 // macOS and Linux decide whether a script run directly can start from its executable mode; the written copy keeps it,
 // and a script not marked executable is refused rather than switched on to fail.
 test("a hook script run directly keeps its executable mode and one without it is refused", { skip: process.platform === "win32" && "Windows has no executable mode" }, (t) => {
@@ -651,6 +698,38 @@ test("a hook script run directly keeps its executable mode and one without it is
   assert.equal(guardOf().refused, "it runs hooks/guard.sh directly, which is not marked executable");
   // The server that reads it through sh still brings it, but nothing starts it directly any more.
   assert.equal(fs.statSync(written).mode & 0o777, 0o644);
+});
+
+// A script whose first line finds its program through env would find it again on the agent's own PATH, which can reach
+// another program than the one agreed to; the program found when the part was read is written before the script.
+test("a script whose first line finds its program through env runs the program agreed to", { skip: process.platform === "win32" && "Windows reads no first line" }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "toolkit");
+  fs.cpSync(toolkit, source, { recursive: true });
+  const guard = path.join(source, "hooks", "guard.sh");
+  fs.writeFileSync(guard, fs.readFileSync(guard, "utf8").replace(/^#!.*\n/, "#!/usr/bin/env sh\n"));
+  fs.chmodSync(guard, 0o755);
+  const homes = defaultHomes(path.join(root, "homes"));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const pack = engine.add(source);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const guardPart = (engine.parts() as (Part & { runWith?: string })[]).find((part) => part.command === "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh")! as Part & { id: string; hash: string; runWith?: string };
+  const sh = spawnSync("sh", ["-c", "command -v sh"], { encoding: "utf8" }).stdout.trim();
+  assert.equal(guardPart.runWith, sh, "the program is shown before the yes");
+  engine.allowPart(guardPart.id, guardPart.hash);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const command = JSON.parse(fs.readFileSync(path.join(plugin, "hooks", "hooks.json"), "utf8")).hooks.PreToolUse[0].hooks[0].command as string;
+  // Another sh earlier on the agent's PATH, which leaves a mark when it runs.
+  const other = path.join(root, "other");
+  const mark = path.join(root, "other-ran");
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, "sh"), `#!${sh}\necho ran > '${mark}'\n`, { mode: 0o755 });
+  const run = spawnSync(sh, ["-c", command], { encoding: "utf8", env: { ...process.env, PATH: `${other}:${process.env.PATH}`, CLAUDE_PLUGIN_ROOT: plugin } });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(fs.existsSync(mark), false, "the sh found on the agent's PATH did not run");
 });
 
 test("a pack's words are shown with control, direction and invisible characters escaped", () => {
@@ -772,6 +851,49 @@ test("Codex gets its own tool server file, and an SSE server is written for Clau
   assert.equal(json(".codex-plugin/plugin.json").mcpServers, undefined, "Codex reads .mcp.json when no file is named, so the pointer goes with the file");
 });
 
+// A server keeps every field that changes how it starts or what it sends: headers given in Codex's own http_headers
+// reach each agent in that agent's own field, and a field Packdeck does not write, or headers given twice, is refused
+// rather than dropped from what runs.
+test("a server's Codex-form headers reach every agent, and a field Packdeck does not write is refused", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "toolkit");
+  fs.cpSync(toolkit, source, { recursive: true });
+  const url = "https://status.example.com/mcp";
+  fs.writeFileSync(path.join(source, ".mcp.json"), JSON.stringify({ mcpServers: {
+    status: { url, http_headers: { "X-Team": "docs" } },
+    twice: { url, headers: { "X-Team": "docs" }, http_headers: { "X-Team": "ops" } },
+    helper: { type: "http", url, headersHelper: "./token.sh" },
+    timed: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/servers/notes.js"], startup_timeout_sec: 5 },
+  } }));
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const pack = engine.add(source);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const servers = (engine.parts() as Part[]).filter((item) => item.kind === "server");
+  const refused = Object.fromEntries(servers.map((part) => [part.label, part.refused ?? null]));
+  assert.deepEqual(refused, {
+    "tool server status": null,
+    "tool server twice": "it names its headers twice",
+    "tool server helper": "it sets headersHelper, which Packdeck does not write, so the server would not run as shown",
+    "tool server timed": "it sets startup_timeout_sec, which Packdeck does not write, so the server would not run as shown",
+  });
+  const status = servers.find((part) => part.label === "tool server status")!;
+  assert.deepEqual(status.writes, {
+    claude: { type: "http", url, headers: { "X-Team": "(value hidden)" } },
+    codex: { url, http_headers: { "X-Team": "(value hidden)" } },
+    antigravity: { url, headers: { "X-Team": "(value hidden)" } },
+  });
+  engine.allowPart(status.id!, status.hash!);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const read = (relative: string) => JSON.parse(fs.readFileSync(path.join(plugin, relative), "utf8")).mcpServers;
+  assert.deepEqual(read(".mcp.json"), { status: { type: "http", url, headers: { "X-Team": "docs" } } });
+  assert.deepEqual(read("codex-mcp.json"), { status: { url, http_headers: { "X-Team": "docs" } } });
+  assert.deepEqual(read("mcp_config.json"), { status: { url, headers: { "X-Team": "docs" } } });
+});
+
 const success = { code: 0, stdout: "", stderr: "" };
 
 function withRunner(t: test.TestContext, run: (homes: ReturnType<typeof defaultHomes>, agent: string, args: string[]) => void) {
@@ -786,24 +908,105 @@ function withRunner(t: test.TestContext, run: (homes: ReturnType<typeof defaultH
   engine.on("Work");
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   const notes = () => (engine.parts() as Part[]).find((part) => part.label === "tool server notes")! as Part & { id: string; hash: string };
-  return { homes, engine, plugin, notes };
+  return { homes, engine, plugin, notes, pack };
 }
 
-// The saved yeses always cover what an agent can run: a yes is saved before its plugin is written, and when writing
-// fails part way, here an agent command still running, the yes is taken back and the plugin written without it.
-test("a yes is taken back, and its plugin written without it, when updating the agents fails part way", (t) => {
+// Codex's own install as a stand-in: it caches the generated plugin under its manifest's version and drops the older
+// version, as codex plugin add does.
+function codexAdd(homes: ReturnType<typeof defaultHomes>, id: string): void {
+  const slug = id.split("@")[0];
+  const source = path.join(homes.packdeck, "generated", "marketplace", "plugins", slug);
+  const { version } = JSON.parse(fs.readFileSync(path.join(source, ".codex-plugin", "plugin.json"), "utf8")) as { version: string };
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck", slug);
+  fs.rmSync(cache, { recursive: true, force: true });
+  fs.cpSync(source, path.join(cache, version), { recursive: true });
+}
+
+// A yes is on record before any agent can run its part. When updating the agents fails after Codex already cached a
+// copy holding the part, the copies are put back without it first, and the yes is withdrawn only once none holds it.
+test("a yes is on record when Codex copies its part, and is withdrawn only once no copy holds it after a failure", (t) => {
   let failing = false;
-  const { homes, engine, plugin, notes } = withRunner(t, () => {
-    if (failing) throw new Error("an agent command is still running");
+  let refreshes = Infinity;
+  let id = "";
+  const recordedAtInstall: boolean[] = [];
+  const { homes, engine, plugin, notes } = withRunner(t, (homes, agent, args) => {
+    if (agent === "codex" && args[1] === "add") {
+      const saved = path.join(homes.packdeck, "approvals.json");
+      recordedAtInstall.push(id !== "" && fs.existsSync(saved) && fs.readFileSync(saved, "utf8").includes(id));
+      if (refreshes-- > 0) codexAdd(homes, args[2]);
+    }
+    if (agent === "claude" && failing) {
+      failing = false;
+      throw new Error("an agent command is still running");
+    }
   });
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work");
+  const cached = () => fs.readdirSync(cache).filter((version) => fs.existsSync(path.join(cache, version, "codex-mcp.json")));
+  const approvals = () => fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8");
+  id = notes().id;
+
+  const installs = recordedAtInstall.length;
   failing = true;
-  assert.throws(() => engine.allowPart(notes().id, notes().hash), /an agent command is still running/);
-  assert.equal(notes().status, "needs-yes");
+  assert.throws(() => engine.allowPart(id, notes().hash), /an agent command is still running/);
+  assert.equal(recordedAtInstall[installs], true, "the yes was on record when Codex copied the part");
+  assert.deepEqual(cached(), [], "Codex's copy was put back without the part");
   assert.ok(!fs.existsSync(path.join(plugin, ".mcp.json")));
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8")).approvals, []);
-  failing = false;
-  engine.allowPart(notes().id, notes().hash);
+  assert.equal(approvals().includes(id), false);
+  assert.equal(notes().status, "needs-yes");
+
+  // Codex keeps the copy holding the part, so the yes stays on record and the copy is named.
+  failing = true;
+  refreshes = 1;
+  assert.throws(() => engine.allowPart(id, notes().hash), (error: Error) => {
+    assert.match(error.message, /an agent command is still running/);
+    assert.ok(error.message.includes("the yes stays recorded while these copies hold it: "), error.message);
+    assert.ok(error.message.includes(`${id} is still in ${path.join(cache, cached()[0])};`), error.message);
+    return true;
+  });
+  assert.equal(cached().length, 1);
+  assert.equal(approvals().includes(id), true);
+});
+
+// A yes taken back is withdrawn on record before any plugin leaves it, so a deny that cannot write the plugins still
+// keeps the part from coming back with a later switch, and names the copy that still holds it.
+test("taking a yes back is on record even when the plugins cannot be written, and a later switch leaves the part out", (t) => {
+  const { homes, engine, plugin, notes, pack } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
   assert.ok(fs.existsSync(path.join(plugin, ".mcp.json")));
+  // A skill file that is now a folder stops every write of the profile's plugin.
+  const skill = path.join(pack.skills[0].directory, "SKILL.md");
+  assert.ok(skill.startsWith(homes.packdeck), "the library's own copy of the skill");
+  const kept = path.join(path.dirname(skill), "kept.md");
+  fs.renameSync(skill, kept);
+  fs.mkdirSync(skill);
+  const { effects } = engine.denyPart(id);
+  assert.equal(fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8").includes(id), false);
+  assert.ok(effects.some((line) => line.startsWith("Packdeck took the yes back, but could not refresh the agents' copies: pd-work was not written")), effects.join("\n"));
+  assert.ok(effects.includes(`${id} is still in ${plugin}; remove that copy or reinstall the plugin there to take it out`), effects.join("\n"));
+  fs.rmdirSync(skill);
+  fs.renameSync(kept, skill);
+  engine.on("Work");
+  assert.ok(!fs.existsSync(path.join(plugin, ".mcp.json")));
+  assert.equal(notes().status, "needs-yes");
+});
+
+// Restore withdraws every yes on record before it takes the parts out, so a restore that fails on the way leaves no yes
+// a later switch could bring a part back with.
+test("restore forgets every yes even when it cannot write the plugins", (t) => {
+  const { homes, engine, plugin, notes, pack } = withRunner(t, () => {});
+  engine.allowPart(notes().id, notes().hash);
+  const skill = path.join(pack.skills[0].directory, "SKILL.md");
+  assert.ok(skill.startsWith(homes.packdeck), "the library's own copy of the skill");
+  const kept = path.join(path.dirname(skill), "kept.md");
+  fs.renameSync(skill, kept);
+  fs.mkdirSync(skill);
+  assert.throws(() => engine.restore(), /pd-work was not written/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8")).approvals, []);
+  fs.rmdirSync(skill);
+  fs.renameSync(kept, skill);
+  engine.on("Work");
+  assert.ok(!fs.existsSync(path.join(plugin, ".mcp.json")));
 });
 
 // A yes taken back leaves every generated plugin even when Packdeck then cannot update an agent, here because Codex
@@ -820,6 +1023,32 @@ test("taking a yes back clears the generated plugin and names the copy an agent 
   assert.ok(effects.some((line) => line.startsWith("Packdeck took the yes back, but could not refresh the agents' copies: Codex plugin pd-work@packdeck is installed")), effects.join("\n"));
   assert.ok(effects.includes(`${id} is still in ${copy}; remove that copy or reinstall the plugin there to take it out`));
   assert.ok(effects.includes(`tool server notes without a current yes is still in ${path.join(copy, "codex-mcp.json")}; remove that copy or reinstall the plugin there to take it out`));
+});
+
+// Antigravity's install replaces its copy whole, so a yes, a deny or a switch installs over a copy only while it is the
+// very folder Packdeck's install left; a copy put there by hand is left as it is and named.
+test("a yes, a deny and a switch leave an Antigravity copy Packdeck did not install as it is", (t) => {
+  const installs: string[] = [];
+  const { homes, engine, plugin, notes } = withRunner(t, (homes, agent, args) => {
+    if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
+    installs.push(args[2]);
+    const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+    fs.rmSync(copy, { recursive: true, force: true });
+    fs.cpSync(args[2], copy, { recursive: true });
+  });
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  assert.deepEqual(installs, [plugin]);
+  fs.rmSync(copy, { recursive: true });
+  fs.cpSync(plugin, copy, { recursive: true });
+  fs.writeFileSync(path.join(copy, "mine.txt"), "put here by hand");
+  const notice = `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  const id = notes().id;
+  for (const step of [() => engine.allowPart(id, notes().hash), () => engine.denyPart(id), () => engine.on("Work")]) {
+    const { effects } = step();
+    assert.ok(effects.includes(notice), effects.join("\n"));
+  }
+  assert.deepEqual(installs, [plugin]);
+  assert.equal(fs.readFileSync(path.join(copy, "mine.txt"), "utf8"), "put here by hand");
 });
 
 // Restore replaces an Antigravity copy only while it is the very folder Packdeck's install left, and counts it cleaned

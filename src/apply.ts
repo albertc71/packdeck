@@ -5,7 +5,7 @@ import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { configHarnessesForRoot, insideRoot, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
-import { allowedPayload, commandSkill, declareIn, gateFrontMatter, packParts, targetEntry, unexpectedPayload, type ExecPart, type Inventory, type Target, type TextFile } from "./plugin-parts.ts";
+import { commandSkill, declareIn, filesSource, folderSource, gateFrontMatter, packParts, readPayload, targetEntry, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
 import { assignmentValue, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
@@ -73,8 +73,8 @@ export function apply(
       }
     }
   }
-  // The yeses to write with are passed here by a switch, which saves a yes given before this and a yes taken back only
-  // after the generated plugins leave it, so the saved yeses always cover what an agent can run.
+  // The yeses to write with are passed here by a switch, which has already saved them: a yes given is on record before
+  // an agent can run its part, and a yes taken back is withdrawn before any plugin leaves it.
   const approvals = pending?.approvals ?? loadApprovals(home);
   const inventory: Inventory = new Map();
   const singleSkillSwitch = loadSettings(home).singleSkillSwitch === "on";
@@ -105,11 +105,16 @@ export function apply(
     }
     throw error;
   }
+  const foreign = new Set(profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => {
+    const refusal = options.registerWithCli && options.runner ? foreignAntigravityCopy(options.homes, state, slug) : null;
+    if (refusal) notices.push(refusal);
+    return refusal !== null;
+  }));
   const commands =
     options.registerWithCli && options.runner
       ? [
           ...registerCodex(home, options.homes.codex, state, options.runner, profiles, singleSkillSwitch, notices),
-          ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch),
+          ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch, foreign),
           ...released.map(({ command, id, enabled }) =>
             runAgentCommand(options.runner!, command, ["plugin", enabled ? "enable" : "disable", id]),
           ),
@@ -142,26 +147,26 @@ export function restore(home: string, options: ApplyOptions): string[] {
     throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored");
   }
   assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path));
-  // Claude Code loads Packdeck's plugins where they are, so every hook and tool server leaves them first, and each yes
-  // is forgotten only after that: a failure on the way keeps a yes that still matches what an agent can run.
+  // Every yes is withdrawn on record first, so a failure on the way can never bring a part back with a later switch;
+  // Claude Code loads Packdeck's plugins where they are, so every hook and tool server leaves them next.
+  saveApprovals(home, []);
   const inventory: Inventory = new Map();
   writeProfilePlugins(home, [], inventory);
   const notices: string[] = [];
-  const nothing = allowedPayload([]);
+  const nothing: Payload = { declarations: [], files: new Map(), unreadable: [] };
+  const holding = (copy: string) => unexpectedPayload(readPayload(folderSource(copy)), nothing, true);
   for (const profile of loadProfiles(home)) {
     const slug = pluginSlug(profile.name);
     const copy = path.join(options.homes.gemini, "plugins", slug);
-    if (!fs.existsSync(copy) || unexpectedPayload(copy, nothing).length === 0) continue;
-    // Antigravity runs its own copy; installing the cleaned folder over it replaces that copy whole, but only a copy
-    // that is still the very folder Packdeck installed, so nothing someone else put there is overwritten.
-    if (!ownsAntigravityCopy(state.antigravityCopies?.[slug], copy)) {
-      notices.push(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
-    } else if (!options.registerWithCli || !options.runner) {
+    if (!fs.existsSync(copy) || holding(copy).length === 0) continue;
+    const refusal = foreignAntigravityCopy(options.homes, state, slug);
+    if (refusal) notices.push(refusal);
+    else if (!options.registerWithCli || !options.runner) {
       notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${path.join(home, "generated", "marketplace", "plugins", slug)} to replace it`);
     } else {
       const result = runAgentCommand(options.runner, "agy", ["plugin", "install", path.join(home, "generated", "marketplace", "plugins", slug)]);
       // The copy counts as cleaned only when what it now holds carries no hook, tool server or part file.
-      const left = unexpectedPayload(copy, nothing);
+      const left = holding(copy);
       if (result.code !== 0 || left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: ${result.code !== 0 ? (result.stderr || result.stdout).trim() || `exit ${result.code}` : `it still holds ${left.map((item) => item.file).join(", ")}`}`);
       const now = antigravityCopy(copy);
       if (result.code === 0 && now) state.antigravityCopies = { ...state.antigravityCopies, [slug]: now };
@@ -191,7 +196,6 @@ export function restore(home: string, options: ApplyOptions): string[] {
     state.files = {};
     saveState(home, state);
   });
-  saveApprovals(home, []);
   // A copy named above also appears among the still active ones; each line is said once.
   return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory)])];
 }
@@ -342,19 +346,27 @@ const CODEX_SERVERS = "codex-mcp.json";
 // .codex-plugin/plugin.json, whose skills list adds command-skills/, whose hooks entry names hooks/codex-hooks.json and
 // whose mcpServers entry names codex-mcp.json; Antigravity reads plugin.json, agents/, hooks.json and mcp_config.json,
 // and turns commands/ into skills when it installs the plugin. Returns notices for parts left out.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map()): string[] {
+// With dry given, nothing is written to disk: the files that declare hooks and tool servers, and the part files, are put
+// in dry by their place in the plugin instead, which is what a copy of this plugin may hold.
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
   // leaves the earlier plugin as it was.
   const staging = `${directory}.next`;
-  removeTree(staging, true);
-  fs.mkdirSync(path.join(staging, "skills"), { recursive: true });
+  if (!dry) {
+    removeTree(staging, true);
+    fs.mkdirSync(path.join(staging, "skills"), { recursive: true });
+  }
   const notices: string[] = [];
   try {
     const wrote = new Set<string>();
     const write = (relative: string, bytes: Buffer | string, mode = 0o644) => {
       wrote.add(relative);
+      if (dry) {
+        dry.set(relative, Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes));
+        return;
+      }
       const target = path.join(staging, ...relative.split("/"));
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, bytes, { mode });
@@ -375,6 +387,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // Each part file to write, with the bytes read and hashed in this pass, never a later read of the pack. A file
     // several parts bring is written once, executable when any of them starts it directly.
     const partFiles = new Map<string, { bytes: Buffer; executable: boolean }>();
+    const walked = new WeakSet<Map<string, Buffer>>();
     const addGroup = (into: Map<string, unknown[]>, event: string, group: unknown) => {
       const list = into.get(event);
       if (list) list.push(group);
@@ -398,11 +411,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
             }
             taken.server.set(part.key.toLowerCase(), pack.id);
           }
-          for (const [file, bytes] of part.support) {
-            const key = `parts/${part.alias}/${file}`;
-            const known = partFiles.get(key);
-            partFiles.set(key, { bytes, executable: (known?.executable ?? false) || part.entryPoints.includes(file) });
+          // Parts from one root share their files, so each set of them is walked once and later parts only mark what
+          // they start directly.
+          if (!walked.has(part.support)) {
+            walked.add(part.support);
+            for (const [file, bytes] of part.support) {
+              const key = `parts/${part.alias}/${file}`;
+              if (!partFiles.has(key)) partFiles.set(key, { bytes, executable: false });
+            }
           }
+          for (const file of part.entryPoints) partFiles.get(`parts/${part.alias}/${file}`)!.executable = true;
           written.push({ id: part.id, hash: part.hash });
           const forAgent = (target: Target, into: (entry: { entry: Record<string, unknown>; matcher?: string }) => void) => {
             const result = targetEntry(part, target);
@@ -473,6 +491,10 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // Agent installers and skill discovery can skip junctions, even when the source directory is readable.
     for (const { skill, text } of skills) {
       const folder = skillLinkName(skill.name);
+      if (dry) {
+        if (text) dry.set(`skills/${folder}/SKILL.md`, text);
+        continue;
+      }
       for (const file of listSkillFiles(skill.directory)) {
         const target = path.join(staging, "skills", folder, file);
         fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -518,6 +540,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (antigravityHooks.size > 0) write("hooks.json", JSON.stringify(Object.fromEntries(antigravityHooks), null, 2) + "\n");
     if (antigravityServers.size > 0) write("mcp_config.json", JSON.stringify({ mcpServers: Object.fromEntries(antigravityServers) }, null, 2) + "\n");
     if (written.length > 0) write(PARTS_RECORD, JSON.stringify({ parts: written }, null, 2) + "\n");
+    if (dry) return notices;
     const manifest = { name, version: "0.0.0", description: describe(profile, packs), skills: "./skills/" };
     const text = JSON.stringify(manifest, null, 2) + "\n";
     write(".claude-plugin/plugin.json", text);
@@ -529,7 +552,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     removeTree(directory, true);
     fs.renameSync(staging, directory);
   } catch (error) {
-    removeTree(staging, true);
+    if (!dry) removeTree(staging, true);
     const message = error instanceof Error ? error.message : String(error);
     throw new PackdeckError(`${name} was not written: ${message}`);
   }
@@ -544,12 +567,13 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
     .flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory));
 }
 
-// Each copy of a generated plugin an agent may load that holds a hook or tool server that is not switched on now - no
-// current yes for the part as the pack holds it today, which also covers a part whose files changed since - or whose
-// list of parts cannot be read: Packdeck's own folder, Codex's cached versions and Antigravity's installed copy.
+// Each copy of a generated plugin an agent may load that holds a hook or tool server beyond what Packdeck writes for
+// its profile now - one without a current yes for the part as the pack holds it today, which also covers a part whose
+// files changed since, or one in another place or more times than Packdeck writes it - or whose list of parts cannot be
+// read: Packdeck's own folder, Codex's cached versions and Antigravity's installed copy. Copies are looked for under
+// every name Packdeck has used, not only the plugins written now, and a place that cannot be read is named.
 export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map()): { id: string; where: string }[] {
   const found: { id: string; where: string }[] = [];
-  // A folder that exists but cannot be read may hold copies, so it is named rather than taken as empty.
   const children = (folder: string) => {
     try {
       return fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => path.join(folder, entry.name));
@@ -558,41 +582,64 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       return [];
     }
   };
-  const generated = children(path.join(home, "generated", "marketplace", "plugins"));
-  const folders = [...generated];
-  for (const slug of generated.map((folder) => path.basename(folder))) {
-    folders.push(...children(path.join(homes.codex, "plugins", "cache", "packdeck", slug)));
-    const antigravity = path.join(homes.gemini, "plugins", slug);
-    if (fs.existsSync(antigravity)) folders.push(antigravity);
-  }
-  const eligible = new Set<string>();
-  const allowed: ExecPart[] = [];
-  for (const pack of loadPacks(home)) {
-    for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory)) {
-      for (const part of [...parts.hooks, ...parts.servers]) {
-        if (!approvedNow(approvals, part)) continue;
-        eligible.add(`${part.id}\0${part.hash}`);
-        allowed.push(part);
-      }
-    }
-  }
-  const payload = allowedPayload(allowed);
-  for (const folder of folders) {
-    // What the copy holds is checked whatever its list says, since an agent runs the files, not the list.
-    for (const { what, file } of unexpectedPayload(folder, payload)) found.push({ id: what, where: path.join(folder, file) });
-    const record = path.join(folder, PARTS_RECORD);
-    if (!fs.existsSync(record)) continue;
-    let parts: unknown;
+  const there = (folder: string) => {
     try {
-      parts = (JSON.parse(fs.readFileSync(record, "utf8")) as { parts?: unknown }).parts;
-    } catch {
-      parts = null;
+      fs.lstatSync(folder);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push({ id: "copies Packdeck cannot list", where: folder });
+      return false;
     }
-    if (!Array.isArray(parts) || !parts.every((part) => part && typeof part.id === "string" && typeof part.hash === "string")) {
-      found.push({ id: "unreadable list of hooks and tool servers", where: folder });
-      continue;
+  };
+  const generated = path.join(home, "generated", "marketplace", "plugins");
+  const codexCache = path.join(homes.codex, "plugins", "cache", "packdeck");
+  const profiles = loadProfiles(home);
+  const slugs = new Set([
+    ...children(generated).map((folder) => path.basename(folder)),
+    ...profiles.map((profile) => pluginSlug(profile.name)),
+    ...Object.keys(loadState(home).antigravityCopies ?? {}),
+    ...children(codexCache).map((folder) => path.basename(folder)),
+  ]);
+  const packs = loadPacks(home);
+  const eligible = new Set<string>();
+  for (const pack of packs) {
+    for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory)) {
+      for (const part of [...parts.hooks, ...parts.servers]) if (approvedNow(approvals, part)) eligible.add(`${part.id}\0${part.hash}`);
     }
-    for (const part of parts as { id: string; hash: string }[]) if (!eligible.has(`${part.id}\0${part.hash}`)) found.push({ id: part.id, where: folder });
+  }
+  for (const slug of [...slugs].sort()) {
+    const profile = profiles.find((item) => pluginSlug(item.name) === slug);
+    // When what Packdeck writes cannot be worked out, a copy may hold nothing at all, so everything in it is named.
+    const files = new Map<string, Buffer>();
+    try {
+      if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, files);
+    } catch (error) {
+      files.clear();
+      found.push({ id: `what Packdeck writes for ${profile!.name}, which it cannot work out (${error instanceof Error ? error.message : String(error)})`, where: path.join(generated, slug) });
+    }
+    const expected = readPayload(filesSource(files));
+    const folders: { folder: string; moved: boolean }[] = [];
+    if (there(path.join(generated, slug))) folders.push({ folder: path.join(generated, slug), moved: false });
+    for (const folder of children(path.join(codexCache, slug))) folders.push({ folder, moved: false });
+    // Antigravity's install turns commands into skills, so its copy's front matter is matched by text alone.
+    if (there(path.join(homes.gemini, "plugins", slug))) folders.push({ folder: path.join(homes.gemini, "plugins", slug), moved: true });
+    for (const { folder, moved } of folders) {
+      // What the copy holds is checked whatever its list says, since an agent runs the files, not the list.
+      for (const { what, file } of unexpectedPayload(readPayload(folderSource(folder)), expected, moved)) found.push({ id: what, where: path.join(folder, file) });
+      const record = path.join(folder, PARTS_RECORD);
+      if (!fs.existsSync(record)) continue;
+      let parts: unknown;
+      try {
+        parts = (JSON.parse(fs.readFileSync(record, "utf8")) as { parts?: unknown }).parts;
+      } catch {
+        parts = null;
+      }
+      if (!Array.isArray(parts) || !parts.every((part) => part && typeof part.id === "string" && typeof part.hash === "string")) {
+        found.push({ id: "unreadable list of hooks and tool servers", where: folder });
+        continue;
+      }
+      for (const part of parts as { id: string; hash: string }[]) if (!eligible.has(`${part.id}\0${part.hash}`)) found.push({ id: part.id, where: folder });
+    }
   }
   return found;
 }
@@ -1083,6 +1130,15 @@ function antigravityCopy(copy: string): { identity: string; hash: string } | nul
   }
 }
 
+// Antigravity's install replaces its copy whole, so Packdeck installs over a copy only while it is still the very
+// folder Packdeck's own install left; anything else there, including a copy from before Packdeck kept that record, is
+// left as it is and named.
+function foreignAntigravityCopy(homes: Homes, state: StateFile, slug: string): string | null {
+  const copy = path.join(homes.gemini, "plugins", slug);
+  if (!fs.existsSync(copy) || ownsAntigravityCopy(state.antigravityCopies?.[slug], copy)) return null;
+  return `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
+}
+
 function ownsAntigravityCopy(recorded: unknown, copy: string): boolean {
   if (!recorded || typeof recorded !== "object") return false;
   const now = antigravityCopy(copy);
@@ -1200,15 +1256,14 @@ function registerWithAgents(
   profiles: Profile[],
   takeovers: StateFile["takeovers"],
   singleSkillSwitch: boolean,
+  foreign: Set<string>,
 ): Array<CommandResult & { command: string }> {
   const calls: Array<[string, string[]]> = [["claude", ["plugin", "marketplace", "add", marketplace, "--scope", "user"]]];
   for (const profile of profiles) {
     const name = pluginSlug(profile.name);
     const directory = path.join(marketplace, "plugins", name);
-    calls.push(
-      ["claude", ["plugin", "install", name, "--marketplace", marketplace, "--scope", "user", "-y"]],
-      ["agy", ["plugin", "install", directory]],
-    );
+    calls.push(["claude", ["plugin", "install", name, "--marketplace", marketplace, "--scope", "user", "-y"]]);
+    if (!foreign.has(name)) calls.push(["agy", ["plugin", "install", directory]]);
   }
   const commands: Array<[string, AgentId]> = [
     ["claude", "claude"],
