@@ -46,15 +46,19 @@
   const field = (placeholder, key, type = 'text') => el('input', { id: `input-${key}`, class: 'field', type, placeholder, 'aria-label': placeholder, value: state[key], onInput: e => { state[key] = e.target.value; if (key === 'search') render() } })
   const switcher = (checked, name, fn, disabled = false, large = false) => button('', fn, { class: `switch${large ? ' lg' : ''}`, role: 'switch', 'aria-label': name, 'aria-checked': String(checked), disabled })
 
-  // The engine reports each agent's reload step as "Agent: step"; the three agents Packdeck switches get a chip each.
+  // The engine reports each agent's reload step as "Agent: run …" or "Agent: start a …", and the three agents Packdeck
+  // switches get a chip each. Other lines it starts with an agent's name, such as a Codex plugin it cannot manage,
+  // are long warnings that go to the plain notice, where they wrap. The sidebar always shows Grok as scan only,
+  // so the engine's fixed Grok line is not repeated.
   const RELOAD_AGENTS = ['Claude Code', 'Codex', 'Antigravity']
   function report(result) {
     const value = result?.report ?? result
     const reload = [], lines = []
     for (const effect of value?.effects ?? []) {
       const agent = RELOAD_AGENTS.find(name => effect.startsWith(`${name}: `))
-      if (agent) reload.push({ agent, step: effect.slice(agent.length + 2) })
-      else if (!effect.startsWith('Grok Build: ')) lines.push(effect)
+      const step = agent && effect.slice(agent.length + 2)
+      if (step && /^(?:run |start a )/.test(step)) reload.push({ agent, step })
+      else if (!effect.startsWith('Grok Build: profile and skill switches are unavailable')) lines.push(effect)
     }
     for (const item of value?.commands ?? []) if (item.code !== 0) lines.push(`${item.command}: ${item.stderr || item.stdout}`)
     return { reload, notice: lines.join('\n') }
@@ -108,7 +112,22 @@
   }
   const startCreate = () => { state.view = 'profiles'; state.reader = null; state.create = true; render(); $('input-name')?.focus() }
   const startAdd = () => { state.add = true; render(); $('input-source')?.focus() }
-  const scan = () => void run(async () => { const result = await request('packdeck.scan'); state.view = 'library'; state.reader = null; return result })
+  const scan = () => void run(async () => { const result = await request('packdeck.scan'); descriptions.clear(); state.view = 'library'; state.reader = null; return result })
+  // Library rows show each skill's front-matter description, which the snapshot does not carry. The panel reads the open
+  // pack's SKILL.md files once each, outside run(), so the reads leave buttons enabled and a skill without one shows nothing.
+  // Adding or scanning can replace a pack's files, so both clear what was read.
+  const descriptions = new Map()
+  function loadDescriptions(pack) {
+    for (const skill of pack.skills) {
+      const key = `${pack.id}\n${skill.name}`
+      if (descriptions.has(key)) continue
+      descriptions.set(key, '')
+      request('packdeck.read', { pack: pack.id, skill: skill.name, file: 'SKILL.md' }).then(result => {
+        const { description } = frontMatter(result?.text ?? '')
+        if (description && descriptions.get(key) === '') { descriptions.set(key, description); render() }
+      }, () => undefined)
+    }
+  }
 
   function sidebar() {
     const active = profiles().filter(p => p.on).length
@@ -132,7 +151,7 @@
   }
   function addForm() {
     if (!state.add) return []
-    const submit = () => void run(async () => { const source = state.source.trim(); if (!source) throw new Error('Enter a GitHub link or folder.'); const result = await request('packdeck.add', { source, folders: state.folders.split(',').map(s => s.trim()).filter(Boolean) }); state.pack = result.id; state.source = ''; state.folders = ''; state.add = false; state.view = 'library'; state.reader = null })
+    const submit = () => void run(async () => { const source = state.source.trim(); if (!source) throw new Error('Enter a GitHub link or folder.'); const result = await request('packdeck.add', { source, folders: state.folders.split(',').map(s => s.trim()).filter(Boolean) }); descriptions.clear(); state.pack = result.id; state.source = ''; state.folders = ''; state.add = false; state.view = 'library'; state.reader = null })
     return [el('form', { class: 'card add-form', 'aria-label': 'Add pack to library', onSubmit: e => { e.preventDefault(); submit() } }, field('GitHub link or local folder', 'source'), field('Optional skill folders (comma separated)', 'folders'), el('button', { type: 'submit', class: 'btn primary', disabled: state.busy }, 'Add to library'), button('Cancel', () => { state.add = false; render() }, { class: 'btn' }))]
   }
 
@@ -188,10 +207,11 @@
       const whole = target.members.some(m => m.packId === p.id && !m.skillName)
       out.push(div('note target', span('', 'Add to'), el('select', { class: 'field', 'aria-label': 'Profile to add to', onChange: e => { state.target = e.target.value; render() } }, profiles().map(q => el('option', { value: q.name, ...(q.name === state.target ? { selected: 'selected' } : {}) }, q.name))), span('grow'), button([icon('plus', 13), whole ? 'Whole pack added' : 'Whole pack'], () => addMember(p.id), { class: 'btn sm', disabled: whole, 'aria-label': whole ? `Whole pack added to ${target.name}` : `Add whole pack to ${target.name}`, 'data-focus-key': `pack-add:${p.id}` })))
     } else out.push(div('note', 'Create a profile to add skills from this pack.', button([icon('plus', 13), 'New profile'], startCreate, { class: 'btn sm' })))
+    if (!p.libraryOnly) loadDescriptions(p)
     if (!p.libraryOnly && skills.length) out.push(div('card', el('table', { class: 'table' }, el('tbody', null, ...skills.map(s => {
       const inside = inProfile(target, p.id, s.name), taken = !inside && target && memberSkills(target).some(x => x.name === s.name)
       const add = grokOnly(p) || !target ? null : inside ? badge(`In ${target.name}`, 'ok') : taken ? el('span', { class: 'badge warn', title: 'This profile already holds a skill with this name' }, 'Name taken') : button([icon('plus', 12), 'Add'], () => addMember(p.id, s.name), { class: 'btn sm', 'aria-label': `Add ${s.name} to ${target.name}`, 'data-focus-key': `skill-add:${p.id}:${s.name}` })
-      return el('tr', null, el('td', null, button(s.name, () => void openReader(p.id, s.name), { class: 'link', 'data-focus-key': `library-reader:${p.id}:${s.name}` }), enabled(p.id, s.name) ? null : badge('off')), el('td', { class: 'end' }, add), el('td', { class: 'end' }, switcher(enabled(p.id, s.name), grokOnly(p) ? `${s.name} is locked to protect Grok settings` : `Switch ${s.name}`, () => toggleSkill(p.id, s.name), grokOnly(p))))
+      return el('tr', null, el('td', null, button(s.name, () => void openReader(p.id, s.name), { class: 'link', 'data-focus-key': `library-reader:${p.id}:${s.name}` }), enabled(p.id, s.name) ? null : badge('off'), descriptions.get(`${p.id}\n${s.name}`) ? div('sub', descriptions.get(`${p.id}\n${s.name}`)) : null), el('td', { class: 'end' }, add), el('td', { class: 'end' }, switcher(enabled(p.id, s.name), grokOnly(p) ? `${s.name} is locked to protect Grok settings` : `Switch ${s.name}`, () => toggleSkill(p.id, s.name), grokOnly(p))))
     })))))
     const lock = profiles().find(profile => profile.members.some(m => m.packId === p.id))
     const switched = state.data?.switches.some(s => s.packId === p.id)
@@ -200,17 +220,23 @@
     return out
   }
 
-  function markdown(text) {
-    const container = div('document')
+  function frontMatter(text) {
     const lines = text.replace(/\r\n?/g, '\n').split('\n')
+    let description = ''
     if (lines[0] === '---') {
       const end = lines.indexOf('---', 1)
       if (end > 0) {
-        const description = lines.slice(1, end).find(line => /^description:\s*/i.test(line))
-        if (description) container.append(el('div', { class: 'lead' }, description.replace(/^description:\s*/i, '').replace(/^(['"])(.*)\1$/, '$2')))
+        const line = lines.slice(1, end).find(item => /^description:\s*/i.test(item))
+        if (line) description = line.replace(/^description:\s*/i, '').replace(/^(['"])(.*)\1$/, '$2')
         lines.splice(0, end + 1)
       }
     }
+    return { description, lines }
+  }
+  function markdown(text) {
+    const container = div('document')
+    const { description, lines } = frontMatter(text)
+    if (description) container.append(el('div', { class: 'lead' }, description))
     function inline(parent, value) {
       const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\([^)]+\))/g
       let last = 0

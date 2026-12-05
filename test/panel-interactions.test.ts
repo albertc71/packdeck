@@ -14,7 +14,7 @@ const fixtures = path.join(root, 'test', 'fixtures');
 const panel = path.join(root, 'desktop', 'src', 'panel');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-async function setup(t: import('node:test').TestContext) {
+async function setup(t: import('node:test').TestContext, answer: (name: string, result: any) => any = (_name, result) => result) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-dom-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
@@ -30,7 +30,7 @@ async function setup(t: import('node:test').TestContext) {
   t.after(() => dom.window.close());
   let snapshotGate: Promise<void> | undefined;
   dom.window.packdeckRequest = async (name: keyof typeof requests, input: never) => {
-    const result = requests[name](input);
+    const result = answer(name, requests[name](input));
     if (name === 'packdeck.snapshot' && snapshotGate) await snapshotGate;
     return result;
   };
@@ -154,4 +154,27 @@ test('reader Copy is off after a failed read and on for a loaded file', async t 
   button('settings.json').click(); await tick();
   assert.match(doc.querySelector('#messages .error')!.textContent!, /no file settings\.json/);
   assert.equal(button('Copy').disabled, true);
+});
+
+// The engine appends long warnings that start with an agent's name to the same effects list as the reload steps
+// (registerCodex in src/apply.ts). A warning is not a reload step: it must reach the plain notice whole and add no chip.
+test('switching keeps agent warnings out of the reload chips', async t => {
+  const warning = 'Codex: reported installing matt, but Packdeck found no copy of it in the Codex home /home/me/.codex, so Packdeck does not manage it and packdeck restore will not uninstall it';
+  const addWarning = (report: { effects: string[] }) => ({ ...report, effects: [...report.effects, warning] });
+  const { requests, doc, row, tick } = await setup(t, (name, result) => name !== 'packdeck.profile.switch' ? result : result.report ? { ...result, report: addWarning(result.report) } : addWarning(result));
+  requests['packdeck.profile.create']({ name: 'Daily' }); requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt' });
+  doc.querySelector<HTMLButtonElement>('[aria-label="Refresh"]')!.click(); await tick();
+  row('Daily').closest('li')!.querySelector<HTMLButtonElement>('[role=switch]')!.click(); await tick();
+  const chips = [...doc.querySelectorAll('#messages .info .chip')].map(chip => `${chip.firstChild?.textContent}: ${chip.getAttribute('title')}`);
+  assert.deepEqual(chips, EFFECTS.filter(effect => !effect.startsWith('Grok Build: ')));
+  assert.equal(doc.querySelector('#messages .notice:not(.info):not(.warn):not(.error) .text')?.textContent, warning);
+});
+
+// Library rows show each skill's description from its SKILL.md front matter, as the approved preview does.
+test('library skill rows show the description from each SKILL.md', async t => {
+  const { doc, nav, row, tick } = await setup(t);
+  nav('library'); row('matt').click(); await tick(); await tick();
+  const expected = fs.readFileSync(path.join(fixtures, 'matt', 'skills', 'tdd', 'SKILL.md'), 'utf8').match(/^description: (.*)$/m)![1];
+  const tdd = [...doc.querySelectorAll('.detail tr')].find(tr => tr.querySelector('.link')?.textContent === 'tdd');
+  assert.equal(tdd?.querySelector('.sub')?.textContent, expected);
 });
