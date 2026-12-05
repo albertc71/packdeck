@@ -245,7 +245,11 @@ function settingsExcerpts(text: string): { format: string; body: string }[] {
     const fence = /^([ \t]*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(rest);
     if (!fence) continue;
     const format = fence[3].toLowerCase() === "dotenv" ? "env" : fence[3].toLowerCase();
-    open = { close: new RegExp(String.raw`^[ \t]*${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks: [...containers], pad: fence[1].length, format, lines: [] };
+    // An opener indented four columns or more is indented code, which ends at the next written line indented less,
+    // so it is read as a fence inside a four-column container: an example it shows is still screened, and a settings
+    // fence after it is read on its own.
+    const code = fence[1].length >= 4;
+    open = { close: new RegExp(String.raw`^[ \t]*${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks: code ? [...containers, { quote: false, width: 4 }] : [...containers], pad: code ? fence[1].length - 4 : fence[1].length, format, lines: [] };
   }
   if (open) found.push({ format: open.format, body: open.lines.join("\n") });
   return found.filter((excerpt) => excerpt.format !== "" && LITERAL_FORMATS.test(`.${excerpt.format}`));
@@ -397,7 +401,15 @@ const QUOTED = 0;
 // before a letter is a Windows separator. A destination that does not close on its line is not a link, and is read
 // as any other path, so a name running on after it has no known end.
 const ESCAPABLE = String.raw`[!-/:-@[-\x60{-~]`;
-const ANGLE_LINK = new RegExp(String.raw`(?<=\](?:\(|:)[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)?<)(?:/(?!${SYSTEM})(?=[^\s>])|${HOME}${SEP}|[A-Za-z]:${SEP}|\\{2,}|file:)(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])*(?=>)`, "gi");
+const AT_ANGLE_LINK = String.raw`(?<=\](?:\(|:)[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)?<)`;
+const LOCAL_ROOT = String.raw`(?:/(?!${SYSTEM})(?=[^\s>])|${HOME}${SEP}|[A-Za-z]:${SEP}|\\{2,}|file:)`;
+const ANGLE_LINK = new RegExp(String.raw`${AT_ANGLE_LINK}(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])+(?=>)`, "g");
+// The whole destination is read first, then judged as written and with its escapes read, so <\/srv/plan.md> is
+// local too. One that opens with a local root, escaped or not, and does not close on its line has no known end.
+const LOCAL_START = new RegExp(String.raw`^${LOCAL_ROOT}`, "i");
+const ANGLE_OPEN = new RegExp(String.raw`${AT_ANGLE_LINK}\\?${LOCAL_ROOT}`, "i");
+const angleLinks = (text: string) => text.replace(ANGLE_LINK, (destination) =>
+  LOCAL_START.test(destination) || LOCAL_START.test(destination.replace(new RegExp(String.raw`\\(${ESCAPABLE})`, "g"), "$1")) ? "<local path>" : destination);
 const FILE_URL = 1;
 // The paths that may run on into words, for the ambiguity rule below: file URL, drive, network, Unix, home and
 // drive-root.
@@ -410,10 +422,12 @@ const LOCAL_PATHS = [
   // A first folder may hold spaces, as in /My Files/plan.md. Prose with a slash command and a later slash, as in
   // /review then A/B, reads the same way and is cleaned or held back as a path: a private path is never let through.
   // A closing tag, as in </b>, is not a path; a path in angle brackets, as in a Markdown link to </home/ann/x.md>, is.
-  new RegExp(String.raw`(?<![\w.~$/\\-])(?:(?<!<)|(?!/[A-Za-z][A-Za-z0-9-]*[ \t]*>))/(?!${SYSTEM})(?=\S)${POSIX_FIRST}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
-  new RegExp(String.raw`(?<![\w.~$/\\-])${HOME}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
+  // Markdown may escape the leading slash or tilde, as in \/srv/plan.md, and JSON doubles that backslash; a
+  // backslash after a word is a Windows separator instead, as in D:\Projects\/x.
+  new RegExp(String.raw`(?<![\w.~$/\\-])\\*(?:(?<!<)|(?!/[A-Za-z][A-Za-z0-9-]*[ \t]*>))/(?!${SYSTEM})(?=\S)${POSIX_FIRST}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
+  new RegExp(String.raw`(?<![\w.~$/\\-])\\*${HOME}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\:-])\\(?!\\)[A-Za-z0-9_$][A-Za-z0-9_$.-]+(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
-  new RegExp(String.raw`(?<![\w.~$/\\-])/root(?![\w-])`, "g"),
+  new RegExp(String.raw`(?<![\w.~$/\\-])\\*/root(?![\w-])`, "g"),
 ];
 
 // A local path written without quotes and followed on its line by more words, as in C:\Notes\Secret Plans then
@@ -429,8 +443,8 @@ const LOCAL_PATHS = [
 const AFTER_PATH = /^(?:[,;]*[ \t]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s"'<>|*?\\/:,;.!?)\]}])|[.,;:!?)\]}"'`>\\/]*[^\s.,;:!?)\]}"'`>\\/])/;
 
 export function ambiguousPathIn(text: string): boolean {
-  const rest = text.replace(LOCAL_PATHS[QUOTED], "<local path>").replace(ANGLE_LINK, "<local path>");
-  return UNQUOTED.some((at) => [...rest.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(match.index + match[0].length))));
+  const rest = angleLinks(text.replace(LOCAL_PATHS[QUOTED], "<local path>"));
+  return ANGLE_OPEN.test(rest) || UNQUOTED.some((at) => [...rest.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(match.index + match[0].length))));
 }
 
 export const AMBIGUOUS_PATH = "names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it";
@@ -445,7 +459,7 @@ export function withoutLocalPaths(text: string, home: string, others: string[] =
   const folders = [...new Set([path.resolve(home), os.homedir(), os.tmpdir(), ...others.map((folder) => path.resolve(folder))].flatMap((folder) => [folder, real(folder)]))]
     .filter((folder) => folder.length > 3)
     .sort((left, right) => right.length - left.length);
-  let result = text.replace(LOCAL_PATHS[QUOTED], (...args) => `${(args.at(-1) as { q: string }).q}<local path>`).replace(ANGLE_LINK, "<local path>").replace(LOCAL_PATHS[FILE_URL], "<local path>");
+  let result = angleLinks(text.replace(LOCAL_PATHS[QUOTED], (...args) => `${(args.at(-1) as { q: string }).q}<local path>`)).replace(LOCAL_PATHS[FILE_URL], "<local path>");
   for (const folder of folders) {
     const parts = folder.split(/[\\/]+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
     // Any run of backslashes or one slash between the folder's parts: a file may already escape a Windows path,
