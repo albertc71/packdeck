@@ -243,7 +243,9 @@ function settingsExcerpts(text: string): { format: string; body: string }[] {
       rest = rest.slice((quote ?? item)![0].length);
     }
     const fence = /^([ \t]*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(rest);
-    if (!fence) continue;
+    // A backtick fence's info string cannot hold a backtick, as CommonMark reads it, so ```a``` is inline code and opens
+    // nothing that could take in a later settings fence.
+    if (!fence || (fence[2][0] === "`" && rest.slice(fence[1].length + fence[2].length).includes("`"))) continue;
     const format = fence[3].toLowerCase() === "dotenv" ? "env" : fence[3].toLowerCase();
     // An opener indented four columns or more is indented code, which ends at the next written line indented less,
     // so it is read as a fence inside a four-column container: an example it shows is still screened, and a settings
@@ -329,6 +331,9 @@ const LIBRARY_CLASH = "The library already has another skill with this name, and
 // look like one loses more words, never fewer.
 const NEEDED_FOLDER = /, which belongs to the skill in [^]*$/;
 const NEEDED_SKILL = ", which belongs to another skill and is saved only when that skill is chosen too.";
+// The checks name a link target up to its first space, so a local one such as </Angle Budget.md> is named /Angle: the
+// start of a private name no path rule can tell from a slash command. A local target is written as <local path>.
+const OUTSIDE_TARGET = /^(Line \d+ refers to )([^]*)(, which is outside the skill and is not saved with it\.)$/;
 const libraryClash = (finding: CheckReport["findings"][number]) => finding.rule === "name-clash" && finding.file === null && !finding.clash;
 
 // A fix request, given the skills whose files it shares, also takes the name clashes among those skills or with the
@@ -355,7 +360,8 @@ export function findingsText(checks: CheckReport | null, sharedFiles?: string[],
     blocking: Boolean(finding.blocking),
     file: finding.file,
     line: finding.line,
-    message: libraryClash(finding) ? LIBRARY_CLASH : finding.needs ? finding.message.replace(NEEDED_FOLDER, NEEDED_SKILL) : finding.message,
+    message: libraryClash(finding) ? LIBRARY_CLASH : finding.needs ? finding.message.replace(NEEDED_FOLDER, NEEDED_SKILL)
+      : finding.rule === "outside-skill" ? finding.message.replace(OUTSIDE_TARGET, (whole, before: string, named: string, after: string) => localDestination(named) ? `${before}<local path>${after}` : whole) : finding.message,
   })), null, 2);
 }
 
@@ -409,14 +415,19 @@ const ANGLE_LINK = new RegExp(String.raw`${AT_ANGLE_LINK}(?:\\${ESCAPABLE}|\\(?!
 // local too. One that opens with a local root, escaped or not, and does not close on its line has no known end.
 const LOCAL_START = new RegExp(String.raw`^${LOCAL_ROOT}`, "i");
 const ANGLE_OPEN = new RegExp(String.raw`${AT_ANGLE_LINK}\\?${LOCAL_ROOT}`, "i");
-const angleLinks = (text: string) => text.replace(ANGLE_LINK, (destination) =>
-  LOCAL_START.test(destination) || LOCAL_START.test(destination.replace(new RegExp(String.raw`\\(${ESCAPABLE})`, "g"), "$1")) ? "<local path>" : destination);
+const localDestination = (destination: string) =>
+  LOCAL_START.test(destination) || LOCAL_START.test(destination.replace(new RegExp(String.raw`\\(${ESCAPABLE})`, "g"), "$1"));
+const angleLinks = (text: string) => text.replace(ANGLE_LINK, (destination) => localDestination(destination) ? "<local path>" : destination);
 const FILE_URL = 1;
 // The paths that may run on into words, for the ambiguity rule below: file URL, drive, network, Unix, home and
 // drive-root.
 const UNQUOTED = [FILE_URL, 2, 3, 4, 5, 6];
+// A quoted name straight under the root, as in "/Secret Plans.md" or "\Plans.md", is a path too when it reads as a
+// file or folder name, holding a dot or a space and none of the marks a Windows name cannot hold; a quoted slash
+// command such as `/review` or a pattern such as "\s.*" stays as written.
+const QUOTED_FILE = String.raw`(?=[^"'\x60<>|*?\\/\r\n]*[ .])[^"'\x60<>|*?\\/\r\n]+\k<q>`;
 const LOCAL_PATHS = [
-  new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})(?=\S)(?:(?!\k<q>)[^\\/\r\n])+/|/root(?![\w-])|${HOME}${SEP}|\\(?!\\)[A-Za-z0-9_$][A-Za-z0-9_$.-]+\\|file:)(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
+  new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})(?=\S)(?:(?:(?!\k<q>)[^\\/\r\n])+/|${QUOTED_FILE})|/root(?![\w-])|${HOME}${SEP}|\\(?!\\)(?:[A-Za-z0-9_$][A-Za-z0-9_$.-]+\\|(?=[A-Za-z0-9_$])${QUOTED_FILE})|file:)(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
   new RegExp(String.raw`\bfile:(?://[^\s/"'<>]*)?/[^\s"'<>]*?(?=[.,;:!?)\]]*(?:[\s"'<>]|$))`, "gi"),
   new RegExp(String.raw`(?<![\w~])[A-Za-z]:${SEP}(?:${INNER}${SEP})*(?:${LAST})?`, "g"),
   new RegExp(String.raw`(?<![\w:/\\~])(?:\\{2,}|//)(?:(?=\S)${INNER}(?=[\\/])|${FIRST})(?:${SEP}${INNER}(?=[\\/]))*(?:${SEP}${LAST})?`, "g"),

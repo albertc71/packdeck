@@ -633,7 +633,9 @@ test("credential stores and fields stay out of a request whatever their names or
   // A closing marker is indented at most three columns, so one indented further is a line of the settings block, while
   // a marker indented three columns closes it and the words after it are prose.
   write("skills/deploy/notes/overindented-close.md", "```properties\nname   deploy\n    ```\ndb.password   overindented-hunter2\n```\n");
-  write("skills/deploy/notes/closed-excerpt.md", "```properties\nname   deploy\n   ```\nThe password   is rotated weekly by the team.\n");
+  write("skills/deploy/notes/closed-excerpt.md", "```properties\nname   deploy\n   ```\ndb.password   rotates weekly.\n");
+  // A backtick fence's info string cannot hold a backtick, so this line is inline code and opens no fence.
+  write("skills/deploy/notes/inline-backticks.md", "```inline``` is code, not a fence.\n```properties\ndb.password   inline-hunter2\n```\n");
   write("skills/deploy/notes/excerpt-json.md", "Use these settings:\n\n```json\n{\"spring.datasource.password\":\n{\"value\": \"excerpt-json-hunter2\"}}\n```\n");
   // Whole placeholders in settings stay shared.
   write("skills/deploy/settings/template.yaml", "token: <your token>\npassword: ''\nsecret:\nname: deploy\n");
@@ -658,6 +660,7 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/first-word.md", "looks like it holds a credential"],
     ["skills/deploy/notes/indented-code.md", "looks like it holds a credential"],
     ["skills/deploy/notes/indented-excerpt.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/inline-backticks.md", "looks like it holds a credential"],
     ["skills/deploy/notes/item-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/listed-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/listed-quote-excerpt.md", "looks like it holds a credential"],
@@ -740,6 +743,8 @@ test("a review request names no absolute path of any computer, and shares only t
     // A backslash before a letter is a Windows separator, so this names a file at the root of the current drive.
     "Drive root link: [notes](<\\Drive Root.md>).",
     "Web link: [site](<https://example.com/Public Page>).",
+    // A quoted name straight under the root is a path, though a quoted slash command is not.
+    "Quoted root file: \"/Quoted Root.md\" and '\\Quoted Drive.md', run `/review`.",
     "Short: /Morgan Archive/budget.md.",
     "Program: C:\\Program Files\\Acme Corp\\morgan private\\secret plan.md.",
     // A home path, a path from the drive's root and a file URL name local files as the checks read them.
@@ -781,12 +786,14 @@ test("a review request names no absolute path of any computer, and shares only t
   }
   assert.doesNotMatch(security.prompt.text, /Secret|Plans live|Escaped Plans|Short Plans|Drive Plans/);
   assert.match(security.prompt.text, /Source: ~\./);
-  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget", "team:alpha", "it's mine", "angle ledger", "/srv", "Angle Budget", "Padded Budget", "Quoted Budget", "Escaped Budget", "Escaped Root", "Drive Root"]) {
+  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget", "team:alpha", "it's mine", "angle ledger", "/srv", "Angle Budget", "Padded Budget", "Quoted Budget", "Escaped Budget", "Escaped Root", "Drive Root", "Quoted Root", "Quoted Drive"]) {
     assert.equal(security.prompt.text.includes(local), false, local);
   }
+  // The checks name a link target only up to its first space, so a finding about </Angle Budget.md> would name /Angle.
+  assert.deepEqual([...new Set(security.prompt.text.match(/refers to [^,]*/g))], ["refers to <local path>"]);
   assert.match(security.prompt.text, /Runs \/usr\/bin\/env node with \.\/scripts\/run\.sh\./);
   assert.match(security.prompt.text, /Program: <local path>\./);
-  assert.match(security.prompt.text, /Quoted angle link: \[notes\]\(\\n> <<local path>>\)\.\\nEscaped angle link: \[notes\]\(<<local path>>\)\.\\nEscaped root link: \[notes\]\(<<local path>>\)\.\\nDrive root link: \[notes\]\(<<local path>>\)\.\\nWeb link: \[site\]\(<https:\/\/example\.com\/Public Page>\)\./);
+  assert.match(security.prompt.text, /Quoted angle link: \[notes\]\(\\n> <<local path>>\)\.\\nEscaped angle link: \[notes\]\(<<local path>>\)\.\\nEscaped root link: \[notes\]\(<<local path>>\)\.\\nDrive root link: \[notes\]\(<<local path>>\)\.\\nWeb link: \[site\]\(<https:\/\/example\.com\/Public Page>\)\.\\nQuoted root file: \\"<local path>\\" and '<local path>', run `\/review`\./);
   assert.match(security.prompt.text, /Home: <local path>\.\\nUser home: <local path>\.\\nDrive root: <local path>\./);
   assert.match(security.prompt.text, /Link: <local path>\.\\nHost link: <local path>\./);
   assert.match(security.prompt.text, /Quoted Unix: \\"<local path>\\" and '<local path>'\./);
@@ -1266,8 +1273,17 @@ test("the packdeck command refuses nested credentials and punctuated paths, keep
   assert.equal(overindented.status, 1);
   assert.match(overindented.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${overindented.stdout}${overindented.stderr}`, /hunter2/);
-  const closedExcerpt = run(env, "stage", "build", "--text", "```properties\nname   deploy\n   ```\nThe password   is rotated weekly by the team.", "--json");
+  const closedExcerpt = run(env, "stage", "build", "--text", "```properties\nname   deploy\n   ```\ndb.password   rotates weekly.", "--json");
   assert.equal(closedExcerpt.status, 0, closedExcerpt.stderr);
+  const inlineBackticks = run(env, "stage", "build", "--text", "```inline``` is code, not a fence.\n```properties\ndb.password   cli-hunter2\n```", "--json");
+  assert.equal(inlineBackticks.status, 1);
+  assert.match(inlineBackticks.stderr, /looks like it holds a credential/);
+  assert.doesNotMatch(`${inlineBackticks.stdout}${inlineBackticks.stderr}`, /hunter2/);
+  const quotedRoot = run(env, "stage", "build", "--text", "Keep \"/Quoted Root.md\" and '\\Quoted Drive.md' as `/review` says.", "--json");
+  assert.equal(quotedRoot.status, 0, quotedRoot.stderr);
+  const quotedRootRequest = run(env, "request", JSON.parse(quotedRoot.stdout).id);
+  assert.match(quotedRootRequest.stdout, /Keep "<local path>" and '<local path>' as `\/review` says\./);
+  assert.doesNotMatch(`${quotedRootRequest.stdout}${quotedRootRequest.stderr}`, /Quoted Root|Quoted Drive/);
   const unclosedDrive = run(env, "stage", "build", "--text", "Keep notes like [notes](<\\Drive Plans.md) for later.", "--json");
   assert.equal(unclosedDrive.status, 1);
   assert.match(unclosedDrive.stderr, /names a local path without quotes whose end cannot be told apart/);
