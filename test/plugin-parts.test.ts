@@ -960,6 +960,30 @@ test("a launch names a file through the plugin root only as the agent is given i
   assert.equal(refused("option"), notAFile);
 });
 
+// A pack may spell a path through the plugin root in more than one way; the agent is given the one path Packdeck
+// checked and copied, so on macOS and Linux a backslash, which is part of a name there, cannot name another file.
+test("a launch is written with the path through the plugin root that was checked", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "toolkit");
+  fs.cpSync(toolkit, source, { recursive: true });
+  fs.writeFileSync(path.join(source, ".mcp.json"), JSON.stringify({ mcpServers: { spelled: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}\\servers\\..\\servers\\notes.js"] } } }));
+  const hooksFile = path.join(source, "hooks", "hooks.json");
+  fs.writeFileSync(hooksFile, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/servers/.//notes.js" }] }] } }));
+  const homes = defaultHomes(path.join(root, "homes"));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const pack = engine.add(source);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  for (const part of engine.parts() as (Part & { id: string; hash: string })[]) if (part.label === "tool server spelled" || part.label === "hook on Stop") engine.allowPart(part.id, part.hash);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const servers = JSON.parse(fs.readFileSync(path.join(plugin, ".mcp.json"), "utf8")).mcpServers;
+  assert.deepEqual(servers.spelled.args, [`\${CLAUDE_PLUGIN_ROOT}/parts/${alias}/servers/notes.js`]);
+  const [hook] = JSON.parse(fs.readFileSync(path.join(plugin, "hooks", "hooks.json"), "utf8")).hooks.Stop[0].hooks;
+  assert.ok(hook.command.endsWith(` "\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/servers/notes.js`), hook.command);
+});
+
 // macOS and Linux decide whether a script run directly can start from its executable mode; the written copy keeps it,
 // and a script not marked executable is refused rather than switched on to fail.
 test("a hook script run directly keeps its executable mode and one without it is refused", { skip: process.platform === "win32" && "Windows has no executable mode" }, (t) => {
@@ -1483,6 +1507,71 @@ test("restore leaves the setting of an Antigravity copy Packdeck did not install
   assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
 });
 
+// The copy is checked once more at the settings write itself, after the work before it, so a copy replaced at that
+// moment keeps Antigravity's setting as it is: neither a switch nor restore writes the file.
+test("a switch or restore leaves Antigravity's setting when the copy is replaced at the write itself", (t) => {
+  const { homes, engine, plugin } = withRunner(t, (homes, agent, args) => {
+    if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
+    const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+    fs.rmSync(copy, { recursive: true, force: true });
+    fs.cpSync(args[2], copy, { recursive: true });
+  });
+  const settings = path.join(homes.gemini, "config.json");
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  let armed = false;
+  const hooked = openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: [path.dirname(homes.packdeck)],
+    registerWithCli: false,
+    beforeWrite: (file) => {
+      if (!armed || path.resolve(file) !== path.resolve(settings)) return;
+      armed = false;
+      fs.rmSync(copy, { recursive: true, force: true });
+      fs.cpSync(plugin, copy, { recursive: true });
+      fs.writeFileSync(path.join(copy, "mine.txt"), "put here by hand");
+    },
+  });
+  const notWritten = new RegExp(`Antigravity's copy at .*pd-work is not the one Packdeck installed.*; Antigravity's settings were not written`);
+  const on = fs.readFileSync(settings, "utf8");
+  armed = true;
+  assert.throws(() => hooked.off("Work"), notWritten);
+  assert.equal(fs.readFileSync(settings, "utf8"), on);
+  // Packdeck installs its own copy again, and restore meets the same replacement as it puts the setting back.
+  fs.rmSync(copy, { recursive: true });
+  engine.off("Work");
+  engine.on("Work");
+  const again = fs.readFileSync(settings, "utf8");
+  armed = true;
+  assert.throws(() => hooked.restore(), notWritten);
+  assert.equal(fs.readFileSync(settings, "utf8"), again);
+  assert.equal(fs.readFileSync(path.join(copy, "mine.txt"), "utf8"), "put here by hand");
+});
+
+// Packdeck keeps what it installed for each Antigravity home's own copy, so installing the profile in a second home
+// leaves the first home's copy known as Packdeck's, and restore there still puts its setting back.
+test("installing in a second Antigravity home keeps the first home's copy as Packdeck's", (t) => {
+  const install = (gemini: string, agent: string, args: string[]) => {
+    if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
+    const copy = path.join(gemini, "plugins", path.basename(args[2]));
+    fs.rmSync(copy, { recursive: true, force: true });
+    fs.cpSync(args[2], copy, { recursive: true });
+  };
+  const { homes } = withRunner(t, (homes, agent, args) => install(homes.gemini, agent, args));
+  const settings = path.join(homes.gemini, "config.json");
+  assert.ok(JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"], "Antigravity has a setting for the first copy");
+  const elsewhere = { ...homes, gemini: path.join(path.dirname(homes.packdeck), "other-gemini") };
+  const runner: CommandRunner = { run: (agent, args) => (install(elsewhere.gemini, agent, args), success) };
+  const second = openEngine({ home: homes.packdeck, homes: elsewhere, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner });
+  second.off("Work");
+  second.on("Work");
+  assert.ok(fs.existsSync(path.join(elsewhere.gemini, "plugins", "pd-work")), "the profile was installed in the second home");
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const effects = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: false }).restore();
+  assert.ok(!effects.some((line) => line.startsWith(`Antigravity's copy at ${copy} `)), effects.join("\n"));
+  assert.equal(JSON.parse(fs.readFileSync(settings, "utf8")).plugins?.["pd-work"], undefined);
+});
+
 // Packdeck's install is known by every file and folder it left, so a copy changed in place, or holding a link whose
 // target Packdeck cannot see change, is no longer the one Packdeck installed.
 test("an Antigravity copy changed in place or holding a link is left as it is", (t) => {
@@ -1584,6 +1673,38 @@ test("a folder a copy's manifest names again and again is listed and read once",
   readPayload(folderSource(root));
   assert.deepEqual(listed.filter((folder) => folder === "commands"), ["commands"]);
   assert.deepEqual(read.filter((file) => file === path.join("commands", "a.md")), [path.join("commands", "a.md")]);
+});
+
+// A folder inside one already walked, or the same folder or file under another letter case on a volume that ignores
+// case, is one place: reading it again would repeat work, and a declaration read twice would count twice.
+test("a folder named inside another, or by another letter case, is listed and read once", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, ".claude-plugin"));
+  fs.mkdirSync(path.join(root, "commands", "git"), { recursive: true });
+  fs.mkdirSync(path.join(root, "hooks"));
+  fs.writeFileSync(path.join(root, "commands", "git", "b.md"), "---\ndescription: b\n---\nB\n");
+  fs.writeFileSync(path.join(root, "hooks", "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo done" }] }] } }));
+  const caseless = fs.existsSync(path.join(root, "COMMANDS"));
+  const manifest = { name: "copy", commands: ["./commands", "commands/git", ...(caseless ? ["Commands/GIT"] : [])], ...(caseless ? { hooks: "HOOKS/hooks.json" } : {}) };
+  fs.writeFileSync(path.join(root, ".claude-plugin", "plugin.json"), JSON.stringify(manifest));
+  const listed: string[] = [];
+  const read: string[] = [];
+  const opendir = fs.opendirSync;
+  const readFile = fs.readFileSync;
+  t.mock.method(fs, "opendirSync", (folder: string, ...rest: []) => (listed.push(path.relative(root, folder).toLowerCase()), opendir(folder, ...rest)));
+  t.mock.method(fs, "readFileSync", (file: string, ...rest: []) => (read.push(path.relative(root, String(file)).toLowerCase()), readFile(file, ...rest)));
+  // The source answers a repeated listing from memory, so the walk itself is counted where it asks the source.
+  const source = folderSource(root);
+  const asked: string[] = [];
+  const payload = readPayload({ ...source, list: (relative) => (asked.push(source.spell!(relative).toLowerCase()), source.list(relative)) });
+  // Once to walk it, and once for each place the manifest names it, to learn that it is a folder.
+  const named = manifest.commands.filter((place) => place.toLowerCase() === "commands/git").length;
+  assert.equal(asked.filter((folder) => folder === "commands/git").length, 1 + named, asked.join(", "));
+  assert.deepEqual(listed.filter((folder) => folder === path.join("commands", "git")), [path.join("commands", "git")]);
+  assert.deepEqual(read.filter((file) => file === path.join("commands", "git", "b.md")), [path.join("commands", "git", "b.md")]);
+  assert.deepEqual(payload.declarations.map((item) => item.file), ["hooks/hooks.json"]);
+  assert.deepEqual(payload.unreadable, []);
 });
 
 test("a copy's files count once against the reading limit, and a folder past it is named", (t) => {
