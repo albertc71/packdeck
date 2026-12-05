@@ -478,7 +478,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
       // fetched here stays.
       tunnel.close();
       context.received += tunnel.received;
-      fs.rmSync(context.files, { recursive: true, force: true });
+      removeTree(context.files, true);
       return resolveStage(context, found.stage, undefined);
     }
     if (found.stage.subpath) subpath = [...pathParts, ...found.stage.subpath.split("/")].join("/");
