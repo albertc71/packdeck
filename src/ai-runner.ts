@@ -1,7 +1,7 @@
 // One runner for every AI route, shaped like a session factory: a route names its backend, a backend takes
 // one request spec and answers with reply text. Each Send is a single call with no tools and no history.
 // The Codex call follows Pi 1.5.0's api/openai-codex-responses.js (MIT) for its address, headers and body.
-import { PackdeckError } from "./store.ts";
+import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import { isRoute, type AccountStore, type RouteId } from "./accounts.ts";
 import { errorCode, freshAccount, PROVIDER_ENDPOINTS, readLimited, stopReason, type Endpoints } from "./sign-in.ts";
 import { antigravitySend, type AgyProgram, type SendPurpose } from "./antigravity.ts";
@@ -210,8 +210,8 @@ async function withLimits<T>(spec: SendSpec, work: (signal: AbortSignal) => Prom
     return await work(controller.signal);
   } catch (error) {
     // Whatever was waiting when the Send was stopped - the refresh lock, a token call, the reply, the claude
-    // program - reports why the Send stopped, not its own words for an abort.
-    if (controller.signal.aborted) throw stopReason(controller.signal, "Send cancelled");
+    // program - reports why the Send stopped, not its own words for an abort, unless the program may still run.
+    if (controller.signal.aborted && !(error instanceof StopNotConfirmed)) throw stopReason(controller.signal, "Send cancelled");
     throw error;
   } finally {
     clearTimeout(timer);

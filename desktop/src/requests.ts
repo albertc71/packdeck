@@ -13,8 +13,9 @@ const AI_STARTS = new Set(["packdeck.send", "packdeck.account.connect", "packdec
 
 // Hands the panel's requests to the engine process and decides when a quit may go ahead. env is the
 // environment the engine starts with, which on macOS and Linux waits for the login-shell lookup; fork starts
-// the engine; quit is asked for again once the last request a quit waits on has answered.
-export function createRequests(options: { env: Promise<NodeJS.ProcessEnv>; fork: (env: NodeJS.ProcessEnv) => EngineProcess; quit: () => void }) {
+// the engine; quit is asked for again once the last request a quit waits on has answered; stopFailed is told,
+// before that quit, when the engine could not confirm that a program it started has stopped.
+export function createRequests(options: { env: Promise<NodeJS.ProcessEnv>; fork: (env: NodeJS.ProcessEnv) => EngineProcess; quit: () => void; stopFailed: (message: string) => void }) {
   let worker: EngineProcess | null = null;
   let quitting = false;
   let nextId = 1;
@@ -64,7 +65,9 @@ export function createRequests(options: { env: Promise<NodeJS.ProcessEnv>; fork:
     beginQuit(): boolean {
       if (!quitting && worker) {
         const id = nextId++;
-        pending.set(id, () => undefined);
+        pending.set(id, (answer) => {
+          if (!answer.ok) options.stopFailed(answer.message);
+        });
         worker.postMessage({ id, name: "packdeck.stop-ai", input: {} });
       }
       quitting = true;

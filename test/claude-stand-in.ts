@@ -14,14 +14,18 @@ const args = process.argv.slice(2);
 // Written whole under another name first, so a test polling for the record never reads half of it.
 function record(stdin: string, descendant?: number) {
   const file = process.env.CLAUDE_STAND_IN_RECORD!;
-  fs.writeFileSync(`${file}.part`, JSON.stringify({ args, env: process.env, cwd: process.cwd(), cwdEntries: fs.readdirSync(process.cwd()), stdin, pid: process.pid, descendant }));
+  fs.writeFileSync(`${file}.part`, JSON.stringify({ args, env: process.env, cwd: process.cwd(), cwdEntries: fs.readdirSync(process.cwd()), stdin, pid: process.pid, parent: process.ppid, descendant }));
   fs.renameSync(`${file}.part`, file);
 }
 
 // A program claude started that keeps running after claude exits, as a tool or helper process could. With
 // holdOutput it writes to claude's own standard output, so that output stays open while it runs.
 function startDescendant(holdOutput: boolean): number {
-  const child = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { stdio: ["ignore", holdOutput ? "inherit" : "ignore", "ignore"] });
+  // On Windows Node puts a child it starts in a job that ends it with its parent, which would end this program
+  // before Packdeck's own cleanup is tested; detached keeps it in Packdeck's job only. On macOS and Linux detached
+  // would leave Packdeck's process group, so there it stays attached.
+  const detached = process.platform === "win32";
+  const child = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { stdio: ["ignore", holdOutput ? "inherit" : "ignore", "ignore"], detached });
   child.unref();
   return child.pid!;
 }
@@ -33,7 +37,7 @@ if (args[0] === "--help" && mode === "hang-help") {
 } else if (args[0] === "--help") {
   const help = fs.readFileSync(path.join(providers, "claude-help.txt"), "utf8");
   // An older Claude Code: the same help without the --tools option.
-  process.stdout.write(mode === "no-tools-flag" ? help.replace(/^ {2}--tools <tools\.\.\.>.*\n(^ {20,}.*\n)*/m, "") : help);
+  process.stdout.write(mode === "no-tools-flag" ? help.replace(/^ {2}--tools <tools\.\.\.>.*\r?\n(^ {20,}.*\r?\n)*/m, "") : help);
 } else if (args.join(" ") === "--setting-sources  --strict-mcp-config auth status --json") {
   // Answers only when asked with the isolation flags; asked any other way, it falls through to the unexpected case.
   const status = JSON.parse(fs.readFileSync(path.join(providers, "claude-auth-status.json"), "utf8"));
@@ -48,6 +52,11 @@ if (args[0] === "--help" && mode === "hang-help") {
   const notSignedIn = () => JSON.parse(fs.readFileSync(path.join(providers, "claude-not-signed-in.json"), "utf8"));
   const reply = () => JSON.parse(fs.readFileSync(path.join(providers, "claude-mix-reply.json"), "utf8"));
   if (mode === "hang") {
+    record(stdin, startDescendant(false));
+    setInterval(() => undefined, 1000);
+  } else if (mode === "reply-then-hang") {
+    // The whole reply is out before the run is stopped, as when a cancel lands just as claude finishes.
+    process.stdout.write(JSON.stringify(reply()));
     record(stdin, startDescendant(false));
     setInterval(() => undefined, 1000);
   } else if (mode === "leaves-descendant" || mode === "descendant-holds-output") {
