@@ -428,7 +428,8 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
   }
 
   function antigravityFolder(): string {
-    makeHome();
+    // The accounts folder is checked before anything is made in it, so a refusal leaves it as it was.
+    secureFolder();
     let made = true;
     try {
       fs.mkdirSync(antigravityPath, { mode: 0o700 });
@@ -438,7 +439,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     }
     assertPlainAntigravity();
     if (made) makePrivate(antigravityPath, antigravityWhat);
-    assertPrivate([[home, `the accounts folder ${home}`], [antigravityPath, antigravityWhat]], hooks);
+    assertPrivate([[antigravityPath, antigravityWhat]], hooks);
     return antigravityPath;
   }
 
