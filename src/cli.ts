@@ -2,7 +2,9 @@
 import fs from "node:fs";
 import { PackdeckError } from "./store.ts";
 import { engineFromEnv } from "./engine.ts";
-import { readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
+import readline from "node:readline";
+import { PASTED_DRAFT_BYTES, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
+import type { SignInEvent } from "./sign-in.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
 const asJson = process.argv.includes("--json");
@@ -34,7 +36,7 @@ async function main(): Promise<void> {
   if (command === "validate") {
     const id = required(rest[0], "validate needs a draft id");
     const draft = required(flag(rest, "--draft"), "validate needs --draft");
-    if (fs.statSync(draft).size > 65536) throw new PackdeckError("draft is too large");
+    if (fs.statSync(draft).size > PASTED_DRAFT_BYTES) throw new PackdeckError("draft is too large");
     emit(engine.validateDraft(id, JSON.parse(fs.readFileSync(draft, "utf8"))));
     return;
   }
@@ -60,6 +62,54 @@ async function main(): Promise<void> {
       return;
     }
     emit(prompt);
+    return;
+  }
+  if (command === "routes") {
+    emit(engine.routes());
+    return;
+  }
+  if (command === "account" && rest[0] === "list") {
+    emit(engine.accounts());
+    return;
+  }
+  if (command === "account" && rest[0] === "disconnect") {
+    emit(engine.disconnect(required(rest[1], "account disconnect needs an account id: codex or grok")));
+    return;
+  }
+  if (command === "account" && rest[0] === "connect") {
+    const route = required(rest[1], "account connect needs codex or grok");
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    const lines = readline.createInterface({ input: process.stdin, terminal: false });
+    // A pasted address finishes the ChatGPT sign-in when the browser cannot reach the local return address.
+    const pasted = (signal: AbortSignal) => new Promise<string>((resolve) => {
+      const take = (line: string) => {
+        if (!line.trim()) return;
+        lines.off("line", take);
+        resolve(line);
+      };
+      lines.on("line", take);
+      signal.addEventListener("abort", () => lines.off("line", take), { once: true });
+    });
+    try {
+      const account = await engine.connect(route, { signal: controller.signal, emit: signInEvent, pasted });
+      if (!asJson) emit({ connected: account.route, account: account.label ?? null });
+    } finally {
+      lines.close();
+    }
+    return;
+  }
+  if (command === "send") {
+    const id = required(rest[0], "send needs a draft id");
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    emit(await engine.send(id, {
+      agent: required(flag(rest, "--agent"), "send needs --agent codex or grok"),
+      sha256: required(flag(rest, "--request"), "send needs --request with the sha256 that packdeck request showed"),
+      text: required(flag(rest, "--text"), "send needs the same --text as packdeck request"),
+      model: flag(rest, "--model"),
+      signal: controller.signal,
+    }));
     return;
   }
   if (command === "cancel") {
@@ -157,7 +207,19 @@ async function main(): Promise<void> {
     emit({ restored: true });
     return;
   }
-  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage mix, inspect, check, prompts, request, validate, confirm, cancel, list, scan, profile create, profile add, profile remove, on, off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+}
+
+// --json prints one JSON object per line as the sign-in moves, for the desktop app to follow.
+function signInEvent(event: SignInEvent): void {
+  if (asJson) {
+    console.log(JSON.stringify(event));
+    return;
+  }
+  if (event.event === "port-busy") console.error(`Port ${event.port} is in use, often by the Codex program. After signing in, paste the address the browser shows here.`);
+  if (event.event === "link") console.error(`Open this link to sign in to ChatGPT:\n${event.url}${event.paste ? "\nIf the browser cannot come back to Packdeck, paste the address it shows here." : ""}`);
+  if (event.event === "device-code") console.error(`Open ${event.url} and enter the code ${event.code} to sign in to Grok. The code works for ${Math.round(event.expiresIn / 60)} minutes.`);
+  if (event.event === "connected") console.error(`Connected ${event.route}${event.label ? ` as ${event.label}` : ""}.`);
 }
 
 function brief(skill: { name: string; author: string; packId: string }): { name: string; author: string; packId: string } {

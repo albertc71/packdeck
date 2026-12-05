@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
@@ -25,17 +25,54 @@ import {
   scanInstalled,
 } from "./store.ts";
 import type { ApplyOptions, ApplyReport, Homes, Profile, SkillRecord } from "./types.ts";
-import { withWriteLock } from "./transaction.ts";
+import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
+import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from "./accounts.ts";
+import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
+import { createRunner } from "./ai-runner.ts";
+import { parseReplyText, PASTED_DRAFT_BYTES } from "./replies.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
+  // Packdeck's own sign-ins; without it every AI route is off.
+  accountsHome?: string;
+  endpoints?: Endpoints;
+}
+
+export interface SendRecord {
+  route: string;
+  model: string;
+  prompt: { id: "send"; version: number; sha256: string };
+  request: { prompt: { id: string; version: number }; sha256: string };
+  replySha256: string;
+  usage: Record<string, number> | null;
+  sentAt: number;
+}
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+// The JSON file a draft lives in: a mix is one file, a staged import has a folder.
+function draftFile(home: string, id: string): string | null {
+  if (!/^[0-9a-f-]{36}$/.test(id)) throw new PackdeckError("invalid draft id");
+  for (const file of [path.join(home, "drafts", `${id}.json`), path.join(home, "drafts", id, "draft.json")]) {
+    if (fs.existsSync(file)) return file;
+  }
+  return null;
 }
 
 export function openEngine(options: EngineOptions) {
   ensureHome(options.home);
+  let accounts: AccountStore | undefined;
+  const accountStore = (): AccountStore => {
+    if (!options.accountsHome) throw new PackdeckError("no Packdeck accounts folder is set");
+    accounts ??= openAccounts(options.accountsHome, options.home);
+    return accounts;
+  };
+  const runner = () => createRunner({ accounts: options.accountsHome ? accountStore() : null, endpoints: options.endpoints });
   const engine = {
     add(source: string, skillFolders: string[] = []) {
       return addPackAtomic(options.home, source, skillFolders);
@@ -66,8 +103,9 @@ export function openEngine(options: EngineOptions) {
         const label = choice.member.skillName ? "Single skill" : "Whole pack";
         return { code: choice.code, label: github ? `${label} ${choice.member.skillName ? `${choice.member.skillName} (${pack.id})` : pack.id}` : `${label} ${choice.code}` };
       });
-      const prompt = draft.kind === "mix" ? { prompt: renderPrompt("mix", { request: text, choices: choices.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }) } : {};
-      return { request: text, choices, response: { selection: ["selection codes"] }, ...prompt };
+      // The sha256 binds a Send to exactly this text: send renders it again and refuses any other.
+      const prompt = draft.kind === "mix" ? renderPrompt("mix", { request: text, choices: choices.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }) : null;
+      return { request: text, choices, response: { selection: ["selection codes"] }, ...(prompt ? { prompt, sha256: sha256(prompt.text) } : {}) };
     },
     check(id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
       return isImport(options.home, id) ? checkImport(options.home, id, review) : checkMix(options.home, options.homes.skillRoots, id, review);
@@ -83,6 +121,71 @@ export function openEngine(options: EngineOptions) {
     },
     cancelDraft(id: string) {
       return isImport(options.home, id) ? cancelImport(options.home, id) : cancelMix(options.home, id);
+    },
+    routes() {
+      return runner().routes();
+    },
+    accounts() {
+      return accountStore().list();
+    },
+    disconnect(id: string) {
+      return accountStore().remove(id);
+    },
+    connect(route: string, signIn: SignInOptions) {
+      if (!isRoute(route)) throw new PackdeckError("account connect needs codex or grok");
+      const store = accountStore();
+      const withEndpoints = { ...signIn, endpoints: signIn.endpoints ?? options.endpoints };
+      return route === "codex" ? connectCodex(store, withEndpoints) : connectGrok(store, withEndpoints);
+    },
+    // A Send replaces only the copy and paste: the text sent is the one request showed for this sha256, and the
+    // reply goes through the same validate step as a pasted reply. The library lock is held only to read the
+    // request and to apply the reply, never across the call, so cancel can remove the draft while it runs.
+    async send(id: string, input: { agent: string; sha256: string; text: string; model?: string; signal?: AbortSignal; timeoutMs?: number }) {
+      const backend = runner().backend(input.agent);
+      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
+      const shown = () => {
+        const request = engine.draftRequest(id, input.text);
+        if (!request.prompt) throw new PackdeckError("this draft's request has no prompt to send; copy its choices instead");
+        if (request.sha256 !== input.sha256) throw new PackdeckError("the request differs from the one shown for that sha256; run packdeck request again, read it, and send its sha256");
+        return request.prompt;
+      };
+      const prompt = withWriteLock(options.home, shown);
+      const system = getPrompt("send");
+      const controller = new AbortController();
+      const forward = () => controller.abort();
+      input.signal?.addEventListener("abort", forward, { once: true });
+      if (input.signal?.aborted) controller.abort();
+      const watch = setInterval(() => { if (!draftFile(options.home, id)) controller.abort(); }, 200);
+      let result;
+      try {
+        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs });
+      } catch (error) {
+        if (!draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
+        throw error;
+      } finally {
+        clearInterval(watch);
+        input.signal?.removeEventListener("abort", forward);
+      }
+      const reply = parseReplyText(result.text, PASTED_DRAFT_BYTES);
+      return withWriteLock(options.home, () => {
+        if (!draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
+        shown();
+        const validated = engine.validateDraft(id, reply);
+        const record: SendRecord = {
+          route: result.route,
+          model: result.model,
+          prompt: { id: "send", version: system.version, sha256: sha256(system.text) },
+          request: { prompt: { id: prompt.id, version: prompt.version }, sha256: input.sha256 },
+          replySha256: sha256(result.text),
+          usage: result.usage,
+          sentAt: Date.now(),
+        };
+        const file = draftFile(options.home, id)!;
+        const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+        saved.sends = [...(Array.isArray(saved.sends) ? saved.sends : []), record];
+        atomicWrite(file, JSON.stringify(saved));
+        return { draft: { ...validated, sends: saved.sends }, send: record };
+      });
     },
     list() {
       const packs = loadPacks(options.home);
@@ -227,6 +330,7 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
   const allowRoots = [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...homes.skillRoots.map((root) => root.path)];
   return openEngine({
     home: homes.packdeck,
+    accountsHome: accountsHomeFromEnv(env),
     homes,
     allowRoots,
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",

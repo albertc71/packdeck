@@ -1,0 +1,77 @@
+import fs from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Endpoints } from "../src/sign-in.ts";
+
+export const providers = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "providers");
+
+export interface Seen {
+  method: string;
+  path: string;
+  headers: IncomingMessage["headers"];
+  body: string;
+}
+
+export type Answer = (seen: Seen, response: ServerResponse) => void | Promise<void>;
+
+// A local stand-in for auth.openai.com, chatgpt.com, auth.x.ai and api.x.ai that answers each path with the
+// handler a test gives it and keeps every request it saw, so a test can read what Packdeck sent.
+export async function providerStandIn(answers: Record<string, Answer>) {
+  const seen: Seen[] = [];
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      const entry = { method: request.method ?? "", path: url.pathname, headers: request.headers, body: Buffer.concat(chunks).toString("utf8") };
+      seen.push(entry);
+      const answer = answers[`${entry.method} ${entry.path}`];
+      if (!answer) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: "not_found" }));
+        return;
+      }
+      void answer(entry, response);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+  const endpoints: Endpoints = {
+    openaiAuth: base,
+    codexResponses: `${base}/backend-api/codex/responses`,
+    xaiAuth: base,
+    xaiResponses: `${base}/v1/responses`,
+  };
+  return {
+    seen,
+    endpoints,
+    close: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }),
+  };
+}
+
+export function json(status: number, body: unknown): Answer {
+  return (_seen, response) => {
+    response.writeHead(status, { "content-type": "application/json" });
+    response.end(JSON.stringify(body));
+  };
+}
+
+export function stream(file: string): Answer {
+  return (_seen, response) => {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(fs.readFileSync(path.join(providers, file), "utf8"));
+  };
+}
+
+// An unsigned token with the claims the providers' tokens carry; Packdeck reads claims and never checks
+// signatures, since the provider checks its own token on every call.
+export function token(claims: Record<string, unknown>): string {
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `${part({ alg: "RS256", typ: "JWT" })}.${part(claims)}.c2lnbmF0dXJl`;
+}
+
+export function codexAccess(accountId = "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", seconds = 864000): string {
+  return token({ "https://api.openai.com/auth": { chatgpt_account_id: accountId, chatgpt_plan_type: "plus" }, exp: Math.floor(Date.now() / 1000) + seconds });
+}
