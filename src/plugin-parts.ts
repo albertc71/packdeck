@@ -127,6 +127,9 @@ export interface PluginParts {
   servers: ExecPart[];
   // Files Packdeck keeps for these parts, relative to the plugin root.
   files: string[];
+  // Of those, the manifests, configs, commands and subagents that declare parts, without the files the hooks and tool
+  // servers run, so a caller keeping only some declarations can keep only their support.
+  declarations: string[];
 }
 
 function posix(value: string): string {
@@ -785,7 +788,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
   });
   if (skillsOnly) {
     const support = [...new Set(inText.flatMap((part) => [...part.support.keys()]))].sort();
-    return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), files: support };
+    return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), files: support, declarations: [] };
   }
   const manifestFile = MANIFESTS.find((file) => readConfig(file) !== null) ?? null;
   const record = manifestFile ? readConfig(manifestFile)!.record : {};
@@ -833,9 +836,9 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
       serversIn(relative, config.record.mcpServers ?? config.record.servers ?? config.record);
     }
   }
-  for (const part of [...hooks, ...servers]) for (const file of part.support.keys()) configs.add(file);
-  const files = [...new Set([...configs, ...commands.map((part) => part.file), ...agents.map((part) => part.file)])].sort();
-  return { root, commands, agents, skills, hooks, servers, files };
+  const declarations = [...new Set([...configs, ...commands.map((part) => part.file), ...agents.map((part) => part.file)])].sort();
+  const files = [...new Set([...declarations, ...[...hooks, ...servers].flatMap((part) => [...part.support.keys()])])].sort();
+  return { root, commands, agents, skills, hooks, servers, files, declarations };
 }
 
 // The plugin roots of the manifests in a pack's files, for a plugin that brings parts and no skills. A manifest in a

@@ -990,19 +990,23 @@ for (const stop of [
   });
 }
 
-// Working out which plugin parts Save keeps lists the staged plugin's folders, reads its files and matches each kept
-// file against the links and the skills left out, once per stage, before the checks. A cancel or the two-minute limit
-// arriving partway through any of those stops the walk at its next step. Each kind of step is counted by the call it
-// makes once per folder or file within the walk.
-const retentionPlugin = (commands: number) => tarGz([
+// Working out which plugin parts Save keeps spells the links and skill folders as the disk does, lists the staged
+// plugin's folders, reads its files and matches each kept file against the links and the skills left out, once per
+// stage, before the checks. A cancel or the two-minute limit arriving partway through any of those stops the walk at
+// its next step. Each kind of step is counted by the call it makes once per path, folder or file within the walk. The
+// commands sit twenty to a folder, so a stop during the file reads lands among reads of a folder already listed.
+const retentionPlugin = (commands: number, skills = 0) => tarGz([
   { name: "SKILL.md", data: tddSkill },
   { name: ".claude-plugin/plugin.json", data: Buffer.from(JSON.stringify({ name: "many" })) },
-  ...Array.from({ length: commands }, (_, index) => ({ name: `commands/group${index}/command${index}.md`, data: Buffer.from(`Command ${index}`) })),
+  ...Array.from({ length: commands }, (_, index) => ({ name: `commands/group${Math.floor(index / 20)}/command${index}.md`, data: Buffer.from(`Command ${index}`) })),
+  ...Array.from({ length: skills }, (_, index) => ({ name: `skills/extra${index}/SKILL.md`, data: Buffer.from(`---\nname: extra${index}\ndescription: Extra skill ${index}.\n---\nBody ${index}\n`) })),
 ]);
-const retentionSteps: { name: string; spy: [object, string]; counts: (target: string) => boolean }[] = [
-  { name: "the folder listings", spy: [fs, "readdirSync"], counts: (target) => target.includes(`${path.sep}commands${path.sep}group`) },
-  { name: "the file reads", spy: [fs, "readFileSync"], counts: (target) => target.includes(`${path.sep}commands${path.sep}group`) },
-  { name: "the matching against links and skills left out", spy: [fs.realpathSync, "native"], counts: (target) => target.includes(`${path.sep}commands${path.sep}group`) },
+const inCommands = (target: string) => target.includes(`${path.sep}commands${path.sep}group`);
+const retentionSteps: { name: string; spy: [object, string]; counts: (target: string, stack: string) => boolean; skills: number }[] = [
+  { name: "the spelling of links and skill folders", spy: [fs.realpathSync, "native"], counts: (target, stack) => target.includes(`${path.sep}skills${path.sep}extra`) && /\bat spell \(/.test(stack) && !/\bat leftBehind \(/.test(stack), skills: 40 },
+  { name: "the folder listings", spy: [fs, "readdirSync"], counts: inCommands, skills: 0 },
+  { name: "the file reads", spy: [fs, "readFileSync"], counts: inCommands, skills: 0 },
+  { name: "the matching against links and skills left out", spy: [fs.realpathSync, "native"], counts: inCommands, skills: 0 },
 ];
 for (const step of retentionSteps) {
   for (const stop of [
@@ -1012,7 +1016,7 @@ for (const step of retentionSteps) {
     test(`${stop.name} arriving during ${step.name} that work out the plugin parts Save keeps stops that walk at its next step, and removes its scratch`, async (t) => {
       const { dir, env } = workspace();
       t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-      const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: retentionPlugin(2000) } });
+      const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: retentionPlugin(2000, step.skills) } });
       let id = "";
       let units = 0;
       const now = Date.now;
@@ -1022,7 +1026,8 @@ for (const step of retentionSteps) {
       const [owner, name] = step.spy;
       const original = (owner as Record<string, (...args: unknown[]) => unknown>)[name];
       t.mock.method(owner, name, function (this: unknown, target: unknown, ...rest: unknown[]) {
-        if (step.counts(String(target)) && /\bat retainedParts \(|\bat leftBehind \(/.test(new Error().stack ?? "") && ++units === 10) {
+        const stack = new Error().stack ?? "";
+        if (step.counts(String(target), stack) && /\bat retainedParts \(|\bat leftBehind \(/.test(stack) && ++units === 10) {
           if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);
           t.mock.method(Date, "now", () => now() + stop.jump);
         }

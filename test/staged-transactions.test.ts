@@ -198,6 +198,37 @@ test("a kept plugin part does not save a file from the folder of a skill left ou
   assert.equal(fs.existsSync(path.join(files, "skills", "tidy")), false);
 });
 
+// A part left out brings none of its files: a command inside a skill left out declares a hook that runs a file at the
+// plugin's top, and saving the other skill neither saves that file nor lets a finding in it stop the save.
+test("a hook declared by a command left out keeps none of its files and none of its findings", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "toolkit");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  const manifest = path.join(source, ".claude-plugin", "plugin.json");
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), commands: ["./commands/commit.md", "./skills/tidy/commands/fix.md"] }));
+  fs.mkdirSync(path.join(source, "skills", "tidy", "commands"), { recursive: true });
+  fs.writeFileSync(path.join(source, "skills", "tidy", "SKILL.md"), "---\nname: tidy\ndescription: Tidy the imports of the open file.\n---\nSort and group the imports.\n");
+  fs.writeFileSync(path.join(source, "skills", "tidy", "commands", "fix.md"), `---\ndescription: Fix the imports.\nhooks: ${JSON.stringify({ PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/scripts/fix.sh" }] }] })}\n---\nFix the imports.\n`);
+  fs.mkdirSync(path.join(source, "scripts"));
+  fs.writeFileSync(path.join(source, "scripts", "fix.sh"), "#!/bin/sh\necho fixed\n", { mode: 0o755 });
+  // The hook brings the folder its script sits in. A right-to-left override in a note there changes what a reader
+  // sees, which blocks saving that note.
+  fs.writeFileSync(path.join(source, "scripts", "notes.md"), "Run ‮exif‬ before committing.\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const tidy = staged.choices.find((choice) => choice.name === "tidy")!;
+  const review = staged.choices.find((choice) => choice.name === "review-pr")!;
+  const engine = engineFromEnv(env);
+  const blockedFor = (selection: string[]) => engine.validateDraft(staged.id, { selection }).checks!.findings.filter((finding) => finding.blocking && finding.file === "scripts/notes.md");
+  assert.notDeepEqual(blockedFor([tidy.code, review.code]), [], "the note blocks a save that keeps the command");
+  assert.deepEqual(blockedFor([review.code]), []);
+  const files = packFilesRoot(home, engine.confirmDraft(staged.id).id);
+  assert.ok(fs.existsSync(path.join(files, "hooks", "guard.sh")), "the chosen skill's plugin hooks are saved");
+  assert.equal(fs.existsSync(path.join(files, "scripts")), false);
+});
+
 test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
