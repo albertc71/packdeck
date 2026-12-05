@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { count, request, type Member, type Profile } from "./model"
-import { usePanel } from "./panel-state"
+import { useKeepShown, usePanel } from "./panel-state"
 import { Cap, EmptyView, IconButton, ListPane, Note, PackBadge, PanelSwitch, Row, Rows } from "./parts"
 
 export function Profiles() {
@@ -30,6 +30,7 @@ export function Profiles() {
       <Button type="submit" size="sm" disabled={busy}>Create</Button>
     </form>
   ) : null
+  useKeepShown("selected", (profileFor(state.selected) ?? profiles[0])?.name)
   if (!profiles.length) {
     if (!state.create) return <EmptyView kind="profiles" />
     return (

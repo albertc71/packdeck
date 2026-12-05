@@ -40,7 +40,7 @@ export function PanelSidebar() {
     </div>
   )
   return (
-    <Sidebar>
+    <Sidebar role="complementary">
       <SidebarHeader>
         <PackdeckBrand active={profiles.filter((p) => p.on).length} />
       </SidebarHeader>

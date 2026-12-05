@@ -10,6 +10,8 @@ Packdeck keeps a library under `~/.packdeck`. It packages each profile with loca
 
 The desktop app in `desktop` runs on Windows, macOS and Linux. Its window has a sidebar with Profiles, Library and Settings, a list and a detail pane for profiles and packs, and a reader for skill files. It follows the system light or dark theme. It can add and remove packs, scan existing skills, build and switch profiles, read skill files, and restore Packdeck's settings changes. Remove a pack's members from profiles before removing the pack. If Packdeck manages an individual skill switch from that pack, restore settings before removing it. See [desktop/README.md](desktop/README.md) to run it and build its installers.
 
+The repository's `npm test` includes tests of the desktop panel that build it, so run `npm install` in `desktop` as well as in this folder before running it.
+
 ## Commands
 
 ```text

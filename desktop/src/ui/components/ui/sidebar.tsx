@@ -44,6 +44,7 @@ function SidebarProvider({
   defaultOpen = true,
   open: openProp,
   onOpenChange: setOpenProp,
+  keyboardShortcut = true,
   className,
   style,
   children,
@@ -52,6 +53,8 @@ function SidebarProvider({
   defaultOpen?: boolean
   open?: boolean
   onOpenChange?: (open: boolean) => void
+  // false leaves Ctrl+B and Cmd+B to the page, for a sidebar whose open state follows something else.
+  keyboardShortcut?: boolean
 }) {
   const [_open, _setOpen] = React.useState(defaultOpen)
   const open = openProp ?? _open
@@ -72,6 +75,7 @@ function SidebarProvider({
   }, [setOpen])
 
   React.useEffect(() => {
+    if (!keyboardShortcut) return
     const handleKeyDown = (event: KeyboardEvent) => {
       if (
         event.key === SIDEBAR_KEYBOARD_SHORTCUT &&
@@ -84,7 +88,7 @@ function SidebarProvider({
 
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [toggleSidebar])
+  }, [toggleSidebar, keyboardShortcut])
 
   const state = open ? "expanded" : "collapsed"
 
