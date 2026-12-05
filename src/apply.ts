@@ -64,18 +64,7 @@ export function apply(
     path.join(options.homes.gemini, "skills.json"),
   ]);
   rememberHomes(state, options.homes);
-  const codex = bookKey(path.join(options.homes.codex, "config.toml"));
-  if (options.registerWithCli && options.runner) {
-    for (const profile of profiles) {
-      const slug = pluginSlug(profile.name);
-      const id = `${slug}@packdeck`;
-      if (hasCodexVersion(path.dirname(codex), slug) && !ownsCodexCopy(state.files[codex], path.dirname(codex), id)) {
-        throw new PackdeckError(
-          `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck switches nothing with agent commands on while it stays; ${codexChoices(path.dirname(codex), id)}`,
-        );
-      }
-    }
-  }
+  assertCodexCopiesOwned(options, state, bookKey(path.join(options.homes.codex, "config.toml")), profiles);
   // The yeses to write with are passed here by a switch, which has already saved them: a yes given is on record before
   // an agent can run its part, and a yes taken back is withdrawn before any plugin leaves it.
   const approvals = pending?.approvals ?? loadApprovals(home);
@@ -94,7 +83,7 @@ export function apply(
   const gemini = placeKey(options.homes.gemini);
   const mayChange = (slug: string) => {
     if (foreign.has(slug)) return false;
-    const refusal = foreignAntigravityCopy(gemini, state, slug);
+    const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
     if (refusal) {
       foreign.add(slug);
       foreignNotices.push(refusal);
@@ -206,16 +195,14 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
   const gemini = placeKey(options.homes.gemini);
   for (const profile of loadProfiles(home)) {
     const slug = pluginSlug(profile.name);
-    const refusal = foreignAntigravityCopy(gemini, state, slug);
-    // A copy is read only on a route checked to hold no link; one that cannot be checked is named unread.
+    // A copy is read only on a route checked to hold no link; one that cannot be checked is named unread. The guard
+    // comes after that read, just before agy installs into the home it opens.
     const copy = plainCopy(options.homes.gemini, gemini, slug);
-    if (copy === null) {
-      if (refusal) notices.push(refusal);
-      continue;
-    }
-    if (holding(copy).length === 0) continue;
+    if (copy !== null && holding(copy).length === 0) continue;
+    const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
     if (refusal) notices.push(refusal);
-    else if (!options.registerWithCli || !options.runner) {
+    if (copy === null || refusal) continue;
+    if (!options.registerWithCli || !options.runner) {
       notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${path.join(home, "generated", "marketplace", "plugins", slug)} to replace it`);
     } else {
       const result = runAgentCommand(options.runner, "agy", ["plugin", "install", path.join(home, "generated", "marketplace", "plugins", slug)]);
@@ -255,7 +242,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
         // Antigravity's own setting for a copy Packdeck did not install is left as it is, like the copy, in whichever
         // Antigravity home the setting is, checked as it is about to change.
         const plugin = /^json:plugins\/([^/]+)$/.exec(entry.pointer)?.[1];
-        const refusal = plugin && path.basename(journal.path) === "config.json" ? foreignAntigravityCopy(path.dirname(journal.path), state, plugin) : null;
+        const refusal = plugin && path.basename(journal.path) === "config.json" ? foreignAntigravityCopy(path.dirname(journal.path), path.dirname(journal.path), state, plugin) : null;
         if (refusal) {
           notices.push(refusal);
           continue;
@@ -898,7 +885,7 @@ function writeAgentSettings(
       }
     }
     return next;
-  });
+  }, (place) => assertCodexCopiesOwned(options, state, place, profiles));
 
   const changed: string[] = [];
   editOwned(home, state, gemini, options, (text, place) => {
@@ -1098,6 +1085,7 @@ function backupFirst(home: string, state: StateFile, given: string, original: st
 // stops the write rather than being lost, and so does a link that now leads elsewhere.
 function commitWrite(file: string, place: string, text: string, options: ApplyOptions, read: string | null, confirm?: () => void): void {
   options.beforeWrite?.(file);
+  samePlace(file, place, options);
   confirm?.();
   samePlace(file, place, options);
   fs.mkdirSync(path.dirname(place), { recursive: true });
@@ -1270,8 +1258,12 @@ function jsonArray(text: string, keyPath: string[], key: string): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
+// home is a Codex home's place. A cache folder reached through a link from it is counted as a copy Packdeck cannot
+// verify, as the copy audit counts it, and one missing counts as absent only when the folders on the way were seen plainly.
 function hasCodexVersion(home: string, slug: string): boolean {
   const cache = path.join(home, "plugins", "cache", "packdeck", slug);
+  if (missingPlainly(cache, home)) return false;
+  if (reachedThroughLink(cache, home)) return true;
   try {
     // Codex may leave the profile directory after removing its version directory.
     return fs.readdirSync(cache, { withFileTypes: true }).some((entry) => entry.isDirectory());
@@ -1295,9 +1287,12 @@ function keptCodexTables(codex: string, book: FileJournal): string[] {
 // Names each version directory Codex keeps for a plugin with the identity of the directory itself, so a copy put back
 // under the same name after the original was deleted does not read as the original. A file system that reports no
 // inode or no birth time cannot tell a new directory from the original, so such a copy has no identity (null) and is
-// never Packdeck's.
+// never Packdeck's. Nor is a copy reached through a link from the Codex home's place: its identity says nothing about
+// the route Codex itself takes.
 function codexVersions(home: string, slug: string): string | null {
   const cache = path.join(home, "plugins", "cache", "packdeck", slug);
+  if (missingPlainly(cache, home)) return "";
+  if (reachedThroughLink(cache, home)) return null;
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(cache, { withFileTypes: true });
@@ -1410,13 +1405,15 @@ function sameFile(a: string, b: string): boolean {
 // Ownership is kept for each copy's own folder, so installing a profile in one Antigravity home leaves the record of
 // its copy in another as it was.
 // home is the Antigravity home's place, found once by the caller, so every check of one switch or restore is of the
-// same copy; a home whose place is no longer itself, because a folder above it became a link, is not checked.
-function foreignAntigravityCopy(home: string, state: StateFile, slug: string): string | null {
+// same copy. configured is the home as agy and the settings reach it; once it no longer leads to home, as when its link
+// was pointed elsewhere or a folder above it became a link, the copy agy or a settings write would change is not the
+// one checked, so nothing is changed.
+function foreignAntigravityCopy(configured: string, home: string, state: StateFile, slug: string): string | null {
   if (!isPluginSlug(slug)) return null;
   // The copy is looked at from the home's place down, by the rule the audit reads copies by: a link on the way, even
   // one leading to a copy Packdeck installed, leaves it unchecked.
   const copy = path.join(home, "plugins", slug);
-  if (resolvedPlace(home) !== home) return `Antigravity's copy at ${copy} could not be checked, since a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  if (resolvedPlace(configured) !== home) return `Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`;
   try {
     fs.lstatSync(copy);
   } catch (error) {
@@ -1439,9 +1436,10 @@ function plainCopy(geminiHome: string, place: string, slug: string): string | nu
 const uncheckedAfterInstall = (copy: string) => `Antigravity's copy at ${copy} could not be checked after its install, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck does not count it as its own; it may still run hooks or tool servers`;
 
 // Checks each copy whose setting is about to be written once more, after the work since it was first checked, so a
-// copy replaced meanwhile keeps its setting as it is: nothing in the file is written.
+// copy replaced meanwhile keeps its setting as it is: nothing in the file is written. geminiHome is the settings
+// file's own folder, already checked to be the place written.
 function confirmAntigravity(geminiHome: string, state: StateFile, slugs: string[]): void {
-  const refusal = slugs.map((slug) => foreignAntigravityCopy(geminiHome, state, slug)).find((item) => item !== null);
+  const refusal = slugs.map((slug) => foreignAntigravityCopy(geminiHome, geminiHome, state, slug)).find((item) => item !== null);
   if (refusal) throw new PackdeckError(`${refusal}; Antigravity's settings were not written`);
 }
 
@@ -1455,6 +1453,23 @@ function ownsAntigravityCopy(recorded: unknown, copy: string): boolean {
 // A Codex plugin is Packdeck's only while Codex's cache holds the very copy it held when Codex reported Packdeck's own
 // install succeeded. A copy removed and installed again by hand under the same name, or one Packdeck never saw, is
 // not one Packdeck can verify it installed, and is left alone.
+// With agent commands on, a switch changes nothing while the Codex home holds a copy of a profile's plugin this library
+// cannot verify it installed. place is a Codex settings file's place: checked as a switch starts, and again at the
+// place Codex's settings are about to be written, which is where Codex then runs, should the home lead elsewhere by then.
+function assertCodexCopiesOwned(options: ApplyOptions, state: StateFile, place: string, profiles: Profile[]): void {
+  if (!options.registerWithCli || !options.runner) return;
+  const codex = path.dirname(place);
+  for (const profile of profiles) {
+    const slug = pluginSlug(profile.name);
+    const id = `${slug}@packdeck`;
+    if (hasCodexVersion(codex, slug) && !ownsCodexCopy(state.files[place], codex, id)) {
+      throw new PackdeckError(
+        `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck switches nothing with agent commands on while it stays; ${codexChoices(codex, id)}`,
+      );
+    }
+  }
+}
+
 function ownsCodexCopy(book: FileJournal | undefined, codex: string, id: string): boolean {
   const copy = book?.codexCopies?.[id];
   return Boolean(book?.codexInstalls?.includes(id) && copy && codexVersions(codex, id.split("@")[0]) === copy);
@@ -1504,7 +1519,7 @@ function registerCodex(
         // copy is there but this file system gives it no lasting identity, which a later switch does refuse.
         notices.push(
           copy === null
-            ? `Codex: installed ${id}, but this file system gives Packdeck no way to recognise that copy later, so Packdeck does not manage it and switches nothing with agent commands on while it stays; ${codexChoices(verified, id)}`
+            ? `Codex: installed ${id}, but Packdeck has no way to recognise that copy later, since this file system gives it no lasting identity or a folder on the way to it is a link, so Packdeck does not manage it and switches nothing with agent commands on while it stays; ${codexChoices(verified, id)}`
             : `Codex: reported installing ${id}, but Packdeck found no copy of it in the Codex home ${verified}, so Packdeck does not manage it and packdeck restore will not uninstall it`,
         );
       }
