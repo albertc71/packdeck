@@ -1,0 +1,135 @@
+// Checks the design system's Packdeck changes in the built gallery (npm run test:ui), from the approved plan
+// for adopting shadcn/ui: the sidebar stays in the window at the 760 px minimum and collapses to an icon rail
+// that shows only the logo, Input and Textarea keep 14 px text there, the switch is Packdeck's green, the
+// bundled Geist font loads, and nothing the design system needs is packed into the installer.
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { chromium, type Browser, type Page } from "playwright-core";
+
+const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const gallery = path.join(desktop, "dist-gallery", "gallery-main.mjs");
+
+let child: ChildProcess;
+let browser: Browser;
+let page: Page;
+let root: string;
+const problems: string[] = [];
+
+async function freePort(): Promise<number> {
+  const server = net.createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as net.AddressInfo;
+  server.close();
+  return port;
+}
+
+before(async () => {
+  assert.ok(fs.existsSync(gallery), "build the gallery first: node build.mjs --gallery");
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-gallery-"));
+  const port = await freePort();
+  const electron = createRequire(import.meta.url)("electron") as string;
+  child = spawn(electron, [gallery, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`], { stdio: "ignore" });
+  const endpoint = `http://127.0.0.1:${port}`;
+  for (let tries = 0; ; tries++) {
+    if (child.exitCode !== null) throw new Error(`The gallery exited with ${child.exitCode}`);
+    if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) break;
+    if (tries === 300) throw new Error("The gallery did not open its debugging port");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  browser = await chromium.connectOverCDP(endpoint);
+  const context = browser.contexts()[0];
+  page = context.pages()[0] ?? (await context.waitForEvent("page"));
+  page.on("console", (message) => { if (message.type() === "error" || message.type() === "warning") problems.push(message.text()); });
+  page.on("pageerror", (error) => problems.push(String(error)));
+  // Reloading after the listeners are attached catches what the first load printed before the test connected.
+  await page.reload();
+  await page.waitForSelector("[data-slot=sidebar]");
+  await page.evaluate(() => document.fonts.ready);
+  // Electron lets a page resize its own window; the window's 760 x 560 minimum stops it there.
+  await page.evaluate(() => window.resizeTo(760, 560));
+  await page.waitForFunction(() => window.outerWidth === 760 && window.outerHeight === 560);
+});
+
+after(async () => {
+  await browser?.close().catch(() => undefined);
+  if (child && child.exitCode === null && child.signalCode === null) {
+    const exited = once(child, "exit");
+    child.kill();
+    await exited;
+  }
+  if (root) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+});
+
+function sidebar() {
+  return page.evaluate(() => {
+    const container = document.querySelector("[data-slot=sidebar-container]")!;
+    const rect = container.getBoundingClientRect();
+    const badge = document.querySelector("[data-slot=packdeck-brand] [data-slot=badge]")!;
+    const logo = document.querySelector("[data-slot=packdeck-brand] svg")!.getBoundingClientRect();
+    return {
+      state: document.querySelector<HTMLElement>("[data-slot=sidebar]")!.dataset.state,
+      shown: getComputedStyle(container).display !== "none" && rect.left === 0 && rect.width > 0,
+      width: rect.width,
+      badgeShown: getComputedStyle(badge).display !== "none",
+      logo: [logo.width, logo.height],
+      sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    };
+  });
+}
+
+test("at the 760 px minimum the sidebar stays in the window, and collapses to a rail with only the logo", async () => {
+  const open = await sidebar();
+  assert.deepEqual(open, { state: "expanded", shown: true, width: 212, badgeShown: true, logo: [18, 18], sideways: 0 });
+  await page.locator("[data-slot=sidebar-trigger]").click();
+  await page.waitForFunction(() => document.querySelector("[data-slot=sidebar-container]")!.getBoundingClientRect().width === 48);
+  const rail = await sidebar();
+  assert.deepEqual(rail, { state: "collapsed", shown: true, width: 48, badgeShown: false, logo: [18, 18], sideways: 0 });
+  await page.locator("[data-slot=sidebar-trigger]").click();
+});
+
+test("Input and Textarea keep 14 px text at the 760 px minimum", async () => {
+  const sizes = await page.evaluate(() =>
+    ["input", "textarea"].map((slot) => getComputedStyle(document.querySelector(`[data-theme=light] [data-slot=${slot}]`)!).fontSize),
+  );
+  assert.deepEqual(sizes, ["14px", "14px"]);
+});
+
+test("the switch is Packdeck's green with a white thumb when on, in both themes, and flips on a click", async () => {
+  const on = await page.evaluate(() =>
+    ["light", "dark"].map((theme) => {
+      const track = document.querySelector(`[data-theme=${theme}] [data-slot=switch][aria-label=On]`)!;
+      return [getComputedStyle(track).backgroundColor, getComputedStyle(track.firstElementChild!).backgroundColor];
+    }),
+  );
+  // #16a34a in light and #22c55e in dark, the panel's own "on" green.
+  assert.deepEqual(on, [["rgb(22, 163, 74)", "rgb(255, 255, 255)"], ["rgb(34, 197, 94)", "rgb(255, 255, 255)"]]);
+  const off = page.locator("[data-theme=light] [data-slot=switch][aria-label=Off]");
+  assert.equal(await off.getAttribute("role"), "switch");
+  assert.equal(await off.getAttribute("aria-checked"), "false");
+  await off.click();
+  assert.equal(await off.getAttribute("aria-checked"), "true");
+  await off.click();
+});
+
+test("text is set in the bundled Geist at 13 px and the page loads with no errors or warnings", async () => {
+  const font = await page.evaluate(() => ({
+    geist: document.fonts.check('13px "Geist Variable"') && [...document.fonts].some((face) => face.family.includes("Geist") && face.status === "loaded"),
+    size: getComputedStyle(document.body).fontSize,
+  }));
+  assert.deepEqual(font, { geist: true, size: "13px" });
+  assert.deepEqual(problems, []);
+});
+
+test("the design system adds nothing to what the installer packs", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(desktop, "package.json"), "utf8"));
+  assert.equal(manifest.dependencies, undefined);
+  assert.deepEqual(manifest.build.files, ["dist/**/*", "package.json"]);
+});
