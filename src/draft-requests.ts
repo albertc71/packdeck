@@ -337,7 +337,8 @@ const LIBRARY_CLASH = "The library already has another skill with this name, and
 const NEEDED_FOLDER = /, which belongs to the skill in [^]*$/;
 const NEEDED_SKILL = ", which belongs to another skill and is saved only when that skill is chosen too.";
 // The checks name a link target up to its first space, so a local one such as </Angle Budget.md> is named /Angle: the
-// start of a private name no path rule can tell from a slash command. A local target is written as <local path>.
+// start of a private name no path rule can tell from a slash command. A local target is written as <local path>, and
+// so is any target from the root, system folders included: </usr Private/plan.md> is named /usr.
 const OUTSIDE_TARGET = /^(Line \d+ refers to )([^]*)(, which is outside the skill and is not saved with it\.)$/;
 const libraryClash = (finding: CheckReport["findings"][number]) => finding.rule === "name-clash" && finding.file === null && !finding.clash;
 
@@ -366,7 +367,7 @@ export function findingsText(checks: CheckReport | null, sharedFiles?: string[],
     file: finding.file,
     line: finding.line,
     message: libraryClash(finding) ? LIBRARY_CLASH : finding.needs ? finding.message.replace(NEEDED_FOLDER, NEEDED_SKILL)
-      : finding.rule === "outside-skill" ? finding.message.replace(OUTSIDE_TARGET, (whole, before: string, named: string, after: string) => localDestination(named) ? `${before}<local path>${after}` : whole) : finding.message,
+      : finding.rule === "outside-skill" ? finding.message.replace(OUTSIDE_TARGET, (whole, before: string, named: string, after: string) => localDestination(named) || /^\\?\//.test(named) ? `${before}<local path>${after}` : whole) : finding.message,
   })), null, 2);
 }
 
@@ -403,7 +404,9 @@ const FIRST = String.raw`[^\s"'<>|*?\\/:]+`;
 // A Mac or Linux folder name may hold any mark but a slash, such as a colon, quote or question mark; the first
 // folder of an unquoted Unix path is read that way, so the path is found whole rather than missed.
 const POSIX_FIRST = String.raw`[^\\/\r\n\t]*[^\s\\/]`;
-const SYSTEM = "(?:usr|bin|sbin|etc|dev|proc|sys|lib|lib64)(?![^/\\s])";
+// A system folder's name ends at a separator or the end of the path: a first folder may hold spaces, so a name such
+// as /usr Private/plan.md is a private folder that only starts with a system word.
+const SYSTEM = "(?:usr|bin|sbin|etc|dev|proc|sys|lib|lib64)(?=/|$)";
 const HOME = String.raw`~[A-Za-z0-9_.-]*`;
 const QUOTED = 0;
 // A Markdown link destination in angle brackets, as in [notes](</ledger.md>) or [notes]: </srv/My Files/x.md>, ends
@@ -428,34 +431,56 @@ const localDestination = (destination: string) =>
 // that closes, and a reference definition ends its line the same way. Any other text, such as
 // [x](/srv/My Plans.md) or [x](/Plans.md "unfinished, starts a local path with no known end, as an unclosed
 // angle-bracket destination does.
-// Markdown allows one line break, with the next line's quote markers, before a title and before the closing
-// parenthesis, and a title may run over lines until a blank one, so a link wrapped that way is complete.
+// Markdown allows one line break before a title and before the closing parenthesis, and a title may run over lines,
+// so a link wrapped that way is complete. Each such line must stay in the link's block: it carries the same quote
+// markers as the destination's line, or none as a lazy continuation, and starts no new block - a blank line, a
+// deeper quote, a heading, a fence, a list item or a rule - whose punctuation could otherwise close the link.
 const PLAIN_START = new RegExp(String.raw`${AT_LINK}(?![<\s])`, "g");
-const LINK_OPEN = new RegExp(String.raw`${AT_LINK}<?`, "g");
 const ESCAPED = new RegExp(String.raw`^${ESCAPABLE}$`);
-const SPACE = String.raw`[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)?`;
-const TITLE_BREAK = String.raw`\r?\n(?![ \t>]*(?:\r?\n|$))`;
-const TITLE = String.raw`(?:"(?:\\[^]|[^"\\\r\n]|${TITLE_BREAK})*"|'(?:\\[^]|[^'\\\r\n]|${TITLE_BREAK})*'|\((?:\\[^]|[^()\\\r\n]|${TITLE_BREAK})*\))`;
-const INLINE_END = new RegExp(String.raw`(?:(?=\s)${SPACE}${TITLE})?${SPACE}\)`, "y");
-const REFERENCE_END = new RegExp(String.raw`(?:(?=\s)${SPACE}${TITLE})?[ \t]*(?:\r?\n|$)`, "y");
+const QUOTE_MARKS = /(?:[ \t]*>)*/y;
+const ENDS = new Map<string, RegExp>();
+function linkEnd(reference: boolean, depth: number): RegExp {
+  const key = `${reference}:${depth}`;
+  const cached = ENDS.get(key);
+  if (cached) return cached;
+  const line = String.raw`\r?\n(?:(?:[ \t]*>){${depth}}|(?![ \t]*>))(?![ \t]*(?:\r?\n|$|>|#{1,6}(?:[ \t]|$)|\x60{3}|~{3}|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|[-=]+[ \t]*(?:\r?\n|$)|(?:[*_][ \t]*){3,}(?:\r?\n|$)))`;
+  const space = String.raw`[ \t]*(?:${line}[ \t]*)?`;
+  const title = String.raw`(?:"(?:\\[^]|[^"\\\r\n]|${line})*"|'(?:\\[^]|[^'\\\r\n]|${line})*'|\((?:\\[^]|[^()\\\r\n]|${line})*\))`;
+  const end = new RegExp(String.raw`(?:(?=\s)${space}${title})?${reference ? String.raw`[ \t]*(?:\r?\n|$)` : String.raw`${space}\)`}`, "y");
+  ENDS.set(key, end);
+  return end;
+}
 // A destination's root lies in its first characters: a home name's run, then a few more for the drive mark,
 // separator and system folder. Judging only that much keeps each judgement short however long the line is, and an
 // escaped root such as C\:\Plans.md is judged with its escapes read, as a complete destination is.
-const LINK_PREFIX = /[A-Za-z0-9_.~$\\-]*[^\s<>)]{0,16}/y;
+// Spaces stay in it, as a first folder may hold them, so /usr Private.md is not taken for the system folder /usr.
+const LINK_PREFIX = /[A-Za-z0-9_.~$\\-]*[^<>)\r\n]{0,16}/y;
 function localStart(text: string, from: number): boolean {
   LINK_PREFIX.lastIndex = from;
   return localDestination(LINK_PREFIX.exec(text)?.[0] ?? "");
 }
-// A link whose destination starts with a local root and was not cleaned as complete has no known end.
-const openLocalLink = (text: string) => [...text.matchAll(LINK_OPEN)].some((match) => localStart(text, match.index + match[0].length));
-function plainLinks(text: string): string {
+type Links = { open: boolean };
+// An angle-bracket link that starts with a local root and was not cleaned, as one that closes is, has no known end.
+const AT_ANGLE_OPEN = new RegExp(String.raw`${AT_LINK}<`, "g");
+const openAngleLink = (text: string) => [...text.matchAll(AT_ANGLE_OPEN)].some((match) => localStart(text, match.index + match[0].length));
+// A destination without angle brackets that starts with a local root is cleaned when its link is complete, and
+// otherwise marks the text as holding a link with no known end.
+function plainLinks(text: string, links: Links): string {
   let result = "";
   let done = 0;
   // A link start inside a local destination already read is part of that destination, so the text is read once.
   let read = -1;
+  let lineStart = 0;
+  let lineEnd = text.indexOf("\n");
   for (const start of text.matchAll(PLAIN_START)) {
     const from = start.index + start[0].length;
     if (from <= read || !localStart(text, from)) continue;
+    while (lineEnd !== -1 && lineEnd < from) {
+      lineStart = lineEnd + 1;
+      lineEnd = text.indexOf("\n", lineStart);
+    }
+    QUOTE_MARKS.lastIndex = lineStart;
+    const quotes = (QUOTE_MARKS.exec(text)?.[0].match(/>/g) ?? []).length;
     let depth = 0;
     let at = from;
     for (; at < text.length; at++) {
@@ -467,16 +492,20 @@ function plainLinks(text: string): string {
     }
     read = at;
     const destination = text.slice(from, at);
-    const end = start[0][1] === "(" ? INLINE_END : REFERENCE_END;
+    const end = linkEnd(start[0][1] !== "(", quotes);
     end.lastIndex = at;
     const complete = depth <= 0 && destination !== "" && end.test(text);
+    if (!complete) links.open = true;
     if (!complete || !localDestination(destination)) continue;
     result += `${text.slice(done, from)}<local path>`;
     done = at;
   }
   return result + text.slice(done);
 }
-const angleLinks = (text: string) => plainLinks(text.replace(ANGLE_LINK, (destination) => localDestination(destination) ? "<local path>" : destination));
+const angleLinks = (text: string, links: Links = { open: false }) =>
+  plainLinks(text.replace(ANGLE_LINK, (destination) => localDestination(destination) ? "<local path>" : destination), links);
+// A quoted path keeps its opening quote, so a link title holding one still reads as a title.
+const quotedPaths = (text: string) => text.replace(LOCAL_PATHS[QUOTED], (...args) => `${(args.at(-1) as { q: string }).q}<local path>`);
 const FILE_URL = 1;
 // The paths that may run on into words, for the ambiguity rule below: file URL, drive, network, Unix, home and
 // drive-root.
@@ -514,8 +543,9 @@ const LOCAL_PATHS = [
 const AFTER_PATH = /^(?:[,;]*[ \t]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s"'<>|*?\\/:,;.!?)\]}])|[.,;:!?)\]}"'`>\\/]*[^\s.,;:!?)\]}"'`>\\/])/;
 
 export function ambiguousPathIn(text: string): boolean {
-  const rest = angleLinks(text.replace(LOCAL_PATHS[QUOTED], "<local path>"));
-  return openLocalLink(rest) || UNQUOTED.some((at) => [...rest.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(match.index + match[0].length))));
+  const links = { open: false };
+  const rest = angleLinks(quotedPaths(text), links);
+  return links.open || openAngleLink(rest) || UNQUOTED.some((at) => [...rest.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(match.index + match[0].length))));
 }
 
 export const AMBIGUOUS_PATH = "names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it";
@@ -530,7 +560,7 @@ export function withoutLocalPaths(text: string, home: string, others: string[] =
   const folders = [...new Set([path.resolve(home), os.homedir(), os.tmpdir(), ...others.map((folder) => path.resolve(folder))].flatMap((folder) => [folder, real(folder)]))]
     .filter((folder) => folder.length > 3)
     .sort((left, right) => right.length - left.length);
-  let result = angleLinks(text.replace(LOCAL_PATHS[QUOTED], (...args) => `${(args.at(-1) as { q: string }).q}<local path>`)).replace(LOCAL_PATHS[FILE_URL], "<local path>");
+  let result = angleLinks(quotedPaths(text)).replace(LOCAL_PATHS[FILE_URL], "<local path>");
   for (const folder of folders) {
     const parts = folder.split(/[\\/]+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
     // Any run of backslashes or one slash between the folder's parts: a file may already escape a Windows path,
