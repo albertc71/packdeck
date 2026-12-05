@@ -855,18 +855,20 @@ test("a Git trace Packdeck cannot read stops the stage, the fetch waiting on the
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const repo = localGithubFixture(dir);
   let events = "";
-  let forwarder: "refused" | "listening" | "not found" = "not found";
+  let forwarder = "no port in Git's trace";
   const seen: FixtureServer = {
     // Once the stage has settled, and before the fixture ends the held request, the forwarder's
-    // port, which Git's trace records in the address its remote helper was given, takes no
-    // connection.
+    // port, which Git's trace records in the address its remote helper was given, refuses a
+    // connection. Only a refusal counts: another error, or no answer within five seconds, is
+    // reported as itself.
     beforeTeardown: async () => {
       const port = /http:\/\/127\.0\.0\.1:(\d+)\//.exec(gitTrace(dir).started.join("\n"))?.[1];
       if (!port) return;
-      forwarder = await new Promise((resolve) => {
+      forwarder = await new Promise<string>((resolve) => {
         const socket = net.connect(Number(port), "127.0.0.1");
-        socket.once("connect", () => { socket.destroy(); resolve("listening"); });
-        socket.once("error", () => resolve("refused"));
+        const timer = setTimeout(() => { socket.destroy(); resolve("no answer within five seconds"); }, 5000);
+        socket.once("connect", () => { clearTimeout(timer); socket.destroy(); resolve("listening"); });
+        socket.once("error", (error: NodeJS.ErrnoException) => { clearTimeout(timer); resolve(error.code === "ECONNREFUSED" ? "refused" : `error ${error.code}`); });
       });
     },
     sent: 0,
@@ -884,6 +886,7 @@ test("a Git trace Packdeck cannot read stops the stage, the fetch waiting on the
   assert.equal(seen.held, 1);
   // Packdeck stopped the fetch, rather than the fixture's twenty-second bound ending the request.
   assert.equal(seen.heldExpired, undefined);
+  assert.equal(seen.beforeTeardownError, undefined);
   assert.equal(forwarder, "refused");
   // The stopped fetch's connection closed before the fixture's teardown would have closed it.
   assert.equal(seen.openAtTeardown, 0);
