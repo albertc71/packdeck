@@ -388,6 +388,27 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
   return { runner: null, unverified: OPAQUE_SCRIPT.test(tokens[0]) };
 }
 
+// The launch rules above, for the plugin parts Packdeck may switch on.
+export function launchOf(tokens: string[]): Launch {
+  return classifyLaunch(tokens);
+}
+
+// A hook command as the words of one program, read as sh reads it, with the plugin root standing as a plain word.
+// Null when it is more than one command, sets variables first, or uses syntax this reader does not follow.
+export function hookWords(command: string, root: string): string[] | null {
+  const commands = shellCommands(command.replaceAll("${CLAUDE_PLUGIN_ROOT}", root), "sh");
+  if (!commands || commands.length !== 1) return null;
+  const [only] = commands;
+  return only.length === 0 || /^[A-Za-z_]\w*=/.test(only[0]) || SHELL_GRAMMAR.sh.has(only[0]) ? null : only;
+}
+
+// True when a server's env is not a map of names, or sets a name that changes which program starts or what it loads.
+export function setsStartupEnv(env: unknown): boolean {
+  return env !== undefined && (!env || typeof env !== "object" || Array.isArray(env) || Object.keys(env).some((key) => STARTUP_ENV.test(key)));
+}
+
+export { commandLine };
+
 function either(left: Launch, right: Launch): Launch {
   return left.runner ? left : right.runner ? right : { runner: null, unverified: left.unverified || right.unverified };
 }
