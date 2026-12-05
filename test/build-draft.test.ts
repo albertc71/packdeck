@@ -389,7 +389,8 @@ test("a review request names no absolute path of any computer, and shares only t
 
 test("a skill at the top of a source shares only its own files, never plugin parts, licenses or Git link placeholders", (t) => {
   const { dir, env, engine } = workspace(t);
-  // Without a plugin manifest, commands, subagents and hooks at the top are still the plugin's by convention.
+  // Without a plugin manifest, commands, subagents and hooks at the top are still the plugin's by convention. A
+  // top-level plugin.json is itself a manifest, so the bare source leaves it out too.
   for (const manifest of [true, false]) {
   const source = path.join(dir, "source", manifest ? "root-skill" : "bare-skill");
   const write = (relative: string, text: string) => {
@@ -399,8 +400,8 @@ test("a skill at the top of a source shares only its own files, never plugin par
   write("SKILL.md", skillText("notes", "Keeps notes."));
   write("reference/guide.md", "# Guide\n");
   write("reference/shortcut.md", "../../private/notes.md");
-  const parts = ["LICENSE", "LICENSE.txt", "NOTICE", "plugin.json", ".mcp.json", ".lsp.json", "commands/notes.md", "agents/reviewer.md", "hooks/hooks.json"];
-  for (const part of manifest ? [...parts, ".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] : parts) write(part, "{}\n");
+  const parts = ["LICENSE", "LICENSE.txt", "NOTICE", ".mcp.json", ".lsp.json", "commands/notes.md", "agents/reviewer.md", "hooks/hooks.json"];
+  for (const part of manifest ? [...parts, "plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] : parts) write(part, "{}\n");
   const staged = engine.stageFolder(source) as { id: string; choices: { folder: string }[] };
   assert.deepEqual(staged.choices.map((choice) => choice.folder), [""]);
   // A Git import records which files were links; its checkout writes each as a plain file holding the target.

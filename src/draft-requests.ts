@@ -214,7 +214,8 @@ export interface DraftRequest {
 }
 
 // Paths that name a place on some computer rather than in the draft: any Windows drive or network path, and any
-// absolute Unix path of two or more parts outside the shared system folders, so /usr/bin/env stays. A folder inside
+// absolute Unix path of two or more parts outside the shared system folders, so /usr/bin/env stays. After a Unix
+// path's first part a backslash also separates, since a name may follow it written either way. A folder inside
 // a path may hold spaces, as in C:\Program Files\Acme Corp\notes, since a separator follows it. The last part ends
 // at a space, quote or bracket, unless up to three more spaced words end in a file extension, as in
 // C:\Notes\secret plan.md; a sentence's closing dot stays. A quoted path, Windows, network or Unix, is replaced up to
@@ -230,7 +231,7 @@ const LOCAL_PATHS = [
   new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})${FIRST}/|/root(?![\w-]))(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
   new RegExp(String.raw`(?<![\w~])[A-Za-z]:${SEP}(?:${INNER}${SEP})*(?:${LAST})?`, "g"),
   new RegExp(String.raw`(?<![\w:/\\~])(?:\\{2,}|//)(?:(?=\S)${INNER}(?=[\\/])|${FIRST})(?:${SEP}${INNER}(?=[\\/]))*(?:${SEP}${LAST})?`, "g"),
-  new RegExp(String.raw`(?<![\w.~$/\\-])/(?!${SYSTEM})${FIRST}(?:/${INNER}(?=/))*/${LAST}`, "g"),
+  new RegExp(String.raw`(?<![\w.~$/\\-])/(?!${SYSTEM})${FIRST}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\-])/root(?![\w-])`, "g"),
 ];
 

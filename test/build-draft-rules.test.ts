@@ -178,7 +178,8 @@ test("a request never carries a credential from the draft's files or this comput
     const roll = int(fields ? 7 : 6);
     if (roll === 0) { const secret = token(pick, int); secrets.push(secret); return `key ${secret} here`; }
     if (roll === 1) { const secret = token(pick, int); secrets.push(secret); return `<!-- ${secret} -->`; }
-    if (roll === 2) return `See ${pick([...locals, ...also])}${pick(["/notes", "\\notes", "\\\\notes", ""])}${pick([".", "", " for notes."])}`;
+    // A name under a folder, here one holding the private piece "morgan", is as private as the folder.
+    if (roll === 2) return `See ${pick([...locals, ...also])}${pick(["/notes", "\\notes", "\\\\notes", "/morgan-ledger", "\\morgan-ledger", ""])}${pick([".", "", " for notes."])}`;
     if (roll === 6) return field(secrets);
     return "Plain guidance line.";
   };
@@ -196,7 +197,7 @@ test("a request never carries a credential from the draft's files or this comput
   };
   const holdsNothing = (text: string, secrets: string[], label: string, also: string[] = []) => {
     for (const secret of secrets) assert.equal(text.includes(secret.toLowerCase()), false, `${label}: ${secret}`);
-    for (const local of [...locals, ...pieces, ...also]) assert.equal(text.includes(local.toLowerCase()), false, `${label}: ${local}`);
+    for (const local of [...locals, ...pieces, ...also]) assert.equal(text.includes(local.toLowerCase()), false, `${label}: ${local} :: ${text.slice(Math.max(0,text.indexOf(local.toLowerCase())-200), text.indexOf(local.toLowerCase())+80)}`);
   };
   for (let index = 0; index < 60; index += 1) {
     const secrets: string[] = [];
