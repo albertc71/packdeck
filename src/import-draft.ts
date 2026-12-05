@@ -63,7 +63,8 @@ export function runChecks(home: string, draft: ImportDraft): CheckReport {
 
 export function directory(home: string, id: string): string {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) throw new PackdeckError("invalid draft id");
-  return path.join(home, "drafts", id);
+  // Resolved, so the prefix checks on paths under it hold when the Packdeck home is given as a relative path.
+  return path.resolve(home, "drafts", id);
 }
 
 function read(home: string, id: string): ImportDraft {
@@ -375,7 +376,11 @@ export function checkImport(home: string, id: string, review?: { kind: "security
 // selection) without the nested skills left out, the license, and the manifests of a source without skills.
 export function reviewFilesOfImport(home: string, id: string) {
   const dir = directory(home, id);
-  if (fs.existsSync(path.join(dir, "running"))) throw new PackdeckError("import is still running");
+  if (fs.existsSync(path.join(dir, "running"))) {
+    if (runningAlive(dir)) throw new PackdeckError("import is still running");
+    removeTree(dir, true);
+    throw new PackdeckError("import was interrupted; stage again");
+  }
   const draft = read(home, id);
   if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
   const files = path.join(dir, "files");
@@ -408,7 +413,7 @@ export function confirmImport(home: string, id: string) {
   const folders = selected.map((choice) => path.relative(selectedRoot, path.resolve(sourceFiles, choice.folder)));
   const described = describePack(sourceFiles, valid.packId, valid.source, valid.publicSource ? valid.packId.split("/")[0] : valid.packId, valid.commit, valid.branch, valid.defaultBranch, folders, valid.subpath || null);
   const pack = { ...described, skills: selected.map((choice) => ({ packId: valid.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: valid.choices.length === 0 };
-  const temporary = fs.mkdtempSync(path.join(home, ".publish-"));
+  const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
   try {
     const output = path.join(temporary, "files");
     fs.mkdirSync(output);

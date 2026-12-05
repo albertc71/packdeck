@@ -70,6 +70,7 @@ export function shareFiles(root: string, relatives: string[]): { shared: SharedF
   for (const relative of [...relatives].sort()) {
     const leave = (reason: string) => omitted.push({ path: relative, reason });
     if (credentialName(relative)) { leave("a file that holds credentials by name"); continue; }
+    if (credentialIn(relative)) { leave("its path looks like it holds a credential"); continue; }
     const file = path.join(root, ...relative.split("/"));
     let stat: fs.Stats;
     try { stat = fs.lstatSync(file); } catch { leave("missing"); continue; }
@@ -93,10 +94,17 @@ export function agentLabels(agents: AgentId[]): string {
 }
 
 // Only Packdeck's own findings go out, as the current scan reports them: never earlier AI findings or replies.
-// Given the shared files, a finding about a file that is not shared stays out too, since its message can quote it.
-export function findingsText(checks: CheckReport | null, shared?: string[]): string {
+// Given what a review shares, a finding about a file or skill that is not shared stays out too, since its message
+// can quote the file or name the skill; a name clash goes out only when every skill in it is shared.
+export function findingsText(checks: CheckReport | null, scope?: { files: string[]; skills: string[] }): string {
   if (!checks) return "[]";
-  const findings = shared ? checks.findings.filter((finding) => finding.file === null || shared.includes(finding.file)) : checks.findings;
+  const inScope = (finding: CheckReport["findings"][number]) => {
+    if (!scope) return true;
+    if (finding.file !== null) return scope.files.includes(finding.file);
+    if (finding.clash) return finding.clash.every((code) => scope.skills.includes(code));
+    return finding.skill === null || scope.skills.includes(finding.skill);
+  };
+  const findings = checks.findings.filter((finding) => inScope(finding) && !credentialIn(finding.message));
   return JSON.stringify(findings.map((finding) => ({
     rule: finding.rule,
     severity: finding.severity,
@@ -125,14 +133,15 @@ export interface DraftRequest {
 export function withoutLocalPaths(text: string, home: string): string {
   const folders = [path.resolve(home), os.homedir()]
     .filter((folder) => folder.length > 3)
-    // Shared files are written as JSON, where a Windows path's backslashes are doubled.
-    .flatMap((folder) => [folder, folder.replaceAll("\\", "/"), folder.replaceAll("\\", "\\\\")])
     .sort((left, right) => right.length - left.length);
   let result = text;
-  for (const folder of new Set(folders)) {
-    const escaped = folder.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    // Only the whole folder name: C:\Users\Ann must leave C:\Users\Anna alone.
-    result = result.replace(new RegExp(`${escaped}(?![\\w.-])`, process.platform === "win32" ? "gi" : "g"), "~");
+  for (const folder of folders) {
+    const parts = folder.split(/[\\/]+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    // Any run of backslashes or one slash between the folder's parts: a file may already escape a Windows path,
+    // and writing it as JSON doubles every backslash again. Only the whole folder name is replaced, so
+    // C:\Users\Ann leaves C:\Users\Anna and C:\Users\Ann.old alone, while a sentence may end after it.
+    const pattern = `${parts.join("(?:\\\\+|/)")}(?![\\w-]|\\.[\\w-])`;
+    result = result.replace(new RegExp(pattern, process.platform === "win32" ? "gi" : "g"), "~");
   }
   return result;
 }
@@ -155,10 +164,14 @@ export function finishRequest(
   reply: string,
 ): DraftRequest {
   const rendered = renderPrompt(promptId, values);
+  const text = visible(withoutLocalPaths(rendered.text, home));
+  // The parts are screened one by one; this holds the whole finished text to the same rule, so a credential that
+  // reached it some other way, such as in a skill name, stops the request instead of going out.
+  assertNoCredential(text, "the request");
   return {
     id,
     kind,
-    prompt: { ...rendered, text: visible(withoutLocalPaths(rendered.text, home)) },
+    prompt: { ...rendered, text },
     shared: shared.map((file) => ({ path: file.path, bytes: Buffer.byteLength(file.text, "utf8") })),
     omitted,
     reply,

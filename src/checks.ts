@@ -980,8 +980,10 @@ export function blocking(finding: Finding, selection: string[] | null, allSkills
   if (finding.severity !== "blocker") return false;
   const chosen = selection ?? allSkills;
   if (finding.clash) return finding.clash.filter((code) => chosen.includes(code)).length >= 2;
+  // Checked before the kept files: a build keeps every file, its skills included, and the nested skill is saved too.
+  if (finding.needs && chosen.includes(finding.needs)) return false;
   if (finding.file !== null && kept.has(finding.file)) return true;
-  if (finding.skill) return chosen.includes(finding.skill) && !(finding.needs && chosen.includes(finding.needs));
+  if (finding.skill) return chosen.includes(finding.skill);
   return false;
 }
 

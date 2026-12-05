@@ -76,6 +76,7 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
   if (text.length > REQUEST_CHARS) throw new PackdeckError("request is too long");
   assertNoCredential(text, "the request");
   if (kind !== "skill" && kind !== "plugin") throw new PackdeckError("--kind needs skill or plugin");
+  if (!Array.isArray(agents) || agents.some((agent) => typeof agent !== "string")) throw new PackdeckError("agents must be a list of agent names");
   const known = AGENTS.map((agent) => agent.id);
   const chosen = agents.length === 0 ? known : agents;
   const unknown = chosen.find((agent) => !known.includes(agent as AgentId));
@@ -110,12 +111,13 @@ export function buildRequest(home: string, id: string): DraftRequest {
 export function fixRequest(home: string, id: string): DraftRequest {
   const draft = readCurrent(home, id);
   if (!draft.preview) throw new PackdeckError("validate a reply before asking for fixes");
-  if (!draft.preview.checks || draft.preview.checks.findings.length === 0) throw new PackdeckError("the checks found nothing to fix");
+  const preview = currentPreview(home, draft);
+  if (!preview.checks || preview.checks.findings.length === 0) throw new PackdeckError("the checks found nothing to fix");
   const files = path.join(directory(home, id), "files");
   const { shared, omitted } = shareFiles(files, listTree(files));
   // A fix reply replaces every file, so a file left out of the request would be lost.
   if (omitted.length > 0) throw new PackdeckError(`a fix request must carry every file; ${omitted[0].path} cannot be shared (${omitted[0].reason})`);
-  return finishRequest(home, id, "fix", "fix-findings", { findings: findingsText(draft.preview.checks), files: filesText(shared) }, shared, omitted, replyHint(id));
+  return finishRequest(home, id, "fix", "fix-findings", { findings: findingsText(preview.checks), files: filesText(shared) }, shared, omitted, replyHint(id));
 }
 
 function replyHint(id: string): string {
@@ -145,7 +147,8 @@ function checkReply(reply: FilesReply, kind: BuildKind): void {
   }
 }
 
-function writeFiles(root: string, files: FilesReply["files"]): void {
+function writeFiles(folder: string, files: FilesReply["files"]): void {
+  const root = path.resolve(folder);
   for (const file of files) {
     const target = path.resolve(root, ...file.path.split("/"));
     if (!target.startsWith(root + path.sep)) throw new PackdeckError(`invalid reply: ${file.path} is outside the draft`);
@@ -154,8 +157,9 @@ function writeFiles(root: string, files: FilesReply["files"]): void {
   }
 }
 
-// A reply is written into a fresh folder beside the preview and swapped in only once it is described and checked,
-// so a refused reply leaves the earlier preview, its files and findings as they were.
+// A reply is written into a fresh folder, then swapped in for the preview's files so it can be described and
+// checked where Save reads it. If that or saving the draft fails, the earlier files are put back, so a refused
+// reply leaves the earlier preview, its files and findings as they were.
 export function validateBuild(home: string, id: string, raw: unknown): BuildDraft {
   const draft = readCurrent(home, id);
   const reply = parseFilesReply(replyValue(raw));
@@ -170,23 +174,20 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
   try {
     writeFiles(incoming, reply.files);
     if (fs.existsSync(files)) fs.renameSync(files, retired);
-    fs.renameSync(incoming, files);
-    let preview: ImportDraft;
     try {
-      preview = describeTree(home, id, BUILT_SOURCE, false, null, packId, BUILT_AUTHOR, null, null, null, "");
+      fs.renameSync(incoming, files);
+      const preview = describeTree(home, id, BUILT_SOURCE, false, null, packId, BUILT_AUTHOR, null, null, null, "");
       preview.keepsAll = true;
       preview.selection = preview.choices.map((choice) => choice.code);
       preview.prompts = draft.prompts;
       preview.checks = runChecks(home, preview);
+      save(home, { ...draft, preview: { ...preview, name: reply.name, description: reply.description }, rounds: draft.rounds + 1 });
     } catch (error) {
       removeTree(files, true);
       if (fs.existsSync(retired)) fs.renameSync(retired, files);
       throw error;
     }
-    draft.preview = { ...preview, name: reply.name, description: reply.description };
-    draft.rounds += 1;
-    save(home, draft);
-    return draft;
+    return read(home, id);
   } finally {
     removeTree(incoming, true);
     removeTree(retired, true);
@@ -236,7 +237,7 @@ export function confirmBuild(home: string, id: string): PackRecord & { builtWith
     rounds: draft.rounds,
     built: new Date().toISOString(),
   };
-  const temporary = fs.mkdtempSync(path.join(home, ".publish-"));
+  const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
   let pack: PackRecord & { builtWithAi: BuiltWithAi };
   try {
     const output = path.join(temporary, "files");

