@@ -61,7 +61,20 @@ test("checking an interrupted read-only import removes it and says to stage agai
   fs.copyFileSync(path.join(fixture, "skills", "tdd", "SKILL.md"), file);
   fs.chmodSync(file, 0o444);
   fs.writeFileSync(path.join(draft, "running"), JSON.stringify({ pid: process.pid, started: 0 }));
+  // Some Node versions on Windows refuse to remove a folder holding a read-only file, which is what removeTree
+  // works around. The Node running this test may not, so removing this draft while its file is still read-only
+  // fails here as it does there; once the file is writable the real removal runs.
+  const rmSync = fs.rmSync;
+  if (process.platform === "win32") {
+    fs.rmSync = ((target: fs.PathLike, options?: fs.RmOptions) => {
+      if (path.resolve(String(target)) === draft && fs.existsSync(file) && !(fs.statSync(file).mode & 0o200)) {
+        throw Object.assign(new Error(`EPERM: operation not permitted, rmdir '${draft}'`), { code: "EPERM" });
+      }
+      return rmSync(target, options);
+    }) as typeof fs.rmSync;
+  }
   t.after(() => {
+    fs.rmSync = rmSync;
     if (fs.existsSync(file)) fs.chmodSync(file, 0o644);
     removeTree(root, true);
   });
