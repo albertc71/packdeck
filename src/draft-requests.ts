@@ -418,33 +418,52 @@ const QUOTED = 0;
 const ESCAPABLE = String.raw`[!-/:-@[-\x60{-~]`;
 const AT_LINK = String.raw`\](?:\(|:)[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)?`;
 const AT_ANGLE_LINK = String.raw`(?<=${AT_LINK}<)`;
-// A root's first folder may start with a space when the path is bounded, as in </ My Files>, whose closing bracket
-// ends it; an unbounded root needs a mark after it, so prose such as [x](/ y) is not read as a path.
+// A root's first folder may start with a space, any Unicode space included, when the path is bounded, as in
+// </ My Files> or "/ My Files", whose closing mark ends it; an unbounded root needs a mark after it, so prose such
+// as [x](/ y) is not read as a path.
+const SPACES = String.raw`[^\S\r\n]*`;
 const localRoot = (after: string) =>
   String.raw`(?:/(?!${SYSTEM})(?=${after})|${HOME}${SEP}|[A-Za-z]:${SEP}|\\{2,}|\\(?!${ESCAPABLE})(?=${after})|file:)`;
 const ANGLE_LINK = new RegExp(String.raw`${AT_ANGLE_LINK}(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])+(?=>)`, "g");
 // The whole destination is read first, then judged as written and with its escapes read, so <\/srv/plan.md> is
 // local too. One that opens with a local root, escaped or not, and does not close on its line has no known end.
 const LOCAL_START = new RegExp(String.raw`^${localRoot(String.raw`[^\s>]`)}`, "i");
-const BOUNDED_START = new RegExp(String.raw`^${localRoot(String.raw`[ \t]*[^\s>]`)}`, "i");
+const BOUNDED_START = new RegExp(String.raw`^${localRoot(String.raw`${SPACES}[^\s>]`)}`, "i");
 const unescaped = (destination: string) => destination.replace(new RegExp(String.raw`\\(${ESCAPABLE})`, "g"), "$1");
 const localDestination = (destination: string, start = LOCAL_START) => start.test(destination) || start.test(unescaped(destination));
 const cleanAngle = (destination: string) => localDestination(destination, BOUNDED_START) ? "<local path>" : destination;
 // A path in angle brackets outside a link, as in </My Private>, ends at its bracket too, so a local one is cleaned
 // whole even when it names a single folder. A closing tag stays: a tag name alone, such as </b>, or a namespaced
-// one, such as </svg:path>, whose opening tag comes before it; a colon is otherwise a mark a folder name may hold.
+// one, such as </svg:path>, that closes an opening tag still open before it; a colon is otherwise a mark a folder
+// name may hold. A self-closing tag such as <svg:path/>, or one that never reaches its bracket, opens nothing.
 const ANGLE_PATH = new RegExp(String.raw`(?<=<)(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])+(?=>)`, "g");
 const CLOSING_TAG = /^\/[A-Za-z][A-Za-z0-9-]*[ \t]*$/;
-const NAMESPACED_CLOSER = /^\/([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)[ \t]*$/;
-function closingTag(destination: string, at: number, text: string): boolean {
-  if (CLOSING_TAG.test(destination)) return true;
-  const name = NAMESPACED_CLOSER.exec(destination)?.[1];
-  if (!name) return false;
-  for (let open = text.lastIndexOf(`<${name}`, at); open !== -1; open = text.lastIndexOf(`<${name}`, open - 1)) {
-    if (/[\s/>]/.test(text[open + name.length + 1] ?? "")) return true;
-    if (open === 0) break;
+const NAMESPACED_TAG = /<(\/?)([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)([ \t]+[^<>\r\n]*?)?([ \t]*\/)?[ \t]*>/g;
+// The namespaced closing tags of a text, by where each starts and ends, found in one pass from the start.
+function namespacedClosers(text: string): [number, number][] {
+  const open = new Map<string, number>();
+  const closers: [number, number][] = [];
+  for (const tag of text.matchAll(NAMESPACED_TAG)) {
+    const [whole, closing, name, attributes, selfClosing] = tag;
+    if (!closing) {
+      if (!selfClosing) open.set(name, (open.get(name) ?? 0) + 1);
+    } else if (!attributes && !selfClosing && (open.get(name) ?? 0) > 0) {
+      open.set(name, open.get(name)! - 1);
+      closers.push([tag.index, tag.index + whole.length]);
+    }
   }
-  return false;
+  return closers;
+}
+// The text between closing tags, so the path patterns never read one as a path; a path does not run through one.
+function betweenClosers(text: string): { at: number; part: string }[] {
+  const parts: { at: number; part: string }[] = [];
+  let at = 0;
+  for (const [start, end] of namespacedClosers(text)) {
+    parts.push({ at, part: text.slice(at, start) });
+    at = end;
+  }
+  parts.push({ at, part: text.slice(at) });
+  return parts;
 }
 // A destination written without angle brackets, as in [notes](/Plans.md) or [notes]: \Plans.md, holds no space and
 // may hold parentheses that balance, nested as deep as they go, as in [notes](/Plans(2026(draft)).md). It is read
@@ -466,7 +485,7 @@ function linkEnd(reference: boolean, depth: number): RegExp {
   const key = `${reference}:${depth}`;
   const cached = ENDS.get(key);
   if (cached) return cached;
-  const line = String.raw`\r?\n(?:(?:[ \t]*>){${depth}}|(?![ \t]*>))(?![ \t]*(?:\r?\n|$|>|#{1,6}(?:[ \t]|$)|\x60{3}|~{3}|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|[-=]+[ \t]*(?:\r?\n|$)|(?:[*_][ \t]*){3,}(?:\r?\n|$)|<(?:!|\?|\/?(?:${HTML_BLOCK})(?=[\s/>]|$))))`;
+  const line = String.raw`\r?\n(?:(?:[ \t]*>){${depth}}|(?![ \t]*>))(?![ \t]*(?:\r?\n|$|>|#{1,6}(?:[ \t]|$)|\x60{3}|~{3}|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|[-=]+[ \t]*(?:\r?\n|$)|(?:[*_][ \t]*){3,}(?:\r?\n|$)|<(?:!(?:--|\[CDATA\[|[A-Za-z])|\?|\/?(?:${HTML_BLOCK})(?=[\s/>]|$))))`;
   const space = String.raw`[ \t]*(?:${line}[ \t]*)?`;
   // A backslash escapes a mark but not a line break, which passes the block check like any other.
   const title = String.raw`(?:"(?:\\[^\r\n]|\\(?=\r?\n)|[^"\\\r\n]|${line})*"|'(?:\\[^\r\n]|\\(?=\r?\n)|[^'\\\r\n]|${line})*'|\((?:\\[^\r\n]|\\(?=\r?\n)|[^()\\\r\n]|${line})*\))`;
@@ -536,8 +555,11 @@ function plainLinks(text: string, links: Links): string {
   }
   return result + text.slice(done);
 }
-const angleLinks = (text: string, links: Links = { open: false }) =>
-  plainLinks(text.replace(ANGLE_LINK, cleanAngle).replace(ANGLE_PATH, (destination: string, at: number, whole: string) => closingTag(destination, at - 1, whole) ? destination : cleanAngle(destination)), links);
+function angleLinks(text: string, links: Links = { open: false }): string {
+  const linked = text.replace(ANGLE_LINK, cleanAngle);
+  const closers = new Set(namespacedClosers(linked).map(([start]) => start + 1));
+  return plainLinks(linked.replace(ANGLE_PATH, (destination: string, at: number) => CLOSING_TAG.test(destination) || closers.has(at) ? destination : cleanAngle(destination)), links);
+}
 // A quoted path keeps its opening quote, so a link title holding one still reads as a title.
 const quotedPaths = (text: string) => text.replace(LOCAL_PATHS[QUOTED], (...args) => `${(args.at(-1) as { q: string }).q}<local path>`);
 const FILE_URL = 1;
@@ -545,11 +567,12 @@ const FILE_URL = 1;
 // drive-root.
 const UNQUOTED = [FILE_URL, 2, 3, 4, 5, 6];
 // A quoted name straight under the root, as in "/Secret Plans.md" or "\Plans.md", is a path too when it reads as a
-// file or folder name, holding a dot or a space and none of the marks a Windows name cannot hold; a quoted slash
+// file or folder name, holding a dot or a space and none of the marks a Windows name cannot hold, its first one
+// starting with a space or not, as in "/ Secret Plans.md"; a quoted slash
 // command such as `/review` or a pattern such as "\s.*" stays as written.
 const QUOTED_FILE = String.raw`(?=[^"'\x60<>|*?\\/\r\n]*[ .])[^"'\x60<>|*?\\/\r\n]+\k<q>`;
 const LOCAL_PATHS = [
-  new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})(?=\S)(?:(?:(?!\k<q>)[^\\/\r\n])+/|${QUOTED_FILE})|/root(?![\w-])|${HOME}${SEP}|\\(?!\\)(?:[A-Za-z0-9_$][A-Za-z0-9_$.-]+\\|(?=[A-Za-z0-9_$])${QUOTED_FILE})|file:)(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
+  new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})(?=${SPACES}(?!\k<q>)\S)(?:(?:(?!\k<q>)[^\\/\r\n])+/|${QUOTED_FILE})|/root(?![\w-])|${HOME}${SEP}|\\(?!\\)(?:${SPACES}[A-Za-z0-9_$][A-Za-z0-9_$.-]+\\|(?=${SPACES}[A-Za-z0-9_$])${QUOTED_FILE})|file:)(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
   new RegExp(String.raw`\bfile:(?://[^\s/"'<>]*)?/[^\s"'<>]*?(?=[.,;:!?)\]]*(?:[\s"'<>]|$))`, "gi"),
   new RegExp(String.raw`(?<![\w~])[A-Za-z]:${SEP}(?:${INNER}${SEP})*(?:${LAST})?`, "g"),
   new RegExp(String.raw`(?<![\w:/\\~])(?:\\{2,}|//)(?:(?=\S)${INNER}(?=[\\/])|${FIRST})(?:${SEP}${INNER}(?=[\\/]))*(?:${SEP}${LAST})?`, "g"),
@@ -579,7 +602,9 @@ const AFTER_PATH = /^(?:[,;]*[ \t]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s
 export function ambiguousPathIn(text: string): boolean {
   const links = { open: false };
   const rest = angleLinks(quotedPaths(text), links);
-  return links.open || openAngleLink(rest) || UNQUOTED.some((at) => [...rest.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(match.index + match[0].length))));
+  // A path is found between closing tags, but what follows it is read in the whole text.
+  return links.open || openAngleLink(rest) || betweenClosers(rest).some(({ at: from, part }) =>
+    UNQUOTED.some((at) => [...part.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(from + match.index + match[0].length)))));
 }
 
 export const AMBIGUOUS_PATH = "names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it";
@@ -603,8 +628,13 @@ export function withoutLocalPaths(text: string, home: string, others: string[] =
     const pattern = `${parts.join("(?:\\\\+|/)")}(?![\\w-]|\\.[\\w-])(?:${SEP}(?:${INNER}${SEP})*(?:${LAST})?)?`;
     result = result.replace(new RegExp(pattern, process.platform === "win32" ? "gi" : "g"), "~");
   }
-  for (const pattern of LOCAL_PATHS.slice(FILE_URL + 1)) result = result.replace(pattern, "<local path>");
-  return result;
+  let cleaned = "";
+  let done = 0;
+  for (const { at, part } of betweenClosers(result)) {
+    cleaned += result.slice(done, at) + LOCAL_PATHS.slice(FILE_URL + 1).reduce((text, pattern) => text.replace(pattern, "<local path>"), part);
+    done = at + part.length;
+  }
+  return cleaned;
 }
 
 // A fix request shows a skill file with its local paths cleaned, as finishRequest cleans the whole text, and the
