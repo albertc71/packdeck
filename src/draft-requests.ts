@@ -187,20 +187,28 @@ function settingsCredential(text: string, relative: string, continuedOnly = fals
 // A fenced block in other text that names a settings format, as in ```properties or ```yaml, is an excerpt of such
 // a file, so it is judged the way that file is, a key parted from its value by spaces included. The fence may sit in
 // a block quote or a list item; each line of its block then loses the quote markers and indent the opener had, so a
-// value's own indent below its key still reads as it would in the file.
+// value's own indent below its key still reads as it would in the file. A fence in a container ends where the
+// container does, as a Markdown reader ends it: at a line without the quote marker, or a written line without the
+// item's indent. That line is read afresh, so a later settings fence is never taken into an earlier fence's block.
 function settingsExcerpts(text: string): { format: string; body: string }[] {
   const found: { format: string; body: string }[] = [];
   let open: { close: RegExp; container: string; format: string; lines: string[] } | null = null;
-  const inside = (line: string, container: string) => {
+  const inside = (line: string, container: string): string | null => {
     let rest = line;
-    for (const mark of container) rest = mark === ">" ? rest.replace(/^[ \t]*>/, "") : rest.replace(/^[ \t]/, "");
+    for (const mark of container) {
+      const next = mark === ">" ? rest.replace(/^[ \t]*>/, "") : rest.replace(/^[ \t]/, "");
+      if (next === rest && (mark === ">" || rest.trim() !== "")) return null;
+      rest = next;
+    }
     return rest;
   };
   for (const line of text.split(/\r?\n/)) {
     if (open) {
       const rest = inside(line, open.container);
-      if (open.close.test(rest)) { found.push({ format: open.format, body: open.lines.join("\n") }); open = null; } else open.lines.push(rest);
-      continue;
+      if (rest !== null && !open.close.test(rest)) { open.lines.push(rest); continue; }
+      found.push({ format: open.format, body: open.lines.join("\n") });
+      open = null;
+      if (rest !== null) continue;
     }
     const fence = /^([ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*)*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(line);
     if (!fence) continue;
@@ -371,8 +379,10 @@ const LOCAL_PATHS = [
 // file:///home/ann/Secret, Plans for later, so one followed by more words leaves the end unknown too. A word may
 // start with a dot or other punctuation, as in /home/ann/Secret .plans, so punctuation joined to more text after
 // the space is a word as well. A path that ends its line or meets other punctuation, such as a sentence's closing
-// dot, and a quoted path, cleaned whole, are not ambiguous.
-const AFTER_PATH = /^[,;]*[ \t]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s"'<>|*?\\/:,;.!?)\]}])/;
+// dot, and a quoted path, cleaned whole, are not ambiguous. A Unix name may also hold a colon, a question mark,
+// a bar, a star, a quote or an angle bracket, which end the match, so a path running straight on into more text
+// after one, as in /home/ann/notes:secret, has an unknown end as well; such marks closing a sentence do not.
+const AFTER_PATH = /^(?:[,;]*[ \t]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s"'<>|*?\\/:,;.!?)\]}])|[.,;:!?)\]}"'`>\\/]*[^\s.,;:!?)\]}"'`>\\/])/;
 
 export function ambiguousPathIn(text: string): boolean {
   const rest = text.replace(LOCAL_PATHS[QUOTED], "<local path>");

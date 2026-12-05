@@ -269,6 +269,11 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
   const label = (index: number) => (index < reply.files.length ? `files[${index}]` : "a kept part of the plugin");
   // The kept parts and the reply's files must keep the path rules together, on every file system.
   checkReplyPaths(merged, label);
+  // A fix reply's restored lines can make a file larger than the reply that was parsed, so the caps hold here on
+  // the files as written.
+  merged.forEach((file, index) => {
+    if (Buffer.byteLength(file.text, "utf8") > FILES_REPLY_LIMITS.fileBytes) throw new PackdeckError(`invalid reply: ${label(index)} is over ${FILES_REPLY_LIMITS.fileBytes} bytes once the lines the request cleaned are restored`);
+  });
   if (merged.length > FILES_REPLY_LIMITS.files) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.files} files`);
   if (merged.reduce((total, file) => total + Buffer.byteLength(file.text, "utf8"), 0) > FILES_REPLY_LIMITS.totalBytes) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.totalBytes} bytes`);
   const folder = `rev-${randomUUID()}`;

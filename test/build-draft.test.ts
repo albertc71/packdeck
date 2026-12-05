@@ -189,6 +189,26 @@ test("a fix reply that hands a whole file back as shown keeps it byte for byte, 
   assert.deepEqual(fs.readFileSync(path.join(previewFiles(env.PACKDECK_HOME, draft.id), "release-notes", "reference", "drafts.md")), Buffer.from(reference, "utf8"));
 });
 
+test("a fix reply is refused when the lines the request cleaned, once restored, take a file over the size cap", (t) => {
+  const { env, engine } = workspace(t);
+  const draft = engine.stageBuild("Release notes", [], "skill") as Build;
+  const cap = 128 * 1024;
+  // The request shows the long private path as <local path>, so the reply has room the file does not.
+  const body = `Read the log${String.fromCodePoint(0x200b)}.\nLogs live in /home/morgan/${"release-log-".repeat(20)}.md.\n${"Keep the notes short.\n".repeat(5800)}`;
+  const original = skillText("release-notes", "Writes notes.", body);
+  assert.ok(Buffer.byteLength(original) < cap);
+  engine.validateDraft(draft.id, JSON.stringify({ ...RELEASE_NOTES, files: [{ path: "release-notes/SKILL.md", text: original }] }));
+  const request = engine.draftRequest(draft.id, undefined, { fix: true }) as Request;
+  const shown = JSON.parse(/\nFiles:\nBEGIN DATA\n([^]*?)\nEND DATA\n/.exec(request.prompt.text)![1]) as { path: string; text: string }[];
+  const added = "Added notes for the team.\n".repeat(Math.ceil((cap - Buffer.byteLength(original) + 1) / 26));
+  const text = shown[0].text.replaceAll(String.fromCodePoint(0x200b), "") + added;
+  assert.ok(Buffer.byteLength(text) <= cap);
+  const folder = path.join(env.PACKDECK_HOME, "drafts", draft.id);
+  const kept = { record: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), files: snapshot(folder) };
+  assert.throws(() => engine.validateDraft(draft.id, JSON.stringify({ fix: true, name: "release-notes", description: "Writes release notes.", files: [{ path: shown[0].path, text }] })), /invalid reply: files\[0\] is over 131072 bytes once the lines the request cleaned are restored/);
+  assert.deepEqual({ record: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), files: snapshot(folder) }, kept);
+});
+
 test("a saved reply is reported saved even when what an earlier validate left cannot be removed", (t) => {
   const { env, engine } = workspace(t);
   const draft = engine.stageBuild("Release notes", [], "skill") as Build;
@@ -284,6 +304,73 @@ test("a saved reply is reported saved even when the write lock cannot be release
   assert.equal(next.cleanupWarning, undefined);
   assert.ok(!fs.existsSync(retired));
   assert.ok(!fs.existsSync(lock));
+});
+
+test("a refused draft step keeps its own reason when the write lock, its candidate or a stale lock cannot be cleared", (t) => {
+  const { env, engine } = workspace(t);
+  const draft = engine.stageBuild("Release notes", [], "skill") as Build;
+  engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES));
+  const home = path.resolve(env.PACKDECK_HOME);
+  const lock = path.join(home, ".write-lock");
+  const rename = fs.renameSync;
+  const remove = fs.rmSync;
+  const refusal = /unsafe path/;
+  const misnamed = JSON.stringify({ ...RELEASE_NOTES, files: [...RELEASE_NOTES.files, { path: "release-notes/../escape.md", text: "x" }] });
+  // The lock cannot be released after a refusal: the refusal still names its reason, and the lock stays.
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (path.resolve(String(from)) === lock && path.basename(String(to)).startsWith(".retired-lock-")) throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+    return rename(from, to);
+  }) as typeof fs.renameSync;
+  try {
+    assert.throws(() => engine.validateDraft(draft.id, misnamed), refusal);
+  } finally {
+    fs.renameSync = rename;
+  }
+  assert.ok(fs.existsSync(lock));
+  // The next write retires that lock even though the retired folder cannot be removed yet, runs, and reports the
+  // folder left; its own lock it releases whole.
+  let retired = "";
+  fs.rmSync = ((target: fs.PathLike, ...rest: unknown[]) => {
+    if (path.basename(String(target)).startsWith(".retired-lock-")) {
+      retired ||= path.resolve(String(target));
+      if (path.resolve(String(target)) === retired) throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+    }
+    return (remove as (...values: unknown[]) => unknown)(target, ...rest);
+  }) as typeof fs.rmSync;
+  let inspected: Build & { cleanupWarning?: string };
+  try {
+    inspected = engine.inspectDraft(draft.id) as Build & { cleanupWarning?: string };
+  } finally {
+    fs.rmSync = remove;
+  }
+  assert.equal(inspected.id, draft.id);
+  assert.equal(inspected.cleanupWarning, "Packdeck could not finish releasing its write lock; the next Packdeck write tries again");
+  assert.ok(!fs.existsSync(lock));
+  assert.ok(fs.existsSync(retired));
+  assert.deepEqual(fs.readdirSync(home).filter((entry) => entry.startsWith(".retired-lock-")), [path.basename(retired)]);
+  // A live writer holds the lock and this write's candidate cannot be removed: the step is still refused as busy.
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.ppid }));
+  let candidate = "";
+  fs.rmSync = ((target: fs.PathLike, ...rest: unknown[]) => {
+    if (/^\.lock-[A-Za-z0-9]{6}$/.test(path.basename(String(target)))) {
+      candidate = path.resolve(String(target));
+      throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+    }
+    return (remove as (...values: unknown[]) => unknown)(target, ...rest);
+  }) as typeof fs.rmSync;
+  try {
+    assert.throws(() => engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES)), /Packdeck is writing this library; try again/);
+  } finally {
+    fs.rmSync = remove;
+  }
+  assert.ok(fs.existsSync(candidate));
+  // Once the writer is gone, the next write removes the candidate and the retired folders left behind.
+  remove(lock, { recursive: true, force: true });
+  const next = engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES)) as Build & { cleanupWarning?: string };
+  assert.equal(next.cleanupWarning, undefined);
+  assert.ok(!fs.existsSync(candidate));
+  assert.ok(!fs.existsSync(retired));
 });
 
 test("a refused reply names its reason and leaves the earlier preview, files and findings as they were", (t) => {
@@ -508,6 +595,8 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/notes/quoted-excerpt.md", "> Use these settings:\n>\n> ```properties\n> db.password   quoted-hunter2\n> ```\n");
   write("skills/deploy/notes/listed-excerpt.md", "- Use these settings:\n\n    ```properties\n    db.password   listed-hunter2\n    ```\n");
   write("skills/deploy/notes/item-excerpt.md", "- ```properties\n  db.password   item-hunter2\n  ```\n");
+  // A fence left open in a block quote ends with the quote, so a settings fence after it is read on its own.
+  write("skills/deploy/notes/after-quote.md", "> ```md\n> Notes.\n\n```properties\ndb.password   after-quote-hunter2\n```\n");
   write("skills/deploy/notes/excerpt-json.md", "Use these settings:\n\n```json\n{\"spring.datasource.password\":\n{\"value\": \"excerpt-json-hunter2\"}}\n```\n");
   // Whole placeholders in settings stay shared.
   write("skills/deploy/settings/template.yaml", "token: <your token>\npassword: ''\nsecret:\nname: deploy\n");
@@ -521,6 +610,7 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/.docker/config.json", "a file that holds credentials by name"],
     ["skills/deploy/.kube/config", "a file that holds credentials by name"],
     ["skills/deploy/auth.json", "a file that holds credentials by name"],
+    ["skills/deploy/notes/after-quote.md", "looks like it holds a credential"],
     ["skills/deploy/notes/api.md", "looks like it holds a credential"],
     ["skills/deploy/notes/client.json", "looks like it holds a credential"],
     ["skills/deploy/notes/database.md", "looks like it holds a credential"],
@@ -555,7 +645,9 @@ test("credential stores and fields stay out of a request whatever their names or
   for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in", "Open it with passphrase: correct horse battery staple", "Set password: dbpassword2026", "Set secret: required hunter2 first",
     // Settings pasted into the request hold a value below its key, or continued past its line, as a file does.
     "Use these settings:\ndatabase:\n  password:\n    pasted-hunter2", "Use these settings:\n\"spring.datasource.password\":\n{\"value\": \"pasted-hunter2\"}", "Use db.password=\\\n  pasted-hunter2", "Use these settings:\n```properties\ndb.password   pasted-hunter2\n```",
-    "Use these settings:\n> ```properties\n> db.password   pasted-hunter2\n> ```", "Use these settings:\n- ```properties\n  db.password   pasted-hunter2\n  ```"]) {
+    "Use these settings:\n> ```properties\n> db.password   pasted-hunter2\n> ```", "Use these settings:\n- ```properties\n  db.password   pasted-hunter2\n  ```",
+    // A fence left open in a quote or list item ends with it, so a later settings fence is read on its own.
+    "> ```md\n> Notes.\n\n```properties\ndb.password   pasted-hunter2\n```", "- ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   pasted-hunter2\n```"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), /looks like it holds a credential/, text);
   }
 });
@@ -605,6 +697,8 @@ test("a review request names no absolute path of any computer, and shares only t
   write("skills/ledger/SKILL.md", skillText("ledger", "Keeps a ledger.", "The ledger is /home/morgan/ledger.md for now.\n"));
   // A file link's end is unknown the same way.
   write("skills/links/SKILL.md", skillText("links", "Keeps links.", "Open file:///home/morgan/Secret Plans for later.\n"));
+  // A Unix name may hold a colon, so a path running straight on after one has an unknown end too.
+  write("skills/colons/SKILL.md", skillText("colons", "Keeps colons.", "Notes are in /home/morgan/notes:Secret Plans.\n"));
   write(".claude-plugin/plugin.json", JSON.stringify({ name: "paths-pack", description: `Built in ${source}`, version: "1.0.0" }));
   write("LICENSE", "MIT License\n");
   write("commands/notes.md", "Write notes.\n");
@@ -612,7 +706,7 @@ test("a review request names no absolute path of any computer, and shares only t
   const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
   // The file-sharing answer allows skill files: no license, manifest or command leaves this computer.
   assert.deepEqual(security.shared.map((file) => file.path), ["skills/notes/SKILL.md"]);
-  for (const omitted of ["skills/plans/SKILL.md", "skills/ledger/SKILL.md", "skills/links/SKILL.md"]) {
+  for (const omitted of ["skills/plans/SKILL.md", "skills/ledger/SKILL.md", "skills/links/SKILL.md", "skills/colons/SKILL.md"]) {
     assert.deepEqual(security.omitted.find((item) => item.path === omitted)?.reason, "it names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it", omitted);
   }
   assert.doesNotMatch(security.prompt.text, /Secret|Plans live/);
@@ -872,7 +966,9 @@ test("a local path whose end cannot be told apart from the words after it is nev
     "Keep the notes in file:///home/morgan/Secret, Plans for later", "Keep the notes in /home/morgan/plans.md, for later", "Keep the notes in C:\\Notes\\Secret; Plans for later",
     "Keep the notes in file:///home/morgan/Secret,, Plans for later", "Keep the notes in /home/morgan/plans.md;, for later", "Keep the notes in C:\\Notes\\Secret;; Plans for later",
     // A word may start with a dot, so a dot joined to more text after the space is no sentence's end.
-    "Keep the notes in file:///home/morgan/Secret .plans for later", "Keep the notes in /home/morgan/Secret .plans for later"]) {
+    "Keep the notes in file:///home/morgan/Secret .plans for later", "Keep the notes in /home/morgan/Secret .plans for later",
+    // A Unix name may hold a colon, a question mark or a bar, so a path running straight on after one has no known end.
+    "Keep the notes in /home/morgan/notes:Secret", "Keep the notes in ~/notes/plan?Secret", "Keep the notes in /home/morgan/notes|Secret for later"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), ambiguous, text);
   }
   // Quoted, or ending its line or a sentence, the whole path is known and is replaced.
@@ -1045,7 +1141,7 @@ test("the build prompt and request steps work from the packdeck command", (t) =>
   assert.equal(fs.readFileSync(path.join(env.PACKDECK_HOME, "library", "built--release-tools", "files", "commands", "notes.md"), "utf8"), plugin.files[2].text);
 });
 
-test("the packdeck command refuses nested credentials and punctuated paths, keeps a marked file handed back, and reports cleanup trouble beside a saved reply", (t) => {
+test("the packdeck command refuses nested credentials and punctuated paths, keeps a marked file handed back, and reports cleanup and lock trouble beside a saved step", (t) => {
   const { dir, env } = workspace(t);
   const nested = run(env, "stage", "build", "--text", "Use these settings:\n> ```properties\n> db.password   cli-hunter2\n> ```", "--json");
   assert.equal(nested.status, 1);
@@ -1055,6 +1151,14 @@ test("the packdeck command refuses nested credentials and punctuated paths, keep
   assert.equal(punctuated.status, 1);
   assert.match(punctuated.stderr, /names a local path without quotes whose end cannot be told apart from the words after it/);
   assert.doesNotMatch(`${punctuated.stdout}${punctuated.stderr}`, /morgan|Secret/);
+  const afterQuote = run(env, "stage", "build", "--text", "> ```md\n> Notes.\n\n```properties\ndb.password   cli-hunter2\n```", "--json");
+  assert.equal(afterQuote.status, 1);
+  assert.match(afterQuote.stderr, /looks like it holds a credential/);
+  assert.doesNotMatch(`${afterQuote.stdout}${afterQuote.stderr}`, /hunter2/);
+  const colon = run(env, "stage", "build", "--text", "Keep the notes in /home/morgan/notes:Secret", "--json");
+  assert.equal(colon.status, 1);
+  assert.match(colon.stderr, /names a local path without quotes whose end cannot be told apart from the words after it/);
+  assert.doesNotMatch(`${colon.stdout}${colon.stderr}`, /morgan|Secret/);
 
   const staged = run(env, "stage", "build", "--text", "Release notes", "--json");
   const id = JSON.parse(staged.stdout).id;
@@ -1074,11 +1178,23 @@ test("the packdeck command refuses nested credentials and punctuated paths, keep
   const folder = path.join(env.PACKDECK_HOME, "drafts", id);
   assert.equal(fs.readdirSync(folder).filter((entry) => entry.startsWith("rev-")).length, 2);
   assert.deepEqual(fs.readFileSync(path.join(previewFiles(env.PACKDECK_HOME, id), "release-notes", "reference", "drafts.md")), Buffer.from(reference, "utf8"));
+  // A module loaded before the command makes retiring the write lock fail: the printed request is the same prompt, and
+  // the warning goes with the other notes.
+  const plain = run(env, "request", id);
+  assert.equal(plain.status, 0, plain.stderr);
+  const stuck = `data:text/javascript,${encodeURIComponent(`import fs from "node:fs"; import path from "node:path"; const mv = fs.renameSync; fs.renameSync = (from, to) => { if (path.basename(String(from)) === ".write-lock" && path.basename(String(to)).startsWith(".retired-lock-")) throw Object.assign(new Error("operation not permitted"), { code: "EPERM" }); return mv(from, to); };`)}`;
+  const held = spawnSync(process.execPath, ["--experimental-strip-types", "--import", stuck, cli, "request", id], { encoding: "utf8", env });
+  assert.equal(held.status, 0, held.stderr);
+  assert.equal(held.stdout, plain.stdout);
+  assert.match(held.stderr, /Packdeck could not finish releasing its write lock; the next Packdeck write tries again/);
+  assert.ok(fs.existsSync(path.join(env.PACKDECK_HOME, ".write-lock")));
+  // The next command, a new process, retires the lock the ended one left, and removes the revision folder left before.
   fs.writeFileSync(reply, JSON.stringify(RELEASE_NOTES));
   const again = run(env, "validate", id, "--draft", reply, "--json");
   assert.equal(again.status, 0, again.stderr);
   assert.equal(JSON.parse(again.stdout).cleanupWarning, undefined);
   assert.equal(fs.readdirSync(folder).filter((entry) => entry.startsWith("rev-")).length, 1);
+  assert.ok(!fs.existsSync(path.join(env.PACKDECK_HOME, ".write-lock")));
 });
 
 test("the panel request table builds, checks and saves a pack built with AI", (t) => {
