@@ -1014,10 +1014,10 @@ const refsPath = "/example/skills.git/info/refs?service=git-upload-pack";
 const packPath = "/example/skills.git/git-upload-pack";
 
 test("Git's forwarder passes on only the smart protocol's requests for the one repository, over https to the checked address, and stops past the byte limit", async (t) => {
-  const seen: { method?: string; url?: string; host?: string; encoding?: string }[] = [];
+  const seen: { method?: string; url?: string; host?: string; encoding?: string; authorization?: string }[] = [];
   let compress = false;
   const connect = await gitHost(t, (request, _body, response) => {
-    seen.push({ method: request.method, url: request.url, host: request.headers.host, encoding: String(request.headers["accept-encoding"]) });
+    seen.push({ method: request.method, url: request.url, host: request.headers.host, encoding: String(request.headers["accept-encoding"]), authorization: request.headers.authorization });
     if (compress) response.setHeader("content-encoding", "gzip");
     response.end(Buffer.alloc(3000, 7));
   });
@@ -1035,8 +1035,9 @@ test("Git's forwarder passes on only the smart protocol's requests for the one r
   };
   const whole = await through(5000, refsPath);
   assert.deepEqual(whole, { status: 200, body: 3000, over: false });
-  // The host is asked for exactly what Git asked, under its own name, with nothing compressed.
-  assert.deepEqual(seen.at(-1), { method: "GET", url: refsPath, host: "github.com", encoding: "identity" });
+  // The host is asked for exactly what Git asked, under its own name, with nothing compressed and
+  // without the forwarder's authorization, which stays on this computer.
+  assert.deepEqual(seen.at(-1), { method: "GET", url: refsPath, host: "github.com", encoding: "identity", authorization: undefined });
   // The connection is asked for at the checked address, on https's port, under the site's name.
   assert.deepEqual(connect.dials.at(-1), { address: githubAddress, port: 443, servername: "github.com" });
   const cut = await through(1000, refsPath);
