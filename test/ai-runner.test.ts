@@ -408,10 +408,10 @@ test("the Grok sign-in shows only an https device link, honours slow_down and sa
 
 test("an expiring sign-in is refreshed once and written back whole, and a refused refresh leaves it as it was", async (t) => {
   const { homes, accountsHome } = scratch(t);
-  let refuse = false;
+  let refuse: unknown = null;
   const provider = await providerStandIn({
     "POST /oauth/token": (seen, response) => refuse
-      ? json(400, { error: "invalid_grant", error_description: "refresh token rt_codex_1 was already used" })(seen, response)
+      ? json(400, refuse)(seen, response)
       : json(200, { access_token: codexAccess(), refresh_token: "rt_codex_2", expires_in: 864000 })(seen, response),
   });
   t.after(provider.close);
@@ -427,16 +427,20 @@ test("an expiring sign-in is refreshed once and written back whole, and a refuse
   assert.equal(await freshAccount(store, "codex", { endpoints: provider.endpoints }).then(() => provider.seen.length), 1);
   const expiring = { ...fresh, expires: Date.now() + 1000 };
   store.save(expiring);
-  refuse = true;
+  refuse = { error: "invalid_grant", error_description: "refresh token rt_codex_2 was already used" };
   // The provider's description repeats the refresh token, so only its error code is shown.
   await assert.rejects(freshAccount(store, "codex", { endpoints: provider.endpoints }), (error: Error) => error.message === "ChatGPT token refresh failed (HTTP 400): invalid_grant; run packdeck account connect codex again");
+  // An error field that is not a code the providers document, here the refresh token itself, is not shown.
+  refuse = { error: "rt_codex_2" };
+  await assert.rejects(freshAccount(store, "codex", { endpoints: provider.endpoints }), (error: Error) => error.message === "ChatGPT token refresh failed (HTTP 400); run packdeck account connect codex again");
   assert.deepEqual(store.read("codex"), expiring);
 });
 
-// Formal verification: the lock's every order of three processes and one crash is explored by a spec check
-// kept with this change's evidence; these replay its orders on the real code. For 2, 3 and 4 Packdeck
-// processes that find the same sign-in expiring at once, with the lock free and with a lock left by a holder
-// that died, exactly one refresh call reaches the provider and every process ends with the token it returned.
+// Formal verification: the lock's every order of three processes and up to two crashes is explored by a spec
+// check kept with this change's evidence; these replay its orders on the real code. When the provider grants
+// the refresh with a token that outlives the run, for 2, 3 and 4 Packdeck processes that find the same sign-in
+// expiring at once, with the lock free and with a lock left by a holder that died, exactly one refresh call
+// reaches the provider and every process ends with the token it returned. A refused refresh is the next test's.
 test("processes that refresh one sign-in at once make one refresh call between them, after a holder that died too", async (t) => {
   const { homes, accountsHome } = scratch(t);
   let issued = 0;
@@ -529,10 +533,70 @@ test("an accounts folder or account file that another account may open is refuse
     assert.match(engine.routes().find((route) => route.agent === "grok")!.note, /can be opened by other/);
     await assert.rejects(freshAccount(store, "grok", { endpoints: provider.endpoints }), /can be opened by other/);
     await assert.rejects(engine.send(mix.id, { agent: "grok", sha256: shown.sha256!, text: "Only testing skills" }), /can be opened by other/);
-    if (target === accountsHome) assert.throws(() => store.save({ route: "codex", access: "a", refresh: "r", expires: 1, accountId: "x", connectedAt: 1 }), /can be opened by other/);
+    assert.throws(() => store.save({ route: "grok", access: "a", refresh: "r", expires: 1, connectedAt: 1 }), /can be opened by other/);
     assert.equal(access(target), found);
   }
   assert.equal(provider.seen.length, 0);
+  // A folder made before Packdeck used it, with the access its parent passes down, is refused as it stands.
+  const reused = path.join(path.dirname(accountsHome), "reused-accounts");
+  fs.mkdirSync(reused, { mode: 0o755 });
+  const found = access(reused);
+  assert.throws(() => openAccounts(reused, homes.packdeck).save({ route: "grok", access: "a", refresh: "r", expires: 1, connectedAt: 1 }), /can be opened by other/);
+  assert.equal(access(reused), found);
+  assert.deepEqual(fs.readdirSync(reused), []);
+});
+
+// Intent: the approved plan keeps sign-ins outside the library. A store opened earlier, as the desktop engine
+// keeps one, must not follow a folder above the accounts folder that was later replaced by a link into it.
+test("a store opened earlier refuses to read once a folder above it is replaced by a link into the library", (t) => {
+  const { root, homes } = scratch(t);
+  fs.mkdirSync(homes.packdeck, { recursive: true });
+  const outer = path.join(root, "outer");
+  const accountsHome = path.join(outer, "accounts");
+  const store = openAccounts(accountsHome, homes.packdeck);
+  connected(accountsHome, homes.packdeck, "grok");
+  assert.equal(store.read("grok")!.refresh, "xai-refresh-1");
+  fs.renameSync(outer, path.join(root, "outer-moved"));
+  fs.mkdirSync(path.join(homes.packdeck, "accounts"));
+  fs.symlinkSync(homes.packdeck, outer, "junction");
+  assert.throws(() => store.read("grok"), /outside the Packdeck library/);
+  assert.throws(() => store.list(), /outside the Packdeck library/);
+});
+
+// Intent: the approved plan's "one refresh per account at a time": when removing a lock's leftovers fails
+// after the holder finished, the lock is already released, so the next holder is not kept waiting.
+test("a failure removing a lock's leftovers still releases the lock", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const failing = openAccounts(accountsHome, homes.packdeck, { cleanup: () => { throw new Error("EBUSY: resource busy or locked"); } });
+  await assert.rejects(failing.withLock("grok", undefined, async () => "done"), /EBUSY/);
+  assert.equal(fs.existsSync(path.join(accountsHome, "grok.lock")), false);
+  const started = Date.now();
+  assert.equal(await openAccounts(accountsHome, homes.packdeck).withLock("grok", undefined, async () => "next"), "next");
+  assert.ok(Date.now() - started < 1000, `the next holder waited ${Date.now() - started} ms`);
+});
+
+// Intent: the approved plan's "one refresh per account at a time" holds when the provider refuses: a second
+// process waits for the first's refused call to end before it makes its own.
+test("when a refresh is refused, the next process's refresh call starts only after it ended", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  let open = 0;
+  let most = 0;
+  const provider = await providerStandIn({
+    "POST /oauth2/token": async (seen, response) => {
+      open += 1;
+      most = Math.max(most, open);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      open -= 1;
+      json(400, { error: "invalid_grant" })(seen, response);
+    },
+  });
+  t.after(provider.close);
+  connected(accountsHome, homes.packdeck, "grok", Date.now() - 1000);
+  const refresh = () => freshAccount(openAccounts(accountsHome, homes.packdeck), "grok", { endpoints: provider.endpoints });
+  const results = await Promise.allSettled([refresh(), refresh()]);
+  assert.deepEqual(results.map((result) => result.status), ["rejected", "rejected"]);
+  assert.equal(provider.seen.length, 2);
+  assert.equal(most, 1);
 });
 
 // Intent: the approved plan's "one refresh per account at a time": these are the orders the written check of
