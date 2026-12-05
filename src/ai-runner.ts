@@ -86,7 +86,7 @@ export function createRunner(options: RunnerOptions) {
       if (!(error instanceof PackdeckError)) throw error;
       return { ...base, state: "off", note: error.message };
     }
-    return { ...base, state: "ready", note: "Send takes build, fix and mix requests of AI-built drafts, never reviews, with Antigravity's own tools left out; if it says Antigravity is not signed in, run packdeck account connect antigravity" };
+    return { ...base, state: "ready", note: "packdeck send sends mix drafts through it; reviews and imported drafts are refused, and Packdeck stops a Send at the first tool the program reports; if it says Antigravity is not signed in, run packdeck account connect antigravity" };
   };
   return {
     routes(): RouteState[] {

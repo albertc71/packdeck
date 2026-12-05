@@ -46,6 +46,8 @@ interface Scenario {
   drift?: string;
   lateTool?: boolean;
   hangClose?: boolean;
+  openUpdate?: string;
+  holdOutput?: number;
 }
 
 function setUp(t: import("node:test").TestContext, scenario: Scenario = {}) {
@@ -190,7 +192,7 @@ test("a tool call or a file read the program reports stops the Send", async (t) 
 // Intent: the approved stop rules: a tool report or a permission question stops the Send before the prompt
 // is written, even one sent while the session opens, and one sent while the program stops undoes the reply.
 test("a tool report or a permission question while the session opens sends no prompt, nor does a cancel just before it, and one while the program stops saves no reply", async (t) => {
-  const { accountsHome, homes, program, engine, reads, write, exited } = setUp(t, { openAsk: "tool" });
+  const { accountsHome, homes, program, engine, entries, reads, write, exited } = setUp(t, { openAsk: "tool" });
   const { mix, send } = mixDraft(engine);
   await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity tried to use a tool/);
   write({ openAsk: "permission" });
@@ -202,6 +204,18 @@ test("a tool report or a permission question while the session opens sends no pr
   assert.ok(!reads().some((message) => message.method === "session/prompt"), "no prompt is written");
   write({ lateTool: true });
   await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity tried to use a tool/);
+
+  // Output a helper keeps open past the wait may still hold a tool report, so neither a Send nor a sign-in
+  // check takes its answer. On Windows the output ends when the program exits, whoever else holds it, so
+  // only macOS and Linux can show this.
+  if (process.platform !== "win32") {
+    t.after(() => {
+      for (const entry of entries()) if (entry.helper) try { process.kill(entry.helper); } catch { /* already gone */ }
+    });
+    write({ holdOutput: 15_000 });
+    await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity kept its output open after it stopped; Packdeck stopped reading it and used nothing$/);
+    await assert.rejects(engine.connectAntigravity(new AbortController().signal), /^PackdeckError: Antigravity kept its output open after it stopped/);
+  }
   assert.ok(exited(), "each program has exited");
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
@@ -329,9 +343,14 @@ test("--model switches the session's model through its model option or the older
   }
   write({ offered: ["gemini-4-hydrogen", "gemini-4-neon"], switchAnswer: "empty" });
   await assert.rejects(send({ model: "gemini-4-neon" }), /^PackdeckError: Antigravity did not confirm the model gemini-4-neon$/, "a model option answer that names no model");
+  write({ offered: ["gemini-4-hydrogen", "gemini-4-neon"], openUpdate: "gemini-4-neon" });
+  await assert.rejects(send({ model: "gemini-4-hydrogen" }), /^PackdeckError: Antigravity did not switch to the model gemini-4-hydrogen$/, "a model report right behind the session's answer");
   write({ offered: ["gemini-4-hydrogen", "gemini-4-neon"], drift: "gemini-4-neon" });
   await assert.rejects(send({ model: "gemini-4-hydrogen" }), /^PackdeckError: Antigravity did not switch to the model gemini-4-hydrogen$/, "a model asked for that the session already ran, then left");
   assert.equal((engine.inspectDraft(mix.id) as unknown as { sends: unknown[] }).sends.length, sends, "a Send on the wrong model is not recorded");
+  write({ offered: ["gemini-4-hydrogen", "gemini-4-neon"], openUpdate: "gemini-4-neon" });
+  await send();
+  assert.equal(recorded(), "gemini-4-neon", "the model reported right behind the session's answer is the one recorded");
 });
 
 test("a reply chunk the program sends before the prompt is not part of the reply", async (t) => {

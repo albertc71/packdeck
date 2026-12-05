@@ -3,6 +3,7 @@
 // every message it read to the log file its scenario names. It proves Packdeck's side of the exchange only;
 // what the real program does with the custom agent is checked live.
 // Usage: node agy-stand-in.mjs <scenario.json> acp [flags]
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -80,6 +81,8 @@ async function onRequest(message) {
     // Packdeck reads both in the same chunk.
     if (scenario.openAsk === "tool") process.stdout.write(line({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "call-0", title: "Read file", kind: "read", status: "pending" } } }) + line(opened));
     else if (scenario.openAsk === "permission") process.stdout.write(line(opened) + line({ id: nextId++, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "call-0" }, options: [{ optionId: "no", name: "Reject", kind: "reject_once" }] } }));
+    // A model report right behind the session's answer, in the same write.
+    else if (scenario.openUpdate) process.stdout.write(line(opened) + line({ method: "session/update", params: { sessionId, update: { sessionUpdate: "current_model_update", currentModelId: scenario.openUpdate } } }));
     else send(opened);
     return;
   }
@@ -158,6 +161,8 @@ process.stdin.on("data", (chunk) => {
 });
 process.stdin.on("end", () => {
   log({ inputEnded: true });
+  // A helper the program started that keeps its output open for a while after the program exits.
+  if (scenario.holdOutput) log({ helper: spawn(process.execPath, ["-e", `setTimeout(() => {}, ${scenario.holdOutput})`], { stdio: ["ignore", "inherit", "ignore"] }).pid });
   // A tool report sent while the program stops, after the reply is in.
   if (scenario.lateTool) process.stdout.write(line({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "call-9", title: "Write file", kind: "edit", status: "pending" } } }), () => process.exit(0));
   else process.exit(0);
