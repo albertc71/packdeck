@@ -4,7 +4,7 @@ import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { configHarnessesForRoot, insideRoot, packFilesRoot, pluginSlug, reachedThroughLink, skillLinkName } from "./paths.ts";
+import { configHarnessesForRoot, insideRoot, isPluginSlug, packFilesRoot, pluginSlug, reachedThroughLink, skillLinkName } from "./paths.ts";
 import { byName, commandSkill, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
@@ -129,8 +129,9 @@ export function apply(
             mayChange,
             // One Packdeck has just installed is recorded as its own.
             installed: (slug) => {
-              const left = antigravityCopy(path.join(options.homes.gemini, "plugins", slug));
-              if (left) state.antigravityCopies = { ...state.antigravityCopies, [slug]: left };
+              const copy = path.join(options.homes.gemini, "plugins", slug);
+              const left = antigravityCopy(copy);
+              if (left) state.antigravityCopies = { ...state.antigravityCopies, [path.resolve(copy)]: left };
             },
           }),
           ...released.map(({ command, id, enabled }) =>
@@ -196,7 +197,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
       const left = holding(copy);
       if (result.code !== 0 || left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: ${result.code !== 0 ? (result.stderr || result.stdout).trim() || `exit ${result.code}` : `it still holds ${left.map((item) => item.file).join(", ")}`}`);
       const now = antigravityCopy(copy);
-      if (result.code === 0 && now) state.antigravityCopies = { ...state.antigravityCopies, [slug]: now };
+      if (result.code === 0 && now) state.antigravityCopies = { ...state.antigravityCopies, [path.resolve(copy)]: now };
     }
   }
   settingsTransaction(home, options, (writeOptions) => {
@@ -205,6 +206,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
       if (!fs.existsSync(journal.path)) continue;
       const kept = sameFile(journal.path, path.join(options.homes.codex, "config.toml")) ? keptCodexTables(options.homes.codex, journal) : [];
       let next = fs.readFileSync(journal.path, "utf8");
+      const undone: string[] = [];
       for (const entry of [...journal.entries].reverse()) {
         if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) continue;
         // Antigravity's own setting for a copy Packdeck did not install is left as it is, like the copy, in whichever
@@ -215,6 +217,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
           notices.push(refusal);
           continue;
         }
+        if (plugin && path.basename(journal.path) === "config.json") undone.push(plugin);
         next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
       }
       if (journal.backup && fs.existsSync(journal.backup)) {
@@ -222,6 +225,8 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
         // Edits can add a missing final line ending; restore the backup bytes if only trailing endings differ.
         if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
       }
+      writeOptions.beforeWrite?.(journal.path);
+      confirmAntigravity(path.dirname(journal.path), state, undone);
       commitWrite(journal.path, next, writeOptions);
       if (journal.created && (jsonFileEmpty(next) || (sameFile(journal.path, path.join(options.homes.codex, "config.toml")) && !next.trim()))) {
         fs.rmSync(journal.path, { force: true });
@@ -655,7 +660,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const slugs = new Set([
     ...children(generated, home).map((folder) => path.basename(folder)),
     ...profiles.map((profile) => pluginSlug(profile.name)),
-    ...Object.keys(state.antigravityCopies ?? {}),
+    ...Object.keys(state.antigravityCopies ?? {}).map((copy) => path.basename(copy)),
     ...caches.flatMap(({ codexHome, cache }) => children(cache, codexHome).map((folder) => path.basename(folder))),
   ]);
   const packs = loadPacks(home);
@@ -816,13 +821,17 @@ function writeAgentSettings(
     return next;
   });
 
+  const changed: string[] = [];
   editOwned(home, state, gemini, options, (text) => {
     let next = text.trim() === "" ? "{}\n" : text;
     for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
-      if (mayChange(id.split("@")[0])) next = rememberJsonKey(state, gemini, next, ["plugins"], id.split("@")[0], { enabled });
+      const slug = id.split("@")[0];
+      if (!mayChange(slug)) continue;
+      changed.push(slug);
+      next = rememberJsonKey(state, gemini, next, ["plugins"], slug, { enabled });
     }
     return next;
-  });
+  }, () => confirmAntigravity(options.homes.gemini, state, changed));
 
   if (routed.antigravity.off.length > 0 || routed.antigravity.on.length > 0) {
     editOwned(home, state, geminiSkills, options, (text) => {
@@ -929,6 +938,7 @@ function editOwned(
   file: string,
   options: ApplyOptions,
   mutate: (text: string) => string,
+  confirm?: () => void,
 ): void {
   if (!insideRoot(file, options.allowRoots)) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -947,6 +957,7 @@ function editOwned(
   if (second !== first) {
     throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not written`);
   }
+  confirm?.();
   // Restore removes a file Packdeck created once nothing but Packdeck's entries was in it, so a file that was not
   // there before is marked created rather than backed up.
   if (existed) backupFirst(home, state, file, first, options);
@@ -1239,10 +1250,27 @@ function sameFile(a: string, b: string): boolean {
 // Antigravity's install replaces its copy whole, so Packdeck installs over a copy only while it is still the very
 // folder Packdeck's own install left; anything else there, including a copy from before Packdeck kept that record, is
 // left as it is and named.
+// Only a generated plugin's copy is guarded: a native plugin a profile takes over is switched as Packdeck always has.
+// Ownership is kept for each copy's own folder, so installing a profile in one Antigravity home leaves the record of
+// its copy in another as it was.
 function foreignAntigravityCopy(geminiHome: string, state: StateFile, slug: string): string | null {
+  if (!isPluginSlug(slug) || state.takeovers.some((taken) => taken.agent === "antigravity" && taken.pluginId.split("@")[0] === slug)) return null;
   const copy = path.join(geminiHome, "plugins", slug);
-  if (!fs.existsSync(copy) || ownsAntigravityCopy(state.antigravityCopies?.[slug], copy)) return null;
+  try {
+    fs.lstatSync(copy);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    return `Antigravity's copy at ${copy} could not be checked (${errorMessage(error)}), so Packdeck left it as it is; it may still run hooks or tool servers`;
+  }
+  if (ownsAntigravityCopy(state.antigravityCopies?.[path.resolve(copy)], copy)) return null;
   return `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
+}
+
+// Checks each copy whose setting is about to be written once more, after the work since it was first checked, so a
+// copy replaced meanwhile keeps its setting as it is: nothing in the file is written.
+function confirmAntigravity(geminiHome: string, state: StateFile, slugs: string[]): void {
+  const refusal = slugs.map((slug) => foreignAntigravityCopy(geminiHome, state, slug)).find((item) => item !== null);
+  if (refusal) throw new PackdeckError(`${refusal}; Antigravity's settings were not written`);
 }
 
 function ownsAntigravityCopy(recorded: unknown, copy: string): boolean {
