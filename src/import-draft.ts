@@ -1,7 +1,8 @@
-import { execFile, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { insideSource, packDir, skillLinkName } from "./paths.ts";
 import { describePack, loadPacks, PackdeckError } from "./store.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
@@ -10,7 +11,7 @@ import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive } from "./draft-lif
 import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
-import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS, resolvePublic, stopReason, type NetworkOptions, type ResolvedAddress } from "./net-guard.ts";
+import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS, resolvePublic, stopReason, type NetworkOptions } from "./net-guard.ts";
 import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
 import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
@@ -184,7 +185,8 @@ interface StageContext {
   totals: SourceTotals;
   // Bytes this source has downloaded so far, over every hop; all of them share one allowance.
   received: number;
-  git: (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv) => Promise<string>;
+  // With onLine, Git's output is handed over a line at a time as it arrives, and not kept.
+  git: (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv, onLine?: (line: string) => void) => Promise<string>;
   cleanups: (() => void)[];
 }
 
@@ -225,20 +227,18 @@ function assertNewPack(home: string, packId: string): void {
   if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("pack already exists");
 }
 
-// Every Git command runs with these settings. They allow only https, stop redirects so the
-// address checked before the command is the only one Git talks to, and switch off everything
-// that could run a program or reach other places: hooks, credential helpers, LFS and other
-// filters, submodules, file-system monitors and the background maintenance Git may start after a
-// fetch. Links are checked out as plain files. Fetched packs are kept as received rather than
-// unpacked into loose objects, so what Git stores while fetching grows only with what the tunnel
-// lets through. The proxy, whose address carries the
-// tunnel's password, is passed in the environment rather than here, out of the command line.
-export function hardenedGit(remote: URL, address: ResolvedAddress, noHooks: string): string[] {
-  const host = remote.hostname.replace(/^\[|\]$/g, "");
-  const pinned = address.family === 6 ? `[${address.address}]` : address.address;
+// Every Git command runs with these settings. Git speaks only http, and only to Packdeck's
+// forwarder on this computer, which the remote's address is rewritten to in the environment, out
+// of the command line, as it carries the forwarder's random path; an address left unrewritten is
+// refused. Redirects and proxies are off, and so is everything that could run a program or reach
+// other places: hooks, credential helpers, LFS and other filters, submodules, file-system monitors
+// and the background maintenance Git may start after a fetch. Links are checked out as plain
+// files. Fetched packs are kept as received rather than unpacked into loose objects, so what Git
+// stores while fetching grows only with what the forwarder lets through.
+export function hardenedGit(noHooks: string): string[] {
   const settings = [
-    "protocol.allow=never", "protocol.https.allow=always", "protocol.ext.allow=never",
-    "http.followRedirects=false", `http.curloptResolve=${host}:${remote.port || 443}:${pinned}`, "http.proxyAuthMethod=basic", "http.version=HTTP/1.1",
+    "protocol.allow=never", "protocol.http.allow=always",
+    "http.followRedirects=false", "http.proxy=",
     "fetch.unpackLimit=1", "transfer.unpackLimit=1",
     "credential.helper=", "core.askPass=", `core.hooksPath=${noHooks}`,
     "core.symlinks=false", "core.longpaths=true", "core.fsmonitor=false",
@@ -255,14 +255,6 @@ function gitFailure(error: unknown): Error {
     return new PackdeckError("this link needs a sign-in; only public links are supported");
   }
   return error as Error;
-}
-
-// http.curloptResolve, which holds Git to the checked address, arrived in Git 2.37; an older Git
-// would ignore it and look the host up again itself, so staging stops before any network use.
-async function requireGitPinning(context: StageContext): Promise<void> {
-  const found = /git version (\d+)\.(\d+)/.exec(await context.git(["version"], context.dir));
-  const [major, minor] = found ? [Number(found[1]), Number(found[2])] : [0, 0];
-  if (major < 2 || (major === 2 && minor < 37)) throw new PackdeckError("importing from Git needs Git 2.37 or later, which can be held to the checked address");
 }
 
 // Git's own redirect following stays off. The guarded download asks the remote for its refs and
@@ -290,13 +282,13 @@ function folderBytes(folder: string): number {
 // the commit, its top folder and an annotated tag. Git writes its index of what it fetched, at
 // most 36 bytes an object, only once the whole pack has arrived, and every object takes at least
 // 9 bytes of the pack, so a pack whose count is never checked could have an index four times its
-// size. The pack arrives in the answer to the last request Git sends, never to its first, which
-// asks for the list of refs. Until Packdeck has read the count, the tunnel holds what arrives past
-// a fifth of what is left after each later request: a pack within that and an index for as many
-// objects as it can hold fit together, however long the list of refs. Git reads the count from the
-// pack's first bytes, so a held fetch waits for Packdeck rather than failing. A count within
-// GIT_MAX_OBJECTS releases the rest, up to what is left less room for that many objects' index; a
-// larger count stops Git.
+// size. A pack comes only in the answer to one of upload-pack's requests with a body, which
+// Packdeck's forwarder reads as Git sends it. Until Packdeck has read the count, the forwarder holds
+// what each such answer brings past a fifth of what was left when the fetch started: a pack within
+// that and an index for as many objects as it can hold fit together, however long the list of refs
+// before it and however late the count is read. Git reads the count from the pack's first bytes,
+// so a held fetch waits for Packdeck rather than failing. A count within GIT_MAX_OBJECTS releases
+// the rest, up to what is left less room for that many objects' index; a larger count stops Git.
 const GIT_MAX_OBJECTS = ARCHIVE_MAX_FILES + 3;
 const GIT_INDEX_RESERVE_BYTES = 64 * 1024 + 36 * GIT_MAX_OBJECTS;
 const gitCountAllowance = (left: number) => Math.floor((left - 64 * 1024) / 5);
@@ -306,54 +298,56 @@ const GIT_INDEX_ENTRY_BYTES = 128;
 const GIT_INDEX_FIXED_BYTES = 64 * 1024;
 
 async function stageGit(context: StageContext, target: GitSource): Promise<ImportDraft> {
-  await requireGitPinning(context);
   const remoteUrl = await publicRemote(context, target.remote);
   const remote = remoteUrl.href;
   const address = await resolvePublic(remoteUrl, context.network, context.signal);
   const noHooks = path.join(context.dir, "no-hooks");
   fs.mkdirSync(noHooks, { recursive: true });
-  const port = Number(remoteUrl.port || 443);
-  const tunnel = await openTunnel(`${remoteUrl.hostname}:${port}`, address, port, FETCH_LIMIT_BYTES - context.received - GIT_INDEX_RESERVE_BYTES, () => context.abort(new PackdeckError(SOURCE_LIMIT_MESSAGE)), context.network.connect);
+  const tunnel = await openTunnel(remoteUrl, address, FETCH_LIMIT_BYTES - context.received - GIT_INDEX_RESERVE_BYTES, () => context.abort(new PackdeckError(SOURCE_LIMIT_MESSAGE)), context.network.connect);
   context.cleanups.push(() => tunnel.close());
   context.signal.addEventListener("abort", () => tunnel.close(), { once: true });
-  const hardened = hardenedGit(remoteUrl, address, noHooks);
-  const proxy = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.proxy", GIT_CONFIG_VALUE_0: tunnel.url };
-  const git = async (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv) => {
+  const hardened = hardenedGit(noHooks);
+  const forward = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${tunnel.url}${remoteUrl.pathname.replace(/\/+$/, "")}.insteadOf`, GIT_CONFIG_VALUE_0: remote.replace(/\/+$/, "") };
+  const git = async (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv, onLine?: (line: string) => void) => {
     // Commands without a checkout run in the draft folder, so Git never reads the configuration
     // of whatever repository Packdeck was started in.
-    try { return await context.git([...hardened, ...args], cwd ?? context.dir, maxBuffer, { ...proxy, ...extraEnv }); } catch (error) { throw gitFailure(error); }
+    try { return await context.git([...hardened, ...args], cwd ?? context.dir, maxBuffer, { ...forward, ...extraEnv }, onLine); } catch (error) { throw gitFailure(error); }
   };
-  // One listing of every ref serves the whole lookup: a host speaking version 0 of Git's protocol
-  // sends them all whatever Git asks for, and a name given to Git would also match refs that merely
-  // end in it. Only HEAD, branches and tags are kept, each under its exact name. The output, never
-  // larger than the list the host sent, is read up to the 100 MB a source may send.
-  let listed: string;
+  // A name already qualified, as raw GitHub links can carry, must be listed exactly as given.
+  const candidatesFor = (name: string) => /^refs\/(heads|tags)\//.test(name) ? [name] : [`refs/heads/${name}`, `refs/tags/${name}`];
+  const commitId = /^[0-9a-f]{40}$/i;
+  const parts = target.refpath === undefined ? [] : target.refpath.replace(/\/+$/, "").split("/");
+  if (parts.some((part) => !part || part === "." || part === ".." || part.includes("\\") || part.includes("\0"))) throw new PackdeckError("invalid link path");
+  const named = target.ref ?? target.at;
+  // The branches and tags the link could mean: every leading part of a folder link, or the name it
+  // gives. Only these and HEAD are kept from the listing, each under its exact name, never one whose
+  // name merely ends in it; a full commit needs none.
+  const sought = new Set<string>();
+  if (parts.length > 0 && !commitId.test(parts[0])) for (let length = 1; length <= parts.length; length++) for (const full of candidatesFor(parts.slice(0, length).join("/"))) sought.add(full);
+  if (named !== undefined && !commitId.test(named)) for (const full of candidatesFor(named)) sought.add(full);
+  // One listing serves the whole lookup: a host speaking version 0 of Git's protocol sends every
+  // ref whatever Git asks for. It is read a line at a time as it arrives, up to the 100 MB a source
+  // may send, and the rest of each line is dropped.
+  let defaultBranch: string | null = null;
+  const ids = new Map<string, string>();
   try {
-    listed = await git(["ls-remote", "--symref", remote], undefined, FETCH_LIMIT_BYTES);
+    await git(["ls-remote", "--symref", remote], undefined, FETCH_LIMIT_BYTES, undefined, (line) => {
+      const [id, name] = line.split("\t");
+      if (name === "HEAD") {
+        if (id.startsWith("ref: refs/heads/")) defaultBranch = id.slice("ref: refs/heads/".length);
+        else ids.set(name, id);
+      } else if (sought.has(name) && !name.endsWith("^{}") && !id.startsWith("ref: ")) ids.set(name, id);
+    });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
     throw error;
   }
-  let defaultBranch: string | null = null;
-  const ids = new Map<string, string>();
-  for (const line of listed.split(/\r?\n/)) {
-    const [id, name] = line.split("\t");
-    if (name !== "HEAD" && !/^refs\/(heads|tags)\/.+(?<!\^\{\})$/.test(name ?? "")) continue;
-    if (id.startsWith("ref: refs/heads/")) {
-      if (name === "HEAD") defaultBranch = id.slice("ref: refs/heads/".length);
-    } else ids.set(name, id);
-  }
-  // A name already qualified, as raw GitHub links can carry, must be listed exactly as given.
-  const candidatesFor = (name: string) => /^refs\/(heads|tags)\//.test(name) ? [name] : [`refs/heads/${name}`, `refs/tags/${name}`];
   const fullRefFor = (name: string) => candidatesFor(name).find((full) => ids.has(full));
-  const commitId = /^[0-9a-f]{40}$/i;
   let ref = "HEAD";
   let pathParts: string[] = [];
   let catalogPath = "";
   let skill = target.skill;
   if (target.refpath !== undefined) {
-    const parts = target.refpath.replace(/\/+$/, "").split("/");
-    if (parts.some((part) => !part || part === "." || part === ".." || part.includes("\\") || part.includes("\0"))) throw new PackdeckError("invalid link path");
     // A full commit is taken as a commit before any branch or tag of the same spelling.
     let length = 0;
     if (commitId.test(parts[0])) {
@@ -388,7 +382,6 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   if (target.subpath && !target.catalog) pathParts.push(...target.subpath.split("/"));
   let subpath = pathParts.join("/");
   const packIdFor = (folder: string) => folder ? `${target.packBase}/${folder}` : target.packBase;
-  const named = target.ref ?? target.at;
   if (named !== undefined) {
     if (commitId.test(named)) ref = named.toLowerCase();
     else {
@@ -445,7 +438,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
     fs.rmSync(events, { recursive: true, force: true });
   }
   if (objects === null) throw new PackdeckError("Git fetched no pack");
-  // The tunnel bounds what arrives over the network and Git keeps it as one pack; this measures
+  // The forwarder bounds what arrives over the network and Git keeps it as one pack; this measures
   // what Git kept, with its index.
   if (folderBytes(path.join(context.files, ".git")) > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
   // A pin names what was fetched, which for an annotated tag is the tag; the files checked out
@@ -698,14 +691,37 @@ export async function stageImport(home: string, source: string, started?: (id: s
     // folder, the system configuration is skipped, repository discovery stops at the draft
     // folder, and nothing may prompt.
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GCM_INTERACTIVE: "never", GIT_LFS_SKIP_SMUDGE: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_PROTOCOL_FROM_USER: "0", GIT_CEILING_DIRECTORIES: path.dirname(dir), LC_ALL: "C" };
-    const execOptions = { encoding: "utf8" as const, env, timeout: FETCH_TIMEOUT_MS, maxBuffer: 1024 * 1024, windowsHide: true, detached: process.platform !== "win32" };
-    const git = (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv) => new Promise<string>((resolve, reject) => {
+    // Output past maxBuffer stops Git and fails the command with Node's own code for that.
+    const git = (args: string[], cwd?: string, maxBuffer = 1024 * 1024, extraEnv?: NodeJS.ProcessEnv, onLine?: (line: string) => void) => new Promise<string>((resolve, reject) => {
       if (controller.signal.aborted) return reject(stopReason(controller.signal));
-      const child = execFile("git", args, { ...execOptions, env: { ...env, ...extraEnv }, cwd, maxBuffer: maxBuffer ?? execOptions.maxBuffer }, (error, stdout, stderr) => {
+      const child = spawn("git", args, { env: { ...env, ...extraEnv }, cwd, windowsHide: true, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
+      const kept: Buffer[] = [];
+      const text = new StringDecoder("utf8");
+      let size = 0;
+      let partial = "";
+      let stderr = "";
+      let failure: Error | null = null;
+      child.stdout.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > maxBuffer) {
+          failure ??= Object.assign(new Error(`git ${args.at(-1)}: output over ${maxBuffer} bytes`), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+          stop();
+          return;
+        }
+        if (!onLine) return void kept.push(chunk);
+        const lines = (partial + text.write(chunk)).split("\n");
+        partial = lines.pop()!;
+        for (const line of lines) onLine(line.replace(/\r$/, ""));
+      });
+      child.stderr.on("data", (chunk: Buffer) => { if (stderr.length < 65536) stderr += chunk.toString("utf8"); });
+      child.on("error", (error) => { failure ??= error; });
+      child.on("close", (code, signal) => {
         controller.signal.removeEventListener("abort", stop);
-        if (controller.signal.aborted) reject(stopReason(controller.signal));
-        else if (error) reject(Object.assign(error, { stderr }));
-        else resolve(stdout);
+        if (controller.signal.aborted) return reject(stopReason(controller.signal));
+        if (failure) return reject(Object.assign(failure, { stderr }));
+        if (code !== 0) return reject(Object.assign(new Error(`Command failed: git ${args.join(" ")}\n${stderr}`), { code, signal, stderr }));
+        if (onLine && (partial += text.end())) onLine(partial.replace(/\r$/, ""));
+        resolve(Buffer.concat(kept).toString("utf8"));
       });
       const stop = () => {
         if (!child.pid || child.exitCode !== null) return;
@@ -719,7 +735,6 @@ export async function stageImport(home: string, source: string, started?: (id: s
         }
       };
       controller.signal.addEventListener("abort", stop, { once: true });
-      child.stdin?.end();
     });
     const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile: path.join(dir, "cancel") }, received: 0, git, cleanups };
     const draft = await resolveStage(context, parsed, options.entry);

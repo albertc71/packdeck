@@ -5,6 +5,7 @@ import fs from "node:fs";
 import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import os from "node:os";
+import tls from "node:tls";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { stageImport, type StageOptions } from "../src/import-draft.ts";
@@ -59,10 +60,10 @@ function der(tag: number, ...parts: Buffer[]): Buffer {
   return Buffer.concat([Buffer.from([tag, ...length]), body]);
 }
 
-// A certificate for github.com made for this run alone, which only the fixture's Git trusts, so
-// Git's https goes through Packdeck's tunnel to the fixture as it would to the real host.
+// A certificate for github.com made for this run alone, which only the fixture's connection trusts,
+// so Packdeck's https for Git reaches the fixture as it would the real host.
 let certificate: { key: string; cert: string } | undefined;
-function githubCertificate() {
+export function githubCertificate() {
   if (certificate) return certificate;
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const ecdsaSha256 = der(0x30, Buffer.from("06082a8648ce3d040302", "hex"));
@@ -215,11 +216,11 @@ export function gitTrace(dir: string): { commands: string[]; started: string[] }
 }
 
 // Stages `source`, which must name https://github.com/example/skills, with Git reading the
-// local fixture instead: Packdeck's tunnel, which Git reaches as it would for the real host,
-// connects to the fixture's server rather than github.com's address. Only the draft's own Git
-// home, which nothing else writes, carries the trust in the fixture's certificate; Packdeck's
-// own settings stay as they are. `config` adds more of that home's settings, standing in for a
-// person's Git configuration. `seen.sent` counts the bytes the fixture's server has sent, and
+// local fixture instead: Packdeck's forwarder, which Git reaches as it would for the real host,
+// connects to the fixture's server rather than github.com's address, trusting the fixture's
+// certificate on that connection alone; Packdeck's own settings stay as they are. `config` adds
+// settings to the draft's own Git home, which nothing else writes, standing in for a person's Git
+// configuration. `seen.sent` counts the bytes the fixture's server has sent, and
 // `seen.oldProtocol` makes it answer as a host that speaks only version 0 of Git's protocol.
 // `seen.atStart` is given the draft's folder before Git runs. Each request for which `seen.hold`
 // answers true is never answered: `seen.held` counts them, and `seen.openAtTeardown` how many
@@ -228,18 +229,16 @@ export function gitTrace(dir: string): { commands: string[]; started: string[] }
 // told apart from a product one.
 export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, source = "https://github.com/example/skills", options: StageOptions = {}, config: [string, string][] = [], seen: FixtureServer = { sent: 0 }) {
   const trace = path.join(path.dirname(repo), "git-trace.txt");
-  const trusted = path.join(path.dirname(repo), "github-fixture.pem");
-  fs.writeFileSync(trusted, githubCertificate().cert);
   const served = await serveRepository(repo, seen);
   // Nothing reaches the internet: the ref-list request gets github.com's success answer and any
   // other request goes to the caller's transport, or gets 404.
   const network: NetworkOptions = {
     lookup: async () => [githubAddress],
-    connect: () => net.connect(served.port, "127.0.0.1"),
+    connect: (_address, _port, servername) => tls.connect({ host: "127.0.0.1", port: served.port, servername, ca: githubCertificate().cert }),
     ...options.network,
     transport: async (url, address, signal) => url.href === refList ? answer(200) : options.network?.transport ? options.network.transport(url, address, signal) : answer(404),
   };
-  const settings: [string, string][] = [["http.sslCAInfo", trusted], ["trace2.normalTarget", trace], ["trace2.normalBrief", "true"], ["http.schannelUseSSLCAInfo", "true"], ["http.schannelCheckRevoke", "false"], ...config];
+  const settings: [string, string][] = [["trace2.normalTarget", trace], ["trace2.normalBrief", "true"], ...config];
   try {
     return await stageImport(env.PACKDECK_HOME!, source, (id) => {
       const file = path.join(env.PACKDECK_HOME!, "drafts", id, ".gitconfig");
