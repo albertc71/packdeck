@@ -46,5 +46,6 @@ if (process.argv.includes("--gallery")) {
   await build({ ...shared, format: "esm", entryPoints: [path.join(root, "src/engine-worker.ts")], outfile: path.join(dist, "engine-worker.mjs") });
   // Electron loads a sandboxed preload only as CommonJS.
   await build({ ...shared, format: "cjs", entryPoints: [path.join(root, "src/preload.ts")], outfile: path.join(dist, "preload.cjs") });
-  fs.cpSync(path.join(root, "src", "panel"), path.join(dist, "panel"), { recursive: true });
+  await buildUi(path.join(root, "src/panel/panel.tsx"), path.join(dist, "panel"));
+  fs.copyFileSync(path.join(root, "src/panel/panel.html"), path.join(dist, "panel", "panel.html"));
 }

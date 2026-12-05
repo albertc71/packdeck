@@ -1,0 +1,173 @@
+import * as React from "react"
+import { flushSync } from "react-dom"
+
+import { frontMatter, report, request, type Profile, type Reload, type Snapshot } from "./model"
+
+export type View = "profiles" | "library" | "settings"
+export type Filter = "all" | "github" | "installed" | "overrides"
+export type State = {
+  data: Snapshot | null
+  view: View
+  selected: string
+  pack: string
+  target: string
+  search: string
+  filter: Filter
+  add: boolean
+  create: boolean
+  source: string
+  folders: string
+  name: string
+  error: string
+  notice: string
+  reload: Reload[]
+  busy: boolean
+  confirmPack: string
+  confirmRestore: boolean
+  fingerprints: unknown
+  reader: { pack: string; skill: string; from: View } | null
+  files: string[]
+  file: string
+  text: string | null
+  mode: "rendered" | "raw"
+}
+
+// The panel counts as busy until its first snapshot arrives.
+const initial: State = {
+  data: null, view: "profiles", selected: "", pack: "", target: "", search: "", filter: "all", add: false, create: false,
+  source: "", folders: "", name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmRestore: false,
+  fingerprints: null, reader: null, files: [], file: "", text: null, mode: "rendered",
+}
+
+type Patch = Partial<State> | ((state: State) => Partial<State>)
+
+function usePanelState() {
+  const [state, setState] = React.useState(initial)
+  // Every change is drawn before the event that made it returns, as the hand-built panel did: a button that opens a
+  // form can be followed at once by one inside it, and a new list replaces the description queue before a read that
+  // is already answering picks its next skill. set is never called while React renders or runs effects.
+  const set = React.useCallback((patch: Patch) => flushSync(() => setState((s) => ({ ...s, ...(typeof patch === "function" ? patch(s) : patch) }))), [])
+  const busy = React.useRef(false)
+
+  // Library rows show each skill's front-matter description, which the snapshot does not carry. The engine answers
+  // requests one at a time, so the panel reads one SKILL.md at a time, only for rows on screen, and never while a
+  // foreground request runs; leaving a pack replaces the waiting list, so its reads stop. Refresh, Scan and Add
+  // forget every description, because each can change a pack's files. A failed read shows nothing.
+  const descriptions = React.useRef(new Map<string, string>())
+  const [, setRead] = React.useState(0)
+  const reader = React.useRef({ wanted: [] as Array<{ pack: string; skill: string }>, reading: false, generation: 0 })
+  const key = (pack: string, skill: string) => `${pack}\n${skill}`
+  const readDescription = React.useCallback(async () => {
+    const r = reader.current
+    // A skill whose read was in flight when its pack was queued again is skipped once its answer is in.
+    while (r.wanted.length && descriptions.current.has(key(r.wanted[0].pack, r.wanted[0].skill))) r.wanted.shift()
+    if (r.reading || busy.current || !r.wanted.length) return
+    const { pack, skill } = r.wanted.shift()!, at = r.generation
+    r.reading = true
+    let description = ""
+    try { description = frontMatter((await request("packdeck.read", { pack, skill, file: "SKILL.md" }))?.text ?? "").description } catch {}
+    // A read from before Refresh is stale, so its skill stays unread and is read afresh.
+    if (at === r.generation) { descriptions.current.set(key(pack, skill), description); flushSync(() => setRead((n) => n + 1)) }
+    r.reading = false
+    void readDescription()
+  }, [])
+  const want = React.useCallback((pack: string, skills: string[]) => {
+    reader.current.wanted = skills.filter((skill) => !descriptions.current.has(key(pack, skill))).map((skill) => ({ pack, skill }))
+    void readDescription()
+  }, [readDescription])
+  // Screens that show descriptions ask for them again when the generation moves on.
+  const [generation, setGeneration] = React.useState(0)
+  const forgetDescriptions = React.useCallback(() => {
+    descriptions.current.clear()
+    const next = ++reader.current.generation
+    flushSync(() => setGeneration(next))
+  }, [])
+
+  // A button that a request disables loses keyboard focus; once the request ends, focus goes back to it, or to the
+  // control that replaced it (the same data-focus-key).
+  const focus = React.useRef<{ node: Element; key: string | null } | null>(null)
+  const run = React.useCallback(async (action: () => unknown) => {
+    if (busy.current) return
+    busy.current = true
+    const active = document.activeElement
+    focus.current = active && active !== document.body ? { node: active, key: active.getAttribute("data-focus-key") } : null
+    set({ busy: true, error: "", notice: "" })
+    try {
+      const result = report(await action())
+      const data: Snapshot = await request("packdeck.snapshot")
+      set((s) => ({ notice: result.notice, data, ...(result.reload.length ? { reload: result.reload } : {}) }))
+    } catch (error) {
+      set({ error: (error as Error)?.message || String(error) })
+    } finally {
+      busy.current = false
+      set({ busy: false })
+    }
+  }, [set])
+  React.useLayoutEffect(() => {
+    if (state.busy || !focus.current) return
+    const { node, key } = focus.current
+    focus.current = null
+    if (document.activeElement && document.activeElement !== document.body) return
+    const target = node.isConnected ? node : [...document.querySelectorAll("[data-focus-key]")].find((n) => n.getAttribute("data-focus-key") === key)
+    if (target instanceof HTMLElement && !target.matches(":disabled")) target.focus({ preventScroll: true })
+  })
+  React.useEffect(() => { if (!state.busy) void readDescription() }, [state.busy, readDescription])
+
+  const profiles = state.data?.profiles ?? []
+  const packs = state.data?.packs ?? []
+  const packFor = (id: string) => packs.find((p) => p.id === id)
+  const profileFor = (name: string) => profiles.find((p) => p.name === name)
+  // The profile Library and the Reader add to: the chosen one, else the selected one, else the first.
+  const target = profileFor(state.target) ?? profileFor(state.selected) ?? profiles[0]
+  const memberSkills = (p: Profile) => p.members.flatMap((m) => (packFor(m.packId)?.skills ?? []).filter((s) => !m.skillName || m.skillName === s.name))
+  const enabled = (pack: string, name: string) => state.data?.switches.find((s) => s.packId === pack && s.name === name)?.enabled !== false
+  const clashes = state.data?.clashes ?? []
+
+  const actions = {
+    go: (view: View) => set({ view, reader: null, confirmPack: "", confirmRestore: false }),
+    addMember: (pack: string, skill?: string) => {
+      if (!target) { set({ error: "Create a profile first to add skills." }); return }
+      void run(() => request("packdeck.profile.add", { name: target.name, pack, ...(skill ? { skill } : {}) }))
+    },
+    toggleSkill: (pack: string, name: string) => void run(() => request("packdeck.skill.switch", { name, pack, enabled: !enabled(pack, name) })),
+    readFile: (file: string) => {
+      const r = state.reader!
+      set({ file, text: null })
+      void run(async () => { const result = await request("packdeck.read", { pack: r.pack, skill: r.skill, file }); set({ text: result.text ?? "" }) })
+    },
+    openReader: (pack: string, skill: string) => {
+      set((s) => ({ reader: { pack, skill, from: s.view }, files: [], file: "", text: null, mode: "rendered" }))
+      void run(async () => {
+        const result = await request("packdeck.read", { pack, skill })
+        const files: string[] = result.files
+        const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
+        set({ files, file })
+        if (file) { const content = await request("packdeck.read", { pack, skill, file }); set({ text: content.text ?? "" }) }
+      })
+    },
+    // The new profile and Add pack fields take focus as they appear (autoFocus).
+    startCreate: () => set({ view: "profiles", reader: null, create: true }),
+    startAdd: () => set({ add: true }),
+    scan: () => void run(async () => { const result = await request("packdeck.scan"); forgetDescriptions(); set({ view: "library", reader: null }); return result }),
+    refresh: () => void run(async () => { forgetDescriptions() }),
+  }
+
+  return {
+    state, set, run, actions, want, forgetDescriptions, generation, descriptions: descriptions.current, descriptionKey: key,
+    profiles, packs, packFor, profileFor, target, memberSkills, enabled, clashes,
+  }
+}
+
+export type Panel = ReturnType<typeof usePanelState>
+const PanelContext = React.createContext<Panel | null>(null)
+export function PanelProvider({ children }: { children: React.ReactNode }) {
+  const panel = usePanelState()
+  // The first snapshot is asked for after the first drawing, outside the effect, because run draws as it goes.
+  React.useEffect(() => { const timer = setTimeout(() => void panel.run(async () => undefined)); return () => clearTimeout(timer) }, [])
+  return <PanelContext.Provider value={panel}>{children}</PanelContext.Provider>
+}
+export function usePanel(): Panel {
+  const panel = React.useContext(PanelContext)
+  if (!panel) throw new Error("usePanel must be used inside PanelProvider")
+  return panel
+}

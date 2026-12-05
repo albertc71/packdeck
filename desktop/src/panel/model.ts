@@ -1,0 +1,72 @@
+// What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
+
+export type Skill = { name: string; packId: string }
+export type Pack = { id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; skills: Skill[] }
+export type Member = { packId: string; skillName?: string }
+export type Profile = { name: string; on: boolean; members: Member[] }
+export type Clash = { name: string; profiles: string[] }
+export type Snapshot = {
+  packs: Pack[]
+  profiles: Profile[]
+  switches: Array<{ packId: string; name: string; enabled: boolean }>
+  clashes: Clash[]
+  singleSkillSwitch?: "on" | "off"
+}
+export type Reload = { agent: string; step: string }
+
+declare global {
+  interface Window { packdeckRequest: (name: string, input?: unknown) => Promise<any> }
+}
+export const request = (name: string, input?: unknown) => window.packdeckRequest(name, input)
+
+export const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`
+
+// The engine reports each agent's reload step as "Agent: run …" or "Agent: start a …", and the three agents Packdeck
+// switches get a chip each. Other lines it starts with an agent's name, such as a Codex plugin it cannot manage,
+// are long warnings that go to the plain notice, where they wrap. The sidebar always shows Grok as scan only,
+// so the engine's fixed Grok line is not repeated.
+export const RELOAD_AGENTS = ["Claude Code", "Codex", "Antigravity"]
+export function report(result: any): { reload: Reload[]; notice: string } {
+  const value = result?.report ?? result
+  const reload: Reload[] = [], lines: string[] = []
+  for (const effect of (value?.effects ?? []) as string[]) {
+    const agent = RELOAD_AGENTS.find((name) => effect.startsWith(`${name}: `))
+    const step = agent && effect.slice(agent.length + 2)
+    if (agent && step && /^(?:run |start a )/.test(step)) reload.push({ agent, step })
+    else if (!effect.startsWith("Grok Build: profile and skill switches are unavailable")) lines.push(effect)
+  }
+  for (const item of (value?.commands ?? []) as Array<{ code: number; command: string; stderr?: string; stdout?: string }>) {
+    if (item.code !== 0) lines.push(`${item.command}: ${item.stderr || item.stdout}`)
+  }
+  return { reload, notice: lines.join("\n") }
+}
+export const shortStep = (step: string) => step.replace(/^run /, "").replace(/^start a /, "")
+
+export const grokOnly = (pack?: Pack) => pack?.id === "installed:grok"
+export const inProfile = (profile: Profile | undefined, pack: string, skill: string) =>
+  Boolean(profile?.members.some((m) => m.packId === pack && (!m.skillName || m.skillName === skill)))
+
+export function frontMatter(text: string): { description: string; lines: string[] } {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n")
+  let description = ""
+  if (lines[0] === "---") {
+    const end = lines.indexOf("---", 1)
+    if (end > 0) {
+      const body = lines.slice(1, end), at = body.findIndex((item) => /^description:/i.test(item))
+      if (at >= 0) description = yamlValue(body[at].replace(/^description:\s*/i, ""), body.slice(at + 1))
+      lines.splice(0, end + 1)
+    }
+  }
+  return { description, lines }
+}
+// A YAML value may go on over indented lines: a | block keeps its line breaks, while a > block and a plain or quoted
+// value fold lines into spaces and keep a blank line as a break. Indentation inside a block is not kept.
+function yamlValue(first: string, rest: string[]): string {
+  const more: string[] = []
+  for (const item of rest) { if (item.trim() && !/^\s/.test(item)) break; more.push(item.trim()) }
+  while (more.length && !more[more.length - 1]) more.pop()
+  const block = /^([|>])(?:[+-]?\d?|\d[+-])\s*(?:#.*)?$/.exec(first)
+  if (block?.[1] === "|") return more.join("\n")
+  const fold = (items: string[]) => items.join("\n").split(/\n{2,}/).map((part) => part.replace(/\n/g, " ")).join("\n")
+  return block ? fold(more) : fold([first.trim(), ...more]).replace(/^(['"])([\s\S]*)\1$/, "$2")
+}

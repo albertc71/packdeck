@@ -1,0 +1,96 @@
+// Settings: switching, the agents Packdeck reaches, diagnostics and restoring agent settings.
+import * as React from "react"
+
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Card } from "@/components/ui/card"
+import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
+
+import { request } from "./model"
+import { usePanel } from "./panel-state"
+import { Cap, PanelSwitch } from "./parts"
+
+const AGENTS = [["Claude Code", "Full", "Run /reload-plugins"], ["Codex", "Full", "Start a new session"], ["Antigravity", "Full", "Start a new conversation"], ["Grok Build", "Scan only", "Settings are left alone"]]
+
+function Setting({ title, detail, children }: { title: string; detail: string; children: React.ReactNode }) {
+  return (
+    <div className="flex items-center gap-3.5 px-3.5 py-3 not-first:border-t">
+      <div className="flex min-w-0 flex-1 flex-col">
+        <b className="font-semibold">{title}</b>
+        <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{detail}</span>
+      </div>
+      <div className="flex shrink-0 gap-1.5">{children}</div>
+    </div>
+  )
+}
+
+export function Settings() {
+  const { state, set, run } = usePanel()
+  const busy = state.busy
+  const takeover = state.data?.singleSkillSwitch === "on"
+  return (
+    <div key="settings" className="settings min-h-0 flex-1 overflow-auto px-[18px] pt-1 pb-5">
+      <div className="flex max-w-[720px] flex-col gap-[18px] pt-3.5">
+        <section className="flex flex-col gap-2">
+          <Cap>Switching</Cap>
+          <Card size="sm" className="gap-0 py-0">
+            <Setting title="Single-skill plugin takeover" detail="Switch an installed plugin off when a profile holds one of its skills on its own.">
+              <PanelSwitch checked={takeover} label="Single-skill plugin takeover" disabled={busy} onChange={() => void run(() => request("packdeck.setting", { enabled: !takeover }))} />
+            </Setting>
+          </Card>
+        </section>
+        <section className="flex flex-col gap-2">
+          <Cap>Agents</Cap>
+          <Card size="sm" className="py-0">
+            <Table>
+              <TableBody>
+                {AGENTS.map(([name, level, step]) => (
+                  <TableRow key={name} className="hover:bg-transparent">
+                    <TableCell className="px-3"><b className="font-semibold">{name}</b></TableCell>
+                    <TableCell className="px-3"><Badge variant={level === "Full" ? "success" : "warning"}>{level}</Badge></TableCell>
+                    <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground">{step}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </Card>
+        </section>
+        <section className="flex flex-col gap-2">
+          <Cap>Diagnostics</Cap>
+          <Card size="sm" className="gap-0 py-0">
+            <Setting title="Skill fingerprints" detail="Compare file hashes across the agents' skill folders.">
+              <Button
+                variant="outline"
+                size="sm"
+                aria-label={state.fingerprints ? "Hide skill fingerprints" : "Inspect skill fingerprints"}
+                data-focus-key="fingerprints"
+                disabled={busy}
+                onClick={() => (state.fingerprints ? set({ fingerprints: null }) : void run(async () => { set({ fingerprints: await request("packdeck.fingerprint") }) }))}
+              >
+                {state.fingerprints ? "Hide" : "Inspect"}
+              </Button>
+            </Setting>
+            {state.fingerprints ? (
+              <pre className="fingerprints mx-3.5 mt-0 mb-3 max-h-80 overflow-auto rounded-[7px] bg-muted p-2.5 font-mono text-[11.5px] leading-normal whitespace-pre-wrap text-sidebar-foreground [overflow-wrap:anywhere]">{JSON.stringify(state.fingerprints, null, 2)}</pre>
+            ) : null}
+          </Card>
+        </section>
+        <section className="flex flex-col gap-2">
+          <Cap>Danger zone</Cap>
+          <Card size="sm" className="gap-0 py-0 ring-destructive/30">
+            <Setting title="Restore agent settings" detail="Turns profiles off, releases skill switches and puts back the settings Packdeck changed. Your library stays.">
+              {state.confirmRestore ? (
+                <>
+                  <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { const result = await request("packdeck.restore"); set({ confirmRestore: false }); return result })}>Confirm restore</Button>
+                  <Button variant="outline" size="sm" disabled={busy} onClick={() => set({ confirmRestore: false })}>Cancel</Button>
+                </>
+              ) : (
+                <Button variant="destructive" size="sm" disabled={busy} onClick={() => set({ confirmRestore: true })}>Restore settings</Button>
+              )}
+            </Setting>
+          </Card>
+        </section>
+      </div>
+    </div>
+  )
+}

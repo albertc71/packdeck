@@ -1,12 +1,13 @@
-/* Tailwind reads class names from src/ui only, so the old panel and node_modules add nothing. */
+/* Tailwind reads class names from src/ui and the panel's screens only, so node_modules adds nothing. */
 @import "tailwindcss" source("../");
 @import "tw-animate-css";
 /* shadcn's variants for Base UI state attributes (data-open, data-checked, data-horizontal and others). */
 @import "shadcn/tailwind.css";
+@source "../../panel";
 
 /* Geist is bundled (latin and latin-ext, about 46 KB) so Linux, which has no Segoe UI, does not fall
-   back to the wider DejaVu Sans. build.mjs copies the files into ./fonts beside ui.css; today only the
-   gallery build runs that step, so the packaged app does not carry Geist yet. */
+   back to the wider DejaVu Sans. build.mjs copies the files into ./fonts beside ui.css, for the panel
+   and for the gallery. */
 @font-face {
   font-family: "Geist Variable";
   font-style: normal;
@@ -39,9 +40,9 @@
   }
 }
 
-/* Packdeck's light and dark colours, carried over from the panel's tokens in src/panel/panel.css. The light
-   success and warning text colours are darker than the panel's so their labels keep 4.5:1 contrast on the
-   tinted fills; -foreground names are the text colours for those fills.
+/* Packdeck's light and dark colours, carried over from the hand-built panel's stylesheet. The light success and
+   warning text colours are darker than that panel's so their labels keep 4.5:1 contrast on the tinted fills;
+   -foreground names are the text colours for those fills.
    [data-theme] repeats them so a forced theme takes its own colours inside a page of the other one. */
 :root,
 [data-theme] {

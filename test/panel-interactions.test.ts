@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,7 +12,9 @@ import { EFFECTS } from '../src/apply.ts';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const fixtures = path.join(root, 'test', 'fixtures');
-const panel = path.join(root, 'desktop', 'src', 'panel');
+// The tests drive the panel the app ships: the bundle desktop/build.mjs writes, built once for this file.
+const panel = path.join(root, 'desktop', 'dist', 'panel');
+execFileSync(process.execPath, [path.join(root, 'desktop', 'build.mjs')], { stdio: ['ignore', 'ignore', 'inherit'] });
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 async function setup(t: import('node:test').TestContext, answer: (name: string, result: any, input: any) => any = (_name, result) => result) {
@@ -36,13 +39,23 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   };
   const holdSnapshot = () => { let release!: () => void; snapshotGate = new Promise<void>(resolve => { release = resolve; }); return () => { snapshotGate = undefined; release(); }; };
   dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
-  await tick();
   const doc = dom.window.document;
+  // React draws the first screen on a timer, then asks for the first snapshot.
+  for (let i = 0; !doc.querySelector('#app[aria-busy=false] #content button'); i++) {
+    assert.ok(i < 500, 'The panel draws its first screen');
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
   // Buttons are found by their visible text, or by their accessible name when they show only an icon.
   const button = (text: string) => { const found = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === text || node.getAttribute('aria-label') === text); assert.ok(found, `Button ${text} exists`); return found; };
   const nav = (view: string) => { const found = doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${view}"]`); assert.ok(found, `Section ${view} exists`); found.click(); };
   const row = (name: string) => { const found = [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main')].find(node => node.querySelector('b')?.textContent === name); assert.ok(found, `Row ${name} exists`); return found; };
-  return { dir, requests, doc, button, nav, row, tick, holdSnapshot };
+  // React wraps each input's value setter to track changes, so a test types through the prototype's setter, as the
+  // browser does for a keypress; setting input.value directly would look like no change to React.
+  const type = (input: HTMLInputElement, value: string) => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  };
+  return { dir, requests, doc, button, nav, row, tick, holdSnapshot, type };
 }
 
 test('sidebar groups collisions from multiple shared skills', async t => {
@@ -82,20 +95,20 @@ test('reader preserves non-Markdown file text in raw mode', async t => {
 });
 
 test('sidebar retains keyboard focus and does not reannounce unchanged clashes during search', async t => {
-  const { requests, doc, button, nav, tick } = await setup(t);
+  const { requests, doc, button, nav, tick, type } = await setup(t);
   for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
   button('Refresh').click(); await tick(); nav('library');
   const filter = button('Installed'); filter.focus(); filter.click();
   assert.equal(doc.activeElement?.textContent, 'Installed');
   const message = doc.querySelector('#messages .warn'); assert.ok(message);
-  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.focus(); search.value = 'tdd'; search.dispatchEvent(new doc.defaultView!.Event('input', { bubbles: true }));
+  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.focus(); type(search, 'tdd');
   assert.equal(doc.activeElement?.getAttribute('aria-label'), 'Search packs and skills');
   assert.equal(doc.querySelector('#messages .warn'), message);
   assert.ok(doc.querySelector('nav[aria-label="Packdeck sections"]'));
 });
 
 test('search and profile selection retain focus while a request is pending', async t => {
-  const { requests, doc, button, nav, tick, holdSnapshot } = await setup(t);
+  const { requests, doc, button, nav, tick, holdSnapshot, type } = await setup(t);
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.create']({ name: 'Review' });
   button('Refresh').click(); await tick(); nav('library');
@@ -105,8 +118,7 @@ test('search and profile selection retain focus while a request is pending', asy
     let search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
     search.focus();
     for (const value of ['t', 'td', 'tdd']) {
-      search.value = value;
-      search.dispatchEvent(new doc.defaultView!.Event('input', { bubbles: true }));
+      type(search, value);
       search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
       assert.equal(doc.activeElement, search);
       assert.equal(search.value, value);
@@ -216,9 +228,9 @@ test('refresh shows a changed skill description', async t => {
 // description fills in its row without rebuilding the controls around it.
 test('library reads descriptions only for rows on screen and keeps the search box', async t => {
   const reads: string[] = [];
-  const { doc, nav, tick } = await setup(t, (name, result, input) => { if (name === 'packdeck.read' && input.file === 'SKILL.md') reads.push(`${input.pack}/${input.skill}`); return result; });
+  const { doc, nav, tick, type } = await setup(t, (name, result, input) => { if (name === 'packdeck.read' && input.file === 'SKILL.md') reads.push(`${input.pack}/${input.skill}`); return result; });
   nav('library');
-  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.focus(); search.value = 'blast'; search.dispatchEvent(new doc.defaultView!.Event('input', { bubbles: true }));
+  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.focus(); type(search, 'blast');
   const box = doc.querySelector('input[type=search]');
   for (let i = 0; i < 5; i++) await tick();
   assert.deepEqual(reads.filter(read => read.startsWith('pstack/')), ['pstack/blast-radius']);
@@ -240,7 +252,7 @@ test('reader labels the skill switch as Packdeck override', async t => {
 
 // Selecting a row low in a long list, or opening a confirmation, redraws the panes; they stay where they were.
 test('panes keep their scroll position across redraws of the same view', async t => {
-  const { doc, button, nav, row } = await setup(t);
+  const { doc, button, nav, row, type } = await setup(t);
   nav('library');
   doc.querySelector('.rows')!.scrollTop = 140; doc.querySelector('.detail')!.scrollTop = 90;
   row('pstack').click();
@@ -253,7 +265,7 @@ test('panes keep their scroll position across redraws of the same view', async t
   assert.equal(doc.querySelector('.rows')!.scrollTop, 0);
   // A new search shows other rows, so the list starts at the top.
   doc.querySelector('.rows')!.scrollTop = 140;
-  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.value = 'tdd'; search.dispatchEvent(new doc.defaultView!.Event('input', { bubbles: true }));
+  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; type(search, 'tdd');
   assert.equal(doc.querySelector('.rows')!.scrollTop, 0);
 });
 
