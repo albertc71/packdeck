@@ -711,7 +711,12 @@ test("with no Packdeck sign-in the routes are off and Send refuses before any ca
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /the codex route is off: no Packdeck sign-in/);
   assert.doesNotMatch(refused.stderr + refused.stdout, /sk-test|xai-test|pi-refresh|codex-refresh|grok-program-token/);
-  assert.match(run("send", "00000000-0000-4000-8000-000000000000", "--agent", "claude", "--request", "0".repeat(64), "--text", "x").stderr, /the Claude Code route is off: /);
+  // The Claude Code route is asked when its Send starts, after the draft and its request are read.
+  const library = openEngine({ home: env.PACKDECK_HOME, homes: { packdeck: env.PACKDECK_HOME, claude: env.PACKDECK_CLAUDE_HOME, codex: env.PACKDECK_CODEX_HOME, gemini: env.PACKDECK_GEMINI_HOME, grok: env.PACKDECK_GROK_HOME, skillRoots: [] }, allowRoots: [], registerWithCli: false });
+  const mix = mixDraft(library);
+  const shown = library.draftRequest(mix.id, "x");
+  assert.match(run("send", mix.id, "--agent", "claude", "--request", shown.sha256!, "--text", "x").stderr, /the Claude Code route is off: /);
+  assert.equal((library.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
 test("the ChatGPT sign-in sends the Codex program's PKCE request and saves the account its token names", async (t) => {
