@@ -190,12 +190,15 @@ const descriptionOf = (doc: Document, skill: string) => [...doc.querySelectorAll
 // Skill authors write long descriptions as YAML > or | blocks; the row shows the text, never the block marker.
 test('library rows read folded and literal descriptions', async t => {
   const { dir, doc, nav, row, tick } = await setup(t);
-  const set = (skill: string, description: string) => { const file = libraryFile(dir, 'matt', path.join(skill, 'SKILL.md')); fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^description: .*$/m, description)); };
-  set('tdd', 'description: >-\n  Test-driven development.\n  Use when the user wants to build features test-first.');
-  set('grill-with-docs', 'description: |\n  Grill a plan against the docs.\n  Then write code.');
+  const set = (pack: string, skill: string, description: string) => { const file = libraryFile(dir, pack, path.join(skill, 'SKILL.md')); fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^description: .*$/m, description)); };
+  set('matt', 'tdd', 'description: >-\n  Test-driven development.\n  Use when the user wants to build features test-first.');
+  set('matt', 'grill-with-docs', 'description: |\n  Grill a plan against the docs.\n  Then write code.');
+  set('pstack', 'blast-radius', 'description: > # what a change reaches\n  Map what a change reaches.');
   nav('library'); row('matt').click(); await tick(); await tick(); await tick();
   assert.equal(descriptionOf(doc, 'tdd'), 'Test-driven development. Use when the user wants to build features test-first.');
   assert.equal(descriptionOf(doc, 'grill-with-docs'), 'Grill a plan against the docs.\nThen write code.');
+  row('pstack').click(); for (let i = 0; i < 8; i++) await tick();
+  assert.equal(descriptionOf(doc, 'blast-radius'), 'Map what a change reaches.');
 });
 
 // Refresh must show what SKILL.md says now, as the reader does.
@@ -248,4 +251,23 @@ test('panes keep their scroll position across redraws of the same view', async t
   assert.equal(doc.querySelector('.settings')!.scrollTop, 200);
   nav('library');
   assert.equal(doc.querySelector('.rows')!.scrollTop, 0);
+  // A new search shows other rows, so the list starts at the top.
+  doc.querySelector('.rows')!.scrollTop = 140;
+  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.value = 'tdd'; search.dispatchEvent(new doc.defaultView!.Event('input', { bubbles: true }));
+  assert.equal(doc.querySelector('.rows')!.scrollTop, 0);
+});
+
+// Redraws while a description read is in flight must not read the same file twice.
+test('library reads each description once across redraws during a read', async t => {
+  const reads: string[] = []; let release = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { nav, row, tick } = await setup(t, async (name, result, input) => {
+    if (name === 'packdeck.read' && input.file === 'SKILL.md') { reads.push(`${input.pack}/${input.skill}`); if (reads.length === 1) await gate; }
+    return result;
+  });
+  nav('library'); row('matt').click(); await tick();
+  row('matt').click(); row('matt').click(); await tick();
+  release(); for (let i = 0; i < 20; i++) await tick();
+  assert.ok(reads.length > 1, 'More than one description was read');
+  assert.equal(new Set(reads).size, reads.length, `Duplicate reads: ${reads.join(', ')}`);
 });

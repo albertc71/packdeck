@@ -452,6 +452,9 @@ test("with a short inherited PATH the app finds git and agent commands through t
   await profileSwitch(page, "Daily").click();
   await idle(page);
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
+  // The stand-in codex reports an install but leaves no copy, so the engine warns; that warning is not a reload step.
+  assert.equal(await page.locator("#messages .notice.info .chip").count(), 3, await page.locator("#messages").innerText());
+  assert.match(await page.locator("#messages .notice:not(.info):not(.warn):not(.error)").innerText(), /Codex: (installed|reported installing) pd-daily/);
   assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/);
   const agents = fs.readFileSync(path.join(root, "agents.log"), "utf8");
   assert.match(agents, /^claude plugin marketplace add /m);
