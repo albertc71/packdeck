@@ -128,9 +128,47 @@ function credentialField(text: string, literal: boolean): boolean {
 // Files whose values are written as literals, never read by code.
 const LITERAL_FORMATS = /\.(?:ya?ml|properties|ini|toml|cfg|conf|env|json|jsonc)$/i;
 
+// A settings file is read the way its format reads it, so a credential field's whole value is judged, not the first
+// word the prose rules above stop at. JSON is parsed and every credential key's value checked: text clears only as
+// a whole placeholder, a number never does. Other formats, and JSON that does not parse, are read line by line: the
+// value is the rest of the line, a quoted value runs to its closing quote, and a value that goes on to the next
+// lines (an empty value before more-indented lines, a YAML | or > block, a line ending in a backslash, a quote not
+// closed on its line) cannot be read safely, so it counts as a credential.
+const SETTINGS_KEY = new RegExp(String.raw`(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_.-])*(?:${FIELD_NAMES})["']?[ \t]*[:=]`, "gi");
+const AUTH_SCHEME = /^(?:Bearer|Basic|Token)[ \t]+/i;
+
+function settingsValueReal(value: string): boolean {
+  const bare = value.replace(AUTH_SCHEME, "").trim();
+  return bare !== "" && !placeholder(bare);
+}
+
+function jsonCredential(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(jsonCredential);
+  if (!value || typeof value !== "object") return false;
+  return Object.entries(value).some(([key, item]) => (FIELD_IDENTIFIER.test(key) && (typeof item === "number" || (typeof item === "string" && settingsValueReal(item)))) || jsonCredential(item));
+}
+
+function settingsCredential(text: string, relative: string): boolean {
+  if (/\.json$/i.test(relative)) {
+    try { return jsonCredential(JSON.parse(text.replace(/^﻿/, ""))); } catch { /* read line by line below */ }
+  }
+  const lines = text.split(/\r?\n/);
+  const indent = (line: string) => /^[ \t]*/.exec(line)![0].length;
+  return lines.some((line, at) => [...line.matchAll(SETTINGS_KEY)].some((match) => {
+    const rest = line.slice(match.index + match[0].length).trim();
+    const next = lines.slice(at + 1).find((later) => later.trim() !== "");
+    if (rest === "" || /^[|>][-+0-9]*$/.test(rest)) return next !== undefined && indent(next) > indent(line);
+    if (rest.endsWith("\\")) return true;
+    const quote = rest[0] === '"' ? /^"((?:[^"\\]|\\.)*)"(.*)$/.exec(rest) : rest[0] === "'" ? /^'((?:[^']|'')*)'(.*)$/.exec(rest) : null;
+    if (rest[0] === '"' || rest[0] === "'") return quote === null || !/^\s*(?:$|[,}\]#])/.test(quote[2]) || settingsValueReal(quote[1]);
+    return settingsValueReal(rest.replace(/[,}\]]+$/, ""));
+  }));
+}
+
 // relative names the file the text comes from, when there is one, so its format decides how a value reads.
 export function credentialIn(text: string, relative?: string): boolean {
-  return CREDENTIAL_TEXT.some((pattern) => pattern.test(text)) || credentialField(text, relative !== undefined && LITERAL_FORMATS.test(relative));
+  const literal = relative !== undefined && LITERAL_FORMATS.test(relative);
+  return CREDENTIAL_TEXT.some((pattern) => pattern.test(text)) || credentialField(text, literal) || (literal && settingsCredential(text, relative));
 }
 
 export function credentialName(relative: string): boolean {
@@ -192,13 +230,20 @@ export function agentLabels(agents: AgentId[]): string {
 const LIBRARY_CLASH = "The library already has another skill with this name, and one profile cannot hold both. A fix reply keeps this name, so leave the name as it is; renaming the skill takes a whole new reply without the fix mark.";
 const libraryClash = (finding: CheckReport["findings"][number]) => finding.rule === "name-clash" && finding.file === null && !finding.clash;
 
-// A fix request also takes the findings about the draft as a whole, such as a name clash, and about a shared skill's
-// folder, such as its size, since the reply must clear them too.
-export function findingsText(checks: CheckReport | null, sharedFiles?: string[], forFix = false): string {
+// A fix request, given the skills whose files it shares, also takes the name clashes among those skills or with the
+// library, and the findings about a shared skill's folder, such as its size, since the reply must clear them too. A
+// clash that involves a skill it does not share, such as one inside a plugin's commands folder, names that skill,
+// so it stays on this computer.
+export function findingsText(checks: CheckReport | null, sharedFiles?: string[], sharedSkills?: string[]): string {
   if (!checks) return "[]";
+  const forFix = sharedSkills !== undefined;
   const inScope = (finding: CheckReport["findings"][number]) => {
     if (!sharedFiles) return true;
-    if (finding.file === null) return forFix;
+    if (finding.file === null) {
+      if (!sharedSkills || finding.rule !== "name-clash") return false;
+      const involved = finding.clash ?? (finding.skill === null ? [] : [finding.skill]);
+      return involved.length > 0 && involved.every((code) => sharedSkills.includes(code));
+    }
     return sharedFiles.includes(finding.file) || (forFix && sharedFiles.some((file) => file.startsWith(`${finding.file}/`)));
   };
   // A review leaves out a finding that names an ambiguous path; a fix keeps it, so the request is refused instead.
@@ -229,7 +274,8 @@ export interface DraftRequest {
 // Paths that name a place on some computer rather than in the draft: any Windows drive or network path, and any
 // absolute Unix path of two or more parts outside the shared system folders, so /usr/bin/env stays. After a Unix
 // path's first part a backslash also separates, since a name may follow it written either way. A folder inside
-// a path may hold spaces, as in C:\Program Files\Acme Corp\notes, since a separator follows it. The last part ends
+// a path may hold spaces, as in C:\Program Files\Acme Corp\notes or /My Files/notes/plan, since a separator follows
+// it. The last part ends
 // at a space, quote or bracket, unless up to three more spaced words end in a file extension, as in
 // C:\Notes\secret plan.md; a sentence's closing dot stays. An extension holds a letter, so v1.2 is not one. A home
 // path such as ~/notes/plan or ~morgan/notes, a path from the root of the current drive such as \Users\morgan\notes,
@@ -249,33 +295,28 @@ const FILE_URL = 1;
 // The paths that may run on into words, for the ambiguity rule below: drive, network, Unix, home and drive-root.
 const UNQUOTED = [2, 3, 4, 5, 6];
 const LOCAL_PATHS = [
-  new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})${FIRST}/|/root(?![\w-])|${HOME}${SEP}|\\(?!\\)[A-Za-z0-9_$][A-Za-z0-9_$.-]+\\|file:)(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
+  new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})(?=\S)[^"'<>|*?\\/:\r\n]+/|/root(?![\w-])|${HOME}${SEP}|\\(?!\\)[A-Za-z0-9_$][A-Za-z0-9_$.-]+\\|file:)(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
   new RegExp(String.raw`\bfile:(?://[^\s/"'<>]*)?/[^\s"'<>]*?(?=[.,;:!?)\]]*(?:[\s"'<>]|$))`, "gi"),
   new RegExp(String.raw`(?<![\w~])[A-Za-z]:${SEP}(?:${INNER}${SEP})*(?:${LAST})?`, "g"),
   new RegExp(String.raw`(?<![\w:/\\~])(?:\\{2,}|//)(?:(?=\S)${INNER}(?=[\\/])|${FIRST})(?:${SEP}${INNER}(?=[\\/]))*(?:${SEP}${LAST})?`, "g"),
-  new RegExp(String.raw`(?<![\w.~$/\\-])/(?!${SYSTEM})${FIRST}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
+  // A first folder with spaces, as in /My Files/notes/plan.md, needs two more parts, so a slash command in prose
+  // followed by one slash, as in /review then A/B, is not read as a path.
+  new RegExp(String.raw`(?<![\w.~$/\\-])/(?!${SYSTEM})(?:${FIRST}(?:${SEP}${INNER}(?=[\\/]))*|(?=\S)${INNER}(?:${SEP}${INNER}(?=[\\/]))+)${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\-])${HOME}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\:-])\\(?!\\)[A-Za-z0-9_$][A-Za-z0-9_$.-]+(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\-])/root(?![\w-])`, "g"),
 ];
 
-// A local path written without quotes is followed by more words, as in C:\Notes\Secret Plans then more, and its last
-// name has no file extension or holds spaces, as in C:\Notes\Secret Plans.md then more: the words may be the rest of
-// the name or the sentence, so no cleaning can tell which part is private. Such text is never sent: a build or fix
-// request is refused and a review leaves the file or finding out. A quoted path is cleaned whole, so it is not
-// ambiguous.
+// A local path written without quotes and followed on its line by more words, as in C:\Notes\Secret Plans then
+// more, or /home/ann/plan.md for later: the words may be the rest of the name or the sentence, since a name may hold
+// spaces and dots anywhere, so no cleaning can tell which part is private. Such text is never sent: a build or fix
+// request is refused and a review leaves the file or finding out. A path that ends its line or meets punctuation,
+// and a quoted path, cleaned whole, are not ambiguous.
 const AFTER_PATH = /^[ \t]+[^\s"'<>|*?\\/:,;.!?)\]}]/;
-const ENDS_IN_EXTENSION = new RegExp(`${EXTENSION}$`);
 
 export function ambiguousPathIn(text: string): boolean {
   const rest = text.replace(LOCAL_PATHS[QUOTED], "<local path>").replace(LOCAL_PATHS[FILE_URL], "<local path>");
-  for (const pattern of UNQUOTED.map((at) => LOCAL_PATHS[at])) {
-    for (const match of rest.matchAll(pattern)) {
-      const last = match[0].split(/[\\/]+/).pop()!;
-      if ((!ENDS_IN_EXTENSION.test(match[0]) || /\s/.test(last)) && AFTER_PATH.test(rest.slice(match.index + match[0].length))) return true;
-    }
-  }
-  return false;
+  return UNQUOTED.some((at) => [...rest.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(match.index + match[0].length))));
 }
 
 export const AMBIGUOUS_PATH = "names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it";
@@ -318,6 +359,13 @@ export function pathLabel(relative: string): string {
   return visible(relative).replace(/[\n\t]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
+// A file's path as a request or a refusal may show it: a credential in it masked, local paths in it cleaned, and
+// the whole path hidden when a local path in it cannot be told apart from the rest.
+export function safePathLabel(home: string, relative: string, folders: string[] = []): string {
+  const masked = maskedPath(relative);
+  return ambiguousPathIn(masked) ? "[hidden]" : pathLabel(withoutLocalPaths(masked, home, folders));
+}
+
 // Values a prompt receives as JSON text.
 const JSON_VALUES = new Set(["findings", "files", "compatibility"]);
 
@@ -347,7 +395,7 @@ export function finishRequest(
     : value;
   const placed = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, JSON_VALUES.has(key) ? JSON.stringify(leaves(JSON.parse(value)), null, 2) : local(value)]));
   const rendered = renderPrompt(promptId, placed);
-  const clean = (value: string) => pathLabel(local(value));
+  const clean = (value: string) => safePathLabel(home, value, folders);
   const text = visible(rendered.text);
   // The parts are screened one by one; this holds the whole finished text to the same rule, so a credential that
   // reached it some other way, such as in a skill name, stops the request instead of going out.
@@ -357,7 +405,7 @@ export function finishRequest(
     kind,
     prompt: { ...rendered, text },
     shared: shared.map((file) => ({ path: clean(file.path), bytes: Buffer.byteLength(file.text, "utf8") })),
-    omitted: omitted.map((item) => ({ path: clean(maskedPath(item.path)), reason: item.reason })),
+    omitted: omitted.map((item) => ({ path: clean(item.path), reason: item.reason })),
     reply,
   };
 }

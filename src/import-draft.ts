@@ -415,9 +415,10 @@ const PLUGIN_FOLDER = /(?:^|\/)\.(?:claude|codex|cursor)-plugin(?:\/|$)/i;
 // that nested skill only. parts are the files the checks read as plugin parts (partFilesOf), wherever they sit; the
 // conventional parts at the top stay out too, since a source without a manifest the checks can read still has them.
 // They stay out before any skill owns them, so a SKILL.md inside commands/, agents/ or hooks/ does not bring that
-// folder in.
-export function skillFileOf(choices: ImportDraft["choices"], relative: string, chosen: string[], parts: Set<string>): boolean {
-  if (parts.has(relative) || PLUGIN_FOLDER.test(relative) || SOURCE_PART.test(relative)) return false;
+// folder in. A skill build is known to hold one skill and nothing else, so standalone is true for it and its folder
+// may be named commands, agents or hooks.
+export function skillFileOf(choices: ImportDraft["choices"], relative: string, chosen: string[], parts: Set<string>, standalone = false): boolean {
+  if (parts.has(relative) || PLUGIN_FOLDER.test(relative) || (!standalone && SOURCE_PART.test(relative))) return false;
   const inside = (folder: string) => folder === "" || relative === folder || relative.startsWith(folder + "/");
   const owner = choices.filter((choice) => inside(choice.folder)).sort((left, right) => right.folder.length - left.folder.length)[0];
   return owner !== undefined && chosen.includes(owner.code);

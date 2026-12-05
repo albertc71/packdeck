@@ -4,7 +4,7 @@ import path from "node:path";
 import { attachReview, describeBlockers } from "./checks.ts";
 import { AGENTS } from "./compatibility.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
-import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, findingsText, finishRequest, pathLabel, shareFiles, type DraftRequest } from "./draft-requests.ts";
+import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, findingsText, finishRequest, safePathLabel, shareFiles, type DraftRequest } from "./draft-requests.ts";
 import { describeTree, directory, listTree, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
 import { packDir } from "./paths.ts";
 import { getPrompt, promptVersions } from "./prompts.ts";
@@ -116,22 +116,25 @@ export function fixRequest(home: string, id: string): DraftRequest {
   const draft = readCurrent(home, id);
   if (!draft.preview) throw new PackdeckError("validate a reply before asking for fixes");
   const preview = currentPreview(home, draft);
-  const { files, shareable } = skillFilesOfBuild(home, preview);
+  const { files, shareable } = skillFilesOfBuild(home, draft, preview);
   const { shared, omitted } = shareFiles(files, shareable);
   // A fix reply replaces every skill file, so a skill file left out of the request would be lost.
-  if (omitted.length > 0) throw new PackdeckError(`a fix request must carry every skill file; ${pathLabel(omitted[0].path)} cannot be shared (${omitted[0].reason})`);
-  const findings = findingsText(preview.checks, shared.map((file) => file.path), true);
+  if (omitted.length > 0) throw new PackdeckError(`a fix request must carry every skill file; ${safePathLabel(home, omitted[0].path)} cannot be shared (${omitted[0].reason})`);
+  const sharedPaths = shared.map((file) => file.path);
+  const sharedSkills = preview.choices.filter((choice) => sharedPaths.includes(choice.folder ? `${choice.folder}/SKILL.md` : "SKILL.md")).map((choice) => choice.code);
+  const findings = findingsText(preview.checks, sharedPaths, sharedSkills);
   if (findings === "[]") throw new PackdeckError(preview.checks && preview.checks.findings.length > 0 ? "the checks found nothing to fix in the skill files; change the plugin's other parts on this computer" : "the checks found nothing to fix");
   return finishRequest(home, id, "fix", "fix-findings", { name: preview.name, findings, files: filesText(shared) }, shared, omitted, replyHint(id));
 }
 
 // The preview's files a request may share: the skill files, never a part the checks read as a plugin part.
-function skillFilesOfBuild(home: string, preview: BuildPreview): { files: string; all: string[]; shareable: string[]; parts: Set<string> } {
+function skillFilesOfBuild(home: string, draft: BuildDraft, preview: BuildPreview): { files: string; all: string[]; shareable: string[]; parts: Set<string>; standalone: boolean } {
   const files = filesOf(home, preview);
   const parts = partFilesOf(home, preview);
   const skills = preview.choices.map((choice) => choice.code);
   const all = listTree(files);
-  return { files, all, shareable: all.filter((relative) => skillFileOf(preview.choices, relative, skills, parts)), parts };
+  const standalone = draft.buildKind === "skill";
+  return { files, all, shareable: all.filter((relative) => skillFileOf(preview.choices, relative, skills, parts, standalone)), parts, standalone };
 }
 
 // A fix reply, marked "fix": true as the fix prompt asks, answers a fix request: it keeps the checked preview's name
@@ -142,15 +145,15 @@ function keptParts(home: string, draft: BuildDraft, reply: FilesReply): { path: 
   if (!draft.preview) throw new PackdeckError("invalid reply: a fix reply needs a checked preview; validate a whole reply first");
   if (draft.preview.name !== reply.name) throw new PackdeckError(`invalid reply: a fix reply keeps the name ${draft.preview.name}`);
   const preview = currentPreview(home, draft);
-  const { files, all, shareable, parts } = skillFilesOfBuild(home, preview);
+  const { files, all, shareable, parts, standalone } = skillFilesOfBuild(home, draft, preview);
   const left = all.filter((relative) => !shareable.includes(relative));
   const leftFolded = new Set(left.map((relative) => relative.toLowerCase()));
   const skills = preview.choices.map((choice) => choice.code);
-  for (const file of reply.files) {
-    if (leftFolded.has(file.path.toLowerCase()) || !skillFileOf(preview.choices, file.path, skills, parts)) {
-      throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and ${pathLabel(file.path)} is not one`);
+  reply.files.forEach((file, index) => {
+    if (leftFolded.has(file.path.toLowerCase()) || !skillFileOf(preview.choices, file.path, skills, parts, standalone)) {
+      throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${index}] is not one`);
     }
-  }
+  });
   return left.map((relative) => ({ path: relative, text: fs.readFileSync(path.join(files, ...relative.split("/")), "utf8") }));
 }
 
@@ -171,26 +174,27 @@ const REVISION = /^rev-[0-9a-f-]{36}$/;
 
 function checkReply(reply: FilesReply, kind: BuildKind): void {
   if (!SKILL_NAME.test(reply.name)) throw new PackdeckError("invalid reply: name must be lowercase letters, digits and single hyphens");
-  for (const file of reply.files) {
+  // A refusal names a file by its place in the reply, never by its path, which may hold what a request never shows.
+  reply.files.forEach((file, index) => {
     // A lone surrogate cannot be written as a file name; the file system would store a different name.
-    if (LONE_SURROGATE.test(file.path)) throw new PackdeckError("invalid reply: a file path is not UTF-8 text");
+    if (LONE_SURROGATE.test(file.path)) throw new PackdeckError(`invalid reply: files[${index}] has a path that is not UTF-8 text`);
     // Packdeck's scans and hashes skip .git folders, so a file there would be saved unchecked.
-    if (file.path.split("/").some((part) => part.toLowerCase() === ".git")) throw new PackdeckError(`invalid reply: ${file.path} is inside a .git folder`);
-    if (file.text.includes("\0")) throw new PackdeckError(`invalid reply: ${file.path} is not text`);
-    if (LONE_SURROGATE.test(file.text)) throw new PackdeckError(`invalid reply: ${file.path} is not UTF-8 text`);
-  }
+    if (file.path.split("/").some((part) => part.toLowerCase() === ".git")) throw new PackdeckError(`invalid reply: files[${index}] is inside a .git folder`);
+    if (file.text.includes("\0")) throw new PackdeckError(`invalid reply: files[${index}] is not text`);
+    if (LONE_SURROGATE.test(file.text)) throw new PackdeckError(`invalid reply: files[${index}] is not UTF-8 text`);
+  });
   if (kind === "skill") {
-    const outside = reply.files.find((file) => !file.path.startsWith(`${reply.name}/`));
-    if (outside) throw new PackdeckError(`invalid reply: ${outside.path} is outside the skill folder ${reply.name}/`);
+    const outside = reply.files.findIndex((file) => !file.path.startsWith(`${reply.name}/`));
+    if (outside >= 0) throw new PackdeckError(`invalid reply: files[${outside}] is outside the skill folder ${reply.name}/`);
     if (!reply.files.some((file) => file.path === `${reply.name}/SKILL.md`)) throw new PackdeckError(`invalid reply: a skill needs ${reply.name}/SKILL.md`);
   }
 }
 
 function writeFiles(folder: string, files: FilesReply["files"]): void {
   const root = path.resolve(folder);
-  for (const file of files) {
+  for (const [index, file] of files.entries()) {
     const target = path.resolve(root, ...file.path.split("/"));
-    if (!target.startsWith(root + path.sep)) throw new PackdeckError(`invalid reply: ${file.path} is outside the draft`);
+    if (!target.startsWith(root + path.sep)) throw new PackdeckError(`invalid reply: files[${index}] is outside the draft`);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, file.text, { encoding: "utf8", flag: "wx" });
   }
@@ -237,7 +241,7 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
   const kept = reply.fix ? keptParts(home, draft, reply) : [];
   const merged = [...reply.files, ...kept];
   // The kept parts and the reply's files must keep the path rules together, on every file system.
-  checkReplyPaths(merged);
+  checkReplyPaths(merged, (index) => (index < reply.files.length ? `files[${index}]` : "a kept part of the plugin"));
   if (merged.length > FILES_REPLY_LIMITS.files) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.files} files`);
   if (merged.reduce((total, file) => total + Buffer.byteLength(file.text, "utf8"), 0) > FILES_REPLY_LIMITS.totalBytes) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.totalBytes} bytes`);
   const folder = `rev-${randomUUID()}`;
@@ -261,8 +265,9 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
     // A skill file the reply adds must not become a plugin part, such as a hooks file the kept manifest names.
     if (reply.fix) {
       const keptPaths = new Set(kept.map((file) => file.path));
-      const added = [...partFilesOf(home, preview)].find((relative) => !keptPaths.has(relative));
-      if (added !== undefined) throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and ${pathLabel(added)} is a part of the plugin`);
+      const newParts = partFilesOf(home, preview);
+      const added = reply.files.findIndex((file) => newParts.has(file.path) && !keptPaths.has(file.path));
+      if (added >= 0) throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${added}] is a part of the plugin`);
     }
     save(home, { ...draft, preview: { ...preview, name: reply.name, description: reply.description }, rounds: draft.rounds + 1 });
     saved = true;
@@ -325,7 +330,7 @@ export function checkBuild(home: string, id: string, review?: { kind: "security"
 export function reviewFilesOfBuild(home: string, id: string) {
   const draft = readCurrent(home, id);
   const preview = currentPreview(home, draft);
-  const { files, shareable } = skillFilesOfBuild(home, preview);
+  const { files, shareable } = skillFilesOfBuild(home, draft, preview);
   return { draft, preview, ...shareFiles(files, shareable) };
 }
 

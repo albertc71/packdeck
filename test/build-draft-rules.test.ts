@@ -45,14 +45,6 @@ function tree(folder: string): Map<string, string> {
 
 const SKILL = "---\nname: notes\ndescription: Keeps notes.\n---\n\nWrite notes.\n";
 
-// The file-sharing answer's split of a preview, written from the rule: a skill file sits inside a folder holding a
-// SKILL.md, and is not in a plugin's manifest folder or among a plugin's conventional parts at the top.
-function skillFileIn(files: Map<string, string>, relative: string): boolean {
-  if (/(?:^|\/)\.(?:claude|codex|cursor)-plugin(?:\/|$)/i.test(relative)) return false;
-  if (/^(?:commands|agents|hooks)\/|^(?:(?:licen[cs]e|copying|notice)(?:[.-][^/]*)?|plugin\.json|\.mcp\.json|\.lsp\.json)$/i.test(relative)) return false;
-  return [...files].some(([entry, text]) => text !== "<folder>" && (entry === "SKILL.md" || (entry.endsWith("/SKILL.md") && relative.startsWith(entry.slice(0, -"SKILL.md".length)))));
-}
-
 // Path pieces real replies use, and the ones an unsafe reply would use to leave the folder or confuse Windows.
 const PIECES = ["notes", "SKILL.md", "reference", "guide.md", "a", "b.txt", "scripts", "run.sh", "Notes", "é.md",
   "..", ".", "", "C:", "c:", "con", "aux.md", "lpt1", "x.", "x ", "a:b", "a*b", "%2e%2e", "\\", "..\\..", "/", "~", "nul.txt",
@@ -70,6 +62,9 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
   const { int, pick, next } = random(20261205);
   let accepted = 0;
   let carried = 0;
+  // Each draft's accepted files, each labelled when it was made: the only SKILL.md a reply holds is its top folder's,
+  // so a file under that folder is a skill file a fix reply replaces, and any other file is a part a fix reply keeps.
+  const previews = new Map<string, Map<string, { text: string; kept: boolean }>>();
   for (let index = 0; index < CASES; index += 1) {
     const draft = pick(drafts);
     const folder = path.join(home, "drafts", draft.id);
@@ -85,31 +80,34 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
     const previewName: string | undefined = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8")).preview?.name;
     const name = fix && previewName !== undefined && next() < 0.8 ? previewName : pick(NAMES);
     const top = next() < 0.85 ? name : "notes";
-    const files = [{ path: `${top}/SKILL.md`, text: SKILL }];
+    const files = [{ path: `${top}/SKILL.md`, text: SKILL, kept: false }];
     // Most whole plugin replies carry their manifest; one without is not a plugin.
-    if (draft.kind === "plugin" && !fix && next() < 0.85) files.push({ path: ".claude-plugin/plugin.json", text: JSON.stringify({ name, description: "Keeps notes.", version: "0.1.0" }) });
+    if (draft.kind === "plugin" && !fix && next() < 0.85) files.push({ path: ".claude-plugin/plugin.json", text: JSON.stringify({ name, description: "Keeps notes.", version: "0.1.0" }), kept: true });
     // Half the whole plugin replies carry a command and a subagent, the parts a later fix reply must keep.
-    if (draft.kind === "plugin" && !fix && next() < 0.5) files.push({ path: "commands/note.md", text: "Write a note.\n" }, { path: "agents/note-taker.md", text: "---\nname: note-taker\ndescription: Takes notes.\n---\n\nTake notes.\n" });
+    if (draft.kind === "plugin" && !fix && next() < 0.5) files.push({ path: "commands/note.md", text: "Write a note.\n", kept: true }, { path: "agents/note-taker.md", text: "---\nname: note-taker\ndescription: Takes notes.\n---\n\nTake notes.\n", kept: true });
     const count = int(4) === 0 ? 38 + int(5) : int(5);
     // In a third of the cases every path is safe, so replies also reach the checks made after writing: one skill in
     // a skill reply, a plugin's manifest, and the names written back.
     const safe = fix ? int(3) !== 0 : int(3) === 0;
     for (let file = 0; file < count; file += 1) {
       const depth = 1 + int(3);
-      const parts = Array.from({ length: depth }, () => pick(safe ? SAFE_PIECES : PIECES));
+      const inside = next() < (fix ? 0.95 : 0.75);
+      // A file outside the top folder never holds a SKILL.md, so the top folder's is the reply's only one.
+      const pieces = (safe ? SAFE_PIECES : PIECES).filter((piece) => inside || piece !== "SKILL.md");
+      const parts = Array.from({ length: depth }, () => pick(pieces));
       const joined = parts.join(!safe && int(6) === 0 ? "\\" : "/");
-      const relative = (next() < (fix ? 0.95 : 0.75) ? `${top}/` : "") + joined;
+      const relative = (inside ? `${top}/` : "") + joined;
       const size = int(10) === 0 ? 120 * 1024 + int(20 * 1024) : int(200);
-      files.push({ path: relative, text: "n".repeat(size) });
+      files.push({ path: relative, text: "n".repeat(size), kept: !relative.startsWith(`${top}/`) });
     }
     // Now and then a second spelling of a folder already used, which Windows and macOS treat as the same folder.
     if (int(5) === 0) {
       const folder = pick(["reference", "Docs", "scripts"]);
-      files.push({ path: `${top}/${folder}/one.md`, text: "o" }, { path: `${top}/${pick([folder.toUpperCase(), folder.toLowerCase(), folder])}/two.md`, text: "t" });
+      files.push({ path: `${top}/${folder}/one.md`, text: "o", kept: false }, { path: `${top}/${pick([folder.toUpperCase(), folder.toLowerCase(), folder])}/two.md`, text: "t", kept: false });
     }
-    const reply = JSON.stringify(fix ? { fix: true, name, description: "Keeps notes.", files } : { name, description: "Keeps notes.", files });
+    const sent = files.map((file) => ({ path: file.path, text: file.text }));
+    const reply = JSON.stringify(fix ? { fix: true, name, description: "Keeps notes.", files: sent } : { name, description: "Keeps notes.", files: sent });
     const before = { draft: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), folder: tree(folder), outside: outside() };
-    const earlier = scratch() ? tree(scratch()!) : new Map<string, string>();
     let ok = true;
     try { engine.validateDraft(draft.id, reply); } catch { ok = false; }
     const label = `case ${index} ${draft.kind} ${name}: ${JSON.stringify(files.map((file) => file.path))}`;
@@ -120,14 +118,16 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
       assert.deepEqual(fs.readdirSync(folder).sort(), ["draft.json", path.basename(current)].sort(), label);
       const written = tree(current);
       // A fix reply replaces every skill file of the earlier preview and keeps each of its other files exactly as it
-      // was; which files those are is read from the earlier preview, before the reply.
-      const kept = fix ? [...earlier].filter(([relative, text]) => text !== "<folder>" && !skillFileIn(earlier, relative)) : [];
+      // was, by the labels those files were given when they were made.
+      const kept = fix ? [...(previews.get(draft.id) ?? [])].filter(([, file]) => file.kept).map(([relative, file]) => ({ path: relative, ...file })) : [];
       if (kept.length > 1) carried += 1;
+      const now = new Map([...files, ...kept].map((file) => [file.path, { text: file.text, kept: file.kept }]));
+      previews.set(draft.id, now);
       const expected = new Map<string, string>();
-      for (const file of [...files, ...kept.map(([relative, text]) => ({ path: relative, text }))]) {
-        const parts = file.path.split("/");
+      for (const [relative, file] of now) {
+        const parts = relative.split("/");
         for (let step = 1; step < parts.length; step += 1) expected.set(parts.slice(0, step).join("/"), "<folder>");
-        expected.set(file.path, file.text);
+        expected.set(relative, file.text);
       }
       assert.deepEqual(written, expected, label);
       assert.deepEqual(outside(), before.outside, label);

@@ -39,7 +39,8 @@ function object(value: unknown, where: string, keys: string[], required: string[
   if (!value || typeof value !== "object" || Array.isArray(value)) fail(`${where} must be an object`);
   const record = value as Record<string, unknown>;
   const unknown = Object.keys(record).filter((key) => !keys.includes(key));
-  if (unknown.length > 0) fail(`${where} has unknown key ${unknown[0]}`);
+  // The key itself is not named: it is the reply's own text, which a refusal never repeats.
+  if (unknown.length > 0) fail(`${where} has a key other than ${keys.join(", ")}`);
   for (const key of required) if (!(key in record)) fail(`${where} needs ${key}`);
   return record;
 }
@@ -130,7 +131,7 @@ export function parseFilesReply(value: unknown): FilesReply {
     if (seen.has(folded)) fail(`files[${index}] repeats a path`);
     seen.add(folded);
     const size = Buffer.byteLength(file.text, "utf8");
-    if (size > FILES_REPLY_LIMITS.fileBytes) fail(`${file.path} is over ${FILES_REPLY_LIMITS.fileBytes} bytes`);
+    if (size > FILES_REPLY_LIMITS.fileBytes) fail(`files[${index}] is over ${FILES_REPLY_LIMITS.fileBytes} bytes`);
     total += size;
     if (total > FILES_REPLY_LIMITS.totalBytes) fail(`files are over ${FILES_REPLY_LIMITS.totalBytes} bytes in total`);
     return { path: file.path, text: file.text };
@@ -139,33 +140,34 @@ export function parseFilesReply(value: unknown): FilesReply {
   return { name, description, files, ...(record.fix === true ? { fix: true as const } : {}) };
 }
 
-// The rules a set of paths must keep together, for a reply alone and for a fix reply with the parts it keeps.
-export function checkReplyPaths(files: { path: string }[]): void {
+// The rules a set of paths must keep together, for a reply alone and for a fix reply with the parts it keeps. A
+// refusal names a file by label, its place in the reply by default, never by its path.
+export function checkReplyPaths(files: { path: string }[], label: (index: number) => string = (index) => `files[${index}]`): void {
   const seen = new Set<string>();
-  for (const file of files) {
+  files.forEach((file, index) => {
     const folded = file.path.toLowerCase();
-    if (seen.has(folded)) fail(`${file.path} repeats a path`);
+    if (seen.has(folded)) fail(`${label(index)} repeats a path`);
     seen.add(folded);
-  }
+  });
   // A path that is also another path's folder cannot be written; compared case-folded, as Windows and macOS do.
   const folders = new Set(files.flatMap((file) => {
     const parts = file.path.toLowerCase().split("/");
     return parts.slice(0, -1).map((_, index) => parts.slice(0, index + 1).join("/"));
   }));
-  const both = files.find((file) => folders.has(file.path.toLowerCase()));
-  if (both) fail(`${both.path} is both a file and a folder`);
+  const both = files.findIndex((file) => folders.has(file.path.toLowerCase()));
+  if (both >= 0) fail(`${label(both)} is both a file and another file's folder`);
   // On Windows and macOS two spellings of one folder name the same folder, so the files would land beside each other
   // under whichever spelling came first, unlike on Linux.
-  const spelled = new Map<string, string>();
-  for (const file of files) {
+  const spelled = new Map<string, { folder: string; index: number }>();
+  files.forEach((file, index) => {
     const parts = file.path.split("/");
     for (let end = 1; end < parts.length; end++) {
       const folder = parts.slice(0, end).join("/");
       const earlier = spelled.get(folder.toLowerCase());
-      if (earlier !== undefined && earlier !== folder) fail(`${earlier} and ${folder} differ only in case`);
-      spelled.set(folder.toLowerCase(), folder);
+      if (earlier !== undefined && earlier.folder !== folder) fail(`${label(earlier.index)} and ${label(index)} spell one folder in two ways that differ only in case`);
+      if (earlier === undefined) spelled.set(folder.toLowerCase(), { folder, index });
     }
-  }
+  });
 }
 
 function parseFindings(value: unknown, review: AiFinding["review"], prompt: string, promptVersion: number): AiFinding[] {
