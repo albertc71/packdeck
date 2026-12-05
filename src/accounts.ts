@@ -245,13 +245,16 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       made = false;
     }
     assertPlainFolder();
-    if (made && process.platform === "win32") {
-      const sid = windowsUserSid();
-      const run = spawnSync(system32("icacls"), [home, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`], { encoding: "utf8", windowsHide: true });
-      if (run.status !== 0) throw new PackdeckError("cannot make the accounts folder private");
-      takeOwnership(home, `the accounts folder ${home}`);
-    }
+    if (made) makePrivate(home, `the accounts folder ${home}`);
     assertPrivate([[home, `the accounts folder ${home}`]], hooks);
+  }
+
+  function makePrivate(folder: string, what: string): void {
+    if (process.platform !== "win32") return;
+    const sid = windowsUserSid();
+    const run = spawnSync(system32("icacls"), [folder, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`], { encoding: "utf8", windowsHide: true });
+    if (run.status !== 0) throw new PackdeckError(`cannot make ${what} private`);
+    takeOwnership(folder, what);
   }
 
   // The folder and each of these account files that exist, checked as they stand; answers which exist. Run
@@ -412,12 +415,31 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     return true;
   }
 
+  // The installed Antigravity program's folder (--gemini-dir), inside the private accounts folder: it holds
+  // Packdeck's custom agent and the program's own copy of each Send's conversation, never a credential.
+  function antigravityFolder(): string {
+    secureFolder();
+    const folder = path.join(home, "antigravity");
+    let made = true;
+    try {
+      fs.mkdirSync(folder, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      made = false;
+    }
+    if (!fs.lstatSync(folder).isDirectory()) throw new PackdeckError(`the Antigravity folder ${folder} is a link; remove it`);
+    if (made) makePrivate(folder, `the Antigravity folder ${folder}`);
+    assertPrivate([[folder, `the Antigravity folder ${folder}`]], hooks);
+    return folder;
+  }
+
   return {
     home,
     check,
     read,
     save,
     withLock,
+    antigravityFolder,
     list(): AccountSummary[] {
       return ACCOUNT_ROUTES.flatMap((route) => {
         const account = read(route);

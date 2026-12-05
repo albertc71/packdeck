@@ -1,0 +1,118 @@
+// A scripted stand-in for the installed Antigravity program's `agy acp`: it speaks the Agent Client Protocol on
+// stdin and stdout as agy 1.5.25 does for the exchanges Packdeck makes, and logs what it was started with and
+// every message it read to the log file its scenario names. It proves Packdeck's side of the exchange only;
+// what the real program does with the custom agent is checked live.
+// Usage: node agy-stand-in.mjs <scenario.json> acp [flags]
+import fs from "node:fs";
+import path from "node:path";
+
+const [scenarioFile, ...argv] = process.argv.slice(2);
+const scenario = JSON.parse(fs.readFileSync(scenarioFile, "utf8"));
+const log = (entry) => fs.appendFileSync(scenario.log, `${JSON.stringify(entry)}\n`);
+const flag = (name) => {
+  const index = argv.indexOf(name);
+  return index >= 0 ? argv[index + 1] : undefined;
+};
+const geminiDir = flag("--gemini-dir");
+const agentFile = geminiDir && flag("--agent") ? path.join(geminiDir, "config", "agents", flag("--agent"), "agent.md") : null;
+const signedInFile = scenario.signedInFile;
+log({
+  started: argv,
+  cwd: process.cwd(),
+  cwdEntries: fs.readdirSync(process.cwd()),
+  agent: agentFile && fs.existsSync(agentFile) ? fs.readFileSync(agentFile, "utf8") : null,
+  env: Object.fromEntries(["GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_CLI_HIDE_ACCOUNT_INFO"].map((key) => [key, process.env[key] ?? null])),
+});
+
+if (argv.includes("--login")) {
+  if (signedInFile) fs.writeFileSync(signedInFile, "yes");
+  process.exit(scenario.loginExit ?? 0);
+}
+
+const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+const signedIn = () => !signedInFile || fs.existsSync(signedInFile);
+let nextId = 1000;
+const waiting = new Map();
+let prompt = null;
+const sessionId = "6d1f6f0e-0000-4000-8000-000000000001";
+const update = (value) => send({ method: "session/update", params: { sessionId, update: value } });
+
+function answerPrompt(id) {
+  for (const text of scenario.chunks ?? []) update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  send({ id, result: { stopReason: scenario.stopReason ?? "end_turn", ...(scenario.usage ? { usage: scenario.usage } : {}) } });
+}
+
+async function onRequest(message) {
+  const { id, method, params } = message;
+  if (method === "initialize") {
+    send({ id, result: { protocolVersion: 1, agentInfo: { name: "agy", version: scenario.version ?? "1.5.25" }, authMethods: [], agentCapabilities: {} } });
+    return;
+  }
+  if (method === "session/new") {
+    if (!signedIn()) {
+      send({ id, error: { code: -32000, message: "Authentication required: token ya29.secret-words" } });
+      return;
+    }
+    const offered = scenario.offered ?? ["gemini-4-hydrogen"];
+    send({ id, result: { sessionId, configOptions: [{ id: "model", category: "model", type: "select", currentValue: offered[0], options: offered.map((value) => ({ value, name: value })) }] } });
+    return;
+  }
+  if (method === "session/set_config_option" || method === "session/close") {
+    send({ id, result: {} });
+    return;
+  }
+  if (method === "session/prompt") {
+    prompt = id;
+    if (scenario.ask === "permission") {
+      const asked = nextId++;
+      waiting.set(asked, (answer) => log({ permissionAnswer: answer }));
+      send({ id: asked, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "call-1" }, options: [{ optionId: "yes", name: "Allow", kind: "allow_once" }, { optionId: "no", name: "Reject", kind: "reject_once" }] } });
+      return;
+    }
+    if (scenario.ask === "tool") {
+      update({ sessionUpdate: "tool_call", toolCallId: "call-1", title: "Read file", kind: "read", status: "completed" });
+      return;
+    }
+    if (scenario.ask === "read-file") {
+      const asked = nextId++;
+      waiting.set(asked, (answer) => log({ readAnswer: answer }));
+      send({ id: asked, method: "fs/read_text_file", params: { sessionId, path: path.join(process.cwd(), "x") } });
+      return;
+    }
+    if (scenario.hang) return;
+    answerPrompt(id);
+    return;
+  }
+  send({ id, error: { code: -32601, message: "unknown" } });
+}
+
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let newline;
+  while ((newline = buffer.indexOf("\n")) >= 0) {
+    const line = buffer.slice(0, newline);
+    buffer = buffer.slice(newline + 1);
+    if (!line.trim()) continue;
+    const message = JSON.parse(line);
+    log({ read: message });
+    if (message.method === "session/cancel") {
+      if (prompt !== null) send({ id: prompt, result: { stopReason: "cancelled" } });
+      continue;
+    }
+    if (message.method) {
+      void onRequest(message);
+      continue;
+    }
+    const answer = waiting.get(message.id);
+    if (answer) {
+      waiting.delete(message.id);
+      answer(message.result ?? message.error);
+    }
+  }
+});
+process.stdin.on("end", () => {
+  log({ inputEnded: true });
+  process.exit(0);
+});
