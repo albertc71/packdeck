@@ -626,6 +626,8 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/notes/continued-excerpt.md", "- Notes:\n  ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   continued-hunter2\n```\n");
   write("skills/deploy/notes/quoted-list-excerpt.md", "> - Notes:\n>   ```md\n>   Notes.\n> After the list.\n> ```properties\n> db.password   quoted-list-hunter2\n> ```\n");
   write("skills/deploy/notes/listed-quote-excerpt.md", "- Notes:\n  > ```md\n  > Notes.\n> After the list.\n> ```properties\n> db.password   listed-quote-hunter2\n> ```\n");
+  // Markdown counts a tab as reaching the next fourth column, so a tab-indented continuation stays in its item.
+  write("skills/deploy/notes/tabbed-excerpt.md", "- Notes:\n\n\t> ```properties\n\t> db.password   tabbed-hunter2\n\t> ```\n");
   write("skills/deploy/notes/excerpt-json.md", "Use these settings:\n\n```json\n{\"spring.datasource.password\":\n{\"value\": \"excerpt-json-hunter2\"}}\n```\n");
   // Whole placeholders in settings stay shared.
   write("skills/deploy/settings/template.yaml", "token: <your token>\npassword: ''\nsecret:\nname: deploy\n");
@@ -660,6 +662,7 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/registry.md", "looks like it holds a credential"],
     ["skills/deploy/notes/settings.yaml", "looks like it holds a credential"],
     ["skills/deploy/notes/short.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/tabbed-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/team.md", "looks like it holds a credential"],
     ["skills/deploy/settings/app.properties", "looks like it holds a credential"],
     ["skills/deploy/settings/app.yaml", "looks like it holds a credential"],
@@ -684,7 +687,8 @@ test("credential stores and fields stay out of a request whatever their names or
     "> ```md\n> Notes.\n\n```properties\ndb.password   pasted-hunter2\n```", "- ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   pasted-hunter2\n```",
     "> ```properties\n>db.password   pasted-hunter2\n> ```", "   ```properties\ndb.password   pasted-hunter2\n   ```", "- Notes:\n  ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   pasted-hunter2\n```",
     "> - Notes:\n>   ```md\n>   Notes.\n> After the list.\n> ```properties\n> db.password   pasted-hunter2\n> ```",
-    "- Notes:\n  > ```md\n  > Notes.\n> After the list.\n> ```properties\n> db.password   pasted-hunter2\n> ```"]) {
+    "- Notes:\n  > ```md\n  > Notes.\n> After the list.\n> ```properties\n> db.password   pasted-hunter2\n> ```",
+    "- Notes:\n\n\t> ```properties\n\t> db.password   pasted-hunter2\n\t> ```"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), /looks like it holds a credential/, text);
   }
 });
@@ -720,6 +724,9 @@ test("a review request names no absolute path of any computer, and shares only t
     "Angle link: [notes](</srv/acme/angle ledger.md>).",
     "Short angle link: [notes](</Angle Budget.md>).",
     "Padded angle link: [notes]( </Padded Budget.md>).",
+    // The line break before the bracket may carry quote markers, and \> is part of the name, not its end.
+    "> Quoted angle link: [notes](\n> </Quoted Budget.md>).",
+    "Escaped angle link: [notes](</srv/notes\\>Escaped Budget.md>).",
     "Short: /Morgan Archive/budget.md.",
     "Program: C:\\Program Files\\Acme Corp\\morgan private\\secret plan.md.",
     // A home path, a path from the drive's root and a file URL name local files as the checks read them.
@@ -745,6 +752,8 @@ test("a review request names no absolute path of any computer, and shares only t
   // A Unix name may hold a colon, so a path running straight on after one has an unknown end too.
   write("skills/colons/SKILL.md", skillText("colons", "Keeps colons.", "Notes are in /home/morgan/notes:Secret Plans.\n"));
   write("skills/first-colon/SKILL.md", skillText("first-colon", "Keeps folders.", "Notes are in /team:alpha/notes for later.\n"));
+  // An angle-bracket destination that does not close on its line has no known end.
+  write("skills/unclosed/SKILL.md", skillText("unclosed", "Keeps links.", "Notes: [notes](</srv/notes\\>Escaped Plans.md).\n"));
   write(".claude-plugin/plugin.json", JSON.stringify({ name: "paths-pack", description: `Built in ${source}`, version: "1.0.0" }));
   write("LICENSE", "MIT License\n");
   write("commands/notes.md", "Write notes.\n");
@@ -752,16 +761,17 @@ test("a review request names no absolute path of any computer, and shares only t
   const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
   // The file-sharing answer allows skill files: no license, manifest or command leaves this computer.
   assert.deepEqual(security.shared.map((file) => file.path), ["skills/notes/SKILL.md"]);
-  for (const omitted of ["skills/plans/SKILL.md", "skills/ledger/SKILL.md", "skills/links/SKILL.md", "skills/colons/SKILL.md", "skills/first-colon/SKILL.md"]) {
+  for (const omitted of ["skills/plans/SKILL.md", "skills/ledger/SKILL.md", "skills/links/SKILL.md", "skills/colons/SKILL.md", "skills/first-colon/SKILL.md", "skills/unclosed/SKILL.md"]) {
     assert.deepEqual(security.omitted.find((item) => item.path === omitted)?.reason, "it names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it", omitted);
   }
-  assert.doesNotMatch(security.prompt.text, /Secret|Plans live/);
+  assert.doesNotMatch(security.prompt.text, /Secret|Plans live|Escaped Plans/);
   assert.match(security.prompt.text, /Source: ~\./);
-  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget", "team:alpha", "it's mine", "angle ledger", "/srv", "Angle Budget", "Padded Budget"]) {
+  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget", "team:alpha", "it's mine", "angle ledger", "/srv", "Angle Budget", "Padded Budget", "Quoted Budget", "Escaped Budget"]) {
     assert.equal(security.prompt.text.includes(local), false, local);
   }
   assert.match(security.prompt.text, /Runs \/usr\/bin\/env node with \.\/scripts\/run\.sh\./);
   assert.match(security.prompt.text, /Program: <local path>\./);
+  assert.match(security.prompt.text, /Quoted angle link: \[notes\]\(\\n> <<local path>>\)\.\\nEscaped angle link: \[notes\]\(<<local path>>\)\./);
   assert.match(security.prompt.text, /Home: <local path>\.\\nUser home: <local path>\.\\nDrive root: <local path>\./);
   assert.match(security.prompt.text, /Link: <local path>\.\\nHost link: <local path>\./);
   assert.match(security.prompt.text, /Quoted Unix: \\"<local path>\\" and '<local path>'\./);
@@ -1225,12 +1235,20 @@ test("the packdeck command refuses nested credentials and punctuated paths, keep
   assert.equal(listedQuote.status, 1);
   assert.match(listedQuote.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${listedQuote.stdout}${listedQuote.stderr}`, /hunter2/);
-  const angled = run(env, "stage", "build", "--text", "Keep notes like [ledger](</srv/acme/angle ledger.md>), [budget](</Angle Budget.md>) and [plan]( </Padded Budget.md>), in <b>bold</b>.", "--json");
+  const tabbed = run(env, "stage", "build", "--text", "- Notes:\n\n\t> ```properties\n\t> db.password   cli-hunter2\n\t> ```", "--json");
+  assert.equal(tabbed.status, 1);
+  assert.match(tabbed.stderr, /looks like it holds a credential/);
+  assert.doesNotMatch(`${tabbed.stdout}${tabbed.stderr}`, /hunter2/);
+  const unclosed = run(env, "stage", "build", "--text", "Keep notes like [notes](</srv/notes\\>Escaped Plans.md) for later.", "--json");
+  assert.equal(unclosed.status, 1);
+  assert.match(unclosed.stderr, /names a local path without quotes whose end cannot be told apart/);
+  assert.doesNotMatch(`${unclosed.stdout}${unclosed.stderr}`, /Escaped Plans/);
+  const angled = run(env, "stage", "build", "--text", "> Keep notes like [ledger](</srv/acme/angle ledger.md>), [budget](</Angle Budget.md>) and [plan]( </Padded Budget.md>),\n> [quoted](\n> </Quoted Budget.md>) and [escaped](</srv/notes\\>Escaped Budget.md>), in <b>bold</b>.", "--json");
   assert.equal(angled.status, 0, angled.stderr);
   const angledRequest = run(env, "request", JSON.parse(angled.stdout).id);
   assert.equal(angledRequest.status, 0, angledRequest.stderr);
-  assert.match(angledRequest.stdout, /\[ledger\]\(<<local path>>\), \[budget\]\(<<local path>>\) and \[plan\]\( <<local path>>\), in <b>bold<\/b>\./);
-  assert.doesNotMatch(`${angledRequest.stdout}${angledRequest.stderr}`, /acme|angle ledger|Angle Budget|Padded Budget/);
+  assert.match(angledRequest.stdout, /\[ledger\]\(<<local path>>\), \[budget\]\(<<local path>>\) and \[plan\]\( <<local path>>\),\n> \[quoted\]\(\n> <<local path>>\) and \[escaped\]\(<<local path>>\), in <b>bold<\/b>\./);
+  assert.doesNotMatch(`${angledRequest.stdout}${angledRequest.stderr}`, /acme|angle ledger|Angle Budget|Padded Budget|Quoted Budget|Escaped Budget/);
 
   const staged = run(env, "stage", "build", "--text", "Release notes", "--json");
   const id = JSON.parse(staged.stdout).id;
