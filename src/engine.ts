@@ -45,12 +45,12 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { antigravityLogin, antigravitySignedIn, findAgy, type AgyProgram } from "./antigravity.ts";
-import type { ClaudeProgram } from "./claude-code.ts";
+import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
-  // Packdeck's own sign-ins; without it every AI route is off.
+  // Packdeck's own sign-ins; without it the Codex and Grok Build routes are off.
   accountsHome?: string;
   endpoints?: Endpoints;
   // The installed Antigravity program; without it the Antigravity route is off.
@@ -192,8 +192,8 @@ export function openEngine(options: EngineOptions) {
       if (kind === "build") return cancelBuild(options.home, id);
       return kind === "import" ? cancelImport(options.home, id) : cancelMix(options.home, id);
     },
-    routes() {
-      return runner().routes();
+    routes(signal?: AbortSignal) {
+      return runner().routes(signal);
     },
     accounts() {
       return accountStore().list();
@@ -908,7 +908,7 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
     accountsHome: accountsHomeFromEnv(env),
     agy: () => findAgy(env),
     // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
-    claude: { command: ["claude"], env: env.PACKDECK_CLAUDE_HOME ? { ...env, CLAUDE_CONFIG_DIR: path.resolve(homes.claude) } : env },
+    claude: installedClaude(env, env.PACKDECK_CLAUDE_HOME ? path.resolve(homes.claude) : undefined),
     homes,
     allowRoots,
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",

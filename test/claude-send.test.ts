@@ -12,6 +12,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { getPrompt } from "../src/prompts.ts";
+import { installedClaude } from "../src/claude-code.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.join(here, "fixtures");
@@ -42,8 +43,8 @@ function sha(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-function claudeRoute(engine: ReturnType<typeof openEngine>) {
-  return engine.routes().find((route) => route.agent === "claude")!;
+async function claudeRoute(engine: ReturnType<typeof openEngine>) {
+  return (await engine.routes()).find((route) => route.agent === "claude")!;
 }
 
 // A stand-in a broken stop leaves running would hold the test run open, so it is ended once the test is over.
@@ -73,9 +74,12 @@ test("a Claude Code Send runs claude once with tools, settings and tool servers 
     CLAUDE_CODE_USE_FOUNDRY: "1",
     AWS_PROFILE: "test-profile",
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: "0",
+    CLAUDE_SECURESTORAGE_CONFIG_DIR: path.join(os.tmpdir(), "other-claude-home"),
+    CLAUDE_CODE_SIMPLE: "1",
+    CLAUDE_CODE_MAX_OUTPUT_TOKENS: "16",
     CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), "person-claude-home"),
   });
-  const route = claudeRoute(engine);
+  const route = await claudeRoute(engine);
   assert.deepEqual([route.route, route.state, route.model, route.account], ["claude-code", "ready", "sonnet", "person@example.com"]);
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
@@ -89,7 +93,7 @@ test("a Claude Code Send runs claude once with tools, settings and tool servers 
   assert.equal(run.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1");
   assert.equal(run.env.CLAUDE_CONFIG_DIR, path.join(os.tmpdir(), "person-claude-home"));
   const names = Object.keys(run.env).map((name) => name.toUpperCase());
-  for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "AWS_PROFILE"]) {
+  for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "AWS_PROFILE", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_MAX_OUTPUT_TOKENS"]) {
     assert.equal(names.includes(name), false, `${name} reached claude`);
   }
 
@@ -111,7 +115,7 @@ test("the Claude Code route is off, with the fix named, when claude is missing, 
   ];
   for (const [mode, note] of cases) {
     const { engine, record } = scratch(t, mode);
-    const route = claudeRoute(engine);
+    const route = await claudeRoute(engine);
     assert.equal(route.state, "off", mode);
     assert.match(route.note, note);
     const mix = mixDraft(engine);
@@ -123,7 +127,8 @@ test("the Claude Code route is off, with the fix named, when claude is missing, 
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] };
   const missing = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, claude: { command: [path.join(root, "no-such-claude")], env: process.env } });
-  assert.deepEqual([claudeRoute(missing).state, claudeRoute(missing).note], ["off", "Claude Code was not found on this computer; install it, or copy the request instead"]);
+  const missingRoute = await claudeRoute(missing);
+  assert.deepEqual([missingRoute.state, missingRoute.note], ["off", "Claude Code was not found on this computer; install it, or copy the request instead"]);
 });
 
 test("a Claude Code Send that claude answers as not signed in tells the person to sign in inside Claude Code and applies nothing", async (t) => {
@@ -164,4 +169,45 @@ test("a Claude Code Send that claude does not answer in time ends the program an
   endAfter(t, run.pid);
   await assert.rejects(sending, /Send timed out after 8 seconds$/);
   assert.equal(alive(run.pid), false);
+});
+
+// Intent: the review of this route found a Claude Code that hangs while asked for its help or sign-in held the
+// desktop engine until it gave up; the check now runs inside the Send's limits, in an empty folder of its own.
+test("cancelling a Claude Code Send while claude is being checked ends the check's program, and the check runs in an empty folder", { timeout: 60_000 }, async (t) => {
+  const { engine, record } = scratch(t, "hang-help");
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const controller = new AbortController();
+  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: controller.signal });
+  while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
+  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { args: string[]; pid: number; cwd: string; cwdEntries: string[] };
+  endAfter(t, run.pid);
+  assert.deepEqual(run.args, ["--help"]);
+  assert.deepEqual(run.cwdEntries, []);
+  assert.notEqual(path.resolve(run.cwd), path.resolve(os.tmpdir()));
+  controller.abort();
+  await assert.rejects(sending, /Send cancelled$/);
+  assert.equal(alive(run.pid), false);
+  assert.equal(fs.existsSync(run.cwd), false);
+  assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
+});
+
+// Intent: the review of this route found error results reported as "an error: success", and replies claude cut
+// off at its output limit passed on as answers.
+test("a Claude Code error result names its cause rather than success, and a reply cut off at the output limit is refused", async (t) => {
+  for (const [mode, message] of [["server-error", /Claude Code stopped with an error: api_error$/], ["cut-off", /the reply was cut off at Claude's output limit$/]] as const) {
+    const { engine } = scratch(t, mode);
+    const mix = mixDraft(engine);
+    const shown = engine.draftRequest(mix.id, "Only testing skills");
+    await assert.rejects(engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills" }), message, mode);
+    assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null, mode);
+  }
+});
+
+// Intent: the review of this route found that a Claude home Packdeck sets could sit beside a differently spelled
+// CLAUDE_CONFIG_DIR on Windows, which keeps only one of them.
+test("a Claude home Packdeck sets replaces CLAUDE_CONFIG_DIR in any spelling", () => {
+  const program = installedClaude({ PATH: "bin", claude_config_dir: "person-home" }, "packdeck-home");
+  assert.deepEqual(program, { command: ["claude"], env: { PATH: "bin", CLAUDE_CONFIG_DIR: "packdeck-home" } });
+  assert.deepEqual(installedClaude({ PATH: "bin", CLAUDE_CONFIG_DIR: "person-home" }), { command: ["claude"], env: { PATH: "bin", CLAUDE_CONFIG_DIR: "person-home" } });
 });

@@ -94,11 +94,12 @@ export function createRunner(options: RunnerOptions) {
     return { ...base, state: "ready", note: "packdeck send sends build, fix and mix requests through it; reviews and imported drafts are refused, and Packdeck stops a Send at the first tool the program reports; if it says Antigravity is not signed in, run packdeck account connect antigravity" };
   };
   return {
-    routes(): RouteState[] {
-      return AGENTS.map((agent) => {
+    // Asking the installed Claude Code takes a moment, so routes answer later; the signal ends that check.
+    async routes(signal?: AbortSignal): Promise<RouteState[]> {
+      const claude = await claudeState(options.claude, signal);
+      return AGENTS.map((agent): RouteState => {
         if (agent === "antigravity") return antigravityRoute();
         if (agent === "claude") {
-          const claude = claudeState(options.claude);
           return { agent, label: LABELS[agent], route: "claude-code", state: claude.state, model: CLAUDE_DEFAULT_MODEL, account: claude.account, signIn: "Your Claude plan, through Claude Code's own sign-in", note: claude.note };
         }
         if (!isRoute(agent)) {
@@ -125,7 +126,8 @@ export function createRunner(options: RunnerOptions) {
         };
       });
     },
-    // Refuses an agent without a ready route before anything is read or sent.
+    // Refuses an agent without a ready route before anything is read or sent; the Claude Code route is checked
+    // when its Send starts, before anything is sent.
     backend(agent: string): Backend {
       if (!(AGENTS as string[]).includes(agent)) throw new PackdeckError(`--agent needs ${AGENTS.join(", ")}`);
       if (agent === "antigravity") {
@@ -139,15 +141,16 @@ export function createRunner(options: RunnerOptions) {
         };
       }
       if (agent === "claude") {
-        const claude = claudeState(options.claude);
-        if (claude.state !== "ready") throw new PackdeckError(`the Claude Code route is off: ${claude.note}`);
-        const program = options.claude!;
+        const program = options.claude;
         return {
           route: "claude-code",
           send: async (spec) => {
-            const reply = await withLimits(spec, (signal) => {
+            // The route is checked inside the Send's limits, so its cancel and time limit reach the check too.
+            const reply = await withLimits(spec, async (signal) => {
+              const claude = await claudeState(program, signal);
+              if (claude.state !== "ready") throw new PackdeckError(`the Claude Code route is off: ${claude.note}`);
               spec.beforeCall?.();
-              return sendWithClaude(program, { system: spec.system, request: spec.request, model: spec.model ?? CLAUDE_DEFAULT_MODEL, maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES, signal });
+              return sendWithClaude(program!, { system: spec.system, request: spec.request, model: spec.model ?? CLAUDE_DEFAULT_MODEL, maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES, signal });
             });
             return { route: "claude-code", ...reply };
           },

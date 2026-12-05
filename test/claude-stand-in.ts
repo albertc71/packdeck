@@ -9,7 +9,18 @@ const providers = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtu
 const mode = process.env.CLAUDE_STAND_IN ?? "signed-in";
 const args = process.argv.slice(2);
 
-if (args[0] === "--help") {
+// Written whole under another name first, so a test polling for the record never reads half of it.
+function record(stdin: string) {
+  const file = process.env.CLAUDE_STAND_IN_RECORD!;
+  fs.writeFileSync(`${file}.part`, JSON.stringify({ args, env: process.env, cwd: process.cwd(), cwdEntries: fs.readdirSync(process.cwd()), stdin, pid: process.pid }));
+  fs.renameSync(`${file}.part`, file);
+}
+
+if (args[0] === "--help" && mode === "hang-help") {
+  // A program that never answers its help, as one stuck on a network share or an update prompt would.
+  record("");
+  setInterval(() => undefined, 1000);
+} else if (args[0] === "--help") {
   const help = fs.readFileSync(path.join(providers, "claude-help.txt"), "utf8");
   // An older Claude Code: the same help without the --tools option.
   process.stdout.write(mode === "no-tools-flag" ? help.replace(/^ {2}--tools <tools\.\.\.>.*\n(^ {20,}.*\n)*/m, "") : help);
@@ -21,14 +32,23 @@ if (args[0] === "--help") {
   process.exitCode = mode === "signed-out" ? 1 : 0;
 } else if (args[0] === "-p") {
   const stdin = fs.readFileSync(0, "utf8");
-  fs.writeFileSync(process.env.CLAUDE_STAND_IN_RECORD!, JSON.stringify({ args, env: process.env, cwd: process.cwd(), cwdEntries: fs.readdirSync(process.cwd()), stdin, pid: process.pid }));
+  record(stdin);
+  const notSignedIn = () => JSON.parse(fs.readFileSync(path.join(providers, "claude-not-signed-in.json"), "utf8"));
+  const reply = () => JSON.parse(fs.readFileSync(path.join(providers, "claude-mix-reply.json"), "utf8"));
   if (mode === "hang") {
     setInterval(() => undefined, 1000);
   } else if (mode === "no-credential") {
     process.stdout.write(fs.readFileSync(path.join(providers, "claude-not-signed-in.json"), "utf8"));
     process.exitCode = 1;
+  } else if (mode === "server-error") {
+    // The recorded error result with the sign-in error taken out: subtype still says success.
+    const { api_error: _, ...result } = notSignedIn();
+    process.stdout.write(JSON.stringify({ ...result, result: "API Error: 500 Internal server error" }));
+    process.exitCode = 1;
+  } else if (mode === "cut-off") {
+    process.stdout.write(JSON.stringify({ ...reply(), result: "{\"selection\":[\"S1\"],\"name\":\"Test", stop_reason: "max_tokens" }));
   } else {
-    process.stdout.write(fs.readFileSync(path.join(providers, "claude-mix-reply.json"), "utf8"));
+    process.stdout.write(JSON.stringify(reply()));
   }
 } else {
   process.stderr.write(`unexpected arguments: ${args.join(" ")}\n`);

@@ -62,6 +62,16 @@ function signInSessions(engine: Engine) {
 export function createPanelRequests(engine = engineFromEnv()) {
   const signIns = signInSessions(engine);
   const sends = new Map<AbortController, Promise<unknown>>();
+  async function tracked<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    const running = work(controller.signal);
+    sends.set(controller, running.catch(() => undefined));
+    try {
+      return await running;
+    } finally {
+      sends.delete(controller);
+    }
+  }
   return {
     "packdeck.snapshot": () => {
       const installed = engine.installed();
@@ -109,7 +119,8 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.draft.confirm": ({ id, hash }: { id: string; hash?: string }) => engine.confirmDraft(id, { person: true, via: "app", ...(hash === undefined ? {} : { hash }) }),
     "packdeck.draft.cancel": ({ id }: { id: string }) => engine.cancelDraft(id),
     "packdeck.prompts": ({ id }: { id?: string } = {}) => engine.prompts(id),
-    "packdeck.routes": () => engine.routes(),
+    // Asks the installed Claude Code, so a quit stops it as it stops a Send.
+    "packdeck.routes": () => tracked((signal) => engine.routes(signal)),
     "packdeck.account.list": () => engine.accounts(),
     "packdeck.account.disconnect": ({ id }: { id: string }) => engine.disconnect(id),
     // Starts a sign-in and answers with its first event: the ChatGPT link or the Grok device code.
@@ -118,16 +129,8 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.account.connect.wait": ({ session }: { session: string }) => signIns.wait(session),
     "packdeck.account.connect.cancel": ({ session }: { session: string }) => signIns.cancel(session),
     // The same text, fix or review as packdeck.draft.request, which render the request again for its sha256.
-    "packdeck.send": async ({ id, agent, request, text, fix, review, model }: { id: string; agent: string; request: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string }) => {
-      const controller = new AbortController();
-      const running = engine.send(id, { agent, sha256: request, text, fix, review, model, signal: controller.signal });
-      sends.set(controller, running.catch(() => undefined));
-      try {
-        return await running;
-      } finally {
-        sends.delete(controller);
-      }
-    },
+    "packdeck.send": ({ id, agent, request, text, fix, review, model }: { id: string; agent: string; request: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string }) =>
+      tracked((signal) => engine.send(id, { agent, sha256: request, text, fix, review, model, signal })),
     // Asked when the app quits: a Send or sign-in stops at once and applies nothing. The answer comes only
     // after each has finished stopping, so the quit never ends one halfway through writing an account or
     // draft; settings changes, which must not be cut off, keep the quit waiting on their own.
