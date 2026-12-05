@@ -45,6 +45,14 @@ function tree(folder: string): Map<string, string> {
 
 const SKILL = "---\nname: notes\ndescription: Keeps notes.\n---\n\nWrite notes.\n";
 
+// The file-sharing answer's split of a preview, written from the rule: a skill file sits inside a folder holding a
+// SKILL.md, and is not in a plugin's manifest folder or among a plugin's conventional parts at the top.
+function skillFileIn(files: Map<string, string>, relative: string): boolean {
+  if (/(?:^|\/)\.(?:claude|codex|cursor)-plugin(?:\/|$)/i.test(relative)) return false;
+  if (/^(?:commands|agents|hooks)\/|^(?:(?:licen[cs]e|copying|notice)(?:[.-][^/]*)?|plugin\.json|\.mcp\.json|\.lsp\.json)$/i.test(relative)) return false;
+  return [...files].some(([entry, text]) => text !== "<folder>" && (entry === "SKILL.md" || (entry.endsWith("/SKILL.md") && relative.startsWith(entry.slice(0, -"SKILL.md".length)))));
+}
+
 // Path pieces real replies use, and the ones an unsafe reply would use to leave the folder or confuse Windows.
 const PIECES = ["notes", "SKILL.md", "reference", "guide.md", "a", "b.txt", "scripts", "run.sh", "Notes", "é.md",
   "..", ".", "", "C:", "c:", "con", "aux.md", "lpt1", "x.", "x ", "a:b", "a*b", "%2e%2e", "\\", "..\\..", "/", "~", "nul.txt",
@@ -71,22 +79,26 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
       return preview ? path.join(folder, preview.filesFolder) : null;
     };
     const outside = () => new Map([...tree(path.dirname(home))].filter(([relative]) => relative !== `library/drafts/${draft.id}` && !relative.startsWith(`library/drafts/${draft.id}/`)));
-    const name = pick(NAMES);
+    // A quarter of the replies are fix replies, which hold skill files only and keep the preview's other files. Most
+    // keep the preview's name and safe paths, as a fix reply that answers its findings does, so many are accepted.
+    const fix = next() < 0.25;
+    const previewName: string | undefined = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8")).preview?.name;
+    const name = fix && previewName !== undefined && next() < 0.8 ? previewName : pick(NAMES);
     const top = next() < 0.85 ? name : "notes";
     const files = [{ path: `${top}/SKILL.md`, text: SKILL }];
-    // A quarter of the replies are fix replies, which hold skill files only and keep the preview's other files.
-    const fix = next() < 0.25;
     // Most whole plugin replies carry their manifest; one without is not a plugin.
     if (draft.kind === "plugin" && !fix && next() < 0.85) files.push({ path: ".claude-plugin/plugin.json", text: JSON.stringify({ name, description: "Keeps notes.", version: "0.1.0" }) });
+    // Half the whole plugin replies carry a command and a subagent, the parts a later fix reply must keep.
+    if (draft.kind === "plugin" && !fix && next() < 0.5) files.push({ path: "commands/note.md", text: "Write a note.\n" }, { path: "agents/note-taker.md", text: "---\nname: note-taker\ndescription: Takes notes.\n---\n\nTake notes.\n" });
     const count = int(4) === 0 ? 38 + int(5) : int(5);
     // In a third of the cases every path is safe, so replies also reach the checks made after writing: one skill in
     // a skill reply, a plugin's manifest, and the names written back.
-    const safe = int(3) === 0;
+    const safe = fix ? int(3) !== 0 : int(3) === 0;
     for (let file = 0; file < count; file += 1) {
       const depth = 1 + int(3);
       const parts = Array.from({ length: depth }, () => pick(safe ? SAFE_PIECES : PIECES));
       const joined = parts.join(!safe && int(6) === 0 ? "\\" : "/");
-      const relative = (next() < 0.75 ? `${top}/` : "") + joined;
+      const relative = (next() < (fix ? 0.95 : 0.75) ? `${top}/` : "") + joined;
       const size = int(10) === 0 ? 120 * 1024 + int(20 * 1024) : int(200);
       files.push({ path: relative, text: "n".repeat(size) });
     }
@@ -107,10 +119,10 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
       // The draft keeps its record and the accepted reply's folder, nothing else.
       assert.deepEqual(fs.readdirSync(folder).sort(), ["draft.json", path.basename(current)].sort(), label);
       const written = tree(current);
-      // A fix reply keeps some of the earlier preview's files: each exactly as it was, and none the reply wrote.
-      const kept = fix ? [...written].filter(([relative, text]) => text !== "<folder>" && !files.some((file) => file.path === relative)) : [];
-      for (const [relative, text] of kept) assert.equal(earlier.get(relative), text, `${label}: kept ${relative}`);
-      if (kept.length > 0) carried += 1;
+      // A fix reply replaces every skill file of the earlier preview and keeps each of its other files exactly as it
+      // was; which files those are is read from the earlier preview, before the reply.
+      const kept = fix ? [...earlier].filter(([relative, text]) => text !== "<folder>" && !skillFileIn(earlier, relative)) : [];
+      if (kept.length > 1) carried += 1;
       const expected = new Map<string, string>();
       for (const file of [...files, ...kept.map(([relative, text]) => ({ path: relative, text }))]) {
         const parts = file.path.split("/");
@@ -125,7 +137,7 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
   }
   // Both sides of the rule were reached.
   assert.ok(accepted > 20 && accepted < CASES - 20, `accepted ${accepted} of ${CASES}`);
-  assert.ok(carried > 0, `accepted ${carried} fix replies that kept a plugin's parts`);
+  assert.ok(carried > 0, `accepted ${carried} fix replies that kept two or more of a plugin's files`);
 });
 
 const TOKEN_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -249,6 +261,19 @@ function endedPid(): number {
   return spawnSync(process.execPath, ["-e", ""]).pid!;
 }
 
+// The checks take the library lock, recover a stopped writer and save draft.json, so they run on a copy of the draft
+// in a library of its own: the draft itself goes on to the next step exactly as the cut left it. These tests save
+// no packs, so the copy needs only the draft.
+function usableOnCopy(env: Record<string, string | undefined>, id: string, label: string): void {
+  const copy = fs.mkdtempSync(path.join(path.dirname(env.PACKDECK_HOME!), "copy-"));
+  try {
+    fs.cpSync(path.join(env.PACKDECK_HOME!, "drafts", id), path.join(copy, "drafts", id), { recursive: true });
+    assert.equal((engineFromEnv({ ...env, PACKDECK_HOME: copy }).check(id) as { blocked: boolean }).blocked, false, label);
+  } finally {
+    fs.rmSync(copy, { recursive: true, force: true });
+  }
+}
+
 // Intent: the review of the AI build part asked that a validate stopped on either side of the draft.json save, its
 // one commit point, never loses the last good preview. Rule: a validate that fails at any one file-system step, or
 // stops there as a killed process would, leaves the draft holding its earlier preview or the new one, whole and
@@ -304,7 +329,7 @@ test("a validate stopped or failing at any file-system step keeps the earlier pr
         assert.ok((earlier ? ["Round 1.", "Round 2."] : [null, "Round 2."]).includes(round), `${label}: preview ${round}`);
         if (round !== null) {
           assert.equal(tree(path.join(folder, record.preview.filesFolder)).get("notes/reference/round.md"), `${round}\n`, label);
-          assert.equal((engine.check(id) as { blocked: boolean }).blocked, false, label);
+          usableOnCopy(env, id, label);
         }
         engine.validateDraft(id, reply(3));
         const kept = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8")).preview.filesFolder;
@@ -410,9 +435,9 @@ test("a validate cut while recovering from an earlier cut validate still keeps a
     const round = record.preview ? record.preview.description : null;
     assert.ok(allowed.includes(round), `${label}: preview ${round}`);
     if (round !== null) {
-      // Every file of the preview, as that round's reply wrote it, and the checks still read it as unchanged.
+      // Every file of the preview, as that round's reply wrote it, and the checks, run on a copy, read it as unchanged.
       assert.deepEqual(tree(path.join(folder, record.preview.filesFolder)), whole(Number(/\d+/.exec(round)![0])), label);
-      assert.equal((engine.check(id) as { blocked: boolean }).blocked, false, label);
+      usableOnCopy(env, id, label);
     }
     return round;
   };

@@ -460,7 +460,9 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       { path: "release-notes/SKILL.md", text: "---\nname: release-notes\ndescription: Writes release notes from the git log.\n---\n\nGroup changes by type.\n" },
       // A credential field keeps its file out of every request; a local path is sent only as a placeholder.
       { path: "release-notes/reference/publish.md", text: "api_key: rn-live-4f8a2c91\n" },
-      { path: "release-notes/reference/paths.md", text: "Drafts are kept in /home/morgan/release-drafts.md before review.\n" },
+      { path: "release-notes/reference/paths.md", text: "Drafts are kept in /home/morgan/release-drafts.md before review.\nNotes: ~/morgan-notes/ledger.md and file:///home/morgan/ledger.md.\n" },
+      // A settings file is read as written, so a value that looks like code still counts as a credential.
+      { path: "release-notes/reference/settings.yaml", text: "auth:\n  token: session.token\n" },
     ],
   });
   // A plugin's fix request carries only its skill files; its command stays on this computer.
@@ -510,9 +512,9 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   }, [reply, plugin, plans]);
   assert.match(result.build, /installs skills into these agents: Claude Code, Codex\./);
   assert.deepEqual(result.review.map((file: { path: string }) => file.path), ["release-notes/SKILL.md", "release-notes/reference/paths.md"]);
-  assert.deepEqual(result.reviewOmitted, ["release-notes/reference/publish.md"]);
-  assert.match(result.reviewText, /Drafts are kept in <local path> before review\./);
-  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan/);
+  assert.deepEqual(result.reviewOmitted, ["release-notes/reference/publish.md", "release-notes/reference/settings.yaml"]);
+  assert.match(result.reviewText, /Drafts are kept in <local path> before review\.\\nNotes: <local path> and <local path>\./);
+  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan|session\.token/);
   assert.deepEqual(result.fixShared, ["skills/release-notes/SKILL.md"]);
   assert.match(result.fixText, /"rule": "hidden-character"/);
   assert.doesNotMatch(result.fixText, /Tag the release|plugin\.json/);

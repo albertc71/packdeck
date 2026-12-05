@@ -93,31 +93,44 @@ function placeholder(value: string): boolean {
 }
 
 // Any other value counts as written out, prose after a field name included: a value cannot be told apart from
-// words, as in password: correct horse battery staple, so text holding one is never sent.
-function realValue(raw: string, quoted: boolean, field: string): boolean {
+// words, as in password: correct horse battery staple, so text holding one is never sent. An unquoted value is
+// judged whole: when more words follow its first word on the line, as in password: required hunter2, the first
+// word alone cannot clear it. In a configuration file, such as YAML or a properties file, an unquoted value is a
+// literal, never code that reads one, so only a placeholder clears it there. A placeholder closed by its own
+// brackets, such as <your key> or ${TOKEN}, ends where they close.
+const VALUE_END = /^[ \t]*(?:$|[\r\n,;)}\]"'`\\])/;
+const BRACKETED = /^(?:(?:Bearer|Basic|Token)[ \t]+)?(?:<[^<>]*>|\$?\{\{[^{}]*\}\}|\$\{[^{}]*\})$/i;
+
+function realValue(raw: string, quoted: boolean, field: string, after: string, literal: boolean): boolean {
   const value = raw.replace(/^(?:Bearer|Basic|Token)[ \t]+/i, "").trim();
+  if (!quoted && !BRACKETED.test(raw) && !VALUE_END.test(after)) return true;
   if (value === "" || placeholder(value)) return false;
   if (quoted) return true;
   // An unquoted value may end a sentence, as in secret: required.
   const word = value.replace(/[.,!?]+$/, "");
   if (word === "" || placeholder(word)) return false;
+  if (literal) return true;
   if (CODE_ROOT.test(word) || CALL.test(word)) return false;
   if (NAMED_REFERENCE.test(word) && word.includes(".") && FIELD_IDENTIFIER.test(word.split(".").pop()!)) return false;
   if (word.toLowerCase() === field.toLowerCase()) return false;
   return true;
 }
 
-function credentialField(text: string): boolean {
+function credentialField(text: string, literal: boolean): boolean {
   for (const match of text.matchAll(CREDENTIAL_FIELD)) {
     const quoted = match[1] ?? match[2] ?? match[3];
     const field = /^[A-Za-z0-9_-]+/.exec(match[0])![0];
-    if (realValue(quoted ?? match[4], quoted !== undefined, field)) return true;
+    if (realValue(quoted ?? match[4], quoted !== undefined, field, text.slice(match.index + match[0].length), literal)) return true;
   }
   return false;
 }
 
-export function credentialIn(text: string): boolean {
-  return CREDENTIAL_TEXT.some((pattern) => pattern.test(text)) || credentialField(text);
+// Files whose values are written as literals, never read by code.
+const LITERAL_FORMATS = /\.(?:ya?ml|properties|ini|toml|cfg|conf|env|json|jsonc)$/i;
+
+// relative names the file the text comes from, when there is one, so its format decides how a value reads.
+export function credentialIn(text: string, relative?: string): boolean {
+  return CREDENTIAL_TEXT.some((pattern) => pattern.test(text)) || credentialField(text, relative !== undefined && LITERAL_FORMATS.test(relative));
 }
 
 export function credentialName(relative: string): boolean {
@@ -156,7 +169,7 @@ export function shareFiles(root: string, relatives: string[]): { shared: SharedF
     let text: string;
     try { text = decoder.decode(fs.readFileSync(file)); } catch { leave("not UTF-8 text"); continue; }
     if (text.includes("\0")) { leave("not text"); continue; }
-    if (credentialIn(text)) { leave("looks like it holds a credential"); continue; }
+    if (credentialIn(text, relative)) { leave("looks like it holds a credential"); continue; }
     if (ambiguousPathIn(text)) { leave(`it ${AMBIGUOUS_PATH}`); continue; }
     if (shared.length >= SHARE_LIMITS.files) { leave(`more than ${SHARE_LIMITS.files} files`); continue; }
     const size = Buffer.byteLength(text, "utf8");
@@ -176,7 +189,7 @@ export function agentLabels(agents: AgentId[]): string {
 // or about no single file such as a name clash with the library, can quote or name what is not shared.
 // A clash with a skill already in the library names that other pack, which is not part of this draft: the request
 // keeps what to do about it and leaves the other pack out.
-const LIBRARY_CLASH = "The library already has another skill with this name; one profile cannot hold both, so give this skill a different name.";
+const LIBRARY_CLASH = "The library already has another skill with this name, and one profile cannot hold both. A fix reply keeps this name, so leave the name as it is; renaming the skill takes a whole new reply without the fix mark.";
 const libraryClash = (finding: CheckReport["findings"][number]) => finding.rule === "name-clash" && finding.file === null && !finding.clash;
 
 // A fix request also takes the findings about the draft as a whole, such as a name clash, and about a shared skill's
@@ -218,35 +231,48 @@ export interface DraftRequest {
 // path's first part a backslash also separates, since a name may follow it written either way. A folder inside
 // a path may hold spaces, as in C:\Program Files\Acme Corp\notes, since a separator follows it. The last part ends
 // at a space, quote or bracket, unless up to three more spaced words end in a file extension, as in
-// C:\Notes\secret plan.md; a sentence's closing dot stays. A quoted path, Windows, network or Unix, is replaced up to
-// its closing quote, spaces and all.
+// C:\Notes\secret plan.md; a sentence's closing dot stays. An extension holds a letter, so v1.2 is not one. A home
+// path such as ~/notes/plan or ~morgan/notes, a path from the root of the current drive such as \Users\morgan\notes,
+// and a file URL such as file:///home/morgan/notes are local too, as the checks read them. A quoted path of any of
+// these kinds is replaced up to its closing quote, spaces and all.
 const SEP = String.raw`(?:\\+|/)`;
 const WORD_END = String.raw`[^\s"'<>|*?\\/:]*[^\s"'<>|*?\\/:.,;]`;
 const WORD = String.raw`[^\s"'<>|*?\\/:]+`;
-const LAST = String.raw`(?:(?:${WORD} +){0,3}${WORD}\.[A-Za-z0-9]{1,8}(?=[.,;!?)\]]*(?:[\s"'<>|*?\\/:]|$))|${WORD_END})`;
+const EXTENSION = String.raw`\.(?=[A-Za-z0-9]{0,7}[A-Za-z])[A-Za-z0-9]{1,8}`;
+const LAST = String.raw`(?:(?:${WORD} +){0,3}${WORD}${EXTENSION}(?=[.,;!?)\]]*(?:[\s"'<>|*?\\/:]|$))|${WORD_END})`;
 const INNER = String.raw`[^"'<>|*?\\/:\r\n\t]*[^\s"'<>|*?\\/:]`;
 const FIRST = String.raw`[^\s"'<>|*?\\/:]+`;
 const SYSTEM = "(?:usr|bin|sbin|etc|dev|proc|sys|lib|lib64)(?![^/\\s])";
+const HOME = String.raw`~[A-Za-z0-9_.-]*`;
+const QUOTED = 0;
+const FILE_URL = 1;
+// The paths that may run on into words, for the ambiguity rule below: drive, network, Unix, home and drive-root.
+const UNQUOTED = [2, 3, 4, 5, 6];
 const LOCAL_PATHS = [
-  new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})${FIRST}/|/root(?![\w-]))(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
+  new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})${FIRST}/|/root(?![\w-])|${HOME}${SEP}|\\(?!\\)[A-Za-z0-9_$][A-Za-z0-9_$.-]+\\|file:)(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
+  new RegExp(String.raw`\bfile:(?://[^\s/"'<>]*)?/[^\s"'<>]*?(?=[.,;:!?)\]]*(?:[\s"'<>]|$))`, "gi"),
   new RegExp(String.raw`(?<![\w~])[A-Za-z]:${SEP}(?:${INNER}${SEP})*(?:${LAST})?`, "g"),
   new RegExp(String.raw`(?<![\w:/\\~])(?:\\{2,}|//)(?:(?=\S)${INNER}(?=[\\/])|${FIRST})(?:${SEP}${INNER}(?=[\\/]))*(?:${SEP}${LAST})?`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\-])/(?!${SYSTEM})${FIRST}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
+  new RegExp(String.raw`(?<![\w.~$/\\-])${HOME}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
+  new RegExp(String.raw`(?<![\w.~$/\\:-])\\(?!\\)[A-Za-z0-9_$][A-Za-z0-9_$.-]+(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\-])/root(?![\w-])`, "g"),
 ];
 
-// A local path written without quotes whose last name has no file extension and is followed by more words, as in
-// C:\Notes\Secret Plans then more: the words may be the rest of the name or the sentence, so no cleaning can tell
-// which part is private. Such text is never sent: a build or fix request is refused and a review leaves the file
-// or finding out. A quoted path is cleaned whole, so it is not ambiguous.
+// A local path written without quotes is followed by more words, as in C:\Notes\Secret Plans then more, and its last
+// name has no file extension or holds spaces, as in C:\Notes\Secret Plans.md then more: the words may be the rest of
+// the name or the sentence, so no cleaning can tell which part is private. Such text is never sent: a build or fix
+// request is refused and a review leaves the file or finding out. A quoted path is cleaned whole, so it is not
+// ambiguous.
 const AFTER_PATH = /^[ \t]+[^\s"'<>|*?\\/:,;.!?)\]}]/;
-const ENDS_IN_EXTENSION = /\.[A-Za-z0-9]{1,8}$/;
+const ENDS_IN_EXTENSION = new RegExp(`${EXTENSION}$`);
 
 export function ambiguousPathIn(text: string): boolean {
-  const rest = text.replace(LOCAL_PATHS[0], "<local path>");
-  for (const pattern of LOCAL_PATHS.slice(1, 4)) {
+  const rest = text.replace(LOCAL_PATHS[QUOTED], "<local path>").replace(LOCAL_PATHS[FILE_URL], "<local path>");
+  for (const pattern of UNQUOTED.map((at) => LOCAL_PATHS[at])) {
     for (const match of rest.matchAll(pattern)) {
-      if (!ENDS_IN_EXTENSION.test(match[0]) && AFTER_PATH.test(rest.slice(match.index + match[0].length))) return true;
+      const last = match[0].split(/[\\/]+/).pop()!;
+      if ((!ENDS_IN_EXTENSION.test(match[0]) || /\s/.test(last)) && AFTER_PATH.test(rest.slice(match.index + match[0].length))) return true;
     }
   }
   return false;
@@ -257,13 +283,14 @@ export const AMBIGUOUS_PATH = "names a local path without quotes whose end canno
 // The folders a request must never name: this computer's home folder, the Packdeck library, the temporary folder
 // and any other folder the caller names, such as an imported folder, then any other local path. A file's own text
 // can mention them, so they are replaced in the finished text, which is then exactly what the person sees and copies.
-// A quoted path goes first, whole; a known folder goes with every name under it, which is as private as the folder.
+// A quoted path goes first, whole, then a file URL; a known folder goes with every name under it, which is as
+// private as the folder.
 export function withoutLocalPaths(text: string, home: string, others: string[] = []): string {
   const real = (folder: string) => { try { return fs.realpathSync.native(folder); } catch { return folder; } };
   const folders = [...new Set([path.resolve(home), os.homedir(), os.tmpdir(), ...others.map((folder) => path.resolve(folder))].flatMap((folder) => [folder, real(folder)]))]
     .filter((folder) => folder.length > 3)
     .sort((left, right) => right.length - left.length);
-  let result = text.replace(LOCAL_PATHS[0], (...args) => `${(args.at(-1) as { q: string }).q}<local path>`);
+  let result = text.replace(LOCAL_PATHS[QUOTED], (...args) => `${(args.at(-1) as { q: string }).q}<local path>`).replace(LOCAL_PATHS[FILE_URL], "<local path>");
   for (const folder of folders) {
     const parts = folder.split(/[\\/]+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
     // Any run of backslashes or one slash between the folder's parts: a file may already escape a Windows path,
@@ -272,7 +299,7 @@ export function withoutLocalPaths(text: string, home: string, others: string[] =
     const pattern = `${parts.join("(?:\\\\+|/)")}(?![\\w-]|\\.[\\w-])(?:${SEP}(?:${INNER}${SEP})*(?:${LAST})?)?`;
     result = result.replace(new RegExp(pattern, process.platform === "win32" ? "gi" : "g"), "~");
   }
-  for (const pattern of LOCAL_PATHS.slice(1)) result = result.replace(pattern, "<local path>");
+  for (const pattern of LOCAL_PATHS.slice(FILE_URL + 1)) result = result.replace(pattern, "<local path>");
   return result;
 }
 
