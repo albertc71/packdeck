@@ -3,7 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
-import { insideRoot, configHarnessesForRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
+import { configHarnessesForRoot, encodePackId, insideRoot, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { commandSkill, packParts, ROOT_WORD } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
 import { restoreAllQuarantined } from "./quarantine.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
@@ -73,7 +75,8 @@ export function apply(
     }
   }
   const marketplace = writeMarketplace(home, profiles, packs);
-  for (const profile of profiles) writeProfilePlugin(home, profile, packs);
+  const approvals = loadApprovals(home);
+  const notices = profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals));
   const singleSkillSwitch = loadSettings(home).singleSkillSwitch === "on";
   let released: ReturnType<typeof releasePlugins>;
   try {
@@ -90,13 +93,12 @@ export function apply(
     try {
       const saved = loadProfiles(home);
       writeMarketplace(home, saved, packs);
-      for (const profile of saved) writeProfilePlugin(home, profile, packs);
+      for (const profile of saved) writeProfilePlugin(home, profile, packs, loadApprovals(home));
     } catch (rebuildError) {
       throw new AggregateError([error, rebuildError], `Could not restore generated profiles: ${errorMessage(error)}; ${errorMessage(rebuildError)}`);
     }
     throw error;
   }
-  const notices: string[] = [];
   const commands =
     options.registerWithCli && options.runner
       ? [
@@ -141,6 +143,13 @@ export function restore(home: string, options: ApplyOptions): Array<{ entry: Qua
     state.files = {};
     saveState(home, state);
   });
+  // Claude Code loads Packdeck's plugins where they are, so restore takes every hook and tool server out of them and
+  // forgets each yes: none runs again until a person agrees to it again.
+  saveApprovals(home, []);
+  const packs = loadPacks(home);
+  for (const profile of loadProfiles(home)) {
+    if (fs.existsSync(path.join(home, "generated", "marketplace", "plugins", pluginSlug(profile.name)))) writeProfilePlugin(home, profile, packs, []);
+  }
   return restoreAllQuarantined(home, options.allowRoots).failed;
 }
 
@@ -278,32 +287,98 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
   return directory;
 }
 
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[]): void {
+// One folder serves every agent, and each reads its own manifest and the folders it knows: Claude Code reads
+// .claude-plugin/plugin.json with commands/, agents/, hooks/hooks.json and .mcp.json; Codex reads
+// .codex-plugin/plugin.json, whose skills list adds command-skills/, and .mcp.json; Antigravity reads plugin.json and
+// agents/, and its hooks and tool servers only from hooks.json and mcp_config.json, which Packdeck does not write.
+// Returns notices for parts left out.
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[]): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
   removeTree(directory, true);
   fs.mkdirSync(path.join(directory, "skills"), { recursive: true });
-  const manifest = { name, version: "0.0.0", description: describe(profile, packs), skills: "./skills/" };
-  fs.mkdirSync(path.join(directory, ".claude-plugin"), { recursive: true });
-  fs.mkdirSync(path.join(directory, ".codex-plugin"), { recursive: true });
-  const text = JSON.stringify(manifest, null, 2) + "\n";
-  fs.writeFileSync(path.join(directory, ".claude-plugin", "plugin.json"), text);
-  fs.writeFileSync(path.join(directory, ".codex-plugin", "plugin.json"), text);
-  fs.writeFileSync(path.join(directory, "plugin.json"), text);
-  // Agent installers and skill discovery can skip junctions, even when the source directory is readable.
-  for (const skill of profileSkills(profile, packs)) {
-    const folder = skillLinkName(skill.name);
-    try {
+  const notices: string[] = [];
+  const skills = profileSkills(profile, packs);
+  try {
+    // Agent installers and skill discovery can skip junctions, even when the source directory is readable.
+    for (const skill of skills) {
+      const folder = skillLinkName(skill.name);
       for (const file of listSkillFiles(skill.directory)) {
         const target = path.join(directory, "skills", folder, file);
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.copyFileSync(path.join(skill.directory, file), target);
       }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new PackdeckError(`${name} was not written: ${message}`);
     }
+    const write = (relative: string, bytes: Buffer | string) => {
+      const target = path.join(directory, ...relative.split("/"));
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, bytes);
+    };
+    const skillNames = new Set(skills.map((skill) => skillLinkName(skill.name).toLowerCase()));
+    const taken = { command: new Map<string, string>(), agent: new Map<string, string>(), commandSkill: new Map<string, string>(), server: new Map<string, string>() };
+    const hooks: Record<string, unknown[]> = {};
+    const servers: Record<string, unknown> = {};
+    // Parts come with a whole pack only: a profile that picks single skills from a pack picks only those skills.
+    const whole = profile.members.filter((member) => member.skillName === undefined).map((member) => packs.find((pack) => pack.id === member.packId)!);
+    for (const pack of whole) {
+      const filesRoot = packFilesRoot(home, pack.id);
+      for (const parts of packParts(filesRoot, pack)) {
+        const alias = ["parts", encodePackId(pack.id), ...path.relative(filesRoot, parts.root).split(path.sep).filter(Boolean)].join("/");
+        const claim = (kind: keyof typeof taken, key: string, what: string): boolean => {
+          const holder = taken[kind].get(key.toLowerCase());
+          if (holder !== undefined) {
+            notices.push(`${profile.name}: left out ${what} from ${pack.id}; ${holder} already has that name`);
+            return false;
+          }
+          taken[kind].set(key.toLowerCase(), pack.id);
+          return true;
+        };
+        for (const part of parts.commands) {
+          if (claim("command", part.name, `the command ${part.name}`)) write(`commands/${part.name}`, part.bytes);
+          const offered = commandSkill(part);
+          if (!offered) notices.push(`Codex: left out the command ${part.name} from ${pack.id}; its name cannot be a skill name`);
+          else if (skillNames.has(offered.name)) notices.push(`Codex: left out the command ${part.name} from ${pack.id}; a skill in ${profile.name} has the name ${offered.name}`);
+          else if (claim("commandSkill", offered.name, `the command skill ${offered.name}`)) write(`command-skills/${offered.name}/SKILL.md`, offered.text);
+        }
+        for (const part of parts.agents) if (claim("agent", part.name, `the subagent ${part.name}`)) write(`agents/${part.name}`, part.bytes);
+        const rooted = (value: unknown): unknown =>
+          typeof value === "string" ? value.replaceAll(ROOT_WORD, `${ROOT_WORD}/${alias}`)
+          : Array.isArray(value) ? value.map(rooted)
+          : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, rooted(item)]))
+          : value;
+        // Only the bytes that were hashed and agreed to are written, so a file changed since cannot slip in.
+        for (const part of [...parts.hooks, ...parts.servers]) {
+          if (!approvedNow(approvals, part)) continue;
+          if (part.kind === "server" && !claim("server", part.key, `the tool server ${part.key}`)) continue;
+          for (const [file, bytes] of part.support) write(`${alias}/${file}`, bytes);
+          if (part.kind === "server") servers[part.key] = rooted(part.entry);
+          else (hooks[part.event!] ??= []).push({ ...(part.matcher !== undefined ? { matcher: part.matcher } : {}), hooks: [rooted(part.entry)] });
+        }
+      }
+    }
+    if (Object.keys(hooks).length > 0) write("hooks/hooks.json", JSON.stringify({ hooks }, null, 2) + "\n");
+    if (Object.keys(servers).length > 0) write(".mcp.json", JSON.stringify({ mcpServers: servers }, null, 2) + "\n");
+    const manifest = { name, version: "0.0.0", description: describe(profile, packs), skills: "./skills/" };
+    const text = JSON.stringify(manifest, null, 2) + "\n";
+    write(".claude-plugin/plugin.json", text);
+    write("plugin.json", text);
+    // Codex keeps its own copy of a plugin and replaces it only for a new version, so the version follows the content.
+    const codexSkills = taken.commandSkill.size > 0 ? ["./skills/", "./command-skills/"] : "./skills/";
+    write(".codex-plugin/plugin.json", JSON.stringify({ ...manifest, version: `0.0.0-h${contentHash(directory).slice(0, 12)}`, skills: codexSkills }, null, 2) + "\n");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new PackdeckError(`${name} was not written: ${message}`);
   }
+  return notices;
+}
+
+function contentHash(directory: string): string {
+  const hash = createHash("sha256");
+  for (const file of listSkillFiles(directory)) {
+    const bytes = fs.readFileSync(path.join(directory, file));
+    hash.update(`${file}\0${bytes.length}\0`).update(bytes);
+  }
+  return hash.digest("hex");
 }
 
 function releasePlugins(

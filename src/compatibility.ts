@@ -1,7 +1,7 @@
 import type { AgentId } from "./types.ts";
 
 // Bump when a rule below changes, so a stored draft says which rules it was judged by.
-export const COMPATIBILITY_VERSION = 1;
+export const COMPATIBILITY_VERSION = 2;
 
 export type PartKind = "skills" | "commands" | "agents" | "hooks" | "mcpServers" | "lspServers";
 export type Support = "loads" | "as-skill" | "desktop-only" | "unconfirmed" | "no";
@@ -16,12 +16,13 @@ export const PART_KINDS: PartKind[] = ["skills", "commands", "agents", "hooks", 
 
 export const AGENTS: { id: AgentId; label: string; manifest: string }[] = [
   { id: "claude", label: "Claude Code", manifest: "Reads .claude-plugin/plugin.json." },
-  { id: "codex", label: "Codex", manifest: "Reads a root plugin.json first and .codex-plugin/plugin.json as a fallback." },
-  { id: "antigravity", label: "Antigravity", manifest: "Reads its own plugin folder; the plugin manifest path is documented by Antigravity." },
+  { id: "codex", label: "Codex", manifest: "Reads .codex-plugin/plugin.json before a root plugin.json." },
+  { id: "antigravity", label: "Antigravity", manifest: "Reads a root plugin.json, agents/, hooks.json and mcp_config.json." },
   { id: "grok", label: "Grok Build", manifest: "Loads Claude Code plugins; its own plugin manifest path is unconfirmed." },
 ];
 
-// Sources: Agent Skills specification and each agent's plugin documentation, read 2026-12-04.
+// Sources: Agent Skills specification and each agent's plugin documentation, read 2026-12-04; Antigravity's rows
+// and Codex's manifest order as agy plugin validate 1.5 and codex 0.174 read a plugin.
 // "unconfirmed" marks what the documentation does not settle; it is never treated as loading.
 export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
   claude: {
@@ -42,10 +43,10 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
   },
   antigravity: {
     skills: { support: "loads" },
-    commands: { support: "unconfirmed", note: "Antigravity does not document plugin commands." },
+    commands: { support: "as-skill", note: "Antigravity plugins have no commands; its plugin install turns each command into a skill." },
     agents: { support: "loads" },
-    hooks: { support: "loads", runsCode: true },
-    mcpServers: { support: "loads", runsCode: true },
+    hooks: { support: "loads", runsCode: true, note: "Antigravity reads hooks only from hooks.json at the plugin root, with its own tool names." },
+    mcpServers: { support: "loads", runsCode: true, note: "Antigravity reads tool servers only from mcp_config.json." },
     lspServers: { support: "no" },
   },
   grok: {
@@ -58,8 +59,18 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
   },
 };
 
-// What Packdeck itself switches on today; other parts are listed but left alone.
-export const PACKDECK_SWITCHES: PartKind[] = ["skills"];
+// What Packdeck itself switches on, through a profile that holds the whole pack: hooks and tool servers only after a
+// person's yes to each. Language servers are listed but left alone.
+export const PACKDECK_SWITCHES: PartKind[] = ["skills", "commands", "agents", "hooks", "mcpServers"];
+
+// Which agents load each part Packdeck writes into a profile's plugin. Antigravity's hooks and tool servers use its
+// own files and names, so Packdeck does not write them for it.
+export const PACKDECK_WRITES: Record<"command" | "agent" | "hook" | "server", string[]> = {
+  command: ["Claude Code", "Codex as a skill", "Antigravity as a skill when it installs the plugin"],
+  agent: ["Claude Code", "Antigravity"],
+  hook: ["Claude Code", "Codex desktop app"],
+  server: ["Claude Code", "Codex"],
+};
 
 export interface AgentFit {
   agent: AgentId;

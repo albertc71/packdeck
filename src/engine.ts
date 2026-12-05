@@ -5,8 +5,11 @@ import path from "node:path";
 import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
-import { configHarnessesForRoot, homesFromEnv, packDir, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { quarantineSkill, restoreQuarantinedSkill } from "./quarantine.ts";
+import { approvedNow, loadApprovals, saveApprovals } from "./approvals.ts";
+import { PACKDECK_WRITES } from "./compatibility.ts";
+import { packParts, type ExecPart } from "./plugin-parts.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
   commandLimit,
@@ -390,6 +393,7 @@ export function openEngine(options: EngineOptions) {
       const used = loadProfiles(options.home).find((profile) => profile.members.some((member) => member.packId === packId));
       if (used) throw new PackdeckError(`remove ${packId} from profile ${used.name} first`);
       if (loadSwitches(options.home).some((item) => item.packId === packId)) throw new PackdeckError(`restore settings before removing ${packId}`);
+      saveApprovals(options.home, loadApprovals(options.home).filter((approval) => approval.packId !== packId));
       const target = path.resolve(packDir(options.home, packId));
       if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
       removeTree(target);
@@ -845,6 +849,42 @@ export function openEngine(options: EngineOptions) {
     fingerprint() {
       return fingerprint(options.homes.skillRoots.map((root) => root.path));
     },
+    // Every plugin part of the library's packs, or of the whole packs one profile holds, with what each needs to run.
+    parts(profileName?: string) {
+      const packs = loadPacks(options.home);
+      let chosen = packs;
+      if (profileName !== undefined) {
+        const profile = loadProfiles(options.home).find((item) => item.name === profileName);
+        if (!profile) throw new PackdeckError(`no profile ${profileName}`);
+        chosen = packs.filter((pack) => profile.members.some((member) => member.packId === pack.id && member.skillName === undefined));
+      }
+      const approvals = loadApprovals(options.home);
+      return chosen.flatMap((pack) => {
+        const filesRoot = packFilesRoot(options.home, pack.id);
+        return packParts(filesRoot, pack).flatMap((parts) => {
+          const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
+          const text = [...parts.commands, ...parts.agents].map((part) => ({ kind: part.kind, packId: pack.id, root, name: part.name, file: part.file, loadedBy: PACKDECK_WRITES[part.kind] }));
+          return [...text, ...[...parts.hooks, ...parts.servers].map((part) => describePart(part, root, approvals))];
+        });
+      });
+    },
+    // Records a person's yes to one hook or tool server, for the exact hash they were shown.
+    allowPart(id: string, hash: string): ApplyReport | null {
+      const part = findPart(options.home, id);
+      if (part.refused) throw new PackdeckError(`the ${part.label} cannot be switched on: ${part.refused}`);
+      if (part.hash !== hash) throw new PackdeckError(`the ${part.label} changed since it was shown; list it again`);
+      const approvals = loadApprovals(options.home).filter((approval) => approval.id !== id);
+      approvals.push({ id, packId: part.packId, kind: part.kind, config: part.config, key: part.key, hash: part.hash, command: part.command, at: new Date().toISOString() });
+      saveApprovals(options.home, approvals);
+      return reapply(options, part.packId);
+    },
+    denyPart(id: string): ApplyReport | null {
+      const approvals = loadApprovals(options.home);
+      const found = approvals.find((approval) => approval.id === id);
+      if (!found) throw new PackdeckError(`no yes recorded for ${id}`);
+      saveApprovals(options.home, approvals.filter((approval) => approval.id !== id));
+      return reapply(options, found.packId);
+    },
     restore() {
       const failed = restore(options.home, options);
       saveProfiles(options.home, loadProfiles(options.home).map((profile) => ({ ...profile, on: false })));
@@ -890,6 +930,8 @@ export function openEngine(options: EngineOptions) {
     confirmDraft: (...args: Parameters<typeof engine.confirmDraft>) => draftStep("save the draft as a pack", () => engine.confirmDraft(...args)),
     cancelDraft: (...args: Parameters<typeof engine.cancelDraft>) => draftStep("cancel the draft", () => engine.cancelDraft(...args)),
     check: (...args: Parameters<typeof engine.check>) => draftStep("check the draft", () => engine.check(...args)),
+    allowPart: (...args: Parameters<typeof engine.allowPart>) => withWriteLock(options.home, () => engine.allowPart(...args)),
+    denyPart: (...args: Parameters<typeof engine.denyPart>) => withWriteLock(options.home, () => engine.denyPart(...args)),
   };
 }
 
@@ -1396,6 +1438,42 @@ function setProfile(options: EngineOptions, name: string, on: boolean): ApplyRep
   const report = apply(options.home, options, { profiles });
   saveProfiles(options.home, profiles);
   return report;
+}
+
+function describePart(part: ExecPart, root: string, approvals: ReturnType<typeof loadApprovals>) {
+  const agreed = approvals.some((approval) => approval.id === part.id);
+  const status = part.refused ? "refused" : approvedNow(approvals, part) ? "allowed" : agreed ? "changed" : "needs-yes";
+  return {
+    id: part.id,
+    kind: part.kind,
+    packId: part.packId,
+    root,
+    label: part.label,
+    config: part.config,
+    command: part.command,
+    ...(part.host !== null ? { host: part.host } : {}),
+    files: [...part.support.keys()],
+    hash: part.hash,
+    status,
+    ...(part.refused ? { refused: part.refused } : {}),
+    loadedBy: PACKDECK_WRITES[part.kind],
+  };
+}
+
+function findPart(home: string, id: string): ExecPart {
+  for (const pack of loadPacks(home)) {
+    for (const parts of packParts(packFilesRoot(home, pack.id), pack)) {
+      const found = [...parts.hooks, ...parts.servers].find((part) => part.id === id);
+      if (found) return found;
+    }
+  }
+  throw new PackdeckError(`no hook or tool server ${id}`);
+}
+
+// A changed yes reaches the agents only through the profiles that hold the pack whole and are on.
+function reapply(options: EngineOptions, packId: string): ApplyReport | null {
+  const holds = loadProfiles(options.home).some((profile) => profile.on && profile.members.some((member) => member.packId === packId && member.skillName === undefined));
+  return holds ? apply(options.home, options) : null;
 }
 
 function findSkill(home: string, packId: string, skillName: string, relativePath?: string): SkillRecord {
