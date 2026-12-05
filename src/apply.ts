@@ -105,7 +105,7 @@ export function apply(
     released = settingsTransaction(home, options, (writeOptions) => {
       state.takeovers = discoverTakeovers(options.homes, packs);
       const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
-        ? releasePlugins(home, writeOptions, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch)
+        ? releasePlugins(home, writeOptions, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange)
         : [];
       writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange);
       saveState(home, state);
@@ -131,11 +131,11 @@ export function apply(
             installed: (slug) => {
               const copy = path.join(options.homes.gemini, "plugins", slug);
               const left = antigravityCopy(copy);
-              if (left) state.antigravityCopies = { ...state.antigravityCopies, [path.resolve(copy)]: left };
+              if (left) state.antigravityCopies = { ...state.antigravityCopies, [copyKey(copy)]: left };
             },
           }),
-          ...released.map(({ command, id, enabled }) =>
-            runAgentCommand(options.runner!, command, ["plugin", enabled ? "enable" : "disable", id]),
+          ...released.flatMap(({ command, id, enabled }) =>
+            command === "agy" && !mayChange(id) ? [] : [runAgentCommand(options.runner!, command, ["plugin", enabled ? "enable" : "disable", id])],
           ),
         ]
       : [];
@@ -197,7 +197,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
       const left = holding(copy);
       if (result.code !== 0 || left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: ${result.code !== 0 ? (result.stderr || result.stdout).trim() || `exit ${result.code}` : `it still holds ${left.map((item) => item.file).join(", ")}`}`);
       const now = antigravityCopy(copy);
-      if (result.code === 0 && now) state.antigravityCopies = { ...state.antigravityCopies, [path.resolve(copy)]: now };
+      if (result.code === 0 && now) state.antigravityCopies = { ...state.antigravityCopies, [copyKey(copy)]: now };
     }
   }
   settingsTransaction(home, options, (writeOptions) => {
@@ -205,7 +205,8 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
       if (journal.codexInstalls?.length) restoreCodex(home, writeOptions, state, journal);
       if (!fs.existsSync(journal.path)) continue;
       const kept = sameFile(journal.path, path.join(options.homes.codex, "config.toml")) ? keptCodexTables(options.homes.codex, journal) : [];
-      let next = fs.readFileSync(journal.path, "utf8");
+      const read = fs.readFileSync(journal.path, "utf8");
+      let next = read;
       const undone: string[] = [];
       for (const entry of [...journal.entries].reverse()) {
         if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) continue;
@@ -225,9 +226,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
         // Edits can add a missing final line ending; restore the backup bytes if only trailing endings differ.
         if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
       }
-      writeOptions.beforeWrite?.(journal.path);
-      confirmAntigravity(path.dirname(journal.path), state, undone);
-      commitWrite(journal.path, next, writeOptions);
+      commitWrite(journal.path, next, writeOptions, read, () => confirmAntigravity(path.dirname(journal.path), state, undone));
       if (journal.created && (jsonFileEmpty(next) || (sameFile(journal.path, path.join(options.homes.codex, "config.toml")) && !next.trim()))) {
         fs.rmSync(journal.path, { force: true });
         writeOptions[writes]?.push({ file: journal.path, before: next, after: null });
@@ -653,7 +652,11 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const profiles = written ?? loadProfiles(home);
   const state = loadState(home);
   // Every Codex and Antigravity home a plugin went to, since the library may be opened with other homes later.
-  const known = (now: string, before: string[] = []) => [...new Map([now, ...before].map((item) => [path.resolve(item), item])).values()];
+  const known = (now: string, before: string[] = []) => {
+    const kept = new Map<string, string>();
+    for (const item of [now, ...before]) if (!kept.has(placeKey(item))) kept.set(placeKey(item), item);
+    return [...kept.values()];
+  };
   const codexHomes = known(homes.codex, state.agentHomes?.codex);
   const geminiHomes = known(homes.gemini, state.agentHomes?.gemini);
   const caches = codexHomes.map((codexHome) => ({ codexHome, cache: path.join(codexHome, "plugins", "cache", "packdeck") }));
@@ -728,6 +731,7 @@ function releasePlugins(
   takeovers: StateFile["takeovers"],
   previousSingleSkillSwitch: boolean,
   singleSkillSwitch: boolean,
+  mayChange: (slug: string) => boolean,
 ): { command: string; id: string; enabled: boolean }[] {
   const commands: { command: string; id: string; enabled: boolean }[] = [];
   for (const taken of takeovers) {
@@ -739,6 +743,7 @@ function releasePlugins(
       : taken.agent === "antigravity" ? path.join(options.homes.gemini, "config.json") : null;
     if (!file) continue;
     const id = taken.agent === "antigravity" ? taken.pluginId.split("@")[0] : taken.pluginId;
+    if (taken.agent === "antigravity" && !mayChange(id)) continue;
     const pointer = taken.agent === "claude" ? `json:enabledPlugins/${id}`
       : taken.agent === "codex" ? `toml-key:[plugins."${id}"]/enabled` : `json:plugins/${id}`;
     const book = state.files[file];
@@ -753,7 +758,7 @@ function releasePlugins(
       }
       restored = true;
       return undoEntry(text, entry.pointer, entry.before, entry.wrote);
-    });
+    }, taken.agent === "antigravity" ? () => confirmAntigravity(options.homes.gemini, state, [id]) : undefined);
     if (!restored) continue;
     book.entries = book.entries.filter((item) => item !== entry);
     if (taken.agent === "codex") {
@@ -952,17 +957,11 @@ function editOwned(
     const message = error instanceof Error ? error.message : String(error);
     throw new PackdeckError(`${path.basename(file)} was not written: ${message}`);
   }
-  options.beforeWrite?.(file);
-  const second = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-  if (second !== first) {
-    throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not written`);
-  }
-  confirm?.();
   // Restore removes a file Packdeck created once nothing but Packdeck's entries was in it, so a file that was not
   // there before is marked created rather than backed up.
   if (existed) backupFirst(home, state, file, first, options);
   else markCreated(state, file);
-  commitWrite(file, next, options);
+  commitWrite(file, next, options, existed ? first : null, confirm);
   saveState(home, state);
 }
 
@@ -978,10 +977,16 @@ function backupFirst(home: string, state: StateFile, file: string, original: str
   state.files[file] = journal;
 }
 
-function commitWrite(file: string, text: string, options: ApplyOptions): void {
+// Every settings write goes through here. The file is read once more just before it is written, so an edit made since
+// read was taken, by a person or another program, stops the write rather than being lost; confirm then checks again
+// what the write depends on, after all the work before it.
+function commitWrite(file: string, text: string, options: ApplyOptions, read: string | null, confirm?: () => void): void {
   if (!insideRoot(file, options.allowRoots)) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  options.beforeWrite?.(file);
   const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+  if (before !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not written`);
+  confirm?.();
   if (before !== text) {
     fs.writeFileSync(file, text);
     options[writes]?.push({ file, before, after: text });
@@ -1230,8 +1235,22 @@ function wholeCopyHash(copy: string): string | null {
 }
 
 // Records the Codex and Antigravity homes this switch writes to, so later audits look there too.
+// The folder a path names as the file system spells it, so two spellings of one folder, such as another letter case on
+// a volume that ignores it or a path through a link, are one key; a folder not there yet keeps its resolved spelling.
+function placeKey(target: string): string {
+  try {
+    return fs.realpathSync.native(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+// A copy is keyed by its Antigravity home's place and its own name, so the key is the same however the home is spelled
+// and whether or not the copy is there.
+const copyKey = (copy: string) => path.join(placeKey(path.dirname(copy)), path.basename(copy));
+
 function rememberHomes(state: StateFile, homes: Homes): void {
-  const add = (list: string[] = [], item: string) => (list.some((known) => path.resolve(known) === path.resolve(item)) ? list : [...list, path.resolve(item)]);
+  const add = (list: string[] = [], item: string) => (list.some((known) => placeKey(known) === placeKey(item)) ? list : [...list, path.resolve(item)]);
   state.agentHomes = { codex: add(state.agentHomes?.codex, homes.codex), gemini: add(state.agentHomes?.gemini, homes.gemini) };
 }
 
@@ -1250,11 +1269,13 @@ function sameFile(a: string, b: string): boolean {
 // Antigravity's install replaces its copy whole, so Packdeck installs over a copy only while it is still the very
 // folder Packdeck's own install left; anything else there, including a copy from before Packdeck kept that record, is
 // left as it is and named.
-// Only a generated plugin's copy is guarded: a native plugin a profile takes over is switched as Packdeck always has.
+// Every name a generated plugin can have is guarded, however a change to it is reached: a native plugin a profile takes
+// over is switched as Packdeck always has, unless its name is one a generated plugin could have, since then it is in
+// the same folder. A takeover matched by name never lifts the guard.
 // Ownership is kept for each copy's own folder, so installing a profile in one Antigravity home leaves the record of
 // its copy in another as it was.
 function foreignAntigravityCopy(geminiHome: string, state: StateFile, slug: string): string | null {
-  if (!isPluginSlug(slug) || state.takeovers.some((taken) => taken.agent === "antigravity" && taken.pluginId.split("@")[0] === slug)) return null;
+  if (!isPluginSlug(slug)) return null;
   const copy = path.join(geminiHome, "plugins", slug);
   try {
     fs.lstatSync(copy);
@@ -1262,7 +1283,7 @@ function foreignAntigravityCopy(geminiHome: string, state: StateFile, slug: stri
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     return `Antigravity's copy at ${copy} could not be checked (${errorMessage(error)}), so Packdeck left it as it is; it may still run hooks or tool servers`;
   }
-  if (ownsAntigravityCopy(state.antigravityCopies?.[path.resolve(copy)], copy)) return null;
+  if (ownsAntigravityCopy(state.antigravityCopies?.[copyKey(copy)], copy)) return null;
   return `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
 }
 

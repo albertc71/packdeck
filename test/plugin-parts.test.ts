@@ -1698,9 +1698,8 @@ test("a folder named inside another, or by another letter case, is listed and re
   const source = folderSource(root);
   const asked: string[] = [];
   const payload = readPayload({ ...source, list: (relative) => (asked.push(source.spell!(relative).toLowerCase()), source.list(relative)) });
-  // Once to walk it, and once for each place the manifest names it, to learn that it is a folder.
-  const named = manifest.commands.filter((place) => place.toLowerCase() === "commands/git").length;
-  assert.equal(asked.filter((folder) => folder === "commands/git").length, 1 + named, asked.join(", "));
+  // Once to walk it: a place the manifest names inside a folder already walked is not asked about again.
+  assert.equal(asked.filter((folder) => folder === "commands/git").length, 1, asked.join(", "));
   assert.deepEqual(listed.filter((folder) => folder === path.join("commands", "git")), [path.join("commands", "git")]);
   assert.deepEqual(read.filter((file) => file === path.join("commands", "git", "b.md")), [path.join("commands", "git", "b.md")]);
   assert.deepEqual(payload.declarations.map((item) => item.file), ["hooks/hooks.json"]);
@@ -1720,6 +1719,120 @@ test("a copy's files count once against the reading limit, and a folder past it 
   assert.equal(within.files.size, half);
   for (let index = half; index <= SOURCE_LIMITS.files; index++) fs.writeFileSync(path.join(folder, `${index}.txt`), "x");
   assert.deepEqual(readPayload(folderSource(root)).unreadable, [{ what: "a folder Packdeck cannot read", file: "parts/aaaa/data" }]);
+});
+
+// A manifest naming more places than the reading limit, there or not, costs no more than the limit: a place past it is
+// counted before the file system is asked about it, and named as one Packdeck cannot read.
+test("a copy's manifest naming more places than the reading limit asks the file system no more than the limit", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, ".claude-plugin"));
+  const places = Array.from({ length: SOURCE_LIMITS.files + 100 }, (_item, index) => `commands/c${index}.md`);
+  fs.writeFileSync(path.join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "copy", commands: places }));
+  const asked = new Set<string>();
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (file: string, ...rest: []) => {
+    if (/[\\/]c\d+\.md$/.test(String(file))) asked.add(path.basename(String(file)));
+    return lstat(file, ...rest);
+  });
+  const payload = readPayload(folderSource(root));
+  assert.ok(asked.size <= SOURCE_LIMITS.files, `${asked.size} places asked about`);
+  assert.ok(payload.unreadable.some((item) => item.file === `commands/c${SOURCE_LIMITS.files + 99}.md`), "a place past the limit is named");
+});
+
+// A takeover is found by plugin name, and Packdeck's own setting for a generated plugin carries that plugin's name, so
+// a pack whose plugin has a generated plugin's name must not lift the guard on that generated plugin's copy.
+test("a pack whose plugin has a generated plugin's name leaves an Antigravity copy Packdeck did not install as it is", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const source = path.join(root, "source", "toolkit");
+  fs.cpSync(toolkit, source, { recursive: true });
+  const manifest = path.join(source, ".claude-plugin", "plugin.json");
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), name: "pd-work" }));
+  const installs: string[] = [];
+  const switched: string[] = [];
+  const runner: CommandRunner = {
+    run: (agent, args) => {
+      if (agent === "agy" && args[0] === "plugin" && args[1] !== "install") switched.push(args.join(" "));
+      if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
+        installs.push(args[2]);
+        const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+        fs.rmSync(copy, { recursive: true, force: true });
+        fs.cpSync(args[2], copy, { recursive: true });
+      }
+      return success;
+    },
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+  const pack = engine.add(source);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  assert.deepEqual(installs, [plugin]);
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.rmSync(copy, { recursive: true });
+  fs.cpSync(plugin, copy, { recursive: true });
+  fs.writeFileSync(path.join(copy, "mine.txt"), "put here by hand");
+  const settings = path.join(homes.gemini, "config.json");
+  const enabled = fs.readFileSync(settings, "utf8");
+  const notice = `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  switched.length = 0;
+  for (const step of [() => engine.off("Work"), () => engine.on("Work")]) {
+    const { effects } = step();
+    assert.ok(effects.includes(notice), effects.join("\n"));
+    assert.equal(fs.readFileSync(settings, "utf8"), enabled, "Antigravity's own setting for the copy is unchanged");
+  }
+  assert.deepEqual(installs, [plugin], "Antigravity's copy was not installed over");
+  assert.deepEqual(switched, [], "Antigravity was not told to switch the copy on or off");
+  assert.ok(engine.restore().includes(notice));
+  assert.equal(fs.readFileSync(settings, "utf8"), enabled, "restore leaves Antigravity's own setting for the copy");
+  assert.equal(fs.readFileSync(path.join(copy, "mine.txt"), "utf8"), "put here by hand");
+});
+
+// Restore reads each settings file again just before writing it, so an edit made in between, by a person or another
+// program, is kept: that restore stops without writing the file, and a later one puts back Packdeck's changes around it.
+test("restore keeps an edit made to a settings file while it runs", (t) => {
+  const { homes } = withRunner(t, () => undefined);
+  const settings = path.join(homes.claude, "settings.json");
+  assert.ok(JSON.parse(fs.readFileSync(settings, "utf8")).enabledPlugins["pd-work@packdeck"], "Packdeck switched its plugin on");
+  let armed = true;
+  const hooked = openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: [path.dirname(homes.packdeck)],
+    registerWithCli: false,
+    beforeWrite: (file) => {
+      if (!armed || path.resolve(file) !== path.resolve(settings)) return;
+      armed = false;
+      fs.writeFileSync(settings, JSON.stringify({ ...JSON.parse(fs.readFileSync(settings, "utf8")), theme: "dark" }));
+    },
+  });
+  assert.throws(() => hooked.restore(), /settings\.json changed while Packdeck was reading it; settings\.json was not written/);
+  assert.equal(JSON.parse(fs.readFileSync(settings, "utf8")).theme, "dark");
+  openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: false }).restore();
+  const restored = JSON.parse(fs.readFileSync(settings, "utf8"));
+  assert.equal(restored.theme, "dark");
+  assert.equal(restored.enabledPlugins?.["pd-work@packdeck"], undefined);
+});
+
+// What Packdeck installed is known by the Antigravity home's place, so the same home spelled another way, in another
+// letter case on a volume that ignores it or through a link, finds the copy Packdeck installed and switches it.
+test("an Antigravity home spelled another way finds the copy Packdeck installed", (t) => {
+  const { homes } = withRunner(t, (homes, agent, args) => {
+    if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
+    const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+    fs.rmSync(copy, { recursive: true, force: true });
+    fs.cpSync(args[2], copy, { recursive: true });
+  });
+  const upper = path.join(path.dirname(homes.gemini), path.basename(homes.gemini).toUpperCase());
+  const linked = path.join(path.dirname(homes.packdeck), "gemini-link");
+  const respelled = fs.existsSync(upper) ? upper : (fs.symlinkSync(homes.gemini, linked, "junction"), linked);
+  const other = openEngine({ home: homes.packdeck, homes: { ...homes, gemini: respelled }, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: false });
+  const { effects } = other.off("Work");
+  assert.ok(!effects.some((line) => line.startsWith("Antigravity's copy at ")), effects.join("\n"));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.gemini, "config.json"), "utf8")).plugins["pd-work"], { enabled: false });
 });
 
 // Restore replaces an Antigravity copy only while it is the very folder Packdeck's install left, and counts it cleaned
