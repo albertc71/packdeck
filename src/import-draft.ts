@@ -62,13 +62,23 @@ export interface ImportDraft {
 // The reader takes each file only by its exact spelling and never through a link, so a kept path is the file the scan
 // read. A link in the repository arrives as a plain file holding its target's path; such a file is never kept as a part.
 // Links are matched as the disk spells each path, as validate matches them, so a folder that tells case apart keeps a
-// file whose name differs from a link's only in case. step is the import's cancel and time limit check.
-function retainedParts(files: string, draft: ImportDraft, selection: string[], step?: () => void): { files: string[]; kinds: string[] } {
+// file whose name differs from a link's only in case. A file in the folder of a skill left out is not kept, unless a
+// chosen skill inside that folder holds it, as the skills' own copy leaves it out. step is the import's cancel and
+// time limit check.
+function retainedParts(files: string, draft: ImportDraft, selection: string[], step: () => void = () => {}): { files: string[]; kinds: string[] } {
   const reader = new PackReader(files, step);
+  const within = (child: string, parent: string) => child === parent || child.startsWith(parent + path.sep);
   const links = draft.links.map((link) => onDisk(files, link));
-  const linked = (relative: string) => {
+  const folders = [
+    ...draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => ({ folder: onDisk(files, choice.folder), saved: true })),
+    ...leftOut(draft, selection).map((folder) => ({ folder: onDisk(files, folder), saved: false })),
+  ];
+  const leftBehind = (relative: string) => {
+    step();
     const spelled = onDisk(files, relative);
-    return links.some((link) => spelled === link || spelled.startsWith(link + path.sep));
+    if (links.some((link) => within(spelled, link))) return true;
+    const holder = folders.filter((skill) => within(spelled, skill.folder)).sort((a, b) => b.folder.length - a.folder.length)[0];
+    return holder !== undefined && !holder.saved;
   };
   const chosen = draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => path.join(files, choice.folder));
   const roots =
@@ -88,7 +98,7 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
       .map((folder) => path.relative(root, path.join(folder, "SKILL.md")).split(path.sep).join("/"));
     const parts = readPluginParts(draft.packId, root, files, reader, skillFiles);
     const relative = (file: string) => path.relative(files, path.join(root, file)).split(path.sep).join("/");
-    const keep = new Set(parts.files.map(relative).filter((item) => !linked(item)));
+    const keep = new Set(parts.files.map(relative).filter((item) => !leftBehind(item)));
     kept.push(...keep);
     if (parts.commands.some((part) => keep.has(relative(part.file)))) kinds.add("commands");
     if (parts.agents.some((part) => keep.has(relative(part.file)))) kinds.add("agents");
@@ -99,11 +109,12 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
 }
 
 // Sets what Save keeps of the draft's plugin parts and what it only lists, worked out from its files and current
-// selection, or every skill before one is made, so staging, validating and inspecting a draft all say the same.
-function withRetention(home: string, draft: ImportDraft, step?: () => void): ImportDraft {
-  const kept = retainedParts(path.join(directory(home, draft.id), "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code), step).kinds;
-  draft.pluginParts = { kept, listedOnly: draft.ignored.filter((kind) => !kept.includes(kind)) };
-  return draft;
+// selection, or every skill before one is made, so staging, validating and inspecting a draft all say the same. The
+// files it returns are the ones the checks and Save then use, so one walk serves each step.
+function withRetention(home: string, draft: ImportDraft, step?: () => void): string[] {
+  const retained = retainedParts(path.join(directory(home, draft.id), "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code), step);
+  draft.pluginParts = { kept: retained.kinds, listedOnly: draft.ignored.filter((kind) => !retained.kinds.includes(kind)) };
+  return retained.files;
 }
 
 // The part kinds Save can keep; language servers are listed only.
@@ -124,13 +135,15 @@ export function partFilesOf(home: string, draft: ImportDraft): Set<string> {
   return new Set(scanDraft(home, draft).scan.partFiles);
 }
 
-export function runChecks(home: string, draft: ImportDraft, step?: () => void): CheckReport {
+// retained is what Save keeps of an import's plugin parts, from withRetention for the same selection; a build keeps
+// every file.
+export function runChecks(home: string, draft: ImportDraft, retained: string[] = [], step?: () => void): CheckReport {
   const { files, manifests, scan } = scanDraft(home, draft, step);
   const library = loadPacks(home).flatMap((pack) => pack.skills.map((skill) => ({ name: skill.name, packId: pack.id })));
   // Confirm always copies the license, and copies the manifests when the source has no skills.
   const kept = draft.keepsAll
     ? new Set(listTree(files))
-    : new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? manifests : []), ...retainedParts(files, draft, draft.selection ?? draft.choices.map((choice) => choice.code)).files]);
+    : new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? manifests : []), ...retained]);
   return buildReport({
     scan,
     extra: clashFindings(draft.choices, library),
@@ -849,8 +862,8 @@ export async function stageImport(home: string, source: string, started?: (id: s
     });
     const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile: path.join(dir, "cancel") }, received: 0, git, cleanups };
     const draft = await resolveStage(context, parsed, options.entry);
-    withRetention(home, draft, () => inTime(context.totals));
-    draft.checks = runChecks(home, draft, () => inTime(context.totals));
+    const retained = withRetention(home, draft, () => inTime(context.totals));
+    draft.checks = runChecks(home, draft, retained, () => inTime(context.totals));
     cancelled();
     // Hashing and skill discovery run without yielding, so the timer may not have fired yet.
     if (Date.now() - begun > FETCH_TIMEOUT_MS) abort(new PackdeckError("import took too long"));
@@ -889,8 +902,7 @@ export function stageFolder(home: string, source: string, started?: (id: string)
     if (treeHash(original) !== before) throw new PackdeckError("source changed; stage again");
     const draft = describeTree(home, id, original, false, before, packId, packId, null, null, null, "");
     if (draft.hash !== before) throw new PackdeckError("source changed; stage again");
-    withRetention(home, draft);
-    draft.checks = runChecks(home, draft);
+    draft.checks = runChecks(home, draft, withRetention(home, draft));
     save(home, draft);
     fs.rmSync(path.join(dir, "running"));
     return draft;
@@ -910,7 +922,8 @@ export function inspectImport(home: string, id: string) {
     return { kind: "import" as const, id, state: fs.existsSync(path.join(dir, "cancel")) ? "cancelling" : "running" };
   }
   const draft = read(home, id);
-  return withRetention(home, draft);
+  withRetention(home, draft);
+  return draft;
 }
 
 // A staged path as the disk spells it, or as given when nothing is there to spell it.
@@ -928,6 +941,12 @@ function leftOut(draft: ImportDraft, selection: string[]): string[] {
 }
 
 export function validateImport(home: string, id: string, value: unknown) {
+  return validated(home, id, value).draft;
+}
+
+// Validates the draft and returns with it the plugin part files Save keeps for that selection, so confirm saves the
+// files the checks looked at.
+function validated(home: string, id: string, value: unknown): { draft: ImportDraft; retained: string[] } {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
     if (runningAlive(dir)) throw new PackdeckError("import is still running");
@@ -961,10 +980,10 @@ export function validateImport(home: string, id: string, value: unknown) {
   if (new Set(names).size !== names.length) throw new PackdeckError("selected skills have conflicting names");
   if (loadPacks(home).some((pack) => pack.id === draft.packId)) throw new PackdeckError("pack already exists");
   draft.selection = selection;
-  withRetention(home, draft);
-  draft.checks = runChecks(home, draft);
+  const retained = withRetention(home, draft);
+  draft.checks = runChecks(home, draft, retained);
   save(home, draft);
-  return draft;
+  return { draft, retained };
 }
 
 export function checkImport(home: string, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: unknown) {
@@ -977,7 +996,7 @@ export function checkImport(home: string, id: string, review?: { kind: "security
   const draft = read(home, id);
   if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
   if (treeHash(path.join(dir, "files")) !== draft.hash) throw new PackdeckError("preview changed; stage again");
-  let checks = runChecks(home, draft);
+  let checks = runChecks(home, draft, withRetention(home, draft));
   if (review) checks = attachReview(checks, review.kind, review.reply);
   draft.checks = checks;
   save(home, { ...draft, ...withSend(draft, send) });
@@ -1033,7 +1052,7 @@ export function skillFileOf(choices: { code: string; folder: string }[], relativ
 export function confirmImport(home: string, id: string) {
   const draft = read(home, id);
   if (!draft.selection) throw new PackdeckError("validate the draft first");
-  const valid = validateImport(home, id, { selection: draft.selection });
+  const { draft: valid, retained: keptParts } = validated(home, id, { selection: draft.selection });
   if (valid.checks!.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(valid.checks!)}`);
   const dir = directory(home, id);
   const sourceFiles = path.join(dir, "files");
@@ -1045,9 +1064,8 @@ export function confirmImport(home: string, id: string) {
   const selectedRoot = path.resolve(sourceFiles, valid.subpath);
   const folders = selected.map((choice) => path.relative(selectedRoot, path.resolve(sourceFiles, choice.folder)));
   const described = describePack(sourceFiles, valid.packId, valid.source, valid.publicSource ? valid.packId.split("/")[0] : valid.packId, valid.commit, valid.branch, valid.defaultBranch, folders, valid.subpath || null);
-  const retained = retainedParts(sourceFiles, valid, valid.selection!);
   // A plugin without skills joins profiles whole when it brings parts; a bare manifest stays in the library.
-  const pack = { ...described, ...(valid.version && valid.version !== valid.commit ? { version: valid.version } : {}), ...(valid.provenance ? { provenance: valid.provenance } : {}), skills: selected.map((choice) => ({ packId: valid.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: valid.choices.length === 0 && retained.kinds.length === 0 };
+  const pack = { ...described, ...(valid.version && valid.version !== valid.commit ? { version: valid.version } : {}), ...(valid.provenance ? { provenance: valid.provenance } : {}), skills: selected.map((choice) => ({ packId: valid.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: valid.choices.length === 0 && (valid.pluginParts?.kept.length ?? 0) === 0 };
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
   try {
     const output = path.join(temporary, "files");
@@ -1062,7 +1080,7 @@ export function confirmImport(home: string, id: string) {
       fs.cpSync(from, to, { recursive: true, filter: (entry) => entry === from || (path.basename(entry).toLowerCase() !== ".git" && !unselected.has(path.resolve(entry))) });
     }
     if (valid.license) fs.copyFileSync(path.join(sourceFiles, valid.license), path.join(output, valid.license));
-    for (const relative of retained.files) {
+    for (const relative of keptParts) {
       const to = path.join(output, relative);
       fs.mkdirSync(path.dirname(to), { recursive: true });
       fs.copyFileSync(path.join(sourceFiles, relative), to);
