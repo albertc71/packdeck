@@ -157,18 +157,22 @@ export function stopReason(signal: AbortSignal): PackdeckError {
   return signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError("download took too long");
 }
 
+// The smallest TLS record that counts as a request from Git: an HTTP request's line and headers
+// alone take more, and the records TLS itself may send while an answer arrives, such as a key
+// update or a closing alert, far less.
+const REQUEST_RECORD_BYTES = 160;
+
 export interface Tunnel {
   url: string;
   // The bytes the source has sent through every tunnel so far.
   readonly received: number;
-  // Whether something the source sent is waiting for release.
-  readonly holding: boolean;
   // Holds what the source sends once `bytes` more have arrived, until release, so Git can finish
-  // nothing past that point before the caller has read what it needs from Git first. From then on
-  // the tunnel closes once the source has sent maxBytes in all.
+  // nothing past that point before the caller has read what it needs from Git first. The answer to
+  // Git's first request from then on, its list of refs, passes whatever its size, and each later
+  // request allows `bytes` more. From then on the tunnel closes once the source has sent maxBytes
+  // in all.
   holdAfter(bytes: number, maxBytes: number): void;
-  // Passes on what is held; with `more`, holds again once that many more bytes have arrived.
-  release(more?: number): void;
+  release(): void;
   close(): void;
 }
 
@@ -181,6 +185,8 @@ export interface Tunnel {
 export function openTunnel(authority: string, address: ResolvedAddress, port: number, maxBytes: number, overLimit: () => void, connect = (to: ResolvedAddress, toPort: number) => net.connect({ host: to.address, port: toPort, family: to.family })): Promise<Tunnel> {
   let received = 0;
   let holdAt: number | null = null;
+  let holdBytes: number | null = null;
+  let requests = 0;
   const held: (() => void)[] = [];
   const password = randomBytes(32).toString("hex");
   const expected = Buffer.from(`packdeck:${password}`);
@@ -232,9 +238,37 @@ export function openTunnel(authority: string, address: ResolvedAddress, port: nu
         else client.end();
       });
       client.on("close", () => upstream.destroy());
+      // Git's TLS keeps each record's type and length in the clear. Git sends a request, an
+      // application data record of at least REQUEST_RECORD_BYTES, only once it has read the whole
+      // answer to its last one; while an answer arrives over HTTP/1.1 it sends nothing that large,
+      // and the source cannot make it. A pack comes only in answer to a request with a body, never
+      // the first, which asks for the list of refs.
+      let header = Buffer.alloc(0);
+      let skip = 0;
+      const watch = (chunk: Buffer) => {
+        for (let at = 0; at < chunk.length;) {
+          if (skip > 0) {
+            const take = Math.min(skip, chunk.length - at);
+            skip -= take;
+            at += take;
+            continue;
+          }
+          const take = Math.min(5 - header.length, chunk.length - at);
+          header = Buffer.concat([header, chunk.subarray(at, at + take)]);
+          at += take;
+          if (header.length < 5) break;
+          skip = header.readUInt16BE(3);
+          if (header[0] === 23 && skip >= REQUEST_RECORD_BYTES && holdBytes !== null) holdAt = ++requests === 1 ? null : received + holdBytes;
+          header = Buffer.alloc(0);
+        }
+      };
       upstream.once("connect", () => {
         client.write("HTTP/1.1 200 Connection established\r\n\r\n");
-        if (end + 4 < head.length) upstream.write(head.subarray(end + 4));
+        if (end + 4 < head.length) {
+          watch(head.subarray(end + 4));
+          upstream.write(head.subarray(end + 4));
+        }
+        client.on("data", watch);
         client.pipe(upstream);
         client.resume();
       });
@@ -267,13 +301,15 @@ export function openTunnel(authority: string, address: ResolvedAddress, port: nu
       resolve({
         url: `http://packdeck:${password}@127.0.0.1:${local}`,
         get received() { return received; },
-        get holding() { return held.length > 0; },
         holdAfter(bytes, limit) {
+          holdBytes = bytes;
+          requests = 0;
           holdAt = received + bytes;
           maxBytes = limit;
         },
-        release(more = Infinity) {
-          holdAt = more === Infinity ? null : received + more;
+        release() {
+          holdBytes = null;
+          holdAt = null;
           for (const send of held.splice(0)) send();
         },
         close() { server.close(); closeAll(); },
