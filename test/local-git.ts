@@ -83,7 +83,7 @@ export function githubCertificate() {
 // http-backend. Git's file transport starts upload-pack through sh.exe on Windows, which fails
 // now and then before it runs; http-backend starts upload-pack as Git itself, with no shell, on
 // every platform.
-export type FixtureServer = { sent: number; oldProtocol?: boolean; atStart?: (draft: string) => void; hold?: () => boolean; held?: number; openAtTeardown?: number; dials?: { address: ResolvedAddress; port: number; servername: string | undefined }[] };
+export type FixtureServer = { sent: number; oldProtocol?: boolean; atStart?: (draft: string) => void; hold?: () => boolean; held?: number; heldExpired?: number; beforeTeardown?: () => Promise<void>; openAtTeardown?: number; dials?: { address: ResolvedAddress; port: number; servername: string | undefined }[] };
 
 function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: number; errors: string[]; close: () => Promise<void> }> {
   const errors: string[] = [];
@@ -101,7 +101,16 @@ function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: num
     if (seen.hold?.()) {
       seen.held = (seen.held ?? 0) + 1;
       heldOpen.add(response);
-      response.on("close", () => heldOpen.delete(response));
+      // A client that never stops would otherwise wait on this request for ever; the fixture ends
+      // it after twenty seconds and counts that, so such a client fails an assertion instead.
+      const bound = setTimeout(() => {
+        seen.heldExpired = (seen.heldExpired ?? 0) + 1;
+        response.destroy();
+      }, 20000);
+      response.on("close", () => {
+        clearTimeout(bound);
+        heldOpen.delete(response);
+      });
       request.resume();
       return;
     }
@@ -190,6 +199,7 @@ function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: num
       port,
       errors,
       close: async () => {
+        await seen.beforeTeardown?.();
         // A held request is left to its client for up to ten seconds, so a client that stops
         // without closing its connection is seen here rather than hidden by the teardown.
         const deadline = Date.now() + 10000;
@@ -223,8 +233,10 @@ export function gitTrace(dir: string): { commands: string[]; started: string[] }
 // configuration. `seen.sent` counts the bytes the fixture's server has sent, and
 // `seen.oldProtocol` makes it answer as a host that speaks only version 0 of Git's protocol.
 // `seen.atStart` is given the draft's folder before Git runs. Each request for which `seen.hold`
-// answers true is never answered: `seen.held` counts them, and `seen.openAtTeardown` how many
-// were still open when the fixture's server was stopped. `seen.dials` gets what Packdeck's
+// answers true is left unanswered for twenty seconds and then ended: `seen.held` counts them,
+// `seen.heldExpired` how many reached those twenty seconds, and `seen.openAtTeardown` how many
+// were still open when the fixture's server was stopped. `seen.beforeTeardown` runs once the
+// stage has settled, before the fixture's server is stopped. `seen.dials` gets what Packdeck's
 // forwarder asked to connect to, which the fixture's server stands in for. A
 // failure other than Packdeck's own refusal reports what the fixture saw, so a fixture fault is
 // told apart from a product one.
