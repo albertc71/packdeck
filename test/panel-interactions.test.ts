@@ -315,6 +315,19 @@ test('clearing a search while Refresh waits keeps the pack shown', async t => {
   assert.equal(doc.querySelector('.detail h2')?.textContent, 'matt');
 });
 
+// In SCR-290's panel each Library filter and each Reader mode button was a plain button, so Tab reached every one.
+test('every Library filter and Reader mode button is its own Tab stop', async t => {
+  const { doc, button, nav, row, tick } = await setup(t);
+  const stops = (names: string[]) => names.map(name => button(name)).filter(node => node.tabIndex < 0 || node.disabled).map(node => node.textContent);
+  nav('library'); row('matt').click(); await tick();
+  assert.deepEqual(stops(['All', 'GitHub', 'Installed', 'Overrides']), [], 'filters taken out of the Tab order');
+  button('tdd').click(); await tick();
+  assert.deepEqual(stops(['Rendered', 'Raw']), [], 'mode buttons taken out of the Tab order');
+  button('Raw').click(); await tick();
+  assert.equal(button('Raw').getAttribute('aria-pressed'), 'true');
+  assert.ok(doc.querySelector('.doc-scroll pre.raw'), 'Raw shows the raw text');
+});
+
 // SCR-290's page had a sidebar, a top bar and the screen as separate landmarks for screen readers.
 test('the sidebar, top bar and screen are separate landmarks', async t => {
   const { doc } = await setup(t);
