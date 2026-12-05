@@ -213,6 +213,9 @@ function settingsExcerpts(text: string): { format: string; body: string }[] {
     }
     return rest.slice(Math.min(pad, /^ */.exec(rest)![0].length));
   };
+  // The content columns of the list items a line outside a fence sits in, innermost last. A fence on an item's
+  // continuation line belongs to that item, so it ends where the item does, as one opened on the item's line does.
+  const items: number[] = [];
   for (const line of text.split(/\r?\n/)) {
     if (open) {
       const rest = inside(line, open.marks, open.pad);
@@ -220,6 +223,12 @@ function settingsExcerpts(text: string): { format: string; body: string }[] {
       found.push({ format: open.format, body: open.lines.join("\n") });
       open = null;
       if (rest !== null) continue;
+    }
+    if (line.trim() !== "") {
+      const indent = /^[ \t]*/.exec(line)![0].length;
+      while (items.length > 0 && items.at(-1)! > indent) items.pop();
+      const item = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+/.exec(line);
+      if (item) items.push(item[0].length);
     }
     const fence = /^([ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*)*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(line);
     if (!fence) continue;
@@ -234,7 +243,12 @@ function settingsExcerpts(text: string): { format: string; body: string }[] {
       else break;
       container = container.slice((quote ?? item)![0].length);
     }
-    open = { close: new RegExp(String.raw`^[ \t]*${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks, pad: container.length, format, lines: [] };
+    let pad = container.length;
+    if (marks.length === 0 && items.length > 0) {
+      marks.push({ quote: false, width: items.at(-1)! });
+      pad -= items.at(-1)!;
+    }
+    open = { close: new RegExp(String.raw`^[ \t]*${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks, pad, format, lines: [] };
   }
   if (open) found.push({ format: open.format, body: open.lines.join("\n") });
   return found.filter((excerpt) => excerpt.format !== "" && LITERAL_FORMATS.test(`.${excerpt.format}`));
@@ -390,8 +404,8 @@ const LOCAL_PATHS = [
   new RegExp(String.raw`(?<![\w:/\\~])(?:\\{2,}|//)(?:(?=\S)${INNER}(?=[\\/])|${FIRST})(?:${SEP}${INNER}(?=[\\/]))*(?:${SEP}${LAST})?`, "g"),
   // A first folder may hold spaces, as in /My Files/plan.md. Prose with a slash command and a later slash, as in
   // /review then A/B, reads the same way and is cleaned or held back as a path: a private path is never let through.
-  // A slash after < starts a closing tag, as in </b>, not a path.
-  new RegExp(String.raw`(?<![\w.~$/\\<-])/(?!${SYSTEM})(?=\S)${POSIX_FIRST}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
+  // A closing tag, as in </b>, is not a path; a path in angle brackets, as in a Markdown link to </home/ann/x.md>, is.
+  new RegExp(String.raw`(?<![\w.~$/\\-])(?:(?<!<)|(?!/[A-Za-z][A-Za-z0-9-]*[ \t]*>))/(?!${SYSTEM})(?=\S)${POSIX_FIRST}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\-])${HOME}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\:-])\\(?!\\)[A-Za-z0-9_$][A-Za-z0-9_$.-]+(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\-])/root(?![\w-])`, "g"),

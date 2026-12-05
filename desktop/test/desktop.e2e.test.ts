@@ -491,6 +491,8 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       // Markdown padding is optional, and a Unix path's first folder may hold a colon too.
       { path: "release-notes/reference/padded.md", text: "> ```properties\n>db.password   padded-hunter2\n> ```\n" },
       { path: "release-notes/reference/first-colon.md", text: "Open /team:alpha/notes for later.\n" },
+      // A fence on a list item's continuation line ends with the item.
+      { path: "release-notes/reference/continued.md", text: "- Notes:\n  ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   continued-hunter2\n```\n" },
     ],
   });
   // A link into a nested skill's folder is reported naming that skill by kind, never by its folder.
@@ -573,6 +575,10 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     const afterQuoteBuild = await refuse(request("packdeck.draft.build", { text: "> ```md\n> Notes.\n\n```properties\ndb.password   pasted-hunter2\n```", agents: ["claude"], kind: "skill" }));
     const colonBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes in /home/morgan/notes:Secret", agents: ["claude"], kind: "skill" }));
     const paddedBuild = await refuse(request("packdeck.draft.build", { text: "> ```properties\n>db.password   pasted-hunter2\n> ```", agents: ["claude"], kind: "skill" }));
+    const continuedBuild = await refuse(request("packdeck.draft.build", { text: "- Notes:\n  ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   pasted-hunter2\n```", agents: ["claude"], kind: "skill" }));
+    // A path in angle brackets, as a Markdown link writes one with spaces, is cleaned from build words.
+    const angledDraft = await request("packdeck.draft.build", { text: "Keep notes like [notes](</srv/acme/angle ledger.md>).", agents: ["claude"], kind: "skill" });
+    const angledBuild = (await request("packdeck.draft.request", { id: angledDraft.id })).prompt.text as string;
     const firstColonBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes in /team:alpha/notes for later", agents: ["claude"], kind: "skill" }));
     const echoDraft = await request("packdeck.draft.build", { text: "Keep notes", agents: ["claude"], kind: "skill" });
     await request("packdeck.draft.validate", { id: echoDraft.id, reply: echo });
@@ -603,6 +609,8 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       colonBuild,
       paddedBuild,
       firstColonBuild,
+      continuedBuild,
+      angledBuild,
       echoId: echoDraft.id,
       echoShown: echoShown.find((file) => file.path === "echo-notes/reference/drafts.md")?.text,
       kitText: kitReview.prompt.text,
@@ -637,9 +645,9 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.deepEqual(entries(draftFolder), before, "after the marked reply");
   assert.match(result.build, /installs skills into these agents: Claude Code, Codex\./);
   assert.deepEqual(result.review.map((file: { path: string }) => file.path), ["release-notes/SKILL.md", "release-notes/reference/paths.md"]);
-  assert.deepEqual(result.reviewOmitted.sort(), ["release-notes/reference/after-quote.md", "release-notes/reference/block.yaml", "release-notes/reference/colon.md", "release-notes/reference/comma.md", "release-notes/reference/db.properties", "release-notes/reference/dotted.md", "release-notes/reference/excerpt.md", "release-notes/reference/fenced.md", "release-notes/reference/first-colon.md", "release-notes/reference/item.md", "release-notes/reference/link.md", "release-notes/reference/nested.json", "release-notes/reference/padded.md", "release-notes/reference/publish.md", "release-notes/reference/qualified.json", "release-notes/reference/quoted.md", "release-notes/reference/semicolons.md", "release-notes/reference/settings.yaml"]);
+  assert.deepEqual(result.reviewOmitted.sort(), ["release-notes/reference/after-quote.md", "release-notes/reference/block.yaml", "release-notes/reference/colon.md", "release-notes/reference/comma.md", "release-notes/reference/continued.md", "release-notes/reference/db.properties", "release-notes/reference/dotted.md", "release-notes/reference/excerpt.md", "release-notes/reference/fenced.md", "release-notes/reference/first-colon.md", "release-notes/reference/item.md", "release-notes/reference/link.md", "release-notes/reference/nested.json", "release-notes/reference/padded.md", "release-notes/reference/publish.md", "release-notes/reference/qualified.json", "release-notes/reference/quoted.md", "release-notes/reference/semicolons.md", "release-notes/reference/settings.yaml"]);
   assert.match(result.reviewText, /Drafts are kept in <local path>\.\\nNotes: <local path>\. Then <local path>\.\\nShort: <local path>\./);
-  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan|session\.token|hunter-two-9|nested-hunter2|spaced-hunter2|qualified-hunter2|excerpt-hunter2|fenced-hunter2|quoted-hunter2|item-hunter2|after-quote-hunter2|padded-hunter2|team:alpha|\.plans|Secret|Plans for later|Archive|budget/);
+  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan|session\.token|hunter-two-9|nested-hunter2|spaced-hunter2|qualified-hunter2|excerpt-hunter2|fenced-hunter2|quoted-hunter2|item-hunter2|after-quote-hunter2|padded-hunter2|team:alpha|continued-hunter2|\.plans|Secret|Plans for later|Archive|budget/);
   assert.deepEqual(result.fixShared, ["skills/release-notes/SKILL.md"]);
   assert.match(result.fixText, /"rule": "hidden-character"/);
   assert.doesNotMatch(result.fixText, /Tag the release|plugin\.json|private-notes|Private/);
@@ -666,8 +674,11 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.match(result.afterQuoteBuild, /the request looks like it holds a credential/);
   assert.equal(result.colonBuild.includes(`the request ${ambiguous}`), true, result.colonBuild);
   assert.match(result.paddedBuild, /the request looks like it holds a credential/);
+  assert.match(result.continuedBuild, /the request looks like it holds a credential/);
+  assert.match(result.angledBuild, /Keep notes like \[notes\]\(<<local path>>\)\./);
+  assert.doesNotMatch(result.angledBuild, /acme|angle ledger/);
   assert.equal(result.firstColonBuild.includes(`the request ${ambiguous}`), true, result.firstColonBuild);
-  for (const text of [result.commaBuild, result.dottedBuild, result.pastedBuild, result.fencedBuild, result.nestedBuild, result.punctuatedBuild, result.afterQuoteBuild, result.colonBuild, result.paddedBuild, result.firstColonBuild]) assert.doesNotMatch(text, /morgan|Secret|Plans|plans|hunter2|team:alpha/);
+  for (const text of [result.commaBuild, result.dottedBuild, result.pastedBuild, result.fencedBuild, result.nestedBuild, result.punctuatedBuild, result.afterQuoteBuild, result.colonBuild, result.paddedBuild, result.firstColonBuild, result.continuedBuild]) assert.doesNotMatch(text, /morgan|Secret|Plans|plans|hunter2|team:alpha/);
   assert.equal(result.echoShown, "\uFEFFDrafts: <local path>.\nDrafts: <local path>.\n");
   const echoRecord = JSON.parse(fs.readFileSync(path.join(env.PACKDECK_HOME!, "drafts", result.echoId, "draft.json"), "utf8"));
   assert.deepEqual(fs.readFileSync(path.join(env.PACKDECK_HOME!, "drafts", result.echoId, echoRecord.preview.filesFolder, "echo-notes", "reference", "drafts.md")), Buffer.from(echoReference, "utf8"));
@@ -716,6 +727,9 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       (error: { message?: string }) => ({ refused: String(error?.message ?? error) }));
   }, [id, reply]);
   const retiredLocks = () => fs.readdirSync(env.PACKDECK_HOME!).filter((entry) => entry.startsWith(".retired-lock-"));
+  const staleDraft = path.join(env.PACKDECK_HOME!, "drafts", result.echoId);
+  const savedDescription = () => JSON.parse(fs.readFileSync(path.join(staleDraft, "draft.json"), "utf8")).preview.description as string;
+  const beforeStale = entries(staleDraft);
   if (process.platform === "win32") {
     // A program holds a file in the lock open without letting it be deleted, so Windows cannot move the lock: the
     // write cannot start and is refused. The file's path reaches the program as data, never as part of its script,
@@ -740,32 +754,50 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     assert.deepEqual(heldResult, { refused: "this computer cannot validate the reply (EPERM)" });
     assert.ok(fs.existsSync(path.join(stale, "kept", "notes.txt")));
     assert.deepEqual(retiredLocks(), []);
+    assert.deepEqual(entries(staleDraft), beforeStale);
   }
   // A folder in the lock cannot have its file removed: on Windows an access rule denies deleting it, elsewhere its
   // owner may not change the folder. The lock is moved but cannot be removed, so the reply is saved with a warning
   // beside it.
-  const keep = (locked: boolean) => {
+  // Each rule is undone once made, even when a later one fails; the lock folder may by then have moved to a retired
+  // name, so it is found again by its kept folder.
+  const made = { folder: false, file: false };
+  const unkeep = () => {
     for (const entry of fs.readdirSync(env.PACKDECK_HOME!)) {
       const kept = path.join(env.PACKDECK_HOME!, entry, "kept");
       if ((entry !== ".write-lock" && !entry.startsWith(".retired-lock-")) || !fs.existsSync(kept)) continue;
-      if (process.platform !== "win32") fs.chmodSync(kept, locked ? 0o555 : 0o755);
-      else {
-        // Everyone (S-1-1-0) may not delete the file or anything in its folder; removing the rule restores both.
-        execFileSync("icacls", [kept, locked ? "/deny" : "/remove:d", locked ? "*S-1-1-0:(DC)" : "*S-1-1-0"], { stdio: "ignore" });
-        execFileSync("icacls", [path.join(kept, "notes.txt"), locked ? "/deny" : "/remove:d", locked ? "*S-1-1-0:(D)" : "*S-1-1-0"], { stdio: "ignore" });
+      if (process.platform !== "win32") {
+        if (made.folder) fs.chmodSync(kept, 0o755);
+        continue;
       }
+      // Removing the deny rules this fixture added for Everyone (S-1-1-0) restores deleting.
+      if (made.file) execFileSync("icacls", [path.join(kept, "notes.txt"), "/remove:d", "*S-1-1-0"], { stdio: "ignore" });
+      if (made.folder) execFileSync("icacls", [kept, "/remove:d", "*S-1-1-0"], { stdio: "ignore" });
     }
   };
-  keep(true);
   let staleResult: Awaited<ReturnType<typeof attempt>>;
   try {
+    const kept = path.join(stale, "kept");
+    if (process.platform !== "win32") {
+      fs.chmodSync(kept, 0o555);
+      made.folder = true;
+    } else {
+      // Everyone may not delete anything in the folder, nor the file itself.
+      execFileSync("icacls", [kept, "/deny", "*S-1-1-0:(DC)"], { stdio: "ignore" });
+      made.folder = true;
+      execFileSync("icacls", [path.join(kept, "notes.txt"), "/deny", "*S-1-1-0:(D)"], { stdio: "ignore" });
+      made.file = true;
+    }
     staleResult = await attempt(result.echoId, tidy);
   } finally {
-    keep(false);
+    unkeep();
   }
   assert.deepEqual(staleResult, { description: "Keeps notes tidy.", cleanupWarning: "Packdeck could not finish releasing its write lock; the next Packdeck write tries again" });
   assert.ok(!fs.existsSync(stale));
   assert.equal(retiredLocks().length, 1);
+  // The reply with the warning is the saved one: the draft names it before the next validate replaces it.
+  assert.equal(savedDescription(), "Keeps notes tidy.");
+  assert.notDeepEqual(entries(staleDraft), beforeStale);
   assert.deepEqual(await validate(result.echoId, echo), { description: "Keeps notes.", cleanupWarning: undefined });
   assert.ok(!fs.existsSync(stale));
   assert.deepEqual(retiredLocks(), []);
