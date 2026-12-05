@@ -23,8 +23,10 @@ export const githubAddress: ResolvedAddress = { address: "140.82.112.3", family:
 // settings there cannot shape the fixture before Packdeck's own Git is tested.
 export const fixtureGitEnv: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: os.tmpdir(), USERPROFILE: os.tmpdir(), GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
 
+// Automatic gc and maintenance are off: past several thousand loose objects, a commit would leave a background Git
+// packing the fixture's repository while the test removes it.
 export function runGit(repo: string, args: string[], input?: string): string {
-  const result = spawnSync("git", ["-C", repo, "-c", "core.hooksPath=" + path.join(repo, "..", "no-hooks"), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", ...args], { encoding: "utf8", input, env: fixtureGitEnv });
+  const result = spawnSync("git", ["-C", repo, "-c", "core.hooksPath=" + path.join(repo, "..", "no-hooks"), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "-c", "gc.auto=0", "-c", "maintenance.auto=false", ...args], { encoding: "utf8", input, env: fixtureGitEnv });
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
 }
