@@ -39,8 +39,10 @@ function signInSessions(engine: Engine) {
         sessions.set(session, { controller, done, paste: (address) => paste(address) });
       });
     },
-    cancelAll() {
+    // Settles once every stopped sign-in has finished its own cleanup, such as closing its return address.
+    stopAll(): Promise<unknown> {
       for (const session of sessions.values()) session.controller.abort();
+      return Promise.allSettled([...sessions.values()].map((session) => session.done));
     },
     paste(id: string, address: string) {
       find(id).paste(address);
@@ -58,7 +60,7 @@ function signInSessions(engine: Engine) {
 
 export function createPanelRequests(engine = engineFromEnv()) {
   const signIns = signInSessions(engine);
-  const sends = new Set<AbortController>();
+  const sends = new Map<AbortController, Promise<unknown>>();
   return {
     "packdeck.snapshot": () => ({ packs: engine.list().packs, ...engine.status() }),
     "packdeck.add": ({ source, folders }: { source: string; folders: string[] }) => engine.add(source, folders),
@@ -83,18 +85,20 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.account.connect.cancel": ({ session }: { session: string }) => signIns.cancel(session),
     "packdeck.send": async ({ id, agent, request, text, model }: { id: string; agent: string; request: string; text: string; model?: string }) => {
       const controller = new AbortController();
-      sends.add(controller);
+      const running = engine.send(id, { agent, sha256: request, text, model, signal: controller.signal });
+      sends.set(controller, running.catch(() => undefined));
       try {
-        return await engine.send(id, { agent, sha256: request, text, model, signal: controller.signal });
+        return await running;
       } finally {
         sends.delete(controller);
       }
     },
-    // Asked when the app quits: a Send or sign-in stops at once and applies nothing, so only settings
-    // changes, which must not be cut off, keep the quit waiting.
-    "packdeck.stop-ai": () => {
-      for (const controller of sends) controller.abort();
-      signIns.cancelAll();
+    // Asked when the app quits: a Send or sign-in stops at once and applies nothing. The answer comes only
+    // after each has finished stopping, so the quit never ends one halfway through writing an account or
+    // draft; settings changes, which must not be cut off, keep the quit waiting on their own.
+    "packdeck.stop-ai": async () => {
+      for (const controller of sends.keys()) controller.abort();
+      await Promise.allSettled([...sends.values(), signIns.stopAll()]);
       return { stopped: true };
     },
   };

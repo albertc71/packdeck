@@ -20,6 +20,8 @@ interface MixDraft {
   selection: string[] | null;
   prompts: Record<string, number>;
   checks: CheckReport | null;
+  // One record per applied Send, as the engine builds it.
+  sends?: unknown[];
 }
 
 type Roots = Homes["skillRoots"];
@@ -203,7 +205,9 @@ export function inspectMix(home: string, id: string) {
   return read(home, id);
 }
 
-export function validateMix(home: string, roots: Roots, id: string, value: unknown) {
+// A Send's record, when given, is saved in the same write as the selection it applied, so a reply is never
+// applied without its record.
+export function validateMix(home: string, roots: Roots, id: string, value: unknown, send?: unknown) {
   const draft = read(home, id);
   assertCurrent(home, roots, draft);
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new PackdeckError("invalid draft");
@@ -226,6 +230,7 @@ export function validateMix(home: string, roots: Roots, id: string, value: unkno
   if (new Set(links).size !== links.length) throw new PackdeckError("selected skills have conflicting names");
   draft.selection = normalized.map((choice) => choice.code);
   draft.checks = runChecks(home, roots, draft);
+  if (send !== undefined) draft.sends = [...(Array.isArray(draft.sends) ? draft.sends : []), send];
   save(home, draft);
   return draft;
 }

@@ -3,7 +3,7 @@
 // The Codex call follows Pi 1.5.0's api/openai-codex-responses.js (MIT) for its address, headers and body.
 import { PackdeckError } from "./store.ts";
 import { isRoute, type AccountStore, type RouteId } from "./accounts.ts";
-import { freshAccount, PROVIDER_ENDPOINTS, readLimited, stopReason, type Endpoints } from "./sign-in.ts";
+import { errorCode, freshAccount, PROVIDER_ENDPOINTS, readLimited, stopReason, type Endpoints } from "./sign-in.ts";
 
 export type AgentId = "codex" | "grok" | "claude" | "antigravity";
 export const AGENTS: AgentId[] = ["codex", "grok", "claude", "antigravity"];
@@ -31,6 +31,9 @@ export interface SendSpec {
   maxOutputBytes?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  // Called once the sign-in is fresh, just before the request goes out; throwing stops the Send there. The
+  // refresh can wait on another process, so what was true when the Send started is checked again.
+  beforeCall?: () => void;
 }
 
 export interface SendResult {
@@ -118,6 +121,7 @@ async function callRoute(store: AccountStore, route: RouteId, spec: SendSpec, en
   const maxBytes = spec.maxOutputBytes ?? SEND_OUTPUT_BYTES;
   try {
     const account = await freshAccount(store, route, { endpoints, signal: controller.signal, now });
+    spec.beforeCall?.();
     const headers: Record<string, string> = {
       authorization: `Bearer ${account.access}`,
       accept: "text/event-stream",
@@ -166,15 +170,13 @@ async function callRoute(store: AccountStore, route: RouteId, spec: SendSpec, en
 async function httpFailure(route: RouteId, response: Response): Promise<PackdeckError> {
   const name = route === "codex" ? "ChatGPT" : "xAI";
   const raw = await readLimited(response, 4096);
-  let detail = "";
+  let detail: string | undefined;
   try {
     const parsed = JSON.parse(raw);
     const error = parsed?.error && typeof parsed.error === "object" ? parsed.error : parsed;
-    const code = typeof error?.code === "string" ? error.code : typeof error?.type === "string" ? error.type : "";
-    const message = typeof error?.message === "string" ? error.message : typeof parsed?.detail === "string" ? parsed.detail : typeof parsed?.error === "string" ? parsed.error : "";
-    detail = [code, message].filter(Boolean).join(": ").slice(0, 300);
+    detail = errorCode(error?.code) ?? errorCode(error?.type) ?? errorCode(parsed?.error);
   } catch {
-    detail = "";
+    detail = undefined;
   }
   if (response.status === 401 || response.status === 403) {
     return new PackdeckError(`${name} refused the sign-in (HTTP ${response.status})${detail ? `: ${detail}` : ""}; run packdeck account connect ${route} again`);
@@ -232,24 +234,20 @@ export async function readStream(response: Response, maxBytes: number, requested
     }
     if (type === "error") {
       const nested = event.error && typeof event.error === "object" ? event.error as Record<string, unknown> : event;
-      throw new PackdeckError(`the AI stopped with an error: ${String(nested.message ?? nested.code ?? "unknown").slice(0, 300)}`);
+      throw stoppedWith(nested);
     }
-    if (type === "response.failed") {
-      const failed = (event.response as Record<string, unknown> | undefined)?.error as Record<string, unknown> | undefined;
-      throw new PackdeckError(`the AI stopped with an error: ${String(failed?.message ?? failed?.code ?? "response failed").slice(0, 300)}`);
-    }
+    if (type === "response.failed") throw stoppedWith((event.response as Record<string, unknown> | undefined)?.error);
     if (type === "response.incomplete") {
       const details = (event.response as Record<string, unknown> | undefined)?.incomplete_details as Record<string, unknown> | undefined;
-      throw new PackdeckError(`the reply was cut off${typeof details?.reason === "string" ? ` (${details.reason})` : ""}`);
+      throw new PackdeckError(`the reply was cut off${errorCode(details?.reason) ? ` (${details!.reason})` : ""}`);
     }
     if (type === "response.completed" || type === "response.done") {
       const finished = event.response as Record<string, unknown> | undefined;
       const status = finished?.status;
       if (status === "incomplete") throw new PackdeckError("the reply was cut off");
-      if (status === "failed" || status === "cancelled") {
-        const failed = finished?.error as Record<string, unknown> | undefined;
-        throw new PackdeckError(`the AI stopped with an error: ${String(failed?.message ?? failed?.code ?? `response ${status}`).slice(0, 300)}`);
-      }
+      if (status === "failed" || status === "cancelled") throw stoppedWith(finished?.error, `response ${status}`);
+      // Only a finished reply is handed on; queued or in_progress means the text so far is not the answer.
+      if (status !== undefined && status !== "completed") throw new PackdeckError(`the AI said the reply is not finished${errorCode(status) ? ` (${status})` : ""}`);
       const full = text || outputText(finished);
       if (Buffer.byteLength(full, "utf8") > maxBytes) throw new PackdeckError(`the reply is over ${maxBytes} bytes`);
       return { model: typeof finished?.model === "string" ? finished.model : requestedModel, text: full, usage: usageOf(finished) };
@@ -278,6 +276,11 @@ export async function readStream(response: Response, maxBytes: number, requested
     await reader.cancel().catch(() => undefined);
   }
   throw new PackdeckError("the reply ended before the AI finished");
+}
+
+function stoppedWith(error: unknown, fallback = "unknown"): PackdeckError {
+  const record = error && typeof error === "object" ? error as Record<string, unknown> : {};
+  return new PackdeckError(`the AI stopped with an error: ${errorCode(record.code) ?? errorCode(record.type) ?? fallback}`);
 }
 
 function seconds(ms: number): string {

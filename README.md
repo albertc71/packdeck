@@ -101,7 +101,7 @@ Each draft also stores compatibility rules for Claude Code, Codex, Antigravity a
 2. Run `packdeck send <draft-id> --agent codex --request <sha256> --text <request>` with the same text. Packdeck renders the request again and refuses if its sha256 differs, so it sends only the text you read.
 3. Packdeck makes one streamed call with no tools, with the built-in Send prompt as its system prompt. The reply goes through the same checks as `validate`; a reply that is not one JSON object with only the offered codes is refused and changes nothing.
 
-A reply is limited to 1 MB and a Send to ten minutes. Ctrl+C, or `packdeck cancel <draft-id>` from another command, stops a running Send and applies nothing. Each Send that is applied is recorded on the draft under `sends`: the route, the model that answered, the Send prompt's id, version and sha256, the request prompt's id and version, the sha256 of the request and of the reply, and the token usage the provider reported.
+A mix reply is limited to 64 KB, as a pasted one is, and Packdeck stops reading a longer one as it arrives. A Send is limited to ten minutes. Provider errors are shown by their error code, such as `invalid_grant`, never by the provider's own words, which could repeat a token. Ctrl+C, or `packdeck cancel <draft-id>` from another command, stops a running Send and applies nothing. Each Send that is applied is recorded on the draft under `sends`: the route, the model that answered, the Send prompt's id, version and sha256, the request prompt's id and version, the sha256 of the request and of the reply, and the token usage the provider reported.
 
 `packdeck routes` lists each agent's route and whether it is ready:
 
@@ -120,7 +120,7 @@ A reply is limited to 1 MB and a Send to ten minutes. Ctrl+C, or `packdeck cance
 
 Packdeck refreshes a sign-in shortly before it expires, one process at a time per account, and writes the new tokens back whole. A refresh the provider refuses leaves the account as it was and asks you to connect again.
 
-Accounts are kept in a folder only your user can read, outside the Packdeck library: `%LOCALAPPDATA%\Packdeck\accounts` on Windows, `~/Library/Application Support/Packdeck/accounts` on macOS, and `$XDG_STATE_HOME/packdeck/accounts` (`~/.local/state/packdeck/accounts` when it is unset) on Linux. `PACKDECK_ACCOUNTS_HOME` chooses another folder; a folder inside the library, or one that holds it, is refused, also when reached through a link, and so is an accounts folder that is itself a link.
+Accounts are kept in a folder only your user can read, outside the Packdeck library: `%LOCALAPPDATA%\Packdeck\accounts` on Windows, `~/Library/Application Support/Packdeck/accounts` on macOS, and `$XDG_STATE_HOME/packdeck/accounts` (`~/.local/state/packdeck/accounts` when it is unset) on Linux. `PACKDECK_ACCOUNTS_HOME` chooses another folder; a folder inside the library, or one that holds it, is refused, also when reached through a link, and so is an accounts folder that is itself a link. Packdeck makes a new accounts folder private when it creates it, and refuses to read or save accounts in a folder or file another user may open; it does not change the access of a folder it finds open.
 
 ## Homes
 
