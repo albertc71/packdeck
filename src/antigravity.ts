@@ -125,6 +125,9 @@ interface Limits {
   lineChars: number;
   totalChars: number;
   overflow: (words: string) => void;
+  // Once stopped, no request is written to the program: a refusal that arrives with an answer must not be
+  // followed by the next request, least of all the prompt.
+  stop: AbortSignal;
 }
 
 // One program and its JSON-RPC lines. The program's own words, on stderr or in an error message, are never
@@ -137,6 +140,7 @@ function connect(program: AgyProgram, args: string[], cwd: string, onRequest: Re
   let total = 0;
   let overflowed = false;
   let exited = false;
+  const drained = new Promise<void>((resolve) => child.stdout.once("close", resolve));
   const exit = new Promise<void>((resolve) => {
     const done = () => {
       if (exited) return;
@@ -200,6 +204,7 @@ function connect(program: AgyProgram, args: string[], cwd: string, onRequest: Re
   });
   return {
     request(method: string, params: unknown): Promise<unknown> {
+      if (limits.stop.aborted) return Promise.reject(limits.stop.reason);
       if (exited) return Promise.reject(new PackdeckError("Antigravity stopped before it answered"));
       const id = nextId++;
       return new Promise((resolve, reject) => {
@@ -210,15 +215,21 @@ function connect(program: AgyProgram, args: string[], cwd: string, onRequest: Re
     notify(method: string, params: unknown) {
       write({ method, params });
     },
-    // Ends the program: its input first, then a kill if it lingers. Resolves once it has exited.
+    // Ends the program: its input first, then a kill if it lingers. Resolves once it has exited and its last
+    // lines are read, waiting no longer than the grace for those lines, since a helper it started may hold
+    // the output open.
     async close(graceMs = CANCEL_GRACE_MS): Promise<void> {
-      if (exited) return;
-      child.stdin.end();
-      const soft = setTimeout(() => { if (!exited) child.kill(); }, graceMs);
-      const hard = setTimeout(() => { if (!exited) child.kill("SIGKILL"); }, graceMs * 2);
-      await exit;
-      clearTimeout(soft);
-      clearTimeout(hard);
+      if (!exited) {
+        child.stdin.end();
+        const soft = setTimeout(() => { if (!exited) child.kill(); }, graceMs);
+        const hard = setTimeout(() => { if (!exited) child.kill("SIGKILL"); }, graceMs * 2);
+        await exit;
+        clearTimeout(soft);
+        clearTimeout(hard);
+      }
+      let late: NodeJS.Timeout | undefined;
+      await Promise.race([drained, new Promise<void>((resolve) => { late = setTimeout(resolve, graceMs); })]);
+      clearTimeout(late);
     },
   };
 }
@@ -392,6 +403,7 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
   let prompting = false;
   let text = "";
   let bytes = 0;
+  let outcome!: { model: string; text: string; usage: Record<string, number> | null };
   const toolWords = "Antigravity tried to use a tool; Packdeck refused it and stopped the Send, so nothing was applied";
   const lineChars = spec.maxOutputBytes * 6 + 64 * 1024;
   try {
@@ -414,12 +426,13 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
       },
       (method, params) => {
         if (method !== "session/update" || !isRecord(params) || !isRecord(params.update)) return;
-        if (!sessionId || params.sessionId !== sessionId) return;
         const update = params.update;
+        // A tool report stops the Send whichever session it names, including one sent before session/new answers.
         if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
           fail(toolWords);
           return;
         }
+        if (!sessionId || params.sessionId !== sessionId) return;
         const named = modelUpdate(update);
         if (named !== null) {
           model = named;
@@ -438,7 +451,7 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
           text += update.content.text;
         }
       },
-      { lineChars, totalChars: lineChars * SEND_LINES, overflow: fail },
+      { lineChars, totalChars: lineChars * SEND_LINES, overflow: fail, stop: stop.signal },
     );
     const connection = acp;
     let stage: Stage = "start";
@@ -449,15 +462,17 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
       if (!sessionId) throw new PackdeckError("Antigravity opened no session");
       const choice = modelChoice(opened);
       model ??= choice.current;
+      // From here on, an update naming another model than the one asked for stops the Send.
+      if (spec.model) wanted = true;
       if (spec.model && spec.model !== model) {
         if (!choice.select || !choice.offered.includes(spec.model)) throw new PackdeckError(`Antigravity does not offer the model ${spec.model} on this sign-in${choice.offered.length ? `; it offers ${choice.offered.join(", ")}` : ""}`);
         switched = null;
-        wanted = true;
         const [method, params] = choice.select(sessionId, spec.model);
         const answer = await bounded(connection.request(method, params), stop.signal, OPEN_WAIT_MS);
-        // The program's answer or an update names the model it now runs; one that answers with neither took the
-        // choice without saying more, so the chosen model is the one recorded.
+        // The configuration answer carries the session's options, so it must name the model now running; the
+        // older session/set_model answers with an empty result, so there only a contrary report refuses it.
         const reported = modelChoice(answer).current ?? switched;
+        if (reported === null && method === "session/set_config_option") throw new PackdeckError(`Antigravity did not confirm the model ${spec.model}`);
         if (reported !== null && reported !== spec.model) throw new PackdeckError(`Antigravity did not switch to the model ${spec.model}`);
         model = spec.model;
       }
@@ -473,17 +488,19 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
       if (reason === "cancelled") throw new PackdeckError("Send cancelled");
       if (reason !== "end_turn") throw new PackdeckError("Antigravity did not finish the reply");
       if (!text) throw new PackdeckError("the reply was empty");
-      return { model: model ?? "antigravity default", text, usage: usageOf(result) };
+      outcome = { model: model ?? "antigravity default", text, usage: usageOf(result) };
     } catch (error) {
       if (stop.signal.aborted) throw stopped(stop.signal, "Send cancelled");
       throw startupFailure(error, stage);
     }
   } finally {
-    spec.signal.removeEventListener("abort", forward);
+    // The cancel stays attached until the program has stopped and its last lines are read, so a cancel, a tool
+    // report or an overflow that comes while it stops still undoes the reply below.
     if (acp) {
       if (prompting && sessionId) acp.notify("session/cancel", { sessionId });
       await acp.close();
     }
+    spec.signal.removeEventListener("abort", forward);
     if (scratch) {
       try {
         fs.rmSync(scratch, { recursive: true, force: true });
@@ -492,6 +509,8 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
       }
     }
   }
+  if (stop.signal.aborted) throw stopped(stop.signal, "Send cancelled");
+  return outcome;
 }
 
 export interface SignInCheck {
@@ -509,24 +528,27 @@ export async function antigravitySignedIn(program: AgyProgram, folder: string, o
   const forward = () => stop.abort(stopped(signal!, "sign-in cancelled"));
   signal?.addEventListener("abort", forward, { once: true });
   let acp: Connection | undefined;
+  let signedIn = false;
   try {
     acp = connect(program, ["acp", "--gemini-dir", folder, "--include-default-customizations=false", "--disable-telemetry"], folder, () => {
       throw new Error("refused");
-    }, () => undefined, { lineChars: CHECK_LINE_CHARS, totalChars: CHECK_LINE_CHARS * SEND_LINES, overflow: (words) => stop.abort(new PackdeckError(words)) });
+    }, () => undefined, { lineChars: CHECK_LINE_CHARS, totalChars: CHECK_LINE_CHARS * SEND_LINES, overflow: (words) => stop.abort(new PackdeckError(words)), stop: stop.signal });
     checkVersion(await bounded(acp.request("initialize", INITIALIZE), stop.signal));
     const opened = await bounded(acp.request("session/new", { cwd: folder, mcpServers: [] }), stop.signal);
     const sessionId = isRecord(opened) && typeof opened.sessionId === "string" ? opened.sessionId : "";
+    // A program that does not close the session is still signed in; only a cancel or the time limit counts.
     if (sessionId) await bounded(acp.request("session/close", { sessionId }), stop.signal, 2_000).catch(() => undefined);
-    return sessionId !== "";
+    signedIn = sessionId !== "";
   } catch (error) {
     if (stop.signal.aborted) throw stopped(stop.signal, "sign-in cancelled");
-    if (error instanceof AcpError && error.code === AUTH_REQUIRED) return false;
-    throw startupFailure(error, "check");
+    if (!(error instanceof AcpError && error.code === AUTH_REQUIRED)) throw startupFailure(error, "check");
   } finally {
+    await acp?.close(500);
     clearTimeout(timer);
     signal?.removeEventListener("abort", forward);
-    await acp?.close(500);
   }
+  if (stop.signal.aborted) throw stopped(stop.signal, "sign-in cancelled");
+  return signedIn;
 }
 
 // The program's own sign-in through Google's page: it prints the link and reads the code the page shows from

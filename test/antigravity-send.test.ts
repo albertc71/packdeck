@@ -41,6 +41,11 @@ interface Scenario {
   promptError?: number;
   openError?: number;
   hangOpen?: boolean;
+  openAsk?: "tool" | "permission";
+  switchAnswer?: "empty";
+  drift?: string;
+  lateTool?: boolean;
+  hangClose?: boolean;
 }
 
 function setUp(t: import("node:test").TestContext, scenario: Scenario = {}) {
@@ -56,7 +61,16 @@ function setUp(t: import("node:test").TestContext, scenario: Scenario = {}) {
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, agy: () => program });
   const entries = (): Record<string, any>[] => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
   const reads = () => entries().filter((entry) => entry.read).map((entry) => entry.read);
-  return { root, homes, accountsHome, engine, program, entries, reads, write, log };
+  // Every program the test started has exited, not only been told to: a process id that no longer answers.
+  const exited = () => entries().filter((entry) => entry.started).every((entry) => {
+    try {
+      process.kill(entry.pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+  return { root, homes, accountsHome, engine, program, entries, reads, write, log, exited };
 }
 
 function mixDraft(engine: ReturnType<typeof openEngine>) {
@@ -75,7 +89,7 @@ function sha(text: string): string {
 }
 
 test("an Antigravity Send runs agy acp once in Packdeck's own folder, with its tools and customizations off, and records the reply", async (t) => {
-  const { accountsHome, engine, entries, reads } = setUp(t, { usage: { inputTokens: 900, outputTokens: 20, totalTokens: 920 } });
+  const { accountsHome, engine, entries, reads, exited } = setUp(t, { usage: { inputTokens: 900, outputTokens: 20, totalTokens: 920 } });
   const previous = { GEMINI_API_KEY: process.env.GEMINI_API_KEY, GOOGLE_API_KEY: process.env.GOOGLE_API_KEY };
   process.env.GEMINI_API_KEY = "paid-key-1";
   process.env.GOOGLE_API_KEY = "paid-key-2";
@@ -99,6 +113,7 @@ test("an Antigravity Send runs agy acp once in Packdeck's own folder, with its t
   assert.deepEqual(messages[1].params, { cwd: started.cwd, mcpServers: [] });
   assert.deepEqual(messages[2].params.prompt, [{ type: "text", text: shown.prompt!.text }]);
   assert.ok(entries().some((entry) => entry.inputEnded), "Packdeck ends the program's input once the reply is in");
+  assert.ok(exited(), "the program has exited before the Send returns");
 
   assert.deepEqual(sent.draft.selection, ["S1"]);
   const saved = engine.inspectDraft(mix.id) as unknown as { sends: Record<string, unknown>[] };
@@ -151,23 +166,39 @@ test("each review and a fix of an imported draft is refused before the program s
 });
 
 test("a permission question is refused with the program's reject option and stops the Send with nothing applied", async (t) => {
-  const { engine, entries } = setUp(t, { ask: "permission" });
+  const { engine, entries, exited } = setUp(t, { ask: "permission" });
   const { mix, send } = mixDraft(engine);
-  await assert.rejects(send(), /Antigravity tried to use a tool; Packdeck refused it and stopped the Send/);
+  await assert.rejects(send({ timeoutMs: 8000 }), /Antigravity tried to use a tool; Packdeck refused it and stopped the Send/);
   assert.deepEqual(entries().find((entry) => entry.permissionAnswer)?.permissionAnswer, { outcome: { outcome: "selected", optionId: "no" } });
   assert.ok(entries().some((entry) => entry.read?.method === "session/cancel"), "the running prompt is cancelled");
-  assert.ok(entries().some((entry) => entry.inputEnded), "the program is stopped");
+  assert.ok(exited(), "the program has exited");
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
 test("a tool call or a file read the program reports stops the Send", async (t) => {
-  const { engine, entries, write } = setUp(t, { ask: "tool" });
+  const { engine, entries, write, exited } = setUp(t, { ask: "tool" });
   const { mix, send } = mixDraft(engine);
-  await assert.rejects(send(), /Antigravity tried to use a tool/);
+  await assert.rejects(send({ timeoutMs: 8000 }), /Antigravity tried to use a tool/);
   write({ ask: "read-file" });
-  await assert.rejects(send(), /Antigravity tried to use a tool/);
+  await assert.rejects(send({ timeoutMs: 8000 }), /Antigravity tried to use a tool/);
   const answer = entries().find((entry) => entry.readAnswer)?.readAnswer;
   assert.equal(answer.code, -32601, "a file read is answered with a refusal, never the file");
+  assert.ok(exited(), "each program has exited");
+  assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
+});
+
+// Intent: the approved stop rules: a tool report or a permission question stops the Send before the prompt
+// is written, even one sent while the session opens, and one sent while the program stops undoes the reply.
+test("a tool report or a permission question while the session opens sends no prompt, and one while the program stops saves no reply", async (t) => {
+  const { engine, reads, write, exited } = setUp(t, { openAsk: "tool" });
+  const { mix, send } = mixDraft(engine);
+  await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity tried to use a tool/);
+  write({ openAsk: "permission" });
+  await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity tried to use a tool/);
+  assert.ok(!reads().some((message) => message.method === "session/prompt"), "no prompt is written");
+  write({ lateTool: true });
+  await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity tried to use a tool/);
+  assert.ok(exited(), "each program has exited");
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
@@ -194,7 +225,7 @@ test("a signed-out program, an old one and an unfinished or oversized reply are 
 });
 
 test("cancelling the draft or the time limit stops a running Antigravity Send and the program", async (t) => {
-  const { engine, entries, reads } = setUp(t, { hang: true });
+  const { engine, entries, reads, exited } = setUp(t, { hang: true });
   const { mix, send } = mixDraft(engine);
   const running = send({ timeoutMs: 20_000 });
   while (!reads().some((message) => message.method === "session/prompt")) await new Promise((resolve) => setTimeout(resolve, 20));
@@ -213,6 +244,7 @@ test("cancelling the draft or the time limit stops a running Antigravity Send an
   assert.equal(entries().filter((entry) => entry.started).length, startedBefore + 1, "the program started");
   assert.deepEqual(reads().slice(readsBefore).map((message) => message.method), ["initialize", "session/new", "session/prompt", "session/cancel"]);
   assert.equal(entries().filter((entry) => entry.inputEnded).length, 2, "the program is stopped");
+  assert.ok(exited(), "each program has exited");
   assert.equal((engine.inspectDraft(second.id) as { selection: unknown }).selection, null);
 });
 
@@ -248,6 +280,20 @@ test("routes show Antigravity off when the accounts folder or its Antigravity fo
   }
 });
 
+// Intent: part 1's rule that an accounts folder another account may open is refused: a Send or a connect
+// refuses it before making anything inside it.
+test("a Send or a connect refuses an accounts folder other accounts may open before making the Antigravity folder", async (t) => {
+  const { accountsHome, engine, entries } = setUp(t);
+  const { send } = mixDraft(engine);
+  fs.mkdirSync(accountsHome);
+  if (process.platform === "win32") assert.equal(spawnSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe"), [accountsHome, "/grant", "*S-1-1-0:(R)"]).status, 0);
+  else fs.chmodSync(accountsHome, 0o755);
+  await assert.rejects(send(), /can be opened by other/);
+  await assert.rejects(engine.connectAntigravity(new AbortController().signal), /can be opened by other/);
+  assert.equal(fs.existsSync(path.join(accountsHome, "antigravity")), false, "nothing is made inside the refused folder");
+  assert.deepEqual(entries(), [], "no program started");
+});
+
 test("--model switches the session's model through its model option or the older model choice, and a program that does not switch is refused", async (t) => {
   const { engine, reads, write } = setUp(t);
   const { mix, send } = mixDraft(engine);
@@ -277,6 +323,10 @@ test("--model switches the session's model through its model option or the older
     write({ offered: ["gemini-4-hydrogen", "gemini-4-neon"], modelShape, ignoreSwitch: true });
     await assert.rejects(send({ model: "gemini-4-neon" }), /^PackdeckError: Antigravity did not switch to the model gemini-4-neon$/, modelShape ?? "option");
   }
+  write({ offered: ["gemini-4-hydrogen", "gemini-4-neon"], switchAnswer: "empty" });
+  await assert.rejects(send({ model: "gemini-4-neon" }), /^PackdeckError: Antigravity did not confirm the model gemini-4-neon$/, "a model option answer that names no model");
+  write({ offered: ["gemini-4-hydrogen", "gemini-4-neon"], drift: "gemini-4-neon" });
+  await assert.rejects(send({ model: "gemini-4-hydrogen" }), /^PackdeckError: Antigravity did not switch to the model gemini-4-hydrogen$/, "a model asked for that the session already ran, then left");
   assert.equal((engine.inspectDraft(mix.id) as unknown as { sends: unknown[] }).sends.length, sends, "a Send on the wrong model is not recorded");
 });
 
@@ -328,6 +378,13 @@ test("a Send or a sign-in cancelled before or while it checks starts no program 
   await assert.rejects(connecting, /^PackdeckError: sign-in cancelled$/);
   assert.ok(entries().some((entry) => entry.inputEnded), "the sign-in check is stopped");
   assert.ok(!entries().some((entry) => entry.started?.includes("--login")), "no Google sign-in starts");
+
+  write({ hangClose: true });
+  const closing = new AbortController();
+  const checking = engine.connectAntigravity(closing.signal);
+  while (!entries().some((entry) => entry.read?.method === "session/close")) await new Promise((resolve) => setTimeout(resolve, 20));
+  closing.abort();
+  await assert.rejects(checking, /^PackdeckError: sign-in cancelled$/, "a cancel while the session closes is not read as signed in");
 });
 
 test("the agent file is left alone when it already says the same, replaced whole when it does not, and refused behind a link", async (t) => {

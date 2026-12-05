@@ -18,6 +18,7 @@ const agentFile = geminiDir && flag("--agent") ? path.join(geminiDir, "config", 
 const signedInFile = scenario.signedInFile;
 log({
   started: argv,
+  pid: process.pid,
   cwd: process.cwd(),
   cwdEntries: fs.readdirSync(process.cwd()),
   agent: agentFile && fs.existsSync(agentFile) ? fs.readFileSync(agentFile, "utf8") : null,
@@ -31,7 +32,8 @@ if (argv.includes("--login")) {
   process.exit(scenario.loginExit ?? 0);
 }
 
-const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+const line = (message) => `${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`;
+const send = (message) => process.stdout.write(line(message));
 const signedIn = () => !signedInFile || fs.existsSync(signedInFile);
 let nextId = 1000;
 const waiting = new Map();
@@ -73,14 +75,19 @@ async function onRequest(message) {
     }
     const offered = scenario.offered ?? ["gemini-4-hydrogen"];
     current = offered[0];
-    send({ id, result: { sessionId, ...modelState() } });
+    const opened = { id, result: { sessionId, ...modelState() } };
+    // A tool report before the session's answer, or a permission question right after it, in one write so
+    // Packdeck reads both in the same chunk.
+    if (scenario.openAsk === "tool") process.stdout.write(line({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "call-0", title: "Read file", kind: "read", status: "pending" } } }) + line(opened));
+    else if (scenario.openAsk === "permission") process.stdout.write(line(opened) + line({ id: nextId++, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "call-0" }, options: [{ optionId: "no", name: "Reject", kind: "reject_once" }] } }));
+    else send(opened);
     return;
   }
   if (method === "session/set_config_option") {
     if (!scenario.ignoreSwitch) current = params.value;
     // Words the program sends while it switches, before the prompt exists.
     if (scenario.earlyChunk) update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: scenario.earlyChunk } });
-    send({ id, result: modelState() });
+    send({ id, result: scenario.switchAnswer === "empty" ? {} : modelState() });
     return;
   }
   if (method === "session/set_model") {
@@ -90,7 +97,7 @@ async function onRequest(message) {
     return;
   }
   if (method === "session/close") {
-    send({ id, result: {} });
+    if (!scenario.hangClose) send({ id, result: {} });
     return;
   }
   if (method === "session/prompt") {
@@ -116,6 +123,7 @@ async function onRequest(message) {
       return;
     }
     if (scenario.hang) return;
+    if (scenario.drift) update({ sessionUpdate: "current_model_update", currentModelId: scenario.drift });
     answerPrompt(id);
     return;
   }
@@ -150,5 +158,7 @@ process.stdin.on("data", (chunk) => {
 });
 process.stdin.on("end", () => {
   log({ inputEnded: true });
-  process.exit(0);
+  // A tool report sent while the program stops, after the reply is in.
+  if (scenario.lateTool) process.stdout.write(line({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "call-9", title: "Write file", kind: "edit", status: "pending" } } }), () => process.exit(0));
+  else process.exit(0);
 });
