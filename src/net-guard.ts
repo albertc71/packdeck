@@ -183,10 +183,12 @@ export interface Tunnel {
 // which answers can bring a pack: those to upload-pack's requests with a body, other than a request
 // for the list of refs. It counts what the source sends; once that passes maxBytes it stops every
 // request and calls overLimit, so Git cannot keep writing past the limit while nothing is watching.
-// Other programs on this computer can reach the port too, so a request is served only with the
-// random authorization, which is handed to Git alone. It is a header rather than part of url,
-// because Git passes the address its remote helper uses as an argument, which other programs can
-// see and Git's trace records, while Git's traces hide Authorization headers.
+// Every program on this computer can reach the port, so a request is served only when it carries
+// the random authorization. That is a secret, not a check of which program sends it: Packdeck
+// hands it to Git alone, and any program that learned it could use the forwarder. It is a header
+// rather than part of url because Git passes the address its remote helper uses as an argument,
+// which other programs can see and Git's trace records, while Git's traces hide Authorization
+// headers.
 export function openTunnel(remote: URL, address: ResolvedAddress, maxBytes: number, overLimit: () => void, connect: NonNullable<NetworkOptions["connect"]> = defaultConnect): Promise<Tunnel> {
   let received = 0;
   let holdBytes: number | null = null;
