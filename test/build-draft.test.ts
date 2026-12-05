@@ -767,8 +767,12 @@ test("a review request names no absolute path of any computer, and shares only t
     "Titled link: [notes](/PlainTitled.md",
     "\"/Title Path.md\"",
     ").",
-    // A path in angle brackets outside a link ends at its bracket; a system folder and a closing tag stay.
-    "Angle folder: </Standalone Private> beside </usr> and </b>.",
+    // A path in angle brackets outside a link ends at its bracket, even one whose first folder starts with a space.
+    // Each stands on its own line, so no later slash lets the Unix path rule take it with the text after it.
+    "Angle folder: </Standalone Private>.",
+    "Angle space: </ Spaced Standalone>.",
+    // A system folder and closing tags stay, a namespaced one beside its opening tag included.
+    "Angle controls: </usr>, </b> and <svg:path d=\"M0\"></svg:path>.",
     // A backslash before a line break in a title escapes nothing, so the title runs on in its block.
     "Escaped wrap: [notes](/EscapedWrap.md \"Wrapped\\",
     "notes\").",
@@ -810,6 +814,8 @@ test("a review request names no absolute path of any computer, and shares only t
   write("skills/crossed-block/SKILL.md", skillText("crossed-block", "Keeps links.", "Notes: [notes](/CrossedBlock.md \"Later\n- plans\")\n"));
   // A backslash before the line break does not carry the title past the new block either.
   write("skills/crossed-escape/SKILL.md", skillText("crossed-escape", "Keeps links.", "Notes: [notes](/CrossedEscape.md \"Later\\\n- plans\")\n"));
+  // An HTML comment may break into a paragraph, so a title's closing mark inside one cannot complete the link either.
+  write("skills/crossed-html/SKILL.md", skillText("crossed-html", "Keeps links.", "Notes: [notes](/CrossedHtml.md \"Later\n<!-- plans\")\n"));
   write(".claude-plugin/plugin.json", JSON.stringify({ name: "paths-pack", description: `Built in ${source}`, version: "1.0.0" }));
   write("LICENSE", "MIT License\n");
   write("commands/notes.md", "Write notes.\n");
@@ -817,19 +823,19 @@ test("a review request names no absolute path of any computer, and shares only t
   const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
   // The file-sharing answer allows skill files: no license, manifest or command leaves this computer.
   assert.deepEqual(security.shared.map((file) => file.path), ["skills/notes/SKILL.md"]);
-  for (const omitted of ["skills/plans/SKILL.md", "skills/ledger/SKILL.md", "skills/links/SKILL.md", "skills/colons/SKILL.md", "skills/first-colon/SKILL.md", "skills/unclosed/SKILL.md", "skills/unclosed-short/SKILL.md", "skills/unclosed-drive/SKILL.md", "skills/unfinished-title/SKILL.md", "skills/escaped-drive/SKILL.md", "skills/crossed-block/SKILL.md", "skills/crossed-escape/SKILL.md"]) {
+  for (const omitted of ["skills/plans/SKILL.md", "skills/ledger/SKILL.md", "skills/links/SKILL.md", "skills/colons/SKILL.md", "skills/first-colon/SKILL.md", "skills/unclosed/SKILL.md", "skills/unclosed-short/SKILL.md", "skills/unclosed-drive/SKILL.md", "skills/unfinished-title/SKILL.md", "skills/escaped-drive/SKILL.md", "skills/crossed-block/SKILL.md", "skills/crossed-escape/SKILL.md", "skills/crossed-html/SKILL.md"]) {
     assert.deepEqual(security.omitted.find((item) => item.path === omitted)?.reason, "it names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it", omitted);
   }
   assert.doesNotMatch(security.prompt.text, /Secret|Plans live|Escaped Plans|Short Plans|Drive Plans/);
   assert.match(security.prompt.text, /Source: ~\./);
-  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget", "team:alpha", "it's mine", "angle ledger", "/srv", "Angle Budget", "Padded Budget", "Quoted Budget", "Escaped Budget", "Escaped Root", "Drive Root", "Quoted Root", "Quoted Drive", "PlainRoot", "PlainDrive", "PlainRef", "PlainNested", "PlainWrapped", "EscapedDrive", "SystemQuoted", "SystemAngle", "PlainTitled", "Title Path", "CrossedBlock", "Standalone", "EscapedWrap", "CrossedEscape"]) {
+  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget", "team:alpha", "it's mine", "angle ledger", "/srv", "Angle Budget", "Padded Budget", "Quoted Budget", "Escaped Budget", "Escaped Root", "Drive Root", "Quoted Root", "Quoted Drive", "PlainRoot", "PlainDrive", "PlainRef", "PlainNested", "PlainWrapped", "EscapedDrive", "SystemQuoted", "SystemAngle", "PlainTitled", "Title Path", "CrossedBlock", "Standalone", "EscapedWrap", "CrossedEscape", "CrossedHtml"]) {
     assert.equal(security.prompt.text.includes(local), false, local);
   }
   // The checks name a link target only up to its first space, so a finding about </Angle Budget.md> would name /Angle.
   assert.deepEqual([...new Set(security.prompt.text.match(/refers to [^,]*/g))], ["refers to <local path>"]);
   assert.match(security.prompt.text, /Runs \/usr\/bin\/env node with \.\/scripts\/run\.sh\./);
   assert.match(security.prompt.text, /Program: <local path>\./);
-  assert.match(security.prompt.text, /Quoted angle link: \[notes\]\(\\n> <<local path>>\)\.\\nEscaped angle link: \[notes\]\(<<local path>>\)\.\\nEscaped root link: \[notes\]\(<<local path>>\)\.\\nDrive root link: \[notes\]\(<<local path>>\)\.\\nWeb link: \[site\]\(<https:\/\/example\.com\/Public Page>\)\.\\nQuoted root file: \\"<local path>\\" and '<local path>', run `\/review`\.\\nPlain link: \[notes\]\(<local path>\), \[drive\]\(<local path>\) and \[site\]\(https:\/\/example\.com\/public\), run \/review\.\\nNested link: \[notes\]\(<local path> \\"Notes\\"\)\.\\nWrapped link: \[notes\]\(<local path>\\n\\"Wrapped notes\\"\\n\)\.\\nSystem word: \\"<local path>\\" and \[notes\]\(<<local path>>\), while \/usr\/bin\/env stays\.\\nTitled link: \[notes\]\(<local path>\\n\\"<local path>\\"\\n\)\.\\nAngle folder: <<local path>> beside <\/usr> and <\/b>\.\\nEscaped wrap: \[notes\]\(<local path> \\"Wrapped\\\\\\nnotes\\"\)\.\\n\[ref\]: <local path>\\n/);
+  assert.match(security.prompt.text, /Quoted angle link: \[notes\]\(\\n> <<local path>>\)\.\\nEscaped angle link: \[notes\]\(<<local path>>\)\.\\nEscaped root link: \[notes\]\(<<local path>>\)\.\\nDrive root link: \[notes\]\(<<local path>>\)\.\\nWeb link: \[site\]\(<https:\/\/example\.com\/Public Page>\)\.\\nQuoted root file: \\"<local path>\\" and '<local path>', run `\/review`\.\\nPlain link: \[notes\]\(<local path>\), \[drive\]\(<local path>\) and \[site\]\(https:\/\/example\.com\/public\), run \/review\.\\nNested link: \[notes\]\(<local path> \\"Notes\\"\)\.\\nWrapped link: \[notes\]\(<local path>\\n\\"Wrapped notes\\"\\n\)\.\\nSystem word: \\"<local path>\\" and \[notes\]\(<<local path>>\), while \/usr\/bin\/env stays\.\\nTitled link: \[notes\]\(<local path>\\n\\"<local path>\\"\\n\)\.\\nAngle folder: <<local path>>\.\\nAngle space: <<local path>>\.\\nAngle controls: <\/usr>, <\/b> and <svg:path d=\\"M0\\"><\/svg:path>\.\\nEscaped wrap: \[notes\]\(<local path> \\"Wrapped\\\\\\nnotes\\"\)\.\\n\[ref\]: <local path>\\n/);
   assert.match(security.prompt.text, /Home: <local path>\.\\nUser home: <local path>\.\\nDrive root: <local path>\./);
   assert.match(security.prompt.text, /Link: <local path>\.\\nHost link: <local path>\./);
   assert.match(security.prompt.text, /Quoted Unix: \\"<local path>\\" and '<local path>'\./);
@@ -1328,13 +1334,13 @@ test("the packdeck command refuses nested credentials and punctuated paths, keep
   assert.equal(commentedList.status, 1);
   assert.match(commentedList.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${commentedList.stdout}${commentedList.stderr}`, /hunter2/);
-  const plainLink = run(env, "stage", "build", "--text", "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(2026(draft)).md \"Notes\"), [wrapped](/PlainWrapped.md\n\"Wrapped notes\"\n), [titled](/PlainTitled.md\n\"/Title Path.md\"\n) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md\nKeep \"/usr Private/SystemQuoted.md\" apart from /usr/bin/env.\nKeep </Standalone Private> apart from </usr>, and [escaped](/EscapedWrap.md \"Wrapped\\\nnotes\").", "--json");
+  const plainLink = run(env, "stage", "build", "--text", "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(2026(draft)).md \"Notes\"), [wrapped](/PlainWrapped.md\n\"Wrapped notes\"\n), [titled](/PlainTitled.md\n\"/Title Path.md\"\n) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md\nKeep \"/usr Private/SystemQuoted.md\" apart from /usr/bin/env.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </usr>, </b> and <svg:path d=\"M0\"></svg:path>.\nKeep [escaped](/EscapedWrap.md \"Wrapped\\\nnotes\").", "--json");
   assert.equal(plainLink.status, 0, plainLink.stderr);
   const plainLinkRequest = run(env, "request", JSON.parse(plainLink.stdout).id);
-  assert.match(plainLinkRequest.stdout, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\), \[nested\]\(<local path> "Notes"\), \[wrapped\]\(<local path>\n"Wrapped notes"\n\), \[titled\]\(<local path>\n"<local path>"\n\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>\nKeep "<local path>" apart from \/usr\/bin\/env\.\nKeep <<local path>> apart from <\/usr>, and \[escaped\]\(<local path> "Wrapped\\\nnotes"\)\./);
+  assert.match(plainLinkRequest.stdout, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\), \[nested\]\(<local path> "Notes"\), \[wrapped\]\(<local path>\n"Wrapped notes"\n\), \[titled\]\(<local path>\n"<local path>"\n\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>\nKeep "<local path>" apart from \/usr\/bin\/env\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep <\/usr>, <\/b> and <svg:path d="M0"><\/svg:path>\.\nKeep \[escaped\]\(<local path> "Wrapped\\\nnotes"\)\./);
   assert.doesNotMatch(`${plainLinkRequest.stdout}${plainLinkRequest.stderr}`, /PlainRoot|PlainDrive|PlainRef|PlainNested|PlainWrapped|PlainTitled|Title Path|SystemQuoted|Private|Standalone|EscapedWrap|2026|draft\)/);
   // A list item starts a new block, so the title and parenthesis on it cannot complete the link above it.
-  for (const text of ["Keep [notes](/Unfinished.md \"Secret plans for later.", "Keep [notes](C\\:\\Unfinished.md \"Secret plans for later.", "Keep [notes](/Unfinished.md \"Secret\n- plans for later\")", "Keep [notes](/Unfinished.md \"Secret\\\n- plans for later\")"]) {
+  for (const text of ["Keep [notes](/Unfinished.md \"Secret plans for later.", "Keep [notes](C\\:\\Unfinished.md \"Secret plans for later.", "Keep [notes](/Unfinished.md \"Secret\n- plans for later\")", "Keep [notes](/Unfinished.md \"Secret\\\n- plans for later\")", "Keep [notes](/Unfinished.md \"Secret\n<!-- plans for later\")"]) {
     const unfinished = run(env, "stage", "build", "--text", text, "--json");
     assert.equal(unfinished.status, 1);
     assert.match(unfinished.stderr, /names a local path without quotes whose end cannot be told apart/);

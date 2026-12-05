@@ -418,18 +418,34 @@ const QUOTED = 0;
 const ESCAPABLE = String.raw`[!-/:-@[-\x60{-~]`;
 const AT_LINK = String.raw`\](?:\(|:)[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)?`;
 const AT_ANGLE_LINK = String.raw`(?<=${AT_LINK}<)`;
-const LOCAL_ROOT = String.raw`(?:/(?!${SYSTEM})(?=[^\s>])|${HOME}${SEP}|[A-Za-z]:${SEP}|\\{2,}|\\(?!${ESCAPABLE})(?=\S)|file:)`;
+// A root's first folder may start with a space when the path is bounded, as in </ My Files>, whose closing bracket
+// ends it; an unbounded root needs a mark after it, so prose such as [x](/ y) is not read as a path.
+const localRoot = (after: string) =>
+  String.raw`(?:/(?!${SYSTEM})(?=${after})|${HOME}${SEP}|[A-Za-z]:${SEP}|\\{2,}|\\(?!${ESCAPABLE})(?=${after})|file:)`;
 const ANGLE_LINK = new RegExp(String.raw`${AT_ANGLE_LINK}(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])+(?=>)`, "g");
 // The whole destination is read first, then judged as written and with its escapes read, so <\/srv/plan.md> is
 // local too. One that opens with a local root, escaped or not, and does not close on its line has no known end.
-const LOCAL_START = new RegExp(String.raw`^${LOCAL_ROOT}`, "i");
-const localDestination = (destination: string) =>
-  LOCAL_START.test(destination) || LOCAL_START.test(destination.replace(new RegExp(String.raw`\\(${ESCAPABLE})`, "g"), "$1"));
-const cleanAngle = (destination: string) => localDestination(destination) ? "<local path>" : destination;
+const LOCAL_START = new RegExp(String.raw`^${localRoot(String.raw`[^\s>]`)}`, "i");
+const BOUNDED_START = new RegExp(String.raw`^${localRoot(String.raw`[ \t]*[^\s>]`)}`, "i");
+const unescaped = (destination: string) => destination.replace(new RegExp(String.raw`\\(${ESCAPABLE})`, "g"), "$1");
+const localDestination = (destination: string, start = LOCAL_START) => start.test(destination) || start.test(unescaped(destination));
+const cleanAngle = (destination: string) => localDestination(destination, BOUNDED_START) ? "<local path>" : destination;
 // A path in angle brackets outside a link, as in </My Private>, ends at its bracket too, so a local one is cleaned
-// whole even when it names a single folder; a closing tag such as </b> is a tag name alone and stays.
+// whole even when it names a single folder. A closing tag stays: a tag name alone, such as </b>, or a namespaced
+// one, such as </svg:path>, whose opening tag comes before it; a colon is otherwise a mark a folder name may hold.
 const ANGLE_PATH = new RegExp(String.raw`(?<=<)(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])+(?=>)`, "g");
 const CLOSING_TAG = /^\/[A-Za-z][A-Za-z0-9-]*[ \t]*$/;
+const NAMESPACED_CLOSER = /^\/([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)[ \t]*$/;
+function closingTag(destination: string, at: number, text: string): boolean {
+  if (CLOSING_TAG.test(destination)) return true;
+  const name = NAMESPACED_CLOSER.exec(destination)?.[1];
+  if (!name) return false;
+  for (let open = text.lastIndexOf(`<${name}`, at); open !== -1; open = text.lastIndexOf(`<${name}`, open - 1)) {
+    if (/[\s/>]/.test(text[open + name.length + 1] ?? "")) return true;
+    if (open === 0) break;
+  }
+  return false;
+}
 // A destination written without angle brackets, as in [notes](/Plans.md) or [notes]: \Plans.md, holds no space and
 // may hold parentheses that balance, nested as deep as they go, as in [notes](/Plans(2026(draft)).md). It is read
 // whole, one folder or many, only when the link is complete after it: an inline link closes, after an optional title
@@ -439,7 +455,10 @@ const CLOSING_TAG = /^\/[A-Za-z][A-Za-z0-9-]*[ \t]*$/;
 // Markdown allows one line break before a title and before the closing parenthesis, and a title may run over lines,
 // so a link wrapped that way is complete. Each such line must stay in the link's block: it carries the same quote
 // markers as the destination's line, or none as a lazy continuation, and starts no new block - a blank line, a
-// deeper quote, a heading, a fence, a list item or a rule - whose punctuation could otherwise close the link.
+// deeper quote, a heading, a fence, a list item, a rule or an HTML block that may break into a paragraph (a comment,
+// a processing instruction, a declaration, or one of Markdown's block tags, opening or closing, in any letter case)
+// - whose punctuation could otherwise close the link.
+const HTML_BLOCK = "script|pre|style|textarea|address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul";
 const PLAIN_START = new RegExp(String.raw`${AT_LINK}(?![<\s])`, "g");
 const ESCAPED = new RegExp(String.raw`^${ESCAPABLE}$`);
 const ENDS = new Map<string, RegExp>();
@@ -447,11 +466,11 @@ function linkEnd(reference: boolean, depth: number): RegExp {
   const key = `${reference}:${depth}`;
   const cached = ENDS.get(key);
   if (cached) return cached;
-  const line = String.raw`\r?\n(?:(?:[ \t]*>){${depth}}|(?![ \t]*>))(?![ \t]*(?:\r?\n|$|>|#{1,6}(?:[ \t]|$)|\x60{3}|~{3}|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|[-=]+[ \t]*(?:\r?\n|$)|(?:[*_][ \t]*){3,}(?:\r?\n|$)))`;
+  const line = String.raw`\r?\n(?:(?:[ \t]*>){${depth}}|(?![ \t]*>))(?![ \t]*(?:\r?\n|$|>|#{1,6}(?:[ \t]|$)|\x60{3}|~{3}|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|[-=]+[ \t]*(?:\r?\n|$)|(?:[*_][ \t]*){3,}(?:\r?\n|$)|<(?:!|\?|\/?(?:${HTML_BLOCK})(?=[\s/>]|$))))`;
   const space = String.raw`[ \t]*(?:${line}[ \t]*)?`;
   // A backslash escapes a mark but not a line break, which passes the block check like any other.
   const title = String.raw`(?:"(?:\\[^\r\n]|\\(?=\r?\n)|[^"\\\r\n]|${line})*"|'(?:\\[^\r\n]|\\(?=\r?\n)|[^'\\\r\n]|${line})*'|\((?:\\[^\r\n]|\\(?=\r?\n)|[^()\\\r\n]|${line})*\))`;
-  const end = new RegExp(String.raw`(?:(?=\s)${space}${title})?${reference ? String.raw`[ \t]*(?:\r?\n|$)` : String.raw`${space}\)`}`, "y");
+  const end = new RegExp(String.raw`(?:(?=\s)${space}${title})?${reference ? String.raw`[ \t]*(?:\r?\n|$)` : String.raw`${space}\)`}`, "iy");
   ENDS.set(key, end);
   return end;
 }
@@ -460,9 +479,9 @@ function linkEnd(reference: boolean, depth: number): RegExp {
 // escaped root such as C\:\Plans.md is judged with its escapes read, as a complete destination is.
 // Spaces stay in it, as a first folder may hold them, so /usr Private.md is not taken for the system folder /usr.
 const LINK_PREFIX = /[A-Za-z0-9_.~$\\-]*[^<>)\r\n]{0,16}/y;
-function localStart(text: string, from: number): boolean {
+function localStart(text: string, from: number, start = LOCAL_START): boolean {
   LINK_PREFIX.lastIndex = from;
-  return localDestination(LINK_PREFIX.exec(text)?.[0] ?? "");
+  return localDestination(LINK_PREFIX.exec(text)?.[0] ?? "", start);
 }
 type Links = { open: boolean };
 function quoteDepth(text: string, at: number): number {
@@ -475,7 +494,7 @@ function quoteDepth(text: string, at: number): number {
 }
 // An angle-bracket link that starts with a local root and was not cleaned, as one that closes is, has no known end.
 const AT_ANGLE_OPEN = new RegExp(String.raw`${AT_LINK}<`, "g");
-const openAngleLink = (text: string) => [...text.matchAll(AT_ANGLE_OPEN)].some((match) => localStart(text, match.index + match[0].length));
+const openAngleLink = (text: string) => [...text.matchAll(AT_ANGLE_OPEN)].some((match) => localStart(text, match.index + match[0].length, BOUNDED_START));
 // A destination without angle brackets that starts with a local root is cleaned when its link is complete, and
 // otherwise marks the text as holding a link with no known end.
 function plainLinks(text: string, links: Links): string {
@@ -518,7 +537,7 @@ function plainLinks(text: string, links: Links): string {
   return result + text.slice(done);
 }
 const angleLinks = (text: string, links: Links = { open: false }) =>
-  plainLinks(text.replace(ANGLE_LINK, cleanAngle).replace(ANGLE_PATH, (destination) => CLOSING_TAG.test(destination) ? destination : cleanAngle(destination)), links);
+  plainLinks(text.replace(ANGLE_LINK, cleanAngle).replace(ANGLE_PATH, (destination: string, at: number, whole: string) => closingTag(destination, at - 1, whole) ? destination : cleanAngle(destination)), links);
 // A quoted path keeps its opening quote, so a link title holding one still reads as a title.
 const quotedPaths = (text: string) => text.replace(LOCAL_PATHS[QUOTED], (...args) => `${(args.at(-1) as { q: string }).q}<local path>`);
 const FILE_URL = 1;
