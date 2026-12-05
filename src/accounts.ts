@@ -46,16 +46,34 @@ export function accountsHomeFromEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Pla
   return path.join(env.XDG_STATE_HOME || path.join(home, ".local", "state"), "packdeck", "accounts");
 }
 
-function overlaps(a: string, b: string): boolean {
-  const left = path.resolve(a);
-  const right = path.resolve(b);
+// Where a path really leads: its deepest existing folder with every link and junction followed, then the
+// part not made yet. Two spellings of one folder, or a link into the library, compare as the same place.
+function realPath(value: string): string {
+  const resolved = path.resolve(value);
+  let existing = resolved;
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(existing), ...rest);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      const parent = path.dirname(existing);
+      if (parent === existing) return resolved;
+      rest.unshift(path.basename(existing));
+      existing = parent;
+    }
+  }
+}
+
+export function overlaps(a: string, b: string): boolean {
   const fold = process.platform === "win32" || process.platform === "darwin";
   const norm = (value: string) => (fold ? value.toLowerCase() : value);
   const inside = (child: string, parent: string) => {
     const relative = path.relative(norm(parent), norm(child));
-    return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+    return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
   };
-  return inside(left, right) || inside(right, left);
+  const pairs = [[path.resolve(a), path.resolve(b)], [realPath(a), realPath(b)]];
+  return pairs.some(([left, right]) => inside(left, right) || inside(right, left));
 }
 
 // By full path: a shell such as Git Bash puts its own whoami, which takes no /user, ahead of Windows' on PATH.
@@ -63,11 +81,34 @@ function system32(program: string): string {
   return path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", `${program}.exe`);
 }
 
+let userSid: string | undefined;
+
 function windowsUserSid(): string {
+  if (userSid) return userSid;
   const run = spawnSync(system32("whoami"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true });
   const sid = run.stdout?.match(/"(S-1-[0-9-]+)"/)?.[1];
   if (run.status !== 0 || !sid) throw new PackdeckError("cannot read this Windows account's security ID to protect the accounts folder");
+  userSid = sid;
   return sid;
+}
+
+function pause(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// Windows refuses to rename a file or folder while another process has it, or a file inside it, open; a
+// reader holds one only for a moment, so the rename is tried again for up to two seconds.
+function renameRetrying(from: string, to: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(code ?? "") || attempt >= 100) throw error;
+      pause(20);
+    }
+  }
 }
 
 function validAccount(value: unknown, route: RouteId): value is Account {
@@ -93,9 +134,11 @@ export function openAccounts(home: string, library: string) {
 
   // Owner-only: mode 700 on macOS and Linux, and on Windows an access list that keeps only this account,
   // with inheritance off, so files created inside get the same single entry. It runs before every write,
-  // since the folder may have been made or loosened by something else.
+  // since the folder may have been made, loosened or replaced by a link by something else.
   function secureFolder(): void {
     fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+    if (!fs.lstatSync(home).isDirectory()) throw new PackdeckError(`the accounts folder ${home} is a link; set PACKDECK_ACCOUNTS_HOME to a plain folder`);
+    if (overlaps(home, library)) throw new PackdeckError("the Packdeck accounts folder must be outside the Packdeck library; set PACKDECK_ACCOUNTS_HOME elsewhere");
     if (process.platform === "win32") {
       const sid = windowsUserSid();
       const run = spawnSync(system32("icacls"), [home, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`], { encoding: "utf8", windowsHide: true });
@@ -141,60 +184,71 @@ export function openAccounts(home: string, library: string) {
       } finally {
         fs.closeSync(fd);
       }
-      fs.renameSync(temporary, target);
+      renameRetrying(temporary, target);
     } finally {
       fs.rmSync(temporary, { force: true });
     }
   }
 
-  // One holder per account across processes: a folder whose creation is the claim. A holder that died leaves
-  // its folder behind; its process number shows it is gone, so the next caller removes it.
+  // One holder per account across processes. A claim is a folder that already holds its owner record, renamed
+  // into place in one step, so a lock never exists without its owner. A holder that died leaves its folder;
+  // a waiter that sees its process gone first creates recovery inside it, which only one waiter can, then
+  // reads the owner again, so it never retires a lock a live process has just claimed.
   async function withLock<T>(route: RouteId, signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
     secureFolder();
     const lock = path.join(home, `${route}.lock`);
+    const candidate = fs.mkdtempSync(path.join(home, `.${route}-claim-`));
     const deadline = Date.now() + LOCK_WAIT_MS;
-    for (;;) {
-      if (signal?.aborted) throw new PackdeckError("cancelled");
-      try {
-        fs.mkdirSync(lock);
-        break;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      }
-      if (holderGone(lock)) {
-        const retired = path.join(home, `.retired-${route}-lock-${randomUUID()}`);
+    try {
+      fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid }));
+      for (;;) {
+        if (signal?.aborted) throw signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError("cancelled");
         try {
-          await retire(lock, retired);
+          fs.renameSync(candidate, lock);
+          break;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          // Taken: POSIX answers EEXIST or ENOTEMPTY, Windows EPERM or EACCES, also when the lock it met is
+          // being retired at that moment; either way the next round looks again.
+          if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
         }
-        continue;
+        if (recoverDeadHolder(lock)) continue;
+        if (Date.now() > deadline) throw new PackdeckError(`another Packdeck process is refreshing or changing the ${route} sign-in; try again`);
+        await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
       }
-      if (Date.now() > deadline) throw new PackdeckError(`another Packdeck process is refreshing the ${route} sign-in; try again`);
-      await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
+    } finally {
+      fs.rmSync(candidate, { recursive: true, force: true });
     }
     try {
-      fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.pid, started: Date.now() }));
       return await operation();
     } finally {
-      await retire(lock, path.join(home, `.retired-${route}-lock-${randomUUID()}`));
+      const retired = path.join(home, `.retired-${route}-lock-${randomUUID()}`);
+      renameRetrying(lock, retired);
+      fs.rmSync(retired, { recursive: true, force: true });
     }
   }
 
-  // Windows refuses to rename a folder while another process has a file inside it open, which a waiter does
-  // for a moment when it reads owner.json; the refusal ends when that read does, so the rename is tried again.
-  async function retire(lock: string, retired: string): Promise<void> {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        fs.renameSync(lock, retired);
-        break;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(code ?? "") || attempt >= 100) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
+  function recoverDeadHolder(lock: string): boolean {
+    const claim = path.join(lock, "recovery");
+    let fd: number;
+    try {
+      fd = fs.openSync(claim, "wx");
+    } catch {
+      return false;
     }
-    fs.rmSync(retired, { recursive: true, force: true });
+    let moved = false;
+    try {
+      if (!holderGone(lock)) return false;
+      fs.closeSync(fd);
+      fd = -1;
+      const retired = path.join(home, `.retired-lock-${randomUUID()}`);
+      renameRetrying(lock, retired);
+      moved = true;
+      fs.rmSync(retired, { recursive: true, force: true });
+      return true;
+    } finally {
+      if (fd >= 0) fs.closeSync(fd);
+      if (!moved) fs.rmSync(claim, { force: true });
+    }
   }
 
   return {
@@ -208,25 +262,26 @@ export function openAccounts(home: string, library: string) {
         return account ? [{ id: route, route, label: account.label ?? null, connectedAt: account.connectedAt, expires: account.expires }] : [];
       });
     },
-    remove(id: string): { disconnected: RouteId } {
+    // Under the account's lock, so a refresh running now finishes first and cannot write the account back.
+    async remove(id: string): Promise<{ disconnected: RouteId }> {
       if (!isRoute(id)) throw new PackdeckError(`no account ${id}; accounts: ${ACCOUNT_ROUTES.join(", ")}`);
-      if (!fs.existsSync(file(id))) throw new PackdeckError(`no ${id} account is connected`);
-      fs.rmSync(file(id));
-      return { disconnected: id };
+      return withLock(id, undefined, async () => {
+        if (!fs.existsSync(file(id))) throw new PackdeckError(`no ${id} account is connected`);
+        fs.rmSync(file(id));
+        return { disconnected: id };
+      });
     },
   };
 }
 
 function holderGone(lock: string): boolean {
-  let owner: { pid?: unknown; started?: unknown };
+  let owner: { pid?: unknown };
   try {
     owner = JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8"));
   } catch {
-    // A holder writes its record right after claiming; a folder without one for a while was left by a crash.
-    try { return Date.now() - fs.statSync(lock).mtimeMs > 10_000; } catch { return false; }
+    return false;
   }
-  if (!Number.isSafeInteger(owner.pid) || (owner.pid as number) <= 0) return true;
-  if (owner.pid === process.pid) return false;
+  if (!Number.isSafeInteger(owner.pid) || (owner.pid as number) <= 0 || owner.pid === process.pid) return false;
   try {
     process.kill(owner.pid as number, 0);
     return false;
