@@ -202,6 +202,46 @@ test("checks every redirect target again and refuses one that reaches a private 
   await assert.rejects(fetchPublic("https://downloads.example.com/a.zip", downgrade.network), /http links are refused/);
 });
 
+// The IANA IPv6 special-purpose registry marks benchmarking (2001:2::/48) and the second documentation prefix
+// (3fff::/20) not globally reachable, and ORCHIDv2 (2001:20::/28) globally reachable.
+test("refuses IPv6 benchmarking and documentation addresses as a literal, a DNS answer and a redirect target, and allows ORCHIDv2", async () => {
+  for (const link of ["https://[3fff::1]/skills.zip", "https://[2001:2::1]/skills.zip"]) {
+    assert.throws(() => parseLink(link), /private and loopback/, link);
+  }
+  assert.equal(parseLink("https://[2001:20::1]/skills.zip").kind, "archive");
+  const answered = stubNetwork({}, { "docs.example.com": "3fff::1" });
+  await assert.rejects(fetchPublic("https://docs.example.com/skills.zip", answered.network), /private or loopback/);
+  assert.deepEqual(answered.requests, []);
+  const moved = stubNetwork({
+    "https://downloads.example.com/skills.zip": { status: 302, headers: { location: "https://bench.example.com/skills.zip" } },
+  }, { "downloads.example.com": "2a00:1450:4009::1", "bench.example.com": "2001:2::5" });
+  await assert.rejects(fetchPublic("https://downloads.example.com/skills.zip", moved.network), /private or loopback/);
+  assert.deepEqual(moved.requests, [{ url: "https://downloads.example.com/skills.zip", address: "2a00:1450:4009::1" }]);
+  const orchid = stubNetwork({ "https://orchid.example.com/skills.zip": { body: "zip" } }, { "orchid.example.com": "2001:20::5" });
+  assert.equal(String((await fetchPublic("https://orchid.example.com/skills.zip", orchid.network)).bytes), "zip");
+  assert.deepEqual(orchid.requests, [{ url: "https://orchid.example.com/skills.zip", address: "2001:20::5" }]);
+});
+
+test("Git's second address check refuses a documentation IPv6 answer before the forwarder dials, and dials an allowed IPv6 answer", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir);
+  // The redirect probe resolves first and gets a public answer; the check before the forwarder resolves again.
+  let lookups = 0;
+  const refused: FixtureServer = { sent: 0, dials: [] };
+  const rebinding: NetworkOptions = { lookup: async () => [lookups++ === 0 ? githubAddress : { address: "3fff::1", family: 6 }] };
+  await assert.rejects(stageLocalGithub(env, repo, undefined, { network: rebinding }, [], refused), /private or loopback/);
+  assert.equal(lookups, 2);
+  assert.deepEqual(refused.dials, []);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME!, "drafts")), []);
+  const orchid: ResolvedAddress = { address: "2001:20::5", family: 6 };
+  const allowed: FixtureServer = { sent: 0, dials: [] };
+  const draft = await stageLocalGithub(env, repo, undefined, { network: { lookup: async () => [orchid] } }, [], allowed);
+  assert.ok("choices" in draft);
+  assert.ok(allowed.dials!.length > 0);
+  for (const dial of allowed.dials!) assert.deepEqual(dial, { address: orchid, port: 443, servername: "github.com" });
+});
+
 test("refuses a link that asks for a sign-in", async () => {
   const { network } = stubNetwork({ "https://example.com/private.zip": { status: 401, headers: { "www-authenticate": "Basic" } } });
   await assert.rejects(fetchPublic("https://example.com/private.zip", network), /needs a sign-in/);

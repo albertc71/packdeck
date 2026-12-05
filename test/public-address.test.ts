@@ -1,12 +1,19 @@
 // Rule, from the import's goal ("refuse loopback/private/link-local addresses, checked after DNS and on each
 // redirect") and the README ("It refuses an address on a loopback, private, link-local or other non-public
 // network"): Packdeck treats an address as public only when it lies outside every network the IANA special-purpose
-// registries mark as not globally reachable, however the address is written - IPv4, or any IPv6 form that carries
-// an IPv4 address (mapped, compatible, NAT64 or 6to4), in full, compressed or upper-case spelling.
+// registries mark as not globally reachable, with the registry's more-specific globally reachable entries staying
+// public, whether the address is written as IPv4 or as IPv6, including IPv6 forms that carry an IPv4 address
+// (mapped, compatible, NAT64 or 6to4).
+//
+// Method: a property test with a fixed seed. No prover reads TypeScript, the rule is about values rather than
+// orders of events, and its cases - every IPv4 address and every 128-bit IPv6 address - are too many to run each
+// one. Each run tries 20,000 IPv4 addresses (half uniform, half at or inside a non-public range's edges), 20,000
+// IPv6 addresses (a quarter uniform, the rest at or inside a listed range's edges), each IPv6 one in four spellings
+// (full, zero-padded upper-case, compressed and dotted-tail), and 5,000 IPv4 addresses in each of four
+// IPv4-carrying IPv6 forms with the same four spellings. It samples spellings; it does not try every one.
 //
 // The expected answer comes from the range tables below, typed from the IANA IPv4 and IPv6 Special-Purpose Address
-// Registries and the IPv6 Global Unicast allocation (2000::/3), not from src/net-guard.ts. A fixed seed keeps the
-// test deterministic.
+// Registries and the IPv6 Global Unicast allocation (2000::/3), not from src/net-guard.ts.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { isPublicAddress } from "../src/net-guard.ts";
@@ -58,12 +65,15 @@ function v6Value(text: string): bigint {
 const carriesV4 = [v6Range("::ffff:0:0/96"), v6Range("::/96"), v6Range("64:ff9b::/96")];
 const sixToFour = v6Range("2002::/16");
 const v6NotPublic = ["2001::/23", "2001:db8::/32", "3fff::/20"].map(v6Range);
+// Entries inside 2001::/23 that the registry's Globally Reachable column marks True.
+const v6ReachableInside = ["2001:1::1/128", "2001:1::2/128", "2001:1::3/128", "2001:3::/32", "2001:4:112::/48", "2001:20::/28", "2001:30::/28"].map(v6Range);
 const globalUnicast = v6Range("2000::/3");
 const inside = (value: bigint, [start, end]: [bigint, bigint]) => value >= start && value <= end;
 
 function v6Public(value: bigint): boolean {
   if (carriesV4.some((range) => inside(value, range))) return v4Public(Number(value & 0xffffffffn));
   if (inside(value, sixToFour)) return v4Public(Number((value >> 80n) & 0xffffffffn));
+  if (v6ReachableInside.some((range) => inside(value, range))) return true;
   return inside(value, globalUnicast) && !v6NotPublic.some((range) => inside(value, range));
 }
 
@@ -108,7 +118,7 @@ function random128(next: () => number): bigint {
 }
 
 function v6Cases(next: () => number): bigint[] {
-  const ranges = [...carriesV4, sixToFour, ...v6NotPublic, globalUnicast, v6Range("fc00::/7"), v6Range("fe80::/10"), v6Range("ff00::/8"), v6Range("100::/64"), v6Range("64:ff9b:1::/48")];
+  const ranges = [...carriesV4, sixToFour, ...v6NotPublic, ...v6ReachableInside, globalUnicast, v6Range("fc00::/7"), v6Range("fe80::/10"), v6Range("ff00::/8"), v6Range("100::/64"), v6Range("64:ff9b:1::/48")];
   const top = (1n << 128n) - 1n;
   const values: bigint[] = [];
   for (let index = 0; index < CASES; index += 1) {
@@ -131,24 +141,26 @@ test("an IPv4 address is public only outside every network the IANA registry mar
   }
 });
 
-test("an IPv6 address is public only inside 2000::/3 and outside its special-purpose networks, in every spelling, and one carrying an IPv4 address follows that address", () => {
+test("an IPv6 address is public only inside 2000::/3 and outside its special-purpose networks, in four spellings, and one carrying an IPv4 address follows that address", () => {
   for (const value of v6Cases(random(SEED + 1))) {
     const expected = v6Public(value);
     for (const spelling of spellings(value)) assert.equal(isPublicAddress(spelling), expected, spelling);
   }
 });
 
-test("addresses the generated cases first caught are refused", () => {
-  // Benchmarking (2001:2::/48), ORCHIDv2 (2001:20::/28), the second documentation prefix (3fff::/20) and an address
-  // under 64:ff9b::/32 but outside the NAT64 /96 were all taken as public before.
-  for (const address of ["2001:2::1", "2001:20::1", "3fff::", "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff", "64:ff9b:0:0:1::808:808"]) {
+test("addresses the generated cases first caught are refused, and reachable entries inside 2001::/23 are not", () => {
+  // Benchmarking (2001:2::/48), the retired ORCHID (2001:10::/28), the second documentation prefix (3fff::/20) and an
+  // address under 64:ff9b::/32 but outside the NAT64 /96 were all taken as public before.
+  for (const address of ["2001:2::1", "2001:10::1", "3fff::", "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff", "64:ff9b:0:0:1::808:808", "2001:1::4"]) {
     assert.equal(isPublicAddress(address), false, address);
   }
-  assert.equal(isPublicAddress("3fff:1000::"), true);
-  assert.equal(isPublicAddress("2001:200::1"), true);
+  // ORCHIDv2, drone remote ID, AMT, AS112 and the PCP anycast address are globally reachable in the registry.
+  for (const address of ["2001:20::1", "2001:30::1", "2001:3::1", "2001:4:112::1", "2001:1::1", "3fff:1000::", "2001:200::1"]) {
+    assert.equal(isPublicAddress(address), true, address);
+  }
 });
 
-test("each IPv4 address gives the same answer in every IPv6 form that carries it", () => {
+test("each IPv4 address gives the same answer in each IPv6 form that carries it", () => {
   for (const value of v4Cases(random(SEED + 2)).slice(0, CASES / 4)) {
     const expected = v4Public(value);
     const forms = [0xffff00000000n, 0n, 0x64ff9bn << 96n].map((prefix) => prefix | BigInt(value));
