@@ -243,6 +243,12 @@ test("a request never carries a credential from the draft's files or this comput
   // is refused whenever a file holds a credential, so fewer than half go out.
   assert.ok(sent > 100, `sent ${sent} of 300 requests`);
 });
+// A process id that just ended, for a lock left by a stopped validate. It is taken at each stop: Windows soon gives an
+// ended process's id to a new process, and a lock naming a running process is rightly read as busy.
+function endedPid(): number {
+  return spawnSync(process.execPath, ["-e", ""]).pid!;
+}
+
 // Intent: the review of the AI build part asked that a validate stopped on either side of the draft.json save, its
 // one commit point, never loses the last good preview. Rule: a validate that fails at any one file-system step, or
 // stops there as a killed process would, leaves the draft holding its earlier preview or the new one, whole and
@@ -275,7 +281,6 @@ test("a validate stopped or failing at any file-system step keeps the earlier pr
     if (earlier) engine.validateDraft(id, reply(1));
     return { id, folder: path.join(env.PACKDECK_HOME, "drafts", id) };
   };
-  const ended = spawnSync(process.execPath, ["-e", ""]).pid!;
   const drafts = path.resolve(env.PACKDECK_HOME, "drafts");
   let tried = 0;
   for (const earlier of [false, true]) {
@@ -293,7 +298,7 @@ test("a validate stopped or failing at any file-system step keeps the earlier pr
         try { engine.validateDraft(id, reply(2)); } catch (error) { assert.match((error as Error).message, /interrupted/, label); } finally { stop.restore(); }
         // A stopped process leaves its library lock behind, naming a process that is no longer running.
         const owner = path.join(env.PACKDECK_HOME, ".write-lock", "owner.json");
-        if (mode === "stops" && fs.existsSync(owner)) fs.writeFileSync(owner, JSON.stringify({ pid: ended }));
+        if (mode === "stops" && fs.existsSync(owner)) fs.writeFileSync(owner, JSON.stringify({ pid: endedPid() }));
         const record = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8"));
         const round = record.preview ? record.preview.description : null;
         assert.ok((earlier ? ["Round 1.", "Round 2."] : [null, "Round 2."]).includes(round), `${label}: preview ${round}`);
@@ -392,13 +397,12 @@ test("a validate cut while recovering from an earlier cut validate still keeps a
   const files = (round: number) => [{ path: "notes/SKILL.md", text: SKILL }, { path: "notes/reference/round.md", text: `Round ${round}.\n` }, { path: "notes/reference/guide.md", text: `Guide for round ${round}.\n` }];
   const reply = (round: number) => JSON.stringify({ name: "notes", description: `Round ${round}.`, files: files(round) });
   const whole = (round: number) => new Map([["notes", "<folder>"], ["notes/reference", "<folder>"], ...files(round).map((file) => [file.path, file.text] as [string, string])]);
-  const ended = spawnSync(process.execPath, ["-e", ""]).pid!;
   const drafts = path.resolve(env.PACKDECK_HOME, "drafts");
   const owner = path.join(env.PACKDECK_HOME, ".write-lock", "owner.json");
   const cut = (id: string, round: number, at: number, mode: "fails" | "stops", label: string) => {
     const stop = interrupt(drafts, at, mode);
     try { engine.validateDraft(id, reply(round)); } catch (error) { assert.match((error as Error).message, /interrupted/, label); } finally { stop.restore(); }
-    if (mode === "stops" && fs.existsSync(owner)) fs.writeFileSync(owner, JSON.stringify({ pid: ended }));
+    if (mode === "stops" && fs.existsSync(owner)) fs.writeFileSync(owner, JSON.stringify({ pid: endedPid() }));
     return stop.calls();
   };
   const holds = (id: string, folder: string, allowed: (string | null)[], label: string) => {
