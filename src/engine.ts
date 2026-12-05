@@ -13,6 +13,7 @@ import {
   addPackAtomic,
   assertUniqueNames,
   ensureHome,
+  fileStep,
   loadPacks,
   loadProfiles,
   loadSettings,
@@ -231,6 +232,8 @@ export function openEngine(options: EngineOptions) {
       saveSwitches(options.home, []);
     },
   };
+  // A draft step's file system failure is named by the step and the system's error code, never by a path: a draft's
+  // paths and the library's may hold names a request never shows.
   return {
     ...engine,
     add: (...args: Parameters<typeof engine.add>) => withWriteLock(options.home, () => engine.add(...args)),
@@ -244,15 +247,15 @@ export function openEngine(options: EngineOptions) {
     skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => withWriteLock(options.home, () => engine.skillSwitch(...args)),
     setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => withWriteLock(options.home, () => engine.setSingleSkillSwitch(...args)),
     restore: () => withWriteLock(options.home, () => engine.restore()),
-    stageMix: (...args: Parameters<typeof engine.stageMix>) => withWriteLock(options.home, () => engine.stageMix(...args)),
-    stageFolder: (...args: Parameters<typeof engine.stageFolder>) => withWriteLock(options.home, () => engine.stageFolder(...args)),
-    stageBuild: (...args: Parameters<typeof engine.stageBuild>) => withWriteLock(options.home, () => engine.stageBuild(...args)),
-    inspectDraft: (...args: Parameters<typeof engine.inspectDraft>) => withWriteLock(options.home, () => engine.inspectDraft(...args)),
-    draftRequest: (...args: Parameters<typeof engine.draftRequest>) => withWriteLock(options.home, () => engine.draftRequest(...args)),
-    validateDraft: (...args: Parameters<typeof engine.validateDraft>) => withWriteLock(options.home, () => engine.validateDraft(...args)),
-    confirmDraft: (...args: Parameters<typeof engine.confirmDraft>) => withWriteLock(options.home, () => engine.confirmDraft(...args)),
-    cancelDraft: (...args: Parameters<typeof engine.cancelDraft>) => withWriteLock(options.home, () => engine.cancelDraft(...args)),
-    check: (...args: Parameters<typeof engine.check>) => withWriteLock(options.home, () => engine.check(...args)),
+    stageMix: (...args: Parameters<typeof engine.stageMix>) => fileStep("stage the mix", () => withWriteLock(options.home, () => engine.stageMix(...args))),
+    stageFolder: (...args: Parameters<typeof engine.stageFolder>) => fileStep("stage the folder", () => withWriteLock(options.home, () => engine.stageFolder(...args))),
+    stageBuild: (...args: Parameters<typeof engine.stageBuild>) => fileStep("stage the build", () => withWriteLock(options.home, () => engine.stageBuild(...args))),
+    inspectDraft: (...args: Parameters<typeof engine.inspectDraft>) => fileStep("read the draft", () => withWriteLock(options.home, () => engine.inspectDraft(...args))),
+    draftRequest: (...args: Parameters<typeof engine.draftRequest>) => fileStep("make the request", () => withWriteLock(options.home, () => engine.draftRequest(...args))),
+    validateDraft: (...args: Parameters<typeof engine.validateDraft>) => fileStep("validate the reply", () => withWriteLock(options.home, () => engine.validateDraft(...args))),
+    confirmDraft: (...args: Parameters<typeof engine.confirmDraft>) => fileStep("save the draft as a pack", () => withWriteLock(options.home, () => engine.confirmDraft(...args))),
+    cancelDraft: (...args: Parameters<typeof engine.cancelDraft>) => fileStep("cancel the draft", () => withWriteLock(options.home, () => engine.cancelDraft(...args))),
+    check: (...args: Parameters<typeof engine.check>) => fileStep("check the draft", () => withWriteLock(options.home, () => engine.check(...args))),
   };
 }
 

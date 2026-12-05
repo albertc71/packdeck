@@ -291,7 +291,7 @@ function interrupt(drafts: string, at: number | null, mode: "fails" | "stops") {
     (fs as Record<string, unknown>)[name] = (...args: unknown[]) => {
       const counted = path.resolve(String(args[0])).startsWith(drafts + path.sep);
       if (counted) calls += 1;
-      if (at !== null && ((counted && calls === at) || (mode === "stops" && calls >= at))) throw Object.assign(new Error("interrupted"), { code: "EIO" });
+      if (at !== null && ((counted && calls === at) || (mode === "stops" && calls >= at))) throw Object.assign(new Error(`EIO: interrupted, ${String(args[0])}`), { code: "EIO" });
       return (originals[name] as (...values: unknown[]) => unknown)(...args);
     };
   }
@@ -320,7 +320,7 @@ test("a validate stopped or failing at any file-system step keeps the earlier pr
         const { id, folder } = start(earlier);
         const stop = interrupt(drafts, at, mode);
         // A failure after the save may be passed over, since the new preview is already whole.
-        try { engine.validateDraft(id, reply(2)); } catch (error) { assert.match((error as Error).message, /interrupted/, label); } finally { stop.restore(); }
+        try { engine.validateDraft(id, reply(2)); } catch (error) { assert.match((error as Error).message, /^(?:invalid reply: )?this computer cannot [^()]+ \(EIO\)$/, label); } finally { stop.restore(); }
         // A stopped process leaves its library lock behind, naming a process that is no longer running.
         const owner = path.join(env.PACKDECK_HOME, ".write-lock", "owner.json");
         if (mode === "stops" && fs.existsSync(owner)) fs.writeFileSync(owner, JSON.stringify({ pid: endedPid() }));
@@ -426,7 +426,7 @@ test("a validate cut while recovering from an earlier cut validate still keeps a
   const owner = path.join(env.PACKDECK_HOME, ".write-lock", "owner.json");
   const cut = (id: string, round: number, at: number, mode: "fails" | "stops", label: string) => {
     const stop = interrupt(drafts, at, mode);
-    try { engine.validateDraft(id, reply(round)); } catch (error) { assert.match((error as Error).message, /interrupted/, label); } finally { stop.restore(); }
+    try { engine.validateDraft(id, reply(round)); } catch (error) { assert.match((error as Error).message, /^(?:invalid reply: )?this computer cannot [^()]+ \(EIO\)$/, label); } finally { stop.restore(); }
     if (mode === "stops" && fs.existsSync(owner)) fs.writeFileSync(owner, JSON.stringify({ pid: endedPid() }));
     return stop.calls();
   };
