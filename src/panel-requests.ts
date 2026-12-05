@@ -180,7 +180,7 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.tags.batch": ({ keys, add, remove, set }: { keys: string[]; add?: string[]; remove?: string[]; set?: string[] }) =>
       engine.batchTags(keys, { add, remove, set }),
     "packdeck.profile.remove": ({ name, pack, skill }: { name: string; pack: string; skill?: string }) => engine.removeFromProfile(name, pack, skill),
-    "packdeck.pack.remove": ({ pack }: { pack: string }) => { engine.removePack(pack); return { removed: true }; },
+    "packdeck.pack.remove": ({ pack }: { pack: string }) => { const effects = engine.removePack(pack); return { removed: true, effects }; },
     "packdeck.fingerprint": () => engine.fingerprint(),
     "packdeck.profile.switch": ({ name, enabled }: { name: string; enabled: boolean }) => enabled ? engine.on(name) : engine.off(name),
     "packdeck.profile.allOff": () => engine.allProfilesOff(),

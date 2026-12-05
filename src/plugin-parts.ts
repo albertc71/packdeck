@@ -4,6 +4,7 @@ import path from "node:path";
 import { commandLine, hookWords, launchOf, LIMITS, setsStartupEnv } from "./checks.ts";
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
 import { reachedThroughLink } from "./paths.ts";
+import { readBlockValue } from "./yaml-block.ts";
 import type { PackRecord } from "./types.ts";
 
 // A plugin's commands, subagents, hooks and tool servers, read from Packdeck's own copy of a pack. Nothing here runs
@@ -29,16 +30,31 @@ const WRAPPERS = new Set(["env", "exec", "command", "nohup", "time", "nice", "su
 // inherited keys.
 const EVENT_NAME = /^[A-Z][A-Za-z]{0,63}$/;
 
-export interface TextPart {
+// A command, subagent or skill file and the hooks and tool servers its own front matter declares. Each declaration
+// is a part of its own that needs its own yes; Packdeck writes the file without them and puts back only the ones with
+// a current yes, in the same file, so each runs where it was declared.
+export interface TextFile {
+  // Relative to the plugin root.
+  file: string;
+  // The file without the front matter keys that declare hooks or tool servers, or null when its front matter is in a
+  // form Packdeck does not read, so it could declare parts Packdeck cannot see.
+  written: Buffer | null;
+  // The keys taken out.
+  embedded: string[];
+  // Keys whose value Packdeck could not read, so none of its declarations can be offered.
+  unreadable: string[];
+  // Tool servers a subagent names by name only, which start nothing of their own and are written back as they are.
+  references: string[];
+  // Whether its tool servers were given as a list, the subagent form, rather than a map.
+  serverList: boolean;
+}
+
+export interface TextPart extends TextFile {
   kind: "command" | "agent";
   packId: string;
   // Path under the commands or agents folder it was found in, such as git/commit.md.
   name: string;
-  file: string;
   bytes: Buffer;
-  // Front matter keys that declare hooks or tool servers. Such a file is written for no agent, since Packdeck cannot
-  // read those declarations to ask about each.
-  embedded: string[];
 }
 
 export interface ExecPart {
@@ -56,8 +72,11 @@ export interface ExecPart {
   label: string;
   // The command exactly as the config gives it, or a remote server's address.
   command: string;
-  // The program and each argument as the agent receives them, or null for a remote server.
+  // The program and each argument as the config gives them, or null for a remote server.
   launch: string[] | null;
+  // Where the installed program it starts was found, which is what Packdeck writes in its place, or null when it
+  // starts a file in the pack or is a remote server.
+  program: string | null;
   host: string | null;
   // The entry as the config gives it.
   entry: Record<string, unknown>;
@@ -70,12 +89,16 @@ export interface ExecPart {
   hash: string;
   // Why Packdeck will never switch it on, or null.
   refused: string | null;
+  // Set when the part is declared in a command, subagent or skill's front matter, which config names.
+  inText?: true;
 }
 
 export interface PluginParts {
   root: string;
   commands: TextPart[];
   agents: TextPart[];
+  // The pack's skills under this root, with what their front matter declares.
+  skills: TextFile[];
   hooks: ExecPart[];
   servers: ExecPart[];
   // Files Packdeck keeps for these parts, relative to the plugin root.
@@ -204,34 +227,47 @@ function listed(value: unknown): string[] {
   return (Array.isArray(value) ? value : [value]).filter((item): item is string => typeof item === "string" && item.trim() !== "");
 }
 
-// The front matter keys of a Markdown file that make an agent run programs.
-export function embeddedKeys(bytes: Buffer): string[] {
-  const fields = readFrontMatter(bytes.toString("utf8")).fields;
-  return EMBEDDED_KEYS.filter((key) => fields.has(key));
-}
-
-// A Markdown file's bytes with the front matter keys that make an agent run programs taken out, keeping the rest of
-// the file as it is; null when the keys cannot be taken out cleanly. A key runs to the next line that starts at
-// column 0 with anything but a list dash, which covers every continuation the front matter reader accepts, and the
-// result is read again so nothing it still finds is written.
-export function withoutEmbedded(bytes: Buffer): Buffer | null {
+// A Markdown file as Packdeck writes it for an agent: its front matter without the keys that make an agent run
+// programs, and the rest as it is; removed names the keys taken out. Every top-level line must be a plain key, so a
+// form an agent's YAML reader could turn into such a key where Packdeck sees none - a flow mapping, a merge key, an
+// escaped or explicit key - makes it null, and the file is written for no agent. A key runs to the next line that
+// starts at column 0 with anything but a list dash, and the result is read again so nothing it still finds is written.
+export function gateFrontMatter(bytes: Buffer): { bytes: Buffer; removed: string[]; values: Map<string, unknown> } | null {
   const text = bytes.toString("utf8");
   const lines = text.split(/(?<=\n)/);
   const plain = (line: string) => line.replace(/\r?\n$/, "");
-  if (plain(lines[0]?.replace(/^\uFEFF/, "") ?? "").trim() !== "---") return null;
+  if (plain(lines[0]?.replace(/^﻿/, "") ?? "").trim() !== "---") {
+    // Front matter must open the file; one opened after blank lines is refused rather than guessed about.
+    return lines.find((line) => plain(line).trim() !== "")?.replace(/^﻿/, "").trim() === "---" ? null : { bytes, removed: [], values: new Map() };
+  }
   const end = lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)\s*$/.test(plain(line)));
   if (end < 0) return null;
+  const continues = (line: string) => /^[ \t]/.test(line) || /^-(?:[ \t]|$)/.test(plain(line)) || plain(line).trim() === "";
   const kept: string[] = [lines[0]];
+  const removed = new Set<string>();
+  // Each removed key's value as readBlockValue reads it; undefined when it is in a form Packdeck does not read.
+  const values = new Map<string, unknown>();
   for (let index = 1; index < end; index++) {
-    const match = /^(?:"([^"\\]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*:/.exec(lines[index]);
-    if (!match || !EMBEDDED_KEYS.includes(match[1] ?? match[2] ?? match[3])) {
+    if (continues(lines[index]) || lines[index].startsWith("#")) {
       kept.push(lines[index]);
       continue;
     }
-    while (index + 1 < end && !/^[^\s-]/.test(plain(lines[index + 1])) && !/^-[^\s]/.test(plain(lines[index + 1]))) index++;
+    const match = /^(?:([A-Za-z0-9_-]+)|"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)')[ \t]*:(?:[ \t]|$)/.exec(plain(lines[index]));
+    if (!match) return null;
+    const key = match[1] ?? match[2] ?? match[3];
+    if (!EMBEDDED_KEYS.includes(key)) {
+      kept.push(lines[index]);
+      continue;
+    }
+    if (removed.has(key)) return null;
+    removed.add(key);
+    const body: string[] = [];
+    while (index + 1 < end && continues(lines[index + 1])) body.push(lines[++index]);
+    values.set(key, readBlockValue(plain(lines[index - body.length]).slice(match[0].length), body));
   }
   const result = Buffer.from([...kept, ...lines.slice(end)].join(""), "utf8");
-  return embeddedKeys(result).length === 0 ? result : null;
+  const fields = readFrontMatter(result.toString("utf8")).fields;
+  return EMBEDDED_KEYS.some((key) => fields.has(key)) ? null : { bytes: result, removed: [...removed], values };
 }
 
 // Shows a word from a pack as a terminal cannot redraw it: control, direction and invisible characters become
@@ -244,9 +280,10 @@ function programName(token: string): string {
   return path.basename(posix(token)).toLowerCase().replace(/\.(?:cmd|exe|bat|ps1|com)$/, "");
 }
 
-// A program counts as already installed when it is an absolute path to a file, or a bare name found on PATH as the
-// system would start it. A relative path depends on the folder the agent starts in, so it counts as neither.
-export function installed(word: string, env: NodeJS.ProcessEnv = process.env): boolean {
+// Where an already installed program is: an absolute path to a file, or a bare name found on PATH as the system would
+// start it. A relative path depends on the folder the agent starts in, so it is neither. Packdeck writes the path it
+// found, so the agent starts the program that was checked rather than whatever its own PATH finds first.
+export function installedAt(word: string, env: NodeJS.ProcessEnv = process.env): string | null {
   const isFile = (file: string) => {
     try {
       return fs.statSync(file).isFile();
@@ -254,12 +291,29 @@ export function installed(word: string, env: NodeJS.ProcessEnv = process.env): b
       return false;
     }
   };
-  if (path.isAbsolute(word)) return isFile(word);
-  if (/[\\/]/.test(word)) return false;
+  if (path.isAbsolute(word)) return isFile(word) ? path.resolve(word) : null;
+  if (/[\\/]/.test(word)) return null;
   const pathKey = Object.keys(env).find((key) => key.toUpperCase() === "PATH");
-  const folders = (pathKey ? env[pathKey] ?? "" : "").split(path.delimiter).filter(Boolean);
-  const extensions = process.platform === "win32" ? ["", ...(env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)] : [""];
-  return folders.some((folder) => extensions.some((extension) => isFile(path.join(folder, word + extension))));
+  const folders = (pathKey ? env[pathKey] ?? "" : "").split(path.delimiter).filter((folder) => path.isAbsolute(folder));
+  // Windows starts a bare name only through one of its program extensions, given or added.
+  const known = (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean);
+  const extensions = process.platform !== "win32" || known.some((extension) => word.toUpperCase().endsWith(extension.toUpperCase())) ? [""] : known;
+  for (const folder of folders) {
+    for (const extension of extensions) {
+      const file = path.join(folder, word + extension);
+      if (isFile(file)) return file;
+    }
+  }
+  return null;
+}
+
+// JSON with object keys sorted, so one declaration always reads as the same text.
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
 }
 
 export function partId(packId: string, root: string, kind: ExecPart["kind"], config: string, key: string): string {
@@ -275,16 +329,19 @@ interface RootContext {
   reader: PackReader;
   seen: Set<string>;
   bytes: number;
+  // Each folder's files, or why they cannot be taken, and each file's digest, worked out once for the root.
+  listings: Map<string, string[] | string>;
   digests: Map<string, string>;
 }
 
 // Judges a program word: a file inside the plugin root, an installed program, or neither.
-function locate(word: string, context: RootContext): { inside: string } | { installed: true } | null {
+function locate(word: string, context: RootContext): { inside: string } | { installed: string } | null {
   if (word.startsWith(ROOT_MARK)) {
     const relative = underRoot(word.slice(ROOT_MARK.length).replace(/^[\\/]+/, ""));
     return relative && relative !== "." && context.reader.read(path.join(context.root, relative)) ? { inside: relative } : null;
   }
-  return installed(word) ? { installed: true } : null;
+  const found = installedAt(word);
+  return found ? { installed: found } : null;
 }
 
 // What a file the agent starts directly runs first: the program its first line names, which must pass the same rules
@@ -302,19 +359,21 @@ function interpreterLine(bytes: Buffer): string | null {
   const name = programName(words[at]);
   if (launchOf(words.slice(at)).runner || FETCHERS.has(name) || WRAPPERS.has(name)) return `its first line starts ${words[at]}, which can run code Packdeck cannot see`;
   // A first line is read on macOS and Linux only, where the program must be installed there.
-  if (process.platform !== "win32" && !installed(words[at])) return `its first line starts ${words[at]}, which is not installed on this computer`;
+  if (process.platform !== "win32" && !installedAt(words[at])) return `its first line starts ${words[at]}, which is not installed on this computer`;
   return null;
 }
 
 // One launch policy for hooks and tool servers: the program the agent starts, and the code that program runs, must
 // each be either a file in the pack, which the person's yes covers byte for byte, or an installed program that runs
 // no code Packdeck cannot see. Package runners, programs that fetch code, wrappers and inline code are refused.
-function judgeLaunch(tokens: string[], context: RootContext): { refused: string | null; named: string[]; entryPoints: string[] } {
+type Judged = { refused: string | null; named: string[]; entryPoints: string[]; program: string | null };
+
+function judgeLaunch(tokens: string[], context: RootContext): Judged {
   const named = tokens
     .filter((token) => token.includes(ROOT_MARK))
     .map((token) => underRoot(token.slice(token.indexOf(ROOT_MARK) + ROOT_MARK.length).replace(/^[\\/]+/, "")))
     .filter((item): item is string => item !== null && item !== ".");
-  const refuse = (refused: string) => ({ refused, named, entryPoints: [] });
+  const refuse = (refused: string): Judged => ({ refused, named, entryPoints: [], program: null });
   const launch = launchOf(tokens.map((token) => token.replaceAll(ROOT_MARK, "plugin-root")));
   if (launch.runner) return refuse(`it starts through the package runner ${launch.runner}, which downloads code each time`);
   const program = locate(tokens[0], context);
@@ -323,7 +382,7 @@ function judgeLaunch(tokens: string[], context: RootContext): { refused: string 
     const file = path.join(context.root, program.inside);
     if (!context.reader.executable(file)) return refuse(`it runs ${program.inside} directly, which is not marked executable`);
     const first = interpreterLine(context.reader.read(file)!);
-    return first ? refuse(first) : { refused: null, named, entryPoints: [program.inside] };
+    return first ? refuse(first) : { refused: null, named, entryPoints: [program.inside], program: null };
   }
   const name = programName(tokens[0]);
   if (FETCHERS.has(name)) return refuse(`it starts through ${name}, which can download and run code`);
@@ -331,14 +390,15 @@ function judgeLaunch(tokens: string[], context: RootContext): { refused: string 
   if (INTERPRETERS.has(name)) {
     const script = tokens[1] === undefined ? null : locate(tokens[1], context);
     if (!script || !("inside" in script)) return refuse(`it runs ${name} with code that is not a file in the pack, such as an option or inline code`);
-    return { refused: null, named, entryPoints: [] };
+    return { refused: null, named, entryPoints: [], program: program.installed };
   }
   if (launch.unverified) return refuse("it starts through a shell or script Packdeck cannot read, so Packdeck cannot rule out a package runner");
-  return { refused: null, named, entryPoints: [] };
+  return { refused: null, named, entryPoints: [], program: program.installed };
 }
 
 // The files a part brings with it: each file it names under the plugin root, and when that file sits in a folder below
-// the root, the whole folder, since a script may load what sits beside it. They count against the root's limit once.
+// the root, the whole folder, since a script may load what sits beside it. Each folder is walked and each file counted
+// against the root's limit once, however many parts name it.
 function supportFiles(named: string[], context: RootContext): Map<string, Buffer> | string {
   const files = new Map<string, Buffer>();
   const add = (relative: string): string | null => {
@@ -353,54 +413,87 @@ function supportFiles(named: string[], context: RootContext): Map<string, Buffer
     files.set(relative, read);
     return null;
   };
-  for (const relative of named) {
-    const folder = path.posix.dirname(relative);
-    if (folder === ".") {
-      const problem = add(relative);
-      if (problem) return problem;
-      continue;
-    }
-    if (!context.reader.folder(path.join(context.root, folder))) return `${folder} is not a plain folder in the pack`;
+  const listing = (folder: string): string[] | string => {
+    const known = context.listings.get(folder);
+    if (known !== undefined) return known;
+    const found: string[] = [];
     const visit = (current: string): string | null => {
       for (const entry of context.reader.list(path.join(context.root, current))) {
         const relativeEntry = `${current}/${entry.name}`;
         if (entry.isSymbolicLink()) return `${relativeEntry} is a link`;
-        const problem = entry.isDirectory() ? visit(relativeEntry) : entry.isFile() ? add(relativeEntry) : `${relativeEntry} is not a regular file`;
-        if (problem) return problem;
+        if (entry.isDirectory()) {
+          const problem = visit(relativeEntry);
+          if (problem) return problem;
+        } else if (entry.isFile()) found.push(relativeEntry);
+        else return `${relativeEntry} is not a regular file`;
+        if (found.length > SUPPORT_LIMITS.files) return "the files its plugin's hooks and tool servers bring are too many or too large";
       }
       return null;
     };
-    const problem = visit(folder);
-    if (problem) return problem;
+    const result = context.reader.folder(path.join(context.root, folder)) ? visit(folder) ?? found : `${folder} is not a plain folder in the pack`;
+    context.listings.set(folder, result);
+    return result;
+  };
+  for (const relative of named) {
+    const folder = path.posix.dirname(relative);
+    const members = folder === "." ? [relative] : listing(folder);
+    if (typeof members === "string") return members;
+    for (const member of members) {
+      const problem = add(member);
+      if (problem) return problem;
+    }
   }
   return files;
 }
 
-function hashOf(context: RootContext, kind: string, config: string, key: string, support: Map<string, Buffer>, entryPoints: string[]): string {
+// A part's hash covers its own declaration - its event and matcher or its name, and its entry - and every file it
+// brings, so an edit to another entry in the same config leaves its yes standing.
+function hashOf(context: RootContext, kind: string, config: string, key: string, declared: unknown, support: Map<string, Buffer>, entryPoints: string[]): string {
   const hash = createHash("sha256");
-  for (const item of [context.packId, context.rootName, kind, config, key, context.digests.get(config) ?? ""]) hash.update(`${item}\0`);
-  for (const [file, bytes] of [...support.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-    hash.update(`${file}\0${entryPoints.includes(file) ? "x" : "-"}\0${bytes.length}\0`).update(bytes);
+  for (const item of [context.packId, context.rootName, kind, config, key, canonical(declared)]) hash.update(`${item}\0`);
+  for (const file of [...support.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    let digest = context.digests.get(file);
+    if (digest === undefined) {
+      digest = sha256(support.get(file)!);
+      context.digests.set(file, digest);
+    }
+    hash.update(`${file}\0${entryPoints.includes(file) ? "x" : "-"}\0${digest}\0`);
   }
   return hash.digest("hex");
 }
 
-function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused">, judged: { refused: string | null; named: string[]; entryPoints: string[] }): ExecPart {
+function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program">, declared: unknown, judged: Judged): ExecPart {
   const support = judged.refused ? new Map<string, Buffer>() : supportFiles(judged.named, context);
   const refused = typeof support === "string" ? support : judged.refused;
   const kept = typeof support === "string" ? new Map<string, Buffer>() : support;
   const entryPoints = refused ? [] : judged.entryPoints;
-  return { ...part, support: kept, entryPoints, hash: hashOf(context, part.kind, part.config, part.key, kept, entryPoints), refused };
+  return { ...part, program: refused ? null : judged.program, support: kept, entryPoints, hash: hashOf(context, part.kind, part.config, part.key, declared, kept, entryPoints), refused };
 }
+
+const refusedAs = (refused: string): Judged => ({ refused, named: [], entryPoints: [], program: null });
+const URL_FIELDS = ["url", "serverUrl", "httpUrl"];
+const TRANSPORTS = new Set(["stdio", "http", "sse"]);
 
 function serverPart(context: RootContext, config: string, name: string, server: Record<string, unknown>): ExecPart {
   const key = name;
   const base = { id: partId(context.packId, context.rootName, "server", config, key), packId: context.packId, kind: "server" as const, root: context.rootName, alias: context.alias, config, key, label: `tool server ${name}`, entry: server };
-  const url = ["url", "serverUrl", "httpUrl"].map((field) => server[field]).find((value): value is string => typeof value === "string" && value.trim() !== "");
+  const declared = { name, server };
+  const urls = URL_FIELDS.filter((field) => server[field] !== undefined);
+  const url = urls.length > 0 && typeof server[urls[0]] === "string" ? (server[urls[0]] as string) : null;
+  const type = server.type;
+  // One way to reach the server, which Packdeck writes in each agent's own fields; a declaration that names two, or
+  // a transport Packdeck does not write, is refused rather than written in a form an agent could read either way.
+  const transport =
+    type !== undefined && (typeof type !== "string" || !TRANSPORTS.has(type)) ? `its type ${literal(String(type))} is not one Packdeck writes`
+    : server.command !== undefined && urls.length > 0 ? "it names both a program and an address"
+    : urls.length > 1 ? "it names its address in more than one field"
+    : server.command !== undefined && type !== undefined && type !== "stdio" ? `its type is ${type} but it names a program`
+    : server.command === undefined && type === "stdio" ? "its type is stdio but it names no program"
+    : null;
   if (typeof server.command !== "string" || !server.command.trim()) {
     let host: string | null = null;
-    let refused: string | null = url ? null : "it names neither a program nor an address";
-    if (url) {
+    let refused: string | null = transport ?? (url ? null : "it names neither a program nor an address");
+    if (url && !refused) {
       try {
         const parsed = new URL(url);
         if (parsed.protocol !== "https:" && parsed.protocol !== "http:") refused = "its address is not a web address";
@@ -409,16 +502,23 @@ function serverPart(context: RootContext, config: string, name: string, server: 
         refused = "its address cannot be read";
       }
     }
-    return finish(context, { ...base, command: url ?? "", launch: null, host }, { refused, named: [], entryPoints: [] });
+    const headers = server.headers;
+    if (!refused && headers !== undefined && (!headers || typeof headers !== "object" || Array.isArray(headers) || Object.values(headers).some((value) => typeof value !== "string"))) {
+      refused = "its headers are not a map of text";
+    }
+    return finish(context, { ...base, command: url ?? "", launch: null, host }, declared, refused ? refusedAs(refused) : { refused: null, named: [], entryPoints: [], program: null });
   }
   const args = server.args === undefined ? [] : Array.isArray(server.args) && server.args.every((arg) => typeof arg === "string") ? (server.args as string[]) : null;
   const command = commandLine(server.command, args ?? []);
   const launch = [server.command, ...(args ?? [])];
   const part = { ...base, command, launch, host: null };
-  if (!args) return finish(context, part, { refused: "its args are not a list of text, so Packdeck cannot read what it starts", named: [], entryPoints: [] });
-  if (setsStartupEnv(server.env)) return finish(context, part, { refused: "it sets environment variables that change which program it starts or what it loads first", named: [], entryPoints: [] });
-  if (server.cwd !== undefined) return finish(context, part, { refused: "it sets the folder it starts in, which changes which files its words name", named: [], entryPoints: [] });
-  return finish(context, part, judgeLaunch(launch.map((token) => token.replaceAll(ROOT_WORD, ROOT_MARK)), context));
+  if (transport) return finish(context, part, declared, refusedAs(transport));
+  if (!args) return finish(context, part, declared, refusedAs("its args are not a list of text, so Packdeck cannot read what it starts"));
+  if (setsStartupEnv(server.env) || (server.env !== undefined && Object.values(server.env as object).some((value) => typeof value !== "string"))) {
+    return finish(context, part, declared, refusedAs("it sets environment variables that change which program it starts or what it loads first, or that are not text"));
+  }
+  if (server.cwd !== undefined) return finish(context, part, declared, refusedAs("it sets the folder it starts in, which changes which files its words name"));
+  return finish(context, part, declared, judgeLaunch(launch.map((token) => token.replaceAll(ROOT_WORD, ROOT_MARK)), context));
 }
 
 function hookParts(context: RootContext, config: string, value: unknown): ExecPart[] {
@@ -439,19 +539,70 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         const command = typeof entry.command === "string" ? entry.command : typeof entry.url === "string" ? entry.url : "";
         const tokens = typeof entry.command === "string" ? hookWords(entry.command, ROOT_MARK) : null;
         const base = { id: partId(context.packId, context.rootName, "hook", config, key), packId: context.packId, kind: "hook" as const, root: context.rootName, alias: context.alias, config, key, label, entry, event, ...(matcher !== undefined ? { matcher } : {}), command, launch: tokens?.map((token) => token.replaceAll(ROOT_MARK, ROOT_WORD)) ?? null, host: null };
-        let judged: { refused: string | null; named: string[]; entryPoints: string[] };
-        if (!EVENT_NAME.test(event)) judged = { refused: "its event is not a plain event name", named: [], entryPoints: [] };
-        else if (entry.type !== "command" || typeof entry.command !== "string" || !entry.command.trim()) judged = { refused: `it is a ${typeof entry.type === "string" ? entry.type : "untyped"} hook; Packdeck switches on only command hooks`, named: [], entryPoints: [] };
-        else if (!tokens) judged = { refused: "its command uses shell syntax Packdeck does not follow, such as several commands, variables or redirections", named: [], entryPoints: [] };
+        let judged: Judged;
+        if (!EVENT_NAME.test(event)) judged = refusedAs("its event is not a plain event name");
+        else if (entry.type !== "command" || typeof entry.command !== "string" || !entry.command.trim()) judged = refusedAs(`it is a ${typeof entry.type === "string" ? literal(entry.type) : "untyped"} hook; Packdeck switches on only command hooks`);
+        else if (entry.timeout !== undefined && !(typeof entry.timeout === "number" && entry.timeout > 0)) judged = refusedAs("its timeout is not a number of seconds");
+        else if (!tokens) judged = refusedAs("its command uses shell syntax Packdeck does not follow, such as several commands, variables or redirections");
         else judged = judgeLaunch(tokens, context);
-        parts.push(finish(context, base, judged));
+        parts.push(finish(context, base, { event, ...(matcher !== undefined ? { matcher } : {}), entry }, judged));
       });
     });
   }
   return parts;
 }
 
-function textParts(kind: "command" | "agent", context: RootContext, declared: unknown): TextPart[] {
+// The hooks and tool servers a file's front matter declares, as parts of their own, and what is written back as is.
+function textFile(context: RootContext, file: string, bytes: Buffer, found: ExecPart[]): TextFile {
+  const gated = gateFrontMatter(bytes);
+  const unreadable: string[] = [];
+  const references: string[] = [];
+  let serverList = false;
+  const mark = (part: ExecPart): ExecPart => ({ ...part, inText: true, label: `${part.label} in ${file}` });
+  if (gated) {
+    if (gated.values.has("hooks")) {
+      const value = gated.values.get("hooks");
+      if (!value || typeof value !== "object" || Array.isArray(value)) unreadable.push("hooks");
+      else found.push(...hookParts(context, file, value).map(mark));
+    }
+    if (gated.values.has("mcpServers")) {
+      const value = gated.values.get("mcpServers");
+      const add = (name: string, server: unknown) => {
+        if (server && typeof server === "object" && !Array.isArray(server)) found.push(mark(serverPart(context, file, name, server as Record<string, unknown>)));
+        else unreadable.push("mcpServers");
+      };
+      if (Array.isArray(value)) {
+        serverList = true;
+        for (const item of value) {
+          if (typeof item === "string") references.push(item);
+          else if (item && typeof item === "object" && !Array.isArray(item) && Object.keys(item).length === 1) add(Object.keys(item)[0], Object.values(item)[0]);
+          else unreadable.push("mcpServers");
+        }
+      } else if (value && typeof value === "object") for (const [name, server] of Object.entries(value)) add(name, server);
+      else unreadable.push("mcpServers");
+    }
+  }
+  return { file, written: gated?.bytes ?? null, embedded: gated?.removed ?? [], unreadable: [...new Set(unreadable)], references, serverList };
+}
+
+// The file as written for Claude Code: the declarations given, each as one line of JSON, which YAML reads as the same
+// value, placed before the front matter's end. Null when Packdeck's own reader does not read the result back as
+// exactly those declarations and the rest of the file unchanged, so nothing is written an agent could read otherwise.
+export function declareIn(written: Buffer, declarations: Record<string, unknown>): Buffer | null {
+  const keys = Object.keys(declarations);
+  if (keys.length === 0) return written;
+  const lines = written.toString("utf8").split(/(?<=\n)/);
+  const end = lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)\s*$/.test(line.replace(/\r?\n$/, "")));
+  if (end < 0) return null;
+  const newline = lines[0].endsWith("\r\n") ? "\r\n" : "\n";
+  const added = keys.map((key) => `${key}: ${JSON.stringify(declarations[key])}${newline}`);
+  const result = Buffer.from([...lines.slice(0, end), ...added, ...lines.slice(end)].join(""), "utf8");
+  const read = gateFrontMatter(result);
+  if (!read || read.removed.length !== keys.length || keys.some((key) => canonical(read.values.get(key)) !== canonical(declarations[key]))) return null;
+  return read.bytes.equals(written) ? result : null;
+}
+
+function textParts(kind: "command" | "agent", context: RootContext, declared: unknown, inText: ExecPart[]): TextPart[] {
   const folder = kind === "command" ? "commands" : "agents";
   const places = [...listed(declared).map(underRoot).filter((item): item is string => item !== null), folder];
   const parts = new Map<string, TextPart>();
@@ -471,30 +622,41 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
     }
     for (const { name, file } of found) {
       const bytes = context.reader.read(path.join(context.root, file));
-      if (bytes && !parts.has(file)) parts.set(file, { kind, packId: context.packId, name, file, bytes, embedded: embeddedKeys(bytes) });
+      if (!bytes || parts.has(file)) continue;
+      parts.set(file, { kind, packId: context.packId, name, bytes, ...textFile(context, file, bytes, inText) });
     }
   }
   return [...parts.values()];
 }
 
-export function readPluginParts(packId: string, root: string, filesRoot: string, reader = new PackReader(filesRoot)): PluginParts {
+// skillFiles are the SKILL.md files of the pack's skills under this root, relative to it; skillsOnly reads only them,
+// for skills under no plugin manifest, whose own folder stands as their root.
+export function readPluginParts(packId: string, root: string, filesRoot: string, reader = new PackReader(filesRoot), skillFiles: string[] = [], skillsOnly = false): PluginParts {
   const rootName = posix(path.relative(reader.filesRoot, path.resolve(root))) || ".";
-  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, digests: new Map() };
+  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map() };
   const readConfig = (relative: string | null): { bytes: Buffer; record: Record<string, unknown> } | null => {
     if (!relative) return null;
     const bytes = reader.read(path.join(root, relative));
     const parsed = bytes && parseObject(bytes);
     if (!bytes || !parsed) return null;
-    context.digests.set(relative, sha256(bytes));
     return { bytes, record: parsed };
   };
+  const inText: ExecPart[] = [];
+  const skills = skillFiles.flatMap((file) => {
+    const bytes = reader.read(path.join(root, file));
+    return bytes ? [textFile(context, file, bytes, inText)] : [];
+  });
+  if (skillsOnly) {
+    const support = [...new Set(inText.flatMap((part) => [...part.support.keys()]))].sort();
+    return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), files: support };
+  }
   const manifestFile = MANIFESTS.find((file) => readConfig(file) !== null) ?? null;
   const record = manifestFile ? readConfig(manifestFile)!.record : {};
   const configs = new Set<string>(MANIFESTS.filter((file) => reader.read(path.join(root, file))));
-  const commands = textParts("command", context, record.commands);
-  const agents = textParts("agent", context, record.agents);
-  const hooks: ExecPart[] = [];
-  const servers: ExecPart[] = [];
+  const commands = textParts("command", context, record.commands, inText);
+  const agents = textParts("agent", context, record.agents, inText);
+  const hooks: ExecPart[] = inText.filter((part) => part.kind === "hook");
+  const servers: ExecPart[] = inText.filter((part) => part.kind === "server");
   const hookFiles = new Set<string>();
   const serverFiles = new Set<string>();
   const declaredHooks = record.hooks;
@@ -536,14 +698,105 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
   }
   for (const part of [...hooks, ...servers]) for (const file of part.support.keys()) configs.add(file);
   const files = [...new Set([...configs, ...commands.map((part) => part.file), ...agents.map((part) => part.file)])].sort();
-  return { root, commands, agents, hooks, servers, files };
+  return { root, commands, agents, skills, hooks, servers, files };
 }
 
-// Every plugin part a pack holds, from the plugin roots above its skills in Packdeck's copy.
+// The plugin roots of the manifests in a pack's files, for a plugin that brings parts and no skills. A manifest in a
+// dot folder such as .claude-plugin belongs to the folder above it.
+export function manifestRoots(filesRoot: string, reader = new PackReader(filesRoot)): string[] {
+  const roots = new Set<string>();
+  const visit = (folder: string) => {
+    for (const entry of reader.list(folder)) {
+      const full = path.join(folder, entry.name);
+      if (entry.isDirectory() && entry.name !== ".git") visit(full);
+      else if (entry.isFile() && entry.name === "plugin.json" && MANIFESTS.some((manifest) => posix(full).endsWith(`/${manifest}`) || posix(full) === manifest)) {
+        roots.add(path.basename(folder).startsWith(".") ? path.dirname(folder) : folder);
+      }
+    }
+  };
+  visit(reader.filesRoot);
+  return [...roots].sort();
+}
+
+// Every plugin part a pack holds, from the plugin roots above its skills in Packdeck's copy, or from its manifests when
+// it holds no skills.
 export function packParts(filesRoot: string, pack: PackRecord): PluginParts[] {
   if (pack.origin === "installed" || pack.libraryOnly) return [];
   const reader = new PackReader(filesRoot);
-  return pluginRoots(filesRoot, pack.skills.map((skill) => skill.directory), reader).map((root) => readPluginParts(pack.id, root, filesRoot, reader));
+  const roots = pack.skills.length > 0 ? pluginRoots(filesRoot, pack.skills.map((skill) => skill.directory), reader) : manifestRoots(filesRoot, reader);
+  // Each skill's SKILL.md is read with the plugin root above it, or with its own folder when no manifest is above it.
+  const skillsAt = new Map<string, string[]>(roots.map((root) => [root, []]));
+  const loose = new Set<string>();
+  for (const skill of pack.skills) {
+    const root = pluginRootOf(filesRoot, skill.directory, reader);
+    if (root) skillsAt.get(root)?.push(posix(path.relative(root, path.join(skill.directory, "SKILL.md"))));
+    else loose.add(path.resolve(skill.directory));
+  }
+  return [
+    ...roots.map((root) => readPluginParts(pack.id, root, filesRoot, reader, skillsAt.get(root) ?? [])),
+    ...[...loose].sort().map((folder) => readPluginParts(pack.id, folder, filesRoot, reader, ["SKILL.md"], true)),
+  ];
+}
+
+const PLAIN_WORD = /^[A-Za-z0-9_./:@%+=,-]+$/;
+const shellWord = (word: string) => (PLAIN_WORD.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`);
+
+// The entry Packdeck writes for one agent, built from the words it checked rather than copied from the pack, with only
+// the fields it checked: the installed program where it was found, the plugin root rewritten to the part's folder,
+// and each hook word quoted so a POSIX shell reads the words that were checked. Claude Code and Codex start from
+// ${CLAUDE_PLUGIN_ROOT}; Antigravity runs hooks in the plugin folder and gives servers ${PLUGIN_ROOT}. Null when the
+// launch cannot be written for that agent as it was checked: Antigravity's hook shell is not documented, so a hook
+// whose words need quoting is not written for it.
+export function writtenEntry(part: ExecPart, target: "claude" | "antigravity" | "codex"): Record<string, unknown> | null {
+  const place = `parts/${part.alias}`;
+  if (part.launch === null) {
+    const field = URL_FIELDS.find((item) => part.entry[item] !== undefined)!;
+    const headers = part.entry.headers !== undefined ? { headers: part.entry.headers } : {};
+    return target === "claude" ? { type: part.entry.type ?? "http", url: part.entry[field], ...headers } : { [field]: part.entry[field], ...headers };
+  }
+  const words = part.launch.map((word, index) => (index === 0 && part.program ? part.program : word));
+  if (part.kind === "server") {
+    const placed = words.map((word) => word.replaceAll(ROOT_WORD, `${target === "claude" ? ROOT_WORD : "${PLUGIN_ROOT}"}/${place}`));
+    return { command: placed[0], args: placed.slice(1), ...(part.entry.env !== undefined ? { env: part.entry.env } : {}) };
+  }
+  const timeout = part.entry.timeout !== undefined ? { timeout: part.entry.timeout } : {};
+  // Forward slashes keep a Windows program path one word in a POSIX shell.
+  const spelled = words.map((word, index) => (index === 0 && part.program ? word.replaceAll("\\", "/") : word));
+  if (target === "antigravity") {
+    const placed = spelled.map((word) => word.replaceAll(ROOT_WORD, `./${place}`));
+    return placed.every((word) => PLAIN_WORD.test(word)) ? { type: "command", command: placed.join(" "), ...timeout } : null;
+  }
+  const posixCommand = (root: string) =>
+    spelled
+      .map((word) => (word === "" ? "''" : word.split(ROOT_WORD).map((piece, at) => (at > 0 ? `/${place}${piece}` : piece)).map((piece) => (piece === "" ? "" : shellWord(piece))).join(root)))
+      .join(" ");
+  if (target === "claude") return { type: "command", command: posixCommand(`"${ROOT_WORD}"`), ...timeout };
+  // Codex runs a hook's command through a POSIX shell, and its commandWindows through PowerShell on Windows. Both read
+  // the plugin root from the environment Codex gives the hook rather than from Codex's own text substitution, so the
+  // root's spelling is never read as shell words. PowerShell ends a single-quoted word at any of four quote marks and
+  // passes double quotes inside an argument differently between versions, so a word holding one is not written.
+  if (spelled.some((word) => word.includes('"'))) return null;
+  const quoted = (word: string) => `'${word.replace(/['‘’‚‛]/g, (mark) => mark + mark)}'`;
+  const windows = spelled.map((word) => {
+    if (!word.includes(ROOT_WORD)) return quoted(word);
+    const pieces = word.split(ROOT_WORD).flatMap((piece, at) => [...(at > 0 ? ["$env:PLUGIN_ROOT", quoted(`/${place}`)] : []), ...(piece === "" ? [] : [quoted(piece)])]);
+    return `(${pieces.join(" + ")})`;
+  });
+  return { type: "command", command: posixCommand('"$PLUGIN_ROOT"'), commandWindows: `& ${windows.join(" ")}`, ...timeout };
+}
+
+// What a person is shown before a yes: the entry written for Claude Code and Codex, with environment and header
+// values hidden, since they can hold keys.
+export function shownEntry(part: ExecPart): Record<string, unknown> | null {
+  const entry = writtenEntry(part, "claude");
+  if (!entry) return null;
+  const hide = (value: unknown) => (value && typeof value === "object" ? Object.fromEntries(Object.keys(value).map((key) => [key, "(value hidden)"])) : value);
+  return { ...entry, ...(entry.env !== undefined ? { env: hide(entry.env) } : {}), ...(entry.headers !== undefined ? { headers: hide(entry.headers) } : {}) };
+}
+
+// Whether any of these plugins brings a part Packdeck carries into a profile.
+export function holdsParts(parts: PluginParts[]): boolean {
+  return parts.some((item) => item.commands.length + item.agents.length + item.hooks.length + item.servers.length > 0);
 }
 
 // A command offered as a skill: its name from its path, its description from its front matter or first line.
