@@ -34,7 +34,8 @@ before(async () => {
     const timer = setTimeout(() => reject(new Error("The gallery did not open its debugging port")), 30_000);
     child.stderr!.on("data", (chunk: Buffer) => {
       printed += chunk;
-      const found = printed.match(/DevTools listening on (ws:\/\/\S+)/);
+      // Only a whole line: stderr can split the address across chunks.
+      const found = printed.match(/DevTools listening on (ws:\/\/\S+)\r?\n/);
       if (found) { clearTimeout(timer); resolve(found[1]); }
     });
     child.once("exit", (code) => { clearTimeout(timer); reject(new Error(`The gallery exited with ${code}`)); });
@@ -164,19 +165,13 @@ test("status, error, tab and sidebar labels keep 4.5:1 contrast on what is drawn
           const [r, g, b] = rgb.map((v) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
           return 0.2126 * r + 0.7152 * g + 0.0722 * b;
         };
-        // Ancestors' fills, plus any earlier sibling of the element or an ancestor that sits under it, such as
-        // the sidebar's active row behind its count badge. Earlier siblings paint first, so they go underneath.
+        // The fills of the element and its ancestors, outermost first. A sidebar count badge is not inside its
+        // row's button but is positioned over it, so that button's fill (the active row's accent) goes under it.
         const backgrounds = (element: Element) => {
-          const box = element.getBoundingClientRect();
-          const [x, y] = [box.left + box.width / 2, box.top + box.height / 2];
           const layers: string[] = [];
-          for (let at: Element | null = element; at; at = at.parentElement) {
-            layers.unshift(getComputedStyle(at).backgroundColor);
-            for (let below = at.previousElementSibling; below; below = below.previousElementSibling) {
-              const under = below.getBoundingClientRect();
-              if (x >= under.left && x <= under.right && y >= under.top && y <= under.bottom) layers.unshift(getComputedStyle(below).backgroundColor);
-            }
-          }
+          for (let at: Element | null = element; at; at = at.parentElement) layers.unshift(getComputedStyle(at).backgroundColor);
+          const row = element.matches("[data-slot=sidebar-menu-badge]") && element.parentElement!.querySelector(":scope > [data-slot=sidebar-menu-button]");
+          if (row) layers.splice(layers.length - 1, 0, getComputedStyle(row).backgroundColor);
           return layers;
         };
         const selectors = [
