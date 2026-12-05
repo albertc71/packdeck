@@ -5,7 +5,7 @@
 @import "shadcn/tailwind.css";
 
 /* Geist ships with the app (latin and latin-ext, about 46 KB) so Linux, which has no Segoe UI,
-   does not fall back to the wider DejaVu Sans. build.mjs copies the files into dist/ui/fonts. */
+   does not fall back to the wider DejaVu Sans. build.mjs copies the files into ./fonts beside ui.css. */
 @font-face {
   font-family: "Geist Variable";
   font-style: normal;
@@ -38,7 +38,9 @@
   }
 }
 
-/* Packdeck's light and dark colours, carried over from the panel's tokens in src/panel/panel.css.
+/* Packdeck's light and dark colours, carried over from the panel's tokens in src/panel/panel.css. The light
+   success and warning text colours are darker than the panel's so their labels keep 4.5:1 contrast on the
+   tinted fills; -foreground names are the text colours for those fills.
    [data-theme] repeats them so a forced theme takes its own colours inside a page of the other one. */
 :root,
 [data-theme] {
@@ -60,6 +62,7 @@
   --accent: #f1f1f3;
   --accent-foreground: #18181b;
   --destructive: #dc2626;
+  --destructive-foreground: #b91c1c;
   --border: #e4e4e7;
   --input: #d4d4d8;
   --ring: #4f46e5;
@@ -83,11 +86,11 @@
   --success: #16a34a;
   --success-soft: rgba(22, 163, 74, 0.1);
   --success-border: rgba(22, 163, 74, 0.3);
-  --success-foreground: #15803d;
+  --success-foreground: #166534;
   --warning: #d97706;
   --warning-soft: rgba(217, 119, 6, 0.09);
   --warning-border: rgba(217, 119, 6, 0.35);
-  --warning-foreground: #b45309;
+  --warning-foreground: #92400e;
   --switch: #16a34a;
   --switch-off: #ececef;
   --switch-thumb: #ffffff;
@@ -111,6 +114,7 @@
     --accent: #212126;
     --accent-foreground: #ededef;
     --destructive: #ef4444;
+    --destructive-foreground: #fca5a5;
     --border: #28282f;
     --input: #373742;
     --ring: #6366f1;
@@ -165,6 +169,7 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);

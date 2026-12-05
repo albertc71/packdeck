@@ -80,7 +80,9 @@ function sidebar() {
       width: rect.width,
       badgeShown: getComputedStyle(badge).display !== "none",
       logo: [logo.width, logo.height],
-      sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      // The page, the gallery's scrolling pane and each table must not scroll sideways.
+      sideways: [document.documentElement, document.querySelector("[data-slot=sidebar-inset] > div")!, ...document.querySelectorAll("[data-slot=table-container]")]
+        .reduce((most, element) => Math.max(most, element.scrollWidth - element.clientWidth), 0),
     };
   });
 }
@@ -117,6 +119,49 @@ test("the switch is Packdeck's green with a white thumb when on, in both themes,
   await off.click();
   assert.equal(await off.getAttribute("aria-checked"), "true");
   await off.click();
+});
+
+test("status, information and error labels keep 4.5:1 contrast on their fills in both themes", async () => {
+  // WCAG AA for body text, which the panel already meets for the same labels. Each colour is painted on a
+  // canvas over the colours behind it, so translucent fills and colour-mix values are measured as drawn.
+  const low = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext("2d", { willReadFrequently: true })!;
+    const paint = (colours: string[]) => {
+      context.clearRect(0, 0, 1, 1);
+      for (const colour of ["#ffffff", ...colours]) { context.fillStyle = colour; context.fillRect(0, 0, 1, 1); }
+      return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3);
+    };
+    const luminance = (rgb: number[]) => {
+      const [r, g, b] = rgb.map((v) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const backgrounds = (element: Element) => {
+      const layers: string[] = [];
+      for (let at: Element | null = element; at; at = at.parentElement) layers.unshift(getComputedStyle(at).backgroundColor);
+      return layers;
+    };
+    const selectors = [
+      "[data-theme] [data-slot=badge]",
+      "[data-theme] [data-slot=alert] [data-slot=alert-title]",
+      "[data-theme] [data-slot=alert] [data-slot=alert-description]",
+      "[data-theme] [data-slot=button][class*=destructive]",
+      "[data-slot=packdeck-brand] [data-slot=badge]",
+    ];
+    const results: string[] = [];
+    for (const element of document.querySelectorAll(selectors.join(","))) {
+      const behind = backgrounds(element);
+      const text = paint([...behind, getComputedStyle(element).color]);
+      const fill = paint(behind);
+      const [light, dark] = [luminance(text), luminance(fill)].sort((a, b) => b - a);
+      const ratio = (light + 0.05) / (dark + 0.05);
+      const theme = element.closest("[data-theme]")?.getAttribute("data-theme") ?? "page";
+      if (ratio < 4.5) results.push(`${theme}: "${element.textContent}" ${ratio.toFixed(2)}:1`);
+    }
+    return results;
+  });
+  assert.deepEqual(low, []);
 });
 
 test("text is set in the bundled Geist at 13 px and the page loads with no errors or warnings", async () => {

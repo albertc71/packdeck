@@ -46,7 +46,7 @@ Write the colour names as Tailwind classes, such as `bg-background`, `text-muted
 | Names | Use |
 | --- | --- |
 | `background`, `foreground`, `surface`, `card`, `popover`, `muted`, `accent`, `border`, `input`, `ring` | shadcn's surfaces, text and lines |
-| `primary`, `secondary`, `destructive` | shadcn's buttons and errors |
+| `primary`, `secondary`, `destructive`, `destructive-foreground` | shadcn's buttons and errors; `destructive-foreground` is error text on a tinted fill |
 | `sidebar`, `sidebar-foreground`, `sidebar-primary`, `sidebar-accent`, `sidebar-border` | the sidebar |
 | `brand`, `brand-soft`, `brand-border`, `brand-foreground` | Packdeck's indigo: the current item, information and reload hints |
 | `success`, `success-soft`, `success-border`, `success-foreground` | something on or up to date |
