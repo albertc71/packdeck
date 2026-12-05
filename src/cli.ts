@@ -102,7 +102,8 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "routes") {
-    // Ctrl+C ends the Claude Code check, and everything it started, before Packdeck exits.
+    // Ctrl+C ends the Claude Code check, and what it started in its job or process group, before Packdeck exits;
+    // when Packdeck cannot confirm that, it says so and exits.
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
     emit(await engine.routes(controller.signal));

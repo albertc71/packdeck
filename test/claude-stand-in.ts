@@ -60,6 +60,31 @@ if (args[0] === "--help" && mode === "hang-help") {
     process.stdout.write(JSON.stringify(reply()));
     record(stdin, startDescendant(false));
     setInterval(() => undefined, 1000);
+  } else if (mode === "reply-then-slow-group") {
+    // claude answers in full and exits 0, while a program it started ignores the request to stop, so the group
+    // takes until the forced stop to end: a cancel then lands after a complete, successful reply.
+    // claude answers only once the program says it ignores the request, or the stop would end it before it could.
+    const slow = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => undefined); process.stdout.write('ready'); process.stdout.end(); setInterval(() => undefined, 1000)"], { stdio: ["ignore", "pipe", "ignore"] });
+    slow.stdout.once("data", () => {
+      slow.unref();
+      record(stdin, slow.pid);
+      process.stdout.write(JSON.stringify(reply()));
+    });
+  } else if (mode === "group-cannot-stop") {
+    // A helper leaves claude's process group, then leaves behind in it a finished program it never collects, which
+    // no signal can end: the group stays until the helper goes. Python's setpgid does what Node cannot.
+    const helper = spawn("python3", ["-c", [
+      "import os, sys, time",
+      "group = os.getpgid(0)",
+      "os.setpgid(0, 0)",
+      "if os.fork() == 0:",
+      "    os.setpgid(0, group)",
+      "    os._exit(0)",
+      "time.sleep(120)",
+    ].join("\n")], { stdio: "ignore" });
+    helper.unref();
+    setTimeout(() => record(stdin, helper.pid), 500);
+    setInterval(() => undefined, 1000);
   } else if (mode === "outside-group-holds-output") {
     record(stdin, startDescendant(true, true));
     process.stdout.write(JSON.stringify(reply()));

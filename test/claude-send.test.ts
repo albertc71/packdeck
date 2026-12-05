@@ -4,17 +4,17 @@
 // with auto memory off and no API key, token or cloud-provider switch; it checks the program has --tools and is
 // signed in to a Claude plan, tells the person to sign in inside Claude Code when not, and Cancel ends the child.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { openEngine } from "../src/engine.ts";
+import { jobLauncher, launcherEnv, openEngine, quoteWindowsArgument } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
-import { installedClaude, sendWithClaude } from "../src/claude-code.ts";
+import { installedClaude } from "../src/claude-code.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.join(here, "fixtures");
@@ -197,20 +197,90 @@ test("cancelling a Claude Code Send after claude wrote its whole reply ends the 
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
+// Intent: a cancelled Send never applies a reply, even a complete, successful one claude already finished with,
+// while Packdeck is still ending the programs it left. Only macOS and Linux leave that time: a Windows job ends at once.
+test("cancelling a Claude Code Send after claude answered in full and exited, while its group is still ending, applies nothing", { skip: process.platform === "win32", timeout: 60_000 }, async (t) => {
+  const { engine, record } = scratch(t, "reply-then-slow-group");
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const controller = new AbortController();
+  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: controller.signal });
+  while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
+  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; descendant: number };
+  endAfter(t, run.descendant);
+  while (alive(run.pid)) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(alive(run.descendant), true, "the group is still ending when the cancel comes");
+  controller.abort();
+  await assert.rejects(sending, /Send cancelled$/);
+  assert.equal(alive(run.descendant), false);
+  assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
+});
+
+// Intent: Cancel ends the child; when Packdeck cannot confirm it did, it says so and still exits, rather than hanging
+// the terminal.
+test("packdeck send exits with the unconfirmed-stop error when claude's process group cannot be ended", { skip: (process.platform === "win32" || spawnSync("python3", ["--version"]).status !== 0) && "needs macOS or Linux and python3", timeout: 90_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-test-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bin = path.join(root, "bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types --no-warnings "${standIn}" "$@"\n`, { mode: 0o755 });
+  const record = path.join(root, "claude-run.json");
+  const env = {
+    ...process.env, HOME: path.join(root, "home"), PATH: `${bin}:${process.env.PATH}`, CLAUDE_STAND_IN: "group-cannot-stop", CLAUDE_STAND_IN_RECORD: record,
+    PACKDECK_HOME: path.join(root, "library"), PACKDECK_CLAUDE_HOME: path.join(root, "claude"), PACKDECK_CODEX_HOME: path.join(root, "codex"),
+    PACKDECK_GEMINI_HOME: path.join(root, "gemini"), PACKDECK_GROK_HOME: path.join(root, "grok"), PACKDECK_AGENTS_SKILLS: path.join(root, "agents"),
+    PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts"), PACKDECK_REGISTER_CLI: "0",
+  };
+  const library = openEngine({ home: env.PACKDECK_HOME, homes: { packdeck: env.PACKDECK_HOME, claude: env.PACKDECK_CLAUDE_HOME, codex: env.PACKDECK_CODEX_HOME, gemini: env.PACKDECK_GEMINI_HOME, grok: env.PACKDECK_GROK_HOME, skillRoots: [] }, allowRoots: [], registerWithCli: false });
+  const mix = mixDraft(library);
+  const shown = library.draftRequest(mix.id, "x");
+  const cli = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", path.join(here, "..", "src", "cli.ts"), "send", mix.id, "--agent", "claude", "--request", shown.sha256!, "--text", "x"], { env, stdio: ["ignore", "pipe", "pipe"] });
+  let stderr = "";
+  cli.stderr.on("data", (chunk) => { stderr += chunk; });
+  const exited = new Promise<number | null>((resolve) => cli.on("exit", resolve));
+  t.after(() => cli.kill("SIGKILL"));
+  while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
+  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; descendant: number };
+  endAfter(t, run.pid);
+  endAfter(t, run.descendant);
+  cli.kill("SIGINT");
+  const code = await Promise.race([exited, new Promise((resolve) => setTimeout(() => resolve("still running"), 60_000))]);
+  assert.equal(code, 1, stderr);
+  assert.match(stderr, /Packdeck could not confirm that Claude Code and the programs it started have stopped/);
+});
+
 // Intent: Cancel ends the child. On Windows a Send's program starts only after PowerShell has started and built
-// its job, a second or more after the Send began; a cancel in that time ends the Send before claude does any work.
-test("a Claude Code Send cancelled while Windows is still starting its program ends before the program does any work", { skip: process.platform !== "win32", timeout: 60_000 }, async (t) => {
+// its job, a second or more after the Send began; a cancel in that time must mean the program never runs. The
+// launcher reports that as not-started, and a program it let run and then ended as stopped.
+test("the Windows job launcher never runs a command whose cancel came before it started, and runs it without one", { skip: process.platform !== "win32", timeout: 60_000 }, (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const started = path.join(root, "started");
-  // cmd.exe writes its mark within milliseconds of starting, before the launcher's cancel could end it; the node
-  // stand-in takes longer to start than that, so it could not show a program that started and was then ended.
   const cmd = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
-  const program = { command: [cmd, "/d", "/c", "echo", `started>>${started}`, "&", "rem"], env: process.env };
-  const controller = new AbortController();
-  const sending = sendWithClaude(program, { system: "Send prompt", request: "Only testing skills", model: "sonnet", maxOutputBytes: 64 * 1024, signal: controller.signal });
-  controller.abort(new Error("cancelled for the test"));
-  await assert.rejects(sending, /^Error: cancelled for the test$/);
+  const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const launch = (cancelFirst: boolean) => {
+    const record = fs.mkdtempSync(path.join(root, "job-"));
+    const cancel = path.join(record, "cancel");
+    if (cancelFirst) fs.writeFileSync(cancel, "");
+    // The launcher exits 1 for a command it did not run, so its result file, not its exit code, is read.
+    spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")], {
+      env: {
+        ...launcherEnv(process.env),
+        PACKDECK_JOB_LINE: [cmd, "/d", "/c", "echo", `started>>${started}`].map(quoteWindowsArgument).join(" "),
+        PACKDECK_JOB_LIMIT: "60000",
+        PACKDECK_JOB_NAME: `Local\\packdeck-claude-test-${process.pid}-${cancelFirst}`,
+        PACKDECK_JOB_RESULT: path.join(record, "result"),
+        PACKDECK_JOB_CANCEL: cancel,
+        PACKDECK_JOB_END_WITH_COMMAND: "1",
+      },
+      stdio: "ignore",
+    });
+    return fs.readFileSync(path.join(record, "result"), "utf8");
+  };
+  assert.equal(launch(false), "exited");
+  assert.equal(fs.existsSync(started), true, "without a cancel the command runs and leaves its mark");
+  fs.rmSync(started);
+  assert.equal(launch(true), "not-started");
   assert.equal(fs.existsSync(started), false);
 });
 
@@ -219,13 +289,13 @@ test("a Claude Code Send cancelled while Windows is still starting its program e
 test("when Packdeck cannot confirm claude stopped, a cancelled Send, a cancelled draft, a cancelled check and the quit's stop say so and apply nothing", { skip: process.platform !== "win32", timeout: 120_000 }, async (t) => {
   const unconfirmed = /^PackdeckError: Packdeck could not confirm that Claude Code and the programs it started have stopped$/;
   const taskkill = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
-  for (const how of ["signal", "cancel draft", "check", "stop-ai"]) {
+  for (const how of ["signal", "cancel draft", "check", "stop-ai", "stop-ai after the Send settled"]) {
     const { engine, record } = scratch(t, how === "check" ? "hang-help" : "hang");
     const requests = createPanelRequests(engine);
     const mix = mixDraft(engine);
     const shown = engine.draftRequest(mix.id, "Only testing skills");
     const controller = new AbortController();
-    const sending = how === "stop-ai"
+    const sending = how.startsWith("stop-ai")
       ? requests["packdeck.send"]({ id: mix.id, agent: "claude", request: shown.sha256!, text: "Only testing skills" })
       : engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: controller.signal });
     while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
@@ -235,8 +305,10 @@ test("when Packdeck cannot confirm claude stopped, a cancelled Send, a cancelled
     execFileSync(taskkill, ["/F", "/PID", String(run.parent)], { stdio: "ignore" });
     if (how === "cancel draft") engine.cancelDraft(mix.id);
     else if (how === "stop-ai") await assert.rejects(requests["packdeck.stop-ai"](), unconfirmed, how);
-    else controller.abort();
+    else if (how === "signal" || how === "check") controller.abort();
     await assert.rejects(sending, unconfirmed, how);
+    // A quit can begin while a Send is ending; its stop still names a program that may still run.
+    if (how === "stop-ai after the Send settled") await assert.rejects(requests["packdeck.stop-ai"](), unconfirmed, how);
     if (how !== "cancel draft") assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null, how);
   }
 });
