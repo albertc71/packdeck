@@ -228,9 +228,9 @@ function assertNewPack(home: string, packId: string): void {
 }
 
 // Every Git command runs with these settings. Git speaks only http, and only to Packdeck's
-// forwarder on this computer, which the remote's address is rewritten to in the environment, out
-// of the command line, as it carries the forwarder's random path; an address left unrewritten is
-// refused. Redirects and proxies are off, and so is everything that could run a program or reach
+// forwarder on this computer, which the remote's address is rewritten to; an address left
+// unrewritten is refused. The rewrite and the forwarder's random authorization reach Git through
+// its environment, out of the command line. Redirects and proxies are off, and so is everything that could run a program or reach
 // other places: hooks, credential helpers, LFS and other filters, submodules, file-system monitors
 // and the background maintenance Git may start after a fetch. Links are checked out as plain
 // files. Fetched packs are kept as received rather than unpacked into loose objects, so what Git
@@ -307,7 +307,11 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   context.cleanups.push(() => tunnel.close());
   context.signal.addEventListener("abort", () => tunnel.close(), { once: true });
   const hardened = hardenedGit(noHooks);
-  const forward = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${tunnel.url}${remoteUrl.pathname.replace(/\/+$/, "")}.insteadOf`, GIT_CONFIG_VALUE_0: remote.replace(/\/+$/, "") };
+  const forward = {
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: `url.${tunnel.url}${remoteUrl.pathname.replace(/\/+$/, "")}.insteadOf`, GIT_CONFIG_VALUE_0: remote.replace(/\/+$/, ""),
+    GIT_CONFIG_KEY_1: "http.extraHeader", GIT_CONFIG_VALUE_1: `Authorization: ${tunnel.authorization}`,
+  };
   const git = async (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv, onLine?: (line: string) => void) => {
     // Commands without a checkout run in the draft folder, so Git never reads the configuration
     // of whatever repository Packdeck was started in.
@@ -319,12 +323,22 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   const parts = target.refpath === undefined ? [] : target.refpath.replace(/\/+$/, "").split("/");
   if (parts.some((part) => !part || part === "." || part === ".." || part.includes("\\") || part.includes("\0"))) throw new PackdeckError("invalid link path");
   const named = target.ref ?? target.at;
-  // The branches and tags the link could mean: every leading part of a folder link, or the name it
-  // gives. Only these and HEAD are kept from the listing, each under its exact name, never one whose
-  // name merely ends in it; a full commit needs none.
-  const sought = new Set<string>();
-  if (parts.length > 0 && !commitId.test(parts[0])) for (let length = 1; length <= parts.length; length++) for (const full of candidatesFor(parts.slice(0, length).join("/"))) sought.add(full);
-  if (named !== undefined && !commitId.test(named)) for (const full of candidatesFor(named)) sought.add(full);
+  // The branches and tags the link could mean: a leading part of a folder link, or the name it
+  // gives; a full commit needs none. A leading part is a candidate's name, qualified or short as
+  // candidatesFor gives it, that the link's path equals or continues past a slash. Only HEAD, the
+  // named ref and the folder link's best candidate so far are kept from the listing, each under its
+  // exact name, never one whose name merely ends in it: the longest leading part wins, and a branch
+  // before a tag of the same name.
+  const linkPath = parts.length > 0 && !commitId.test(parts[0]) ? parts.join("/") : null;
+  const namedRefs = named !== undefined && !commitId.test(named) ? candidatesFor(named) : [];
+  const leads = (part: string) => linkPath !== null && (linkPath === part || linkPath.startsWith(`${part}/`));
+  let pathRef: { name: string; id: string; length: number; rank: number } | null = null;
+  const consider = (name: string, id: string, part: string) => {
+    if (!leads(part) || !candidatesFor(part).includes(name)) return;
+    const length = part.split("/").length;
+    const rank = length * 2 + (name.startsWith("refs/heads/") ? 1 : 0);
+    if (!pathRef || rank > pathRef.rank) pathRef = { name, id, length, rank };
+  };
   // One listing serves the whole lookup: a host speaking version 0 of Git's protocol sends every
   // ref whatever Git asks for. It is read a line at a time as it arrives, up to the 100 MB a source
   // may send, and the rest of each line is dropped.
@@ -336,7 +350,11 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
       if (name === "HEAD") {
         if (id.startsWith("ref: refs/heads/")) defaultBranch = id.slice("ref: refs/heads/".length);
         else ids.set(name, id);
-      } else if (sought.has(name) && !name.endsWith("^{}") && !id.startsWith("ref: ")) ids.set(name, id);
+      } else if (/^refs\/(heads|tags)\//.test(name) && !name.endsWith("^{}") && !id.startsWith("ref: ")) {
+        if (namedRefs.includes(name)) ids.set(name, id);
+        consider(name, id, name);
+        consider(name, id, name.replace(/^refs\/(heads|tags)\//, ""));
+      }
     });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
@@ -354,12 +372,11 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
       ref = parts[0].toLowerCase();
       length = 1;
     } else {
-      for (length = parts.length; length > 0; length--) {
-        const fullRef = fullRefFor(parts.slice(0, length).join("/"));
-        if (fullRef) {
-          ref = fullRef;
-          break;
-        }
+      const found = pathRef as { name: string; id: string; length: number } | null;
+      if (found) {
+        ref = found.name;
+        length = found.length;
+        ids.set(found.name, found.id);
       }
       if (length === 0 && /^[0-9a-f]{7,39}$/i.test(parts[0])) {
         ref = parts[0];
