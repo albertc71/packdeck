@@ -64,14 +64,14 @@ export function apply(
     path.join(options.homes.gemini, "skills.json"),
   ]);
   rememberHomes(state, options.homes);
-  const codex = path.join(options.homes.codex, "config.toml");
+  const codex = bookKey(path.join(options.homes.codex, "config.toml"));
   if (options.registerWithCli && options.runner) {
     for (const profile of profiles) {
       const slug = pluginSlug(profile.name);
       const id = `${slug}@packdeck`;
-      if (hasCodexVersion(options.homes.codex, slug) && !ownsCodexCopy(state.files[bookKey(codex)], options.homes.codex, id)) {
+      if (hasCodexVersion(path.dirname(codex), slug) && !ownsCodexCopy(state.files[codex], path.dirname(codex), id)) {
         throw new PackdeckError(
-          `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck switches nothing with agent commands on while it stays; ${codexChoices(options.homes.codex, id)}`,
+          `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck switches nothing with agent commands on while it stays; ${codexChoices(path.dirname(codex), id)}`,
         );
       }
     }
@@ -82,6 +82,7 @@ export function apply(
   const inventory: Inventory = new Map();
   const singleSkillSwitch = loadSettings(home).singleSkillSwitch === "on";
   let released: ReturnType<typeof releasePlugins>;
+  let codexPlace = "";
   let marketplace: string;
   let notices: string[];
   // An Antigravity copy Packdeck did not install is left as it is: neither installed over nor switched on or off. It
@@ -89,9 +90,11 @@ export function apply(
   // be replaced meanwhile; one found foreign stays so for the rest of the switch.
   const foreignNotices: string[] = [];
   const foreign = new Set<string>();
+  // The Antigravity home's place as the switch starts: every check, command and record of its copies is for it.
+  const gemini = placeKey(options.homes.gemini);
   const mayChange = (slug: string) => {
     if (foreign.has(slug)) return false;
-    const refusal = foreignAntigravityCopy(options.homes.gemini, state, slug);
+    const refusal = foreignAntigravityCopy(gemini, state, slug);
     if (refusal) {
       foreign.add(slug);
       foreignNotices.push(refusal);
@@ -109,7 +112,7 @@ export function apply(
       const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
         ? releasePlugins(home, writeOptions, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange)
         : [];
-      writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange);
+      codexPlace = writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange);
       rememberHomes(state, options.homes);
       saveState(home, state);
       return released;
@@ -127,12 +130,16 @@ export function apply(
   const commands =
     options.registerWithCli && options.runner
       ? [
-          ...registerCodex(home, options.homes.codex, state, options.runner, profiles, singleSkillSwitch, notices),
+          ...registerCodex(home, codexPlace, state, options.runner, profiles, singleSkillSwitch, notices),
           ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch, {
             mayChange,
             // One Packdeck has just installed is recorded as its own, and saved at once, whatever the commands after do.
             installed: (slug) => {
-              const copy = path.join(options.homes.gemini, "plugins", slug);
+              const copy = plainCopy(options.homes.gemini, gemini, slug);
+              if (copy === null) {
+                foreignNotices.push(uncheckedAfterInstall(path.join(gemini, "plugins", slug)));
+                return;
+              }
               const left = antigravityCopy(copy);
               if (left) {
                 state.antigravityCopies = { ...state.antigravityCopies, [copyKey(copy)]: left };
@@ -170,17 +177,20 @@ export const activeLine = ({ id, where }: { id: string; where: string }) => `${i
 export function restore(home: string, options: ApplyOptions): string[] {
   assertCommandsStopped(home);
   const state = loadState(home);
-  if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
-    throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored");
-  }
-  // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind a
-  // link that leads nowhere, is named by restore rather than keeping every yes and generated part in place.
-  assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
   // Every yes is withdrawn on record first, so a failure on the way can never bring a part back with a later switch;
-  // Claude Code loads Packdeck's plugins where they are, so every hook and tool server leaves them next.
+  // Claude Code loads Packdeck's plugins where they are, so every hook and tool server leaves them next. Both touch
+  // only Packdeck's own home, so they come before the Grok refusals, which stop only the agents' settings and copies.
   saveApprovals(home, []);
+  const inventory: Inventory = new Map();
   try {
-    return cleanAll(home, options, state);
+    writeProfilePlugins(home, [], inventory);
+    if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
+      throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, while every yes was taken back and Packdeck's generated plugins hold no hooks or tool servers");
+    }
+    // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind
+    // a link that leads nowhere, is named by restore.
+    assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
+    return cleanAll(home, options, state, inventory);
   } catch (error) {
     const left = stillActive(home, options.homes, []);
     if (left.length > 0 && error instanceof Error) error.message += `; ${left.join("; ")}`;
@@ -188,23 +198,33 @@ export function restore(home: string, options: ApplyOptions): string[] {
   }
 }
 
-function cleanAll(home: string, options: ApplyOptions, state: StateFile): string[] {
-  const inventory: Inventory = new Map();
-  writeProfilePlugins(home, [], inventory);
+function cleanAll(home: string, options: ApplyOptions, state: StateFile, inventory: Inventory): string[] {
   const notices: string[] = [];
   const nothing: Payload = { declarations: [], files: new Map(), unreadable: [] };
   const holding = (copy: string) => unexpectedPayload(readPayload(folderSource(copy)), nothing, true);
+  // Each copy is looked at, replaced and recorded under the one place the Antigravity home has as restore starts.
+  const gemini = placeKey(options.homes.gemini);
   for (const profile of loadProfiles(home)) {
     const slug = pluginSlug(profile.name);
-    const copy = path.join(options.homes.gemini, "plugins", slug);
-    if (!fs.existsSync(copy) || holding(copy).length === 0) continue;
-    const refusal = foreignAntigravityCopy(options.homes.gemini, state, slug);
+    const refusal = foreignAntigravityCopy(gemini, state, slug);
+    // A copy is read only on a route checked to hold no link; one that cannot be checked is named unread.
+    const copy = plainCopy(options.homes.gemini, gemini, slug);
+    if (copy === null) {
+      if (refusal) notices.push(refusal);
+      continue;
+    }
+    if (holding(copy).length === 0) continue;
     if (refusal) notices.push(refusal);
     else if (!options.registerWithCli || !options.runner) {
       notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${path.join(home, "generated", "marketplace", "plugins", slug)} to replace it`);
     } else {
       const result = runAgentCommand(options.runner, "agy", ["plugin", "install", path.join(home, "generated", "marketplace", "plugins", slug)]);
-      // The copy counts as cleaned only when what it now holds carries no hook, tool server or part file.
+      // The copy counts as cleaned only when what it now holds carries no hook, tool server or part file, read on the
+      // route checked before the install, still free of links.
+      if (plainCopy(options.homes.gemini, gemini, slug) === null) {
+        notices.push(uncheckedAfterInstall(copy));
+        continue;
+      }
       const left = holding(copy);
       if (result.code !== 0 || left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: ${result.code !== 0 ? (result.stderr || result.stdout).trim() || `exit ${result.code}` : `it still holds ${left.map((item) => item.file).join(", ")}`}`);
       const now = antigravityCopy(copy);
@@ -226,7 +246,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
       }
       if (journal.codexInstalls?.length) restoreCodex(home, writeOptions, state, journal);
       if (!fs.existsSync(journal.path)) continue;
-      const kept = sameFile(journal.path, path.join(options.homes.codex, "config.toml")) ? keptCodexTables(options.homes.codex, journal) : [];
+      const kept = sameFile(journal.path, path.join(options.homes.codex, "config.toml")) ? keptCodexTables(path.dirname(journal.path), journal) : [];
       const read = fs.readFileSync(journal.path, "utf8");
       let next = read;
       const undone: string[] = [];
@@ -842,7 +862,7 @@ function writeAgentSettings(
   switches: SkillSwitch[],
   singleSkillSwitch: boolean,
   mayChange: (slug: string) => boolean,
-): void {
+): string {
   const claudeSettings = path.join(options.homes.claude, "settings.json");
   const codex = path.join(options.homes.codex, "config.toml");
   const gemini = path.join(options.homes.gemini, "config.json");
@@ -862,7 +882,7 @@ function writeAgentSettings(
     return next;
   });
 
-  editOwned(home, state, codex, options, (text, place) => {
+  const codexPlace = editOwned(home, state, codex, options, (text, place) => {
     let next = rememberTomlTable(state, place, text, "[marketplaces.packdeck]", {
       source_type: '"local"',
       source: JSON.stringify(path.resolve(marketplace).replaceAll("\\", "/")),
@@ -914,7 +934,7 @@ function writeAgentSettings(
       return next;
     });
   }
-
+  return codexPlace;
 }
 
 // The pack a profile holds whole when that is all it holds, however many times it is listed.
@@ -998,7 +1018,7 @@ function editOwned(
   options: ApplyOptions,
   mutate: (text: string, place: string) => string,
   confirm?: (place: string) => void,
-): void {
+): string {
   // mutate and confirm are given the place read here, so the journal it records to and the Antigravity copies it
   // checks belong to the file written, not to the home's spelling.
   const place = settingsPlace(file, options.allowRoots);
@@ -1019,6 +1039,7 @@ function editOwned(
   else markCreated(state, place);
   commitWrite(file, place, next, options, existed ? first : null, confirm && (() => confirm(place)));
   saveState(home, state);
+  return place;
 }
 
 // A settings file's journal is kept under the place the file system gives it when Packdeck writes it, so a switch
@@ -1388,12 +1409,14 @@ function sameFile(a: string, b: string): boolean {
 // the same folder. A takeover matched by name never lifts the guard.
 // Ownership is kept for each copy's own folder, so installing a profile in one Antigravity home leaves the record of
 // its copy in another as it was.
-function foreignAntigravityCopy(geminiHome: string, state: StateFile, slug: string): string | null {
+// home is the Antigravity home's place, found once by the caller, so every check of one switch or restore is of the
+// same copy; a home whose place is no longer itself, because a folder above it became a link, is not checked.
+function foreignAntigravityCopy(home: string, state: StateFile, slug: string): string | null {
   if (!isPluginSlug(slug)) return null;
   // The copy is looked at from the home's place down, by the rule the audit reads copies by: a link on the way, even
   // one leading to a copy Packdeck installed, leaves it unchecked.
-  const home = placeKey(geminiHome);
   const copy = path.join(home, "plugins", slug);
+  if (resolvedPlace(home) !== home) return `Antigravity's copy at ${copy} could not be checked, since a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`;
   try {
     fs.lstatSync(copy);
   } catch (error) {
@@ -1405,6 +1428,15 @@ function foreignAntigravityCopy(geminiHome: string, state: StateFile, slug: stri
   if (ownsAntigravityCopy(state.antigravityCopies?.[copy], copy)) return null;
   return `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
 }
+
+// The copy of slug under place, the Antigravity home's place found as the step began, while geminiHome still leads
+// there and nothing from place down to the copy is a link; null otherwise, and when the copy is not there.
+function plainCopy(geminiHome: string, place: string, slug: string): string | null {
+  const copy = path.join(place, "plugins", slug);
+  return resolvedPlace(geminiHome) === place && !reachedThroughLink(copy, place) ? copy : null;
+}
+
+const uncheckedAfterInstall = (copy: string) => `Antigravity's copy at ${copy} could not be checked after its install, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck does not count it as its own; it may still run hooks or tool servers`;
 
 // Checks each copy whose setting is about to be written once more, after the work since it was first checked, so a
 // copy replaced meanwhile keeps its setting as it is: nothing in the file is written.
@@ -1428,9 +1460,11 @@ function ownsCodexCopy(book: FileJournal | undefined, codex: string, id: string)
   return Boolean(book?.codexInstalls?.includes(id) && copy && codexVersions(codex, id.split("@")[0]) === copy);
 }
 
+// place is where this switch wrote Codex's settings: Codex runs there, and its copies there are checked and recorded,
+// however the Codex home is spelled or leads by now.
 function registerCodex(
   home: string,
-  codex: string,
+  place: string,
   state: StateFile,
   runner: CommandRunner,
   profiles: Profile[],
@@ -1438,15 +1472,19 @@ function registerCodex(
   notices: string[],
 ): ApplyReport["commands"] {
   const desired = desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch);
-  const book = journal(state, path.join(codex, "config.toml"));
-  // Codex runs in, and its copy is read from, the home whose settings Packdeck wrote: the place its journal is for.
-  const verified = path.dirname(book.path);
+  const book = state.files[place] ?? (state.files[place] = { path: place, backup: null, created: false, entries: [] });
+  const verified = path.dirname(place);
   const commands: ApplyReport["commands"] = [];
   for (const profile of profiles) {
     const slug = pluginSlug(profile.name);
     const id = `${slug}@packdeck`;
     // Codex enables a plugin on install. Off profiles use the settings switch without reinstalling.
     if (desired.get(id) !== true) continue;
+    // Checked again here, after the settings writes, so a copy put there meanwhile is not installed over.
+    if (hasCodexVersion(verified, slug) && !ownsCodexCopy(book, verified, id)) {
+      notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
+      continue;
+    }
     const args = ["plugin", "add", id];
     const result = runner.run("codex", args, verified);
     commands.push({ command: ["codex", ...args].join(" "), ...result });
@@ -1466,8 +1504,8 @@ function registerCodex(
         // copy is there but this file system gives it no lasting identity, which a later switch does refuse.
         notices.push(
           copy === null
-            ? `Codex: installed ${id}, but this file system gives Packdeck no way to recognise that copy later, so Packdeck does not manage it and switches nothing with agent commands on while it stays; ${codexChoices(codex, id)}`
-            : `Codex: reported installing ${id}, but Packdeck found no copy of it in the Codex home ${path.resolve(codex)}, so Packdeck does not manage it and packdeck restore will not uninstall it`,
+            ? `Codex: installed ${id}, but this file system gives Packdeck no way to recognise that copy later, so Packdeck does not manage it and switches nothing with agent commands on while it stays; ${codexChoices(verified, id)}`
+            : `Codex: reported installing ${id}, but Packdeck found no copy of it in the Codex home ${verified}, so Packdeck does not manage it and packdeck restore will not uninstall it`,
         );
       }
     }
