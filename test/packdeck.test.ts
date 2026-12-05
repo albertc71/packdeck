@@ -201,8 +201,7 @@ test("a whole-pack profile switches the existing plugin on and off", (t) => {
   assert.equal(engine.status().profiles.find((profile) => profile.name === "Lauren Tan")?.on, false);
 });
 
-// A review of plugin parts found that a profile listing its one pack whole twice switched to the generated plugin; it
-// still holds just that pack, so its installed plugin is the one switched on.
+// A profile listing its one pack whole twice still holds just that pack, so its installed plugin is the one switched on.
 test("a profile listing its one pack whole twice still switches the existing plugin", (t) => {
   const { engine, homes } = engineFor(t, { calls: [] });
   engine.add(path.join(fixtures, "pstack"));
