@@ -92,15 +92,18 @@ function usePanelState() {
     const active = document.activeElement
     focus.current = active && active !== document.body ? { node: active, key: active.getAttribute("data-focus-key") } : null
     set({ busy: true, error: "", notice: "" })
+    // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
+    const done: Partial<State> = { busy: false }
     try {
       const result = report(await action())
-      const data: Snapshot = await request("packdeck.snapshot")
-      set((s) => ({ notice: result.notice, data, ...(result.reload.length ? { reload: result.reload } : {}) }))
+      done.notice = result.notice
+      if (result.reload.length) done.reload = result.reload
+      done.data = await request("packdeck.snapshot")
     } catch (error) {
-      set({ error: (error as Error)?.message || String(error) })
+      done.error = (error as Error)?.message || String(error)
     } finally {
       busy.current = false
-      set({ busy: false })
+      set(done)
     }
   }, [set])
   React.useLayoutEffect(() => {

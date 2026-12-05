@@ -74,7 +74,9 @@ function markdown(text: string): React.ReactNode[] {
   return blocks
 }
 
-const document_ = "document max-w-[640px] leading-relaxed text-sidebar-foreground [overflow-wrap:anywhere] [&_h1]:mb-1 [&_h1]:text-xl [&_h1]:font-semibold [&_h1]:text-foreground [&_:is(h2,h3,h4,h5,h6)]:mt-[18px] [&_:is(h2,h3,h4,h5,h6)]:mb-1.5 [&_:is(h2,h3,h4,h5,h6)]:text-sm [&_:is(h2,h3,h4,h5,h6)]:font-semibold [&_:is(h2,h3,h4,h5,h6)]:text-foreground [&_p]:mb-2.5 [&_:is(ul,ol)]:mb-2.5 [&_:is(ul,ol)]:pl-[22px] [&_ul]:list-disc [&_ol]:list-decimal [&_strong]:text-foreground [&_code]:rounded-[5px] [&_code]:bg-muted [&_code]:px-[5px] [&_code]:py-px [&_code]:font-mono [&_code]:text-xs [&_code]:text-foreground [&_pre]:mb-2.5 [&_pre]:rounded-[5px] [&_pre]:bg-muted [&_pre]:px-3 [&_pre]:py-2.5 [&_pre]:font-mono [&_pre]:text-xs [&_pre]:whitespace-pre-wrap [&_pre]:text-foreground"
+const document_ = "document max-w-[640px] leading-relaxed text-sidebar-foreground [overflow-wrap:anywhere] [&_h1]:mb-1 [&_h1]:text-xl [&_h1]:font-semibold [&_h1]:text-foreground [&_:is(h2,h3,h4,h5,h6)]:mt-[18px] [&_:is(h2,h3,h4,h5,h6)]:mb-1.5 [&_:is(h2,h3,h4,h5,h6)]:text-sm [&_:is(h2,h3,h4,h5,h6)]:font-semibold [&_:is(h2,h3,h4,h5,h6)]:text-foreground [&_p]:mb-2.5 [&_:is(ul,ol)]:mb-2.5 [&_:is(ul,ol)]:pl-[22px] [&_ul]:list-disc [&_ol]:list-decimal [&_strong]:text-foreground [&_code]:rounded-[5px] [&_code]:bg-muted [&_code]:px-[5px] [&_code]:py-px [&_code]:font-mono [&_code]:text-xs [&_code]:text-foreground"
+// Code blocks are boxed only in rendered Markdown; the Raw view shows the whole file unboxed.
+const rendered = `${document_} [&_pre]:mb-2.5 [&_pre]:rounded-[5px] [&_pre]:bg-muted [&_pre]:px-3 [&_pre]:py-2.5 [&_pre]:font-mono [&_pre]:text-xs [&_pre]:whitespace-pre-wrap [&_pre]:text-foreground`
 
 export function Reader() {
   const { state, set, packFor, target, memberSkills, enabled, profiles, actions } = usePanel()
@@ -156,8 +158,8 @@ export function Reader() {
         <div key={`${view}\n${state.file}`} className="doc-scroll min-h-0 flex-1 overflow-auto px-7 py-[18px]">
           {state.file ? (
             raw
-              ? <div className={document_}><pre className="raw m-0 font-mono text-xs whitespace-pre-wrap">{state.text}</pre></div>
-              : <div className={document_}>{markdown(state.text ?? "")}</div>
+              ? <div className={document_}><pre className="raw m-0 font-mono text-xs whitespace-pre-wrap text-sidebar-foreground">{state.text}</pre></div>
+              : <div className={rendered}>{markdown(state.text ?? "")}</div>
           ) : (
             <div className={document_}><span className="text-xs text-muted-foreground">{state.files.length ? "No file selected." : "This skill has no files to show."}</span></div>
           )}

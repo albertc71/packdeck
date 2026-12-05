@@ -77,7 +77,7 @@ test('clash Inspect stays available after another request and opens the first cl
   button('New profile').click(); button('Create').click(); await tick();
   assert.match(doc.querySelector('#messages .error')!.textContent!, /Enter a profile name/);
   nav('library'); button('Refresh').click(); await tick();
-  assert.equal(doc.querySelector('#messages .error'), null);
+  assert.ok(!doc.querySelector('#messages .error'), 'no error notice');
   const inspect = button('Inspect Daily');
   assert.equal(inspect.disabled, false);
   inspect.click();
@@ -103,7 +103,8 @@ test('sidebar retains keyboard focus and does not reannounce unchanged clashes d
   const message = doc.querySelector('#messages .warn'); assert.ok(message);
   const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.focus(); type(search, 'tdd');
   assert.equal(doc.activeElement?.getAttribute('aria-label'), 'Search packs and skills');
-  assert.equal(doc.querySelector('#messages .warn'), message);
+  // Comparing DOM nodes by identity keeps a failure short: assert.equal would print both jsdom trees and run out of memory.
+  assert.ok(doc.querySelector('#messages .warn') === message, 'the clash notice keeps its element');
   assert.ok(doc.querySelector('nav[aria-label="Packdeck sections"]'));
 });
 
@@ -120,13 +121,13 @@ test('search and profile selection retain focus while a request is pending', asy
     for (const value of ['t', 'td', 'tdd']) {
       type(search, value);
       search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
-      assert.equal(doc.activeElement, search);
+      assert.ok(doc.activeElement === search, `focus stays on the search box after typing ${value}`);
       assert.equal(search.value, value);
     }
     let select = doc.querySelector<HTMLSelectElement>('select[aria-label="Profile to add to"]')!;
     select.focus(); select.value = 'Review'; select.dispatchEvent(new doc.defaultView!.Event('change', { bubbles: true }));
     select = doc.querySelector<HTMLSelectElement>('select[aria-label="Profile to add to"]')!;
-    assert.equal(doc.activeElement, select);
+    assert.ok(doc.activeElement === select, 'focus stays on the profile select');
     assert.equal(select.value, 'Review');
   } finally { release(); await tick(); }
 });
@@ -153,7 +154,7 @@ test('restore shows the reload guidance', async t => {
   const chips = [...doc.querySelectorAll('#messages .info .chip')].map(chip => `${chip.firstChild?.textContent}: ${chip.getAttribute('title')}`);
   assert.deepEqual(chips, EFFECTS.filter(effect => !effect.startsWith('Grok Build: ')));
   button('Dismiss reload notice').click();
-  assert.equal(doc.querySelector('#messages .info'), null);
+  assert.ok(!doc.querySelector('#messages .info'), 'no reload notice');
 });
 
 // Copy must not replace the clipboard with nothing after a file failed to load.
@@ -236,8 +237,8 @@ test('library reads descriptions only for rows on screen and keeps the search bo
   assert.deepEqual(reads.filter(read => read.startsWith('pstack/')), ['pstack/blast-radius']);
   assert.ok(reads.filter(read => read.startsWith('matt/')).length <= 1, 'Leaving matt stops its reads');
   assert.equal(descriptionOf(doc, 'blast-radius'), fs.readFileSync(path.join(fixtures, 'pstack', 'skills', 'blast-radius', 'SKILL.md'), 'utf8').match(/^description: (.*)$/m)![1]);
-  assert.equal(doc.querySelector('input[type=search]'), box);
-  assert.equal(doc.activeElement, box);
+  assert.ok(doc.querySelector('input[type=search]') === box, 'the search box keeps its element');
+  assert.ok(doc.activeElement === box, 'focus stays on the search box');
 });
 
 // The reader's switch is Packdeck's own override; whether agents load the skill also depends on the profiles.
