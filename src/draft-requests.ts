@@ -168,7 +168,7 @@ function jsonCredential(value: unknown): boolean {
 // line below its key, as in "password":\n{"value": ...}, is one of them whatever its indent.
 function settingsCredential(text: string, relative: string, continuedOnly = false): boolean {
   if (!continuedOnly && /\.json$/i.test(relative)) {
-    try { return jsonCredential(JSON.parse(text.replace(/^﻿/, ""))); } catch { /* read line by line below */ }
+    try { return jsonCredential(JSON.parse(text.replace(/^\uFEFF/, ""))); } catch { /* read line by line below */ }
   }
   const lines = text.split(/\r?\n/);
   const indent = (line: string) => /^[ \t]*/.exec(line)![0].length;
@@ -185,19 +185,27 @@ function settingsCredential(text: string, relative: string, continuedOnly = fals
 }
 
 // A fenced block in other text that names a settings format, as in ```properties or ```yaml, is an excerpt of such
-// a file, so it is judged the way that file is, a key parted from its value by spaces included.
+// a file, so it is judged the way that file is, a key parted from its value by spaces included. The fence may sit in
+// a block quote or a list item; each line of its block then loses the quote markers and indent the opener had, so a
+// value's own indent below its key still reads as it would in the file.
 function settingsExcerpts(text: string): { format: string; body: string }[] {
   const found: { format: string; body: string }[] = [];
-  let open: { close: RegExp; format: string; lines: string[] } | null = null;
+  let open: { close: RegExp; container: string; format: string; lines: string[] } | null = null;
+  const inside = (line: string, container: string) => {
+    let rest = line;
+    for (const mark of container) rest = mark === ">" ? rest.replace(/^[ \t]*>/, "") : rest.replace(/^[ \t]/, "");
+    return rest;
+  };
   for (const line of text.split(/\r?\n/)) {
     if (open) {
-      if (open.close.test(line)) { found.push({ format: open.format, body: open.lines.join("\n") }); open = null; } else open.lines.push(line);
+      const rest = inside(line, open.container);
+      if (open.close.test(rest)) { found.push({ format: open.format, body: open.lines.join("\n") }); open = null; } else open.lines.push(rest);
       continue;
     }
-    const fence = /^ {0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(line);
+    const fence = /^([ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*)*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(line);
     if (!fence) continue;
-    const format = fence[2].toLowerCase() === "dotenv" ? "env" : fence[2].toLowerCase();
-    open = { close: new RegExp(String.raw`^ {0,3}${fence[1][0] === "`" ? "`" : "~"}{${fence[1].length},}[ \t]*$`), format, lines: [] };
+    const format = fence[3].toLowerCase() === "dotenv" ? "env" : fence[3].toLowerCase();
+    open = { close: new RegExp(String.raw`^[ \t]*${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), container: fence[1], format, lines: [] };
   }
   if (open) found.push({ format: open.format, body: open.lines.join("\n") });
   return found.filter((excerpt) => excerpt.format !== "" && LITERAL_FORMATS.test(`.${excerpt.format}`));
@@ -233,7 +241,9 @@ export function shareFiles(root: string, relatives: string[]): { shared: SharedF
   const shared: SharedFile[] = [];
   const omitted: Omitted[] = [];
   let total = 0;
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+  // ignoreBOM keeps a leading byte-order mark in the shared text, so a file handed back as shown is saved byte for
+  // byte; the request shows the mark as an escape.
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   for (const relative of [...relatives].sort()) {
     const leave = (reason: string) => omitted.push({ path: maskedPath(relative), reason });
     if (credentialName(relative)) { leave("a file that holds credentials by name"); continue; }
@@ -246,8 +256,10 @@ export function shareFiles(root: string, relatives: string[]): { shared: SharedF
     let text: string;
     try { text = decoder.decode(fs.readFileSync(file)); } catch { leave("not UTF-8 text"); continue; }
     if (text.includes("\0")) { leave("not text"); continue; }
-    if (credentialIn(text, relative)) { leave("looks like it holds a credential"); continue; }
-    if (ambiguousPathIn(text)) { leave(`it ${AMBIGUOUS_PATH}`); continue; }
+    // The screens read the text as an editor shows it: a mark before a first-line key must not hide the key.
+    const screened = text.replace(/^\uFEFF/, "");
+    if (credentialIn(screened, relative)) { leave("looks like it holds a credential"); continue; }
+    if (ambiguousPathIn(screened)) { leave(`it ${AMBIGUOUS_PATH}`); continue; }
     if (shared.length >= SHARE_LIMITS.files) { leave(`more than ${SHARE_LIMITS.files} files`); continue; }
     const size = Buffer.byteLength(text, "utf8");
     if (total + size > SHARE_LIMITS.totalBytes) { leave(`over ${SHARE_LIMITS.totalBytes} bytes in total`); continue; }
@@ -360,7 +372,7 @@ const LOCAL_PATHS = [
 // start with a dot or other punctuation, as in /home/ann/Secret .plans, so punctuation joined to more text after
 // the space is a word as well. A path that ends its line or meets other punctuation, such as a sentence's closing
 // dot, and a quoted path, cleaned whole, are not ambiguous.
-const AFTER_PATH = /^[,;]?[ \t]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s"'<>|*?\\/:,;.!?)\]}])/;
+const AFTER_PATH = /^[,;]*[ \t]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s"'<>|*?\\/:,;.!?)\]}])/;
 
 export function ambiguousPathIn(text: string): boolean {
   const rest = text.replace(LOCAL_PATHS[QUOTED], "<local path>");

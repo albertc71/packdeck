@@ -477,6 +477,11 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       { path: "release-notes/reference/excerpt.md", text: "```yaml\ndatabase:\n  password:\n    excerpt-hunter2\n```\n" },
       // A fenced excerpt named as a properties file is read as one, a key parted from its value by spaces included.
       { path: "release-notes/reference/fenced.md", text: "```properties\ndb.password   fenced-hunter2\n```\n" },
+      // The same excerpt inside a block quote or a list item.
+      { path: "release-notes/reference/quoted.md", text: "> ```properties\n> db.password   quoted-hunter2\n> ```\n" },
+      { path: "release-notes/reference/item.md", text: "- ```properties\n  db.password   item-hunter2\n  ```\n" },
+      // Several commas or semicolons after a link's text leave its end unknown too.
+      { path: "release-notes/reference/semicolons.md", text: "Open file:///home/morgan/Secret;, Plans for later.\n" },
       // A word after the space may start with a dot, so the path's end is not known.
       { path: "release-notes/reference/dotted.md", text: "Open /home/morgan/Secret .plans for later.\n" },
     ],
@@ -521,9 +526,9 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       { path: "plans/reference/ledger.md", text: "The ledger is /home/morgan/ledger.md for now.\n" },
     ],
   });
-  // A fix reply that hands a whole file back as the request showed it keeps the file's own text, even where two
-  // of its lines are shown the same way.
-  const echoReference = "Drafts: /home/morgan/drafts.md.\nDrafts: /srv/shared/drafts.md.\n";
+  // A fix reply that hands a whole file back as the request showed it keeps the file byte for byte, its byte-order
+  // mark included, even where two of its lines are shown the same way.
+  const echoReference = "\uFEFFDrafts: /home/morgan/drafts.md.\nDrafts: /srv/shared/drafts.md.\n";
   const echo = JSON.stringify({
     name: "echo-notes",
     description: "Keeps notes.",
@@ -556,6 +561,8 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     const pastedBuild = await refuse(request("packdeck.draft.build", { text: "Use these settings:\ndatabase:\n  password:\n    pasted-hunter2", agents: ["claude"], kind: "skill" }));
     const fencedBuild = await refuse(request("packdeck.draft.build", { text: "Use these settings:\n```properties\ndb.password   pasted-hunter2\n```", agents: ["claude"], kind: "skill" }));
     const dottedBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes in /home/morgan/Secret .plans for later", agents: ["claude"], kind: "skill" }));
+    const nestedBuild = await refuse(request("packdeck.draft.build", { text: "Use these settings:\n> ```properties\n> db.password   pasted-hunter2\n> ```", agents: ["claude"], kind: "skill" }));
+    const punctuatedBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes in file:///home/morgan/Secret,, Plans for later", agents: ["claude"], kind: "skill" }));
     const echoDraft = await request("packdeck.draft.build", { text: "Keep notes", agents: ["claude"], kind: "skill" });
     await request("packdeck.draft.validate", { id: echoDraft.id, reply: echo });
     const echoFix = await request("packdeck.draft.request", { id: echoDraft.id, fix: true });
@@ -579,6 +586,8 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       pastedBuild,
       fencedBuild,
       dottedBuild,
+      nestedBuild,
+      punctuatedBuild,
       echoId: echoDraft.id,
       echoShown: echoShown.find((file) => file.path === "echo-notes/reference/drafts.md")?.text,
       kitText: kitReview.prompt.text,
@@ -613,9 +622,9 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.deepEqual(entries(draftFolder), before, "after the marked reply");
   assert.match(result.build, /installs skills into these agents: Claude Code, Codex\./);
   assert.deepEqual(result.review.map((file: { path: string }) => file.path), ["release-notes/SKILL.md", "release-notes/reference/paths.md"]);
-  assert.deepEqual(result.reviewOmitted.sort(), ["release-notes/reference/block.yaml", "release-notes/reference/comma.md", "release-notes/reference/db.properties", "release-notes/reference/dotted.md", "release-notes/reference/excerpt.md", "release-notes/reference/fenced.md", "release-notes/reference/link.md", "release-notes/reference/nested.json", "release-notes/reference/publish.md", "release-notes/reference/qualified.json", "release-notes/reference/settings.yaml"]);
+  assert.deepEqual(result.reviewOmitted.sort(), ["release-notes/reference/block.yaml", "release-notes/reference/comma.md", "release-notes/reference/db.properties", "release-notes/reference/dotted.md", "release-notes/reference/excerpt.md", "release-notes/reference/fenced.md", "release-notes/reference/item.md", "release-notes/reference/link.md", "release-notes/reference/nested.json", "release-notes/reference/publish.md", "release-notes/reference/qualified.json", "release-notes/reference/quoted.md", "release-notes/reference/semicolons.md", "release-notes/reference/settings.yaml"]);
   assert.match(result.reviewText, /Drafts are kept in <local path>\.\\nNotes: <local path>\. Then <local path>\.\\nShort: <local path>\./);
-  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan|session\.token|hunter-two-9|nested-hunter2|spaced-hunter2|qualified-hunter2|excerpt-hunter2|fenced-hunter2|\.plans|Secret|Plans for later|Archive|budget/);
+  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan|session\.token|hunter-two-9|nested-hunter2|spaced-hunter2|qualified-hunter2|excerpt-hunter2|fenced-hunter2|quoted-hunter2|item-hunter2|\.plans|Secret|Plans for later|Archive|budget/);
   assert.deepEqual(result.fixShared, ["skills/release-notes/SKILL.md"]);
   assert.match(result.fixText, /"rule": "hidden-character"/);
   assert.doesNotMatch(result.fixText, /Tag the release|plugin\.json|private-notes|Private/);
@@ -637,10 +646,43 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.equal(result.dottedBuild.includes(`the request ${ambiguous}`), true, result.dottedBuild);
   assert.match(result.pastedBuild, /the request looks like it holds a credential/);
   assert.match(result.fencedBuild, /the request looks like it holds a credential/);
-  for (const text of [result.commaBuild, result.dottedBuild, result.pastedBuild, result.fencedBuild]) assert.doesNotMatch(text, /morgan|Secret|Plans|plans|hunter2/);
-  assert.equal(result.echoShown, "Drafts: <local path>.\nDrafts: <local path>.\n");
+  assert.match(result.nestedBuild, /the request looks like it holds a credential/);
+  assert.equal(result.punctuatedBuild.includes(`the request ${ambiguous}`), true, result.punctuatedBuild);
+  for (const text of [result.commaBuild, result.dottedBuild, result.pastedBuild, result.fencedBuild, result.nestedBuild, result.punctuatedBuild]) assert.doesNotMatch(text, /morgan|Secret|Plans|plans|hunter2/);
+  assert.equal(result.echoShown, "\uFEFFDrafts: <local path>.\nDrafts: <local path>.\n");
   const echoRecord = JSON.parse(fs.readFileSync(path.join(env.PACKDECK_HOME!, "drafts", result.echoId, "draft.json"), "utf8"));
-  assert.equal(fs.readFileSync(path.join(env.PACKDECK_HOME!, "drafts", result.echoId, echoRecord.preview.filesFolder, "echo-notes", "reference", "drafts.md"), "utf8"), echoReference);
+  assert.deepEqual(fs.readFileSync(path.join(env.PACKDECK_HOME!, "drafts", result.echoId, echoRecord.preview.filesFolder, "echo-notes", "reference", "drafts.md")), Buffer.from(echoReference, "utf8"));
+
+  // What an earlier validate left cannot be removed: on Windows a program works in it, elsewhere its owner may not
+  // change it. The reply is still saved, with the trouble reported beside it, and the next validate removes it.
+  const validate = (id: string, reply: string) => page.evaluate(async ([id, reply]) => {
+    const saved = await (window as any).packdeckRequest("packdeck.draft.validate", { id, reply });
+    return { description: saved.preview.description as string, cleanupWarning: saved.cleanupWarning as string | undefined };
+  }, [id, reply]);
+  const held = path.join(env.PACKDECK_HOME!, "drafts", result.echoId, "rev-5d1c3b7e-8a2f-4e6d-9b0c-1f2e3d4c5b6a", "held");
+  fs.mkdirSync(held, { recursive: true });
+  fs.writeFileSync(path.join(held, "SKILL.md"), "Interrupted.\n");
+  let release: () => Promise<void>;
+  if (process.platform === "win32") {
+    const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: held, stdio: "ignore", env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
+    await once(holder, "spawn");
+    release = async () => { if (holder.exitCode === null && holder.signalCode === null) { holder.kill(); await once(holder, "exit"); } };
+  } else {
+    fs.chmodSync(held, 0o555);
+    release = async () => fs.chmodSync(held, 0o755);
+  }
+  const tidy = JSON.stringify({ ...JSON.parse(echo), description: "Keeps notes tidy." });
+  // Released before any assertion can end the test: a holder still running would keep the test process open.
+  let tidyResult: Awaited<ReturnType<typeof validate>>;
+  try {
+    tidyResult = await validate(result.echoId, tidy);
+  } finally {
+    await release();
+  }
+  assert.deepEqual(tidyResult, { description: "Keeps notes tidy.", cleanupWarning: "Saved; the next validate tries again to remove what an earlier one left in the draft's scratch" });
+  assert.ok(fs.existsSync(held));
+  assert.deepEqual(await validate(result.echoId, echo), { description: "Keeps notes.", cleanupWarning: undefined });
+  assert.ok(!fs.existsSync(held));
   assert.deepEqual(result.plansShared, ["plans/SKILL.md"]);
   assert.deepEqual(result.plansOmitted, [{ path: "plans/reference/ledger.md", reason: `it ${ambiguous}` }, { path: "plans/reference/where.md", reason: `it ${ambiguous}` }]);
   assert.equal(result.plansFix.includes(`a fix request must carry every skill file; plans/reference/ledger.md cannot be shared (it ${ambiguous})`), true, result.plansFix);
@@ -651,8 +693,6 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.ok(fs.existsSync(path.join(env.PACKDECK_HOME!, "library", "built--release-notes", "files", "release-notes", "SKILL.md")));
 });
 
-// Intent: the review of the AI build part asked that a Packdeck folder that cannot be set up is named by its step and
-// system code, never by its path, in the panel and through the window's bridge.
 test("a Packdeck folder that cannot be set up is named by step and code in the panel and the bridge", { timeout: 60_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
   const blocker = path.join(root, "blocker");

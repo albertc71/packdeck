@@ -244,12 +244,14 @@ function filesOf(home: string, preview: ImportDraft): string {
 }
 
 // Folders a validate left behind when it was stopped before or after saving draft.json, and a draft.json copy a save
-// stopped before renaming.
-function removeLeftovers(dir: string, keep: string | null): void {
+// stopped before renaming. False when any of them is still there; the next validate tries again.
+function removeLeftovers(dir: string, keep: string | null): boolean {
+  let removed = true;
   for (const entry of fs.readdirSync(dir)) {
     if (entry === keep || !(entry === "files" || REVISION.test(entry) || /^(?:incoming|retired)-/.test(entry) || /^\.draft\.json\..+\.tmp$/.test(entry))) continue;
-    try { removeTree(path.join(dir, entry), true); } catch { /* the next validate tries again */ }
+    try { removeTree(path.join(dir, entry), true); } catch { removed = false; }
   }
+  return removed;
 }
 
 // Each reply is written into a new revision folder and checked there. Saving draft.json is the one step that makes
@@ -306,12 +308,9 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
   // whatever step refuses it, leaves the draft folder as it was. The saved reply is then the preview: trouble
   // removing them is reported beside it, as confirm reports its own, never as a refusal, and the saved record is
   // returned as written rather than read again.
-  try {
-    removeLeftovers(dir, folder);
-  } catch {
-    return { ...result, cleanupWarning: "Saved; the next validate removes what an earlier one left in the draft's scratch" } as BuildDraft;
-  }
-  return result;
+  let removed = false;
+  try { removed = removeLeftovers(dir, folder); } catch { /* reported beside the saved result below */ }
+  return removed ? result : { ...result, cleanupWarning: "Saved; the next validate tries again to remove what an earlier one left in the draft's scratch" } as BuildDraft;
 }
 
 // Every file of a build, .git folders included, in one sorted list. The root must be a real folder, not a link or
