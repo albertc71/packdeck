@@ -5,7 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
-import { parseSource } from "../src/store.ts";
+import { loadProfiles, parseSource, saveProfiles } from "../src/store.ts";
 import type { Homes } from "../src/types.ts";
 import { localGitTransport } from "./local-git-transport.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -199,6 +199,22 @@ test("a whole-pack profile switches the existing plugin on and off", (t) => {
   };
   assert.equal(off.enabledPlugins["pstack@cursor-plugins"], false);
   assert.equal(engine.status().profiles.find((profile) => profile.name === "Lauren Tan")?.on, false);
+});
+
+// A review of plugin parts found that a profile listing its one pack whole twice switched to the generated plugin; it
+// still holds just that pack, so its installed plugin is the one switched on.
+test("a profile listing its one pack whole twice still switches the existing plugin", (t) => {
+  const { engine, homes } = engineFor(t, { calls: [] });
+  engine.add(path.join(fixtures, "pstack"));
+  engine.createProfile("Lauren Tan");
+  engine.addToProfile("Lauren Tan", "pstack");
+  const profiles = loadProfiles(homes.packdeck);
+  profiles[0].members.push({ packId: "pstack" });
+  saveProfiles(homes.packdeck, profiles);
+  engine.on("Lauren Tan");
+  const claude = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as { enabledPlugins: Record<string, boolean> };
+  assert.equal(claude.enabledPlugins["pstack@cursor-plugins"], true);
+  assert.equal(claude.enabledPlugins["pd-lauren-tan@packdeck"], false);
 });
 
 test("a marketplace pack does not steal the switch from the plugin's own pack", (t) => {

@@ -188,6 +188,18 @@ test('restore shows the reload guidance', async t => {
   assert.ok(!doc.querySelector('#messages .info'), 'no reload notice');
 });
 
+// Removing a pack names each agent copy that still holds a hook or tool server, and the panel shows those lines as its
+// notice rather than dropping them.
+test('removing a pack shows the copies that still hold its parts', async t => {
+  const { dir, doc, button, nav, row, tick } = await setup(t);
+  const copy = path.join(dir, 'codex', 'plugins', 'cache', 'packdeck', 'pd-daily', '1.0.0');
+  fs.mkdirSync(copy, { recursive: true });
+  fs.writeFileSync(path.join(copy, '.mcp.json'), JSON.stringify({ mcpServers: { notes: { command: 'node', args: ['notes.js'] } } }));
+  nav('library'); row('pstack').click(); button('Remove pack').click(); button('Confirm remove').click(); await tick(); await tick();
+  assert.equal(doc.querySelector('#messages .error'), null);
+  assert.equal(doc.querySelector('#messages .notice:not(.info):not(.warn):not(.error) .text')?.textContent, `tool server notes without a current yes is still in ${path.join(copy, '.mcp.json')}; remove that copy or reinstall the plugin there to take it out`);
+});
+
 // Copy must not replace the clipboard with nothing after a file failed to load.
 test('reader Copy is off after a failed read and on for a loaded file', async t => {
   const { dir, doc, button, nav, row, tick } = await setup(t);

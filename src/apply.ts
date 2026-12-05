@@ -4,7 +4,7 @@ import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { configHarnessesForRoot, insideRoot, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { configHarnessesForRoot, insideRoot, packFilesRoot, pluginSlug, reachedThroughLink, skillLinkName } from "./paths.ts";
 import { commandSkill, declareIn, filesSource, folderSource, gateFrontMatter, packParts, readPayload, targetEntry, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
@@ -199,11 +199,11 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
     for (const journal of Object.values(state.files)) {
       if (journal.codexInstalls?.length) restoreCodex(home, writeOptions, state, journal);
       if (!fs.existsSync(journal.path)) continue;
-      const kept = journal.path === path.join(options.homes.codex, "config.toml") ? keptCodexTables(options.homes.codex, journal) : [];
+      const kept = sameFile(journal.path, path.join(options.homes.codex, "config.toml")) ? keptCodexTables(options.homes.codex, journal) : [];
       let next = fs.readFileSync(journal.path, "utf8");
       for (const entry of [...journal.entries].reverse()) {
         if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) continue;
-        if (journal.path === gemini && foreign.some((slug) => entry.pointer === `json:plugins/${slug}`)) continue;
+        if (sameFile(journal.path, gemini) && foreign.some((slug) => entry.pointer === `json:plugins/${slug}`)) continue;
         next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
       }
       if (journal.backup && fs.existsSync(journal.backup)) {
@@ -212,7 +212,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
         if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
       }
       commitWrite(journal.path, next, writeOptions);
-      if (journal.created && (jsonFileEmpty(next) || (journal.path === path.join(options.homes.codex, "config.toml") && !next.trim()))) {
+      if (journal.created && (jsonFileEmpty(next) || (sameFile(journal.path, path.join(options.homes.codex, "config.toml")) && !next.trim()))) {
         fs.rmSync(journal.path, { force: true });
         writeOptions[writes]?.push({ file: journal.path, before: next, after: null });
       }
@@ -600,7 +600,14 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
 // written holds the profiles a switch has just written when they are not saved yet.
 export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; unverified?: true }[] {
   const found: { id: string; where: string; unverified?: true }[] = [];
-  const children = (folder: string) => {
+  // A folder of copies reached through a link from its agent's home is not followed, as no copy in it is.
+  const linked = (folder: string, within: string) => {
+    if (!fs.existsSync(folder) || !reachedThroughLink(folder, within)) return false;
+    found.push({ id: "copies Packdeck does not follow, since they are reached through a link", where: folder, unverified: true });
+    return true;
+  };
+  const children = (folder: string, within: string) => {
+    if (linked(folder, within)) return [];
     try {
       const entries = fs.readdirSync(folder, { withFileTypes: true });
       for (const entry of entries) if (!entry.isDirectory() && !entry.isFile()) found.push({ id: "a copy Packdeck does not follow, since it is a link", where: path.join(folder, entry.name), unverified: true });
@@ -610,7 +617,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       return [];
     }
   };
-  const there = (folder: string) => {
+  const there = (folder: string, within: string) => {
+    if (linked(folder, within)) return false;
     try {
       fs.lstatSync(folder);
       return true;
@@ -623,10 +631,10 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const codexCache = path.join(homes.codex, "plugins", "cache", "packdeck");
   const profiles = written ?? loadProfiles(home);
   const slugs = new Set([
-    ...children(generated).map((folder) => path.basename(folder)),
+    ...children(generated, home).map((folder) => path.basename(folder)),
     ...profiles.map((profile) => pluginSlug(profile.name)),
     ...Object.keys(loadState(home).antigravityCopies ?? {}),
-    ...children(codexCache).map((folder) => path.basename(folder)),
+    ...children(codexCache, homes.codex).map((folder) => path.basename(folder)),
   ]);
   const packs = loadPacks(home);
   const eligible = new Set<string>();
@@ -647,20 +655,21 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     }
     const expected = readPayload(filesSource(files));
     const folders: { folder: string; moved: boolean }[] = [];
-    if (there(path.join(generated, slug))) folders.push({ folder: path.join(generated, slug), moved: false });
-    for (const folder of children(path.join(codexCache, slug))) folders.push({ folder, moved: false });
+    if (there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), moved: false });
+    for (const folder of children(path.join(codexCache, slug), homes.codex)) folders.push({ folder, moved: false });
     // Antigravity's install turns commands into skills, so its copy's front matter is matched by text alone.
-    if (there(path.join(homes.gemini, "plugins", slug))) folders.push({ folder: path.join(homes.gemini, "plugins", slug), moved: true });
+    if (there(path.join(homes.gemini, "plugins", slug), homes.gemini)) folders.push({ folder: path.join(homes.gemini, "plugins", slug), moved: true });
     for (const { folder, moved } of folders) {
       // What the copy holds is checked whatever its list says, since an agent runs the files, not the list.
-      const copy = readPayload(folderSource(folder));
+      const source = folderSource(folder);
+      const copy = readPayload(source);
       const unreadable = new Set(copy.unreadable.map((item) => `${item.what}\0${item.file}`));
       for (const { what, file } of unexpectedPayload(copy, expected, moved)) found.push({ id: what, where: path.join(folder, file), ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
-      const record = path.join(folder, PARTS_RECORD);
-      if (!fs.existsSync(record)) continue;
+      const record = source.read(PARTS_RECORD);
+      if (record === null) continue;
       let parts: unknown;
       try {
-        parts = (JSON.parse(fs.readFileSync(record, "utf8")) as { parts?: unknown }).parts;
+        parts = record === "unreadable" ? null : (JSON.parse(record.toString("utf8")) as { parts?: unknown }).parts;
       } catch {
         parts = null;
       }
@@ -818,6 +827,13 @@ function writeAgentSettings(
 
 }
 
+// The pack a profile holds whole when that is all it holds, however many times it is listed.
+function onlyWholePack(profile: Profile): string | null {
+  const members = new Set(profile.members.map((member) => `${member.packId}\0${member.skillName ?? ""}`));
+  const [first] = profile.members;
+  return members.size === 1 && first.skillName === undefined ? first.packId : null;
+}
+
 function desiredPlugins(
   agent: AgentId,
   profiles: Profile[],
@@ -826,17 +842,11 @@ function desiredPlugins(
 ): Map<string, boolean> {
   const desired = new Map<string, boolean>();
   const qualified = (slug: string) => (agent === "antigravity" ? slug : `${slug}@packdeck`);
-  const wholeOn = new Set(
-    profiles
-      .filter((profile) => profile.on && profile.members.length === 1 && profile.members[0].skillName === undefined)
-      .map((profile) => profile.members[0].packId),
-  );
+  const wholeOn = new Set(profiles.filter((profile) => profile.on).map(onlyWholePack).filter((packId) => packId !== null));
   for (const profile of profiles) {
     const generated = qualified(pluginSlug(profile.name));
-    const whole = profile.members.length === 1 && profile.members[0].skillName === undefined;
-    const takeover = whole
-      ? takeovers.find((item) => item.agent === agent && item.packId === profile.members[0].packId)
-      : undefined;
+    const whole = onlyWholePack(profile);
+    const takeover = whole !== null ? takeovers.find((item) => item.agent === agent && item.packId === whole) : undefined;
     desired.set(generated, profile.on && !takeover);
   }
   // single-skill-switch chooses this. Off, the default, switches an installed plugin only for a whole-pack member. On, any skill from that pack does, and the plugin stays off unless a whole-pack profile is on.
@@ -1155,9 +1165,46 @@ function antigravityCopy(copy: string): { identity: string; hash: string } | nul
   try {
     const stat = fs.lstatSync(copy, { bigint: true });
     if (!stat.isDirectory() || stat.ino === 0n || stat.birthtimeNs === 0n) return null;
-    return { identity: `${stat.dev}/${stat.ino}/${stat.birthtimeNs}`, hash: contentHash(copy) };
+    const hash = wholeCopyHash(copy);
+    return hash === null ? null : { identity: `${stat.dev}/${stat.ino}/${stat.birthtimeNs}`, hash };
   } catch {
     return null;
+  }
+}
+
+// Every folder and file in a copy, read as the copy audit reads it, or null when any of it is a link, is not a plain
+// file or folder, cannot be read or goes past the audit's limits: such a copy cannot be shown to be unchanged.
+function wholeCopyHash(copy: string): string | null {
+  const source = folderSource(copy);
+  const hash = createHash("sha256");
+  const visit = (relative: string): boolean => {
+    const entries = source.list(relative);
+    if (!Array.isArray(entries)) return false;
+    for (const entry of [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const child = relative === "." ? entry.name : `${relative}/${entry.name}`;
+      if (entry.folder) {
+        hash.update(`${child}/\0`);
+        if (!visit(child)) return false;
+        continue;
+      }
+      const bytes = source.read(child);
+      if (bytes === null || bytes === "unreadable") return false;
+      hash.update(`${child}\0${bytes.length}\0`).update(bytes);
+    }
+    return true;
+  };
+  return visit(".") ? hash.digest("hex") : null;
+}
+
+// Two spellings of one file, such as a relative and an absolute path, by the identity the file system gives it.
+function sameFile(a: string, b: string): boolean {
+  try {
+    const first = fs.statSync(a, { bigint: true });
+    const second = fs.statSync(b, { bigint: true });
+    if (first.ino === 0n) return path.resolve(a) === path.resolve(b);
+    return first.dev === second.dev && first.ino === second.ino;
+  } catch {
+    return path.resolve(a) === path.resolve(b);
   }
 }
 
