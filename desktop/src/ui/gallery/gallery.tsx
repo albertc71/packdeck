@@ -58,6 +58,7 @@ import {
   SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
+  SidebarGroupLabel,
   SidebarHeader,
   SidebarInset,
   SidebarMenu,
@@ -408,6 +409,7 @@ function Gallery() {
           </SidebarHeader>
           <SidebarContent>
             <SidebarGroup>
+              <SidebarGroupLabel>Sections</SidebarGroupLabel>
               <SidebarGroupContent>
                 <SidebarMenu>
                   {nav.map((item, index) => (
