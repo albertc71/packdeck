@@ -990,6 +990,42 @@ for (const stop of [
   });
 }
 
+// Working out which plugin parts Save keeps reads the staged plugin's files before the checks do, so a cancel or the
+// two-minute limit arriving partway through that walk stops it at the next file.
+for (const stop of [
+  { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
+  { name: "the two-minute limit", jump: 3 * 60 * 1000, expected: /took too long/, cancel: false },
+]) {
+  test(`${stop.name} arriving while the plugin parts Save keeps are worked out stops that walk at the next file, and removes its scratch`, async (t) => {
+    const { dir, env } = workspace();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const commands = 2000;
+    const bytes = tarGz([
+      { name: "SKILL.md", data: tddSkill },
+      { name: ".claude-plugin/plugin.json", data: Buffer.from(JSON.stringify({ name: "many" })) },
+      ...Array.from({ length: commands }, (_, index) => ({ name: `commands/${index}.md`, data: Buffer.from(`Command ${index}`) })),
+    ]);
+    const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
+    let id = "";
+    let reads = 0;
+    const read = fs.readFileSync;
+    const now = Date.now;
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 40;
+    t.after(() => { Error.stackTraceLimit = limit; });
+    t.mock.method(fs, "readFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (String(file).includes(`${path.sep}commands${path.sep}`) && /\bat retainedParts \(/.test(new Error().stack ?? "") && ++reads === 10) {
+        if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);
+        t.mock.method(Date, "now", () => now() + stop.jump);
+      }
+      return (read as (...args: unknown[]) => unknown)(file, ...rest);
+    });
+    await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }), stop.expected);
+    assert.equal(reads, 10);
+    assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+  });
+}
+
 // One plugin config can hold thousands of entries, so a cancel or the limit arriving partway through any walk of
 // one config must stop the checks inside that walk. Each walk is counted by a call it makes once per entry, in the
 // function named here; the stop arrives after 1,000 of them, partway through the walk rather than at its start.
