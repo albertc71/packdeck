@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancelImport, inspectImport, stageFolder, stageImport } from "../src/import-draft.ts";
 import { engineFromEnv } from "../src/engine.ts";
 import { packFilesRoot } from "../src/paths.ts";
+import { caseSensitive } from "./case-folders.ts";
 import { localGitTransport } from "./local-git-transport.ts";
 import { localGithubFixture, stageLocalGithub } from "./local-git.ts";
 
@@ -131,6 +132,21 @@ test("saving a staged plugin keeps its hook files but never one the repository s
   assert.ok(fs.existsSync(path.join(files, "hooks", "guard.sh")), "a plain hook file is kept");
   assert.ok(fs.existsSync(path.join(files, "servers", "notes.js")), "a plain server file is kept");
   assert.equal(fs.existsSync(path.join(files, "hooks", "format.js")), false);
+});
+
+// Validate refuses a link by the path the disk spells, so Save matches links the same way: on a folder that tells case
+// apart, a hook file whose name differs from a link's only in case is a plain file of its own and is kept.
+test("on a folder that tells case apart, saving keeps a hook file whose name differs from a link's only in case", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  if (!caseSensitive(dir)) return t.skip("no case-sensitive folder on this computer");
+  const repo = localGithubFixture(dir, undefined, path.join(root, "fixtures", "toolkit"), [["hooks/Guard.sh", "../servers/notes.js"]]);
+  const preview = await stageLocalGithub(env, repo);
+  const engine = engineFromEnv(env);
+  engine.validateDraft(preview.id, { selection: preview.choices.map((choice) => choice.code) });
+  const saved = engine.confirmDraft(preview.id);
+  const files = packFilesRoot(env.PACKDECK_HOME!, saved.id);
+  assert.deepEqual(fs.readdirSync(path.join(files, "hooks")).filter((name) => name.toLowerCase() === "guard.sh"), ["guard.sh"]);
 });
 
 // What Save keeps of a staged plugin's parts follows the chosen skills, and staging, validating and inspecting the same

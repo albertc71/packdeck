@@ -61,11 +61,15 @@ export interface ImportDraft {
 // skills; and the part kinds those files bring. Paths are relative to the staged files, with forward slashes.
 // The reader takes each file only by its exact spelling and never through a link, so a kept path is the file the scan
 // read. A link in the repository arrives as a plain file holding its target's path; such a file is never kept as a part.
-function retainedParts(files: string, draft: ImportDraft, selection: string[]): { files: string[]; kinds: string[] } {
-  const reader = new PackReader(files);
-  const fold = (relative: string) => (process.platform === "win32" ? relative.toLowerCase() : relative);
-  const links = draft.links.map((link) => fold(link.replaceAll("\\", "/")));
-  const linked = (relative: string) => links.some((link) => fold(relative) === link || fold(relative).startsWith(`${link}/`));
+// Links are matched as the disk spells each path, as validate matches them, so a folder that tells case apart keeps a
+// file whose name differs from a link's only in case. step is the import's cancel and time limit check.
+function retainedParts(files: string, draft: ImportDraft, selection: string[], step?: () => void): { files: string[]; kinds: string[] } {
+  const reader = new PackReader(files, step);
+  const links = draft.links.map((link) => onDisk(files, link));
+  const linked = (relative: string) => {
+    const spelled = onDisk(files, relative);
+    return links.some((link) => spelled === link || spelled.startsWith(link + path.sep));
+  };
   const chosen = draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => path.join(files, choice.folder));
   const roots =
     draft.choices.length > 0
@@ -96,8 +100,8 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[]): 
 
 // Sets what Save keeps of the draft's plugin parts and what it only lists, worked out from its files and current
 // selection, or every skill before one is made, so staging, validating and inspecting a draft all say the same.
-function withRetention(home: string, draft: ImportDraft): ImportDraft {
-  const kept = retainedParts(path.join(directory(home, draft.id), "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code)).kinds;
+function withRetention(home: string, draft: ImportDraft, step?: () => void): ImportDraft {
+  const kept = retainedParts(path.join(directory(home, draft.id), "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code), step).kinds;
   draft.pluginParts = { kept, listedOnly: draft.ignored.filter((kind) => !kept.includes(kind)) };
   return draft;
 }
@@ -845,7 +849,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
     });
     const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile: path.join(dir, "cancel") }, received: 0, git, cleanups };
     const draft = await resolveStage(context, parsed, options.entry);
-    withRetention(home, draft);
+    withRetention(home, draft, () => inTime(context.totals));
     draft.checks = runChecks(home, draft, () => inTime(context.totals));
     cancelled();
     // Hashing and skill discovery run without yielding, so the timer may not have fired yet.
@@ -907,6 +911,15 @@ export function inspectImport(home: string, id: string) {
   }
   const draft = read(home, id);
   return withRetention(home, draft);
+}
+
+// A staged path as the disk spells it, or as given when nothing is there to spell it.
+function onDisk(files: string, relative: string): string {
+  try {
+    return fs.realpathSync.native(path.join(files, relative));
+  } catch {
+    return path.resolve(files, relative);
+  }
 }
 
 // Validate and confirm share this list, so a link validate refuses is one confirm would save.

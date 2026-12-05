@@ -152,17 +152,21 @@ export function digestOf(bytes: Buffer): string {
 // Reads a pack's files as they are spelled on disk. A path counts only when each folder on its way holds an entry
 // spelled exactly as the path spells it and none is a link, so another spelling of a file on a volume that ignores
 // case never reaches it. Each file and folder is read once, however many parts name it.
+// step runs before each new folder listing and file read, so a staged import's cancel and time limit stop the walk.
 export class PackReader {
   readonly filesRoot: string;
   private names = new Map<string, Set<string> | null>();
   private bytes = new Map<string, Buffer | null>();
+  private step: () => void;
 
-  constructor(filesRoot: string) {
+  constructor(filesRoot: string, step: () => void = () => {}) {
     this.filesRoot = path.resolve(filesRoot);
+    this.step = step;
   }
 
   private entries(folder: string): Set<string> | null {
     if (!this.names.has(folder)) {
+      this.step();
       try {
         this.names.set(folder, new Set(fs.readdirSync(folder)));
       } catch {
@@ -188,6 +192,7 @@ export class PackReader {
   read(file: string): Buffer | null {
     const full = path.resolve(file);
     if (!this.bytes.has(full)) {
+      this.step();
       let found: Buffer | null = null;
       if (this.exact(full)) {
         try {
