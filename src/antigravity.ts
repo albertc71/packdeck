@@ -244,7 +244,11 @@ function stopped(signal: AbortSignal, words: string): PackdeckError {
 function bounded<T>(step: Promise<T>, stop: AbortSignal, waitMs?: number, slow?: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const onStop = () => reject(stopped(stop, "Send cancelled"));
-    if (stop.aborted) return onStop();
+    if (stop.aborted) {
+      // The step was refused unsent; its own rejection is answered here so it is not reported as unhandled.
+      step.catch(() => undefined);
+      return onStop();
+    }
     const timer = waitMs === undefined ? undefined : setTimeout(() => reject(new PackdeckError(slow ?? "Antigravity did not answer in time")), waitMs);
     stop.addEventListener("abort", onStop, { once: true });
     step.then(resolve, reject).finally(() => {

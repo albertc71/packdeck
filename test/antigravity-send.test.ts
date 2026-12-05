@@ -189,12 +189,16 @@ test("a tool call or a file read the program reports stops the Send", async (t) 
 
 // Intent: the approved stop rules: a tool report or a permission question stops the Send before the prompt
 // is written, even one sent while the session opens, and one sent while the program stops undoes the reply.
-test("a tool report or a permission question while the session opens sends no prompt, and one while the program stops saves no reply", async (t) => {
-  const { engine, reads, write, exited } = setUp(t, { openAsk: "tool" });
+test("a tool report or a permission question while the session opens sends no prompt, nor does a cancel just before it, and one while the program stops saves no reply", async (t) => {
+  const { accountsHome, homes, program, engine, reads, write, exited } = setUp(t, { openAsk: "tool" });
   const { mix, send } = mixDraft(engine);
   await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity tried to use a tool/);
   write({ openAsk: "permission" });
   await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity tried to use a tool/);
+  write({});
+  const runner = createRunner({ accounts: openAccounts(accountsHome, homes.packdeck), agy: () => program });
+  const cancelling = new AbortController();
+  await assert.rejects(runner.backend("antigravity").send({ system: "s", request: "r", purpose: { prompt: "mix", draft: "mix" }, signal: cancelling.signal, beforeCall: () => cancelling.abort() }), /^PackdeckError: Send cancelled$/);
   assert.ok(!reads().some((message) => message.method === "session/prompt"), "no prompt is written");
   write({ lateTool: true });
   await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity tried to use a tool/);
