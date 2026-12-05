@@ -8,7 +8,7 @@ import { Card } from "@/components/ui/card"
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { Toggle } from "@/components/ui/toggle"
 
 import { count, grokOnly, inProfile, request, type Pack, type Skill } from "./model"
 import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
@@ -36,19 +36,12 @@ export function Library() {
         <InputGroupAddon><SearchIcon /></InputGroupAddon>
         <InputGroupInput id="input-search" type="search" className="text-[12.5px]" placeholder="Search packs and skills" aria-label="Search packs and skills" value={state.search} onChange={(e) => set({ search: e.target.value })} />
       </InputGroup>
-      <ToggleGroup
-        variant="outline"
-        size="sm"
-        spacing={1}
-        aria-label="Show"
-        className="flex-wrap"
-        value={[state.filter]}
-        onValueChange={(value: string[]) => { if (value[0]) set({ filter: value[0] as Filter }) }}
-      >
+      {/* Each filter is its own Tab stop, as in SCR-290's panel; a toggle group would make them one stop with arrow keys. */}
+      <div role="group" aria-label="Show" className="flex flex-wrap items-center gap-1">
         {FILTERS.map(([value, name]) => (
-          <ToggleGroupItem key={value} value={value} data-focus-key={`filter:${value}`} disabled={state.busy} className="h-6 rounded-full px-2.5 text-[11.5px] aria-pressed:border-primary aria-pressed:bg-primary aria-pressed:text-primary-foreground">{name}</ToggleGroupItem>
+          <Toggle key={value} variant="outline" size="sm" pressed={state.filter === value} onPressedChange={(pressed) => { if (pressed) set({ filter: value as Filter }) }} data-focus-key={`filter:${value}`} disabled={state.busy} className="h-6 rounded-full px-2.5 text-[11.5px] aria-pressed:border-primary aria-pressed:bg-primary aria-pressed:text-primary-foreground">{name}</Toggle>
         ))}
-      </ToggleGroup>
+      </div>
     </>
   )
   return (

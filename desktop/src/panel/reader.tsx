@@ -4,7 +4,7 @@ import * as React from "react"
 import { CopyIcon, FileIcon, PlusIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { Toggle } from "@/components/ui/toggle"
 
 import { frontMatter, grokOnly, inProfile } from "./model"
 import { usePanel } from "./panel-state"
@@ -142,17 +142,12 @@ export function Reader() {
         <div className="flex items-center gap-2 border-b px-4 py-2">
           <code className="min-w-0 truncate font-mono text-xs text-sidebar-foreground">{state.file || "No file"}</code>
           <span className="flex-1" />
-          <ToggleGroup
-            variant="outline"
-            size="sm"
-            spacing={0}
-            aria-label="Show the file"
-            value={[raw ? "raw" : "rendered"]}
-            onValueChange={(value: string[]) => { if (value[0]) set({ mode: value[0] as "rendered" | "raw" }) }}
-          >
-            <ToggleGroupItem value="rendered" data-focus-key="mode:rendered" disabled={busy || !isMarkdown} className="h-6 px-2.5 text-xs">Rendered</ToggleGroupItem>
-            <ToggleGroupItem value="raw" data-focus-key="mode:raw" disabled={busy || !isMarkdown} className="h-6 px-2.5 text-xs">Raw</ToggleGroupItem>
-          </ToggleGroup>
+          {/* Rendered and Raw are each a Tab stop, as in SCR-290's panel, joined into one segment. */}
+          <div role="group" aria-label="Show the file" className="flex">
+            {(["rendered", "raw"] as const).map((mode) => (
+              <Toggle key={mode} variant="outline" size="sm" pressed={raw === (mode === "raw")} onPressedChange={(pressed) => { if (pressed) set({ mode }) }} data-focus-key={`mode:${mode}`} disabled={busy || !isMarkdown} className="h-6 rounded-none px-2.5 text-xs not-first:border-l-0 first:rounded-l-lg last:rounded-r-lg focus-visible:z-10">{mode === "raw" ? "Raw" : "Rendered"}</Toggle>
+            ))}
+          </div>
           <Button variant="outline" size="sm" disabled={busy || state.text == null} onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy</Button>
         </div>
         <div key={`${view}\n${state.file}`} className="doc-scroll min-h-0 flex-1 overflow-auto px-7 py-[18px]">
