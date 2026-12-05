@@ -82,7 +82,7 @@ function githubCertificate() {
 // http-backend. Git's file transport starts upload-pack through sh.exe on Windows, which fails
 // now and then before it runs; http-backend starts upload-pack as Git itself, with no shell, on
 // every platform.
-type FixtureServer = { sent: number; oldProtocol?: boolean };
+type FixtureServer = { sent: number; oldProtocol?: boolean; atStart?: (draft: string) => void };
 
 function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: number; errors: string[]; close: () => Promise<void> }> {
   const errors: string[] = [];
@@ -207,7 +207,8 @@ export function gitTrace(dir: string): { commands: string[]; started: string[] }
 // home, which nothing else writes, carries the trust in the fixture's certificate; Packdeck's
 // own settings stay as they are. `config` adds more of that home's settings, standing in for a
 // person's Git configuration. `seen.sent` counts the bytes the fixture's server has sent, and
-// `seen.oldProtocol` makes it answer as a host that speaks only version 0 of Git's protocol. A
+// `seen.oldProtocol` makes it answer as a host that speaks only version 0 of Git's protocol.
+// `seen.atStart` is given the draft's folder before Git runs. A
 // failure other than Packdeck's own refusal reports what the fixture saw, so a fixture fault is
 // told apart from a product one.
 export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, source = "https://github.com/example/skills", options: StageOptions = {}, config: [string, string][] = [], seen: FixtureServer = { sent: 0 }) {
@@ -231,6 +232,7 @@ export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, sou
         const result = spawnSync("git", ["config", "--file", file, "--add", key, value], { encoding: "utf8", env: fixtureGitEnv });
         assert.equal(result.status, 0, result.stderr);
       }
+      seen.atStart?.(path.join(env.PACKDECK_HOME!, "drafts", id));
     }, { ...options, network });
   } catch (error) {
     if (error instanceof PackdeckError) throw error;
