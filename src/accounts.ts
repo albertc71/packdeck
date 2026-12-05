@@ -92,83 +92,75 @@ function windowsUserSid(): string {
   return sid;
 }
 
-// Whether `ls -lde` on macOS lists an access entry that allows something: such an entry grants access the
-// mode bits do not show, so even a mode-700 folder with one is open to whoever it names. Deny entries take
-// nothing from the owner and are allowed.
+// Whether `ls -lde` on macOS shows anything but deny entries: an allow entry grants access the mode bits do
+// not show, so even a mode-700 folder with one is open to whoever it names, and an entry listed as inherited
+// grants the same. Deny entries take nothing from the owner and are allowed. A listing that marks an access
+// list (+) whose entries cannot all be read counts as open, so a format this does not know is refused.
 export function macAclAllows(listing: string): boolean {
-  return listing.split("\n").slice(1).some((line) => /^\s*\d+: \S+ allow /.test(line));
+  const [first = "", ...rest] = listing.split("\n");
+  const entries = rest.filter((line) => line.trim() !== "");
+  if (/^\S{10}\+/.test(first) && entries.length === 0) return true;
+  return entries.some((line) => {
+    const entry = /^\s*\d+:\s+\S+\s+(?:inherited\s+)?(allow|deny)\s/.exec(line);
+    return !entry || entry[1] === "allow";
+  });
 }
 
-// Owner-only means no access entry for anyone else. Windows: the access list icacls saves, in SDDL, must
-// name only this account's security ID, and a folder's list must not inherit; macOS and Linux: owned by this
-// user with no group or other bits, and on macOS no access entry that allows anything. Nothing is changed
-// here, so a folder someone else opened is refused as it is.
-function assertPrivate(target: string, what: string): void {
-  if (process.platform === "win32") {
-    const sid = windowsUserSid();
-    const saved = path.join(os.tmpdir(), `packdeck-acl-${randomUUID()}.txt`);
-    try {
-      const run = spawnSync(system32("icacls"), [target, "/save", saved, "/q"], { encoding: "utf8", windowsHide: true });
-      if (run.status !== 0) throw new PackdeckError(`cannot read who may open ${what}`);
-      const dacl = fs.readFileSync(saved, "utf16le").match(/D:([A-Z]*)((?:\([^)]*\))*)/);
-      const entries = [...(dacl?.[2] ?? "").matchAll(/\(([^)]*)\)/g)].map((entry) => entry[1].split(";")[5]);
-      const folder = fs.lstatSync(target).isDirectory();
-      if (!dacl || entries.length === 0 || entries.some((entry) => entry !== sid) || (folder && !dacl[1].includes("P"))) {
-        throw new PackdeckError(`${what} can be opened by other accounts; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
-      }
-    } finally {
-      fs.rmSync(saved, { force: true });
-    }
-    return;
-  }
-  const stat = fs.lstatSync(target);
-  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new PackdeckError(`${what} belongs to another user`);
-  if ((stat.mode & 0o077) !== 0) throw new PackdeckError(`${what} can be opened by other users; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
-  if (process.platform === "darwin") {
-    const run = spawnSync("/bin/ls", ["-lde", target], { encoding: "utf8" });
-    if (run.status !== 0) throw new PackdeckError(`cannot read who may open ${what}`);
-    if (macAclAllows(run.stdout)) throw new PackdeckError(`${what} can be opened by other users through an access entry; remove it or set PACKDECK_ACCOUNTS_HOME to a new folder`);
-  }
+export interface PrivacyHooks {
+  // Runs as each file or folder is checked, before it is read, so a test can see it as it stood then.
+  checking?: (target: string) => void;
+  // Windows: the owner and access list read for a file or folder, in SDDL, before they are judged; a test can
+  // give back a descriptor another account would have.
+  descriptor?: (target: string, sddl: string) => string;
 }
 
-// Each file or folder, by identity, with its change time when this process last read or set its owner.
-const ownedAt = new Map<string, bigint>();
-
-function identity(stat: fs.BigIntStats): string {
-  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
-}
-
-// Whoever owns a Windows file or folder may change who can open it, so one someone else owns is refused even
-// while its access list names only this account. icacls cannot show an owner and PowerShell takes half a
-// second to start, so the owner is read again only after a change that can carry a new owner. NTFS moves a
-// change time alone when the owner or access list changes, and moves it together with the modify time when a
-// folder's entries change, as every lock does. So a folder whose two times agree changed only its entries;
-// an account file is never written in place, so any change to it is read again.
-function assertOwned(target: string, what: string): void {
-  if (process.platform !== "win32") return;
-  const stat = fs.lstatSync(target, { bigint: true });
-  const known = ownedAt.get(identity(stat));
-  if (known === stat.ctimeNs || (known !== undefined && stat.isDirectory() && stat.ctimeNs === stat.mtimeNs)) {
-    ownedAt.set(identity(stat), stat.ctimeNs);
-    return;
-  }
-  const kind = stat.isDirectory() ? "DirectorySecurity" : "FileSecurity";
-  const run = spawnSync(system32("WindowsPowerShell\\v1.0\\powershell"), ["-NoProfile", "-NonInteractive", "-Command", `(New-Object System.Security.AccessControl.${kind}($env:PACKDECK_OWNED_PATH, 'Owner')).GetSecurityDescriptorSddlForm('Owner')`], {
+// The owner and access list of each Windows file or folder, read in one PowerShell start, since each start
+// takes about half a second. icacls cannot show an owner. The paths go through the environment, never the
+// command line, so no path can be read as PowerShell.
+function windowsDescriptors(targets: string[], hooks?: PrivacyHooks): string[] {
+  const listed = targets.map((target) => `${fs.lstatSync(target).isDirectory() ? "Directory" : "File"}|${target}`).join("\n");
+  const script = "$ErrorActionPreference = 'Stop'; foreach ($line in $env:PACKDECK_SECURITY_PATHS -split [char]10) { $kind, $target = $line -split '\\|', 2; (New-Object \"System.Security.AccessControl.$($kind)Security\" -ArgumentList $target, 'Owner, Access').GetSecurityDescriptorSddlForm('Owner, Access') }";
+  const run = spawnSync(system32("WindowsPowerShell\\v1.0\\powershell"), ["-NoProfile", "-NonInteractive", "-Command", script], {
     encoding: "utf8",
     windowsHide: true,
-    env: { SystemRoot: process.env.SystemRoot, PACKDECK_OWNED_PATH: target },
+    env: { SystemRoot: process.env.SystemRoot, PACKDECK_SECURITY_PATHS: listed },
   });
-  const owner = run.stdout?.match(/^O:(S-1-[0-9-]+)/m)?.[1];
-  if (run.status !== 0 || !owner) throw new PackdeckError(`cannot read who owns ${what}`);
-  if (owner !== windowsUserSid()) throw new PackdeckError(`${what} belongs to another account; set PACKDECK_ACCOUNTS_HOME to a new folder`);
-  ownedAt.set(identity(stat), stat.ctimeNs);
+  const lines = (run.stdout ?? "").split(/\r?\n/).filter((line) => line.startsWith("O:"));
+  if (run.status !== 0 || lines.length !== targets.length) return [];
+  return hooks?.descriptor ? lines.map((sddl, index) => hooks.descriptor!(targets[index], sddl)) : lines;
 }
 
-// For a file this process just made its own and moved into place, which moves its change time.
-function rememberOwned(target: string): void {
-  if (process.platform !== "win32") return;
-  const stat = fs.lstatSync(target, { bigint: true });
-  ownedAt.set(identity(stat), stat.ctimeNs);
+// Owner-only, read as each file or folder stands now, every time. Windows: owned by this account, since an
+// owner may change who can open it, and an access list naming only this account, which on a folder must not
+// inherit. macOS and Linux: owned by this user with no group or other bits, and on macOS no access entry that
+// allows anything. Nothing is changed here, so a folder someone else opened is refused as it is.
+function assertPrivate(items: [target: string, what: string][], hooks?: PrivacyHooks): void {
+  for (const [target] of items) hooks?.checking?.(target);
+  if (process.platform === "win32") {
+    const sid = windowsUserSid();
+    const descriptors = windowsDescriptors(items.map(([target]) => target), hooks);
+    items.forEach(([target, what], index) => {
+      if (descriptors[index] === undefined) throw new PackdeckError(`cannot read who owns or may open ${what}`);
+      const sddl = descriptors[index];
+      if (sddl.match(/^O:(S-1-[0-9-]+|[A-Z]{2})/)?.[1] !== sid) throw new PackdeckError(`${what} belongs to another account; set PACKDECK_ACCOUNTS_HOME to a new folder`);
+      const dacl = sddl.match(/D:([A-Z]*)((?:\([^)]*\))*)/);
+      const entries = [...(dacl?.[2] ?? "").matchAll(/\(([^)]*)\)/g)].map((entry) => entry[1].split(";")[5]);
+      if (!dacl || entries.length === 0 || entries.some((entry) => entry !== sid) || (fs.lstatSync(target).isDirectory() && !dacl[1].includes("P"))) {
+        throw new PackdeckError(`${what} can be opened by other accounts; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+      }
+    });
+    return;
+  }
+  for (const [target, what] of items) {
+    const stat = fs.lstatSync(target);
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new PackdeckError(`${what} belongs to another user`);
+    if ((stat.mode & 0o077) !== 0) throw new PackdeckError(`${what} can be opened by other users; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+    if (process.platform === "darwin") {
+      const run = spawnSync("/bin/ls", ["-lde", target], { encoding: "utf8" });
+      if (run.status !== 0) throw new PackdeckError(`cannot read who may open ${what}`);
+      if (macAclAllows(run.stdout)) throw new PackdeckError(`${what} can be opened by other users through an access entry; remove it or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+    }
+  }
 }
 
 // A new file or folder belongs to the default owner the process token names, which for an elevated
@@ -177,7 +169,6 @@ function takeOwnership(target: string, what: string): void {
   if (process.platform !== "win32") return;
   const run = spawnSync(system32("icacls"), [target, "/setowner", `*${windowsUserSid()}`, "/q"], { encoding: "utf8", windowsHide: true });
   if (run.status !== 0) throw new PackdeckError(`cannot make this account the owner of ${what}`);
-  rememberOwned(target);
 }
 
 function pause(ms: number): void {
@@ -218,8 +209,8 @@ export function isRoute(value: string): value is RouteId {
 
 // recovery lets a test stop one process between the steps of recovering a dead holder's lock and run
 // others there, to replay an order of steps exactly; cleanup runs just before each of a lock's leftovers is
-// removed, so a test can make that removal fail.
-export interface AccountHooks {
+// removed, so a test can make that removal fail; the privacy hooks see each check.
+export interface AccountHooks extends PrivacyHooks {
   recovery?: (step: "judged" | "claimed") => void | Promise<void>;
   cleanup?: (leftover: string) => void;
 }
@@ -259,8 +250,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       if (run.status !== 0) throw new PackdeckError("cannot make the accounts folder private");
       takeOwnership(home, `the accounts folder ${home}`);
     }
-    assertOwned(home, `the accounts folder ${home}`);
-    assertPrivate(home, `the accounts folder ${home}`);
+    assertPrivate([[home, `the accounts folder ${home}`]], hooks);
   }
 
   function read(route: RouteId): Account | null {
@@ -269,10 +259,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       assertPlainFolder();
       const stat = fs.lstatSync(file(route));
       if (!stat.isFile()) throw new PackdeckError(`the ${route} account file is not a plain file; disconnect and connect again`);
-      assertOwned(home, `the accounts folder ${home}`);
-      assertPrivate(home, `the accounts folder ${home}`);
-      assertOwned(file(route), `the ${route} account file`);
-      assertPrivate(file(route), `the ${route} account file`);
+      assertPrivate([[home, `the accounts folder ${home}`], [file(route), `the ${route} account file`]], hooks);
       text = fs.readFileSync(file(route), "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -295,22 +282,20 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     secureFolder();
     const target = file(account.route);
     if (fs.existsSync(target)) {
-      assertOwned(target, `the ${account.route} account file`);
-      assertPrivate(target, `the ${account.route} account file`);
+      assertPrivate([[target, `the ${account.route} account file`]], hooks);
     }
     const temporary = path.join(home, `.${account.route}.${randomUUID()}.tmp`);
     try {
       const fd = fs.openSync(temporary, "wx", 0o600);
       try {
         takeOwnership(temporary, `the new ${account.route} account file`);
-        assertPrivate(temporary, `the new ${account.route} account file`);
+        assertPrivate([[temporary, `the new ${account.route} account file`]], hooks);
         fs.writeFileSync(fd, JSON.stringify(account));
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
       }
       renameRetrying(temporary, target);
-      rememberOwned(target);
     } finally {
       fs.rmSync(temporary, { force: true });
     }
