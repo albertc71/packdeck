@@ -2475,19 +2475,26 @@ test("codex plugin add is pointed at the Codex home whose settings Packdeck wrot
   assert.deepEqual(sent.filter((item) => item.args[1] === "add"), [{ args: ["plugin", "add", "pd-work@packdeck"], home: fs.realpathSync.native(real) }]);
 });
 
-// The Antigravity guard reads a copy by the audit's rule: a plugins folder that is a link, even to a copy Packdeck
-// installed, leaves that copy unchecked and its setting as it is.
+// The Antigravity guard reads a copy by the audit's rule: a plugins folder that is a link, even one leading to the very
+// copy Packdeck installed, leaves that copy unchecked, so neither its setting nor agy switches it.
 test("a plugins folder linked to a copy Packdeck installed does not pass the Antigravity guard", (t) => {
-  const { homes } = withRunner(t, agyInstall);
-  const other = path.join(path.dirname(homes.gemini), "gemini-other");
-  fs.mkdirSync(other);
-  fs.writeFileSync(path.join(other, "config.json"), "{}\n");
-  fs.symlinkSync(path.join(homes.gemini, "plugins"), path.join(other, "plugins"), "junction");
-  const engine = openEngine({ home: homes.packdeck, homes: { ...homes, gemini: other }, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: false });
+  const sent: string[][] = [];
+  const { homes, engine } = withRunner(t, (homes, agent, args) => {
+    if (agent === "agy") sent.push(args);
+    agyInstall(homes, agent, args);
+  });
+  const settings = path.join(homes.gemini, "config.json");
+  assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"], { enabled: true });
+  // The plugins folder is moved whole and linked back, so the copy is the same folder with the same files.
+  const moved = path.join(path.dirname(homes.gemini), "plugins-moved");
+  fs.renameSync(path.join(homes.gemini, "plugins"), moved);
+  fs.symlinkSync(moved, path.join(homes.gemini, "plugins"), "junction");
+  sent.length = 0;
   const { effects } = engine.off("Work");
-  const copy = path.join(fs.realpathSync.native(other), "plugins", "pd-work");
+  assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"], { enabled: true });
+  assert.deepEqual(sent.filter((args) => args.includes("pd-work") || args.some((arg) => arg.endsWith("pd-work"))), []);
+  const copy = path.join(fs.realpathSync.native(homes.gemini), "plugins", "pd-work");
   assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
-  assert.equal(JSON.parse(fs.readFileSync(path.join(other, "config.json"), "utf8")).plugins?.["pd-work"], undefined);
 });
 
 // An agent home Packdeck wrote to before is read as the place it was: once a folder above it is a link, what is there
@@ -2515,4 +2522,107 @@ test("an earlier agent home with a folder above it now a link is named rather th
   const notices = open(homes.gemini).restore();
   assert.ok(notices.includes(`copies Packdeck cannot check, since a folder on the way to this agent home Packdeck wrote to is now a link or cannot be read is still in ${place}; remove that copy or reinstall the plugin there to take it out`), notices.join("\n"));
   assert.ok(!notices.some((line) => line.includes("mcp_config.json")), notices.join("\n"));
+});
+
+// Restore is how every yes is taken back: Grok's settings protection stops it changing agents' settings, but not
+// withdrawing the yeses or taking hooks and tool servers out of Packdeck's own generated plugins.
+test("restore takes every yes back and empties the generated plugins when Grok's protection stops it", (t) => {
+  const { homes, engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  assert.ok(readPayload(folderSource(plugin)).declarations.length > 0);
+  const statePath = path.join(homes.packdeck, "state.json");
+  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const grok = path.join(homes.grok, "config.toml");
+  fs.mkdirSync(homes.grok, { recursive: true });
+  fs.writeFileSync(grok, "[plugins]\npaths = []\n");
+  state.files[grok] = { path: grok, backup: null, created: false, entries: [{ pointer: "tarray:plugins.paths/x", before: "absent" }] };
+  fs.writeFileSync(statePath, JSON.stringify(state));
+  assert.throws(() => engine.restore(), /Grok settings restore is unavailable/);
+  assert.deepEqual(loadApprovals(homes.packdeck), []);
+  assert.deepEqual(readPayload(folderSource(plugin)).declarations, []);
+  assert.equal(fs.readFileSync(grok, "utf8"), "[plugins]\npaths = []\n");
+});
+
+// Codex's own install runs, as a real process, with CODEX_HOME set to the place Packdeck wrote Codex's settings, even
+// when the Codex home's spelling leads elsewhere by the time the install starts.
+test("codex plugin add runs in the Codex home whose settings were written, though the home's link moves after", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const [first, second] = [path.join(root, "codex-first"), path.join(root, "codex-second")];
+  for (const folder of [first, second]) fs.mkdirSync(folder);
+  fs.mkdirSync(path.dirname(homes.codex), { recursive: true });
+  fs.symlinkSync(first, homes.codex, "junction");
+  // Stand-ins for the agents on a PATH of their own, so no installed agent or real agent home is used: codex writes
+  // the CODEX_HOME it was started with; claude and agy do nothing.
+  const tools = path.join(root, "tools");
+  fs.mkdirSync(tools);
+  const marker = path.join(root, "codex-home.txt");
+  if (process.platform === "win32") {
+    fs.writeFileSync(path.join(tools, "codex.cmd"), `@echo %CODEX_HOME%>"${marker}"\r\n`);
+    for (const agent of ["claude", "agy"]) fs.writeFileSync(path.join(tools, `${agent}.cmd`), "@exit /b 0\r\n");
+  } else {
+    fs.writeFileSync(path.join(tools, "codex"), `#!/bin/sh\nprintf %s "$CODEX_HOME" > '${marker}'\n`, { mode: 0o755 });
+    for (const agent of ["claude", "agy"]) fs.writeFileSync(path.join(tools, agent), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  }
+  const system = process.platform === "win32" ? [path.join(process.env.SystemRoot ?? "C:\\Windows", "System32")] : ["/usr/bin", "/bin"];
+  const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PATH" && !key.toUpperCase().startsWith("PACKDECK_")));
+  Object.assign(env, { PATH: [tools, ...system].join(path.delimiter), CODEX_HOME: homes.codex });
+  let moved = false;
+  const engine = openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: [root],
+    registerWithCli: true,
+    runner: commandRunner(env, homes),
+    beforeWrite: (file) => {
+      // Codex's settings are written by now; its home's link is pointed at another folder before codex runs.
+      if (moved || path.basename(file) !== "config.json") return;
+      moved = true;
+      fs.unlinkSync(homes.codex);
+      fs.symlinkSync(second, homes.codex, "junction");
+    },
+  });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  const { effects } = engine.on("Work");
+  assert.ok(moved);
+  assert.ok(fs.existsSync(path.join(first, "config.toml")));
+  assert.equal(fs.readFileSync(marker, "utf8").trim(), fs.realpathSync.native(first));
+  assert.ok(effects.includes(`Codex: reported installing pd-work@packdeck, but Packdeck found no copy of it in the Codex home ${fs.realpathSync.native(first)}, so Packdeck does not manage it and packdeck restore will not uninstall it`), effects.join("\n"));
+});
+
+// Antigravity's copy is recorded as Packdeck's only at the place the switch checked: an Antigravity home pointed at
+// another folder during the install leaves the copy found there unclaimed, with a notice.
+test("an Antigravity install is not recorded for a home that leads elsewhere by the time it finishes", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const [first, second] = [path.join(root, "gemini-first"), path.join(root, "gemini-second")];
+  for (const folder of [first, second]) fs.mkdirSync(folder);
+  fs.mkdirSync(path.dirname(homes.gemini), { recursive: true });
+  fs.symlinkSync(first, homes.gemini, "junction");
+  const other = path.join(second, "plugins", "pd-work");
+  fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(path.join(other, "mine.txt"), "put here by hand");
+  const runner: CommandRunner = {
+    run: (agent, args) => {
+      agyInstall(homes, agent, args);
+      if (agent === "agy" && args[1] === "install") {
+        fs.unlinkSync(homes.gemini);
+        fs.symlinkSync(second, homes.gemini, "junction");
+      }
+      return success;
+    },
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  const { effects } = engine.on("Work");
+  const recorded = Object.keys(JSON.parse(fs.readFileSync(path.join(homes.packdeck, "state.json"), "utf8")).antigravityCopies ?? {});
+  assert.deepEqual(recorded.filter((key) => key.startsWith(fs.realpathSync.native(second))), []);
+  assert.ok(effects.includes(`Antigravity's copy at ${path.join(fs.realpathSync.native(first), "plugins", "pd-work")} could not be checked after its install, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck does not count it as its own; it may still run hooks or tool servers`), effects.join("\n"));
 });
