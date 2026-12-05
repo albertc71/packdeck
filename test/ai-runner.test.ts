@@ -703,10 +703,14 @@ test("with no Packdeck sign-in the routes are off and Send refuses before any ca
     PACKDECK_REGISTER_CLI: "0", OPENAI_API_KEY: "sk-test-openai", XAI_API_KEY: "xai-test-key", CODEX_API_KEY: "sk-test-codex",
   };
   delete (env as Record<string, string | undefined>).PACKDECK_ACCOUNTS_HOME;
+  // A search path with no claude on it, so the gate never starts the tester's own Claude Code.
+  for (const name of Object.keys(env)) if (name.toUpperCase() === "PATH") delete (env as Record<string, string | undefined>)[name];
+  (env as Record<string, string>).PATH = path.join(root, "no-programs");
   const run = (...args: string[]) => spawnSync(process.execPath, ["--experimental-strip-types", cli, ...args, "--json"], { encoding: "utf8", env });
-  const routes = JSON.parse(run("routes").stdout) as { agent: string; state: string }[];
+  const routes = JSON.parse(run("routes").stdout) as { agent: string; state: string; note: string }[];
   // The Antigravity route follows the installed program, not a Packdeck sign-in; its own tests find it.
   assert.deepEqual(routes.filter((route) => route.agent !== "antigravity").map((route) => [route.agent, route.state]), [["codex", "off"], ["grok", "off"], ["claude", "off"]]);
+  assert.equal(routes.find((route) => route.agent === "claude")!.note, "Claude Code was not found on this computer; install it, or copy the request instead");
   const refused = run("send", "00000000-0000-4000-8000-000000000000", "--agent", "codex", "--request", "0".repeat(64), "--text", "x");
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /the codex route is off: no Packdeck sign-in/);
@@ -715,7 +719,7 @@ test("with no Packdeck sign-in the routes are off and Send refuses before any ca
   const library = openEngine({ home: env.PACKDECK_HOME, homes: { packdeck: env.PACKDECK_HOME, claude: env.PACKDECK_CLAUDE_HOME, codex: env.PACKDECK_CODEX_HOME, gemini: env.PACKDECK_GEMINI_HOME, grok: env.PACKDECK_GROK_HOME, skillRoots: [] }, allowRoots: [], registerWithCli: false });
   const mix = mixDraft(library);
   const shown = library.draftRequest(mix.id, "x");
-  assert.match(run("send", mix.id, "--agent", "claude", "--request", shown.sha256!, "--text", "x").stderr, /the Claude Code route is off: /);
+  assert.match(run("send", mix.id, "--agent", "claude", "--request", shown.sha256!, "--text", "x").stderr, /the Claude Code route is off: Claude Code was not found on this computer/);
   assert.equal((library.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 

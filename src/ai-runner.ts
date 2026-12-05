@@ -67,7 +67,8 @@ export interface Backend {
 }
 
 export interface RunnerOptions {
-  accounts: AccountStore | null;
+  // Packdeck's own sign-ins, opened only for the Codex and Grok Build routes; null when no folder is set.
+  accounts: () => AccountStore | null;
   endpoints?: Endpoints;
   now?: () => number;
   // The installed Antigravity program, looked up when asked; null when it is not installed.
@@ -84,9 +85,10 @@ export function createRunner(options: RunnerOptions) {
     const found = options.agy?.() ?? null;
     const base = { agent: "antigravity" as const, label: LABELS.antigravity, route: "antigravity" as const, model: null, account: null, signIn: "Your Google sign-in in the installed Antigravity program; Packdeck holds none" };
     if (!found) return { ...base, state: "off", note: "The Antigravity program (agy) was not found; install Antigravity to Send through it" };
-    if (!options.accounts) return { ...base, state: "off", note: "No Packdeck accounts folder" };
     try {
-      options.accounts.checkAntigravity();
+      const store = options.accounts();
+      if (!store) return { ...base, state: "off", note: "No Packdeck accounts folder" };
+      store.checkAntigravity();
     } catch (error) {
       if (!(error instanceof PackdeckError)) throw error;
       return { ...base, state: "off", note: error.message };
@@ -108,12 +110,13 @@ export function createRunner(options: RunnerOptions) {
         let account = null;
         let note = `No Packdeck sign-in; run packdeck account connect ${agent}`;
         try {
-          account = options.accounts?.read(agent) ?? null;
+          const store = options.accounts();
+          if (!store) note = "No Packdeck accounts folder";
+          account = store?.read(agent) ?? null;
         } catch (error) {
           if (!(error instanceof PackdeckError)) throw error;
           note = error.message;
         }
-        if (!options.accounts) note = "No Packdeck accounts folder";
         return {
           agent,
           label: LABELS[agent],
@@ -133,7 +136,7 @@ export function createRunner(options: RunnerOptions) {
       if (agent === "antigravity") {
         const program = options.agy?.() ?? null;
         if (!program) throw new PackdeckError("the antigravity route is off: the installed Antigravity program (agy) was not found");
-        const store = options.accounts;
+        const store = options.accounts();
         if (!store) throw new PackdeckError("the antigravity route is off: no Packdeck accounts folder");
         return {
           route: "antigravity",
@@ -157,7 +160,7 @@ export function createRunner(options: RunnerOptions) {
         };
       }
       if (!isRoute(agent)) throw new PackdeckError(`Send through ${LABELS[agent as AgentId]} is not set up yet; copy the request instead`);
-      const store = options.accounts;
+      const store = options.accounts();
       if (!store || !store.read(agent)) throw new PackdeckError(`the ${agent} route is off: no Packdeck sign-in; run packdeck account connect ${agent}`);
       return {
         route: agent,

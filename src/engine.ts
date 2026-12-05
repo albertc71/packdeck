@@ -92,7 +92,9 @@ export function openEngine(options: EngineOptions) {
     accounts ??= openAccounts(options.accountsHome, options.home);
     return accounts;
   };
-  const runner = () => createRunner({ accounts: options.accountsHome ? accountStore() : null, endpoints: options.endpoints, agy: options.agy, claude: options.claude });
+  // Opened only by the routes that keep a Packdeck sign-in or folder: Claude Code answers on its own sign-in,
+  // whatever the state of Packdeck's accounts folder.
+  const runner = () => createRunner({ accounts: () => (options.accountsHome ? accountStore() : null), endpoints: options.endpoints, agy: options.agy, claude: options.claude });
   // A draft step's file system failure is named by the step and the system's error code, never by a path: a draft's
   // paths and the library's may hold names a request never shows. A step that finished keeps its result when
   // releasing the write lock fails afterwards, with the trouble reported beside it.
@@ -1051,16 +1053,19 @@ function emptyGroup(leader: number, deadline: number, command: string, home: str
 // holds no process, and at the time limit ends the whole job and waits for that. The job also ends if the launcher
 // itself is stopped. Packdeck tracks nothing by process id. The job is named, so a later Packdeck can tell whether
 // it still holds a program, and the launcher writes how the command ended to a file only once that is confirmed:
-// "exited", "stopped" at the time limit, or "not-started". A launcher that ends any other way confirms nothing.
-const jobLauncher = `$ErrorActionPreference = 'Stop'
+// "exited", "stopped" at the time limit or on a cancel, or "not-started". A launcher that ends any other way
+// confirms nothing.
+export const jobLauncher = `$ErrorActionPreference = 'Stop'
 # Progress records would reach the command's error output, which Packdeck reads.
 $ProgressPreference = 'SilentlyContinue'
 $line = $env:PACKDECK_JOB_LINE
 $limit = [uint32]$env:PACKDECK_JOB_LIMIT
 $name = $env:PACKDECK_JOB_NAME
 $result = $env:PACKDECK_JOB_RESULT
+$cancel = $env:PACKDECK_JOB_CANCEL
+$endWithCommand = $env:PACKDECK_JOB_END_WITH_COMMAND -eq '1'
 $record = [IO.Path]::GetDirectoryName($result)
-foreach ($key in 'PACKDECK_JOB_LINE', 'PACKDECK_JOB_LIMIT', 'PACKDECK_JOB_NAME', 'PACKDECK_JOB_RESULT') {
+foreach ($key in 'PACKDECK_JOB_LINE', 'PACKDECK_JOB_LIMIT', 'PACKDECK_JOB_NAME', 'PACKDECK_JOB_RESULT', 'PACKDECK_JOB_CANCEL', 'PACKDECK_JOB_END_WITH_COMMAND') {
   [Environment]::SetEnvironmentVariable($key, $null)
 }
 try {
@@ -1111,7 +1116,10 @@ public static class PackdeckJob {
     return Marshal.ReadInt32(accounting, 40) == 0;
   }
 
-  public static int Run(string line, uint limit, string name, string record) {
+  // cancel, when set, names a file whose appearance ends the whole job; endWithCommand ends whatever the command
+  // left running as soon as the command itself exits. Settings commands set neither.
+  public static int Run(string line, uint limit, string name, string record, string cancel, bool endWithCommand) {
+    if (string.IsNullOrEmpty(cancel)) cancel = null;
     Stopwatch clock = Stopwatch.StartNew();
     IntPtr job = CreateJobObject(IntPtr.Zero, name);
     if (job == IntPtr.Zero) throw new Win32Exception();
@@ -1151,8 +1159,30 @@ public static class PackdeckJob {
     ResumeThread(info.thread);
     IntPtr accounting = Marshal.AllocHGlobal(48);
     uint code = 1;
+    bool exited;
+    if (cancel == null) {
+      exited = WaitForSingleObject(info.process, limit) == 0;
+    } else {
+      exited = false;
+      while (clock.ElapsedMilliseconds < limit && !File.Exists(cancel)) {
+        if (WaitForSingleObject(info.process, 50) == 0) { exited = true; break; }
+      }
+    }
+    if (exited && endWithCommand) {
+      GetExitCodeProcess(info.process, out code);
+      TerminateJobObject(job, 1);
+      for (int waited = 0; waited <= 10000; waited += 50) {
+        if (Empty(job, accounting)) {
+          Running = false;
+          return unchecked((int)code);
+        }
+        Thread.Sleep(50);
+      }
+      Outcome = 2;
+      return 1;
+    }
     // The command's own exit does not end the wait: a program it started may still write settings.
-    if (WaitForSingleObject(info.process, limit) == 0) {
+    if (exited) {
       GetExitCodeProcess(info.process, out code);
       while (clock.ElapsedMilliseconds < limit) {
         if (Empty(job, accounting)) {
@@ -1176,7 +1206,7 @@ public static class PackdeckJob {
   }
 }
 '@
-  $code = [PackdeckJob]::Run($line, $limit, $name, $record)
+  $code = [PackdeckJob]::Run($line, $limit, $name, $record, $cancel, $endWithCommand)
 } catch {
   # PowerShell would write the error as XML, since its error output is a pipe.
   $message = $_.Exception.GetBaseException().Message
@@ -1198,7 +1228,7 @@ if ([PackdeckJob]::Outcome -eq 1) {
 exit $code
 `;
 
-function quoteWindowsArgument(argument: string): string {
+export function quoteWindowsArgument(argument: string): string {
   if (argument !== "" && !/[\s"]/.test(argument)) return argument;
   return `"${argument.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
 }
@@ -1213,7 +1243,7 @@ function isFile(file: string): boolean {
 
 // Windows variable names ignore case. When two names differ only in case, Node passes a child the first in
 // sorted order, so the launcher, its command and the PATH lookup below all use that one.
-function windowsEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function windowsEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const seen = new Set<string>();
   const kept: NodeJS.ProcessEnv = {};
   for (const key of Object.keys(env).sort()) {
