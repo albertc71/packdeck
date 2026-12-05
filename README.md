@@ -23,9 +23,9 @@ packdeck inspect <draft-id>
 packdeck check <draft-id> [--review security|compatibility --reply <json-file>]
 packdeck prompts [<prompt-id>]
 packdeck request <draft-id> --text <request>
-packdeck send <draft-id> --agent codex|grok --request <sha256> --text <request> [--model <model>]
+packdeck send <draft-id> --agent codex|grok|antigravity --request <sha256> --text <request> [--model <model>]
 packdeck routes
-packdeck account connect codex|grok
+packdeck account connect codex|grok|antigravity
 packdeck account list
 packdeck account disconnect codex|grok
 packdeck validate <draft-id> --draft <json-file>
@@ -112,7 +112,7 @@ Each draft also stores compatibility rules for Claude Code, Codex, Antigravity a
 
 1. Run `packdeck request <draft-id> --text <request>` and read the request. It prints the full request text as `prompt` and its `sha256`.
 2. Run `packdeck send <draft-id> --agent codex --request <sha256> --text <request>` with the same text. Packdeck renders the request again and refuses if its sha256 differs, so it sends only the text you read.
-3. Packdeck makes one streamed call with no tools, with the built-in Send prompt as its system prompt. The reply goes through the same checks as `validate`; a reply that is not one JSON object with only the offered codes is refused and changes nothing.
+3. On Codex and Grok Build, Packdeck makes one streamed call with no tools, with the built-in Send prompt as its system prompt. On Antigravity, it starts the program you installed for one prompt, as described below. The reply goes through the same checks as `validate`; a reply that is not one JSON object with only the offered codes is refused and changes nothing.
 
 A mix reply is limited to 64 KB, as a pasted one is, and Packdeck stops reading a longer one as it arrives. A Send is limited to ten minutes. Provider errors are shown by their error code, such as `invalid_grant`, never by the provider's own words, which could repeat a token. Ctrl+C, or `packdeck cancel <draft-id>` from another command, stops a running Send and applies nothing. Each Send that is applied is recorded on the draft under `sends`: the route, the model that answered, the Send prompt's id, version and sha256, the request prompt's id and version, the sha256 of the request and of the reply, and the token usage the provider reported.
 
@@ -123,13 +123,26 @@ A mix reply is limited to 64 KB, as a pasted one is, and Packdeck stops reading 
 | Codex | Your ChatGPT plan, through `chatgpt.com/backend-api/codex/responses` | `gpt-6.1-terra` |
 | Grok Build | Your SuperGrok or X plan, through `api.x.ai/v1/responses` | `grok-4.7` |
 | Claude Code | Not set up yet; copy the request instead | |
-| Antigravity | Not set up yet; copy the request instead | |
+| Antigravity | Your Google AI plan, through the Antigravity program you installed (`agy acp`); mix drafts only, never reviews | The program's own |
 
-`--model` asks for another model on the same route. A route is off until you connect an account with Packdeck's own sign-in; there is no paid fallback. Packdeck never reads the Codex or Grok programs' logins, `~/.pi`, or API-key variables such as `OPENAI_API_KEY` or `XAI_API_KEY`.
+`--model` asks for another model on the same route. The Codex and Grok Build routes are off until you connect an account with Packdeck's own sign-in; the Antigravity route uses the sign-in of the program you installed. There is no paid fallback. Packdeck never reads the Codex or Grok programs' logins, `~/.pi`, or API-key variables such as `OPENAI_API_KEY` or `XAI_API_KEY`.
 
 - `packdeck account connect codex` signs in to ChatGPT the way the Codex program does: it prints a link to `auth.openai.com`, and the browser returns to `http://localhost:1455/auth/callback`, where Packdeck listens. If that port is taken, often by the Codex program itself, Packdeck says so; sign in, then paste the address the browser shows into the waiting command; if the command's input ends first, it stops. An address from another sign-in is refused, and so is a sign-in that names no ChatGPT plan account.
 - `packdeck account connect grok` signs in to xAI with a device code: it prints an `https` link and a short code to enter there, then waits for your approval.
+- `packdeck account connect antigravity` first asks the installed Antigravity program whether it is signed in, by opening and closing a session with no prompt. If it is not, it runs the program's own sign-in, `agy acp --login`, in your terminal: the program prints Google's sign-in link and asks for the code Google's page shows. The program keeps that sign-in for your whole user account, so a sign-in in Antigravity itself also counts. Packdeck never reads, copies or stores it, and `account list` and `account disconnect` do not show or remove it.
 - `packdeck account list` shows each connected account's email and expiry, never a token. `packdeck account disconnect <id>` removes it, after any refresh already running for that account finishes.
+
+Antigravity's route is ready when Packdeck finds `agy` in `%LOCALAPPDATA%\agy\bin` on Windows, in `~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin` on macOS and Linux, or on the search path. Each Send starts `agy acp` once, with these limits:
+
+- It runs in a folder Packdeck owns, `antigravity` inside the accounts folder, never your own `~/.gemini`, with the program's default customizations off. Your own Antigravity rules, skills, hooks and tool servers do not load.
+- A custom agent in that folder, `packdeck-send`, has the Send prompt as its whole system prompt and leaves out the program's own tools.
+- The working folder is a new empty folder, removed afterwards.
+- Packdeck offers no tool servers and no file or terminal access. It refuses every permission question and stops the Send, applying nothing, at the first tool the program reports using. These are Packdeck's refusals: what the program does on its own before it reports a tool is up to the program, and the custom agent is what keeps its own tools out.
+- Packdeck opens one session, sends one prompt, collects the reply and stops the program.
+
+The program keeps its own copy of each Send's conversation in that folder. Send needs `agy` 1.5.20 or later. `--model` picks another model the program offers on your sign-in; by default the program's own choice answers. Packdeck removes `GEMINI_API_KEY`, `GOOGLE_API_KEY` and the Google Cloud variables from the program's environment, so a Send is never billed to an API key.
+
+Antigravity takes only requests that carry no downloaded files: building a skill or a plugin, fixing the findings of an AI-built draft, and mixing profiles. This version of `packdeck send` sends mix drafts only, so build and fix requests still go through your own AI app. A security or compatibility review, or a fix of an imported draft, is refused before the program starts, because the program's own tools could be loaded if it failed to load Packdeck's agent. Copy those requests into your own AI app instead.
 
 Packdeck refreshes a sign-in shortly before it expires, one process at a time per account, and writes the new tokens back whole. A refresh the provider refuses leaves the account as it was and asks you to connect again.
 

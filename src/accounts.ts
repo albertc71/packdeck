@@ -178,7 +178,7 @@ function pause(ms: number): void {
 
 // Windows refuses to rename a file or folder while another process has it, or a file inside it, open; a
 // reader holds one only for a moment, so the rename is tried again for up to two seconds.
-function renameRetrying(from: string, to: string): void {
+export function renameRetrying(from: string, to: string): void {
   for (let attempt = 0; ; attempt++) {
     try {
       fs.renameSync(from, to);
@@ -235,6 +235,11 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
   // with inheritance off, so files created inside get the same single entry. Only a folder made here is
   // given that access; an existing one is checked as it stands and refused if open, never changed.
   function secureFolder(): void {
+    makeHome();
+    assertPrivate([[home, `the accounts folder ${home}`]], hooks);
+  }
+
+  function makeHome(): void {
     assertOutsideLibrary();
     fs.mkdirSync(path.dirname(home), { recursive: true });
     let made = true;
@@ -245,13 +250,15 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       made = false;
     }
     assertPlainFolder();
-    if (made && process.platform === "win32") {
-      const sid = windowsUserSid();
-      const run = spawnSync(system32("icacls"), [home, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`], { encoding: "utf8", windowsHide: true });
-      if (run.status !== 0) throw new PackdeckError("cannot make the accounts folder private");
-      takeOwnership(home, `the accounts folder ${home}`);
-    }
-    assertPrivate([[home, `the accounts folder ${home}`]], hooks);
+    if (made) makePrivate(home, `the accounts folder ${home}`);
+  }
+
+  function makePrivate(folder: string, what: string): void {
+    if (process.platform !== "win32") return;
+    const sid = windowsUserSid();
+    const run = spawnSync(system32("icacls"), [folder, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`], { encoding: "utf8", windowsHide: true });
+    if (run.status !== 0) throw new PackdeckError(`cannot make ${what} private`);
+    takeOwnership(folder, what);
   }
 
   // The folder and each of these account files that exist, checked as they stand; answers which exist. Run
@@ -412,12 +419,57 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     return true;
   }
 
+  // The installed Antigravity program's folder (--gemini-dir), inside the private accounts folder: it holds
+  // Packdeck's custom agent and the program's own copy of each Send's conversation, never a credential.
+  const antigravityPath = path.join(home, "antigravity");
+  const antigravityWhat = `the Antigravity folder ${antigravityPath}`;
+  function assertPlainAntigravity(): void {
+    if (!fs.lstatSync(antigravityPath).isDirectory()) throw new PackdeckError(`${antigravityWhat} is a link; remove it`);
+  }
+
+  function antigravityFolder(): string {
+    // The accounts folder is checked before anything is made in it, so a refusal leaves it as it was.
+    secureFolder();
+    let made = true;
+    try {
+      fs.mkdirSync(antigravityPath, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      made = false;
+    }
+    assertPlainAntigravity();
+    if (made) makePrivate(antigravityPath, antigravityWhat);
+    assertPrivate([[antigravityPath, antigravityWhat]], hooks);
+    return antigravityPath;
+  }
+
+  // The accounts folder and the Antigravity folder as they stand, made by neither, for the routes listing:
+  // a folder that is missing is fine, one that another account may open is refused.
+  function checkAntigravity(): void {
+    try {
+      assertPlainFolder();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    let exists = true;
+    try {
+      assertPlainAntigravity();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      exists = false;
+    }
+    assertPrivate([[home, `the accounts folder ${home}`], ...(exists ? [[antigravityPath, antigravityWhat] as [string, string]] : [])], hooks);
+  }
+
   return {
     home,
     check,
     read,
     save,
     withLock,
+    antigravityFolder,
+    checkAntigravity,
     list(): AccountSummary[] {
       return ACCOUNT_ROUTES.flatMap((route) => {
         const account = read(route);
