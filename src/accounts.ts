@@ -118,6 +118,32 @@ function assertPrivate(target: string, what: string): void {
   if ((stat.mode & 0o077) !== 0) throw new PackdeckError(`${what} can be opened by other users; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
 }
 
+const ownedFolders = new Set<string>();
+
+// Whoever owns a Windows folder may change who can open it, so a folder someone else owns is refused even
+// while its access list names only this account. icacls cannot show an owner and PowerShell takes seconds to
+// start, so each folder is checked once per process, by its identity, and a folder this process made is its own.
+function assertOwnedFolder(folder: string, what: string): void {
+  if (process.platform !== "win32") return;
+  const stat = fs.lstatSync(folder, { bigint: true });
+  const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+  if (ownedFolders.has(identity)) return;
+  const run = spawnSync(system32("WindowsPowerShell\\v1.0\\powershell"), ["-NoProfile", "-NonInteractive", "-Command", "(New-Object System.Security.AccessControl.DirectorySecurity($env:PACKDECK_OWNED_FOLDER, 'Owner')).GetSecurityDescriptorSddlForm('Owner')"], {
+    encoding: "utf8",
+    windowsHide: true,
+    env: { SystemRoot: process.env.SystemRoot, PACKDECK_OWNED_FOLDER: folder },
+  });
+  const owner = run.stdout?.match(/^O:(S-1-[0-9-]+)/m)?.[1];
+  if (run.status !== 0 || !owner) throw new PackdeckError(`cannot read who owns ${what}`);
+  if (owner !== windowsUserSid()) throw new PackdeckError(`${what} belongs to another account; set PACKDECK_ACCOUNTS_HOME to a new folder`);
+  ownedFolders.add(identity);
+}
+
+function markOwned(folder: string): void {
+  const stat = fs.lstatSync(folder, { bigint: true });
+  ownedFolders.add(`${stat.dev}:${stat.ino}:${stat.birthtimeNs}`);
+}
+
 function pause(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -155,38 +181,54 @@ export function isRoute(value: string): value is RouteId {
 }
 
 // recovery lets a test stop one process between the steps of recovering a dead holder's lock and run
-// others there, to replay an order of steps exactly.
+// others there, to replay an order of steps exactly; cleanup runs just before a lock's leftovers are removed,
+// so a test can make that removal fail.
 export interface AccountHooks {
   recovery?: (step: "judged" | "claimed") => void | Promise<void>;
+  cleanup?: () => void;
 }
 
 export function openAccounts(home: string, library: string, hooks?: AccountHooks) {
   if (overlaps(home, library)) throw new PackdeckError("the Packdeck accounts folder must be outside the Packdeck library; set PACKDECK_ACCOUNTS_HOME elsewhere");
   const file = (route: RouteId) => path.join(home, `${route}.json`);
 
-  // Owner-only: mode 700 on macOS and Linux, and on Windows an access list that keeps only this account,
-  // with inheritance off, so files created inside get the same single entry. It runs before every write,
-  // since the folder may have been made, loosened or replaced by a link by something else.
-  function secureFolder(): void {
-    fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-    if (!fs.lstatSync(home).isDirectory()) throw new PackdeckError(`the accounts folder ${home} is a link; set PACKDECK_ACCOUNTS_HOME to a plain folder`);
+  // The folder is checked where it stands before every read and write: a cached store would otherwise follow
+  // a folder above it that was replaced by a link into the library.
+  function assertPlainFolder(): void {
     if (overlaps(home, library)) throw new PackdeckError("the Packdeck accounts folder must be outside the Packdeck library; set PACKDECK_ACCOUNTS_HOME elsewhere");
-    if (process.platform === "win32") {
+    if (!fs.lstatSync(home).isDirectory()) throw new PackdeckError(`the accounts folder ${home} is a link; set PACKDECK_ACCOUNTS_HOME to a plain folder`);
+  }
+
+  // Owner-only: mode 700 on macOS and Linux, and on Windows an access list that keeps only this account,
+  // with inheritance off, so files created inside get the same single entry. Only a folder made here is
+  // given that access; an existing one is checked as it stands and refused if open, never changed.
+  function secureFolder(): void {
+    fs.mkdirSync(path.dirname(home), { recursive: true });
+    let made = true;
+    try {
+      fs.mkdirSync(home, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      made = false;
+    }
+    assertPlainFolder();
+    if (made && process.platform === "win32") {
       const sid = windowsUserSid();
       const run = spawnSync(system32("icacls"), [home, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`], { encoding: "utf8", windowsHide: true });
       if (run.status !== 0) throw new PackdeckError("cannot make the accounts folder private");
-    } else if (typeof process.getuid !== "function" || fs.lstatSync(home).uid === process.getuid()) {
-      fs.chmodSync(home, 0o700);
+      markOwned(home);
     }
+    assertOwnedFolder(home, `the accounts folder ${home}`);
     assertPrivate(home, `the accounts folder ${home}`);
   }
 
   function read(route: RouteId): Account | null {
     let text: string;
     try {
+      assertPlainFolder();
       const stat = fs.lstatSync(file(route));
       if (!stat.isFile()) throw new PackdeckError(`the ${route} account file is not a plain file; disconnect and connect again`);
-      if (!fs.lstatSync(home).isDirectory()) throw new PackdeckError(`the accounts folder ${home} is a link; set PACKDECK_ACCOUNTS_HOME to a plain folder`);
+      assertOwnedFolder(home, `the accounts folder ${home}`);
       assertPrivate(home, `the accounts folder ${home}`);
       assertPrivate(file(route), `the ${route} account file`);
       text = fs.readFileSync(file(route), "utf8");
@@ -205,9 +247,11 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
   }
 
   // A reader never sees half a file: the whole account goes to a new file, which then replaces the old one.
+  // An account file others may open is refused, not replaced, as the folder is.
   function save(account: Account): void {
     secureFolder();
     const target = file(account.route);
+    if (fs.existsSync(target)) assertPrivate(target, `the ${account.route} account file`);
     const temporary = path.join(home, `.${account.route}.${randomUUID()}.tmp`);
     try {
       const fd = fs.openSync(temporary, "wx", 0o600);
@@ -238,6 +282,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     const candidate = fs.mkdtempSync(path.join(home, `.${route}-claim-`));
     const marker = path.join(home, `.${route}-recovery-${randomUUID()}`);
     const deadline = Date.now() + LOCK_WAIT_MS;
+    let held = false;
     try {
       fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid, token: randomUUID() }));
       fs.writeFileSync(marker, JSON.stringify({ pid: process.pid }));
@@ -245,6 +290,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
         if (signal?.aborted) throw signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError("cancelled");
         try {
           fs.renameSync(candidate, lock);
+          held = true;
           break;
         } catch (error) {
           // Taken: POSIX answers EEXIST or ENOTEMPTY, Windows EPERM or EACCES, also when the lock it met is
@@ -255,16 +301,20 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
         if (Date.now() > deadline) throw new PackdeckError(`another Packdeck process is refreshing or changing the ${route} sign-in; try again`);
         await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
       }
-    } finally {
-      fs.rmSync(candidate, { recursive: true, force: true });
-      fs.rmSync(marker, { force: true });
-    }
-    try {
       return await operation();
     } finally {
-      const retired = path.join(home, `.retired-${route}-lock-${randomUUID()}`);
-      renameRetrying(lock, retired);
-      fs.rmSync(retired, { recursive: true, force: true });
+      // The lock is released before the leftovers go, so a failure removing them cannot keep it held.
+      try {
+        if (held) {
+          const retired = path.join(home, `.retired-${route}-lock-${randomUUID()}`);
+          renameRetrying(lock, retired);
+          fs.rmSync(retired, { recursive: true, force: true });
+        }
+      } finally {
+        hooks?.cleanup?.();
+        fs.rmSync(candidate, { recursive: true, force: true });
+        fs.rmSync(marker, { force: true });
+      }
     }
   }
 
