@@ -996,8 +996,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const read = record.args !== undefined || !/\s/.test(whole[0]) ? classifyLaunch([record.command, ...args]) : either(classifyLaunch(whole), classifyLaunch(words(whole[0])));
         // The config's own env can change which program a name finds, which files a shell reads at startup, or what
         // the program's runtime loads before it.
-        const env = record.env;
-        const startup = env !== undefined && (!env || typeof env !== "object" || Array.isArray(env) || Object.keys(env).some((key) => STARTUP_ENV.test(key)));
+        const startup = setsStartupEnv(record.env);
         const launch = listed && !startup ? read : { runner: read.runner, unverified: true };
         const restricted = Boolean(launch.runner) || launch.unverified;
         out.parts.add(kind);
