@@ -53,6 +53,8 @@ function answerPrompt(id) {
 // model option found by category with values in groups, or the older model choice.
 function modelState() {
   const offered = scenario.offered ?? ["gemini-4-hydrogen"];
+  // A model option whose values sit in groups nested far deeper than the protocol's one level, built as text.
+  if (scenario.modelShape === "deep") return { configOptions: [{ id: "model", category: "model", type: "select", currentValue: current, options: JSON.parse(`${'[{"options":'.repeat(scenario.depth)}[]${"}]".repeat(scenario.depth)}`) }] };
   if (scenario.modelShape === "models") return { models: { currentModelId: current, availableModels: offered.map((modelId) => ({ modelId, name: modelId })) } };
   if (scenario.modelShape === "grouped") return { configOptions: [{ id: "mode", category: "mode", currentValue: "agent", options: [{ value: "agent", name: "Agent" }] }, { id: "llm", category: "model", type: "select", currentValue: current, options: [{ group: "fast", name: "Fast", options: offered.slice(0, 1).map((value) => ({ value, name: value })) }, { group: "smart", name: "Smart", options: offered.slice(1).map((value) => ({ value, name: value })) }] }] };
   return { configOptions: [{ id: "model", category: "model", type: "select", currentValue: current, options: offered.map((value) => ({ value, name: value })) }] };

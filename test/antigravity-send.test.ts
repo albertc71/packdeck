@@ -34,7 +34,8 @@ interface Scenario {
   signedInFile?: string;
   loginExit?: number;
   loginSays?: string;
-  modelShape?: "grouped" | "models";
+  modelShape?: "grouped" | "models" | "deep";
+  depth?: number;
   ignoreSwitch?: boolean;
   earlyChunk?: string;
   thought?: number;
@@ -52,7 +53,11 @@ interface Scenario {
 
 function setUp(t: import("node:test").TestContext, scenario: Scenario = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-agy-test-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // Helpers the stand-in started are stopped while its log still names them, before the folder goes.
+  t.after(() => {
+    for (const entry of entries()) if (entry.helper) try { process.kill(entry.helper); } catch { /* already gone */ }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] };
   const accountsHome = path.join(root, "accounts");
   const log = path.join(root, "agy.log");
@@ -209,9 +214,6 @@ test("a tool report or a permission question while the session opens sends no pr
   // check takes its answer. On Windows the output ends when the program exits, whoever else holds it, so
   // only macOS and Linux can show this.
   if (process.platform !== "win32") {
-    t.after(() => {
-      for (const entry of entries()) if (entry.helper) try { process.kill(entry.helper); } catch { /* already gone */ }
-    });
     write({ holdOutput: 15_000 });
     await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity kept its output open after it stopped; Packdeck stopped reading it and used nothing$/);
     await assert.rejects(engine.connectAntigravity(new AbortController().signal), /^PackdeckError: Antigravity kept its output open after it stopped/);
@@ -351,6 +353,13 @@ test("--model switches the session's model through its model option or the older
   write({ offered: ["gemini-4-hydrogen", "gemini-4-neon"], openUpdate: "gemini-4-neon" });
   await send();
   assert.equal(recorded(), "gemini-4-neon", "the model reported right behind the session's answer is the one recorded");
+
+  // A program's own model option nested far deeper than its groups: its values are not read, and the Send,
+  // its stop and its clean-up go on as usual instead of failing outside them.
+  write({ offered: ["gemini-4-hydrogen"], modelShape: "deep", depth: 20_000 });
+  await assert.rejects(send({ model: "gemini-4-neon" }), /^PackdeckError: Antigravity does not offer the model gemini-4-neon on this sign-in$/);
+  await send();
+  assert.equal(recorded(), "gemini-4-hydrogen");
 });
 
 test("a reply chunk the program sends before the prompt is not part of the reply", async (t) => {

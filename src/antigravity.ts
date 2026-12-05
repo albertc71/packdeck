@@ -120,11 +120,12 @@ class AcpError extends Error {
 type RequestHandler = (method: string, params: unknown) => unknown;
 
 interface Limits {
-  // The longest line and the most characters in all read from the program; past either, overflow is called
-  // with the words to stop on, the program is stopped and nothing more is read.
+  // The longest line and the most characters in all read from the program; past either, or at a message a
+  // handler cannot read, refuse is called with the words to stop on, the program is stopped and nothing more
+  // is read.
   lineChars: number;
   totalChars: number;
-  overflow: (words: string) => void;
+  refuse: (words: string) => void;
   // Once stopped, no request is written to the program: a refusal that arrives with an answer must not be
   // followed by the next request, least of all the prompt.
   stop: AbortSignal;
@@ -155,12 +156,15 @@ function connect(program: AgyProgram, args: string[], cwd: string, onRequest: Re
   const write = (message: Record<string, unknown>) => {
     if (!exited) child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
   };
-  const overflow = () => {
+  const refuse = (words: string) => {
     overflowed = true;
     buffer = "";
-    limits.overflow(`Antigravity sent a message over ${limits.lineChars} characters, or over ${limits.totalChars} in all; Packdeck stopped it`);
+    limits.refuse(words);
     child.kill();
   };
+  const overflow = () => refuse(`Antigravity sent a message over ${limits.lineChars} characters, or over ${limits.totalChars} in all; Packdeck stopped it`);
+  // A handler that cannot read a message stops the Send the same way, instead of throwing out of the stream.
+  const unreadable = () => refuse("Antigravity sent a message Packdeck could not read; Packdeck stopped it");
   child.stdin.on("error", () => undefined);
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
@@ -183,7 +187,11 @@ function connect(program: AgyProgram, args: string[], cwd: string, onRequest: Re
       if (!isRecord(message) || message.jsonrpc !== "2.0") continue;
       if (typeof message.method === "string") {
         if (message.id === undefined || message.id === null) {
-          onNotification(message.method, message.params);
+          try {
+            onNotification(message.method, message.params);
+          } catch {
+            return unreadable();
+          }
           continue;
         }
         try {
@@ -200,7 +208,11 @@ function connect(program: AgyProgram, args: string[], cwd: string, onRequest: Re
       if (isRecord(message.error)) waiting.reject(new AcpError(typeof message.error.code === "number" ? message.error.code : 0));
       else {
         // Read where the answer sits among the program's lines, before the lines after it.
-        waiting.onAnswer?.(message.result);
+        try {
+          waiting.onAnswer?.(message.result);
+        } catch {
+          return unreadable();
+        }
         waiting.resolve(message.result);
       }
     }
@@ -312,7 +324,8 @@ function modelChoice(source: unknown): ModelChoice {
   const option = options.find((item) => item.id === "model") ?? options.find((item) => item.category === "model");
   if (option && typeof option.id === "string") {
     const configId = option.id;
-    const values = (items: unknown): string[] => (Array.isArray(items) ? items.flatMap((item) => (!isRecord(item) ? [] : typeof item.value === "string" ? [item.value] : values(item.options))) : []);
+    // Values are flat or in one level of groups; anything nested deeper is read as offering nothing.
+    const values = (items: unknown, depth = 0): string[] => (Array.isArray(items) && depth < 2 ? items.flatMap((item) => (!isRecord(item) ? [] : typeof item.value === "string" ? [item.value] : values(item.options, depth + 1))) : []);
     return {
       current: typeof option.currentValue === "string" ? option.currentValue : null,
       offered: values(option.options),
@@ -463,7 +476,7 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
           text += update.content.text;
         }
       },
-      { lineChars, totalChars: lineChars * SEND_LINES, overflow: fail, stop: stop.signal },
+      { lineChars, totalChars: lineChars * SEND_LINES, refuse: fail, stop: stop.signal },
     );
     const connection = acp;
     let stage: Stage = "start";
@@ -547,7 +560,7 @@ export async function antigravitySignedIn(program: AgyProgram, folder: string, o
   try {
     acp = connect(program, ["acp", "--gemini-dir", folder, "--include-default-customizations=false", "--disable-telemetry"], folder, () => {
       throw new Error("refused");
-    }, () => undefined, { lineChars: CHECK_LINE_CHARS, totalChars: CHECK_LINE_CHARS * SEND_LINES, overflow: (words) => stop.abort(new PackdeckError(words)), stop: stop.signal });
+    }, () => undefined, { lineChars: CHECK_LINE_CHARS, totalChars: CHECK_LINE_CHARS * SEND_LINES, refuse: (words) => stop.abort(new PackdeckError(words)), stop: stop.signal });
     checkVersion(await bounded(acp.request("initialize", INITIALIZE), stop.signal));
     const opened = await bounded(acp.request("session/new", { cwd: folder, mcpServers: [] }), stop.signal);
     const sessionId = isRecord(opened) && typeof opened.sessionId === "string" ? opened.sessionId : "";
