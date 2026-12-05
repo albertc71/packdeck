@@ -557,28 +557,69 @@ test("a new account file that would not be private is refused before any token i
   fs.mkdirSync(reused);
   assert.equal(spawnSync(icacls, [reused, "/inheritance:r", "/grant:r", `*${sid}:F`]).status, 0);
   const found = spawnSync(icacls, [reused], { encoding: "utf8" }).stdout;
-  assert.throws(() => openAccounts(reused, homes.packdeck).save({ route: "grok", access: "xai-access-1", refresh: "xai-refresh-1", expires: 1, connectedAt: 1 }), /the new grok account file can be opened by other/);
+  const staged: number[] = [];
+  const checking = (target: string) => { if (path.basename(target).startsWith(".grok.")) staged.push(fs.statSync(target).size); };
+  assert.throws(() => openAccounts(reused, homes.packdeck, { checking }).save({ route: "grok", access: "xai-access-1", refresh: "xai-refresh-1", expires: 1, connectedAt: 1 }), /the new grok account file can be opened by other/);
+  assert.deepEqual(staged, [0], "the new file was checked once, while it held nothing");
   assert.deepEqual(fs.readdirSync(reused), []);
   assert.equal(spawnSync(icacls, [reused], { encoding: "utf8" }).stdout, found);
 });
 
-// Intent: the approved plan's "Folder owner-only, file owner-only": whoever owns a folder may open it to
-// others, so a folder another account owns is refused even before its access is looked at. The Windows
-// System32 folder is owned by TrustedInstaller on every install, which an ordinary account can read but not change.
-test("an accounts folder another Windows account owns is refused", { skip: process.platform !== "win32" && "folder owners apart from access are a Windows matter" }, (t) => {
-  const { homes } = scratch(t);
-  const store = openAccounts(path.join(process.env.SystemRoot!, "System32"), homes.packdeck);
-  assert.throws(() => store.save({ route: "grok", access: "a", refresh: "r", expires: 1, connectedAt: 1 }), /belongs to another account/);
-  assert.equal(fs.existsSync(path.join(process.env.SystemRoot!, "System32", "grok.json")), false);
+// Intent: the approved plan's "Folder owner-only, file owner-only": whoever owns a folder or file may open it to
+// others, so one another account owns is refused even while its access names only this account. The owner is
+// read each time it is checked, so a change of owner after an earlier check is still caught. The descriptor
+// Windows reports is given back with TrustedInstaller as owner, which an ordinary account cannot set itself.
+test("an accounts folder or file another Windows account owns is refused, also after an earlier check passed", { skip: process.platform !== "win32" && "folder owners apart from access are a Windows matter" }, (t) => {
+  const { root, homes } = scratch(t);
+  const trustedInstaller = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+  const foreign = new Set<string>();
+  const seen: string[] = [];
+  const descriptor = (target: string, sddl: string) => {
+    seen.push(sddl);
+    return foreign.has(target) ? sddl.replace(/^O:[^:]+?(?=[GD]:)/, `O:${trustedInstaller}`) : sddl;
+  };
+  const home = path.join(root, "accounts");
+  const store = openAccounts(home, homes.packdeck, { descriptor });
+  const account: Account = { route: "grok", access: "xai-access-1", refresh: "xai-refresh-1", expires: 1, connectedAt: 1 };
+  store.save(account);
+  assert.equal(store.read("grok")!.access, "xai-access-1");
+  assert.match(seen[0], /^O:S-1-5-21-/, "the folder's real owner was read");
+
+  foreign.add(path.join(home, "grok.json"));
+  assert.throws(() => store.read("grok"), /the grok account file belongs to another account/);
+  assert.throws(() => store.save({ ...account, access: "xai-access-2" }), /the grok account file belongs to another account/);
+
+  foreign.clear();
+  foreign.add(home);
+  assert.throws(() => store.read("grok"), /the accounts folder .* belongs to another account/);
+  assert.throws(() => store.save({ ...account, access: "xai-access-3" }), /the accounts folder .* belongs to another account/);
+  assert.deepEqual(fs.readdirSync(home), ["grok.json"]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(home, "grok.json"), "utf8")).access, "xai-access-1");
 });
 
 // Intent: the approved plan's "Folder owner-only, file owner-only" on macOS, where an access entry can open a
-// mode-700 folder to others. These are listings as macOS ls -lde prints them.
+// mode-700 folder to others, including one it inherited. These are listings as macOS ls -lde prints them.
 test("a macOS access entry that allows anyone anything counts as open, and a deny entry does not", () => {
   assert.equal(macAclAllows("drwx------  2 person  staff  64 Dec  5 10:00 accounts\n"), false);
   assert.equal(macAclAllows("drwx------+ 2 person  staff  64 Dec  5 10:00 accounts\n 0: group:everyone deny delete\n"), false);
   assert.equal(macAclAllows("drwx------+ 2 person  staff  64 Dec  5 10:00 accounts\n 0: group:everyone deny delete\n 1: user:visitor allow list,search,readattr\n"), true);
   assert.equal(macAclAllows("-rw-------+ 1 person  staff  412 Dec  5 10:00 grok.json\n 0: group:staff allow read\n"), true);
+  assert.equal(macAclAllows("drwx------+ 2 person  staff  64 Dec  5 10:00 accounts\n 0: group:everyone inherited allow list,search,file_inherit,directory_inherit\n"), true);
+  assert.equal(macAclAllows("drwx------+ 2 person  staff  64 Dec  5 10:00 accounts\n 0: group:everyone inherited deny delete\n"), false);
+  assert.equal(macAclAllows("drwx------+ 2 person  staff  64 Dec  5 10:00 accounts\n"), true, "an access list whose entries are not shown counts as open");
+  assert.equal(macAclAllows("drwx------+ 2 person  staff  64 Dec  5 10:00 accounts\n 0: group:everyone permit read\n"), true, "an entry this cannot read counts as open");
+});
+
+// Intent: the approved plan's "Folder owner-only, file owner-only" on a real macOS folder: an access entry the
+// accounts folder inherits from the folder above it opens it to everyone, so the store refuses it and writes nothing.
+test("on macOS an accounts folder that inherits an allow entry is refused", { skip: process.platform !== "darwin" && "macOS access entries" }, (t) => {
+  const { root, homes } = scratch(t);
+  const parent = path.join(root, "shared");
+  fs.mkdirSync(parent, { mode: 0o700 });
+  assert.equal(spawnSync("/bin/chmod", ["+a", "everyone allow list,search,file_inherit,directory_inherit", parent]).status, 0);
+  const home = path.join(parent, "accounts");
+  assert.throws(() => openAccounts(home, homes.packdeck).save({ route: "grok", access: "xai-access-1", refresh: "xai-refresh-1", expires: 1, connectedAt: 1 }), /through an access entry/);
+  assert.deepEqual(fs.readdirSync(home), []);
 });
 
 // Intent: the approved plan keeps sign-ins outside the library. A store opened earlier, as the desktop engine
