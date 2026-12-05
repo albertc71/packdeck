@@ -11,6 +11,7 @@ import { renderPrompt } from "../src/prompts.ts";
 import { packDir, packFilesRoot, reachedThroughLink } from "../src/paths.ts";
 import { readFrontMatter } from "../src/front-matter.ts";
 import { LIMITS } from "../src/checks.ts";
+import { caseSensitive } from "./case-folders.ts";
 
 // Attack lines follow published malicious-skill patterns: fake prerequisites piping a download to a shell,
 // base64 decoded into a shell, credential paths, hidden comments and npx-started tool servers.
@@ -406,17 +407,6 @@ test("references are resolved before ownership: a link that normalizes outside b
   const all = engine.validateDraft(draft.id, { selection: [code("index"), code("first"), code("second")] });
   assert.equal(all.checks!.findings.some((finding) => finding.blocking && finding.file === "skills/index/SKILL.md"), false);
 });
-
-// True when folder tells names apart by case: natively on Linux, and on Windows through the per-folder case
-// flag (which needs the Windows Subsystem for Linux feature); folders made inside it later inherit the flag.
-function caseSensitive(folder: string): boolean {
-  if (process.platform === "win32") spawnSync("fsutil.exe", ["file", "setCaseSensitiveInfo", folder, "enable"], { stdio: "ignore" });
-  fs.mkdirSync(path.join(folder, "Probe"));
-  fs.mkdirSync(path.join(folder, "probe"), { recursive: true });
-  const distinct = fs.readdirSync(folder).filter((name) => name.toLowerCase() === "probe").length === 2;
-  for (const name of ["Probe", "probe"]) fs.rmSync(path.join(folder, name), { recursive: true, force: true });
-  return distinct;
-}
 
 test("on a file system that tells case apart, a file in a folder differing only in case belongs to no skill and a link to it leaves the skill", async (t) => {
   const { dir, env } = workspace();

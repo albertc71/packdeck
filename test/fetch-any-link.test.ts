@@ -19,6 +19,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
+import { caseSensitive } from "./case-folders.ts";
 import { answer, fixture, fixtureGitEnv, githubAddress, githubCertificate, gitTrace, localGithubFixture, refList, runGit, stageLocalGithub, type FixtureServer } from "./local-git.ts";
 
 function workspace() {
@@ -624,11 +625,8 @@ test("a Git link inside a skill a source@skill choice leaves out does not stop c
 test("in a folder that tells case apart, a Git link in Nested beside a left-out nested skill is refused at validation, since confirm would save it", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  if (process.platform === "win32") {
-    // Folders made inside this one, the staged draft's among them, tell case apart too.
-    const result = spawnSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "fsutil.exe"), ["file", "setCaseSensitiveInfo", dir, "enable"], { encoding: "utf8", windowsHide: true });
-    assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
-  } else if (process.platform === "darwin") return t.skip("macOS folders do not tell case apart by default");
+  // Folders made inside this one, the staged draft's among them, tell case apart too.
+  if (!caseSensitive(dir)) return t.skip("no case-sensitive folder on this computer");
   fs.mkdirSync(path.join(dir, "repo"));
   const repo = localGithubFixture(path.join(dir, "repo"), (folder) => {
     fs.mkdirSync(path.join(folder, "skills", "grill-with-docs", "extra", "nested"), { recursive: true });
