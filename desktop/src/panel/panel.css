@@ -41,7 +41,8 @@ h1,h2,h3{margin:0}
 .add-form{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 12px}
 .add-form .field{flex:1 1 220px}
 #messages{display:flex;flex-direction:column;gap:6px;padding:0 18px 10px;max-height:35vh;overflow:auto;flex-shrink:0}
-#messages:empty{display:none}
+/* The live region stays in the page while empty, so assistive technology announces the first notice. */
+#messages:empty{padding:0}
 .notice{display:flex;align-items:center;gap:9px;padding:7px 8px 7px 11px;border-radius:8px;border:1px solid var(--bd);background:var(--card);font-size:12.5px}
 .notice>.text{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .notice .actions{margin-left:auto;display:flex;gap:6px;flex-shrink:0}
@@ -72,6 +73,9 @@ button.chip:hover:not(:disabled){border-color:var(--ab);color:var(--af)}
 .badge.ok{background:var(--os);border-color:var(--ob);color:var(--of)}
 .badge.accent{background:var(--as);border-color:var(--ab);color:var(--af)}
 .badge.warn{background:var(--ws);border-color:var(--wb);color:var(--wf)}
+/* Profile, pack and skill names come from people and can be long, so their badges, chips and buttons wrap. */
+.badge.wrap,.chip.wrap,.btn.wrap{white-space:normal;overflow-wrap:anywhere;max-width:100%;text-align:left}
+.table td.end>.wrap{width:max-content;max-width:160px}
 .badge.mono{font-family:var(--mono);font-size:10.5px}
 .switch{position:relative;width:34px;height:19px;border-radius:999px;border:1px solid var(--bs);background:var(--m);padding:0;flex-shrink:0}
 .switch::after{content:"";position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:var(--fg2);transition:transform 120ms}

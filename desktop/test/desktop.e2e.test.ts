@@ -213,6 +213,9 @@ test("desktop window drives every panel action through the shared engine", { tim
   const original = fs.readFileSync(claude, "utf8");
   const { page, userData } = await launch(t, root, env);
   assert.ok(fs.existsSync(userData), "the app uses the test's own Electron profile");
+  // The empty notice area is a live region; it stays in the page so assistive technology announces the first notice.
+  assert.equal(await page.locator("#messages").innerHTML(), "");
+  assert.notEqual(await page.locator("#messages").evaluate((node) => getComputedStyle(node).display), "none");
 
   // The page gets the request bridge and nothing of Node.
   assert.deepEqual(await page.evaluate(() => [typeof (globalThis as any).require, typeof (globalThis as any).process, typeof (window as any).packdeckRequest]), ["undefined", "undefined", "function"]);

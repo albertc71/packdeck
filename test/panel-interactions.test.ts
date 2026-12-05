@@ -14,7 +14,7 @@ const fixtures = path.join(root, 'test', 'fixtures');
 const panel = path.join(root, 'desktop', 'src', 'panel');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-async function setup(t: import('node:test').TestContext, answer: (name: string, result: any) => any = (_name, result) => result) {
+async function setup(t: import('node:test').TestContext, answer: (name: string, result: any, input: any) => any = (_name, result) => result) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-dom-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
@@ -30,7 +30,7 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   t.after(() => dom.window.close());
   let snapshotGate: Promise<void> | undefined;
   dom.window.packdeckRequest = async (name: keyof typeof requests, input: never) => {
-    const result = answer(name, requests[name](input));
+    const result = answer(name, requests[name](input), input);
     if (name === 'packdeck.snapshot' && snapshotGate) await snapshotGate;
     return result;
   };
@@ -177,4 +177,75 @@ test('library skill rows show the description from each SKILL.md', async t => {
   const expected = fs.readFileSync(path.join(fixtures, 'matt', 'skills', 'tdd', 'SKILL.md'), 'utf8').match(/^description: (.*)$/m)![1];
   const tdd = [...doc.querySelectorAll('.detail tr')].find(tr => tr.querySelector('.link')?.textContent === 'tdd');
   assert.equal(tdd?.querySelector('.sub')?.textContent, expected);
+});
+
+// The library copy of a skill file, which the panel reads, rather than the source folder it was added from.
+const libraryFile = (dir: string, pack: string, file: string) => {
+  const found = fs.readdirSync(path.join(dir, 'packdeck', 'library'), { recursive: true, encoding: 'utf8' }).filter(item => item.split(path.sep).includes(pack) && item.endsWith(file));
+  assert.equal(found.length, 1, `One library copy of ${pack} ${file}`);
+  return path.join(dir, 'packdeck', 'library', found[0]);
+};
+const descriptionOf = (doc: Document, skill: string) => [...doc.querySelectorAll('.detail tr')].find(tr => tr.querySelector('.link')?.textContent === skill)?.querySelector('.sub')?.textContent;
+
+// Skill authors write long descriptions as YAML > or | blocks; the row shows the text, never the block marker.
+test('library rows read folded and literal descriptions', async t => {
+  const { dir, doc, nav, row, tick } = await setup(t);
+  const set = (skill: string, description: string) => { const file = libraryFile(dir, 'matt', path.join(skill, 'SKILL.md')); fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^description: .*$/m, description)); };
+  set('tdd', 'description: >-\n  Test-driven development.\n  Use when the user wants to build features test-first.');
+  set('grill-with-docs', 'description: |\n  Grill a plan against the docs.\n  Then write code.');
+  nav('library'); row('matt').click(); await tick(); await tick(); await tick();
+  assert.equal(descriptionOf(doc, 'tdd'), 'Test-driven development. Use when the user wants to build features test-first.');
+  assert.equal(descriptionOf(doc, 'grill-with-docs'), 'Grill a plan against the docs.\nThen write code.');
+});
+
+// Refresh must show what SKILL.md says now, as the reader does.
+test('refresh shows a changed skill description', async t => {
+  const { dir, doc, button, nav, row, tick } = await setup(t);
+  nav('library'); row('matt').click(); await tick(); await tick();
+  assert.equal(descriptionOf(doc, 'tdd'), 'Test-driven development. Use when the user wants to build features or fix bugs test-first.');
+  const file = libraryFile(dir, 'matt', path.join('tdd', 'SKILL.md'));
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^description: .*$/m, 'description: Write the failing test first.'));
+  button('Refresh').click(); await tick(); await tick(); await tick();
+  assert.equal(descriptionOf(doc, 'tdd'), 'Write the failing test first.');
+});
+
+// Description reads share the engine with foreground requests, so only rows on screen are read, and an arriving
+// description fills in its row without rebuilding the controls around it.
+test('library reads descriptions only for rows on screen and keeps the search box', async t => {
+  const reads: string[] = [];
+  const { doc, nav, tick } = await setup(t, (name, result, input) => { if (name === 'packdeck.read' && input.file === 'SKILL.md') reads.push(`${input.pack}/${input.skill}`); return result; });
+  nav('library');
+  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.focus(); search.value = 'blast'; search.dispatchEvent(new doc.defaultView!.Event('input', { bubbles: true }));
+  const box = doc.querySelector('input[type=search]');
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(reads.filter(read => read.startsWith('pstack/')), ['pstack/blast-radius']);
+  assert.ok(reads.filter(read => read.startsWith('matt/')).length <= 1, 'Leaving matt stops its reads');
+  assert.equal(descriptionOf(doc, 'blast-radius'), fs.readFileSync(path.join(fixtures, 'pstack', 'skills', 'blast-radius', 'SKILL.md'), 'utf8').match(/^description: (.*)$/m)![1]);
+  assert.equal(doc.querySelector('input[type=search]'), box);
+  assert.equal(doc.activeElement, box);
+});
+
+// The reader's switch is Packdeck's own override; whether agents load the skill also depends on the profiles.
+test('reader labels the skill switch as Packdeck override', async t => {
+  const { doc, button, nav, row, tick } = await setup(t);
+  nav('library'); row('matt').click(); button('tdd').click(); await tick();
+  const label = () => doc.querySelector('.meta .line .sub')?.textContent;
+  assert.equal(label(), 'No Packdeck switch: profiles decide');
+  button('Switch tdd').click(); await tick(); await tick();
+  assert.equal(label(), 'Packdeck switched it off');
+});
+
+// Selecting a row low in a long list, or opening a confirmation, redraws the panes; they stay where they were.
+test('panes keep their scroll position across redraws of the same view', async t => {
+  const { doc, button, nav, row } = await setup(t);
+  nav('library');
+  doc.querySelector('.rows')!.scrollTop = 140; doc.querySelector('.detail')!.scrollTop = 90;
+  row('pstack').click();
+  assert.equal(doc.querySelector('.rows')!.scrollTop, 140);
+  assert.equal(doc.querySelector('.detail')!.scrollTop, 0);
+  nav('settings'); doc.querySelector('.settings')!.scrollTop = 200;
+  button('Restore settings').click();
+  assert.equal(doc.querySelector('.settings')!.scrollTop, 200);
+  nav('library');
+  assert.equal(doc.querySelector('.rows')!.scrollTop, 0);
 });
