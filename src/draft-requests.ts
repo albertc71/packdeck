@@ -197,62 +197,51 @@ function settingsExcerpts(text: string): { format: string; body: string }[] {
   // indent before each line of the block.
   type Mark = { quote: true } | { quote: false; width: number };
   let open: { close: RegExp; marks: Mark[]; pad: number; format: string; lines: string[] } | null = null;
-  const inside = (line: string, marks: Mark[], pad: number): string | null => {
+  // How many of the marks, outermost first, the line carries, and the line after them.
+  const enter = (line: string, marks: Mark[]): { kept: number; rest: string } => {
     let rest = line;
-    for (const mark of marks) {
+    for (const [kept, mark] of marks.entries()) {
       if (mark.quote) {
         const quoted = /^ {0,3}>[ \t]?/.exec(rest);
-        if (!quoted) return null;
+        if (!quoted) return { kept, rest };
         rest = rest.slice(quoted[0].length);
       } else if (rest.trim() === "") {
         rest = "";
       } else {
-        if (/^[ \t]*/.exec(rest)![0].length < mark.width) return null;
+        if (/^[ \t]*/.exec(rest)![0].length < mark.width) return { kept, rest };
         rest = rest.slice(mark.width);
       }
     }
-    return rest.slice(Math.min(pad, /^ */.exec(rest)![0].length));
+    return { kept: marks.length, rest };
   };
-  // The list items a line outside a fence sits in, innermost last: how many quote markers hold the item and its
-  // content column after them. A fence on an item's continuation line belongs to that item, so it ends where the
-  // item does, as one opened on the item's line does; the same holds for a list inside a block quote.
-  const items: { quotes: number; width: number }[] = [];
+  // The containers a line outside a fence sits in, outermost first, quotes and list items in the order they nest. A
+  // fence belongs to all of them, its opener's own included, so it ends where any of them does, whichever way a
+  // list and a quote nest and whether the fence opens on an item's line or a continuation line.
+  const containers: Mark[] = [];
   for (const line of text.split(/\r?\n/)) {
     if (open) {
-      const rest = inside(line, open.marks, open.pad);
-      if (rest !== null && !open.close.test(rest)) { open.lines.push(rest); continue; }
+      const { kept, rest } = enter(line, open.marks);
+      const body = kept === open.marks.length ? rest.slice(Math.min(open.pad, /^ */.exec(rest)![0].length)) : null;
+      if (body !== null && !open.close.test(body)) { open.lines.push(body); continue; }
       found.push({ format: open.format, body: open.lines.join("\n") });
       open = null;
-      if (rest !== null) continue;
+      if (body !== null) continue;
     }
-    let content = line;
-    let quotes = 0;
-    for (let quote; (quote = /^ {0,3}>[ \t]?/.exec(content)); quotes++) content = content.slice(quote[0].length);
-    const written = content.trim() !== "";
-    const indent = /^[ \t]*/.exec(content)![0].length;
-    while (items.length > 0 && (items.at(-1)!.quotes > quotes || (written && items.at(-1)!.quotes === quotes && items.at(-1)!.width > indent))) items.pop();
-    const item = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+/.exec(content);
-    if (written && item) items.push({ quotes, width: item[0].length });
-    const fence = /^([ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*)*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(line);
+    const entered = enter(line, containers);
+    containers.length = entered.kept;
+    let rest = entered.rest;
+    for (;;) {
+      const quote = /^ {0,3}>[ \t]?/.exec(rest);
+      const item = quote ? null : /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+/.exec(rest);
+      if (quote) containers.push({ quote: true });
+      else if (item) containers.push({ quote: false, width: item[0].length });
+      else break;
+      rest = rest.slice((quote ?? item)![0].length);
+    }
+    const fence = /^([ \t]*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(rest);
     if (!fence) continue;
     const format = fence[3].toLowerCase() === "dotenv" ? "env" : fence[3].toLowerCase();
-    const marks: Mark[] = [];
-    let container = fence[1];
-    for (;;) {
-      const quote = /^ {0,3}>[ \t]?/.exec(container);
-      const item = quote ? null : /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+/.exec(container);
-      if (quote) marks.push({ quote: true });
-      else if (item) marks.push({ quote: false, width: item[0].length });
-      else break;
-      container = container.slice((quote ?? item)![0].length);
-    }
-    let pad = container.length;
-    const owner = items.at(-1);
-    if (marks.every((mark) => mark.quote) && owner !== undefined && owner.quotes === marks.length) {
-      marks.push({ quote: false, width: owner.width });
-      pad -= owner.width;
-    }
-    open = { close: new RegExp(String.raw`^[ \t]*${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks, pad, format, lines: [] };
+    open = { close: new RegExp(String.raw`^[ \t]*${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks: [...containers], pad: fence[1].length, format, lines: [] };
   }
   if (open) found.push({ format: open.format, body: open.lines.join("\n") });
   return found.filter((excerpt) => excerpt.format !== "" && LITERAL_FORMATS.test(`.${excerpt.format}`));
@@ -398,8 +387,9 @@ const SYSTEM = "(?:usr|bin|sbin|etc|dev|proc|sys|lib|lib64)(?![^/\\s])";
 const HOME = String.raw`~[A-Za-z0-9_.-]*`;
 const QUOTED = 0;
 // A Markdown link destination in angle brackets, as in [notes](</ledger.md>) or [notes]: </srv/My Files/x.md>, ends
-// at its closing bracket, so a local one is cleaned whole, however many folders it names.
-const ANGLE_LINK = new RegExp(String.raw`(?<=\]\(<|\]:[ \t]*<)(?:/(?!${SYSTEM})(?=[^\s>])|${HOME}${SEP}|[A-Za-z]:${SEP}|\\{2,}|file:)[^<>\r\n]*(?=>)`, "gi");
+// at its closing bracket, so a local one is cleaned whole, however many folders it names. Markdown allows spaces and
+// one line break before the opening bracket, as in [notes]( </ledger.md>).
+const ANGLE_LINK = new RegExp(String.raw`(?<=\](?:\(|:)[ \t]*(?:\r?\n[ \t]*)?<)(?:/(?!${SYSTEM})(?=[^\s>])|${HOME}${SEP}|[A-Za-z]:${SEP}|\\{2,}|file:)[^<>\r\n]*(?=>)`, "gi");
 const FILE_URL = 1;
 // The paths that may run on into words, for the ambiguity rule below: file URL, drive, network, Unix, home and
 // drive-root.
