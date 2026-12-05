@@ -20,6 +20,10 @@ export type Answer = (seen: Seen, response: ServerResponse) => void | Promise<vo
 export async function providerStandIn(answers: Record<string, Answer>) {
   const seen: Seen[] = [];
   const server = createServer((request, response) => {
+    // Each answer closes its connection. The stand-in runs in the test's own process, so a test's synchronous
+    // work can hold both sides past the server's idle limit; fetch then reuses a pooled connection the server
+    // is closing that moment, and the call fails with ECONNRESET.
+    response.setHeader("connection", "close");
     const chunks: Buffer[] = [];
     request.on("data", (chunk) => chunks.push(chunk));
     request.on("end", () => {
