@@ -22,6 +22,16 @@ function rootReference(token: string): boolean {
   return at === token.lastIndexOf(ROOT_MARK) && /^(?:[^=]*=)?$/.test(token.slice(0, at)) && (after === undefined || after === "/" || after === "\\");
 }
 
+// A word naming a file through the plugin root, spelled as the one relative path Packdeck checks and copies, so every
+// agent is given that path rather than the pack's own spelling of it, such as a backslash, which a POSIX system reads
+// as part of a name. A word Packdeck cannot resolve stays as it is, and the launch check refuses it.
+function canonicalRoot(token: string): string {
+  if (!token.includes(ROOT_MARK) || !rootReference(token)) return token;
+  const at = token.indexOf(ROOT_MARK);
+  const relative = underRoot(token.slice(at + ROOT_MARK.length).replace(/^[\\/]+/, ""));
+  return relative === null || relative === "." ? token : `${token.slice(0, at)}${ROOT_MARK}/${relative}`;
+}
+
 const MANIFESTS = [".claude-plugin/plugin.json", "plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"];
 // Every hook and tool server of one plugin root together brings at most this much from the pack.
 const SUPPORT_LIMITS = { files: 1000, bytes: 20 * 1024 * 1024 };
@@ -622,15 +632,15 @@ function serverPart(context: RootContext, config: string, name: string, server: 
   }
   const args = server.args === undefined ? [] : Array.isArray(server.args) && server.args.every((arg) => typeof arg === "string") ? (server.args as string[]) : null;
   const command = commandLine(server.command, args ?? []);
-  const launch = [server.command, ...(args ?? [])];
-  const part = { ...base, command, launch, host: null };
+  const tokens = [server.command, ...(args ?? [])].map((token) => canonicalRoot(token.replaceAll(ROOT_WORD, ROOT_MARK)));
+  const part = { ...base, command, launch: tokens.map((token) => token.replaceAll(ROOT_MARK, ROOT_WORD)), host: null };
   if (transport) return finish(context, part, declared, refusedAs(transport));
   if (!args) return finish(context, part, declared, refusedAs("its args are not a list of text, so Packdeck cannot read what it starts"));
   if (setsStartupEnv(server.env) || (server.env !== undefined && Object.values(server.env as object).some((value) => typeof value !== "string"))) {
     return finish(context, part, declared, refusedAs("it sets environment variables that change which program it starts or what it loads first, or that are not text"));
   }
   if (server.cwd !== undefined) return finish(context, part, declared, refusedAs("it sets the folder it starts in, which changes which files its words name"));
-  return finish(context, part, declared, judgeLaunch(launch.map((token) => token.replaceAll(ROOT_WORD, ROOT_MARK)), context));
+  return finish(context, part, declared, judgeLaunch(tokens, context));
 }
 
 function hookParts(context: RootContext, config: string, value: unknown): ExecPart[] {
@@ -656,7 +666,7 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         const key = `${declaration}/${seen}`;
         const label = `hook on ${event}${matcher ? ` matching ${matcher}` : ""}`;
         const command = typeof entry.command === "string" ? entry.command : typeof entry.url === "string" ? entry.url : "";
-        const tokens = typeof entry.command === "string" ? hookWords(entry.command, ROOT_MARK) : null;
+        const tokens = typeof entry.command === "string" ? hookWords(entry.command, ROOT_MARK)?.map(canonicalRoot) ?? null : null;
         const base = { id: partId(context.packId, context.rootName, "hook", config, key), packId: context.packId, kind: "hook" as const, root: context.rootName, alias: context.alias, config, key, label, entry, event, ...(matcher !== undefined ? { matcher } : {}), command, launch: tokens?.map((token) => token.replaceAll(ROOT_MARK, ROOT_WORD)) ?? null, host: null };
         let judged: Judged;
         if (!EVENT_NAME.test(event)) judged = refusedAs("its event is not a plain event name");
@@ -1052,6 +1062,8 @@ function readDeclarations(form: Target, kind: ExecPart["kind"], value: unknown, 
 export type PayloadSource = {
   read(relative: string): Buffer | null | "unreadable";
   list(relative: string): { name: string; folder: boolean }[] | null | "unreadable";
+  // The one spelling of a path the source holds, so two names for one file or folder are read and matched as one.
+  spell?(relative: string): string;
 };
 
 // Visits a folder's entries one at a time, stopping when visit answers false, so a folder past a limit is never read
@@ -1096,6 +1108,30 @@ export function folderSource(folder: string): PayloadSource {
     }
     return reachedThroughLink(target, folder) || reachedThroughLink(folder, path.dirname(folder)) ? "unreadable" : stats;
   };
+  // The spelling the file system keeps for a path, so on a volume that ignores letter case Commands and commands are one
+  // folder to a reader that asks for paths by it, as readPayload does; it is asked for only once a path is found with no
+  // link on the way, so it never leads outside the copy.
+  const spellings = new Map<string, string>();
+  let base: string | null = null;
+  const spell = (relative: string): string => {
+    const plain = samePath(relative);
+    const known = spellings.get(plain);
+    if (known !== undefined) return known;
+    let spelled = plain;
+    const stats = look(plain);
+    if (stats !== null && stats !== "unreadable") {
+      try {
+        base ??= fs.realpathSync.native(folder);
+        const real = path.relative(base, fs.realpathSync.native(path.join(folder, plain))).split(path.sep).join("/");
+        if (real === "") spelled = ".";
+        else if (!real.startsWith("..") && !path.isAbsolute(real)) spelled = real;
+      } catch {
+        // The path keeps its own spelling; reading it says whether it can be read.
+      }
+    }
+    spellings.set(plain, spelled);
+    return spelled;
+  };
   // Each path is read or listed once, however often a manifest names it again, and later asks get the same answer.
   const reads = new Map<string, Buffer | null | "unreadable">();
   const lists = new Map<string, { name: string; folder: boolean }[] | null | "unreadable">();
@@ -1105,6 +1141,7 @@ export function folderSource(folder: string): PayloadSource {
     return known.get(key)!;
   };
   return {
+    spell,
     read: (relative) => once(reads, relative, () => {
       const stats = look(relative);
       if (stats === null || stats === "unreadable") return stats;
@@ -1169,13 +1206,14 @@ export type Payload = {
 
 export function readPayload(source: PayloadSource): Payload {
   const payload: Payload = { declarations: [], files: new Map(), unreadable: [], routes: new Map() };
+  const spell = (relative: string) => source.spell?.(relative) ?? samePath(relative);
   const add = (declarations: Declaration[] | null, file: string, inText: boolean) => {
     if (declarations === null) payload.unreadable.push({ what: "hooks or tool servers Packdeck cannot read", file });
     else for (const { name, text } of declarations) payload.declarations.push({ name, file, text, inText });
   };
   // An agent reads hooks and tool servers where a plugin manifest points it, as well as at the usual places, so each
   // manifest is followed: a declaration it holds is read as its own, and a file or folder it names is read too.
-  const configs = [...DECLARATION_FILES];
+  const configs = DECLARATION_FILES.map((item) => ({ ...item, file: spell(item.file) }));
   const textPlaces: { key: string; place: string }[] = [];
   for (const manifest of MANIFESTS) {
     const bytes = source.read(manifest);
@@ -1194,7 +1232,7 @@ export function readPayload(source: PayloadSource): Payload {
       for (const item of items) {
         const relative = typeof item === "string" ? underRoot(item) : null;
         if (relative === null || relative === ".") payload.unreadable.push({ what: `a ${key} place Packdeck cannot follow`, file: manifest });
-        else found(relative);
+        else found(spell(relative));
       }
     };
     for (const [key, kind] of [["hooks", "hook"], ["mcpServers", "server"]] as const) {
@@ -1214,12 +1252,17 @@ export function readPayload(source: PayloadSource): Payload {
     const value = bytes === "unreadable" ? null : parseObject(bytes);
     add(value === null ? null : readDeclarations(form, kind, value, false), file, false);
   }
-  const walk = (relative: string, visit: (file: string) => void) => {
+  // A folder is walked once for each kind of file it is read as, however many manifests name it or a folder above it.
+  const walked = new Set<string>();
+  const walk = (relative: string, kind: string, visit: (file: string) => void) => {
+    const key = `${kind}\0${spell(relative)}`;
+    if (walked.has(key)) return;
+    walked.add(key);
     const entries = source.list(relative);
     if (entries === "unreadable") payload.unreadable.push({ what: "a folder Packdeck cannot read", file: relative });
     for (const entry of Array.isArray(entries) ? entries : []) {
       const child = `${relative}/${entry.name}`;
-      if (entry.folder) walk(child, visit);
+      if (entry.folder) walk(child, kind, visit);
       else visit(child);
     }
   };
@@ -1238,21 +1281,14 @@ export function readPayload(source: PayloadSource): Payload {
       if (gated.values.has("hooks")) add(readDeclarations("claude", "hook", gated.values.get("hooks"), true), file, true);
       if (gated.values.has("mcpServers")) add(readDeclarations("claude", "server", gated.values.get("mcpServers"), true), file, true);
   };
-  // A folder is walked once for each kind of file it is read as, however many manifests name it.
-  const walked = new Set<string>();
-  const walkAs = (place: string, top: string) => {
-    const key = `${top}\0${samePath(place)}`;
-    if (walked.has(key)) return;
-    walked.add(key);
-    walk(place, readText(top));
-  };
+  const walkAs = (place: string, top: string) => walk(spell(place), top, readText(top));
   for (const top of TEXT_FOLDERS) walkAs(top, top);
   // A place a manifest names is a folder of such files, or one file read whatever its name.
   for (const { key, place } of textPlaces) {
     if (Array.isArray(source.list(place))) walkAs(place, key);
     else if (source.read(place) !== null) readText("file")(place);
   }
-  walk("parts", (file) => {
+  walk(spell("parts"), "parts", (file) => {
     const bytes = source.read(file);
     if (bytes === "unreadable") payload.unreadable.push({ what: "a part file Packdeck cannot read", file });
     else if (bytes !== null) payload.files.set(file, digestOf(bytes));

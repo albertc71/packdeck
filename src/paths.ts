@@ -199,6 +199,9 @@ export function pluginSlug(profileName: string): string {
   return `pd-${slug || "profile"}`;
 }
 
+// Whether a plugin name is one pluginSlug gives a profile's generated plugin.
+export const isPluginSlug = (name: string): boolean => /^pd-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name);
+
 export function insideRoot(target: string, roots: string[]): boolean {
   const resolved = path.resolve(target);
   return roots.some((root) => {
