@@ -268,12 +268,12 @@ test("desktop window drives every panel action through the shared engine", { tim
   await idle(page);
   await profileSwitch(page, "Review").click();
   await idle(page);
-  assert.equal(await page.locator("#active-count").innerText(), "2 on");
+  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "2 on");
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": true, "pd-review@packdeck": true });
   await profileSwitch(page, "Daily").click();
   await idle(page);
   assert.deepEqual([await on(page, "Switch Daily"), await on(page, "Switch Review")], [false, true]);
-  assert.equal(await page.locator("#active-count").innerText(), "1 on");
+  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "1 on");
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": true }, "Review stays on with Daily off");
   await shot(page, "profiles-review-on");
 
@@ -317,7 +317,7 @@ test("desktop window drives every panel action through the shared engine", { tim
   await tab(page, "Settings");
   await click(page, "Restore settings");
   await click(page, "Confirm restore");
-  assert.equal(await page.locator("#active-count").innerText(), "All off");
+  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "All off");
   assert.match(await page.locator("#messages .info").innerText(), /Claude Code\s+\/reload-plugins/, "restore says which agents to reload");
   assert.equal(fs.readFileSync(claude, "utf8"), original, "restore puts Claude Code's settings back");
   await shot(page, "after-restore");

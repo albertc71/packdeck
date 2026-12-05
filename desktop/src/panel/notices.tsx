@@ -1,0 +1,73 @@
+// The notices above the screens: an error, skill clashes, which agents to reload, and anything else the engine said.
+import * as React from "react"
+
+import { InfoIcon, TriangleAlertIcon, XIcon } from "@/components/icons"
+import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+
+import { shortStep, type Clash } from "./model"
+import { usePanel } from "./panel-state"
+import { IconButton } from "./parts"
+
+// The notices sit in a polite live region, so each Alert gives up its own alert role; a notice keeps its element
+// while its words stay the same, so a redraw does not announce it again.
+const notice = "notice py-1.5 pl-2.5 text-[12.5px] has-data-[slot=alert-action]:pr-10 *:[svg]:translate-y-px"
+const text = "text min-w-0 whitespace-pre-wrap text-[12.5px] [overflow-wrap:anywhere] text-current"
+
+export function Notices() {
+  const { state, set, clashes } = usePanel()
+  const busy = state.busy
+  const dismiss = (label: string, patch: Parameters<typeof set>[0]) => (
+    <AlertAction className="top-1.5 right-1.5">
+      <IconButton label={label} size="icon-xs" variant="ghost" disabled={busy} onClick={() => set(patch)}><XIcon /></IconButton>
+    </AlertAction>
+  )
+  const groups = new Map<string, Clash[]>()
+  for (const clash of clashes) { const key = clash.profiles.join("\n"); groups.set(key, [...(groups.get(key) ?? []), clash]) }
+  return (
+    <div id="messages" aria-live="polite" className="flex max-h-[35vh] shrink-0 flex-col gap-1.5 overflow-auto px-[18px] pb-2.5 empty:p-0">
+      {state.error ? (
+        <Alert key="error" role={undefined} variant="destructive" className={`${notice} error border-destructive/30 bg-destructive/10`}>
+          <TriangleAlertIcon />
+          <AlertDescription className={text}>{state.error}</AlertDescription>
+          {dismiss("Dismiss error", { error: "" })}
+        </Alert>
+      ) : null}
+      {[...groups].map(([key, group]) => {
+        const names = group.map((c) => c.name).join(", "), where = group[0].profiles
+        return (
+          <Alert key={`clash:${key}`} role={undefined} variant="warning" className={`${notice} warn has-data-[slot=alert-action]:pr-22`}>
+            <TriangleAlertIcon />
+            <AlertDescription className={text}>
+              <b>{`Skill ${group.length === 1 ? "clash" : "clashes"}: ${names}`}</b>
+              {` ${group.length === 1 ? "is" : "are"} on in ${where.slice(0, -1).join(", ")}${where.length > 1 ? " and " : ""}${where[where.length - 1]}. Agents load only one of them.`}
+            </AlertDescription>
+            <AlertAction className="top-1.5 right-1.5">
+              <Button size="xs" variant="outline" aria-label={`Inspect ${where[0]}`} disabled={busy} onClick={() => set({ reader: null, view: "profiles", selected: where[0], target: where[0] })}>Inspect</Button>
+            </AlertAction>
+          </Alert>
+        )
+      })}
+      {state.reload.length ? (
+        <Alert key="reload" role={undefined} variant="info" className={`${notice} info`}>
+          <InfoIcon />
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="lead whitespace-nowrap">Reload to pick up the change:</span>
+            {state.reload.map((r) => (
+              <Badge key={r.agent} variant="outline" title={r.step} className="chip bg-card font-normal">{r.agent}{" "}<small className="text-[11px] text-muted-foreground">{shortStep(r.step)}</small></Badge>
+            ))}
+          </div>
+          {dismiss("Dismiss reload notice", { reload: [] })}
+        </Alert>
+      ) : null}
+      {state.notice ? (
+        <Alert key="notice" role={undefined} className={notice}>
+          <InfoIcon />
+          <AlertDescription className={text}>{state.notice}</AlertDescription>
+          {dismiss("Dismiss notice", { notice: "" })}
+        </Alert>
+      ) : null}
+    </div>
+  )
+}

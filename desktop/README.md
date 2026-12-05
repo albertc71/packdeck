@@ -28,6 +28,7 @@ Packdeck's design system is built from [shadcn/ui](https://ui.shadcn.com/docs): 
 - `src/ui/components/ui` holds the copied components. They are changed for Packdeck: Alert has `warning` and `info` variants; Badge has `brand`, `success` and `warning`; Switch is green when on; Input and Textarea keep 14 px text at every width; and the Sidebar never turns into a phone sheet. It stays in the window at the 760 px minimum and collapses to an icon rail (<kbd>Ctrl</kbd>+<kbd>B</kbd>).
 - `src/ui/components` holds Packdeck's own pieces built from them, such as `PackdeckBrand`, the sidebar header that shows only the logo in the icon rail.
 - `src/ui/styles/globals.css` holds the colours, the bundled Geist font and 13 px body text.
+- `src/panel` holds the panel's screens (Profiles, Library, the Skill Reader, Settings, the notices, the empty views and the Add pack form). They are React components that import only from `src/ui`. In the panel the sidebar follows the window: it collapses to the icon rail at 900 px wide and below.
 - `src/ui/gallery` is a page that shows every component in the light theme beside the dark one. `npm run gallery` builds it into `dist-gallery` and opens it. It is never packaged.
 
 ### Add a component
@@ -55,8 +56,8 @@ Write the colour names as Tailwind classes, such as `bg-background`, `text-muted
 
 The `-soft` names are fills, the `-border` names are outlines, and the `-foreground` names are text on those fills.
 
-Body text is 13 px. Text is set in Geist (Latin and Latin Extended, about 46 KB, under the SIL Open Font License) so Linux does not fall back to a wider font. For now only the gallery build copies it; the packaged app gets it when its screens move onto the design system. Code is set in the system's monospace font.
+Body text is 13 px. Text is set in Geist (Latin and Latin Extended, about 46 KB, under the SIL Open Font License) so Linux does not fall back to a wider font. The packaged app carries it in `dist/panel/fonts`. Code is set in the system's monospace font.
 
 ### Build
 
-`build.mjs` has a `buildUi(entry, outdir)` step for a design system page. It bundles the TSX entry with esbuild into `<entry>.js` and builds `globals.css` with the Tailwind CLI into `ui.css`, which reads class names only from `src/ui`. It also copies the Geist files into `fonts`. `npm run build` builds the current panel as before.
+`build.mjs` has a `buildUi(entry, outdir)` step for a design system page. It bundles the TSX entry with esbuild into `<entry>.js` and builds `globals.css` with the Tailwind CLI into `ui.css`, which reads class names only from `src/ui` and `src/panel`. It also copies the Geist files into `fonts`. `npm run build` runs it for the panel, so `dist/panel` holds `panel.html`, `panel.js`, `ui.css` and `fonts`. The panel tests in the repository's `test` folder build the app first and load that `panel.js`.
