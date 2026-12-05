@@ -149,12 +149,17 @@ export async function readLimited(response: Response, maxBytes: number): Promise
   return Buffer.concat(chunks).subarray(0, maxBytes).toString("utf8");
 }
 
-// The provider's own error words, never anything a token could be in.
+// A provider's error code, such as invalid_grant, and nothing else it sent: free text from a provider, or a
+// code that is not lowercase words joined by underscores, could repeat a token or code from the request, and
+// Packdeck never shows one. Tokens mix cases and symbols, so none passes this shape.
+export function errorCode(value: unknown): string | undefined {
+  return typeof value === "string" && /^[a-z]+(?:_[a-z0-9]+)*$/.test(value) && value.length <= 48 ? value : undefined;
+}
+
 function failure(action: string, response: { status: number; body: Record<string, unknown> }): PackdeckError {
-  const pick = (value: unknown) => (typeof value === "string" ? value.slice(0, 200) : undefined);
   const nested = response.body.error && typeof response.body.error === "object" ? response.body.error as Record<string, unknown> : undefined;
-  const detail = [pick(response.body.error) ?? pick(nested?.code), pick(response.body.error_description) ?? pick(nested?.message)].filter(Boolean).join(": ");
-  return new PackdeckError(`${action} failed (HTTP ${response.status})${detail ? `: ${detail}` : ""}`);
+  const code = errorCode(response.body.error) ?? errorCode(nested?.code) ?? errorCode(nested?.type);
+  return new PackdeckError(`${action} failed (HTTP ${response.status})${code ? `: ${code}` : ""}`);
 }
 
 function codexTokens(body: Record<string, unknown>, now: number, previous?: Account): Account {
@@ -207,7 +212,7 @@ export function parsePastedAddress(input: string): { code: string; state: string
     throw new PackdeckError("paste the whole address the browser shows after signing in");
   }
   const error = url.searchParams.get("error");
-  if (error) throw new PackdeckError(`ChatGPT refused the sign-in: ${(url.searchParams.get("error_description") ?? error).slice(0, 200)}`);
+  if (error) throw new PackdeckError(`ChatGPT refused the sign-in${errorCode(error) ? `: ${error}` : ""}`);
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");
   if (!code || !state) throw new PackdeckError("the pasted address has no sign-in code and state; paste the whole address");
@@ -242,12 +247,13 @@ function listen(port: number, state: string): Promise<{ server: Server; code: Pr
     if (error) {
       claimed = true;
       send(400, "ChatGPT refused the sign-in. You can close this page.");
-      return rejectCode(new PackdeckError(`ChatGPT refused the sign-in: ${(url.searchParams.get("error_description") ?? error).slice(0, 200)}`));
+      return rejectCode(new PackdeckError(`ChatGPT refused the sign-in${errorCode(error) ? `: ${error}` : ""}`));
     }
     const value = url.searchParams.get("code");
     if (!value) return send(400, "The sign-in code is missing.");
     claimed = true;
-    send(200, "Packdeck is signed in to ChatGPT. You can close this page.");
+    // The code is still to be exchanged and saved, either of which can fail, so the page claims only receipt.
+    send(200, "Packdeck received the sign-in. Return to Packdeck, which says when the account is connected. You can close this page.");
     resolveCode(value);
   });
   return new Promise((resolve, reject) => {
@@ -373,6 +379,8 @@ export async function connectGrok(store: AccountStore, options: SignInOptions): 
     // answer unless the answer names a new interval. A poll that would fall after the code expires is not made.
     while (now() + waitMs <= deadline) {
       await sleep(waitMs, signal);
+      // A timer can fire late, as when the computer sleeps; a poll after the code expired is never made.
+      if (now() > deadline) break;
       const polled = await postForm(new URL("/oauth2/token", endpoints.xaiAuth).toString(), {
         grant_type: "urn:ietf:params:oauth:grant-type:device_code",
         client_id: XAI_CLIENT_ID,
@@ -388,7 +396,8 @@ export async function connectGrok(store: AccountStore, options: SignInOptions): 
       if (error === "authorization_pending") continue;
       if (error === "slow_down") {
         const next = polled.body.interval;
-        waitMs = typeof next === "number" && next > 0 ? Math.max(1000, next * 1000) : waitMs + SLOW_DOWN_STEP_MS;
+        // At least five seconds more each time, and longer when the answer names a longer interval.
+        waitMs = Math.max(waitMs + SLOW_DOWN_STEP_MS, typeof next === "number" && next > 0 ? next * 1000 : 0);
         continue;
       }
       if (error === "access_denied" || error === "authorization_denied") throw new PackdeckError("the xAI sign-in was declined");
