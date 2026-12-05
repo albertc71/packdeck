@@ -505,7 +505,8 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       { path: "release-notes/reference/inline-backticks.md", text: "```inline``` is code, not a fence.\n```properties\ndb.password   inline-hunter2\n```\n" },
       // YAML may write a list under a key at the key's own indent.
       { path: "release-notes/reference/aligned.yaml", text: "token:\n- aligned-hunter2\n" },
-    ],
+      // A comment line between a key and its list does not end the key's value.
+      { path: "release-notes/reference/commented.yaml", text: "token:\n# rotated weekly\n- commented-hunter2\n" },    ],
   });
   // A link to a local file outside the skill is a blocker, yet Validate keeps the checked preview, so a review reads
   // both the file, whose link destination is cleaned, and the finding about it, which names the target as a local path.
@@ -608,7 +609,10 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     const quotedRootBuild = (await request("packdeck.draft.request", { id: quotedRootDraft.id })).prompt.text as string;
     const unclosedDriveBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes like [notes](<\\Drive Plans.md) for later.", agents: ["claude"], kind: "skill" }));
     const alignedBuild = await refuse(request("packdeck.draft.build", { text: "Use these settings:\n```yaml\npassword:\n- pasted-hunter2\n```", agents: ["claude"], kind: "skill" }));
-    const plainLinkDraft = await request("packdeck.draft.build", { text: "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md", agents: ["claude"], kind: "skill" });
+    const commentedBuild = await refuse(request("packdeck.draft.build", { text: "Use these settings:\n```yaml\npassword:\n# rotated weekly\n- pasted-hunter2\n```", agents: ["claude"], kind: "skill" }));
+    // A title that does not close leaves the link unfinished, so its local destination has no known end.
+    const unfinishedBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](/Unfinished.md \"Secret plans for later.", agents: ["claude"], kind: "skill" }));
+    const plainLinkDraft = await request("packdeck.draft.build", { text: "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(2026(draft)).md \"Notes\") and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md", agents: ["claude"], kind: "skill" });
     const plainLinkBuild = (await request("packdeck.draft.request", { id: plainLinkDraft.id })).prompt.text as string;
     const rootsDraft = await request("packdeck.draft.build", { text: "Keep roots", agents: ["claude"], kind: "skill" });
     await request("packdeck.draft.validate", { id: rootsDraft.id, reply: roots });
@@ -664,6 +668,8 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       quotedRootBuild,
       unclosedDriveBuild,
       alignedBuild,
+      commentedBuild,
+      unfinishedBuild,
       plainLinkBuild,
       rootsFile,
       rootsFindings,
@@ -702,9 +708,9 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.deepEqual(entries(draftFolder), before, "after the marked reply");
   assert.match(result.build, /installs skills into these agents: Claude Code, Codex\./);
   assert.deepEqual(result.review.map((file: { path: string }) => file.path), ["release-notes/SKILL.md", "release-notes/reference/paths.md"]);
-  assert.deepEqual(result.reviewOmitted.sort(), ["release-notes/reference/after-quote.md", "release-notes/reference/aligned.yaml", "release-notes/reference/block.yaml", "release-notes/reference/colon.md", "release-notes/reference/comma.md", "release-notes/reference/continued.md", "release-notes/reference/db.properties", "release-notes/reference/dotted.md", "release-notes/reference/excerpt.md", "release-notes/reference/fenced.md", "release-notes/reference/first-colon.md", "release-notes/reference/indented-code.md", "release-notes/reference/inline-backticks.md", "release-notes/reference/item.md", "release-notes/reference/link.md", "release-notes/reference/listed-quote.md", "release-notes/reference/nested.json", "release-notes/reference/overindented-close.md", "release-notes/reference/padded.md", "release-notes/reference/publish.md", "release-notes/reference/qualified.json", "release-notes/reference/quoted-list.md", "release-notes/reference/quoted.md", "release-notes/reference/semicolons.md", "release-notes/reference/settings.yaml", "release-notes/reference/tabbed.md"]);
+  assert.deepEqual(result.reviewOmitted.sort(), ["release-notes/reference/after-quote.md", "release-notes/reference/aligned.yaml", "release-notes/reference/block.yaml", "release-notes/reference/colon.md", "release-notes/reference/comma.md", "release-notes/reference/commented.yaml", "release-notes/reference/continued.md", "release-notes/reference/db.properties", "release-notes/reference/dotted.md", "release-notes/reference/excerpt.md", "release-notes/reference/fenced.md", "release-notes/reference/first-colon.md", "release-notes/reference/indented-code.md", "release-notes/reference/inline-backticks.md", "release-notes/reference/item.md", "release-notes/reference/link.md", "release-notes/reference/listed-quote.md", "release-notes/reference/nested.json", "release-notes/reference/overindented-close.md", "release-notes/reference/padded.md", "release-notes/reference/publish.md", "release-notes/reference/qualified.json", "release-notes/reference/quoted-list.md", "release-notes/reference/quoted.md", "release-notes/reference/semicolons.md", "release-notes/reference/settings.yaml", "release-notes/reference/tabbed.md"]);
   assert.match(result.reviewText, /Drafts are kept in <local path>\.\\nNotes: <local path>\. Then <local path>\.\\nShort: <local path>\./);
-  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan|session\.token|hunter-two-9|nested-hunter2|spaced-hunter2|qualified-hunter2|excerpt-hunter2|fenced-hunter2|quoted-hunter2|item-hunter2|after-quote-hunter2|padded-hunter2|team:alpha|continued-hunter2|quoted-list-hunter2|listed-quote-hunter2|tabbed-hunter2|indented-code-hunter2|overindented-hunter2|inline-hunter2|aligned-hunter2|\.plans|Secret|Plans for later|Archive|budget/);
+  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan|session\.token|hunter-two-9|nested-hunter2|spaced-hunter2|qualified-hunter2|excerpt-hunter2|fenced-hunter2|quoted-hunter2|item-hunter2|after-quote-hunter2|padded-hunter2|team:alpha|continued-hunter2|quoted-list-hunter2|listed-quote-hunter2|tabbed-hunter2|indented-code-hunter2|overindented-hunter2|inline-hunter2|aligned-hunter2|commented-hunter2|\.plans|Secret|Plans for later|Archive|budget/);
   assert.deepEqual(result.fixShared, ["skills/release-notes/SKILL.md"]);
   assert.match(result.fixText, /"rule": "hidden-character"/);
   assert.doesNotMatch(result.fixText, /Tag the release|plugin\.json|private-notes|Private/);
@@ -745,16 +751,17 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.doesNotMatch(result.quotedRootBuild, /Quoted Root|Quoted Drive/);
   assert.equal(result.unclosedDriveBuild.includes(`the request ${ambiguous}`), true, result.unclosedDriveBuild);
   assert.match(result.alignedBuild, /the request looks like it holds a credential/);
-  assert.match(result.plainLinkBuild, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>/);
-  assert.doesNotMatch(result.plainLinkBuild, /PlainRoot|PlainDrive|PlainRef/);
-  // The shared file and the finding about it are cleaned each on its own.
+  assert.match(result.commentedBuild, /the request looks like it holds a credential/);
+  assert.match(result.unfinishedBuild, /names a local path without quotes whose end cannot be told apart/);
+  assert.match(result.plainLinkBuild, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\), \[nested\]\(<local path> "Notes"\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>/);
+  assert.doesNotMatch(result.plainLinkBuild, /PlainRoot|PlainDrive|PlainRef|PlainNested|2026|draft\)/);
   assert.equal(result.rootsFile, "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](<local path>) and [site](https://example.com/public), then run /review.\n");
   assert.match(result.rootsFindings, /Line \d+ refers to <local path>, which is outside the skill and is not saved with it\./);
   assert.doesNotMatch(result.rootsFindings, /PlainRoot/);
   assert.match(result.angledBuild, /Keep notes like \[notes\]\(<<local path>>\), \[budget\]\(<<local path>>\) and \[plan\]\( <<local path>>\),\n> \[quoted\]\(\n> <<local path>>\), \[escaped\]\(<<local path>>\) and \[root\]\(<<local path>>\),\n> \[drive\]\(<<local path>>\) and \[site\]\(<https:\/\/example\.com\/Public Page>\), in <b>bold<\/b>\./);
   assert.doesNotMatch(result.angledBuild, /acme|angle ledger|Angle Budget|Padded Budget|Quoted Budget|Escaped Budget|Escaped Root|Drive Root/);
   assert.equal(result.firstColonBuild.includes(`the request ${ambiguous}`), true, result.firstColonBuild);
-  for (const text of [result.commaBuild, result.dottedBuild, result.pastedBuild, result.fencedBuild, result.nestedBuild, result.punctuatedBuild, result.afterQuoteBuild, result.colonBuild, result.paddedBuild, result.firstColonBuild, result.continuedBuild, result.quotedListBuild, result.listedQuoteBuild, result.tabbedBuild, result.unclosedBuild, result.unclosedShortBuild, result.indentedCodeBuild, result.overindentedBuild, result.unclosedDriveBuild, result.inlineBackticksBuild, result.alignedBuild]) assert.doesNotMatch(text, /morgan|Secret|Plans|plans|hunter2|team:alpha/);
+  for (const text of [result.commaBuild, result.dottedBuild, result.pastedBuild, result.fencedBuild, result.nestedBuild, result.punctuatedBuild, result.afterQuoteBuild, result.colonBuild, result.paddedBuild, result.firstColonBuild, result.continuedBuild, result.quotedListBuild, result.listedQuoteBuild, result.tabbedBuild, result.unclosedBuild, result.unclosedShortBuild, result.indentedCodeBuild, result.overindentedBuild, result.unclosedDriveBuild, result.inlineBackticksBuild, result.alignedBuild, result.commentedBuild, result.unfinishedBuild]) assert.doesNotMatch(text, /morgan|Secret|Plans|plans|hunter2|team:alpha/);
   assert.equal(result.echoShown, "\uFEFFDrafts: <local path>.\nDrafts: <local path>.\n");
   const echoRecord = JSON.parse(fs.readFileSync(path.join(env.PACKDECK_HOME!, "drafts", result.echoId, "draft.json"), "utf8"));
   assert.deepEqual(fs.readFileSync(path.join(env.PACKDECK_HOME!, "drafts", result.echoId, echoRecord.preview.filesFolder, "echo-notes", "reference", "drafts.md")), Buffer.from(echoReference, "utf8"));
