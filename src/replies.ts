@@ -9,6 +9,8 @@ export interface FilesReply {
   name: string;
   description: string;
   files: { path: string; text: string }[];
+  // A fix reply answers a fix request: it holds skill files only, and the build's other parts stay as checked.
+  fix?: true;
 }
 
 export interface AiFinding {
@@ -112,7 +114,8 @@ export function safeRelativePath(value: string): boolean {
 }
 
 export function parseFilesReply(value: unknown): FilesReply {
-  const record = object(value, "reply", ["name", "description", "files"], ["name", "description", "files"]);
+  const record = object(value, "reply", ["fix", "name", "description", "files"], ["name", "description", "files"]);
+  if ("fix" in record && record.fix !== true) fail("fix must be true when given");
   const name = text(record.name, "name", 1, 64);
   const description = text(record.description, "description", 1, 1024);
   if (!Array.isArray(record.files) || record.files.length === 0) fail("files must be a non-empty list");
@@ -132,6 +135,18 @@ export function parseFilesReply(value: unknown): FilesReply {
     if (total > FILES_REPLY_LIMITS.totalBytes) fail(`files are over ${FILES_REPLY_LIMITS.totalBytes} bytes in total`);
     return { path: file.path, text: file.text };
   });
+  checkReplyPaths(files);
+  return { name, description, files, ...(record.fix === true ? { fix: true as const } : {}) };
+}
+
+// The rules a set of paths must keep together, for a reply alone and for a fix reply with the parts it keeps.
+export function checkReplyPaths(files: { path: string }[]): void {
+  const seen = new Set<string>();
+  for (const file of files) {
+    const folded = file.path.toLowerCase();
+    if (seen.has(folded)) fail(`${file.path} repeats a path`);
+    seen.add(folded);
+  }
   // A path that is also another path's folder cannot be written; compared case-folded, as Windows and macOS do.
   const folders = new Set(files.flatMap((file) => {
     const parts = file.path.toLowerCase().split("/");
@@ -151,7 +166,6 @@ export function parseFilesReply(value: unknown): FilesReply {
       spelled.set(folder.toLowerCase(), folder);
     }
   }
-  return { name, description, files };
 }
 
 function parseFindings(value: unknown, review: AiFinding["review"], prompt: string, promptVersion: number): AiFinding[] {

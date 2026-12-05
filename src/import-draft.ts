@@ -405,19 +405,21 @@ export function reviewFilesOfImport(home: string, id: string) {
   return { draft, skills: chosen, ...shareFiles(files, wanted) };
 }
 
-// A license at the source's top belongs to the repository, and a plugin folder such as .claude-plugin to the plugin,
-// even beside a skill kept there.
-const SOURCE_LICENSE = /^(?:licen[cs]e|copying|notice)(?:[.-][^/]*)?$/i;
+// Files at the top of a source that belong to the plugin or the repository rather than to a skill kept there, by
+// convention, whether or not the checks found a manifest: licenses, plugin manifests, tool server settings, and
+// commands, subagents and hooks. A plugin folder such as .claude-plugin belongs to its plugin wherever it sits.
+const SOURCE_PART = /^(?:(?:licen[cs]e|copying|notice)(?:[.-][^/]*)?|plugin\.json|\.mcp\.json|\.lsp\.json)$|^(?:commands|agents|hooks)\//i;
 const PLUGIN_FOLDER = /(?:^|\/)\.(?:claude|codex|cursor)-plugin(?:\/|$)/i;
 
 // True when the file sits in a chosen skill's folder and is not a plugin part; a file of a nested skill belongs to
-// that nested skill only. parts are the files the checks read as plugin parts (partFilesOf), wherever they sit.
+// that nested skill only. parts are the files the checks read as plugin parts (partFilesOf), wherever they sit; the
+// conventional parts at the top stay out too, since a source without a manifest the checks can read still has them.
 export function skillFileOf(choices: ImportDraft["choices"], relative: string, chosen: string[], parts: Set<string>): boolean {
   if (parts.has(relative) || PLUGIN_FOLDER.test(relative)) return false;
   const inside = (folder: string) => folder === "" || relative === folder || relative.startsWith(folder + "/");
   const owner = choices.filter((choice) => inside(choice.folder)).sort((left, right) => right.folder.length - left.folder.length)[0];
   if (owner === undefined || !chosen.includes(owner.code)) return false;
-  return owner.folder !== "" || !SOURCE_LICENSE.test(relative);
+  return owner.folder !== "" || !SOURCE_PART.test(relative);
 }
 
 export function confirmImport(home: string, id: string) {

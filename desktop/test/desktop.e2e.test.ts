@@ -473,7 +473,17 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       { path: "skills/release-notes/SKILL.md", text: "---\nname: release-notes\ndescription: Writes release notes.\n---\n\nRead the log\u200b.\n" },
     ],
   });
-  const result = await page.evaluate(async ([reply, plugin]) => {
+  // A local path whose end runs into more words is never sent: build text is refused, a review leaves its file out
+  // and a fix request that would need the file is refused.
+  const plans = JSON.stringify({
+    name: "plans",
+    description: "Keeps plans.",
+    files: [
+      { path: "plans/SKILL.md", text: "---\nname: plans\ndescription: Keeps plans.\n---\n\nKeep plans short.\n" },
+      { path: "plans/reference/where.md", text: "Plans live in /home/morgan/Secret Plans for later.\n" },
+    ],
+  });
+  const result = await page.evaluate(async ([reply, plugin, plans]) => {
     const request = (window as any).packdeckRequest;
     const draft = await request("packdeck.draft.build", { text: "Write release notes", agents: ["claude", "codex"], kind: "skill" });
     const build = await request("packdeck.draft.request", { id: draft.id });
@@ -485,8 +495,19 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     const tools = await request("packdeck.draft.build", { text: "Release tools", agents: ["claude"], kind: "plugin" });
     await request("packdeck.draft.validate", { id: tools.id, reply: plugin });
     const fix = await request("packdeck.draft.request", { id: tools.id, fix: true });
-    return { build: build.prompt.text, review: review.shared, reviewOmitted: review.omitted.map((item: { path: string }) => item.path), reviewText: review.prompt.text, fixShared: fix.shared.map((file: { path: string }) => file.path), fixText: fix.prompt.text, checked: [checked.blocked, checked.aiFindings.map((finding: { rule: string }) => finding.rule)], packs: snapshot.packs.map((pack: { id: string; builtWithAi?: { agents: string[] } }) => [pack.id, pack.builtWithAi?.agents]), profiles: snapshot.profiles };
-  }, [reply, plugin]);
+    const refuse = (promise: Promise<unknown>) => promise.then(() => "accepted", (error: { message?: string }) => String(error?.message ?? error));
+    const ambiguousBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes in /home/morgan/Secret Plans for later", agents: ["claude"], kind: "skill" }));
+    const kept = await request("packdeck.draft.build", { text: "Keep plans", agents: ["claude"], kind: "skill" });
+    await request("packdeck.draft.validate", { id: kept.id, reply: plans });
+    const plansReview = await request("packdeck.draft.request", { id: kept.id, review: "security" });
+    const plansFix = await refuse(request("packdeck.draft.request", { id: kept.id, fix: true }));
+    return {
+      ambiguousBuild,
+      plansShared: plansReview.shared.map((file: { path: string }) => file.path),
+      plansOmitted: plansReview.omitted,
+      plansText: plansReview.prompt.text,
+      plansFix, build: build.prompt.text, review: review.shared, reviewOmitted: review.omitted.map((item: { path: string }) => item.path), reviewText: review.prompt.text, fixShared: fix.shared.map((file: { path: string }) => file.path), fixText: fix.prompt.text, checked: [checked.blocked, checked.aiFindings.map((finding: { rule: string }) => finding.rule)], packs: snapshot.packs.map((pack: { id: string; builtWithAi?: { agents: string[] } }) => [pack.id, pack.builtWithAi?.agents]), profiles: snapshot.profiles };
+  }, [reply, plugin, plans]);
   assert.match(result.build, /installs skills into these agents: Claude Code, Codex\./);
   assert.deepEqual(result.review.map((file: { path: string }) => file.path), ["release-notes/SKILL.md", "release-notes/reference/paths.md"]);
   assert.deepEqual(result.reviewOmitted, ["release-notes/reference/publish.md"]);
@@ -495,6 +516,12 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.deepEqual(result.fixShared, ["skills/release-notes/SKILL.md"]);
   assert.match(result.fixText, /"rule": "hidden-character"/);
   assert.doesNotMatch(result.fixText, /Tag the release|plugin\.json/);
+  const ambiguous = "names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it";
+  assert.equal(result.ambiguousBuild.includes(`the request ${ambiguous}`), true, result.ambiguousBuild);
+  assert.deepEqual(result.plansShared, ["plans/SKILL.md"]);
+  assert.deepEqual(result.plansOmitted, [{ path: "plans/reference/where.md", reason: `it ${ambiguous}` }]);
+  assert.equal(result.plansFix.includes(`a fix request must carry every skill file; plans/reference/where.md cannot be shared (it ${ambiguous})`), true, result.plansFix);
+  for (const text of [result.ambiguousBuild, result.plansText, result.plansFix]) assert.doesNotMatch(text, /morgan|Secret|Plans live/);
   assert.deepEqual(result.checked, [false, ["no-tests"]]);
   assert.deepEqual(result.packs, [["built:release-notes", ["claude", "codex"]]]);
   assert.deepEqual(result.profiles, []);

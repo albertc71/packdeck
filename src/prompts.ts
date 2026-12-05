@@ -20,6 +20,9 @@ const JSON_ONLY = "Reply with one JSON object and nothing else: no prose, no Mar
 const FILES_REPLY = `{"name": "<skill or plugin name>", "description": "<1 to 1024 characters>", "files": [{"path": "<relative path>", "text": "<UTF-8 file text>"}]}
 At most 40 files, 128 KB each and 512 KB in total. Paths are relative, use forward slashes, and never contain "..", a drive letter or a leading slash.`;
 
+const FIX_REPLY = `{"fix": true, "name": "<the same name>", "description": "<1 to 1024 characters>", "files": [{"path": "<relative path>", "text": "<UTF-8 file text>"}]}
+Keep "fix": true: it tells Packdeck that the reply holds skill files only. At most 40 files, 128 KB each and 512 KB in total, counting the parts that are kept. Paths are relative, use forward slashes, and never contain "..", a drive letter or a leading slash.`;
+
 const AUTHORING_RULES = `Packdeck's built-in checks refuse to save files that break any of these rules:
 - Each skill lives in its own folder with a SKILL.md whose front matter has "name" and "description" as text.
 - The name is 1 to 64 characters of lowercase letters, digits and single hyphens, and matches its folder name.
@@ -86,11 +89,11 @@ ${FILES_REPLY}`,
   },
   {
     id: "fix-findings",
-    version: 3,
+    version: 4,
     title: "Fix findings",
     purpose: "Send Packdeck's findings back with the skill files and ask for corrected skill files.",
     inputs: ["name", "findings", "files"],
-    reply: FILES_REPLY,
+    reply: FIX_REPLY,
     text: `Packdeck's built-in checks found problems in these skill files of {{name}}. Return a corrected, complete set of these files that clears every blocker and as many warnings as the skill's purpose allows. Keep the name {{name}}.
 
 Findings:
@@ -106,10 +109,10 @@ ${UNTRUSTED}
 
 ${AUTHORING_RULES}
 
-Return every file shown here, changed or not; a file you leave out is dropped. A plugin's other parts, such as its manifest, hooks, commands, subagents and tool server settings, are not shown: they stay as they are on the person's computer, so do not write them.
+Return every file shown here, changed or not; a file you leave out is dropped. You may add a file inside a skill's folder. A plugin's other parts, such as its manifest, hooks, commands, subagents and tool server settings, are not shown: they stay as they are on the person's computer, and a reply that writes one of them is refused.
 
 ${JSON_ONLY}
-${FILES_REPLY}`,
+${FIX_REPLY}`,
   },
   {
     id: "security-review",
