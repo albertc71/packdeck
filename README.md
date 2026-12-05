@@ -120,7 +120,7 @@ A mix reply is limited to 64 KB, as a pasted one is, and Packdeck stops reading 
 
 Packdeck refreshes a sign-in shortly before it expires, one process at a time per account, and writes the new tokens back whole. A refresh the provider refuses leaves the account as it was and asks you to connect again.
 
-Accounts are kept in a folder only your user can read, outside the Packdeck library: `%LOCALAPPDATA%\Packdeck\accounts` on Windows, `~/Library/Application Support/Packdeck/accounts` on macOS, and `$XDG_STATE_HOME/packdeck/accounts` (`~/.local/state/packdeck/accounts` when it is unset) on Linux. `PACKDECK_ACCOUNTS_HOME` chooses another folder; a folder inside the library, or one that holds it, is refused, also when reached through a link, and so is an accounts folder that is itself a link. Packdeck makes a new accounts folder private when it creates it, and refuses to read or save accounts in a folder or file another user may open; it does not change the access of a folder it finds open.
+Accounts are kept in a folder only your user can read, outside the Packdeck library: `%LOCALAPPDATA%\Packdeck\accounts` on Windows, `~/Library/Application Support/Packdeck/accounts` on macOS, and `$XDG_STATE_HOME/packdeck/accounts` (`~/.local/state/packdeck/accounts` when it is unset) on Linux. `PACKDECK_ACCOUNTS_HOME` chooses another folder; a folder inside the library, or one that holds it, is refused, also when reached through a link, and so is an accounts folder that is itself a link. Packdeck makes a new accounts folder private when it creates it, and refuses to read or save accounts in a folder or file another user may open, or, on Windows, in a folder another account owns; it does not change the access of a folder it finds.
 
 ## Homes
 
