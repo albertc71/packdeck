@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { commandLine, hookWords, launchOf, LIMITS, programKind, setsStartupEnv } from "./checks.ts";
@@ -11,8 +11,16 @@ import type { PackRecord } from "./types.ts";
 // what it reads. Paths are relative to the plugin root and use forward slashes.
 
 export const ROOT_WORD = "${CLAUDE_PLUGIN_ROOT}";
-// Stands for the plugin root while a hook command is read, so it reads as one plain word.
-const ROOT_MARK = "packdeck-plugin-root";
+// Stands for the plugin root while a launch is read, so it reads as one plain word. It is new each run, so no word a
+// pack writes, however its quotes join, can pass for it: only a plugin root Packdeck put there reads as one.
+const ROOT_MARK = `packdeck-plugin-root-${randomBytes(16).toString("hex")}`;
+// A launch word names a file through the plugin root once, at its start or after an option's equals sign, and the
+// root is followed by a folder separator or nothing, so the path Packdeck checks is the path the agent is given.
+function rootReference(token: string): boolean {
+  const at = token.indexOf(ROOT_MARK);
+  const after = token[at + ROOT_MARK.length];
+  return at === token.lastIndexOf(ROOT_MARK) && /^(?:[^=]*=)?$/.test(token.slice(0, at)) && (after === undefined || after === "/" || after === "\\");
+}
 
 const MANIFESTS = [".claude-plugin/plugin.json", "plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"];
 // Every hook and tool server of one plugin root together brings at most this much from the pack.
@@ -330,8 +338,10 @@ function windowsProgram(file: string): boolean {
 // start it. A relative path depends on the folder the agent starts in, so it is neither. Packdeck writes the path it
 // found, so the agent starts the program that was checked rather than whatever its own PATH finds first.
 export function installedAt(word: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  // macOS and Linux start only a file this account may execute, and a shell's lookup passes over any other on PATH.
   const isFile = (file: string) => {
     try {
+      if (process.platform !== "win32") fs.accessSync(file, fs.constants.X_OK);
       return fs.statSync(file).isFile();
     } catch {
       return false;
@@ -425,11 +435,19 @@ function interpreterLine(bytes: Buffer): { refused: string } | { program: string
 type Judged = { refused: string | null; named: string[]; entryPoints: string[]; program: string | null; interpreter?: string | null; runWith?: string[] | null };
 
 function judgeLaunch(tokens: string[], context: RootContext): Judged {
-  const named = tokens
-    .filter((token) => token.includes(ROOT_MARK))
+  const references = tokens.filter((token) => token.includes(ROOT_MARK));
+  const named = references
     .map((token) => underRoot(token.slice(token.indexOf(ROOT_MARK) + ROOT_MARK.length).replace(/^[\\/]+/, "")))
     .filter((item): item is string => item !== null && item !== ".");
   const refuse = (refused: string): Judged => ({ refused, named, entryPoints: [], program: null });
+  const unresolved = references.find((token) => {
+    if (!rootReference(token)) return true;
+    const relative = underRoot(token.slice(token.indexOf(ROOT_MARK) + ROOT_MARK.length).replace(/^[\\/]+/, ""));
+    if (relative === null || relative === ".") return true;
+    const file = path.join(context.root, relative);
+    return !context.reader.read(file) && !context.reader.folder(file);
+  });
+  if (unresolved !== undefined) return refuse(`it names ${unresolved.replaceAll(ROOT_MARK, ROOT_WORD)}, which is not one file or folder in the pack`);
   const launch = launchOf(tokens.map((token) => token.replaceAll(ROOT_MARK, "plugin-root")));
   if (launch.runner) return refuse(`it starts through the package runner ${launch.runner}, which downloads code each time`);
   const program = locate(tokens[0], context);
@@ -553,9 +571,6 @@ function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoi
 }
 
 const refusedAs = (refused: string): Judged => ({ refused, named: [], entryPoints: [], program: null });
-// Packdeck stands this word in for the plugin folder while it reads a launch, so a launch already holding it would
-// have a literal word read as a file in the pack while the agent is given the word itself.
-const MARKED = `it names ${ROOT_MARK} itself, the word Packdeck reads in place of the plugin folder, so Packdeck cannot tell what it starts`;
 // The fields Packdeck reads and writes for a hook; another, such as Codex's commandWindows or a shell choice, could
 // change what runs, so a hook setting one is refused rather than written without it.
 const HOOK_FIELDS = new Set(["type", "command", "timeout"]);
@@ -615,7 +630,6 @@ function serverPart(context: RootContext, config: string, name: string, server: 
     return finish(context, part, declared, refusedAs("it sets environment variables that change which program it starts or what it loads first, or that are not text"));
   }
   if (server.cwd !== undefined) return finish(context, part, declared, refusedAs("it sets the folder it starts in, which changes which files its words name"));
-  if (launch.some((token) => token.includes(ROOT_MARK))) return finish(context, part, declared, refusedAs(MARKED));
   return finish(context, part, declared, judgeLaunch(launch.map((token) => token.replaceAll(ROOT_WORD, ROOT_MARK)), context));
 }
 
@@ -650,7 +664,6 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         else if (entry.type !== "command" || typeof entry.command !== "string" || !entry.command.trim()) judged = refusedAs(`it is a ${typeof entry.type === "string" ? literal(entry.type) : "untyped"} hook; Packdeck switches on only command hooks`);
         else if (entry.timeout !== undefined && !(typeof entry.timeout === "number" && entry.timeout > 0)) judged = refusedAs("its timeout is not a number of seconds");
         else if (Object.keys(entry).some((field) => !HOOK_FIELDS.has(field))) judged = refusedAs(`it sets ${Object.keys(entry).filter((field) => !HOOK_FIELDS.has(field)).map(literal).join(", ")}, which Packdeck does not write, so the hook would not run as shown`);
-        else if (entry.command.includes(ROOT_MARK)) judged = refusedAs(MARKED);
         else if (!tokens) judged = refusedAs("its command uses shell syntax Packdeck does not follow, such as several commands, variables or redirections");
         else judged = judgeLaunch(tokens, context);
         parts.push(finish(context, base, { event, ...(matcher !== undefined ? { matcher } : {}), entry }, judged));
@@ -1054,6 +1067,9 @@ export function eachEntry(folder: string, visit: (entry: fs.Dirent) => boolean):
   }
 }
 
+// One spelling of a path within a copy, so commands, ./commands and commands/ are one folder.
+const samePath = (relative: string) => path.posix.normalize(relative).replace(/(.)\/+$/, "$1");
+
 // A copy is read the way a pack is: never through a link, only plain files and folders, and no more of it than the
 // limits a pack's own files are read under; anything else is unreadable, so it is named rather than trusted.
 export function folderSource(folder: string): PayloadSource {
@@ -1063,7 +1079,7 @@ export function folderSource(folder: string): PayloadSource {
   const counted = new Set<string>();
   const weighed = new Set<string>();
   const count = (relative: string) => {
-    const key = path.posix.normalize(relative);
+    const key = samePath(relative);
     if (counted.has(key)) return true;
     if (budget.files === 0) return false;
     counted.add(key);
@@ -1080,11 +1096,19 @@ export function folderSource(folder: string): PayloadSource {
     }
     return reachedThroughLink(target, folder) || reachedThroughLink(folder, path.dirname(folder)) ? "unreadable" : stats;
   };
+  // Each path is read or listed once, however often a manifest names it again, and later asks get the same answer.
+  const reads = new Map<string, Buffer | null | "unreadable">();
+  const lists = new Map<string, { name: string; folder: boolean }[] | null | "unreadable">();
+  const once = <T>(known: Map<string, T>, relative: string, work: () => T): T => {
+    const key = samePath(relative);
+    if (!known.has(key)) known.set(key, work());
+    return known.get(key)!;
+  };
   return {
-    read: (relative) => {
+    read: (relative) => once(reads, relative, () => {
       const stats = look(relative);
       if (stats === null || stats === "unreadable") return stats;
-      const key = path.posix.normalize(relative);
+      const key = samePath(relative);
       if (!stats.isFile() || (!weighed.has(key) && stats.size > budget.bytes) || !count(relative)) return "unreadable";
       if (!weighed.has(key)) {
         weighed.add(key);
@@ -1095,8 +1119,8 @@ export function folderSource(folder: string): PayloadSource {
       } catch {
         return "unreadable";
       }
-    },
-    list: (relative) => {
+    }),
+    list: (relative) => once(lists, relative, () => {
       const stats = look(relative);
       if (stats === null || stats === "unreadable") return stats;
       if (!stats.isDirectory()) return "unreadable";
@@ -1110,7 +1134,7 @@ export function folderSource(folder: string): PayloadSource {
       } catch {
         return "unreadable";
       }
-    },
+    }),
   };
 }
 
@@ -1214,10 +1238,18 @@ export function readPayload(source: PayloadSource): Payload {
       if (gated.values.has("hooks")) add(readDeclarations("claude", "hook", gated.values.get("hooks"), true), file, true);
       if (gated.values.has("mcpServers")) add(readDeclarations("claude", "server", gated.values.get("mcpServers"), true), file, true);
   };
-  for (const top of TEXT_FOLDERS) walk(top, readText(top));
+  // A folder is walked once for each kind of file it is read as, however many manifests name it.
+  const walked = new Set<string>();
+  const walkAs = (place: string, top: string) => {
+    const key = `${top}\0${samePath(place)}`;
+    if (walked.has(key)) return;
+    walked.add(key);
+    walk(place, readText(top));
+  };
+  for (const top of TEXT_FOLDERS) walkAs(top, top);
   // A place a manifest names is a folder of such files, or one file read whatever its name.
   for (const { key, place } of textPlaces) {
-    if (Array.isArray(source.list(place))) walk(place, readText(key));
+    if (Array.isArray(source.list(place))) walkAs(place, key);
     else if (source.read(place) !== null) readText("file")(place);
   }
   walk("parts", (file) => {
