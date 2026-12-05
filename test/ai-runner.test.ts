@@ -275,9 +275,11 @@ test("with no Packdeck sign-in the routes are off and Send refuses before any ca
     PACKDECK_REGISTER_CLI: "0", OPENAI_API_KEY: "sk-test-openai", XAI_API_KEY: "xai-test-key", CODEX_API_KEY: "sk-test-codex",
   };
   delete (env as Record<string, string | undefined>).PACKDECK_ACCOUNTS_HOME;
+  // Without a search path the installed Antigravity program is not found, so its route is off here too.
+  for (const key of Object.keys(env)) if (key.toUpperCase() === "PATH") delete (env as Record<string, string | undefined>)[key];
   const run = (...args: string[]) => spawnSync(process.execPath, ["--experimental-strip-types", cli, ...args, "--json"], { encoding: "utf8", env });
   const routes = JSON.parse(run("routes").stdout) as { agent: string; state: string }[];
-  assert.deepEqual(routes.map((route) => [route.agent, route.state]), [["codex", "off"], ["grok", "off"], ["claude", "not set up"], ["antigravity", "not set up"]]);
+  assert.deepEqual(routes.map((route) => [route.agent, route.state]), [["codex", "off"], ["grok", "off"], ["claude", "not set up"], ["antigravity", "off"]]);
   const refused = run("send", "00000000-0000-4000-8000-000000000000", "--agent", "codex", "--request", "0".repeat(64), "--text", "x");
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /the codex route is off: no Packdeck sign-in/);
@@ -801,7 +803,7 @@ test("the panel request table lists routes and accounts and disconnects an accou
     ["codex", "ready", "gpt-6.1-terra", "person@example.com"],
     ["grok", "off", "grok-4.7", null],
     ["claude", "not set up", null, null],
-    ["antigravity", "not set up", null, null],
+    ["antigravity", "off", null, null],
   ]);
   assert.deepEqual(requests["packdeck.account.list"]().map((account) => account.id), ["codex"]);
   assert.deepEqual(await requests["packdeck.account.disconnect"]({ id: "codex" }), { disconnected: "codex" });
