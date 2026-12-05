@@ -67,7 +67,7 @@ export function Library() {
           <div className="rows flex-1 p-1.5"><Note>No packs or skills match this filter.</Note></div>
         )}
       </ListPane>
-      <div key={`library\n${selected?.pack.id ?? ""}`} className="detail flex min-w-0 flex-1 flex-col gap-4 overflow-auto px-5 pt-4 pb-5">
+      <div key={`library\n${selected?.pack.id ?? ""}`} className="detail flex min-w-0 flex-1 flex-col gap-4 overflow-auto px-5 pt-4 pb-5 *:shrink-0">
         {selected ? <PackDetail pack={selected.pack} skills={selected.skills} /> : null}
       </div>
     </>

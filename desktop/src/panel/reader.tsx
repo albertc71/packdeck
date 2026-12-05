@@ -97,7 +97,7 @@ export function Reader() {
   }
   return (
     <>
-      <div key={view} className="meta flex w-[250px] shrink-0 flex-col gap-3.5 overflow-auto border-r bg-surface p-3.5 max-[900px]:w-[210px]">
+      <div key={view} className="meta flex w-[250px] shrink-0 flex-col gap-3.5 overflow-auto *:shrink-0 border-r bg-surface p-3.5 max-[900px]:w-[210px]">
         <div>
           <h2 className="text-base font-semibold [overflow-wrap:anywhere]">{r.skill}</h2>
           <div className="sub text-xs text-muted-foreground [overflow-wrap:anywhere]">{`${r.pack} · ${p?.author || "Skill"}`}</div>
