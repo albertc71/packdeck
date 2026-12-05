@@ -1513,19 +1513,28 @@ function marketplaceAsWritten(text: string, marketplace: string): boolean {
   return tableIsEmpty(rest, CODEX_MARKETPLACE);
 }
 
-// Codex's settings are opened only once their place is confirmed and only as a plain file, so a moved or linked file
-// is refused before it is read.
+// Codex's settings are opened only once their place is confirmed and only as a plain file, and the text is read from
+// the file actually opened, which must be the plain file the place held when it was looked at; a file moved in or
+// linked there in between is refused, not read. The open neither follows a link nor waits on a pipe where the system
+// offers those flags.
 function readCodexSettings(place: string, roots: string[]): string {
   if (placeIf(place, roots) !== place) throw new PackdeckError(`${path.basename(place)} is no longer at ${path.dirname(place)}; nothing was read there`);
-  let stat: fs.Stats;
+  let named: fs.BigIntStats;
   try {
-    stat = fs.lstatSync(place);
+    named = fs.lstatSync(place, { bigint: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
     throw error;
   }
-  if (!stat.isFile()) throw new PackdeckError(`${place} is not a plain file; nothing was read there`);
-  return fs.readFileSync(place, "utf8");
+  if (!named.isFile()) throw new PackdeckError(`${place} is not a plain file; nothing was read there`);
+  const descriptor = fs.openSync(place, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fs.fstatSync(descriptor, { bigint: true });
+    if (!opened.isFile() || opened.dev !== named.dev || opened.ino !== named.ino) throw new PackdeckError(`${place} was replaced as Packdeck opened it; nothing was read there`);
+    return fs.readFileSync(descriptor, "utf8");
+  } finally {
+    fs.closeSync(descriptor);
+  }
 }
 
 // place is where this switch wrote Codex's settings: Codex runs there, and its copies there are checked and recorded,
@@ -1550,27 +1559,35 @@ function registerCodex(
     const id = `${slug}@packdeck`;
     // Codex enables a plugin on install. Off profiles use the settings switch without reinstalling.
     if (desired.get(id) !== true) continue;
-    // The settings are read first, then the cache is checked, after the settings writes and that read, so a copy put
-    // there meanwhile is not installed over; the settings file's place is checked last of all, so the text read is the
-    // one at the place Codex runs from, not one reached through a route replaced meanwhile, even by a file holding the
-    // same bytes. The settings were already written by now, so settings Packdeck cannot read stop only this install,
-    // never the switch.
-    let asWritten: boolean;
-    try {
-      asWritten = marketplaceAsWritten(readCodexSettings(place, roots), marketplace);
-    } catch {
-      asWritten = false;
-    }
+    // The settings are read first, then the cache is checked, so a copy put there meanwhile is not installed over;
+    // then the settings are read again and must still name Packdeck's marketplace as written, so the marketplace add
+    // uses is not one changed while the copy was checked, while other settings may change; and the settings file's place
+    // is checked last of all, so the text read is the one at the place Codex runs from. A change after that last check,
+    // before Codex reads its settings, is outside what Packdeck can see. The settings were already written by now, so
+    // settings Packdeck cannot read stop only this install, never the switch.
+    const named = () => {
+      try {
+        return marketplaceAsWritten(readCodexSettings(place, roots), marketplace);
+      } catch {
+        return false;
+      }
+    };
+    const asWritten = named();
     if (foreignCodexCopy(book, verified, id)) {
       notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
       continue;
     }
+    const unchanged = named();
     if (placeIf(place, roots) !== place) {
       notices.push(`Codex: did not install ${id}, since Codex's settings file is no longer at ${place} as Packdeck wrote it`);
       continue;
     }
     if (!asWritten) {
       notices.push(`Codex: did not install ${id}, since Packdeck's marketplace settings in ${place} could not be read or changed after Packdeck wrote them; switch to the profile again to write them anew`);
+      continue;
+    }
+    if (!unchanged) {
+      notices.push(`Codex: did not install ${id}, since Packdeck's marketplace settings in ${place} changed while Packdeck was checking its copy; switch to the profile again`);
       continue;
     }
     const args = ["plugin", "add", id];
@@ -1651,12 +1668,14 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
         saveState(home, state);
       };
       retireCodexInstall(home, state, book, id);
-      // Checked again after the record is saved, just before Codex is sent the removal: the settings as read, then the
-      // copy, after that read, and last the settings file at its place, so the text compared is the one at the place
-      // Codex runs from. A change meanwhile sends nothing and keeps the install for a later restore.
+      // Checked again after the record is saved, just before Codex is sent the removal: the copy, then the settings,
+      // whose text must be the text that decided, so an edit made while the copy was checked is not removed with the
+      // plugin, and last the settings file at its place, so the text compared is the one at the place Codex runs from. A
+      // change meanwhile sends nothing and keeps the install for a later restore; a change after these checks, before
+      // Codex acts, is outside what Packdeck can see.
       try {
-        if (readCodexSettings(book.path, options.allowRoots) !== current) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
         if (codexVersions(codex, slug) !== original) throw new PackdeckError(`Codex's copy of ${id} changed while Packdeck was checking it; it was not removed`);
+        if (readCodexSettings(book.path, options.allowRoots) !== current) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
         samePlace(book.path, book.path, options);
       } catch (error) {
         giveBack();
