@@ -69,7 +69,7 @@ export function apply(
     for (const profile of profiles) {
       const slug = pluginSlug(profile.name);
       const id = `${slug}@packdeck`;
-      if (hasCodexVersion(options.homes.codex, slug) && !ownsCodexCopy(state.files[bookKey(state, codex)], options.homes.codex, id)) {
+      if (hasCodexVersion(options.homes.codex, slug) && !ownsCodexCopy(state.files[bookKey(codex)], options.homes.codex, id)) {
         throw new PackdeckError(
           `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck switches nothing with agent commands on while it stays; ${codexChoices(options.homes.codex, id)}`,
         );
@@ -110,6 +110,7 @@ export function apply(
         ? releasePlugins(home, writeOptions, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange)
         : [];
       writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange);
+      rememberHomes(state, options.homes);
       saveState(home, state);
       return released;
     });
@@ -145,7 +146,10 @@ export function apply(
         ]
       : [];
   // The commands above record each Antigravity copy Packdeck installed, the only kind a later switch or restore installs over.
-  if (options.runner && options.registerWithCli) saveState(home, state);
+  if (options.runner && options.registerWithCli) {
+    rememberHomes(state, options.homes);
+    saveState(home, state);
+  }
   return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices, ...foreignNotices, ...stillActive(home, options.homes, approvals, inventory, profiles)], commands };
 }
 
@@ -212,9 +216,9 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
   settingsTransaction(home, options, (writeOptions) => {
     const moved: StateFile["files"] = {};
     for (const [key, journal] of Object.entries(state.files)) {
-      // A settings file reached now through a link that was not there when Packdeck wrote it is another file: restore
-      // writes nothing there and keeps the journal for when the file is back where it was.
-      if (copyKey(journal.path) !== journal.path) {
+      // A settings file reached now through a link that was not there when Packdeck wrote it, or that is now a link
+      // itself, is another file: restore writes nothing there and keeps the journal for when the file is back.
+      if (placeIf(journal.path, options.allowRoots) !== journal.path) {
         notices.push(`${journal.path} is no longer where Packdeck wrote it, so Packdeck restored nothing there; put it back and run restore again`);
         moved[key] = journal;
         continue;
@@ -243,9 +247,11 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
         // Edits can add a missing final line ending; restore the backup bytes if only trailing endings differ.
         if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
       }
-      commitWrite(journal.path, next, writeOptions, read, () => confirmAntigravity(path.dirname(journal.path), state, undone));
+      commitWrite(journal.path, journal.path, next, writeOptions, read, () => confirmAntigravity(path.dirname(journal.path), state, undone));
       if (journal.created && (jsonFileEmpty(next) || (sameFile(journal.path, path.join(options.homes.codex, "config.toml")) && !next.trim()))) {
-        // Removed only while it still holds what was just written, so an edit made since is kept as a write's is.
+        // Removed only while it is still at its place and holds what was just written, so an edit made since is kept as
+        // a write's is.
+        samePlace(journal.path, journal.path, writeOptions);
         const now = fs.existsSync(journal.path) ? fs.readFileSync(journal.path, "utf8") : null;
         if (now !== next) throw new PackdeckError(`${path.basename(journal.path)} changed while Packdeck was reading it; ${path.basename(journal.path)} was not removed`);
         fs.rmSync(journal.path, { force: true });
@@ -321,6 +327,7 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
         continue;
       }
       try {
+        samePlace(write.file, write.file, options);
         write.confirm?.();
         const current = fs.existsSync(write.file) ? fs.readFileSync(write.file, "utf8") : null;
         if (current !== write.after) throw new PackdeckError(`${path.basename(write.file)} changed before rollback`);
@@ -677,7 +684,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   // Every Codex and Antigravity home a plugin went to, since the library may be opened with other homes later. The
   // earlier ones are the places they were when written to, taken as they are rather than looked up again.
   const known = (now: string, before: string[] = []) => {
-    const kept = new Map<string, string>([[placeKey(now), now]]);
+    const kept = new Map<string, string>([[placeKey(now), placeKey(now)]]);
     for (const item of before) if (!kept.has(item)) kept.set(item, item);
     return [...kept.values()];
   };
@@ -770,7 +777,7 @@ function releasePlugins(
     if (taken.agent === "antigravity" && !mayChange(id)) continue;
     const pointer = taken.agent === "claude" ? `json:enabledPlugins/${id}`
       : taken.agent === "codex" ? `toml-key:[plugins."${id}"]/enabled` : `json:plugins/${id}`;
-    const book = state.files[bookKey(state, file)];
+    const book = state.files[bookKey(file)];
     const entry = book?.entries.find((item) => item.pointer === pointer);
     if (!entry) continue;
     let restored = false;
@@ -969,10 +976,10 @@ function editOwned(
   mutate: (text: string) => string,
   confirm?: () => void,
 ): void {
-  if (!insideRoot(file, options.allowRoots)) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const existed = fs.existsSync(file);
-  const first = existed ? fs.readFileSync(file, "utf8") : "";
+  const place = settingsPlace(file, options.allowRoots);
+  fs.mkdirSync(path.dirname(place), { recursive: true });
+  const existed = fs.existsSync(place);
+  const first = existed ? fs.readFileSync(place, "utf8") : "";
   let next: string;
   try {
     next = mutate(first);
@@ -985,21 +992,47 @@ function editOwned(
   // there before is marked created rather than backed up.
   if (existed) backupFirst(home, state, file, first, options);
   else markCreated(state, file);
-  commitWrite(file, next, options, existed ? first : null, confirm);
+  commitWrite(file, place, next, options, existed ? first : null, confirm);
   saveState(home, state);
 }
 
-// A settings file's journal is kept under the place the file system gave it when Packdeck first wrote it, so a switch
+// A settings file's journal is kept under the place the file system gives it when Packdeck writes it, so a switch
 // through another spelling of its home, such as another letter case or a link, adds to the one journal holding what
-// the file was before Packdeck, and a link later pointed elsewhere cannot send restore to another file.
-function bookKey(state: StateFile, file: string): string {
+// the file was before Packdeck. Saved places are never looked up again: a link later pointed elsewhere neither sends
+// restore to another file nor lends one file's record to another.
+const bookKey = (file: string): string => copyKey(file);
+
+// Where a settings write lands: the file's folder as the file system resolves it, and its own name. It must be inside
+// one of Packdeck's homes as they resolve, and the file there must not itself be a link, so the place checked is the
+// place written, whatever spelling led to it.
+function settingsPlace(file: string, roots: string[]): string {
   const place = copyKey(file);
-  if (state.files[place]) return place;
-  return Object.keys(state.files).find((key) => copyKey(key) === place) ?? place;
+  if (!insideRoot(place, roots.map(placeKey))) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`);
+  let link = false;
+  try {
+    link = fs.lstatSync(place).isSymbolicLink();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (link) throw new PackdeckError(`${place} is a link, and Packdeck writes no agent settings through a link`);
+  return place;
+}
+
+function placeIf(file: string, roots: string[]): string | null {
+  try {
+    return settingsPlace(file, roots);
+  } catch {
+    return null;
+  }
+}
+
+// Checked again just before each write, removal and undo, after the work since the place was first found.
+function samePlace(file: string, place: string, options: ApplyOptions): void {
+  if (placeIf(file, options.allowRoots) !== place) throw new PackdeckError(`${path.basename(place)} is no longer at ${path.dirname(place)}; nothing was written there`);
 }
 
 function backupFirst(home: string, state: StateFile, given: string, original: string, options: ApplyOptions): void {
-  const file = bookKey(state, given);
+  const file = bookKey(given);
   const journal = state.files[file] ?? { path: file, backup: null, created: false, entries: [] };
   if (!journal.backup) {
     const backup = path.join(home, "backups", `${path.basename(file)}.${createHash("sha256").update(file).digest("hex")}`);
@@ -1011,31 +1044,32 @@ function backupFirst(home: string, state: StateFile, given: string, original: st
   state.files[file] = journal;
 }
 
-// Every settings write goes through here. confirm checks again what the write depends on, after all the work before it;
-// then the file is read once more just before it is written, so an edit made since read was taken, by a person or
-// another program, even during that check, stops the write rather than being lost.
-function commitWrite(file: string, text: string, options: ApplyOptions, read: string | null, confirm?: () => void): void {
-  if (!insideRoot(file, options.allowRoots)) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+// Every settings write goes through here, to place, the settings place read was taken from. confirm checks again what
+// the write depends on, after all the work before it; then file must still land at place and is read once more just
+// before it is written, so an edit made since read was taken, by a person or another program, even during that check,
+// stops the write rather than being lost, and so does a link that now leads elsewhere.
+function commitWrite(file: string, place: string, text: string, options: ApplyOptions, read: string | null, confirm?: () => void): void {
   options.beforeWrite?.(file);
   confirm?.();
-  const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+  samePlace(file, place, options);
+  fs.mkdirSync(path.dirname(place), { recursive: true });
+  const before = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
   if (before !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not written`);
   if (before !== text) {
-    fs.writeFileSync(file, text);
-    options[writes]?.push({ file, before, after: text, confirm });
+    fs.writeFileSync(place, text);
+    options[writes]?.push({ file: place, before, after: text, confirm });
   }
 }
 
 function markCreated(state: StateFile, given: string): void {
-  const file = bookKey(state, given);
+  const file = bookKey(given);
   const journal = state.files[file] ?? { path: file, backup: null, created: true, entries: [] };
   journal.created = true;
   state.files[file] = journal;
 }
 
 function journal(state: StateFile, given: string): StateFile["files"][string] {
-  const file = bookKey(state, given);
+  const file = bookKey(given);
   const current = state.files[file] ?? { path: file, backup: null, created: false, entries: [] };
   state.files[file] = current;
   return current;
@@ -1271,13 +1305,20 @@ function wholeCopyHash(copy: string): string | null {
 }
 
 // Records the Codex and Antigravity homes this switch writes to, so later audits look there too.
-// The folder a path names as the file system spells it, so two spellings of one folder, such as another letter case on
-// a volume that ignores it or a path through a link, are one key; a folder not there yet keeps its resolved spelling.
+// The place target names, as the file system spells it, so two spellings of one folder, such as another letter case on
+// a volume that ignores it or a path through a link, are one key. A place not made yet is named under the nearest
+// folder that is there, resolved, so a link on the way to it is followed now rather than recorded and followed again
+// later.
 function placeKey(target: string): string {
-  try {
-    return fs.realpathSync.native(target);
-  } catch {
-    return path.resolve(target);
+  const rest: string[] = [];
+  for (let current = path.resolve(target); ; current = path.dirname(current)) {
+    try {
+      return path.join(fs.realpathSync.native(current), ...rest);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code !== "ENOENT" && code !== "ENOTDIR") || path.dirname(current) === current) return path.resolve(target);
+      rest.unshift(path.basename(current));
+    }
   }
 }
 
@@ -1285,9 +1326,10 @@ function placeKey(target: string): string {
 // and whether or not the copy is there.
 const copyKey = (copy: string) => path.join(placeKey(path.dirname(copy)), path.basename(copy));
 
-// Each home is kept as the place it was then, so a link later pointed elsewhere still leaves its copies audited.
+// Each home is kept as the place it is once it is there, so a link later pointed elsewhere still leaves its copies
+// audited; one not made yet is recorded by a later call, after the writes and commands that make it.
 function rememberHomes(state: StateFile, homes: Homes): void {
-  const add = (list: string[] = [], item: string) => (list.includes(placeKey(item)) ? list : [...list, placeKey(item)]);
+  const add = (list: string[] = [], item: string) => (!fs.existsSync(item) || list.includes(placeKey(item)) ? list : [...list, placeKey(item)]);
   state.agentHomes = { codex: add(state.agentHomes?.codex, homes.codex), gemini: add(state.agentHomes?.gemini, homes.gemini) };
 }
 
@@ -1318,7 +1360,7 @@ function foreignAntigravityCopy(geminiHome: string, state: StateFile, slug: stri
     fs.lstatSync(copy);
   } catch (error) {
     // No copy, so nothing to leave alone, only when the plugins folder on the way was seen plainly.
-    if ((error as NodeJS.ErrnoException).code === "ENOENT" && missingPlainly(copy, path.join(geminiHome, "plugins"))) return null;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && missingPlainly(path.join(placeKey(geminiHome), "plugins", slug), path.join(placeKey(geminiHome), "plugins"))) return null;
     return `Antigravity's copy at ${copy} could not be checked (${errorMessage(error)}), so Packdeck left it as it is; it may still run hooks or tool servers`;
   }
   if (ownsAntigravityCopy(state.antigravityCopies?.[copyKey(copy)], copy)) return null;
@@ -1400,7 +1442,7 @@ function codexChoices(codex: string, id: string): string {
 }
 
 function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string]): void {
-  if (copyKey(book.path) !== copyKey(path.join(options.homes.codex, "config.toml")) || !insideRoot(book.path, options.allowRoots)) {
+  if (placeIf(book.path, options.allowRoots) !== book.path || book.path !== copyKey(path.join(options.homes.codex, "config.toml"))) {
     throw new PackdeckError("restore needs the Codex home Packdeck installed into");
   }
   for (const id of book.codexInstalls ?? []) {
@@ -1409,6 +1451,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
         throw new PackdeckError("restore needs plugin commands to remove installed Codex plugins");
       }
       const header = `[plugins."${id}"]`;
+      samePlace(book.path, book.path, options);
       const current = readIf(book.path);
       const childPrefix = `${header.slice(0, -1)}.`;
       const hasChildTable = [...tomlTableHeaders(current)].some((name) => name.startsWith(childPrefix) || name.startsWith(`[${childPrefix}`));

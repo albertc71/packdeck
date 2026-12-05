@@ -159,8 +159,9 @@ export function reachedThroughLink(target: string, within: string): boolean {
 }
 
 // True only when nothing is at target as seen from within: lstat finds no entry there, and the nearest folder on the
-// way that is there is reached from within without a link. A link or any other error on the way leaves it unknown,
-// since what is missing at the end of a link says nothing about the place target names. lstat only, as above.
+// way that is there is reached from within without a link, or, when within is missing too, is a plain folder above it.
+// A link or any other error on the way leaves it unknown, since what is missing at the end of a link says nothing about
+// the place target names. lstat only, as above.
 export function missingPlainly(target: string, within: string): boolean {
   const base = path.resolve(within);
   const full = path.resolve(target);
@@ -172,8 +173,16 @@ export function missingPlainly(target: string, within: string): boolean {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
     }
-    // within itself missing: nothing below it is there either.
-    if (current === base) return true;
+    if (current === base) break;
+  }
+  // within itself missing: nothing below it is there either, if the folder that holds it is plainly a folder.
+  for (let current = path.dirname(base); ; current = path.dirname(current)) {
+    try {
+      const stats = fs.lstatSync(current);
+      return stats.isDirectory() && !stats.isSymbolicLink();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || path.dirname(current) === current) return false;
+    }
   }
 }
 
