@@ -367,3 +367,52 @@ test('description reads follow the Library and never show a reply from before Re
     });
   }
 });
+
+// SCR-290's panel showed the pack Add pack added and the profile Create made, once their request's snapshot was in.
+test('Add pack and Create profile show what they made after a slow snapshot', async t => {
+  const { requests, doc, button, nav, row, tick, holdSnapshot, type } = await setup(t);
+  nav('library'); row('pstack').click();
+  button('Add pack').click();
+  type(doc.querySelector<HTMLInputElement>('#input-source')!, path.join(fixtures, 'lauren'));
+  let release = holdSnapshot();
+  button('Add to library').click(); await tick();
+  release(); for (let i = 0; i < 5; i++) await tick();
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'lauren');
+
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  button('Refresh').click(); await tick(); nav('profiles'); row('Daily').click();
+  button('New profile').click();
+  type(doc.querySelector<HTMLInputElement>('#input-name')!, 'Review');
+  release = holdSnapshot();
+  button('Create').click(); await tick();
+  release(); for (let i = 0; i < 5; i++) await tick();
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'Review');
+});
+
+// The description rule above also holds for Scan and Add, which forget descriptions on their own paths: a reply read
+// before either one, even one that answers while its snapshot is still on the way, is never shown afterwards.
+for (const action of ['Scan', 'Add'] as const) {
+  test(`no description read before ${action} is shown after it, even a late reply`, async t => {
+    let epoch = 0;
+    const epochOf: number[] = [], waiting: Array<() => void> = [];
+    const { doc, button, nav, row, tick, holdSnapshot, type } = await setup(t, (name, result, input) => {
+      if (name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
+      const n = epochOf.push(epoch) - 1;
+      return new Promise(resolve => waiting.push(() => resolve({ ...result, text: `---\ndescription: read-${n}\n---\n` })));
+    });
+    const settle = async () => { for (let i = 0; i < 5; i++) await tick(); };
+    nav('library'); row('matt').click(); await settle();
+    waiting.shift()!(); await settle();
+    assert.equal(waiting.length, 1, 'one description is shown and the next read is in flight');
+    if (action === 'Add') { button('Add pack').click(); type(doc.querySelector<HTMLInputElement>('#input-source')!, path.join(fixtures, 'lauren')); }
+    const release = holdSnapshot();
+    button(action === 'Scan' ? 'Scan installed agent skills' : 'Add to library').click(); epoch++;
+    waiting.shift()!(); await settle();
+    release(); await settle();
+    row('matt').click(); await settle();
+    while (waiting.length) { waiting.shift()!(); await settle(); }
+    const shown = [...doc.querySelectorAll('.detail td .sub')].map(node => node.textContent!);
+    assert.ok(shown.length > 0, 'descriptions read after the action are shown');
+    for (const text of shown) assert.equal(epochOf[Number(text.match(/^read-(\d+)$/)![1])], epoch, `${text} was read after ${action}`);
+  });
+}
