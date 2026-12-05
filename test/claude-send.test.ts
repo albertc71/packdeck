@@ -18,14 +18,14 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.join(here, "fixtures");
 const standIn = path.join(here, "claude-stand-in.ts");
 
-function scratch(t: import("node:test").TestContext, mode = "signed-in", extraEnv: Record<string, string> = {}) {
+function scratch(t: import("node:test").TestContext, mode = "signed-in", extraEnv: Record<string, string> = {}, accountsInLibrary = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] };
   const record = path.join(root, "claude-run.json");
   const env = { ...process.env, CLAUDE_STAND_IN: mode, CLAUDE_STAND_IN_RECORD: record, ...extraEnv };
   const claude = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", standIn], env };
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome: path.join(root, "accounts"), claude });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome: accountsInLibrary ? path.join(homes.packdeck, "accounts") : path.join(root, "accounts"), claude });
   return { engine, record };
 }
 
@@ -86,6 +86,7 @@ test("a Claude Code Send runs claude once with tools, settings and tool servers 
   const sent = await engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills" });
 
   const run = JSON.parse(fs.readFileSync(record, "utf8")) as { args: string[]; env: Record<string, string>; cwd: string; cwdEntries: string[]; stdin: string };
+  assert.equal(fs.readFileSync(`${record}.launches`, "utf8").trim().split("\n").length, 1);
   assert.deepEqual(run.args, ["-p", "--output-format", "json", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--model", "sonnet", "--system-prompt", getPrompt("send").text]);
   assert.equal(run.stdin, shown.prompt!.text);
   assert.deepEqual(run.cwdEntries, []);
@@ -107,11 +108,14 @@ test("a Claude Code Send runs claude once with tools, settings and tool servers 
   assert.deepEqual(sent.send.usage, { input_tokens: 1184, output_tokens: 21, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 });
 });
 
-test("the Claude Code route is off, with the fix named, when claude is missing, has no --tools, is signed out or is signed in with an API key, and Send refuses before running it", async (t) => {
+test("the Claude Code route is off, with the fix named, when claude is missing, has no --tools, is signed out, is signed in with an API key or does not confirm a Claude plan sign-in, and Send refuses before running it", async (t) => {
   const cases: Array<[string, RegExp]> = [
     ["no-tools-flag", /this Claude Code has no --tools, which a Send with tools off needs; update Claude Code/],
     ["signed-out", /Claude Code is not signed in; open Claude Code and sign in there with your Claude account \(\/login\)/],
     ["api-key", /Claude Code is signed in with api_key rather than a Claude plan; Send uses only a Claude plan sign-in/],
+    // A signed-in status from a sign-in check that failed, and one that names no provider, confirm nothing.
+    ["status-failed", /Claude Code did not say whether it is signed in \(exit code 1\)/],
+    ["no-provider", /Claude Code did not name Anthropic as its provider \(none named\); Send uses only a Claude plan sign-in/],
   ];
   for (const [mode, note] of cases) {
     const { engine, record } = scratch(t, mode);
@@ -147,13 +151,16 @@ test("cancelling a Claude Code Send, by its signal or by cancelling the draft, e
     const controller = new AbortController();
     const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: controller.signal });
     while (!fs.existsSync(record) || !fs.readFileSync(record, "utf8")) await new Promise((resolve) => setTimeout(resolve, 20));
-    const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; cwd: string };
+    const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; descendant: number; cwd: string };
     endAfter(t, run.pid);
+    endAfter(t, run.descendant);
     assert.equal(alive(run.pid), true, how);
+    assert.equal(alive(run.descendant), true, how);
     if (how === "signal") controller.abort();
     else engine.cancelDraft(mix.id);
     await assert.rejects(sending, how === "signal" ? /Send cancelled$/ : /Send cancelled: the draft was cancelled$/);
     assert.equal(alive(run.pid), false, how);
+    assert.equal(alive(run.descendant), false, how);
     assert.equal(fs.existsSync(run.cwd), false, how);
     if (how === "signal") assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
   }
@@ -165,14 +172,15 @@ test("a Claude Code Send that claude does not answer in time ends the program an
   const shown = engine.draftRequest(mix.id, "Only testing skills");
   const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 8000 });
   while (!fs.existsSync(record) || !fs.readFileSync(record, "utf8")) await new Promise((resolve) => setTimeout(resolve, 20));
-  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number };
+  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; descendant: number };
   endAfter(t, run.pid);
+  endAfter(t, run.descendant);
   await assert.rejects(sending, /Send timed out after 8 seconds$/);
   assert.equal(alive(run.pid), false);
+  assert.equal(alive(run.descendant), false);
 });
 
-// Intent: the review of this route found a Claude Code that hangs while asked for its help or sign-in held the
-// desktop engine until it gave up; the check now runs inside the Send's limits, in an empty folder of its own.
+// Intent: Cancel ends the child, the check's program included, and claude reads nothing beside it.
 test("cancelling a Claude Code Send while claude is being checked ends the check's program, and the check runs in an empty folder", { timeout: 60_000 }, async (t) => {
   const { engine, record } = scratch(t, "hang-help");
   const mix = mixDraft(engine);
@@ -195,8 +203,7 @@ test("cancelling a Claude Code Send while claude is being checked ends the check
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
-// Intent: the review of this route found error results reported as "an error: success", and replies claude cut
-// off at its output limit passed on as answers.
+// Intent: a reply is applied only when claude answered in full, and an error names its cause.
 test("a Claude Code error result names its cause rather than success, and a reply cut off at the output limit is refused", async (t) => {
   for (const [mode, message] of [["server-error", /Claude Code stopped with an error: api_error$/], ["cut-off", /the reply was cut off at Claude's output limit$/]] as const) {
     const { engine } = scratch(t, mode);
@@ -207,10 +214,42 @@ test("a Claude Code error result names its cause rather than success, and a repl
   }
 });
 
-// Intent: the review of this route found that a Claude home Packdeck sets could sit beside a differently spelled
-// CLAUDE_CONFIG_DIR on Windows, which keeps only one of them.
+// Intent: Send uses the person's own Claude Code home, or the one Packdeck's claude plugin commands use; Windows
+// keeps only one of two variables whose names differ only in case.
 test("a Claude home Packdeck sets replaces CLAUDE_CONFIG_DIR in any spelling", () => {
   const program = installedClaude({ PATH: "bin", claude_config_dir: "person-home" }, "packdeck-home");
   assert.deepEqual(program, { command: ["claude"], env: { PATH: "bin", CLAUDE_CONFIG_DIR: "packdeck-home" } });
   assert.deepEqual(installedClaude({ PATH: "bin", CLAUDE_CONFIG_DIR: "person-home" }), { command: ["claude"], env: { PATH: "bin", CLAUDE_CONFIG_DIR: "person-home" } });
+});
+
+// Intent: Cancel ends the child; nothing claude started outlives its Send, even after claude itself has answered.
+test("a Claude Code Send ends what claude left running when it exited, even a program holding its output, and applies the reply", { timeout: 60_000 }, async (t) => {
+  for (const mode of ["leaves-descendant", "descendant-holds-output"]) {
+    const { engine, record } = scratch(t, mode);
+    const mix = mixDraft(engine);
+    const shown = engine.draftRequest(mix.id, "Only testing skills");
+    const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 40_000 });
+    while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
+    const run = JSON.parse(fs.readFileSync(record, "utf8")) as { descendant: number };
+    endAfter(t, run.descendant);
+    const sent = await sending;
+    assert.equal(alive(run.descendant), false, mode);
+    assert.deepEqual(sent.draft.selection, ["S1"], mode);
+  }
+});
+
+// Intent: Claude Code answers on its own sign-in, so Packdeck's accounts folder, which only the Codex and Grok Build
+// routes use, does not stop it.
+test("a Claude Code Send works when Packdeck's accounts folder cannot be used, while the Codex and Grok Build routes are off", async (t) => {
+  const { engine } = scratch(t, "signed-in", {}, true);
+  const routes = await engine.routes();
+  assert.equal(routes.find((route) => route.agent === "claude")!.state, "ready");
+  for (const agent of ["codex", "grok"]) {
+    const route = routes.find((item) => item.agent === agent)!;
+    assert.deepEqual([route.state, route.note], ["off", "the Packdeck accounts folder must be outside the Packdeck library; set PACKDECK_ACCOUNTS_HOME elsewhere"], agent);
+  }
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const sent = await engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills" });
+  assert.deepEqual(sent.draft.selection, ["S1"]);
 });

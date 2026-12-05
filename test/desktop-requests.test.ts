@@ -29,18 +29,21 @@ function setup() {
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 // Review finding: a Send or sign-in asked for while the login-shell lookup was still running, then a quit,
-// must be refused rather than started in an engine nothing will stop.
-test("a Send or sign-in waiting for the login shell when quitting begins is refused and starts no engine", async () => {
+// must be refused rather than started in an engine nothing will stop. A routes check runs Claude Code, so it is
+// refused the same way.
+test("a Send, sign-in or routes check waiting for the login shell when quitting begins is refused and starts no engine", async () => {
   const { requests, resolveEnv, engines, quits } = setup();
   const send = requests.request("packdeck.send", { draftId: "d1", agent: "codex", request: "a".repeat(64) });
   const connect = requests.request("packdeck.account.connect", { route: "grok" });
-  assert.equal(requests.beginQuit(), true, "the quit waits for the two requests already asked for");
+  const routes = requests.request("packdeck.routes", {});
+  assert.equal(requests.beginQuit(), true, "the quit waits for the three requests already asked for");
   resolveEnv({ PATH: "/usr/bin" });
   await tick();
   assert.equal(engines.length, 0, "no engine was started");
   assert.deepEqual(await send, { ok: false, message: "Packdeck is closing." });
   assert.deepEqual(await connect, { ok: false, message: "Packdeck is closing." });
-  assert.equal(quits(), 1, "the quit is asked for again once both have answered");
+  assert.deepEqual(await routes, { ok: false, message: "Packdeck is closing." });
+  assert.equal(quits(), 1, "the quit is asked for again once all three have answered");
   assert.deepEqual(await requests.request("packdeck.routes", {}), { ok: false, message: "Packdeck is closing." });
 });
 

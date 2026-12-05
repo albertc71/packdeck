@@ -102,7 +102,10 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "routes") {
-    emit(await engine.routes());
+    // Ctrl+C ends the Claude Code check, and everything it started, before Packdeck exits.
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    emit(await engine.routes(controller.signal));
     return;
   }
   if (command === "account" && rest[0] === "list") {

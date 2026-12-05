@@ -1,6 +1,8 @@
 // A stand-in for the installed claude program, answering with Claude Code 2.1.336's own help text and recorded
-// answers. CLAUDE_STAND_IN selects how it behaves; each -p run writes what it was given to CLAUDE_STAND_IN_RECORD,
-// so a test can read the arguments, environment, working folder and standard input Packdeck gave it.
+// answers. CLAUDE_STAND_IN selects how it behaves. Each -p run writes what it was given to CLAUDE_STAND_IN_RECORD,
+// so a test can read the arguments, environment, working folder and standard input Packdeck gave it, and adds a
+// line to CLAUDE_STAND_IN_RECORD.launches, so a test can count the runs.
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,10 +12,18 @@ const mode = process.env.CLAUDE_STAND_IN ?? "signed-in";
 const args = process.argv.slice(2);
 
 // Written whole under another name first, so a test polling for the record never reads half of it.
-function record(stdin: string) {
+function record(stdin: string, descendant?: number) {
   const file = process.env.CLAUDE_STAND_IN_RECORD!;
-  fs.writeFileSync(`${file}.part`, JSON.stringify({ args, env: process.env, cwd: process.cwd(), cwdEntries: fs.readdirSync(process.cwd()), stdin, pid: process.pid }));
+  fs.writeFileSync(`${file}.part`, JSON.stringify({ args, env: process.env, cwd: process.cwd(), cwdEntries: fs.readdirSync(process.cwd()), stdin, pid: process.pid, descendant }));
   fs.renameSync(`${file}.part`, file);
+}
+
+// A program claude started that keeps running after claude exits, as a tool or helper process could. With
+// holdOutput it writes to claude's own standard output, so that output stays open while it runs.
+function startDescendant(holdOutput: boolean): number {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { stdio: ["ignore", holdOutput ? "inherit" : "ignore", "ignore"] });
+  child.unref();
+  return child.pid!;
 }
 
 if (args[0] === "--help" && mode === "hang-help") {
@@ -24,31 +34,40 @@ if (args[0] === "--help" && mode === "hang-help") {
   const help = fs.readFileSync(path.join(providers, "claude-help.txt"), "utf8");
   // An older Claude Code: the same help without the --tools option.
   process.stdout.write(mode === "no-tools-flag" ? help.replace(/^ {2}--tools <tools\.\.\.>.*\n(^ {20,}.*\n)*/m, "") : help);
-} else if (args[0] === "auth" && args[1] === "status") {
+} else if (args.join(" ") === "--setting-sources  --strict-mcp-config auth status --json") {
+  // Answers only when asked with the isolation flags; asked any other way, it falls through to the unexpected case.
   const status = JSON.parse(fs.readFileSync(path.join(providers, "claude-auth-status.json"), "utf8"));
   if (mode === "signed-out") process.stdout.write(JSON.stringify({ loggedIn: false, authMethod: "none", apiProvider: "firstParty" }));
   else if (mode === "api-key") process.stdout.write(JSON.stringify({ ...status, authMethod: "api_key" }));
+  else if (mode === "no-provider") process.stdout.write(JSON.stringify({ ...status, apiProvider: undefined }));
   else process.stdout.write(JSON.stringify(status));
-  process.exitCode = mode === "signed-out" ? 1 : 0;
+  process.exitCode = mode === "signed-out" || mode === "status-failed" ? 1 : 0;
 } else if (args[0] === "-p") {
   const stdin = fs.readFileSync(0, "utf8");
-  record(stdin);
+  fs.appendFileSync(`${process.env.CLAUDE_STAND_IN_RECORD}.launches`, `${process.pid}\n`);
   const notSignedIn = () => JSON.parse(fs.readFileSync(path.join(providers, "claude-not-signed-in.json"), "utf8"));
   const reply = () => JSON.parse(fs.readFileSync(path.join(providers, "claude-mix-reply.json"), "utf8"));
   if (mode === "hang") {
+    record(stdin, startDescendant(false));
     setInterval(() => undefined, 1000);
-  } else if (mode === "no-credential") {
-    process.stdout.write(fs.readFileSync(path.join(providers, "claude-not-signed-in.json"), "utf8"));
-    process.exitCode = 1;
-  } else if (mode === "server-error") {
-    // The recorded error result with the sign-in error taken out: subtype still says success.
-    const { api_error: _, ...result } = notSignedIn();
-    process.stdout.write(JSON.stringify({ ...result, result: "API Error: 500 Internal server error" }));
-    process.exitCode = 1;
-  } else if (mode === "cut-off") {
-    process.stdout.write(JSON.stringify({ ...reply(), result: "{\"selection\":[\"S1\"],\"name\":\"Test", stop_reason: "max_tokens" }));
-  } else {
+  } else if (mode === "leaves-descendant" || mode === "descendant-holds-output") {
+    record(stdin, startDescendant(mode === "descendant-holds-output"));
     process.stdout.write(JSON.stringify(reply()));
+  } else {
+    record(stdin);
+    if (mode === "no-credential") {
+      process.stdout.write(fs.readFileSync(path.join(providers, "claude-not-signed-in.json"), "utf8"));
+      process.exitCode = 1;
+    } else if (mode === "server-error") {
+      // The recorded error result with the sign-in error taken out: subtype still says success.
+      const { api_error: _, ...result } = notSignedIn();
+      process.stdout.write(JSON.stringify({ ...result, result: "API Error: 500 Internal server error" }));
+      process.exitCode = 1;
+    } else if (mode === "cut-off") {
+      process.stdout.write(JSON.stringify({ ...reply(), result: "{\"selection\":[\"S1\"],\"name\":\"Test", stop_reason: "max_tokens" }));
+    } else {
+      process.stdout.write(JSON.stringify(reply()));
+    }
   }
 } else {
   process.stderr.write(`unexpected arguments: ${args.join(" ")}\n`);

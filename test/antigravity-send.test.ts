@@ -139,7 +139,7 @@ test("an Antigravity Send runs agy acp once in Packdeck's own folder, with its t
 // Antigravity takes exactly the four allowed pairs, and refuses every other before the program starts.
 test("Antigravity takes only build-skill, build-plugin and fix-findings of a build draft and mix of a mix draft", async (t) => {
   const { accountsHome, homes, program, entries, write } = setUp(t);
-  const runner = createRunner({ accounts: openAccounts(accountsHome, homes.packdeck), agy: () => program });
+  const runner = createRunner({ accounts: () => openAccounts(accountsHome, homes.packdeck), agy: () => program });
   const allowed = new Set(["build-skill/build", "build-plugin/build", "fix-findings/build", "mix/mix"]);
   const prompts = [...listPrompts().map((prompt) => prompt.id), "unknown"];
   const drafts = ["build", "mix", "import", "unknown"];
@@ -197,7 +197,7 @@ test("an Antigravity Send takes a build draft's build and fix requests and refus
 
 test("each review and a fix of an imported draft is refused before the program starts", async (t) => {
   const { accountsHome, homes, program, entries } = setUp(t);
-  const runner = createRunner({ accounts: openAccounts(accountsHome, homes.packdeck), agy: () => program });
+  const runner = createRunner({ accounts: () => openAccounts(accountsHome, homes.packdeck), agy: () => program });
   for (const purpose of [{ prompt: "security-review", draft: "import" }, { prompt: "compatibility-review", draft: "import" }, { prompt: "fix-findings", draft: "import" }]) {
     await assert.rejects(runner.backend("antigravity").send({ system: "s", request: "Review these files", purpose }), new RegExp(`a ${purpose.prompt} request of an import draft is refused`));
   }
@@ -236,7 +236,7 @@ test("a tool report or a permission question while the session opens sends no pr
   write({ openAsk: "permission" });
   await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity tried to use a tool/);
   write({});
-  const runner = createRunner({ accounts: openAccounts(accountsHome, homes.packdeck), agy: () => program });
+  const runner = createRunner({ accounts: () => openAccounts(accountsHome, homes.packdeck), agy: () => program });
   const cancelling = new AbortController();
   await assert.rejects(runner.backend("antigravity").send({ system: "s", request: "r", purpose: { prompt: "mix", draft: "mix" }, signal: cancelling.signal, beforeCall: () => cancelling.abort() }), /^PackdeckError: Send cancelled$/);
   assert.ok(!reads().some((message) => message.method === "session/prompt"), "no prompt is written");
@@ -432,7 +432,7 @@ test("the program's own words are never shown: only its version's numbers, and w
 
 test("a Send or a sign-in cancelled before or while it checks starts no program or Google sign-in", async (t) => {
   const { accountsHome, homes, program, engine, entries, write } = setUp(t);
-  const runner = createRunner({ accounts: openAccounts(accountsHome, homes.packdeck), agy: () => program });
+  const runner = createRunner({ accounts: () => openAccounts(accountsHome, homes.packdeck), agy: () => program });
   const cancelled = new AbortController();
   cancelled.abort();
   await assert.rejects(runner.backend("antigravity").send({ system: "s", request: "r", purpose: { prompt: "mix", draft: "mix" }, signal: cancelled.signal }), /^PackdeckError: Send cancelled$/);

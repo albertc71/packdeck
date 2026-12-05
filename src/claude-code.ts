@@ -3,10 +3,12 @@
 // tool servers, no saved session, no auto memory - without the Agent SDK. Packdeck never reads, copies or stores
 // a Claude credential: whether the program is signed in is asked of the program itself.
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PackdeckError } from "./store.ts";
+import { jobLauncher, quoteWindowsArgument, windowsEnv } from "./engine.ts";
 
 // The program to start, with any arguments before Packdeck's own, and the environment it would inherit.
 export interface ClaudeProgram {
@@ -22,6 +24,7 @@ const SEND_FLAGS = ["--print", "--output-format", "--tools", "--setting-sources"
 const CHECK_TIMEOUT_MS = 30_000;
 const CHECK_OUTPUT_BYTES = 4 * 1024 * 1024;
 const STOP_GRACE_MS = 2_000;
+const STOP_CONFIRM_MS = 10_000;
 
 const SIGN_IN = "open Claude Code and sign in there with your Claude account (/login), then try again";
 const NOT_FOUND = "Claude Code was not found on this computer; install it, or copy the request instead";
@@ -123,7 +126,9 @@ async function checkProgram(program: ClaudeProgram, cwd: string, signal: AbortSi
   // options also name --tools.
   const missing = SEND_FLAGS.filter((flag) => !new RegExp(`^ +(?:-[A-Za-z], |--[A-Za-z-]+, )*${flag}(?=[ ,=<\\[]|$)`, "m").test(help.stdout));
   if (missing.length > 0) return off(`this Claude Code has no ${missing.join(", ")}, which a Send with tools off needs; update Claude Code`);
-  const status = await runProgram(program, ["auth", "status", "--json"], { cwd, stdin: "", signal, stdoutLimit: CHECK_OUTPUT_BYTES });
+  // Asked with the same isolation as a Send: otherwise the Claude home's settings could name an API key helper or
+  // a cloud provider, and the answer would describe a sign-in the Send never uses.
+  const status = await runProgram(program, ["--setting-sources", "", "--strict-mcp-config", "auth", "status", "--json"], { cwd, stdin: "", signal, stdoutLimit: CHECK_OUTPUT_BYTES });
   let parsed: Record<string, unknown> | null = null;
   try {
     const value = JSON.parse(status.stdout);
@@ -131,10 +136,14 @@ async function checkProgram(program: ClaudeProgram, cwd: string, signal: AbortSi
   } catch {
     parsed = null;
   }
-  if (!parsed) return off(`Claude Code did not say whether it is signed in (exit code ${status.code})`);
-  if (parsed.loggedIn !== true) return off(`Claude Code is not signed in; ${SIGN_IN}`);
-  if (parsed.authMethod !== "claude.ai" || (parsed.apiProvider !== undefined && parsed.apiProvider !== "firstParty")) {
+  if (parsed?.loggedIn === false) return off(`Claude Code is not signed in; ${SIGN_IN}`);
+  // Only a complete answer that ended well counts; anything else leaves the route off.
+  if (!parsed || status.code !== 0 || parsed.loggedIn !== true) return off(`Claude Code did not say whether it is signed in (exit code ${status.code})`);
+  if (parsed.authMethod !== "claude.ai") {
     return off(`Claude Code is signed in with ${word(parsed.authMethod) ?? "something"} rather than a Claude plan; Send uses only a Claude plan sign-in, so ${SIGN_IN}`);
+  }
+  if (parsed.apiProvider !== "firstParty") {
+    return off(`Claude Code did not name Anthropic as its provider (${word(parsed.apiProvider) ?? "none named"}); Send uses only a Claude plan sign-in, so ${SIGN_IN}`);
   }
   return { state: "ready", account: typeof parsed.email === "string" ? parsed.email : "signed in", note: "Send runs your Claude Code once, with no tools, on its own sign-in" };
 }
@@ -148,7 +157,7 @@ export interface ClaudeSend {
 }
 
 // Runs one Send and reads claude's JSON result. Aborting the signal ends the program and everything it started,
-// and the call settles only once it has exited, so nothing outlives a cancelled Send.
+// and the call settles only once all of it has stopped, so nothing outlives a cancelled Send.
 export async function sendWithClaude(program: ClaudeProgram, spec: ClaudeSend): Promise<{ model: string; text: string; usage: Record<string, number> | null }> {
   if (!/^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,99}$/.test(spec.model)) throw new PackdeckError("--model needs a Claude model name or alias, such as sonnet");
   spec.signal.throwIfAborted();
@@ -195,93 +204,233 @@ class StartFailure extends Error {
   }
 }
 
-function runProgram(program: ClaudeProgram, args: string[], options: { cwd: string; stdin: string; signal: AbortSignal; stdoutLimit: number }): Promise<Finished> {
+interface RunOptions {
+  cwd: string;
+  stdin: string;
+  signal: AbortSignal;
+  stdoutLimit: number;
+}
+
+// A run settles only once claude and every program it started have stopped, however it ended: claude answering,
+// a cancel, a time limit or too much output. Whatever claude left running is ended when claude itself exits.
+function runProgram(program: ClaudeProgram, args: string[], options: RunOptions): Promise<Finished> {
+  if (options.signal.aborted) return Promise.reject(cancelReason(options.signal));
+  return process.platform === "win32" ? runInJob(program, args, options) : runInGroup(program, args, options);
+}
+
+function cancelReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new PackdeckError("Send cancelled");
+}
+
+function unconfirmed(): PackdeckError {
+  return new PackdeckError("Packdeck could not confirm that Claude Code and the programs it started have stopped");
+}
+
+// Gathers standard output up to its limit; over is called once when the limit is passed.
+function collect(stream: NodeJS.ReadableStream, limit: number, over: () => void) {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  const state = { tooLong: false, text: () => Buffer.concat(chunks).toString("utf8") };
+  stream.on("data", (chunk: Buffer) => {
+    bytes += chunk.length;
+    if (bytes > limit) {
+      if (!state.tooLong) over();
+      state.tooLong = true;
+      return;
+    }
+    chunks.push(chunk);
+  });
+  return state;
+}
+
+// Windows: claude runs in a job object through the launcher Packdeck's settings commands use, so it and every
+// program it starts can be ended together, and the launcher confirms in its result file that the job is empty.
+function runInJob(program: ClaudeProgram, args: string[], options: RunOptions): Promise<Finished> {
+  const env = windowsEnv(claudeEnv(program.env));
+  const file = windowsProgram(program.command[0], env);
+  if (!file) return Promise.reject(new StartFailure("ENOENT", true));
+  const line = [file, ...program.command.slice(1), ...args].map(quoteWindowsArgument).join(" ");
+  const record = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-job-"));
+  const result = path.join(record, "result");
+  const cancel = path.join(record, "cancel");
+  const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const { signal } = options;
-  return new Promise((resolve, reject) => {
+  return new Promise<Finished>((resolve, reject) => {
     // claude's own diagnostics could repeat what it was sent, so they are not read at all.
-    const child = spawn(program.command[0], [...program.command.slice(1), ...args], {
+    const launcher = spawn(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")], {
       cwd: options.cwd,
-      env: claudeEnv(program.env),
+      env: {
+        ...env,
+        PACKDECK_JOB_LINE: line,
+        // No time limit of the launcher's own: the Send's limits reach it through the cancel file.
+        PACKDECK_JOB_LIMIT: String(0xfffffffe),
+        PACKDECK_JOB_NAME: `Local\\packdeck-claude-${randomUUID()}`,
+        PACKDECK_JOB_RESULT: result,
+        PACKDECK_JOB_CANCEL: cancel,
+        PACKDECK_JOB_END_WITH_COMMAND: "1",
+      },
       stdio: ["pipe", "pipe", "ignore"],
       windowsHide: true,
-      // Its own process group on macOS and Linux, so stopping it reaches what it started.
-      detached: process.platform !== "win32",
     });
-    const chunks: Buffer[] = [];
-    let bytes = 0;
-    let tooLong = false;
     let stopping = false;
-    let failed: NodeJS.ErrnoException | null = null;
     let settled = false;
-    const reason = () => (signal.reason instanceof Error ? signal.reason : new PackdeckError("Send cancelled"));
-    const startFailure = (error: NodeJS.ErrnoException) => new StartFailure(error.code ?? "error", error.code === "ENOENT");
+    let backstop: NodeJS.Timeout | undefined;
     const stop = () => {
-      if (stopping || child.exitCode !== null || child.signalCode !== null || !child.pid) return;
+      if (stopping) return;
       stopping = true;
-      stopTree(child.pid, child);
+      try {
+        fs.writeFileSync(cancel, "");
+      } catch {
+        launcher.kill();
+      }
+      // A launcher that never acts on the cancel is ended; its job then ends with it, but unconfirmed.
+      backstop = setTimeout(() => launcher.kill(), 2 * STOP_CONFIRM_MS);
     };
+    const output = collect(launcher.stdout, options.stdoutLimit, stop);
     const settle = (finish: () => void) => {
       if (settled) return;
       settled = true;
+      clearTimeout(backstop);
       signal.removeEventListener("abort", stop);
       finish();
     };
     signal.addEventListener("abort", stop, { once: true });
-    child.on("error", (error: NodeJS.ErrnoException) => {
-      failed = error;
-      // A program that never started may never close, so its failure settles the run here.
-      if (!child.pid) settle(() => reject(signal.aborted ? reason() : startFailure(error)));
+    launcher.on("error", (error: NodeJS.ErrnoException) => {
+      // A launcher that never started ran nothing and may never close.
+      if (!launcher.pid) settle(() => reject(signal.aborted ? cancelReason(signal) : new StartFailure(error.code ?? "error", false)));
     });
-    child.stdout.on("data", (chunk: Buffer) => {
-      bytes += chunk.length;
-      if (bytes > options.stdoutLimit) {
-        tooLong = true;
-        stop();
-        return;
+    launcher.on("close", (code) => settle(() => {
+      let outcome = "";
+      try {
+        outcome = fs.readFileSync(result, "utf8");
+      } catch {
+        outcome = "";
       }
-      chunks.push(chunk);
-    });
-    child.stdin.on("error", () => undefined);
-    child.on("close", (code) => settle(() => {
-      if (signal.aborted) return reject(reason());
-      if (failed) return reject(startFailure(failed));
-      resolve({ code, stdout: Buffer.concat(chunks).toString("utf8"), tooLong });
+      if (outcome === "not-started") return reject(signal.aborted ? cancelReason(signal) : new StartFailure("not started", false));
+      // Only the launcher's written result confirms the job is empty; it writes stopped only after a cancel.
+      if (outcome !== "exited" && !(outcome === "stopped" && stopping)) return reject(unconfirmed());
+      if (signal.aborted) return reject(cancelReason(signal));
+      resolve({ code, stdout: output.text(), tooLong: output.tooLong });
     }));
-    if (signal.aborted) stop();
-    child.stdin.end(options.stdin, "utf8");
+    launcher.stdin.on("error", () => undefined);
+    launcher.stdin.end(options.stdin, "utf8");
+  }).finally(() => {
+    try {
+      fs.rmSync(record, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // Left for the system's own temporary-folder cleanup.
+    }
   });
 }
 
-// By full path: a shell such as Git Bash can put another program of the same name ahead of Windows' own on PATH.
-function taskkill(): string {
-  return path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+// The file Windows would start for a bare name on the search path; only programs, as a .cmd script cannot run in
+// the job with its arguments intact.
+function windowsProgram(command: string, env: NodeJS.ProcessEnv): string | null {
+  const isFile = (file: string) => {
+    try {
+      return fs.statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  };
+  if (path.isAbsolute(command) || /[\\/]/.test(command)) return isFile(command) ? path.resolve(command) : null;
+  const pathKey = Object.keys(env).find((key) => key.toUpperCase() === "PATH");
+  const names = /\.(com|exe)$/i.test(command) ? [command] : [`${command}.com`, `${command}.exe`];
+  for (const dir of (pathKey ? env[pathKey] ?? "" : "").split(";").filter(Boolean)) {
+    for (const name of names) if (isFile(path.join(dir, name))) return path.join(dir, name);
+  }
+  return null;
 }
 
-function stopTree(pid: number, child: ReturnType<typeof spawn>): void {
-  if (process.platform === "win32") {
-    // taskkill /T reaches every process the program started; once it is done, or failed, the direct kill ends the
-    // program itself if it is still there.
-    const killer = spawn(taskkill(), ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-    const direct = () => child.kill();
-    killer.on("error", direct);
-    killer.on("exit", direct);
-    return;
-  }
-  try {
-    process.kill(-pid, "SIGTERM");
-  } catch {
-    child.kill("SIGTERM");
-  }
-  // Called off once the program has exited, so it never reaches a later process given the same number.
-  const force = setTimeout(() => {
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {
-      child.kill("SIGKILL");
+// macOS and Linux: claude leads a process group of its own, which every program it starts joins unless it leaves
+// on purpose. Once claude exits, or the run is stopped, the group is ended and the run waits until it is empty.
+function runInGroup(program: ClaudeProgram, args: string[], options: RunOptions): Promise<Finished> {
+  const { signal } = options;
+  return new Promise<Finished>((resolve, reject) => {
+    const child = spawn(program.command[0], [...program.command.slice(1), ...args], {
+      cwd: options.cwd,
+      env: claudeEnv(program.env),
+      stdio: ["pipe", "pipe", "ignore"],
+      detached: true,
+    });
+    let ending = false;
+    let closed = false;
+    let groupGone = false;
+    let code: number | null = null;
+    let failed: NodeJS.ErrnoException | null = null;
+    let settled = false;
+    const settle = (finish: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", endGroup);
+      finish();
+    };
+    const finish = () => {
+      if (!closed || !groupGone) return;
+      settle(() => {
+        if (signal.aborted) return reject(cancelReason(signal));
+        if (failed) return reject(new StartFailure(failed.code ?? "error", failed.code === "ENOENT"));
+        resolve({ code, stdout: output.text(), tooLong: output.tooLong });
+      });
+    };
+    // Only ESRCH shows the group is gone. It is asked to stop, then killed after the grace time; a group still
+    // there after that is reported, not waited on forever.
+    function endGroup() {
+      if (ending || !child.pid) return;
+      ending = true;
+      const leader = child.pid;
+      const started = Date.now();
+      let killed = false;
+      const send = (name: NodeJS.Signals | 0): boolean => {
+        try {
+          process.kill(-leader, name);
+          return true;
+        } catch (error) {
+          const errno = (error as NodeJS.ErrnoException).code;
+          if (errno === "ESRCH") return false;
+          if (errno === "EPERM") return true;
+          throw error;
+        }
+      };
+      const poll = () => {
+        try {
+          if (!killed && Date.now() - started >= STOP_GRACE_MS) {
+            killed = true;
+            send("SIGKILL");
+          }
+          if (!send(0)) {
+            groupGone = true;
+            return finish();
+          }
+        } catch {
+          return settle(() => reject(unconfirmed()));
+        }
+        if (Date.now() - started >= STOP_GRACE_MS + STOP_CONFIRM_MS) return settle(() => reject(unconfirmed()));
+        setTimeout(poll, 50);
+      };
+      try {
+        send("SIGTERM");
+      } catch {
+        return settle(() => reject(unconfirmed()));
+      }
+      poll();
     }
-  }, STOP_GRACE_MS);
-  force.unref();
-  child.once("exit", () => clearTimeout(force));
+    const output = collect(child.stdout, options.stdoutLimit, endGroup);
+    signal.addEventListener("abort", endGroup, { once: true });
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      failed = error;
+      // A program that never started may never close, so its failure settles the run here.
+      if (!child.pid) settle(() => reject(signal.aborted ? cancelReason(signal) : new StartFailure(error.code ?? "error", error.code === "ENOENT")));
+    });
+    child.on("exit", endGroup);
+    child.on("close", (exitCode) => {
+      code = exitCode;
+      closed = true;
+      finish();
+    });
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(options.stdin, "utf8");
+  });
 }
 
 function readResult(run: Finished, spec: ClaudeSend): { model: string; text: string; usage: Record<string, number> | null } {

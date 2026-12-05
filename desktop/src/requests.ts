@@ -8,7 +8,8 @@ export interface EngineProcess {
   on(event: "exit", listener: (code: number) => void): unknown;
 }
 
-const AI_STARTS = new Set(["packdeck.send", "packdeck.account.connect"]);
+// Requests that start an AI program or sign-in, including the routes check that runs Claude Code.
+const AI_STARTS = new Set(["packdeck.send", "packdeck.account.connect", "packdeck.routes"]);
 
 // Hands the panel's requests to the engine process and decides when a quit may go ahead. env is the
 // environment the engine starts with, which on macOS and Linux waits for the login-shell lookup; fork starts
@@ -43,8 +44,8 @@ export function createRequests(options: { env: Promise<NodeJS.ProcessEnv>; fork:
       const answer = new Promise<Answer>((resolve) => pending.set(id, resolve));
       try {
         const env = await options.env;
-        // A quit asked for while this request waited for the lookup finds no engine to stop, so a Send or
-        // sign-in is refused here instead of starting; a settings change already asked for still runs.
+        // A quit asked for while this request waited for the lookup finds no engine to stop, so a Send, sign-in
+        // or routes check is refused here instead of starting; a settings change already asked for still runs.
         if (quitting && AI_STARTS.has(name)) {
           settle(id, { ok: false, message: "Packdeck is closing." });
           return answer;
