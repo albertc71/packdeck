@@ -106,8 +106,9 @@ export interface StateFile {
   version: 1;
   files: Record<string, FileJournal>;
   takeovers: { agent: AgentId; pluginId: string; packId: string }[];
-  // The content hash of each Antigravity copy of a generated plugin, by plugin name, as Packdeck's install left it.
-  antigravityCopies?: Record<string, string>;
+  // Each Antigravity copy of a generated plugin, by plugin name, as Packdeck's install left it: the folder's identity
+  // and its content hash. A bare hash, as earlier versions kept, proves no ownership.
+  antigravityCopies?: Record<string, string | { identity: string; hash: string }>;
 }
 
 export type AgentId = "claude" | "codex" | "antigravity" | "grok";
