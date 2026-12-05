@@ -33,7 +33,9 @@ if (argv.includes("--login")) {
   process.exit(scenario.loginExit ?? 0);
 }
 
-const line = (message) => `${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`;
+// The deep model list is spliced in as text, since some platforms parse a list that deep but cannot stringify it.
+const deep = () => `${'[{"options":'.repeat(scenario.depth)}[]${"}]".repeat(scenario.depth)}`;
+const line = (message) => `${JSON.stringify({ jsonrpc: "2.0", ...message }).replace('"deep-options"', () => deep())}\n`;
 const send = (message) => process.stdout.write(line(message));
 const signedIn = () => !signedInFile || fs.existsSync(signedInFile);
 let nextId = 1000;
@@ -53,8 +55,8 @@ function answerPrompt(id) {
 // model option found by category with values in groups, or the older model choice.
 function modelState() {
   const offered = scenario.offered ?? ["gemini-4-hydrogen"];
-  // A model option whose values sit in groups nested far deeper than the protocol's one level, built as text.
-  if (scenario.modelShape === "deep") return { configOptions: [{ id: "model", category: "model", type: "select", currentValue: current, options: JSON.parse(`${'[{"options":'.repeat(scenario.depth)}[]${"}]".repeat(scenario.depth)}`) }] };
+  // A model option whose values sit in groups nested far deeper than the protocol's one level.
+  if (scenario.modelShape === "deep") return { configOptions: [{ id: "model", category: "model", type: "select", currentValue: current, options: "deep-options" }] };
   if (scenario.modelShape === "models") return { models: { currentModelId: current, availableModels: offered.map((modelId) => ({ modelId, name: modelId })) } };
   if (scenario.modelShape === "grouped") return { configOptions: [{ id: "mode", category: "mode", currentValue: "agent", options: [{ value: "agent", name: "Agent" }] }, { id: "llm", category: "model", type: "select", currentValue: current, options: [{ group: "fast", name: "Fast", options: offered.slice(0, 1).map((value) => ({ value, name: value })) }, { group: "smart", name: "Smart", options: offered.slice(1).map((value) => ({ value, name: value })) }] }] };
   return { configOptions: [{ id: "model", category: "model", type: "select", currentValue: current, options: offered.map((value) => ({ value, name: value })) }] };
