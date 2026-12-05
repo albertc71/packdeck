@@ -8,6 +8,7 @@ import {
   InfoIcon,
   LayersIcon,
   LibraryIcon,
+  ListFilterIcon,
   MoreHorizontalIcon,
   PackageIcon,
   PlusIcon,
@@ -69,11 +70,13 @@ import {
   SidebarRail,
   SidebarTrigger,
 } from "@/components/ui/sidebar"
+import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
+import { Toggle } from "@/components/ui/toggle"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 
@@ -228,6 +231,28 @@ function Showcase() {
           <Switch aria-label="Small" size="sm" defaultChecked />
           <Switch aria-label="Disabled" disabled />
         </Row>
+      </Section>
+
+      <Section title="Toggle">
+        <Row>
+          <Toggle aria-label="Only installed" size="sm" defaultPressed>
+            <ListFilterIcon />
+            Only installed
+          </Toggle>
+          <Toggle aria-label="Show hidden" variant="outline" size="sm">
+            Show hidden
+          </Toggle>
+        </Row>
+      </Section>
+
+      <Section title="Skeleton">
+        <div className="flex items-center gap-3" aria-label="Loading">
+          <Skeleton className="size-8 rounded-full" />
+          <div className="flex flex-col gap-1.5">
+            <Skeleton className="h-3 w-40" />
+            <Skeleton className="h-3 w-24" />
+          </div>
+        </div>
       </Section>
 
       <Section title="Toggle group">

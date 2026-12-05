@@ -4,8 +4,9 @@
 /* shadcn's variants for Base UI state attributes (data-open, data-checked, data-horizontal and others). */
 @import "shadcn/tailwind.css";
 
-/* Geist ships with the app (latin and latin-ext, about 46 KB) so Linux, which has no Segoe UI,
-   does not fall back to the wider DejaVu Sans. build.mjs copies the files into ./fonts beside ui.css. */
+/* Geist is bundled (latin and latin-ext, about 46 KB) so Linux, which has no Segoe UI, does not fall
+   back to the wider DejaVu Sans. build.mjs copies the files into ./fonts beside ui.css; today only the
+   gallery build runs that step, so the packaged app does not carry Geist yet. */
 @font-face {
   font-family: "Geist Variable";
   font-style: normal;

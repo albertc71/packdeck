@@ -55,7 +55,7 @@ Write the colour names as Tailwind classes, such as `bg-background`, `text-muted
 
 The `-soft` names are fills, the `-border` names are outlines, and the `-foreground` names are text on those fills.
 
-Body text is 13 px. Text is set in Geist, which ships with the app (Latin and Latin Extended, about 46 KB, under the SIL Open Font License) so Linux does not fall back to a wider font. Code is set in the system's monospace font.
+Body text is 13 px. Text is set in Geist (Latin and Latin Extended, about 46 KB, under the SIL Open Font License) so Linux does not fall back to a wider font. For now only the gallery build copies it; the packaged app gets it when its screens move onto the design system. Code is set in the system's monospace font.
 
 ### Build
 

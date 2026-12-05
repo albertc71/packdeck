@@ -7,7 +7,6 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { createRequire } from "node:module";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -23,27 +22,23 @@ let page: Page;
 let root: string;
 const problems: string[] = [];
 
-async function freePort(): Promise<number> {
-  const server = net.createServer().listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const { port } = server.address() as net.AddressInfo;
-  server.close();
-  return port;
-}
-
 before(async () => {
   assert.ok(fs.existsSync(gallery), "build the gallery first: node build.mjs --gallery");
   root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-gallery-"));
-  const port = await freePort();
   const electron = createRequire(import.meta.url)("electron") as string;
-  child = spawn(electron, [gallery, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`], { stdio: "ignore" });
-  const endpoint = `http://127.0.0.1:${port}`;
-  for (let tries = 0; ; tries++) {
-    if (child.exitCode !== null) throw new Error(`The gallery exited with ${child.exitCode}`);
-    if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) break;
-    if (tries === 300) throw new Error("The gallery did not open its debugging port");
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
+  // Port 0 lets this Electron pick its own port and print the address, so the test can only ever attach to
+  // (and later close) the window it started, never another app listening on a port it guessed.
+  child = spawn(electron, [gallery, `--user-data-dir=${path.join(root, "user-data")}`, "--remote-debugging-port=0"], { stdio: ["ignore", "ignore", "pipe"] });
+  const endpoint = await new Promise<string>((resolve, reject) => {
+    let printed = "";
+    const timer = setTimeout(() => reject(new Error("The gallery did not open its debugging port")), 30_000);
+    child.stderr!.on("data", (chunk: Buffer) => {
+      printed += chunk;
+      const found = printed.match(/DevTools listening on (ws:\/\/\S+)/);
+      if (found) { clearTimeout(timer); resolve(found[1]); }
+    });
+    child.once("exit", (code) => { clearTimeout(timer); reject(new Error(`The gallery exited with ${code}`)); });
+  });
   browser = await chromium.connectOverCDP(endpoint);
   const context = browser.contexts()[0];
   page = context.pages()[0] ?? (await context.waitForEvent("page"));
@@ -169,9 +164,19 @@ test("status, error, tab and sidebar labels keep 4.5:1 contrast on what is drawn
           const [r, g, b] = rgb.map((v) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
           return 0.2126 * r + 0.7152 * g + 0.0722 * b;
         };
+        // Ancestors' fills, plus any earlier sibling of the element or an ancestor that sits under it, such as
+        // the sidebar's active row behind its count badge. Earlier siblings paint first, so they go underneath.
         const backgrounds = (element: Element) => {
+          const box = element.getBoundingClientRect();
+          const [x, y] = [box.left + box.width / 2, box.top + box.height / 2];
           const layers: string[] = [];
-          for (let at: Element | null = element; at; at = at.parentElement) layers.unshift(getComputedStyle(at).backgroundColor);
+          for (let at: Element | null = element; at; at = at.parentElement) {
+            layers.unshift(getComputedStyle(at).backgroundColor);
+            for (let below = at.previousElementSibling; below; below = below.previousElementSibling) {
+              const under = below.getBoundingClientRect();
+              if (x >= under.left && x <= under.right && y >= under.top && y <= under.bottom) layers.unshift(getComputedStyle(below).backgroundColor);
+            }
+          }
           return layers;
         };
         const selectors = [
@@ -211,6 +216,15 @@ test("text is set in the bundled Geist at 13 px and the page loads with no error
     size: getComputedStyle(document.body).fontSize,
   }));
   assert.deepEqual(font, { geist: true, size: "13px" });
+  // A loaded face proves little on its own (Kbd asks for Geist too), so ask the renderer which font it really
+  // drew a stretch of ordinary body copy with.
+  const session = await page.context().newCDPSession(page);
+  const { root: documentNode } = await session.send("DOM.getDocument");
+  const { nodeId } = await session.send("DOM.querySelector", { nodeId: documentNode.nodeId, selector: "[data-theme=light] [data-slot=card-description]" });
+  await session.send("CSS.enable");
+  const { fonts } = await session.send("CSS.getPlatformFontsForNode", { nodeId });
+  await session.detach();
+  assert.deepEqual(fonts.map((used) => used.familyName), ["Geist"]);
   assert.deepEqual(problems, []);
 });
 
