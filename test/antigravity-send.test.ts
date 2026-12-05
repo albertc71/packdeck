@@ -357,7 +357,12 @@ test("--model switches the session's model through its model option or the older
   // A program's own model option nested far deeper than its groups: its values are not read, and the Send,
   // its stop and its clean-up go on as usual instead of failing outside them.
   write({ offered: ["gemini-4-hydrogen"], modelShape: "deep", depth: 20_000 });
+  // A refused Send leaves no wait of its own behind, which would hold the command open for minutes.
+  const timers = () => process.getActiveResourcesInfo().filter((kind) => kind === "Timeout").length;
+  const waitsBefore = timers();
   await assert.rejects(send({ model: "gemini-4-neon" }), /^PackdeckError: Antigravity does not offer the model gemini-4-neon on this sign-in$/);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(timers(), waitsBefore, "the refused Send left a timer running");
   await send();
   assert.equal(recorded(), "gemini-4-hydrogen");
 });

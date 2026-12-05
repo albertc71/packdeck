@@ -211,6 +211,8 @@ function connect(program: AgyProgram, args: string[], cwd: string, onRequest: Re
         try {
           waiting.onAnswer?.(message.result);
         } catch {
+          // The request has left pending, so the exit no longer settles it; settle it here, or its wait outlives the Send.
+          waiting.reject(new PackdeckError("Antigravity sent a message Packdeck could not read"));
           return unreadable();
         }
         waiting.resolve(message.result);
