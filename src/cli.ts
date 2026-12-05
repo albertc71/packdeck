@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { PackdeckError } from "./store.ts";
 import { engineFromEnv } from "./engine.ts";
+import { visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
@@ -206,12 +207,12 @@ function flags(argv: string[], name: string): string[] {
 }
 
 function emit(value: unknown): void {
-  if (asJson) console.log(JSON.stringify(value, null, 2));
-  else console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
+  if (asJson) console.log(visible(JSON.stringify(value, null, 2)));
+  else console.log(visible(typeof value === "string" ? value : JSON.stringify(value, null, 2)));
 }
 
 main().catch((error) => {
   const message = error instanceof PackdeckError ? error.message : error instanceof Error ? error.message : String(error);
-  console.error(message);
+  console.error(visible(message));
   process.exitCode = 1;
 });

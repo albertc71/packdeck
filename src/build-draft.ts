@@ -179,10 +179,11 @@ function filesOf(home: string, preview: ImportDraft): string {
   return path.join(directory(home, preview.id), folder);
 }
 
-// Folders a validate left behind when it was stopped before or after saving draft.json.
+// Folders a validate left behind when it was stopped before or after saving draft.json, and a draft.json copy a save
+// stopped before renaming.
 function removeLeftovers(dir: string, keep: string | null): void {
   for (const entry of fs.readdirSync(dir)) {
-    if (entry === keep || !(entry === "files" || REVISION.test(entry) || /^(?:incoming|retired)-/.test(entry))) continue;
+    if (entry === keep || !(entry === "files" || REVISION.test(entry) || /^(?:incoming|retired)-/.test(entry) || /^\.draft\.json\..+\.tmp$/.test(entry))) continue;
     try { removeTree(path.join(dir, entry), true); } catch { /* the next validate tries again */ }
   }
 }
@@ -207,7 +208,7 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
     writeFiles(files, reply.files);
     // A file system that changes names, such as one storing another Unicode form, would save other names than
     // the ones checked and shown.
-    const written = listTree(files).sort();
+    const written = buildInventory(files);
     const wanted = reply.files.map((file) => file.path).sort();
     if (written.length !== wanted.length || written.some((name, index) => name !== wanted[index])) throw new PackdeckError("invalid reply: this computer cannot keep every file name as written");
     const preview = describeTree(home, id, BUILT_SOURCE, false, null, packId, BUILT_AUTHOR, null, null, null, "", folder);
@@ -226,9 +227,32 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
   return read(home, id);
 }
 
+// Every entry of a build's files, .git folders included, in one sorted list; anything but a file or folder is refused.
+// The shared hash, scans and file list skip .git folders, which a reply can never hold, so a build's files must list
+// the same here as there: otherwise something was added after the checks and would be saved unchecked.
+function buildInventory(root: string): string[] {
+  const found: string[] = [];
+  const visit = (folder: string) => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const file = path.join(folder, entry.name);
+      if (entry.isDirectory()) visit(file);
+      else if (entry.isFile()) found.push(path.relative(root, file).replaceAll("\\", "/"));
+      else throw new PackdeckError("preview changed; validate the reply again");
+    }
+  };
+  visit(root);
+  return found.sort();
+}
+
+function assertChecked(folder: string, hash: string): void {
+  const listed = listTree(folder).sort();
+  const all = buildInventory(folder);
+  if (all.length !== listed.length || all.some((name, index) => name !== listed[index]) || treeHash(folder) !== hash) throw new PackdeckError("preview changed; validate the reply again");
+}
+
 function currentPreview(home: string, draft: BuildDraft): BuildPreview {
   if (!draft.preview) throw new PackdeckError("validate a reply first");
-  if (treeHash(filesOf(home, draft.preview)) !== draft.preview.hash) throw new PackdeckError("preview changed; validate the reply again");
+  assertChecked(filesOf(home, draft.preview), draft.preview.hash);
   return draft.preview;
 }
 
@@ -275,7 +299,7 @@ export function confirmBuild(home: string, id: string): PackRecord & { builtWith
   try {
     const output = path.join(temporary, "files");
     fs.cpSync(sourceFiles, output, { recursive: true });
-    if (treeHash(output) !== preview.hash) throw new PackdeckError("preview changed; validate the reply again");
+    assertChecked(output, preview.hash);
     const described = describePack(output, preview.packId, BUILT_SOURCE, BUILT_AUTHOR, null, null, null, [], null);
     const files = path.join(target, "files");
     pack = {

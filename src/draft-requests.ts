@@ -64,13 +64,28 @@ const CREDENTIAL_TEXT = [
   /\bAuthorization\s*:\s*(?:Bearer|Basic|token)\s+[A-Za-z0-9._~+/=-]{8,}/i,
 ];
 
-// A credential field written with its value, such as password = "s3cretValue9". The value must look like a real
-// one: eight or more characters holding both a letter and a digit, and not a placeholder like <token> or ${TOKEN}.
-const CREDENTIAL_FIELD = /["']?\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key)["']?\s*[:=]\s*["']?([^\s"'<>${},;]{8,})/gi;
+// A credential field written with its value, in any common notation: password = hunter-secret, DB_PASSWORD=...,
+// "Authorization": "Bearer ...", apiKey: '...'. A name may carry a prefix such as db_ or client-.
+const FIELD_NAMES = "password|passwd|passphrase|pwd|secret|token|authorization|api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token";
+const CREDENTIAL_FIELD = new RegExp(String.raw`(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*(?:${FIELD_NAMES})["']?\s*[:=]\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|((?:Bearer|Basic|Token)\s+[^\s,;}\])]+|[^\s,;}\])]+))`, "gi");
+
+// What a field holds when it is not a credential: a placeholder such as <your key>, ${KEY}, {{key}}, %KEY% or ***,
+// a type or plain word such as string or required, or, unquoted, code that reads it from somewhere such as
+// process.env.KEY or getToken().
+function realValue(raw: string, quoted: boolean): boolean {
+  const value = raw.replace(/^(?:Bearer|Basic|Token)\s+/i, "").trim();
+  if (value.length < 8) return false;
+  if (/[<>{}$%]|\*{3}|\.{3}/.test(value)) return false;
+  if (/your|example|placeholder|change-?me|redacted|dummy|sample|xxxx/i.test(value)) return false;
+  if (/^(?:required|optional|string|boolean|number|undefined|null|none|true|false|empty|unset)$/i.test(value)) return false;
+  if (!quoted && /[.()[\]]/.test(value)) return false;
+  return true;
+}
 
 function credentialField(text: string): boolean {
   for (const match of text.matchAll(CREDENTIAL_FIELD)) {
-    if (/[A-Za-z]/.test(match[1]) && /[0-9]/.test(match[1])) return true;
+    const quoted = match[1] ?? match[2];
+    if (realValue(quoted ?? match[3], quoted !== undefined)) return true;
   }
   return false;
 }
@@ -132,6 +147,11 @@ export function agentLabels(agents: AgentId[]): string {
 // Only Packdeck's own findings go out, as the current scan reports them: never earlier AI findings or replies.
 // Given the files a request shares, only findings about one of those files go out: a finding about another file,
 // or about no single file such as a name clash with the library, can quote or name what is not shared.
+// A clash with a skill already in the library names that other pack, which is not part of this draft: the request
+// keeps what to do about it and leaves the other pack out.
+const LIBRARY_CLASH = "The library already has another skill with this name; one profile cannot hold both, so give this skill a different name.";
+const libraryClash = (finding: CheckReport["findings"][number]) => finding.rule === "name-clash" && finding.file === null && !finding.clash;
+
 export function findingsText(checks: CheckReport | null, sharedFiles?: string[]): string {
   if (!checks) return "[]";
   const inScope = (finding: CheckReport["findings"][number]) => !sharedFiles || (finding.file !== null && sharedFiles.includes(finding.file));
@@ -142,7 +162,7 @@ export function findingsText(checks: CheckReport | null, sharedFiles?: string[])
     blocking: Boolean(finding.blocking),
     file: finding.file,
     line: finding.line,
-    message: finding.message,
+    message: libraryClash(finding) ? LIBRARY_CLASH : finding.message,
   })), null, 2);
 }
 
@@ -159,16 +179,24 @@ export interface DraftRequest {
   reply: string;
 }
 
-// Paths that name a place on some computer rather than in the draft: any Windows drive or network path, and a
-// Unix path into a person's home or a mounted volume. Common system paths such as /usr/bin/env name no one's files
-// and stay. A path ends at a space, quote or bracket, and a sentence's closing dot stays.
-const SEGMENT = String.raw`[^\s"'<>|*?\\/:]*[^\s"'<>|*?\\/:.,;]`;
+// Paths that name a place on some computer rather than in the draft: any Windows drive or network path, and any
+// absolute Unix path of two or more parts outside the shared system folders, so /usr/bin/env stays. A folder inside
+// a path may hold spaces, as in C:\Program Files\Acme Corp\notes, since a separator follows it. The last part ends
+// at a space, quote or bracket, unless up to three more spaced words end in a file extension, as in
+// C:\Notes\secret plan.md; a sentence's closing dot stays. A quoted Windows path is replaced up to its closing quote.
+const SEP = String.raw`(?:\\+|/)`;
+const WORD_END = String.raw`[^\s"'<>|*?\\/:]*[^\s"'<>|*?\\/:.,;]`;
+const WORD = String.raw`[^\s"'<>|*?\\/:]+`;
+const LAST = String.raw`(?:(?:${WORD} +){0,3}${WORD}\.[A-Za-z0-9]{1,8}(?![^\s"'<>|*?\\/:])|${WORD_END})`;
+const INNER = String.raw`[^"'<>|*?\\/:\r\n\t]*[^\s"'<>|*?\\/:]`;
+const FIRST = String.raw`[^\s"'<>|*?\\/:]+`;
+const SYSTEM = "(?:usr|bin|sbin|etc|dev|proc|sys|lib|lib64)(?![^/\\s])";
 const LOCAL_PATHS = [
-  new RegExp(String.raw`(?<![\w~])[A-Za-z]:(?:(?:\\+|/)${SEGMENT})+`, "g"),
-  new RegExp(String.raw`(?<![\w~])[A-Za-z]:(?:\\+|/)`, "g"),
-  new RegExp(String.raw`(?<![\w:/\\])(?:\\{2,}|//)${SEGMENT}(?:(?:\\+|/)${SEGMENT})+`, "g"),
-  new RegExp(String.raw`(?<![\w.~$/-])/(?:Users|home|Volumes|mnt|media)/${SEGMENT}(?:/${SEGMENT})*`, "g"),
-  new RegExp(String.raw`(?<![\w.~$/-])/root(?:/${SEGMENT})*(?![\w-])`, "g"),
+  new RegExp(String.raw`(?<q>\\*["'\x60])[A-Za-z]:${SEP}(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
+  new RegExp(String.raw`(?<![\w~])[A-Za-z]:${SEP}(?:${INNER}${SEP})*(?:${LAST})?`, "g"),
+  new RegExp(String.raw`(?<![\w:/\\~])(?:\\{2,}|//)(?:(?=\S)${INNER}(?=[\\/])|${FIRST})(?:${SEP}${INNER}(?=[\\/]))*(?:${SEP}${LAST})?`, "g"),
+  new RegExp(String.raw`(?<![\w.~$/\\-])/(?!${SYSTEM})${FIRST}(?:/${INNER}(?=/))*/${LAST}`, "g"),
+  new RegExp(String.raw`(?<![\w.~$/\\-])/root(?![\w-])`, "g"),
 ];
 
 // The folders a request must never name: this computer's home folder, the Packdeck library, the temporary folder
@@ -188,16 +216,21 @@ export function withoutLocalPaths(text: string, home: string, others: string[] =
     const pattern = `${parts.join("(?:\\\\+|/)")}(?![\\w-]|\\.[\\w-])`;
     result = result.replace(new RegExp(pattern, process.platform === "win32" ? "gi" : "g"), "~");
   }
-  for (const pattern of LOCAL_PATHS) result = result.replace(pattern, "<local path>");
+  for (const pattern of LOCAL_PATHS) result = result.replace(pattern, (...args) => `${(args.at(-1) as { q?: string }).q ?? ""}<local path>`);
   return result;
 }
 
 // Characters a reader cannot see are written as escapes, so the text shown is every character that is copied.
-const INVISIBLE = /[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]|\uDB40[\uDC00-\uDC7F]/g;
+// Control characters other than tab and line feed are among them: a terminal would act on them, rewriting or
+// hiding what it shows.
+const INVISIBLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]|\uDB40[\uDC00-\uDC7F]/g;
 
 export function visible(text: string): string {
-  return text.replace(INVISIBLE, (match) => Array.from({ length: match.length }, (_, index) => `\\u${match.charCodeAt(index).toString(16).padStart(4, "0")}`).join(""));
+  return text.replace(/\r\n/g, "\n").replace(INVISIBLE, (match) => Array.from({ length: match.length }, (_, index) => `\\u${match.charCodeAt(index).toString(16).padStart(4, "0")}`).join(""));
 }
+
+// Values a prompt receives as JSON text.
+const JSON_VALUES = new Set(["findings", "files", "compatibility"]);
 
 export function finishRequest(
   home: string,
@@ -210,9 +243,17 @@ export function finishRequest(
   reply: string,
   folders: string[] = [],
 ): DraftRequest {
-  const rendered = renderPrompt(promptId, values);
-  const clean = (value: string) => visible(withoutLocalPaths(value, home, folders));
-  const text = clean(rendered.text);
+  const local = (value: string) => withoutLocalPaths(value, home, folders);
+  // Paths are cleaned in each value before it is placed, and in each string of a JSON value before it is written
+  // as JSON: in JSON text a line break is \n, which a Windows path pattern would read as one more folder.
+  const leaves = (value: unknown): unknown => typeof value === "string" ? local(value)
+    : Array.isArray(value) ? value.map(leaves)
+    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [local(key), leaves(item)]))
+    : value;
+  const placed = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, JSON_VALUES.has(key) ? JSON.stringify(leaves(JSON.parse(value)), null, 2) : local(value)]));
+  const rendered = renderPrompt(promptId, placed);
+  const clean = (value: string) => visible(local(value));
+  const text = visible(rendered.text);
   // The parts are screened one by one; this holds the whole finished text to the same rule, so a credential that
   // reached it some other way, such as in a skill name, stops the request instead of going out.
   assertNoCredential(text, "the request");

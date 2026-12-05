@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -150,8 +151,11 @@ function nameToken(pick: <T>(items: readonly T[]) => T, int: (max: number) => nu
 test("a request never carries a credential from the draft's files or this computer's home or library folders", (t) => {
   const { dir, env, engine } = workspace(t);
   const home = os.homedir();
-  // Folders of other computers: a drive path, a network share, and Mac and Linux home folders.
-  const external = ["D:\\Work\\acme-notes", "\\\\fileserver\\team\\notes", "/Users/morgan/notes", "/home/morgan/notes"];
+  // Folders of other computers: a drive path, a network share, Mac and Linux home folders, other Unix folders, and
+  // Windows and Unix folders with spaces in their names. Each holds a word found nowhere else, so a part of it left
+  // behind is caught as well as the whole.
+  const external = ["D:\\Work\\acme-notes", "\\\\fileserver\\team\\notes", "/Users/morgan/notes", "/home/morgan/notes", "/srv/acme/client-ledger", "C:\\Program Files\\Acme Corp\\ledgerkeep", "/opt/acme corp/morgan-tools", "\\\\file server\\team docs\\boardroom"];
+  const pieces = ["acme-notes", "fileserver", "morgan", "client-ledger", "acme corp", "ledgerkeep", "file server", "team docs", "boardroom"];
   const locals = [...spellings(home), ...spellings(env.PACKDECK_HOME), ...spellings(os.tmpdir()), ...external.flatMap(spellings)];
   const { int, pick } = random(51220260);
   const field = (secrets: string[]) => {
@@ -183,7 +187,7 @@ test("a request never carries a credential from the draft's files or this comput
   };
   const holdsNothing = (text: string, secrets: string[], label: string, also: string[] = []) => {
     for (const secret of secrets) assert.equal(text.includes(secret.toLowerCase()), false, `${label}: ${secret}`);
-    for (const local of [...locals, ...also]) assert.equal(text.includes(local.toLowerCase()), false, `${label}: ${local}`);
+    for (const local of [...locals, ...pieces, ...also]) assert.equal(text.includes(local.toLowerCase()), false, `${label}: ${local}`);
   };
   for (let index = 0; index < 60; index += 1) {
     const secrets: string[] = [];
@@ -228,4 +232,72 @@ test("a request never carries a credential from the draft's files or this comput
   // Many requests went out, so the rule was checked on real request text and not only on refusals. A fix request
   // is refused whenever a file holds a credential, so fewer than half go out.
   assert.ok(sent > 100, `sent ${sent} of 300 requests`);
+});
+// Intent: the review of the AI build part asked that a validate stopped on either side of the draft.json save, its
+// one commit point, never loses the last good preview. Rule: a validate that fails at any one file-system step, or
+// stops there as a killed process would, leaves the draft holding its earlier preview or the new one, whole and
+// usable, and the next validate leaves only the record and its current files. A validate makes about a dozen
+// file-system writes, so every stop point is tried on the real engine rather than a sample.
+const MUTATORS = ["mkdirSync", "mkdtempSync", "writeFileSync", "renameSync", "rmSync", "unlinkSync", "rmdirSync", "copyFileSync", "cpSync", "chmodSync"] as const;
+
+// Counts file-system writes into the drafts folder and fails write number `at`: only that one when the step fails;
+// when the process stops there, every later write anywhere fails too. The library lock's own writes are not counted:
+// a lock left by a failed release is the lock's own concern, and one left by a stopped process is recovered below.
+function interrupt(drafts: string, at: number | null, mode: "fails" | "stops") {
+  const originals = Object.fromEntries(MUTATORS.map((name) => [name, fs[name]]));
+  let calls = 0;
+  for (const name of MUTATORS) {
+    (fs as Record<string, unknown>)[name] = (...args: unknown[]) => {
+      const counted = path.resolve(String(args[0])).startsWith(drafts + path.sep);
+      if (counted) calls += 1;
+      if (at !== null && ((counted && calls === at) || (mode === "stops" && calls >= at))) throw Object.assign(new Error("interrupted"), { code: "EIO" });
+      return (originals[name] as (...values: unknown[]) => unknown)(...args);
+    };
+  }
+  return { calls: () => calls, restore: () => Object.assign(fs, originals) };
+}
+
+test("a validate stopped or failing at any file-system step keeps the earlier preview or the new one whole, and the next validate cleans up", (t) => {
+  const { env, engine } = workspace(t);
+  const reply = (round: number) => JSON.stringify({ name: "notes", description: `Round ${round}.`, files: [{ path: "notes/SKILL.md", text: SKILL }, { path: "notes/reference/round.md", text: `Round ${round}.\n` }] });
+  const start = (earlier: boolean) => {
+    const id = (engine.stageBuild("Keep notes", [], "skill") as { id: string }).id;
+    if (earlier) engine.validateDraft(id, reply(1));
+    return { id, folder: path.join(env.PACKDECK_HOME, "drafts", id) };
+  };
+  const ended = spawnSync(process.execPath, ["-e", ""]).pid!;
+  const drafts = path.resolve(env.PACKDECK_HOME, "drafts");
+  let tried = 0;
+  for (const earlier of [false, true]) {
+    const measured = start(earlier);
+    const probe = interrupt(drafts, null, "fails");
+    try { engine.validateDraft(measured.id, reply(2)); } finally { probe.restore(); }
+    const steps = probe.calls();
+    assert.ok(steps >= 4, `a validate made ${steps} writes`);
+    for (const mode of ["fails", "stops"] as const) {
+      for (let at = 1; at <= steps; at += 1) {
+        const label = `${earlier ? "with" : "without"} an earlier preview, ${mode} at write ${at} of ${steps}`;
+        const { id, folder } = start(earlier);
+        const stop = interrupt(drafts, at, mode);
+        // A failure after the save may be passed over, since the new preview is already whole.
+        try { engine.validateDraft(id, reply(2)); } catch (error) { assert.match((error as Error).message, /interrupted/, label); } finally { stop.restore(); }
+        // A stopped process leaves its library lock behind, naming a process that is no longer running.
+        const owner = path.join(env.PACKDECK_HOME, ".write-lock", "owner.json");
+        if (mode === "stops" && fs.existsSync(owner)) fs.writeFileSync(owner, JSON.stringify({ pid: ended }));
+        const record = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8"));
+        const round = record.preview ? record.preview.description : null;
+        assert.ok((earlier ? ["Round 1.", "Round 2."] : [null, "Round 2."]).includes(round), `${label}: preview ${round}`);
+        if (round !== null) {
+          assert.equal(tree(path.join(folder, record.preview.filesFolder)).get("notes/reference/round.md"), `${round}\n`, label);
+          assert.equal((engine.check(id) as { blocked: boolean }).blocked, false, label);
+        }
+        engine.validateDraft(id, reply(3));
+        const kept = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8")).preview.filesFolder;
+        assert.deepEqual(fs.readdirSync(folder).sort(), ["draft.json", kept].sort(), label);
+        engine.cancelDraft(id);
+        tried += 1;
+      }
+    }
+  }
+  assert.ok(tried >= 16, `tried ${tried} stop points`);
 });
