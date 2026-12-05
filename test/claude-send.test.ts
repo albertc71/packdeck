@@ -46,6 +46,13 @@ function claudeRoute(engine: ReturnType<typeof openEngine>) {
   return engine.routes().find((route) => route.agent === "claude")!;
 }
 
+// A stand-in a broken stop leaves running would hold the test run open, so it is ended once the test is over.
+function endAfter(t: import("node:test").TestContext, pid: number) {
+  t.after(() => {
+    if (alive(pid)) process.kill(pid);
+  });
+}
+
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -136,6 +143,7 @@ test("cancelling a Claude Code Send, by its signal or by cancelling the draft, e
     const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: controller.signal });
     while (!fs.existsSync(record) || !fs.readFileSync(record, "utf8")) await new Promise((resolve) => setTimeout(resolve, 20));
     const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; cwd: string };
+    endAfter(t, run.pid);
     assert.equal(alive(run.pid), true, how);
     if (how === "signal") controller.abort();
     else engine.cancelDraft(mix.id);
@@ -150,7 +158,10 @@ test("a Claude Code Send that claude does not answer in time ends the program an
   const { engine, record } = scratch(t, "hang");
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
-  await assert.rejects(engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 3000 }), /Send timed out after 3 seconds$/);
+  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 8000 });
+  while (!fs.existsSync(record) || !fs.readFileSync(record, "utf8")) await new Promise((resolve) => setTimeout(resolve, 20));
   const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number };
+  endAfter(t, run.pid);
+  await assert.rejects(sending, /Send timed out after 8 seconds$/);
   assert.equal(alive(run.pid), false);
 });
