@@ -107,17 +107,18 @@ test("an engine that exits answers every waiting request and lets the quit go ah
 
 // Intent: Cancel ends the child, and when Packdeck cannot tell that it did, the person is told so before the app
 // quits.
-test("a quit whose stop of AI work could not be confirmed shows the engine's message before quitting", async () => {
-  const { requests, resolveEnv, engines, quits, shown } = setup();
-  resolveEnv({});
-  const sending = requests.request("packdeck.send", { draftId: "d1" });
-  await tick();
-  const engine = engines[0];
-  assert.equal(requests.beginQuit(), true);
-  const message = "Packdeck could not confirm that Claude Code and the programs it started have stopped";
-  engine.answer(engine.sent[0].id, { ok: false, message });
-  engine.answer(engine.sent[1].id, { ok: false, message });
-  assert.deepEqual(await sending, { ok: false, message, id: engine.sent[0].id });
-  assert.deepEqual(shown, [`${message} (quits so far: 0)`]);
-  assert.equal(quits(), 1);
+test("a quit whose stop of AI work could not be confirmed shows the engine's message before quitting, whichever answer comes first", async () => {
+  for (const order of [[0, 1], [1, 0]]) {
+    const { requests, resolveEnv, engines, quits, shown } = setup();
+    resolveEnv({});
+    const sending = requests.request("packdeck.send", { draftId: "d1" });
+    await tick();
+    const engine = engines[0];
+    assert.equal(requests.beginQuit(), true);
+    const message = "Packdeck could not confirm that Claude Code and the programs it started have stopped";
+    for (const index of order) engine.answer(engine.sent[index].id, { ok: false, message });
+    assert.deepEqual(await sending, { ok: false, message, id: engine.sent[0].id });
+    assert.deepEqual(shown, [`${message} (quits so far: 0)`], String(order));
+    assert.equal(quits(), 1);
+  }
 });

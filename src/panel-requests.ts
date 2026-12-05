@@ -62,11 +62,14 @@ function signInSessions(engine: Engine) {
 export function createPanelRequests(engine = engineFromEnv()) {
   const signIns = signInSessions(engine);
   const sends = new Map<AbortController, Promise<unknown>>();
+  // Kept for the quit whenever it comes, even after its Send has already answered: a program may still run.
+  let unconfirmed: StopNotConfirmed | null = null;
   async function tracked<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const controller = new AbortController();
     const running = work(controller.signal);
-    // Kept for the quit: an error saying a program may still run, and nothing else.
-    sends.set(controller, running.then(() => undefined, (error) => (error instanceof StopNotConfirmed ? error : undefined)));
+    sends.set(controller, running.catch((error) => {
+      if (error instanceof StopNotConfirmed) unconfirmed ??= error;
+    }));
     try {
       return await running;
     } finally {
@@ -135,11 +138,10 @@ export function createPanelRequests(engine = engineFromEnv()) {
     // Asked when the app quits: a Send or sign-in stops at once and applies nothing. The answer comes only
     // after each has finished stopping, so the quit never ends one halfway through writing an account or
     // draft; settings changes, which must not be cut off, keep the quit waiting on their own. When Packdeck
-    // could not confirm a program it started has stopped, the answer is that error instead.
+    // could not confirm that a program one of them started has stopped, now or earlier, the answer is that error.
     "packdeck.stop-ai": async () => {
       for (const controller of sends.keys()) controller.abort();
-      const [outcomes] = await Promise.all([Promise.all([...sends.values()]), Promise.allSettled([signIns.stopAll()])]);
-      const unconfirmed = outcomes.find((outcome) => outcome !== undefined);
+      await Promise.allSettled([...sends.values(), signIns.stopAll()]);
       if (unconfirmed) throw unconfirmed;
       return { stopped: true };
     },

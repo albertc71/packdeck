@@ -99,7 +99,7 @@ export interface ClaudeState {
 // Asks the program for its help and its sign-in status. Ready needs every Send flag and a Claude plan sign-in
 // with Anthropic as the provider; an API key or a cloud provider is no plan, and there is no paid fallback.
 // Aborting the signal ends the check's program and rejects with the signal's reason; the check's own time limit
-// leaves the route off instead.
+// leaves the route off instead. A check whose stop Packdeck could not confirm rejects with StopNotConfirmed.
 export async function claudeState(program: ClaudeProgram | null | undefined, signal?: AbortSignal): Promise<ClaudeState> {
   const off = (note: string): ClaudeState => ({ state: "off", account: null, note });
   if (!program) return off(NOT_FOUND);
@@ -157,8 +157,9 @@ export interface ClaudeSend {
   signal: AbortSignal;
 }
 
-// Runs one Send and reads claude's JSON result. Aborting the signal ends the program and everything it started,
-// and the call settles only once all of it has stopped, so nothing outlives a cancelled Send.
+// Runs one Send and reads claude's JSON result. Aborting the signal ends the program and what it started in its
+// job (Windows) or process group (macOS and Linux); the call settles once that is confirmed, or rejects with
+// StopNotConfirmed when it cannot be.
 export async function sendWithClaude(program: ClaudeProgram, spec: ClaudeSend): Promise<{ model: string; text: string; usage: Record<string, number> | null }> {
   if (!/^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,99}$/.test(spec.model)) throw new PackdeckError("--model needs a Claude model name or alias, such as sonnet");
   spec.signal.throwIfAborted();
@@ -212,8 +213,10 @@ interface RunOptions {
   stdoutLimit: number;
 }
 
-// A run settles only once claude and every program it started have stopped, however it ended: claude answering,
-// a cancel, a time limit or too much output. Whatever claude left running is ended when claude itself exits.
+// A run resolves only once claude's job or process group is empty and its output has closed, however it ended:
+// claude answering, a cancel, a time limit or too much output; what claude left in it is ended when claude itself
+// exits. When either cannot be confirmed in time, the run rejects with StopNotConfirmed instead. A program that
+// left the process group on purpose, which only macOS and Linux allow, is beyond Packdeck's reach.
 function runProgram(program: ClaudeProgram, args: string[], options: RunOptions): Promise<Finished> {
   if (options.signal.aborted) return Promise.reject(cancelReason(options.signal));
   return process.platform === "win32" ? runInJob(program, args, options) : runInGroup(program, args, options);
@@ -366,6 +369,14 @@ function runInGroup(program: ClaudeProgram, args: string[], options: RunOptions)
       signal.removeEventListener("abort", endGroup);
       finish();
     };
+    // Packdeck stops waiting without claiming anything stopped: it lets go of claude's pipes and process so that
+    // Packdeck itself can still exit, and reports that it could not confirm the stop.
+    const giveUp = () => settle(() => {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.unref();
+      reject(unconfirmed());
+    });
     const finish = () => {
       if (!closed || !groupGone) return;
       settle(() => {
@@ -405,23 +416,21 @@ function runInGroup(program: ClaudeProgram, args: string[], options: RunOptions)
             // cannot end or see; the run reports that instead of waiting on it.
             if (!closed) {
               setTimeout(() => {
-                if (closed) return;
-                child.stdout.destroy();
-                settle(() => reject(unconfirmed()));
+                if (!closed) giveUp();
               }, STOP_CONFIRM_MS).unref();
             }
             return finish();
           }
         } catch {
-          return settle(() => reject(unconfirmed()));
+          return giveUp();
         }
-        if (Date.now() - started >= STOP_GRACE_MS + STOP_CONFIRM_MS) return settle(() => reject(unconfirmed()));
+        if (Date.now() - started >= STOP_GRACE_MS + STOP_CONFIRM_MS) return giveUp();
         setTimeout(poll, 50);
       };
       try {
         send("SIGTERM");
       } catch {
-        return settle(() => reject(unconfirmed()));
+        return giveUp();
       }
       poll();
     }

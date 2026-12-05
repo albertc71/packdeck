@@ -1054,8 +1054,8 @@ function emptyGroup(leader: number, deadline: number, command: string, home: str
 // holds no process, and at the time limit ends the whole job and waits for that. The job also ends if the launcher
 // itself is stopped. Packdeck tracks nothing by process id. The job is named, so a later Packdeck can tell whether
 // it still holds a program, and the launcher writes how the command ended to a file only once that is confirmed:
-// "exited", "stopped" at the time limit or on a cancel, or "not-started". A launcher that ends any other way
-// confirms nothing.
+// "exited", "stopped" at the time limit or on a cancel, or "not-started", also when a cancel came before the
+// command was let run. A launcher that ends any other way confirms nothing.
 export const jobLauncher = `$ErrorActionPreference = 'Stop'
 # Progress records would reach the command's error output, which Packdeck reads.
 $ProgressPreference = 'SilentlyContinue'
@@ -1110,6 +1110,8 @@ public static class PackdeckJob {
   public static int Outcome;
   // True from the command's start until the launcher confirms it and everything it started have stopped.
   public static bool Running;
+  // True when a cancel came before the command ran any of its own code.
+  public static bool NeverRan;
 
   static bool Empty(IntPtr job, IntPtr accounting) {
     // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1) holds ActiveProcesses at byte 40.
@@ -1123,6 +1125,7 @@ public static class PackdeckJob {
     if (string.IsNullOrEmpty(cancel)) cancel = null;
     // A cancel can arrive while PowerShell is still starting; then the command never starts.
     if (cancel != null && File.Exists(cancel)) {
+      NeverRan = true;
       Outcome = 1;
       return 1;
     }
@@ -1163,7 +1166,8 @@ public static class PackdeckJob {
       throw;
     }
     // One that arrived while the command was being created leaves it suspended; the wait below ends the job.
-    if (cancel == null || !File.Exists(cancel)) ResumeThread(info.thread);
+    if (cancel != null && File.Exists(cancel)) NeverRan = true;
+    else ResumeThread(info.thread);
     IntPtr accounting = Marshal.AllocHGlobal(48);
     uint code = 1;
     bool exited;
@@ -1227,6 +1231,10 @@ public static class PackdeckJob {
   exit 1
 }
 if ([PackdeckJob]::Running -or [PackdeckJob]::Outcome -eq 2) { exit 1 }
+if ([PackdeckJob]::Outcome -eq 1 -and [PackdeckJob]::NeverRan) {
+  [IO.File]::WriteAllText($result, 'not-started')
+  exit 1
+}
 if ([PackdeckJob]::Outcome -eq 1) {
   [IO.File]::WriteAllText($result, 'stopped')
   exit 1
