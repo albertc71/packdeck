@@ -15,8 +15,11 @@ import { cancelImport, hardenedGit, stageImport } from "../src/import-draft.ts";
 import { describePack } from "../src/store.ts";
 import { parseLink } from "../src/link-source.ts";
 import { fetchPublic, openTunnel, type NetworkOptions, type ResolvedAddress, type TransportResponse } from "../src/net-guard.ts";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
-import { answer, fixture, fixtureGitEnv, githubAddress, gitTrace, localGithubFixture, refList, runGit, stageLocalGithub, type FixtureServer } from "./local-git.ts";
+import tls from "node:tls";
+import { answer, fixture, fixtureGitEnv, githubAddress, githubCertificate, gitTrace, localGithubFixture, refList, runGit, stageLocalGithub, type FixtureServer } from "./local-git.ts";
 
 function workspace() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-link-"));
@@ -486,7 +489,7 @@ test("Git runs no hooks, LFS filters, credential helpers or submodules that the 
   assert.ok(started.length > 0);
   for (const child of started) {
     const words = child.split(" ");
-    assert.match(words[0], /^git(-remote-https)?$/, child);
+    assert.match(words[0], /^git(-remote-https?)?$/, child);
     assert.equal(words.some((word) => /^(submodule|clone|credential|lfs)$/.test(word)), false, child);
   }
   const files = path.join(env.PACKDECK_HOME, "drafts", draft.id, "files");
@@ -676,7 +679,7 @@ test("Git's settings clear a credential helper that the person's Git configurati
     spawnSync("git", [...args, "credential", "fill"], { cwd: dir, env: { ...env, GIT_TRACE2_EVENT: trace }, input: "protocol=https\nhost=github.com\n\n", encoding: "utf8" });
     return fs.readFileSync(trace, "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((event) => event.event === "child_start" && JSON.stringify(event.argv).includes(marker.replaceAll("\\", "/")));
   };
-  const hardened = hardenedGit(new URL("https://github.com/example/skills.git"), { address: "140.82.112.3", family: 4 }, path.join(dir, "no-hooks"));
+  const hardened = hardenedGit(path.join(dir, "no-hooks"));
   assert.deepEqual(ask(hardened, path.join(dir, "hardened.json")), []);
   // Without those settings the same configuration starts the helper, so the check above can fail.
   assert.equal(ask([], path.join(dir, "plain.json")).length, 1);
@@ -817,7 +820,7 @@ test("Git keeps a fetched pack as received instead of unpacking it into loose ob
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   // The fixture has fewer than 100 objects, which Git would otherwise write out one file each,
-  // so what it stores would no longer be bounded by what the tunnel let through.
+  // so what it stores would no longer be bounded by what the forwarder let through.
   const repo = localGithubFixture(dir);
   const draft = await stageLocalGithub(env, repo);
   assert.ok("choices" in draft);
@@ -834,7 +837,7 @@ test("a Git download over the size limit stops while it is still arriving", asyn
   const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), randomBytes(150 * 1024 * 1024)));
   const seen = { sent: 0 };
   await assert.rejects(stageLocalGithub(env, repo, undefined, {}, [], seen), /10,000-file or 100 MB limit/);
-  // The fixture's server stops once the tunnel closes at 100 MB, with at most a few megabytes
+  // The fixture's server stops once the forwarder stops at 100 MB, with at most a few megabytes
   // already in flight.
   assert.ok(seen.sent < 110 * 1024 * 1024, `the server sent ${seen.sent} bytes`);
   const { commands } = gitTrace(dir);
@@ -920,137 +923,135 @@ test("a Git source whose refs list as more than a fifth of 100 MB stages its def
   assert.equal(runGit(repo, ["rev-parse", "--verify", "refs/heads/topic/15999/refs/heads/topic/branch-number-15999"]), head);
   for (const oldProtocol of [true, false]) {
     const what = oldProtocol ? "protocol version 0" : "protocol version 2";
-    // A stage that fails is reported as what it resolved to, with its message, so the assertions
-    // below name it.
-    const resolve = (link?: string) => stageLocalGithub(env, repo, link, {}, [], { sent: 0, oldProtocol }).then((draft) => "choices" in draft ? draft.version : "no draft", (error: Error) => error.message.slice(0, 400));
+    // A stage that fails is reported as its message and the Git commands it ran, so the assertions
+    // below tell a refused or stalled fetch from a failed ref lookup.
+    const resolve = (link?: string) => stageLocalGithub(env, repo, link, {}, [], { sent: 0, oldProtocol }).then((draft) => "choices" in draft ? draft.version : "no draft", (error: Error) => `${error.message.slice(0, 400)} (Git ran: ${gitTrace(dir).commands.slice(-8).join(" ")})`);
     assert.equal(await resolve(), head, what);
     assert.equal(await resolve(`https://github.com/example/skills/tree/topic/branch-number-15999/${deep}`), branch, what);
     fs.rmSync(path.join(env.PACKDECK_HOME, "drafts"), { recursive: true, force: true });
   }
 });
 
-test("Git's tunnel reaches only the named site at the checked address and closes past the byte limit", async (t) => {
-  // A stand-in for the Git host on this computer, sending 3,000 bytes to whoever connects.
-  let connections = 0;
-  const host = net.createServer((socket) => {
-    connections++;
-    socket.end(Buffer.alloc(3000, 7));
+// A stand-in for a Git host on this computer, with the fixture's certificate for github.com, and the
+// connection to it that Packdeck's forwarder makes in place of one to github.com's address.
+async function gitHost(t: test.TestContext, handle: (request: http.IncomingMessage, body: string, response: http.ServerResponse) => void) {
+  const host = https.createServer(githubCertificate(), (request, response) => {
+    let body = "";
+    request.on("data", (chunk: Buffer) => { body += chunk.toString("latin1"); });
+    request.on("end", () => handle(request, body, response));
   });
   await new Promise<void>((resolve) => host.listen(0, "127.0.0.1", resolve));
-  t.after(() => host.close());
+  t.after(() => new Promise((resolve) => { host.closeAllConnections(); host.close(resolve); }));
   const port = (host.address() as net.AddressInfo).port;
-  const through = async (maxBytes: number, authority: string, signedIn = true, laterLimit?: number) => {
+  return (_address: ResolvedAddress, _port: number, servername: string | undefined) => tls.connect({ host: "127.0.0.1", port, servername, ca: githubCertificate().cert });
+}
+
+// A request as Git sends it to the forwarder; `got` follows the bytes of the answer as they come.
+// A connection closed before any answer, as when the byte limit stops it, leaves status 0.
+function ask(url: string, method = "GET", body = "") {
+  const answer = { status: 0, got: 0, done: false };
+  const finished = new Promise<typeof answer>((resolve) => {
+    const request = http.request(url, { method, agent: false }, (response) => {
+      answer.status = response.statusCode ?? 0;
+      response.on("data", (chunk: Buffer) => { answer.got += chunk.length; });
+      response.on("error", () => {});
+      response.on("close", () => { answer.done = true; resolve(answer); });
+    });
+    request.on("error", () => { answer.done = true; resolve(answer); });
+    request.end(body);
+  });
+  return { answer, finished };
+}
+
+const gitRemote = new URL("https://github.com/example/skills.git");
+const refsPath = "/example/skills.git/info/refs?service=git-upload-pack";
+const packPath = "/example/skills.git/git-upload-pack";
+
+test("Git's forwarder passes on only the smart protocol's requests for the one repository, over https to the checked address, and stops past the byte limit", async (t) => {
+  const seen: { method?: string; url?: string; host?: string; encoding?: string }[] = [];
+  let compress = false;
+  const connect = await gitHost(t, (request, _body, response) => {
+    seen.push({ method: request.method, url: request.url, host: request.headers.host, encoding: String(request.headers["accept-encoding"]) });
+    if (compress) response.setHeader("content-encoding", "gzip");
+    response.end(Buffer.alloc(3000, 7));
+  });
+  const through = async (maxBytes: number, where: string, options: { method?: string; secret?: boolean; laterLimit?: number } = {}) => {
     let over = false;
-    const tunnel = await openTunnel("github.com:443", { address: "127.0.0.1", family: 4 }, port, maxBytes, () => { over = true; });
-    if (laterLimit !== undefined) tunnel.holdAfter(Infinity, laterLimit);
+    const tunnel = await openTunnel(gitRemote, githubAddress, maxBytes, () => { over = true; }, connect);
+    if (options.laterLimit !== undefined) tunnel.holdAfter(Infinity, options.laterLimit);
     try {
-      const url = new URL(tunnel.url);
-      const client = net.connect(Number(url.port), url.hostname);
-      const password = signedIn ? `Proxy-Authorization: Basic ${Buffer.from(`${url.username}:${url.password}`).toString("base64")}\r\n` : "";
-      client.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n${password}\r\n`);
-      const chunks: Buffer[] = [];
-      client.on("data", (chunk) => chunks.push(chunk));
-      await new Promise((resolve) => client.on("close", resolve));
-      const answer = Buffer.concat(chunks);
-      const split = answer.indexOf("\r\n\r\n");
-      return { status: answer.subarray(0, answer.indexOf("\r\n")).toString(), body: answer.length - split - 4, over };
+      const { answer, finished } = ask((options.secret === false ? new URL(tunnel.url).origin : tunnel.url) + where, options.method);
+      await within(finished, `the answer to ${where}`);
+      return { status: answer.status, body: answer.got, over };
     } finally {
       tunnel.close();
     }
   };
-  const whole = await through(5000, "github.com:443");
-  assert.deepEqual(whole, { status: "HTTP/1.1 200 Connection established", body: 3000, over: false });
-  const cut = await through(1000, "github.com:443");
+  const whole = await through(5000, refsPath);
+  assert.deepEqual(whole, { status: 200, body: 3000, over: false });
+  // The host is asked for exactly what Git asked, under its own name, with nothing compressed.
+  assert.deepEqual(seen.at(-1), { method: "GET", url: refsPath, host: "github.com", encoding: "identity" });
+  const cut = await through(1000, refsPath);
   assert.equal(cut.over, true);
   assert.ok(cut.body <= 1000, String(cut.body));
-  // A limit given with a hold replaces the one the tunnel opened with, either way.
-  const lowered = await through(5000, "github.com:443", true, 1000);
+  // A limit given with a hold replaces the one the forwarder opened with, either way.
+  const lowered = await through(5000, refsPath, { laterLimit: 1000 });
   assert.equal(lowered.over, true);
   assert.ok(lowered.body <= 1000, String(lowered.body));
-  const raised = await through(1000, "github.com:443", true, 5000);
+  const raised = await through(1000, refsPath, { laterLimit: 5000 });
   assert.deepEqual(raised, whole);
-  const before = connections;
-  const elsewhere = await through(5000, "example.com:443");
-  assert.equal(elsewhere.status, "HTTP/1.1 403 Forbidden");
-  assert.equal(connections, before);
-  // Another program on this computer that can reach the port but was not given the password.
-  const stranger = await through(5000, "github.com:443", false);
-  assert.equal(stranger.status, "HTTP/1.1 407 Proxy Authentication Required");
-  assert.equal(connections, before);
+  const before = seen.length;
+  // Another repository, the dumb protocol's file downloads and a request of the wrong kind.
+  for (const [where, method] of [["/example/other.git/info/refs?service=git-upload-pack", "GET"], ["/example/skills.git/objects/info/packs", "GET"], [packPath, "GET"], [refsPath, "POST"]]) {
+    assert.equal((await through(5000, where, { method })).status, 404, `${method} ${where}`);
+  }
+  // Another program on this computer that can reach the port but was not given the random path.
+  assert.equal((await through(5000, refsPath, { secret: false })).status, 403);
+  assert.equal(seen.length, before);
+  // An answer compressed on the way would reach Git larger than the bytes counted.
+  compress = true;
+  assert.equal((await through(5000, refsPath)).status, 502);
 });
 
-test("Git's tunnel holds what the source sends past the counting allowance until released", async (t) => {
-  // A stand-in for the Git host on this computer: 3,000 bytes, then it closes, as a source whose
-  // whole pack is sent before the pack's object count is read.
-  let hostClosed!: Promise<unknown>;
-  const host = net.createServer((socket) => {
-    hostClosed = new Promise((resolve) => socket.on("close", resolve));
-    socket.end(Buffer.alloc(3000, 7));
-  });
-  await new Promise<void>((resolve) => host.listen(0, "127.0.0.1", resolve));
-  t.after(() => host.close());
-  const tunnel = await openTunnel("github.com:443", { address: "127.0.0.1", family: 4 }, (host.address() as net.AddressInfo).port, 5000, () => {});
+test("Git's forwarder holds what an answer to a pack request brings past the counting allowance until released", async (t) => {
+  // The whole pack is sent before the pack's object count is read.
+  const connect = await gitHost(t, (_request, _body, response) => response.end(Buffer.alloc(3000, 7)));
+  const tunnel = await openTunnel(gitRemote, githubAddress, 5000, () => {}, connect);
   t.after(() => tunnel.close());
   tunnel.holdAfter(1000, 5000);
-  const url = new URL(tunnel.url);
-  const client = net.connect(Number(url.port), url.hostname);
-  const connected = new Promise((resolve) => host.once("connection", resolve));
-  client.write(`CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\nProxy-Authorization: Basic ${Buffer.from(`${url.username}:${url.password}`).toString("base64")}\r\n\r\n`);
-  const chunks: Buffer[] = [];
-  client.on("data", (chunk) => chunks.push(chunk));
-  const closed = new Promise((resolve) => client.on("close", resolve));
-  const body = () => {
-    const answer = Buffer.concat(chunks);
-    const split = answer.indexOf("\r\n\r\n");
-    return split < 0 ? 0 : answer.length - split - 4;
-  };
-  await within(connected, "the tunnel to reach the host");
-  await within(hostClosed, "the host to send everything and close");
+  const { answer, finished } = ask(tunnel.url + packPath, "POST", "0032want 0123456789012345678901234567890123456789\n00000009done\n");
   // The read that crosses the allowance is the one held, however the 3,000 bytes were split.
-  await until(() => tunnel.received > 1000, "the tunnel to read past the allowance");
-  // Fifty turns of the event loop give anything the tunnel wrote time to reach the client.
+  await until(() => tunnel.received > 1000, "the forwarder to read past the allowance");
+  // Fifty turns of the event loop give anything the forwarder wrote time to reach the client.
   for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setTimeout(resolve, 1));
-  assert.ok(body() <= 1000, `${body()} bytes passed before release`);
+  assert.ok(answer.got <= 1000, `${answer.got} bytes passed before release`);
+  assert.equal(answer.done, false);
   tunnel.release();
-  await within(closed, "the client to receive everything after release");
-  assert.equal(body(), 3000);
+  await within(finished, "the client to receive everything after release");
+  assert.equal(answer.got, 3000);
 });
 
-test("Git's tunnel passes the answer to Git's first request whatever its size and allows each later request the counting allowance, but no smaller record", async (t) => {
-  // A stand-in for the Git host on this computer, answering each thing the client sends in turn:
-  // a list of refs longer than the allowance, then 800 bytes each time.
-  const answers = [2000, 800, 800];
-  const host = net.createServer((socket) => socket.on("data", () => socket.write(Buffer.alloc(answers.shift() ?? 0, 7))));
-  await new Promise<void>((resolve) => host.listen(0, "127.0.0.1", resolve));
-  t.after(() => host.close());
-  const tunnel = await openTunnel("github.com:443", { address: "127.0.0.1", family: 4 }, (host.address() as net.AddressInfo).port, 100000, () => {});
+test("Git's forwarder passes the list of refs whatever its size and gives each pack request's answer the counting allowance", async (t) => {
+  // The list of refs, whether asked for alone or by protocol version 2's ls-refs command, is longer
+  // than the allowance; each pack request is answered by the next size in turn.
+  const packs = [800, 800, 1500];
+  const connect = await gitHost(t, (request, body, response) => {
+    response.end(Buffer.alloc(request.method === "GET" || body.startsWith("0014command=ls-refs") ? 2000 : packs.shift() ?? 0, 7));
+  });
+  const tunnel = await openTunnel(gitRemote, githubAddress, 100000, () => {}, connect);
   t.after(() => tunnel.close());
   tunnel.holdAfter(1000, 100000);
-  const url = new URL(tunnel.url);
-  const client = net.connect(Number(url.port), url.hostname);
-  t.after(() => client.destroy());
-  client.write(`CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\nProxy-Authorization: Basic ${Buffer.from(`${url.username}:${url.password}`).toString("base64")}\r\n\r\n`);
-  const chunks: Buffer[] = [];
-  client.on("data", (chunk) => chunks.push(chunk));
-  const body = () => {
-    const answer = Buffer.concat(chunks);
-    const split = answer.indexOf("\r\n\r\n");
-    return split < 0 ? -1 : answer.length - split - 4;
-  };
-  await until(() => body() === 0, "the tunnel to connect");
-  // A TLS record as Git's TLS sends it: type 23 is application data, 22 a handshake message.
-  const record = (type: number, length: number) => Buffer.concat([Buffer.from([type, 3, 3, length >> 8, length & 255]), Buffer.alloc(length)]);
-  // The answer to the first request passes whatever its size.
-  client.write(record(23, 300));
-  await until(() => body() === 2000, "the answer to the first request");
-  client.write(record(23, 300));
-  await until(() => body() === 2800, "the answer to the second request");
-  // A key update or a closing alert is far smaller than a request, and a handshake message is no
-  // request, so the next answer crosses the 1,000 bytes allowed after the second request.
-  client.write(Buffer.concat([record(23, 40), record(22, 300)]));
-  await until(() => tunnel.received === 3600, "the tunnel to read the third answer");
+  const whole = async (where: string, method = "GET", body = "") => (await within(ask(tunnel.url + where, method, body).finished, `the answer to ${method} ${where}`)).got;
+  assert.equal(await whole(refsPath), 2000);
+  assert.equal(await whole(packPath, "POST", "0014command=ls-refs\n0000"), 2000);
+  // Each answer that could bring a pack has the allowance to itself: two of 800 bytes pass.
+  assert.equal(await whole(packPath, "POST", "0011command=fetch0000"), 800);
+  assert.equal(await whole(packPath, "POST", "0011command=fetch0000"), 800);
+  const { answer, finished } = ask(tunnel.url + packPath, "POST", "0011command=fetch0000");
+  await until(() => tunnel.received === 7100, "the forwarder to read the last answer");
   for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setTimeout(resolve, 1));
-  assert.equal(body(), 2800);
+  assert.ok(answer.got <= 1000, `${answer.got} bytes passed before release`);
   tunnel.release();
-  await until(() => body() === 3600, "the third answer after release");
+  await within(finished, "the last answer after release");
+  assert.equal(answer.got, 1500);
 });

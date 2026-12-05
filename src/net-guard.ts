@@ -1,7 +1,9 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import dns from "node:dns";
+import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import tls from "node:tls";
 import { PackdeckError } from "./store.ts";
 
 export interface ResolvedAddress {
@@ -23,9 +25,9 @@ export type Transport = (url: URL, address: ResolvedAddress, signal: AbortSignal
 export interface NetworkOptions {
   lookup?: (host: string) => Promise<ResolvedAddress[]>;
   transport?: Transport;
-  // Opens the Git tunnel's connection to the checked address; like transport, it must connect to
-  // exactly that address.
-  connect?: (address: ResolvedAddress, port: number) => net.Socket;
+  // Opens the https connection that carries Git's requests to the checked address; like transport,
+  // it must connect to exactly that address.
+  connect?: (address: ResolvedAddress, port: number, servername: string | undefined) => tls.TLSSocket;
 }
 
 export const FETCH_LIMIT_BYTES = 100 * 1024 * 1024;
@@ -131,6 +133,8 @@ export async function resolvePublic(url: URL, network: NetworkOptions = {}, sign
   return addresses[0];
 }
 
+const defaultConnect = (address: ResolvedAddress, port: number, servername: string | undefined) => tls.connect({ host: address.address, port, family: address.family, servername });
+
 const defaultTransport: Transport = (url, address, signal) => new Promise((resolve, reject) => {
   const request = https.request(url, {
     method: "GET",
@@ -157,122 +161,81 @@ export function stopReason(signal: AbortSignal): PackdeckError {
   return signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError("download took too long");
 }
 
-// The smallest TLS record that counts as a request from Git: an HTTP request's line and headers
-// alone take more, and the records TLS itself may send while an answer arrives, such as a key
-// update or a closing alert, far less.
-const REQUEST_RECORD_BYTES = 160;
-
 export interface Tunnel {
+  // Where Git sends its requests for the repository, in place of the repository's own address.
   url: string;
-  // The bytes the source has sent through every tunnel so far.
+  // The bytes the source has sent through every request so far.
   readonly received: number;
-  // Holds what the source sends once `bytes` more have arrived, until release, so Git can finish
-  // nothing past that point before the caller has read what it needs from Git first. The answer to
-  // Git's first request from then on, its list of refs, passes whatever its size, and each later
-  // request allows `bytes` more. From then on the tunnel closes once the source has sent maxBytes
-  // in all.
+  // From now on, holds what the source sends in answer to a request that can bring a pack once
+  // `bytes` of that answer have arrived, until release, so Git can finish nothing past that point
+  // before the caller has read what it needs from Git first. From then on every request stops once
+  // the source has sent maxBytes in all.
   holdAfter(bytes: number, maxBytes: number): void;
   release(): void;
   close(): void;
 }
 
-// A proxy on this computer that Git's https traffic goes through. It opens tunnels only to the
-// authority Git was given and only to the checked address, and it counts what the source sends:
-// once that passes maxBytes it closes every tunnel and calls overLimit, so Git cannot keep
-// writing past the limit while nothing is watching. Other programs on this computer can reach
-// the port too, so a tunnel opens only for a request carrying the random password in url, which
-// is handed to Git alone.
-export function openTunnel(authority: string, address: ResolvedAddress, port: number, maxBytes: number, overLimit: () => void, connect = (to: ResolvedAddress, toPort: number) => net.connect({ host: to.address, port: toPort, family: to.family })): Promise<Tunnel> {
+// Git's https goes through Packdeck rather than straight to the source: Git sends plain HTTP to
+// this server on this computer, which passes only the smart protocol's two requests for the one
+// repository on, over https to the checked address alone. Seeing Git's requests whole, it knows
+// which answers can bring a pack: those to upload-pack's requests with a body, other than a request
+// for the list of refs. It counts what the source sends; once that passes maxBytes it stops every
+// request and calls overLimit, so Git cannot keep writing past the limit while nothing is watching.
+// Other programs on this computer can reach the port too, so a request is served only on the
+// random path in url, which is handed to Git alone.
+export function openTunnel(remote: URL, address: ResolvedAddress, maxBytes: number, overLimit: () => void, connect: NonNullable<NetworkOptions["connect"]> = defaultConnect): Promise<Tunnel> {
   let received = 0;
-  let holdAt: number | null = null;
   let holdBytes: number | null = null;
-  let requests = 0;
   const held: (() => void)[] = [];
-  const password = randomBytes(32).toString("hex");
-  const expected = Buffer.from(`packdeck:${password}`);
-  const authorized = (head: string) => {
-    const given = /^proxy-authorization:[ \t]*basic[ \t]+([A-Za-z0-9+/=]+)[ \t]*\r?$/im.exec(head)?.[1];
-    const decoded = given ? Buffer.from(given, "base64") : Buffer.alloc(0);
-    return decoded.length === expected.length && timingSafeEqual(decoded, expected);
+  const secret = Buffer.from(`/${randomBytes(32).toString("hex")}`);
+  const repository = remote.pathname.replace(/\/+$/, "");
+  const port = Number(remote.port || 443);
+  const host = remote.hostname.replace(/^\[|\]$/g, "");
+  const servername = net.isIP(host) ? undefined : host;
+  const open = new Set<{ destroy(): void }>();
+  const track = <T extends { destroy(): void; once(event: "close", listener: () => void): unknown }>(item: T) => {
+    open.add(item);
+    item.once("close", () => open.delete(item));
+    return item;
   };
-  const sockets = new Set<net.Socket>();
-  const track = (socket: net.Socket) => {
-    sockets.add(socket);
-    socket.on("close", () => sockets.delete(socket));
-    socket.on("error", () => socket.destroy());
-  };
-  const closeAll = () => { for (const socket of sockets) socket.destroy(); };
-  const server = net.createServer((client) => {
-    track(client);
-    let head = Buffer.alloc(0);
-    const request = (chunk: Buffer) => {
-      head = Buffer.concat([head, chunk]);
-      const end = head.indexOf("\r\n\r\n");
-      if (end < 0) {
-        if (head.length > 8192) client.destroy();
+  const closeAll = () => { for (const item of open) item.destroy(); };
+  const server = http.createServer((request, response) => {
+    track(response);
+    const given = Buffer.from(request.url ?? "", "latin1");
+    const target = given.length > secret.length && timingSafeEqual(given.subarray(0, secret.length), secret) ? given.subarray(secret.length).toString("latin1") : null;
+    // The dumb protocol, which downloads whole packs and loose objects by name, is never passed on.
+    const allowed = (request.method === "GET" && target === `${repository}/info/refs?service=git-upload-pack`) || (request.method === "POST" && target === `${repository}/git-upload-pack`);
+    if (!allowed) {
+      request.resume();
+      response.writeHead(target === null ? 403 : 404).end();
+      return;
+    }
+    // A request for the list of refs starts with that command, in protocol version 2's framing.
+    let start = "";
+    request.on("data", (chunk: Buffer) => { if (start.length < 32) start += chunk.subarray(0, 32).toString("latin1"); });
+    const headers: http.OutgoingHttpHeaders = { host: remote.host, "accept-encoding": "identity" };
+    for (const name of ["user-agent", "accept", "content-type", "content-encoding", "content-length", "git-protocol"]) {
+      if (request.headers[name] !== undefined) headers[name] = request.headers[name];
+    }
+    const upstream = track(https.request({ method: request.method, path: target, headers, createConnection: () => connect(address, port, servername) }, (answer) => {
+      track(answer);
+      // An answer compressed on the way would reach Git larger than what was counted.
+      const encoding = answer.headers["content-encoding"];
+      if (encoding !== undefined && encoding !== "identity") {
+        answer.destroy();
+        response.writeHead(502).end();
         return;
       }
-      client.off("data", request);
-      const line = head.subarray(0, head.indexOf("\r\n")).toString("latin1");
-      if (line !== `CONNECT ${authority} HTTP/1.1` && line !== `CONNECT ${authority} HTTP/1.0`) {
-        client.end("HTTP/1.1 403 Forbidden\r\n\r\n");
-        return;
+      const passed: http.OutgoingHttpHeaders = {};
+      for (const name of ["content-type", "content-length", "cache-control", "www-authenticate"]) {
+        if (answer.headers[name] !== undefined) passed[name] = answer.headers[name];
       }
-      if (!authorized(head.subarray(0, end).toString("latin1"))) {
-        client.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"packdeck\"\r\n\r\n");
-        return;
-      }
-      client.pause();
-      const upstream = connect(address, port);
-      track(upstream);
-      // What the source sent before it closed still reaches Git once a hold on it is released.
-      // A source that closes normally has everything already written reach Git before the
-      // client's end; a failed connection ends the client at once. A cutoff or a cancel closes
-      // every socket itself.
+      response.writeHead(answer.statusCode ?? 502, passed);
+      const holdAt = request.method === "POST" && !start.startsWith("0014command=ls-refs") && holdBytes !== null ? received + holdBytes : null;
+      // The source may finish while a part of its answer is held; Git's answer ends only after it.
       let waiting = false;
       let ended = false;
-      upstream.on("close", (failed) => {
-        ended = true;
-        if (waiting) return;
-        if (failed) client.destroy();
-        else client.end();
-      });
-      client.on("close", () => upstream.destroy());
-      // Git's TLS keeps each record's type and length in the clear. Git sends a request, an
-      // application data record of at least REQUEST_RECORD_BYTES, only once it has read the whole
-      // answer to its last one; while an answer arrives over HTTP/1.1 it sends nothing that large,
-      // and the source cannot make it. A pack comes only in answer to a request with a body, never
-      // the first, which asks for the list of refs.
-      let header = Buffer.alloc(0);
-      let skip = 0;
-      const watch = (chunk: Buffer) => {
-        for (let at = 0; at < chunk.length;) {
-          if (skip > 0) {
-            const take = Math.min(skip, chunk.length - at);
-            skip -= take;
-            at += take;
-            continue;
-          }
-          const take = Math.min(5 - header.length, chunk.length - at);
-          header = Buffer.concat([header, chunk.subarray(at, at + take)]);
-          at += take;
-          if (header.length < 5) break;
-          skip = header.readUInt16BE(3);
-          if (header[0] === 23 && skip >= REQUEST_RECORD_BYTES && holdBytes !== null) holdAt = ++requests === 1 ? null : received + holdBytes;
-          header = Buffer.alloc(0);
-        }
-      };
-      upstream.once("connect", () => {
-        client.write("HTTP/1.1 200 Connection established\r\n\r\n");
-        if (end + 4 < head.length) {
-          watch(head.subarray(end + 4));
-          upstream.write(head.subarray(end + 4));
-        }
-        client.on("data", watch);
-        client.pipe(upstream);
-        client.resume();
-      });
-      upstream.on("data", (data: Buffer) => {
+      answer.on("data", (data: Buffer) => {
         received += data.length;
         if (received > maxBytes) {
           closeAll();
@@ -281,35 +244,40 @@ export function openTunnel(authority: string, address: ResolvedAddress, port: nu
         }
         const send = () => {
           waiting = false;
-          if (ended) client.end(data);
-          else if (client.write(data)) upstream.resume();
-          else client.once("drain", () => upstream.resume());
+          if (ended) response.end(data);
+          else if (response.write(data)) answer.resume();
+          else response.once("drain", () => answer.resume());
         };
-        upstream.pause();
-        if (holdAt !== null && received > holdAt) {
+        answer.pause();
+        if (holdAt !== null && holdBytes !== null && received > holdAt) {
           waiting = true;
           held.push(send);
         } else send();
       });
-    };
-    client.on("data", request);
+      answer.on("end", () => {
+        ended = true;
+        if (!waiting) response.end();
+      });
+      answer.on("error", () => response.destroy());
+    }));
+    upstream.on("error", () => response.destroy());
+    response.on("close", () => upstream.destroy());
+    request.pipe(upstream);
   });
+  server.on("connection", (socket) => track(socket));
   return new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
       const { port: local } = server.address() as net.AddressInfo;
       resolve({
-        url: `http://packdeck:${password}@127.0.0.1:${local}`,
+        url: `http://127.0.0.1:${local}${secret.toString("latin1")}`,
         get received() { return received; },
         holdAfter(bytes, limit) {
           holdBytes = bytes;
-          requests = 0;
-          holdAt = received + bytes;
           maxBytes = limit;
         },
         release() {
           holdBytes = null;
-          holdAt = null;
           for (const send of held.splice(0)) send();
         },
         close() { server.close(); closeAll(); },
