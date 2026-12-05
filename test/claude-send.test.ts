@@ -198,24 +198,27 @@ test("cancelling a Claude Code Send after claude wrote its whole reply ends the 
 });
 
 // Intent: Cancel ends the child. On Windows a Send's program starts only after PowerShell has started and built
-// its job, a second or more after the Send began; a cancel in that time means claude never starts.
-test("a Claude Code Send cancelled while Windows is still starting its program never starts claude", { skip: process.platform !== "win32", timeout: 60_000 }, async (t) => {
+// its job, a second or more after the Send began; a cancel in that time ends the Send before claude does any work.
+test("a Claude Code Send cancelled while Windows is still starting its program ends before the program does any work", { skip: process.platform !== "win32", timeout: 60_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const record = path.join(root, "claude-run.json");
-  const program = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", standIn], env: { ...process.env, CLAUDE_STAND_IN: "signed-in", CLAUDE_STAND_IN_RECORD: record } };
+  const started = path.join(root, "started");
+  // cmd.exe writes its mark within milliseconds of starting, before the launcher's cancel could end it; the node
+  // stand-in takes longer to start than that, so it could not show a program that started and was then ended.
+  const cmd = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
+  const program = { command: [cmd, "/d", "/c", "echo", `started>>${started}`, "&", "rem"], env: process.env };
   const controller = new AbortController();
   const sending = sendWithClaude(program, { system: "Send prompt", request: "Only testing skills", model: "sonnet", maxOutputBytes: 64 * 1024, signal: controller.signal });
   controller.abort(new Error("cancelled for the test"));
   await assert.rejects(sending, /^Error: cancelled for the test$/);
-  assert.equal(fs.existsSync(`${record}.launches`), false);
+  assert.equal(fs.existsSync(started), false);
 });
 
 // Intent: Cancel ends the child, and when Packdeck cannot tell that it did, the person hears that rather than that
 // the Send was cancelled. Ending the launcher that holds claude's job from outside leaves no confirmation.
 test("when Packdeck cannot confirm claude stopped, a cancelled Send, a cancelled draft, a cancelled check and the quit's stop say so and apply nothing", { skip: process.platform !== "win32", timeout: 120_000 }, async (t) => {
   const unconfirmed = /^PackdeckError: Packdeck could not confirm that Claude Code and the programs it started have stopped$/;
-  const taskkill = path.join(process.env.SystemRoot ?? "C:\Windows", "System32", "taskkill.exe");
+  const taskkill = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
   for (const how of ["signal", "cancel draft", "check", "stop-ai"]) {
     const { engine, record } = scratch(t, how === "check" ? "hang-help" : "hang");
     const requests = createPanelRequests(engine);
@@ -308,6 +311,21 @@ test("a Claude Code Send ends what claude left running when it exited, even a pr
     assert.equal(alive(run.descendant), false, mode);
     assert.deepEqual(sent.draft.selection, ["S1"], mode);
   }
+});
+
+// Intent: Cancel ends the child, and when Packdeck cannot tell that it did, the person hears that. On macOS and
+// Linux a program that left claude's process group is beyond Packdeck's reach; one holding the output open fails
+// the Send after a bounded wait instead of holding it forever.
+test("a Claude Code Send whose output a program outside claude's process group holds open fails as an unconfirmed stop and applies nothing", { skip: process.platform === "win32", timeout: 60_000 }, async (t) => {
+  const { engine, record } = scratch(t, "outside-group-holds-output");
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 40_000 });
+  while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
+  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { descendant: number };
+  endAfter(t, run.descendant);
+  await assert.rejects(sending, /^PackdeckError: Packdeck could not confirm that Claude Code and the programs it started have stopped$/);
+  assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
 // Intent: Claude Code answers on its own sign-in, so Packdeck's accounts folder, which only the Codex and Grok Build

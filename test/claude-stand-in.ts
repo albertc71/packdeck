@@ -19,12 +19,13 @@ function record(stdin: string, descendant?: number) {
 }
 
 // A program claude started that keeps running after claude exits, as a tool or helper process could. With
-// holdOutput it writes to claude's own standard output, so that output stays open while it runs.
-function startDescendant(holdOutput: boolean): number {
+// holdOutput it writes to claude's own standard output, so that output stays open while it runs. With leaveGroup
+// on macOS and Linux it starts a process group of its own, as a program can on purpose.
+function startDescendant(holdOutput: boolean, leaveGroup = false): number {
   // On Windows Node puts a child it starts in a job that ends it with its parent, which would end this program
   // before Packdeck's own cleanup is tested; detached keeps it in Packdeck's job only. On macOS and Linux detached
   // would leave Packdeck's process group, so there it stays attached.
-  const detached = process.platform === "win32";
+  const detached = process.platform === "win32" || leaveGroup;
   const child = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { stdio: ["ignore", holdOutput ? "inherit" : "ignore", "ignore"], detached });
   child.unref();
   return child.pid!;
@@ -59,6 +60,9 @@ if (args[0] === "--help" && mode === "hang-help") {
     process.stdout.write(JSON.stringify(reply()));
     record(stdin, startDescendant(false));
     setInterval(() => undefined, 1000);
+  } else if (mode === "outside-group-holds-output") {
+    record(stdin, startDescendant(true, true));
+    process.stdout.write(JSON.stringify(reply()));
   } else if (mode === "leaves-descendant" || mode === "descendant-holds-output") {
     record(stdin, startDescendant(mode === "descendant-holds-output"));
     process.stdout.write(JSON.stringify(reply()));
