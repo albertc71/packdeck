@@ -79,9 +79,14 @@ export function isPublicAddress(address: string): boolean {
   }
   if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((group) => group === 0)) return isPublicAddress(embedded(groups[6], groups[7]));
   if (groups[0] === 0x2002) return isPublicAddress(embedded(groups[1], groups[2]));
-  // 2001::/23 holds protocol assignments (Teredo, benchmarking, ORCHID and a few anycast services), none a source's
-  // host; 3fff::/20 is the second documentation prefix.
-  if (groups[0] === 0x2001 && groups[1] < 0x200) return false;
+  // 2001::/23 holds protocol assignments, mostly not globally reachable (Teredo, benchmarking, the retired ORCHID).
+  // The IANA registry marks these more-specific entries in it globally reachable, so they stay public: the PCP, TURN
+  // and DNS-SD SRP anycast addresses 2001:1::1-3, AMT 2001:3::/32, AS112 2001:4:112::/48, ORCHIDv2 2001:20::/28
+  // and drone remote ID 2001:30::/28. 3fff::/20 is the second documentation prefix.
+  if (groups[0] === 0x2001 && groups[1] < 0x200) {
+    const anycast = groups[1] === 1 && groups.slice(2, 7).every((group) => group === 0) && groups[7] >= 1 && groups[7] <= 3;
+    return anycast || groups[1] === 3 || (groups[1] === 4 && groups[2] === 0x112) || (groups[1] >= 0x20 && groups[1] <= 0x3f);
+  }
   if (groups[0] === 0x3fff && groups[1] < 0x1000) return false;
   if ((groups[0] & 0xfe00) === 0xfc00) return false;
   if ((groups[0] & 0xffc0) === 0xfe80 || (groups[0] & 0xffc0) === 0xfec0) return false;
