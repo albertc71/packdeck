@@ -185,8 +185,11 @@ test("cancelling a Claude Code Send while claude is being checked ends the check
   assert.deepEqual(run.args, ["--help"]);
   assert.deepEqual(run.cwdEntries, []);
   assert.notEqual(path.resolve(run.cwd), path.resolve(os.tmpdir()));
+  const cancelled = Date.now();
   controller.abort();
   await assert.rejects(sending, /Send cancelled$/);
+  // The check gives up by itself after 30 seconds; a cancel that reached it ends it well before then.
+  assert.ok(Date.now() - cancelled < 15_000, `the cancel took ${Date.now() - cancelled} ms`);
   assert.equal(alive(run.pid), false);
   assert.equal(fs.existsSync(run.cwd), false);
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
