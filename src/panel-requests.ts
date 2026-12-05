@@ -194,7 +194,7 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.setting.agentDraftSave": ({ mode }: { mode: "app" | "typed-name" }) => engine.setAgentDraftSave(mode),
     "packdeck.read": ({ pack, skill, file, relativePath }: { pack: string; skill: string; file?: string; relativePath?: string }) =>
       engine.read(pack, skill, file, relativePath),
-    "packdeck.restore": () => { engine.restore(); return { restored: true, effects: EFFECTS }; },
+    "packdeck.restore": () => ({ restored: true, effects: [...EFFECTS, ...engine.restore()] }),
     // Drafts: build with AI, review a link or folder, mix profiles, and save. A reply is the pasted text, parsed
     // strictly by the engine. Each draft staged here gets a thread that keeps its requests and replies.
     "packdeck.draft.build": ({ text, agents, kind }: { text: string; agents: string[]; kind: string }) => {

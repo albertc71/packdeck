@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancelImport, inspectImport, stageImport } from "../src/import-draft.ts";
 import { engineFromEnv } from "../src/engine.ts";
+import { packFilesRoot } from "../src/paths.ts";
 import { localGitTransport } from "./local-git-transport.ts";
 import { localGithubFixture, stageLocalGithub } from "./local-git.ts";
 
@@ -113,6 +114,23 @@ test("a review of a source@skill import leaves out a skill nested inside the cho
     assert.deepEqual(request.shared.map((file: { path: string }) => file.path), ["skills/grill-with-docs/SKILL.md", "skills/grill-with-docs/reference.md"], review);
     assert.doesNotMatch(request.prompt.text, /nested docs|Nested notes/, review);
   }
+});
+
+// The ask keeps hooks and tool servers only as the bytes a person agrees to; a repository link arrives as a plain file
+// holding its target's path, so Save never keeps one as a file a hook runs.
+test("saving a staged plugin keeps its hook files but never one the repository stores as a link", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir, undefined, path.join(root, "fixtures", "toolkit"), [["hooks/format.js", "../servers/notes.js"]]);
+  const preview = await stageLocalGithub(env, repo);
+  assert.deepEqual(preview.pluginParts, { kept: ["commands", "agents", "hooks", "mcpServers"], listedOnly: [] });
+  const engine = engineFromEnv(env);
+  engine.validateDraft(preview.id, { selection: preview.choices.map((choice) => choice.code) });
+  const saved = engine.confirmDraft(preview.id);
+  const files = packFilesRoot(env.PACKDECK_HOME!, saved.id);
+  assert.ok(fs.existsSync(path.join(files, "hooks", "guard.sh")), "a plain hook file is kept");
+  assert.ok(fs.existsSync(path.join(files, "servers", "notes.js")), "a plain server file is kept");
+  assert.equal(fs.existsSync(path.join(files, "hooks", "format.js")), false);
 });
 
 test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {

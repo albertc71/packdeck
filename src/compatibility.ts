@@ -1,7 +1,7 @@
 import type { AgentId } from "./types.ts";
 
 // Bump when a rule below changes, so a stored draft says which rules it was judged by.
-export const COMPATIBILITY_VERSION = 2;
+export const COMPATIBILITY_VERSION = 3;
 
 export type PartKind = "skills" | "commands" | "agents" | "hooks" | "mcpServers" | "lspServers";
 export type Support = "loads" | "as-skill" | "desktop-only" | "unconfirmed" | "no";
@@ -63,21 +63,40 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
 // person's yes to each. Language servers are listed but left alone.
 export const PACKDECK_SWITCHES: PartKind[] = ["skills", "commands", "agents", "hooks", "mcpServers"];
 
-// Which agents load each part Packdeck writes into a profile's plugin. Antigravity's hooks and tool servers use its
-// own files and names, so Packdeck does not write them for it.
-export const PACKDECK_WRITES: Record<"command" | "agent" | "hook" | "server", string[]> = {
-  command: ["Claude Code", "Codex as a skill", "Antigravity as a skill when it installs the plugin"],
-  agent: ["Claude Code", "Antigravity"],
-  hook: ["Claude Code", "Codex desktop app"],
-  server: ["Claude Code", "Codex"],
+// What Packdeck writes into a profile's plugin for each agent, as each agent was seen loading it. Codex desktop hooks
+// were not seen running, so Packdeck makes no claim for them; Antigravity gets its own hooks.json, only for the events
+// and tools it names, and its own mcp_config.json. Grok Build profile switches are unavailable.
+export const PACKDECK_WRITES_FOR: Record<AgentId, PartKind[]> = {
+  claude: ["skills", "commands", "agents", "hooks", "mcpServers"],
+  codex: ["skills", "commands", "mcpServers"],
+  antigravity: ["skills", "commands", "agents", "hooks", "mcpServers"],
+  grok: [],
 };
+
+const KIND_PART: Record<"command" | "agent" | "hook" | "server", PartKind> = { command: "commands", agent: "agents", hook: "hooks", server: "mcpServers" };
+
+// Which agents load each part Packdeck writes into a profile's plugin.
+export const PACKDECK_WRITES: Record<"command" | "agent" | "hook" | "server", string[]> = Object.fromEntries(
+  (Object.keys(KIND_PART) as (keyof typeof KIND_PART)[]).map((kind) => [
+    kind,
+    AGENTS.filter(({ id }) => PACKDECK_WRITES_FOR[id].includes(KIND_PART[kind])).map(({ id, label }) =>
+      RULES[id][KIND_PART[kind]].support === "as-skill" ? `${label} as a skill` : id === "antigravity" && kind === "hook" ? `${label} for the events and tools it names` : label,
+    ),
+  ]),
+) as Record<"command" | "agent" | "hook" | "server", string[]>;
+// Codex documents plugin hooks for its desktop app only, which was not available to check, and may read the same
+// hooks file; the yes prompt says so rather than leaving it out.
+PACKDECK_WRITES.hook.push("possibly the Codex desktop app, which Packdeck has not checked");
 
 export interface AgentFit {
   agent: AgentId;
   label: string;
   manifest: string;
-  parts: { part: PartKind; support: Support; runsCode: boolean; note?: string }[];
+  // throughPackdeck: Packdeck writes this part for this agent; otherwise the agent loads it only from the pack
+  // installed as its own plugin.
+  parts: { part: PartKind; support: Support; runsCode: boolean; throughPackdeck: boolean; note?: string }[];
   works: "yes" | "partial" | "no";
+  worksThroughPackdeck: "yes" | "partial" | "no";
 }
 
 export interface Compatibility {
@@ -97,11 +116,12 @@ export function compatibilityFor(present: Iterable<string>): Compatibility {
     agents: AGENTS.map(({ id, label, manifest }) => {
       const rows = parts.map((part) => {
         const rule = RULES[id][part];
-        return { part, support: rule.support, runsCode: Boolean(rule.runsCode), ...(rule.note ? { note: rule.note } : {}) };
+        const loads = rule.support === "loads" || rule.support === "as-skill";
+        return { part, support: rule.support, runsCode: Boolean(rule.runsCode), throughPackdeck: loads && PACKDECK_WRITES_FOR[id].includes(part), ...(rule.note ? { note: rule.note } : {}) };
       });
-      const loaded = rows.filter((row) => row.support === "loads" || row.support === "as-skill").length;
-      const works = rows.length === 0 ? "no" : loaded === rows.length ? "yes" : loaded === 0 ? "no" : "partial";
-      return { agent: id, label, manifest, parts: rows, works };
+      const fit = (count: number) => (rows.length === 0 || count === 0 ? "no" : count === rows.length ? "yes" : "partial");
+      const works = fit(rows.filter((row) => row.support === "loads" || row.support === "as-skill").length);
+      return { agent: id, label, manifest, parts: rows, works, worksThroughPackdeck: fit(rows.filter((row) => row.throughPackdeck).length) };
     }),
   };
 }

@@ -2,12 +2,12 @@ import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
+import { activeCopies, apply, clashes, discoverTakeovers, restore, stillActive, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { configHarnessesForRoot, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
-import { quarantineSkill, restoreQuarantinedSkill } from "./quarantine.ts";
-import { approvedNow, loadApprovals, saveApprovals } from "./approvals.ts";
+import { quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
+import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES } from "./compatibility.ts";
 import { packParts, type ExecPart } from "./plugin-parts.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
@@ -859,39 +859,53 @@ export function openEngine(options: EngineOptions) {
         chosen = packs.filter((pack) => profile.members.some((member) => member.packId === pack.id && member.skillName === undefined));
       }
       const approvals = loadApprovals(options.home);
+      const active = activeCopies(options.home, options.homes, approvals);
+      const takeovers = discoverTakeovers(options.homes, packs);
       return chosen.flatMap((pack) => {
         const filesRoot = packFilesRoot(options.home, pack.id);
+        // An agent can run the pack's own installed plugin, parts included, without any yes given here.
+        const native = takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
         return packParts(filesRoot, pack).flatMap((parts) => {
           const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
-          const text = [...parts.commands, ...parts.agents].map((part) => ({ kind: part.kind, packId: pack.id, root, name: part.name, file: part.file, loadedBy: PACKDECK_WRITES[part.kind] }));
-          return [...text, ...[...parts.hooks, ...parts.servers].map((part) => describePart(part, root, approvals))];
+          const text = [...parts.commands, ...parts.agents].map((part) => ({
+            kind: part.kind,
+            packId: pack.id,
+            root,
+            name: part.name,
+            file: part.file,
+            ...(part.embedded.length > 0 ? { leftOut: part.embedded } : {}),
+            loadedBy: PACKDECK_WRITES[part.kind],
+          }));
+          return [...text, ...[...parts.hooks, ...parts.servers].map((part) => describePart(part, approvals, active, native))];
         });
       });
     },
     // Records a person's yes to one hook or tool server, for the exact hash they were shown.
-    allowPart(id: string, hash: string): ApplyReport | null {
+    allowPart(id: string, hash: string): ApplyReport | { effects: string[] } {
       const part = findPart(options.home, id);
       if (part.refused) throw new PackdeckError(`the ${part.label} cannot be switched on: ${part.refused}`);
       if (part.hash !== hash) throw new PackdeckError(`the ${part.label} changed since it was shown; list it again`);
       const approvals = loadApprovals(options.home).filter((approval) => approval.id !== id);
       approvals.push({ id, packId: part.packId, kind: part.kind, config: part.config, key: part.key, hash: part.hash, command: part.command, at: new Date().toISOString() });
-      saveApprovals(options.home, approvals);
-      return reapply(options, part.packId);
+      return reapply(options, part.packId, approvals);
     },
-    denyPart(id: string): ApplyReport | null {
+    denyPart(id: string): ApplyReport | { effects: string[] } {
       const approvals = loadApprovals(options.home);
       const found = approvals.find((approval) => approval.id === id);
       if (!found) throw new PackdeckError(`no yes recorded for ${id}`);
-      saveApprovals(options.home, approvals.filter((approval) => approval.id !== id));
-      return reapply(options, found.packId);
+      return reapply(options, found.packId, approvals.filter((approval) => approval.id !== id));
     },
-    restore() {
-      const failed = restore(options.home, options);
+    // Returns notices for agent copies that still hold a hook or tool server. Quarantined skill folders go back after
+    // the settings and plugins, and any that cannot are named with those notices.
+    restore(): string[] {
+      const notices = restore(options.home, options);
       saveProfiles(options.home, loadProfiles(options.home).map((profile) => ({ ...profile, on: false })));
       saveSwitches(options.home, []);
+      const failed = restoreAllQuarantined(options.home, options.allowRoots).failed;
       if (failed.length > 0) {
-        throw new PackdeckError(`Restored settings, but ${failed.length} quarantined folder(s) stayed in disabled: ${failed.map((f) => `${f.entry.name} (${f.error})`).join("; ")}`);
+        throw new PackdeckError(`Restored settings, but ${failed.length} quarantined folder(s) stayed in disabled: ${failed.map((f) => `${f.entry.name} (${f.error})`).join("; ")}${notices.length > 0 ? `; ${notices.join("; ")}` : ""}`);
       }
+      return notices;
     },
   };
   return {
@@ -1440,22 +1454,27 @@ function setProfile(options: EngineOptions, name: string, on: boolean): ApplyRep
   return report;
 }
 
-function describePart(part: ExecPart, root: string, approvals: ReturnType<typeof loadApprovals>) {
+function describePart(part: ExecPart, approvals: Approval[], active: { id: string; where: string }[], native: { agent: string; pluginId: string }[]) {
   const agreed = approvals.some((approval) => approval.id === part.id);
-  const status = part.refused ? "refused" : approvedNow(approvals, part) ? "allowed" : agreed ? "changed" : "needs-yes";
+  const activeIn = active.filter((item) => item.id === part.id).map((item) => item.where);
+  // A copy an agent still loads outranks every other state: the part can run there whatever else this says.
+  const status = activeIn.length > 0 ? "still-active" : part.refused ? "refused" : approvedNow(approvals, part) ? "allowed" : agreed ? "changed" : "needs-yes";
   return {
     id: part.id,
     kind: part.kind,
     packId: part.packId,
-    root,
+    root: part.root,
     label: part.label,
     config: part.config,
     command: part.command,
+    ...(part.launch ? { launch: part.launch } : {}),
     ...(part.host !== null ? { host: part.host } : {}),
     files: [...part.support.keys()],
     hash: part.hash,
     status,
     ...(part.refused ? { refused: part.refused } : {}),
+    ...(activeIn.length > 0 ? { activeIn } : {}),
+    ...(native.length > 0 ? { nativePlugins: native } : {}),
     loadedBy: PACKDECK_WRITES[part.kind],
   };
 }
@@ -1470,10 +1489,19 @@ function findPart(home: string, id: string): ExecPart {
   throw new PackdeckError(`no hook or tool server ${id}`);
 }
 
-// A changed yes reaches the agents only through the profiles that hold the pack whole and are on.
-function reapply(options: EngineOptions, packId: string): ApplyReport | null {
+// Writes the plugins with the new yeses first and saves them only after that succeeds, so a failed write never leaves
+// a saved yes that differs from what the agents load. A plugin already written for a profile that is off is rewritten
+// too, since an agent may still hold it.
+function reapply(options: EngineOptions, packId: string, approvals: Approval[]): ApplyReport | { effects: string[] } {
   const holds = loadProfiles(options.home).some((profile) => profile.on && profile.members.some((member) => member.packId === packId && member.skillName === undefined));
-  return holds ? apply(options.home, options) : null;
+  if (holds) {
+    const report = apply(options.home, options, { approvals });
+    saveApprovals(options.home, approvals);
+    return report;
+  }
+  const effects = writeProfilePlugins(options.home, approvals);
+  saveApprovals(options.home, approvals);
+  return { effects: [...effects, ...stillActive(options.home, options.homes, approvals)] };
 }
 
 function findSkill(home: string, packId: string, skillName: string, relativePath?: string): SkillRecord {
