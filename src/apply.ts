@@ -5,7 +5,7 @@ import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { configHarnessesForRoot, insideRoot, packFilesRoot, pluginSlug, reachedThroughLink, skillLinkName } from "./paths.ts";
-import { commandSkill, declareIn, filesSource, folderSource, gateFrontMatter, packParts, readPayload, targetEntry, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
+import { commandSkill, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
 import { assignmentValue, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
@@ -61,6 +61,7 @@ export function apply(
     path.join(options.homes.gemini, "config.json"),
     path.join(options.homes.gemini, "skills.json"),
   ]);
+  rememberHomes(state, options.homes);
   const codex = path.join(options.homes.codex, "config.toml");
   if (options.registerWithCli && options.runner) {
     for (const profile of profiles) {
@@ -117,29 +118,42 @@ export function apply(
     options.registerWithCli && options.runner
       ? [
           ...registerCodex(home, options.homes.codex, state, options.runner, profiles, singleSkillSwitch, notices),
-          ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch, foreign),
+          ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch, {
+            // A copy is checked again just before each Antigravity command, since the commands before it take time and
+            // the copy may have been replaced meanwhile; one Packdeck has just installed is recorded as its own.
+            mayChange: (slug) => {
+              if (foreign.has(slug)) return false;
+              const refusal = foreignAntigravityCopy(options.homes, state, slug);
+              if (refusal) {
+                foreign.add(slug);
+                notices.push(refusal);
+              }
+              return refusal === null;
+            },
+            installed: (slug) => {
+              const left = antigravityCopy(path.join(options.homes.gemini, "plugins", slug));
+              if (left) state.antigravityCopies = { ...state.antigravityCopies, [slug]: left };
+            },
+          }),
           ...released.map(({ command, id, enabled }) =>
             runAgentCommand(options.runner!, command, ["plugin", enabled ? "enable" : "disable", id]),
           ),
         ]
       : [];
-  // Restore replaces an Antigravity copy only when it is still the one Packdeck installed.
-  if (options.runner && options.registerWithCli) {
-    for (const profile of profiles) {
-      const slug = pluginSlug(profile.name);
-      const copy = path.join(options.homes.gemini, "plugins", slug);
-      const installed = commands.some((item) => item.code === 0 && item.command === ["agy", "plugin", "install", path.join(marketplace, "plugins", slug)].join(" "));
-      const left = installed ? antigravityCopy(copy) : null;
-      if (left) state.antigravityCopies = { ...state.antigravityCopies, [slug]: left };
-    }
-    saveState(home, state);
-  }
+  // The commands above record each Antigravity copy Packdeck installed, the only kind a later switch or restore installs over.
+  if (options.runner && options.registerWithCli) saveState(home, state);
   return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices, ...stillActive(home, options.homes, approvals, inventory, profiles)], commands };
 }
 
 // Notices naming each agent copy that still holds a hook or tool server without a current yes.
+// A switch, removal or deny has already taken effect when this runs, so an audit that fails is named beside that
+// result rather than hiding it.
 export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[]): string[] {
-  return activeCopies(home, homes, approvals, inventory, profiles).map(activeLine);
+  try {
+    return activeCopies(home, homes, approvals, inventory, profiles).map(activeLine);
+  } catch (error) {
+    return [`the agents' copies could not be checked: ${errorMessage(error)}`];
+  }
 }
 
 export const activeLine = ({ id, where }: { id: string; where: string }) => `${id} is still in ${where}; remove that copy or reinstall the plugin there to take it out`;
@@ -158,12 +172,7 @@ export function restore(home: string, options: ApplyOptions): string[] {
   try {
     return cleanAll(home, options, state);
   } catch (error) {
-    let left: string[];
-    try {
-      left = stillActive(home, options.homes, []);
-    } catch (auditError) {
-      left = [`the agents' copies could not be checked: ${errorMessage(auditError)}`];
-    }
+    const left = stillActive(home, options.homes, []);
     if (left.length > 0 && error instanceof Error) error.message += `; ${left.join("; ")}`;
     throw error;
   }
@@ -609,7 +618,12 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const children = (folder: string, within: string) => {
     if (linked(folder, within)) return [];
     try {
-      const entries = fs.readdirSync(folder, { withFileTypes: true });
+      const entries: fs.Dirent[] = [];
+      // Read under the same limit as a copy, so a folder of copies cannot make the audit read without end.
+      if (!eachEntry(folder, (entry) => entries.push(entry) <= SOURCE_LIMITS.files)) {
+        found.push({ id: `copies Packdeck does not list, since there are more than ${SOURCE_LIMITS.files}`, where: folder, unverified: true });
+        return [];
+      }
       for (const entry of entries) if (!entry.isDirectory() && !entry.isFile()) found.push({ id: "a copy Packdeck does not follow, since it is a link", where: path.join(folder, entry.name), unverified: true });
       return entries.filter((entry) => entry.isDirectory()).map((entry) => path.join(folder, entry.name));
     } catch (error) {
@@ -628,13 +642,18 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     }
   };
   const generated = path.join(home, "generated", "marketplace", "plugins");
-  const codexCache = path.join(homes.codex, "plugins", "cache", "packdeck");
   const profiles = written ?? loadProfiles(home);
+  const state = loadState(home);
+  // Every Codex and Antigravity home a plugin went to, since the library may be opened with other homes later.
+  const known = (now: string, before: string[] = []) => [...new Map([now, ...before].map((item) => [path.resolve(item), item])).values()];
+  const codexHomes = known(homes.codex, state.agentHomes?.codex);
+  const geminiHomes = known(homes.gemini, state.agentHomes?.gemini);
+  const caches = codexHomes.map((codexHome) => ({ codexHome, cache: path.join(codexHome, "plugins", "cache", "packdeck") }));
   const slugs = new Set([
     ...children(generated, home).map((folder) => path.basename(folder)),
     ...profiles.map((profile) => pluginSlug(profile.name)),
-    ...Object.keys(loadState(home).antigravityCopies ?? {}),
-    ...children(codexCache, homes.codex).map((folder) => path.basename(folder)),
+    ...Object.keys(state.antigravityCopies ?? {}),
+    ...caches.flatMap(({ codexHome, cache }) => children(cache, codexHome).map((folder) => path.basename(folder))),
   ]);
   const packs = loadPacks(home);
   const eligible = new Set<string>();
@@ -656,9 +675,9 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     const expected = readPayload(filesSource(files));
     const folders: { folder: string; moved: boolean }[] = [];
     if (there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), moved: false });
-    for (const folder of children(path.join(codexCache, slug), homes.codex)) folders.push({ folder, moved: false });
+    for (const { codexHome, cache } of caches) for (const folder of children(path.join(cache, slug), codexHome)) folders.push({ folder, moved: false });
     // Antigravity's install turns commands into skills, so its copy's front matter is matched by text alone.
-    if (there(path.join(homes.gemini, "plugins", slug), homes.gemini)) folders.push({ folder: path.join(homes.gemini, "plugins", slug), moved: true });
+    for (const geminiHome of geminiHomes) if (there(path.join(geminiHome, "plugins", slug), geminiHome)) folders.push({ folder: path.join(geminiHome, "plugins", slug), moved: true });
     for (const { folder, moved } of folders) {
       // What the copy holds is checked whatever its list says, since an agent runs the files, not the list.
       const source = folderSource(folder);
@@ -1196,6 +1215,12 @@ function wholeCopyHash(copy: string): string | null {
   return visit(".") ? hash.digest("hex") : null;
 }
 
+// Records the Codex and Antigravity homes this switch writes to, so later audits look there too.
+function rememberHomes(state: StateFile, homes: Homes): void {
+  const add = (list: string[] = [], item: string) => (list.some((known) => path.resolve(known) === path.resolve(item)) ? list : [...list, path.resolve(item)]);
+  state.agentHomes = { codex: add(state.agentHomes?.codex, homes.codex), gemini: add(state.agentHomes?.gemini, homes.gemini) };
+}
+
 // Two spellings of one file, such as a relative and an absolute path, by the identity the file system gives it.
 function sameFile(a: string, b: string): boolean {
   try {
@@ -1334,14 +1359,16 @@ function registerWithAgents(
   profiles: Profile[],
   takeovers: StateFile["takeovers"],
   singleSkillSwitch: boolean,
-  foreign: Set<string>,
+  antigravity: { mayChange: (slug: string) => boolean; installed: (slug: string) => void },
 ): Array<CommandResult & { command: string }> {
-  const calls: Array<[string, string[]]> = [["claude", ["plugin", "marketplace", "add", marketplace, "--scope", "user"]]];
+  // guarded names a generated plugin's Antigravity copy, checked just before the command; a native plugin's is not.
+  const calls: Array<{ command: string; args: string[]; guarded?: string }> = [{ command: "claude", args: ["plugin", "marketplace", "add", marketplace, "--scope", "user"] }];
+  const generated = new Set(profiles.map((profile) => pluginSlug(profile.name)));
   for (const profile of profiles) {
     const name = pluginSlug(profile.name);
     const directory = path.join(marketplace, "plugins", name);
-    calls.push(["claude", ["plugin", "install", name, "--marketplace", marketplace, "--scope", "user", "-y"]]);
-    if (!foreign.has(name)) calls.push(["agy", ["plugin", "install", directory]]);
+    calls.push({ command: "claude", args: ["plugin", "install", name, "--marketplace", marketplace, "--scope", "user", "-y"] });
+    calls.push({ command: "agy", args: ["plugin", "install", directory], guarded: name });
   }
   const commands: Array<[string, AgentId]> = [
     ["claude", "claude"],
@@ -1349,10 +1376,17 @@ function registerWithAgents(
   ];
   for (const [command, agent] of commands) {
     for (const [id, enabled] of desiredPlugins(agent, profiles, takeovers, singleSkillSwitch)) {
-      if (agent !== "antigravity" || !foreign.has(id)) calls.push([command, ["plugin", enabled ? "enable" : "disable", id]]);
+      calls.push({ command, args: ["plugin", enabled ? "enable" : "disable", id], ...(agent === "antigravity" && generated.has(id) ? { guarded: id } : {}) });
     }
   }
-  return calls.map(([command, args]) => runAgentCommand(runner, command, args));
+  const results: Array<CommandResult & { command: string }> = [];
+  for (const { command, args, guarded } of calls) {
+    if (guarded !== undefined && !antigravity.mayChange(guarded)) continue;
+    const result = runAgentCommand(runner, command, args);
+    if (guarded !== undefined && args[1] === "install" && result.code === 0) antigravity.installed(guarded);
+    results.push(result);
+  }
+  return results;
 }
 
 function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): ApplyReport["commands"][number] {
