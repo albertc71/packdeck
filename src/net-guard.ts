@@ -77,9 +77,12 @@ export function isPublicAddress(address: string): boolean {
     // ::ffff:a.b.c.d and the deprecated ::a.b.c.d both reach an IPv4 address; :: and ::1 fall in 0.0.0.0/8.
     return isPublicAddress(embedded(groups[6], groups[7]));
   }
-  if (groups[0] === 0x64 && groups[1] === 0xff9b) return isPublicAddress(embedded(groups[6], groups[7]));
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((group) => group === 0)) return isPublicAddress(embedded(groups[6], groups[7]));
   if (groups[0] === 0x2002) return isPublicAddress(embedded(groups[1], groups[2]));
-  if (groups[0] === 0x2001 && groups[1] === 0) return false;
+  // 2001::/23 holds protocol assignments (Teredo, benchmarking, ORCHID and a few anycast services), none a source's
+  // host; 3fff::/20 is the second documentation prefix.
+  if (groups[0] === 0x2001 && groups[1] < 0x200) return false;
+  if (groups[0] === 0x3fff && groups[1] < 0x1000) return false;
   if ((groups[0] & 0xfe00) === 0xfc00) return false;
   if ((groups[0] & 0xffc0) === 0xfe80 || (groups[0] & 0xffc0) === 0xfec0) return false;
   if ((groups[0] & 0xff00) === 0xff00) return false;
