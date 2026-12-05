@@ -63,7 +63,7 @@ export function Profiles() {
           ))}
         </Rows>
       </ListPane>
-      <div key={`profiles\n${p.name}`} className="detail flex min-w-0 flex-1 flex-col gap-4 overflow-auto px-5 pt-4 pb-5">
+      <div key={`profiles\n${p.name}`} className="detail flex min-w-0 flex-1 flex-col gap-4 overflow-auto px-5 pt-4 pb-5 *:shrink-0">
         <div className="detail-head flex items-start gap-2.5">
           <div className="min-w-0">
             <h2 className="text-[17px] font-semibold tracking-tight [overflow-wrap:anywhere]">{p.name}</h2>
