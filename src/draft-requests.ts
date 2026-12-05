@@ -420,27 +420,42 @@ const ANGLE_LINK = new RegExp(String.raw`${AT_ANGLE_LINK}(?:\\${ESCAPABLE}|\\(?!
 // The whole destination is read first, then judged as written and with its escapes read, so <\/srv/plan.md> is
 // local too. One that opens with a local root, escaped or not, and does not close on its line has no known end.
 const LOCAL_START = new RegExp(String.raw`^${LOCAL_ROOT}`, "i");
-const ANGLE_OPEN = new RegExp(String.raw`${AT_ANGLE_LINK}\\?${LOCAL_ROOT}`, "i");
 const localDestination = (destination: string) =>
   LOCAL_START.test(destination) || LOCAL_START.test(destination.replace(new RegExp(String.raw`\\(${ESCAPABLE})`, "g"), "$1"));
 // A destination written without angle brackets, as in [notes](/Plans.md) or [notes]: \Plans.md, holds no space and
 // may hold parentheses that balance, nested as deep as they go, as in [notes](/Plans(2026(draft)).md). It is read
 // whole, one folder or many, only when the link is complete after it: an inline link closes, after an optional title
-// closed on its line, and a reference definition ends its line the same way. Any other text, such as
+// that closes, and a reference definition ends its line the same way. Any other text, such as
 // [x](/srv/My Plans.md) or [x](/Plans.md "unfinished, starts a local path with no known end, as an unclosed
 // angle-bracket destination does.
+// Markdown allows one line break, with the next line's quote markers, before a title and before the closing
+// parenthesis, and a title may run over lines until a blank one, so a link wrapped that way is complete.
 const PLAIN_START = new RegExp(String.raw`${AT_LINK}(?![<\s])`, "g");
-const PLAIN_OPEN = new RegExp(String.raw`${AT_LINK}\\?${LOCAL_ROOT}`, "i");
+const LINK_OPEN = new RegExp(String.raw`${AT_LINK}<?`, "g");
 const ESCAPED = new RegExp(String.raw`^${ESCAPABLE}$`);
-const TITLE = String.raw`(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\((?:\\.|[^()\\\r\n])*\))`;
-const INLINE_END = new RegExp(String.raw`^(?:[ \t]+${TITLE})?[ \t]*\)`);
-const REFERENCE_END = new RegExp(String.raw`^(?:[ \t]+${TITLE})?[ \t]*(?:\r?\n|$)`);
+const SPACE = String.raw`[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)?`;
+const TITLE_BREAK = String.raw`\r?\n(?![ \t>]*(?:\r?\n|$))`;
+const TITLE = String.raw`(?:"(?:\\[^]|[^"\\\r\n]|${TITLE_BREAK})*"|'(?:\\[^]|[^'\\\r\n]|${TITLE_BREAK})*'|\((?:\\[^]|[^()\\\r\n]|${TITLE_BREAK})*\))`;
+const INLINE_END = new RegExp(String.raw`(?:(?=\s)${SPACE}${TITLE})?${SPACE}\)`, "y");
+const REFERENCE_END = new RegExp(String.raw`(?:(?=\s)${SPACE}${TITLE})?[ \t]*(?:\r?\n|$)`, "y");
+// A destination's root lies in its first characters: a home name's run, then a few more for the drive mark,
+// separator and system folder. Judging only that much keeps each judgement short however long the line is, and an
+// escaped root such as C\:\Plans.md is judged with its escapes read, as a complete destination is.
+const LINK_PREFIX = /[A-Za-z0-9_.~$\\-]*[^\s<>)]{0,16}/y;
+function localStart(text: string, from: number): boolean {
+  LINK_PREFIX.lastIndex = from;
+  return localDestination(LINK_PREFIX.exec(text)?.[0] ?? "");
+}
+// A link whose destination starts with a local root and was not cleaned as complete has no known end.
+const openLocalLink = (text: string) => [...text.matchAll(LINK_OPEN)].some((match) => localStart(text, match.index + match[0].length));
 function plainLinks(text: string): string {
   let result = "";
   let done = 0;
+  // A link start inside a local destination already read is part of that destination, so the text is read once.
+  let read = -1;
   for (const start of text.matchAll(PLAIN_START)) {
     const from = start.index + start[0].length;
-    if (from <= done) continue;
+    if (from <= read || !localStart(text, from)) continue;
     let depth = 0;
     let at = from;
     for (; at < text.length; at++) {
@@ -450,8 +465,11 @@ function plainLinks(text: string): string {
       else if (char === ")" && depth-- === 0) break;
       else if (/[\s<>]/.test(char)) break;
     }
+    read = at;
     const destination = text.slice(from, at);
-    const complete = depth <= 0 && destination !== "" && (start[0][1] === "(" ? INLINE_END : REFERENCE_END).test(text.slice(at));
+    const end = start[0][1] === "(" ? INLINE_END : REFERENCE_END;
+    end.lastIndex = at;
+    const complete = depth <= 0 && destination !== "" && end.test(text);
     if (!complete || !localDestination(destination)) continue;
     result += `${text.slice(done, from)}<local path>`;
     done = at;
@@ -497,7 +515,7 @@ const AFTER_PATH = /^(?:[,;]*[ \t]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s
 
 export function ambiguousPathIn(text: string): boolean {
   const rest = angleLinks(text.replace(LOCAL_PATHS[QUOTED], "<local path>"));
-  return ANGLE_OPEN.test(rest) || PLAIN_OPEN.test(rest) || UNQUOTED.some((at) => [...rest.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(match.index + match[0].length))));
+  return openLocalLink(rest) || UNQUOTED.some((at) => [...rest.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(match.index + match[0].length))));
 }
 
 export const AMBIGUOUS_PATH = "names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it";
