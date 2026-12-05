@@ -38,7 +38,7 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
     commands: { support: "as-skill", note: "Codex deprecated custom prompts; a command can be offered as a skill." },
     agents: { support: "no", note: "Codex plugins do not document subagents." },
     hooks: { support: "loads", runsCode: true, note: "Codex runs a plugin hook, in its app and its command line, only after you review and trust it in Codex as well." },
-    mcpServers: { support: "loads", runsCode: true },
+    mcpServers: { support: "loads", runsCode: true, note: "Codex reads plugin tool servers from the file its manifest names, reaches a remote server only as streamable HTTP with http_headers, and gives a server no plugin root." },
     lspServers: { support: "no" },
   },
   antigravity: {
@@ -46,7 +46,7 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
     commands: { support: "as-skill", note: "Antigravity plugins have no commands; its plugin install turns each command into a skill." },
     agents: { support: "loads" },
     hooks: { support: "loads", runsCode: true, note: "Antigravity reads hooks only from hooks.json at the plugin root, with its own tool names." },
-    mcpServers: { support: "loads", runsCode: true, note: "Antigravity reads tool servers only from mcp_config.json." },
+    mcpServers: { support: "loads", runsCode: true, note: "Antigravity reads tool servers only from mcp_config.json, and reaches a remote server only as streamable HTTP." },
     lspServers: { support: "no" },
   },
   grok: {
@@ -64,7 +64,7 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
 export const PACKDECK_SWITCHES: PartKind[] = ["skills", "commands", "agents", "hooks", "mcpServers"];
 
 // What Packdeck writes into a profile's plugin for each agent, as each agent was seen loading it. Codex gets its own
-// hooks file, for the events it names, and Antigravity its own hooks.json, only for the events and tools it names, and
+// hooks file, for the events it names, and its own tool server file, and Antigravity its own hooks.json, only for the events and tools it names, and
 // its own mcp_config.json. Grok Build profile switches are unavailable.
 export const PACKDECK_WRITES_FOR: Record<AgentId, PartKind[]> = {
   claude: ["skills", "commands", "agents", "hooks", "mcpServers"],

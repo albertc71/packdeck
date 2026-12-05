@@ -247,11 +247,17 @@ export function gateFrontMatter(bytes: Buffer): { bytes: Buffer; removed: string
   const removed = new Set<string>();
   // Each removed key's value as readBlockValue reads it; undefined when it is in a form Packdeck does not read.
   const values = new Map<string, unknown>();
+  let keyed = false;
   for (let index = 1; index < end; index++) {
+    const blank = plain(lines[index]).trim() === "" || /^[ \t]*#/.test(lines[index]);
+    // An indented or list line before the first key would make the whole block an indented mapping or a list, whose
+    // keys Packdeck does not read here.
+    if (!keyed && !blank && continues(lines[index])) return null;
     if (continues(lines[index]) || lines[index].startsWith("#")) {
       kept.push(lines[index]);
       continue;
     }
+    keyed = true;
     const match = /^(?:([A-Za-z0-9_-]+)|"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)')[ \t]*:(?:[ \t]|$)/.exec(plain(lines[index]));
     if (!match) return null;
     const key = match[1] ?? match[2] ?? match[3];
@@ -329,9 +335,11 @@ interface RootContext {
   reader: PackReader;
   seen: Set<string>;
   bytes: number;
-  // Each folder's files, or why they cannot be taken, and each file's digest, worked out once for the root.
+  // Each folder's files, or why they cannot be taken, each unit's digest and each set of units' files, worked out once
+  // for the root.
   listings: Map<string, string[] | string>;
   digests: Map<string, string>;
+  sets: Map<string, { files: Map<string, Buffer>; units: string[] } | string>;
 }
 
 // Judges a program word: a file inside the plugin root, an installed program, or neither.
@@ -346,27 +354,31 @@ function locate(word: string, context: RootContext): { inside: string } | { inst
 
 // What a file the agent starts directly runs first: the program its first line names, which must pass the same rules
 // as a program named in the config.
-function interpreterLine(bytes: Buffer): string | null {
+// The program found is returned so the yes covers it too.
+function interpreterLine(bytes: Buffer): { refused: string } | { program: string | null } {
   const first = bytes.subarray(0, 512).toString("utf8").split(/\r?\n/)[0];
-  if (!first.startsWith("#!")) return null;
+  if (!first.startsWith("#!")) return { program: null };
   const words = first.slice(2).trim().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return "its first line names no program";
+  if (words.length === 0) return { refused: "its first line names no program" };
   let at = 0;
   if (programName(words[0]) === "env") {
-    if (words.length !== 2 || words[1].startsWith("-")) return `its first line starts ${words.join(" ")}, which Packdeck does not follow`;
+    if (words.length !== 2 || words[1].startsWith("-")) return { refused: `its first line starts ${words.join(" ")}, which Packdeck does not follow` };
     at = 1;
-  } else if (words.length > 2 || (words[1] !== undefined && !/^-[A-Za-z]$/.test(words[1]))) return `its first line starts ${words.join(" ")}, which Packdeck does not follow`;
+  } else if (words.length > 2 || (words[1] !== undefined && !/^-[A-Za-z]$/.test(words[1]))) return { refused: `its first line starts ${words.join(" ")}, which Packdeck does not follow` };
   const name = programName(words[at]);
-  if (launchOf(words.slice(at)).runner || FETCHERS.has(name) || WRAPPERS.has(name)) return `its first line starts ${words[at]}, which can run code Packdeck cannot see`;
+  if (launchOf(words.slice(at)).runner || FETCHERS.has(name) || WRAPPERS.has(name)) return { refused: `its first line starts ${words[at]}, which can run code Packdeck cannot see` };
   // A first line is read on macOS and Linux only, where the program must be installed there.
-  if (process.platform !== "win32" && !installedAt(words[at])) return `its first line starts ${words[at]}, which is not installed on this computer`;
-  return null;
+  if (process.platform === "win32") return { program: null };
+  const found = installedAt(words[at]);
+  return found ? { program: found } : { refused: `its first line starts ${words[at]}, which is not installed on this computer` };
 }
 
 // One launch policy for hooks and tool servers: the program the agent starts, and the code that program runs, must
 // each be either a file in the pack, which the person's yes covers byte for byte, or an installed program that runs
 // no code Packdeck cannot see. Package runners, programs that fetch code, wrappers and inline code are refused.
-type Judged = { refused: string | null; named: string[]; entryPoints: string[]; program: string | null };
+// program is the installed program written in place of the first word; interpreter is the one a directly run file's
+// first line names. Both go into the part's hash.
+type Judged = { refused: string | null; named: string[]; entryPoints: string[]; program: string | null; interpreter?: string | null };
 
 function judgeLaunch(tokens: string[], context: RootContext): Judged {
   const named = tokens
@@ -382,7 +394,7 @@ function judgeLaunch(tokens: string[], context: RootContext): Judged {
     const file = path.join(context.root, program.inside);
     if (!context.reader.executable(file)) return refuse(`it runs ${program.inside} directly, which is not marked executable`);
     const first = interpreterLine(context.reader.read(file)!);
-    return first ? refuse(first) : { refused: null, named, entryPoints: [program.inside], program: null };
+    return "refused" in first ? refuse(first.refused) : { refused: null, named, entryPoints: [program.inside], program: null, interpreter: first.program };
   }
   const name = programName(tokens[0]);
   if (FETCHERS.has(name)) return refuse(`it starts through ${name}, which can download and run code`);
@@ -397,9 +409,20 @@ function judgeLaunch(tokens: string[], context: RootContext): Judged {
 }
 
 // The files a part brings with it: each file it names under the plugin root, and when that file sits in a folder below
-// the root, the whole folder, since a script may load what sits beside it. Each folder is walked and each file counted
-// against the root's limit once, however many parts name it.
-function supportFiles(named: string[], context: RootContext): Map<string, Buffer> | string {
+// the root, the whole folder, since a script may load what sits beside it. Each such unit - a folder, or a file at the
+// root - is read, counted against the root's limit and digested once, however many parts name it, and parts naming
+// the same units share one set of files.
+function supportFiles(named: string[], context: RootContext): { files: Map<string, Buffer>; units: string[] } | string {
+  const units = [...new Set(named.map((relative) => (path.posix.dirname(relative) === "." ? relative : `${path.posix.dirname(relative)}/`)))].sort();
+  const key = units.join("\0");
+  const known = context.sets.get(key);
+  if (known !== undefined) return known;
+  const result = gatherUnits(units, context);
+  context.sets.set(key, result);
+  return result;
+}
+
+function gatherUnits(units: string[], context: RootContext): { files: Map<string, Buffer>; units: string[] } | string {
   const files = new Map<string, Buffer>();
   const add = (relative: string): string | null => {
     if (files.has(relative)) return null;
@@ -434,40 +457,47 @@ function supportFiles(named: string[], context: RootContext): Map<string, Buffer
     context.listings.set(folder, result);
     return result;
   };
-  for (const relative of named) {
-    const folder = path.posix.dirname(relative);
-    const members = folder === "." ? [relative] : listing(folder);
+  for (const unit of units) {
+    const members = unit.endsWith("/") ? listing(unit.slice(0, -1)) : [unit];
     if (typeof members === "string") return members;
     for (const member of members) {
       const problem = add(member);
       if (problem) return problem;
     }
   }
-  return files;
+  return { files, units };
 }
 
-// A part's hash covers its own declaration - its event and matcher or its name, and its entry - and every file it
-// brings, so an edit to another entry in the same config leaves its yes standing.
-function hashOf(context: RootContext, kind: string, config: string, key: string, declared: unknown, support: Map<string, Buffer>, entryPoints: string[]): string {
-  const hash = createHash("sha256");
-  for (const item of [context.packId, context.rootName, kind, config, key, canonical(declared)]) hash.update(`${item}\0`);
-  for (const file of [...support.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
-    let digest = context.digests.get(file);
-    if (digest === undefined) {
-      digest = sha256(support.get(file)!);
-      context.digests.set(file, digest);
-    }
-    hash.update(`${file}\0${entryPoints.includes(file) ? "x" : "-"}\0${digest}\0`);
+// One unit's digest: each file's path and bytes, worked out once for the root.
+function unitDigest(unit: string, files: Map<string, Buffer>, context: RootContext): string {
+  let digest = context.digests.get(unit);
+  if (digest === undefined) {
+    const hash = createHash("sha256");
+    const members = [...files.keys()].filter((file) => (unit.endsWith("/") ? file.startsWith(unit) : file === unit)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const file of members) hash.update(`${file}\0${sha256(files.get(file)!)}\0`);
+    digest = hash.digest("hex");
+    context.digests.set(unit, digest);
   }
+  return digest;
+}
+
+// A part's hash covers its own declaration - its event and matcher or its name, and its entry - the installed programs
+// Packdeck found for it, which are what it writes and what runs, the files it brings and which of them run directly,
+// so an edit to another entry in the same config leaves its yes standing and a program found elsewhere asks again.
+function hashOf(context: RootContext, part: { kind: string; config: string; key: string }, declared: unknown, judged: Judged, support: { files: Map<string, Buffer>; units: string[] } | null): string {
+  const hash = createHash("sha256");
+  for (const item of [context.packId, context.rootName, part.kind, part.config, part.key, canonical(declared), judged.program ?? "", judged.interpreter ?? ""]) hash.update(`${item}\0`);
+  for (const unit of support?.units ?? []) hash.update(`${unit}\0${unitDigest(unit, support!.files, context)}\0`);
+  for (const file of [...judged.entryPoints].sort()) hash.update(`x\0${file}\0`);
   return hash.digest("hex");
 }
 
 function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program">, declared: unknown, judged: Judged): ExecPart {
-  const support = judged.refused ? new Map<string, Buffer>() : supportFiles(judged.named, context);
+  const support = judged.refused ? null : supportFiles(judged.named, context);
   const refused = typeof support === "string" ? support : judged.refused;
-  const kept = typeof support === "string" ? new Map<string, Buffer>() : support;
-  const entryPoints = refused ? [] : judged.entryPoints;
-  return { ...part, program: refused ? null : judged.program, support: kept, entryPoints, hash: hashOf(context, part.kind, part.config, part.key, declared, kept, entryPoints), refused };
+  const kept = support && typeof support !== "string" ? support : null;
+  const settled: Judged = refused ? { ...judged, refused, entryPoints: [], program: null, interpreter: null } : judged;
+  return { ...part, program: settled.program, support: kept?.files ?? new Map(), entryPoints: settled.entryPoints, hash: hashOf(context, part, declared, settled, kept), refused };
 }
 
 const refusedAs = (refused: string): Judged => ({ refused, named: [], entryPoints: [], program: null });
@@ -524,17 +554,23 @@ function serverPart(context: RootContext, config: string, name: string, server: 
 function hookParts(context: RootContext, config: string, value: unknown): ExecPart[] {
   if (!value || typeof value !== "object" || Array.isArray(value)) return [];
   const parts: ExecPart[] = [];
+  // A hook is known by its event, matcher and entry rather than its place, so adding or removing another hook keeps
+  // its yes; identical hooks are told apart by their order among themselves, so each still needs its own yes.
+  const occurrences = new Map<string, number>();
   for (const [event, groups] of Object.entries(value as Record<string, unknown>)) {
     if (!Array.isArray(groups)) continue;
-    groups.forEach((group, groupIndex) => {
+    groups.forEach((group) => {
       if (!group || typeof group !== "object" || Array.isArray(group)) return;
       const record = group as Record<string, unknown>;
       const matcher = typeof record.matcher === "string" ? record.matcher : undefined;
       if (!Array.isArray(record.hooks)) return;
-      record.hooks.forEach((hook, hookIndex) => {
+      record.hooks.forEach((hook) => {
         if (!hook || typeof hook !== "object" || Array.isArray(hook)) return;
         const entry = hook as Record<string, unknown>;
-        const key = `${event}/${groupIndex}/${hookIndex}`;
+        const declaration = `${event}/${sha256(canonical({ matcher: matcher ?? null, entry })).slice(0, 16)}`;
+        const seen = occurrences.get(declaration) ?? 0;
+        occurrences.set(declaration, seen + 1);
+        const key = `${declaration}/${seen}`;
         const label = `hook on ${event}${matcher ? ` matching ${matcher}` : ""}`;
         const command = typeof entry.command === "string" ? entry.command : typeof entry.url === "string" ? entry.url : "";
         const tokens = typeof entry.command === "string" ? hookWords(entry.command, ROOT_MARK) : null;
@@ -633,7 +669,7 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
 // for skills under no plugin manifest, whose own folder stands as their root.
 export function readPluginParts(packId: string, root: string, filesRoot: string, reader = new PackReader(filesRoot), skillFiles: string[] = [], skillsOnly = false): PluginParts {
   const rootName = posix(path.relative(reader.filesRoot, path.resolve(root))) || ".";
-  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map() };
+  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map() };
   const readConfig = (relative: string | null): { bytes: Buffer; record: Record<string, unknown> } | null => {
     if (!relative) return null;
     const bytes = reader.read(path.join(root, relative));
@@ -718,9 +754,23 @@ export function manifestRoots(filesRoot: string, reader = new PackReader(filesRo
   return [...roots].sort();
 }
 
+// The parts each pack holds, read once for one operation, so a profile listing, a write of every profile's plugin and
+// the check of each agent's copies read and digest a pack's files once rather than once per profile or copy. An
+// operation makes a new one, so it never sees files from before it began.
+export type Inventory = Map<string, PluginParts[]>;
+
 // Every plugin part a pack holds, from the plugin roots above its skills in Packdeck's copy, or from its manifests when
 // it holds no skills.
-export function packParts(filesRoot: string, pack: PackRecord): PluginParts[] {
+export function packParts(filesRoot: string, pack: PackRecord, inventory?: Inventory): PluginParts[] {
+  const key = `${pack.id}\0${path.resolve(filesRoot)}`;
+  const known = inventory?.get(key);
+  if (known) return known;
+  const parts = readPackParts(filesRoot, pack);
+  inventory?.set(key, parts);
+  return parts;
+}
+
+function readPackParts(filesRoot: string, pack: PackRecord): PluginParts[] {
   if (pack.origin === "installed" || pack.libraryOnly) return [];
   const reader = new PackReader(filesRoot);
   const roots = pack.skills.length > 0 ? pluginRoots(filesRoot, pack.skills.map((skill) => skill.directory), reader) : manifestRoots(filesRoot, reader);
@@ -738,60 +788,257 @@ export function packParts(filesRoot: string, pack: PackRecord): PluginParts[] {
   ];
 }
 
+export type Target = "claude" | "codex" | "antigravity";
+export const TARGETS: Target[] = ["claude", "codex", "antigravity"];
+
+// Antigravity's names for the Claude Code tools a hook matcher names, as agy plugin validate 1.5 gives them. A matcher
+// that names anything else is not written for Antigravity, since it would match something else or nothing.
+const ANTIGRAVITY_TOOLS: Record<string, string[]> = {
+  Bash: ["run_command"],
+  Edit: ["replace_file_content", "edit_file"],
+  MultiEdit: ["multi_replace_file_content", "edit_file"],
+  Write: ["write_to_file", "write_file"],
+  Read: ["view_file", "read_file"],
+  Grep: ["grep_search"],
+  Glob: ["find_by_name"],
+  WebFetch: ["read_url_content"],
+  Task: ["invoke_subagent"],
+};
+// Events Antigravity runs plugin hooks on.
+const ANTIGRAVITY_EVENTS = new Set(["PreToolUse", "PostToolUse", "SessionStart", "Stop"]);
+// Events Codex runs hooks on, as its hooks documentation lists them for command hooks.
+const CODEX_EVENTS = new Set(["PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "SessionStart", "SessionEnd"]);
+
+function antigravityMatcher(matcher: string | undefined): string | null | undefined {
+  if (matcher === undefined || matcher === "" || matcher === "*") return matcher;
+  const names = matcher.split("|");
+  if (!names.every((item) => Object.hasOwn(ANTIGRAVITY_TOOLS, item))) return null;
+  return [...new Set(names.flatMap((item) => ANTIGRAVITY_TOOLS[item]))].join("|");
+}
+
 const PLAIN_WORD = /^[A-Za-z0-9_./:@%+=,-]+$/;
 const shellWord = (word: string) => (PLAIN_WORD.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`);
 
+export type Written = { entry: Record<string, unknown>; matcher?: string } | { reason: string };
+
 // The entry Packdeck writes for one agent, built from the words it checked rather than copied from the pack, with only
-// the fields it checked: the installed program where it was found, the plugin root rewritten to the part's folder,
-// and each hook word quoted so a POSIX shell reads the words that were checked. Claude Code and Codex start from
-// ${CLAUDE_PLUGIN_ROOT}; Antigravity runs hooks in the plugin folder and gives servers ${PLUGIN_ROOT}. Null when the
-// launch cannot be written for that agent as it was checked: Antigravity's hook shell is not documented, so a hook
-// whose words need quoting is not written for it.
-export function writtenEntry(part: ExecPart, target: "claude" | "antigravity" | "codex"): Record<string, unknown> | null {
+// the fields it checked and in that agent's own form, or why it is not written for that agent. The installed program
+// is written where it was found and the plugin root rewritten to the part's folder; each hook word is quoted so a POSIX
+// shell reads the words that were checked. Claude Code starts from ${CLAUDE_PLUGIN_ROOT}; Codex reads the plugin root
+// from the environment it gives a hook and starts a server in the folder its cwd names; Antigravity runs hooks in the
+// plugin folder and gives servers ${PLUGIN_ROOT}. Codex and Antigravity reach an address only as streamable HTTP
+// (checked with codex exec 0.174 and agy plugin validate 1.5), so an SSE server is written for Claude Code alone; Codex
+// reads headers as http_headers.
+export function targetEntry(part: ExecPart, target: Target): Written {
   const place = `parts/${part.alias}`;
+  if (part.inText && target !== "claude") return { reason: `${target === "codex" ? "Codex" : "Antigravity"} reads no hooks or tool servers from a command's, subagent's or skill's front matter` };
+  const name = target === "codex" ? "Codex" : "Antigravity";
   if (part.launch === null) {
     const field = URL_FIELDS.find((item) => part.entry[item] !== undefined)!;
-    const headers = part.entry.headers !== undefined ? { headers: part.entry.headers } : {};
-    return target === "claude" ? { type: part.entry.type ?? "http", url: part.entry[field], ...headers } : { [field]: part.entry[field], ...headers };
+    const url = part.entry[field];
+    const headers = part.entry.headers;
+    if (target === "claude") return { entry: { type: part.entry.type ?? "http", url, ...(headers !== undefined ? { headers } : {}) } };
+    if (part.entry.type === "sse") return { reason: `${name} reaches an address only as streamable HTTP, and this server uses SSE` };
+    return { entry: { url, ...(headers !== undefined ? { [target === "codex" ? "http_headers" : "headers"]: headers } : {}) } };
   }
   const words = part.launch.map((word, index) => (index === 0 && part.program ? part.program : word));
   if (part.kind === "server") {
+    const env = part.entry.env !== undefined ? { env: part.entry.env } : {};
+    // Codex substitutes no variable in a server's words and gives it no plugin root, but reads a relative cwd from the
+    // plugin's own folder (seen with codex exec 0.174), so a server that runs a file of the pack starts there.
+    if (target === "codex") {
+      // Which folder a relative program path is read from once cwd is set differs between systems.
+      if (words[0].includes(ROOT_WORD)) return { reason: "it starts a file of the pack directly, and Codex gives a server no plugin root to start it from" };
+      const inPack = words.some((word) => word.includes(ROOT_WORD));
+      const placed = words.map((word) => word.replaceAll(ROOT_WORD, `./${place}`));
+      return { entry: { command: placed[0], args: placed.slice(1), ...env, ...(inPack ? { cwd: "." } : {}) } };
+    }
     const placed = words.map((word) => word.replaceAll(ROOT_WORD, `${target === "claude" ? ROOT_WORD : "${PLUGIN_ROOT}"}/${place}`));
-    return { command: placed[0], args: placed.slice(1), ...(part.entry.env !== undefined ? { env: part.entry.env } : {}) };
+    return { entry: { command: placed[0], args: placed.slice(1), ...env } };
   }
   const timeout = part.entry.timeout !== undefined ? { timeout: part.entry.timeout } : {};
+  const matcher = part.matcher !== undefined ? { matcher: part.matcher } : {};
   // Forward slashes keep a Windows program path one word in a POSIX shell.
   const spelled = words.map((word, index) => (index === 0 && part.program ? word.replaceAll("\\", "/") : word));
   if (target === "antigravity") {
+    const translated = antigravityMatcher(part.matcher);
+    if (!ANTIGRAVITY_EVENTS.has(part.event!)) return { reason: `Antigravity has no ${part.event} event` };
+    if (translated === null) return { reason: "its matcher names tools Antigravity calls by other names" };
     const placed = spelled.map((word) => word.replaceAll(ROOT_WORD, `./${place}`));
-    return placed.every((word) => PLAIN_WORD.test(word)) ? { type: "command", command: placed.join(" "), ...timeout } : null;
+    // Antigravity's hook shell is not documented, so a hook whose words need quoting is not written for it.
+    if (!placed.every((word) => PLAIN_WORD.test(word))) return { reason: "its command has words that need quoting, and Packdeck does not know which shell Antigravity reads them with" };
+    return { entry: { type: "command", command: placed.join(" "), ...timeout }, ...(translated ? { matcher: translated } : {}) };
   }
   const posixCommand = (root: string) =>
     spelled
       .map((word) => (word === "" ? "''" : word.split(ROOT_WORD).map((piece, at) => (at > 0 ? `/${place}${piece}` : piece)).map((piece) => (piece === "" ? "" : shellWord(piece))).join(root)))
       .join(" ");
-  if (target === "claude") return { type: "command", command: posixCommand(`"${ROOT_WORD}"`), ...timeout };
+  if (target === "claude") return { entry: { type: "command", command: posixCommand(`"${ROOT_WORD}"`), ...timeout }, ...matcher };
+  if (!CODEX_EVENTS.has(part.event!)) return { reason: `Codex has no ${part.event} event` };
   // Codex runs a hook's command through a POSIX shell, and its commandWindows through PowerShell on Windows. Both read
   // the plugin root from the environment Codex gives the hook rather than from Codex's own text substitution, so the
   // root's spelling is never read as shell words. PowerShell ends a single-quoted word at any of four quote marks and
   // passes double quotes inside an argument differently between versions, so a word holding one is not written.
-  if (spelled.some((word) => word.includes('"'))) return null;
+  if (spelled.some((word) => word.includes('"'))) return { reason: "its command has a double quote, which PowerShell passes on differently between versions" };
   const quoted = (word: string) => `'${word.replace(/['‘’‚‛]/g, (mark) => mark + mark)}'`;
   const windows = spelled.map((word) => {
     if (!word.includes(ROOT_WORD)) return quoted(word);
     const pieces = word.split(ROOT_WORD).flatMap((piece, at) => [...(at > 0 ? ["$env:PLUGIN_ROOT", quoted(`/${place}`)] : []), ...(piece === "" ? [] : [quoted(piece)])]);
     return `(${pieces.join(" + ")})`;
   });
-  return { type: "command", command: posixCommand('"$PLUGIN_ROOT"'), commandWindows: `& ${windows.join(" ")}`, ...timeout };
+  return { entry: { type: "command", command: posixCommand('"$PLUGIN_ROOT"'), commandWindows: `& ${windows.join(" ")}`, ...timeout }, ...matcher };
 }
 
-// What a person is shown before a yes: the entry written for Claude Code and Codex, with environment and header
-// values hidden, since they can hold keys.
-export function shownEntry(part: ExecPart): Record<string, unknown> | null {
-  const entry = writtenEntry(part, "claude");
-  if (!entry) return null;
+// What a person is shown before a yes: for each agent, the entry written for it, with environment and header values
+// hidden since they can hold keys, or why it is not written there.
+export function shownEntries(part: ExecPart): Record<Target, Record<string, unknown>> {
   const hide = (value: unknown) => (value && typeof value === "object" ? Object.fromEntries(Object.keys(value).map((key) => [key, "(value hidden)"])) : value);
-  return { ...entry, ...(entry.env !== undefined ? { env: hide(entry.env) } : {}), ...(entry.headers !== undefined ? { headers: hide(entry.headers) } : {}) };
+  const shown = (target: Target): Record<string, unknown> => {
+    const written = targetEntry(part, target);
+    if ("reason" in written) return { leftOut: written.reason };
+    const entry = { ...written.entry };
+    for (const key of ["env", "headers", "http_headers"]) if (entry[key] !== undefined) entry[key] = hide(entry[key]);
+    return { ...(written.matcher !== undefined ? { matcher: written.matcher } : {}), ...entry };
+  };
+  return { claude: shown("claude"), codex: shown("codex"), antigravity: shown("antigravity") };
+}
+
+// The files through which each agent reads a generated plugin's hooks and tool servers, and whose form each holds.
+export const DECLARATION_FILES: { file: string; form: Target; kind: ExecPart["kind"] }[] = [
+  { file: "hooks/hooks.json", form: "claude", kind: "hook" },
+  { file: ".mcp.json", form: "claude", kind: "server" },
+  { file: "hooks/codex-hooks.json", form: "codex", kind: "hook" },
+  { file: "codex-mcp.json", form: "codex", kind: "server" },
+  { file: "hooks.json", form: "antigravity", kind: "hook" },
+  { file: "mcp_config.json", form: "antigravity", kind: "server" },
+];
+// Folders whose Markdown files an agent reads as commands, subagents or skills, whose front matter can declare hooks
+// and tool servers.
+const TEXT_FOLDERS = ["commands", "agents", "skills", "command-skills"];
+
+type Declaration = { kind: ExecPart["kind"]; name: string; text: string };
+
+const hookDeclaration = (form: Target, event: string, matcher: unknown, entry: unknown): Declaration => ({ kind: "hook", name: `hook on ${event}`, text: canonical({ form, kind: "hook", event, matcher: matcher ?? null, entry }) });
+const serverDeclaration = (form: Target, name: string, entry: unknown): Declaration => ({ kind: "server", name: `tool server ${name}`, text: canonical({ form, kind: "server", name, entry }) });
+
+// Each hook and tool server a declaration value holds, or null when its shape is not one Packdeck writes, so it cannot
+// be told apart from one that runs something.
+function readDeclarations(form: Target, kind: ExecPart["kind"], value: unknown, inText: boolean): Declaration[] | null {
+  const isMap = (item: unknown): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item);
+  const out: Declaration[] = [];
+  if (kind === "server") {
+    const servers = inText ? value : isMap(value) ? value.mcpServers : null;
+    if (Array.isArray(servers) && inText) {
+      for (const item of servers) {
+        if (typeof item === "string") continue;
+        if (!isMap(item) || Object.keys(item).length !== 1) return null;
+        const [name, entry] = Object.entries(item)[0];
+        out.push(serverDeclaration(form, name, entry));
+      }
+      return out;
+    }
+    if (!isMap(servers)) return null;
+    for (const [name, entry] of Object.entries(servers)) out.push(serverDeclaration(form, name, entry));
+    return out;
+  }
+  const groupsOf = (events: unknown, grouped: boolean): boolean => {
+    if (!isMap(events)) return false;
+    for (const [event, list] of Object.entries(events)) {
+      if (!Array.isArray(list)) return false;
+      for (const item of list) {
+        if (isMap(item) && Array.isArray(item.hooks)) for (const entry of item.hooks) out.push(hookDeclaration(form, event, item.matcher, entry));
+        else if (!grouped && isMap(item)) out.push(hookDeclaration(form, event, null, item));
+        else return false;
+      }
+    }
+    return true;
+  };
+  if (form === "antigravity") {
+    // Antigravity's file holds one map of events under each of its own keys; an event outside a group has no matcher.
+    if (!isMap(value)) return null;
+    return Object.values(value).every((events) => groupsOf(events, false)) ? out : null;
+  }
+  const events = inText ? value : isMap(value) ? value.hooks : null;
+  return groupsOf(events, true) ? out : null;
+}
+
+// What a copy of a generated plugin may hold: each declaration written for a part with a current yes, in each agent's
+// form, and the bytes of each file such a part brings, by its place in the plugin.
+export function allowedPayload(parts: ExecPart[]): { declarations: Set<string>; files: Map<string, string> } {
+  const declarations = new Set<string>();
+  const files = new Map<string, string>();
+  for (const part of parts) {
+    for (const [file, bytes] of part.support) files.set(`parts/${part.alias}/${file}`, sha256(bytes));
+    for (const target of TARGETS) {
+      const written = targetEntry(part, target);
+      if ("reason" in written) continue;
+      if (part.kind === "server") declarations.add(serverDeclaration(target, part.key, written.entry).text);
+      else {
+        // Antigravity's file groups only tool events; any other event's entry is written alone, without a matcher.
+        const alone = target === "antigravity" && part.event !== "PreToolUse" && part.event !== "PostToolUse";
+        declarations.add(hookDeclaration(target, part.event!, alone ? null : written.matcher, written.entry).text);
+      }
+    }
+  }
+  return { declarations, files };
+}
+
+// Each hook, tool server or part file in a copy of a generated plugin that is not in the allowed payload, and each file
+// in it whose declarations Packdeck cannot read, by what it is and the file it is in. This reads what the copy holds,
+// not its own list of parts, so a copy whose list is missing or wrong is still checked.
+export function unexpectedPayload(folder: string, allowed: { declarations: Set<string>; files: Map<string, string> }): { what: string; file: string }[] {
+  const found: { what: string; file: string }[] = [];
+  const readFile = (relative: string): Buffer | null | "unreadable" => {
+    try {
+      return fs.readFileSync(path.join(folder, relative));
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : "unreadable";
+    }
+  };
+  const judge = (declarations: Declaration[] | null, file: string) => {
+    if (declarations === null) found.push({ what: "hooks or tool servers Packdeck cannot read", file });
+    else for (const item of declarations) if (!allowed.declarations.has(item.text)) found.push({ what: `${item.name} without a current yes`, file });
+  };
+  for (const { file, form, kind } of DECLARATION_FILES) {
+    const bytes = readFile(file);
+    if (bytes === null) continue;
+    const value = bytes === "unreadable" ? null : parseObject(bytes);
+    judge(value === null ? null : readDeclarations(form, kind, value, false), file);
+  }
+  const walk = (relative: string, visit: (file: string) => void) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(path.join(folder, relative), { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push({ what: "a folder Packdeck cannot read", file: relative });
+      return;
+    }
+    for (const entry of entries) {
+      const child = `${relative}/${entry.name}`;
+      if (entry.isDirectory()) walk(child, visit);
+      else visit(child);
+    }
+  };
+  for (const top of TEXT_FOLDERS) {
+    walk(top, (file) => {
+      // Skill folders are read as skills through their SKILL.md alone; the other files in them are what a skill reads.
+      if (top === "skills" || top === "command-skills" ? path.posix.basename(file) !== "SKILL.md" : !file.endsWith(".md")) return;
+      const bytes = readFile(file);
+      const gated = bytes && bytes !== "unreadable" ? gateFrontMatter(bytes) : null;
+      if (!gated) {
+        found.push({ what: "front matter Packdeck cannot read", file });
+        return;
+      }
+      if (gated.values.has("hooks")) judge(readDeclarations("claude", "hook", gated.values.get("hooks"), true), file);
+      if (gated.values.has("mcpServers")) judge(readDeclarations("claude", "server", gated.values.get("mcpServers"), true), file);
+    });
+  }
+  walk("parts", (file) => {
+    const bytes = readFile(file);
+    const digest = bytes && bytes !== "unreadable" ? sha256(bytes) : null;
+    if (digest === null || allowed.files.get(file) !== digest) found.push({ what: "a file no part with a current yes brings", file });
+  });
+  return found;
 }
 
 // Whether any of these plugins brings a part Packdeck carries into a profile.

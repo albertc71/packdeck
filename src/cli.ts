@@ -302,8 +302,8 @@ async function main(): Promise<void> {
   }
   if (command === "parts" && rest[0] === "allow") {
     const id = required(rest[1], "parts allow needs a hook or tool server id");
-    const part = engine.parts().find((item) => "id" in item && item.id === id);
-    if (!part || !("id" in part)) throw new PackdeckError(`no hook or tool server ${id}`);
+    const part = engine.parts().find((item) => "hash" in item && item.id === id);
+    if (!part || !("hash" in part)) throw new PackdeckError(`no hook or tool server ${id}`);
     if (part.refused) throw new PackdeckError(`the ${part.label} cannot be switched on: ${part.refused}`);
     // The yes is a person's: a script or an agent without a terminal cannot give it.
     if (!process.stdin.isTTY || !process.stderr.isTTY) throw new PackdeckError("parts allow asks you in a terminal; run it yourself, not from a script or an agent");
@@ -315,9 +315,14 @@ async function main(): Promise<void> {
       console.error(`program: ${literal(part.launch[0])}${part.program ? ` (starts ${literal(part.program)})` : ""}`);
       part.launch.slice(1).forEach((word, index) => console.error(`  argument ${index + 1}: ${literal(word)}`));
     }
-    // What Claude Code is given, with environment and header values hidden; Codex and Antigravity get the same program,
-    // arguments and files in their own forms.
-    if (part.writes) console.error(`written for Claude Code: ${literal(JSON.stringify(part.writes))}`);
+    // What each agent is given, with environment and header values hidden, or why it is given nothing: each agent's
+    // form differs, so each is shown rather than one standing for all.
+    if (part.writes) {
+      const names = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" } as const;
+      for (const [target, shown] of Object.entries(part.writes) as [keyof typeof names, Record<string, unknown>][]) {
+        console.error(typeof shown.leftOut === "string" ? `not written for ${names[target]}: ${literal(shown.leftOut)}` : `written for ${names[target]}: ${literal(JSON.stringify(shown))}`);
+      }
+    }
     if (part.files.length > 0) console.error(`with these files from the pack: ${part.files.map(literal).join(", ")}`);
     if (part.nativePlugins) console.error(`also installed as its own plugin, which runs without this yes: ${part.nativePlugins.map((item) => `${item.agent} ${literal(item.pluginId)}`).join(", ")}`);
     console.error(`loaded by: ${part.loadedBy.join(", ")}`);

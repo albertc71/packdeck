@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { cancelImport, inspectImport, stageImport } from "../src/import-draft.ts";
+import { cancelImport, inspectImport, stageFolder, stageImport } from "../src/import-draft.ts";
 import { engineFromEnv } from "../src/engine.ts";
 import { packFilesRoot } from "../src/paths.ts";
 import { localGitTransport } from "./local-git-transport.ts";
@@ -131,6 +131,32 @@ test("saving a staged plugin keeps its hook files but never one the repository s
   assert.ok(fs.existsSync(path.join(files, "hooks", "guard.sh")), "a plain hook file is kept");
   assert.ok(fs.existsSync(path.join(files, "servers", "notes.js")), "a plain server file is kept");
   assert.equal(fs.existsSync(path.join(files, "hooks", "format.js")), false);
+});
+
+// What Save keeps of a staged plugin's parts follows the chosen skills, and staging, validating and inspecting the same
+// draft say the same about it: a plugin's commands, subagents, hooks and tool servers come only with one of its skills.
+test("stage, validate and inspect report the same kept plugin parts for the same selection", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "market");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), path.join(source, "plugins", "toolkit"), { recursive: true });
+  // A second plugin with a skill and no parts.
+  const plain = path.join(source, "plugins", "plain");
+  fs.mkdirSync(path.join(plain, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(plain, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "plain" }));
+  fs.mkdirSync(path.join(plain, "skills", "tidy"), { recursive: true });
+  fs.writeFileSync(path.join(plain, "skills", "tidy", "SKILL.md"), "---\nname: tidy\ndescription: Tidy the imports of the open file.\n---\nSort and group the imports.\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const all = { kept: ["commands", "agents", "hooks", "mcpServers"], listedOnly: [] };
+  assert.deepEqual(staged.pluginParts, all);
+  assert.deepEqual(inspectImport(home, staged.id).pluginParts, all);
+  const tidy = staged.choices.find((choice) => choice.name === "tidy")!;
+  const validated = engineFromEnv(env).validateDraft(staged.id, { selection: [tidy.code] });
+  const none = { kept: [], listedOnly: ["commands", "agents", "hooks", "mcpServers"] };
+  assert.deepEqual(validated.pluginParts, none);
+  assert.deepEqual(inspectImport(home, staged.id).pluginParts, none);
 });
 
 test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {
