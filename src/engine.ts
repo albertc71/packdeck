@@ -1159,9 +1159,10 @@ public static class PackdeckJob {
       if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
       throw;
     }
-    // A cancel that came at any time before this, even while PowerShell was still starting, leaves the command
-    // suspended, so it never runs any of its own code; the wait below then ends the job. This is the one check
-    // that keeps a cancelled command from running.
+    // This check acts only on a cancel marker present when it runs. Packdeck's cancel is a file it never removes,
+    // so a marker written earlier, even while PowerShell was still starting, is still here, and the command stays
+    // suspended without running any of its own code; the wait below then ends the job. A marker written after
+    // this check is the wait's to act on: the command has started by then, and the wait ends the job.
     if (cancel != null && File.Exists(cancel)) NeverRan = true;
     else ResumeThread(info.thread);
     IntPtr accounting = Marshal.AllocHGlobal(48);
