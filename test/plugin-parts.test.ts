@@ -2971,7 +2971,7 @@ test("codex plugin add is sent past an unrelated settings edit but not once Pack
   let edit: ((text: string) => string) | null = null;
   // The edit lands just before add reads the settings, after the switch wrote them.
   t.mock.method(fs, "readFileSync", (target: fs.PathOrFileDescriptor, options?: unknown) => {
-    if (edit && path.basename(String(target)) === "config.toml" && calledFrom("registerCodex")) {
+    if (edit && calledFrom("readCodexSettings") && calledFrom("registerCodex")) {
       const change = edit;
       edit = null;
       fs.writeFileSync(config, change(read(config, "utf8")));
@@ -2991,57 +2991,96 @@ test("codex plugin add is sent past an unrelated settings edit but not once Pack
   assert.ok(effects.some((line) => line.startsWith("Codex: did not install pd-work@packdeck, since Packdeck's marketplace settings in")), effects.join("\n"));
 });
 
-// The order restore keeps before it sends a Codex removal, written as the steps a person could watch:
-//   1. look at the copy and decide it is Packdeck's;
-//   2. publish the record that gives the install up;
-//   3. read the settings, look at the copy again and confirm the settings file's place;
-//   4. send remove.
-// A copy replaced at any step before 3 is seen at 3, so no removal is sent; only a replacement after 3 is outside what
-// Packdeck can see. The test checks the order on a real restore, reading each published record, and replaces the copy
-// before each look at the cache and after each record restore publishes before remove.
-test("restore looks at the Codex copy after publishing its retirement, and sends no removal when the copy is replaced before a look or after a publication", (t) => {
-  const run = (at: number) => {
+// The order restore keeps before it sends a Codex removal, as a written spec over the events one restore records: a
+// look at the copy, a reading of the settings, a check of the settings file's route, each publication of Packdeck's
+// record (retired once it no longer lists the install) and the removal sent. Each of the copy, the settings and the
+// route may change once, just before any event. A change landing at or before the retired publication must be seen by
+// an observation of the same thing after it and before the removal is sent; a change after that thing's last
+// observation, and any change while Codex carries out the removal, is outside what Packdeck can see, and the spec
+// names those windows by the events they span.
+type Watched = "copy" | "settings" | "route";
+const watches: Record<string, Watched> = { look: "copy", read: "settings", route: "route" };
+function removalOrder(events: string[]): { missed: string[]; unchecked: Record<Watched, string[]> } {
+  const retired = events.indexOf("published:retired");
+  const send = events.indexOf("send");
+  const missed: string[] = [];
+  const unchecked: Record<Watched, string[]> = { copy: [], settings: [], route: [] };
+  if (retired < 0 || send < retired) missed.push("the removal is sent before the record gives the install up");
+  for (const watched of ["copy", "settings"] as const) {
+    if (!events.slice(0, Math.max(retired, 0)).some((event) => watches[event] === watched)) missed.push(`the ${watched} decides nothing before the record gives the install up`);
+  }
+  for (const watched of ["copy", "settings", "route"] as const) {
+    for (let at = 0; at <= send; at++) {
+      if (events.slice(at, send).some((event) => watches[event] === watched)) continue;
+      if (at <= retired) missed.push(`a ${watched} change before ${events[at]} (event ${at}) is not seen`);
+      else unchecked[watched].push(events[at]);
+    }
+  }
+  return { missed, unchecked };
+}
+
+test("restore's Codex removal order: every change up to the retired publication is seen before the removal is sent", (t) => {
+  // change names what is changed at the at-th point: the copy put back as another folder holding the same files, or
+  // the settings edited in place with a setting of the person's own in the plugin's table.
+  const run = (change: "copy" | "settings", at: number) => {
+    const events: string[] = [];
     const sent: string[][] = [];
     const { homes, engine } = withRunner(t, (homes, agent, args) => {
       if (agent === "codex") sent.push(args);
       if (agent === "codex" && args[1] === "add") codexAdd(homes, args[2]);
-      if (agent === "codex" && args[1] === "remove") fs.rmSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work"), { recursive: true, force: true });
+      if (agent === "codex" && args[1] === "remove") {
+        events.push("send");
+        fs.rmSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work"), { recursive: true, force: true });
+      }
     });
+    const config = path.join(homes.codex, "config.toml");
     const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work");
     const [version] = fs.readdirSync(cache);
-    const { lstatSync, readdirSync, renameSync } = fs;
+    const { lstatSync, readdirSync, readFileSync, renameSync, writeFileSync } = fs;
+    const realpath = fs.realpathSync.native;
     let points = 0;
     let busy = false;
-    let retiredWhenReplaced: boolean | null = null;
-    const events: string[] = [];
-    // At the at-th point the version folder is put back as another folder holding the same files.
-    const point = (retired: boolean | null) => {
-      if (busy || sent.length > 0 || !calledFrom("restoreCodex")) return;
-      events.push(retired === null ? "look" : retired ? "published:retired" : "published");
+    let changedAt: string | null = null;
+    // Repeats of one event in a row are one point, so a change lands once before each distinct step.
+    const point = (event: string) => {
+      if (busy || sent.length > 0 || !calledFrom("restoreCodex") || events.at(-1) === event) return;
+      events.push(event);
       if (points++ !== at) return;
       busy = true;
-      const aside = path.join(homes.codex, "version-aside");
-      renameSync(path.join(cache, version), aside);
-      fs.cpSync(aside, path.join(cache, version), { recursive: true });
-      fs.rmSync(aside, { recursive: true });
-      retiredWhenReplaced = retired;
+      changedAt = event;
+      if (change === "copy") {
+        const aside = path.join(homes.codex, "version-aside");
+        renameSync(path.join(cache, version), aside);
+        fs.cpSync(aside, path.join(cache, version), { recursive: true });
+        fs.rmSync(aside, { recursive: true });
+      } else {
+        writeFileSync(config, readFileSync(config, "utf8").replace('[plugins."pd-work@packdeck"]\n', '[plugins."pd-work@packdeck"]\nnote = "mine"\n'));
+      }
       busy = false;
     };
     const inCache = (target: fs.PathLike) => path.resolve(String(target)).toLowerCase().startsWith(path.resolve(cache).toLowerCase());
     t.mock.method(fs, "lstatSync", (target: fs.PathLike, options?: fs.StatSyncOptions) => {
-      if (inCache(target)) point(null);
+      if (inCache(target)) point("look");
       return lstatSync(target, options);
     });
     t.mock.method(fs, "readdirSync", (target: fs.PathLike, options?: unknown) => {
-      if (inCache(target)) point(null);
+      if (inCache(target)) point("look");
       return readdirSync(target, options as never);
+    });
+    t.mock.method(fs, "readFileSync", (target: fs.PathOrFileDescriptor, options?: unknown) => {
+      if (calledFrom("readCodexSettings")) point("read");
+      return readFileSync(target, options as never);
+    });
+    t.mock.method(fs.realpathSync, "native", (target: fs.PathLike, options?: unknown) => {
+      if (calledFrom("placeIf")) point("route");
+      return realpath(target, options as never);
     });
     // A save of Packdeck's record is observed once published, by the record itself: whether it still lists the install.
     t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
       renameSync(from, to);
       if (path.basename(String(to)) === "state.json") {
-        const files = (JSON.parse(fs.readFileSync(to, "utf8")) as { files: Record<string, { codexInstalls?: string[] }> }).files;
-        point(!Object.values(files).some((book) => book.codexInstalls?.includes("pd-work@packdeck")));
+        const files = (JSON.parse(readFileSync(to, "utf8")) as { files: Record<string, { codexInstalls?: string[] }> }).files;
+        point(Object.values(files).some((book) => book.codexInstalls?.includes("pd-work@packdeck")) ? "published" : "published:retired");
       }
     });
     sent.length = 0;
@@ -3052,24 +3091,36 @@ test("restore looks at the Codex copy after publishing its retirement, and sends
       error = caught;
     }
     t.mock.restoreAll();
-    return { points, events, sent, error, retiredWhenReplaced, kept: fs.existsSync(path.join(cache, version)) };
+    return { events, sent, error, changedAt, kept: fs.existsSync(path.join(cache, version)), settings: fs.existsSync(config) ? fs.readFileSync(config, "utf8") : "" };
   };
-  const clean = run(-1);
+  const clean = run("copy", -1);
   assert.deepEqual(clean.sent, [["plugin", "remove", "pd-work@packdeck"]]);
-  const retiredAt = clean.events.indexOf("published:retired");
-  assert.ok(retiredAt > 0 && clean.events.slice(0, retiredAt).includes("look"), clean.events.join(" "));
-  assert.ok(clean.events.slice(retiredAt + 1).includes("look"), clean.events.join(" "));
-  let afterRetirement = 0;
-  for (let at = 0; at < clean.points; at++) {
-    const replaced = run(at);
-    assert.deepEqual(replaced.sent, [], `replaced before point ${at}`);
-    assert.equal(replaced.kept, true, `replaced before point ${at}`);
-    if (replaced.retiredWhenReplaced === true) {
-      afterRetirement++;
-      assert.match(String(replaced.error), /Codex's copy of pd-work@packdeck changed while Packdeck was checking it; it was not removed/);
+  const order = removalOrder(clean.events);
+  t.diagnostic(`order: ${clean.events.join(" ")}; unchecked copy: ${order.unchecked.copy.join(" ")}; settings: ${order.unchecked.settings.join(" ")}`);
+  assert.deepEqual(order.missed, [], clean.events.join(" "));
+  // The late windows: the copy is last looked at before the final reading of the settings and route check, the
+  // settings are last read before the route check, and the route is checked last of all.
+  assert.ok(order.unchecked.copy.length > 0 && order.unchecked.copy.every((event) => event === "read" || event === "route" || event === "send"), order.unchecked.copy.join(" "));
+  assert.ok(order.unchecked.settings.every((event) => event === "route" || event === "send"), order.unchecked.settings.join(" "));
+  assert.deepEqual(order.unchecked.route, ["send"]);
+  // The spec itself fails an order that looks at the copy again only before the record is published.
+  const early = [...clean.events];
+  const lastLook = early.lastIndexOf("look");
+  early.splice(lastLook, 1);
+  early.splice(early.indexOf("published:retired"), 0, "look");
+  assert.ok(removalOrder(early).missed.some((line) => line.startsWith("a copy change")), early.join(" "));
+  // The same order replayed on the real restore: a change before each point up to the last observation of what changed
+  // sends nothing and keeps the copy, and the settings keep the person's own edit.
+  for (const change of ["copy", "settings"] as const) {
+    const last = clean.events.lastIndexOf(change === "copy" ? "look" : "read");
+    for (let at = 0; at <= last; at++) {
+      const replayed = run(change, at);
+      assert.equal(replayed.changedAt, clean.events[at], `${change} changed before ${clean.events[at]} (event ${at}); events ${replayed.events.join(" ")}`);
+      assert.deepEqual(replayed.sent, [], `${change} changed before ${clean.events[at]} (event ${at})`);
+      assert.equal(replayed.kept, true, `${change} changed before ${clean.events[at]} (event ${at})`);
+      if (change === "settings") assert.match(replayed.settings, /note = "mine"/);
     }
   }
-  assert.ok(afterRetirement > 0, "a replacement landed once the published record no longer listed the install");
 });
 
 // Packdeck's marketplace settings are written before add is sent, so settings it cannot read then stop only that
@@ -3083,7 +3134,7 @@ test("an unreadable Codex settings file at add stops only the install and the sw
   engine.off("Work");
   const read = fs.readFileSync;
   t.mock.method(fs, "readFileSync", (target: fs.PathOrFileDescriptor, options?: unknown) => {
-    if (path.basename(String(target)) === "config.toml" && calledFrom("registerCodex")) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    if (calledFrom("readCodexSettings") && calledFrom("registerCodex")) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
     return read(target, options as never);
   });
   sent.length = 0;
@@ -3107,7 +3158,7 @@ test("codex plugin add is not sent over a copy put in place while its settings a
   let replaced = false;
   t.mock.method(fs, "readFileSync", (target: fs.PathOrFileDescriptor, options?: unknown) => {
     const text = read(target, options as never);
-    if (!replaced && path.basename(String(target)) === "config.toml" && calledFrom("registerCodex")) {
+    if (!replaced && calledFrom("readCodexSettings") && calledFrom("registerCodex")) {
       replaced = true;
       const aside = path.join(homes.codex, "version-aside");
       fs.renameSync(path.join(cache, version), aside);
@@ -3123,9 +3174,9 @@ test("codex plugin add is not sent over a copy put in place while its settings a
   assert.ok(effects.some((line) => line.startsWith("Codex plugin pd-work@packdeck is installed, but this Packdeck library cannot verify it installed that copy")), effects.join("\n"));
 });
 
-// Restore's last check reads the settings and only then looks at the copy, so a copy replaced during that read is not
-// removed.
-test("restore sends no Codex removal when the copy is replaced while its settings are read the last time", (t) => {
+// Restore reads the settings that decide the removal and only then looks at the copy again, so a copy replaced during
+// that read is not removed.
+test("restore sends no Codex removal when the copy is replaced while the settings that decide it are read", (t) => {
   const sent: string[][] = [];
   const { homes, engine } = withRunner(t, (homes, agent, args) => {
     if (agent === "codex") sent.push(args);
@@ -3138,7 +3189,7 @@ test("restore sends no Codex removal when the copy is replaced while its setting
   let reads = 0;
   t.mock.method(fs, "readFileSync", (target: fs.PathOrFileDescriptor, options?: unknown) => {
     const text = read(target, options as never);
-    if (path.basename(String(target)) === "config.toml" && calledFrom("restoreCodex") && ++reads === 2) {
+    if (calledFrom("readCodexSettings") && calledFrom("restoreCodex") && ++reads === 1) {
       const aside = path.join(homes.codex, "version-aside");
       fs.renameSync(path.join(cache, version), aside);
       fs.cpSync(aside, path.join(cache, version), { recursive: true });
@@ -3148,9 +3199,105 @@ test("restore sends no Codex removal when the copy is replaced while its setting
   });
   sent.length = 0;
   assert.throws(() => engine.restore(), /Codex's copy of pd-work@packdeck changed while Packdeck was checking it; it was not removed/);
-  assert.equal(reads, 2);
+  assert.equal(reads, 1);
   assert.deepEqual(sent, []);
   assert.ok(fs.existsSync(path.join(cache, version)));
+});
+
+// The settings that decide add or remove are read again after the copy is looked at: an edit made in place while the
+// copy is checked stops add once Packdeck's marketplace table no longer names its marketplace, while an edit elsewhere
+// lets add go, and stops remove from taking settings it did not read.
+test("codex settings changed while the copy is checked stop add and remove", (t) => {
+  const edits = [
+    { step: "add", edit: (text: string) => text.replace(/^source = .*$/m, 'source = "C:/elsewhere/marketplace"'), sent: false },
+    { step: "add", edit: (text: string) => `# mine\n${text}`, sent: true },
+    { step: "remove", edit: (text: string) => text.replace('[plugins."pd-work@packdeck"]\n', '[plugins."pd-work@packdeck"]\nnote = "mine"\n'), sent: false },
+  ] as const;
+  for (const { step, edit, sent: goes } of edits) {
+    const sent: string[][] = [];
+    const { homes, engine } = withRunner(t, (homes, agent, args) => {
+      if (agent === "codex") sent.push(args);
+      if (agent === "codex" && args[1] === "add") codexAdd(homes, args[2]);
+      if (agent === "codex" && args[1] === "remove") fs.rmSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work"), { recursive: true, force: true });
+    });
+    const config = path.join(homes.codex, "config.toml");
+    const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work");
+    const caller = step === "add" ? "registerCodex" : "restoreCodex";
+    if (step === "add") engine.off("Work");
+    const { readFileSync, readdirSync } = fs;
+    let decided = false;
+    let changed = false;
+    t.mock.method(fs, "readFileSync", (target: fs.PathOrFileDescriptor, options?: unknown) => {
+      if (calledFrom("readCodexSettings") && calledFrom(caller)) decided = true;
+      return readFileSync(target, options as never);
+    });
+    // The edit lands in place at the first look at the copy after the settings that decide were read.
+    t.mock.method(fs, "readdirSync", (target: fs.PathLike, options?: unknown) => {
+      if (decided && !changed && calledFrom(caller) && path.resolve(String(target)).toLowerCase().startsWith(path.resolve(cache).toLowerCase())) {
+        changed = true;
+        fs.writeFileSync(config, edit(readFileSync(config, "utf8")));
+      }
+      return readdirSync(target, options as never);
+    });
+    sent.length = 0;
+    if (step === "add") {
+      const { effects } = engine.on("Work");
+      assert.equal(changed, true);
+      assert.deepEqual(sent.filter((args) => args[1] === "add"), goes ? [["plugin", "add", "pd-work@packdeck"]] : []);
+      if (!goes) assert.ok(effects.some((line) => line.startsWith("Codex: did not install pd-work@packdeck, since Packdeck's marketplace settings in") && line.includes("changed while Packdeck was checking its copy")), effects.join("\n"));
+    } else {
+      assert.throws(() => engine.restore(), /config\.toml changed while Packdeck was reading it; Codex's copy of pd-work@packdeck was not removed/);
+      assert.equal(changed, true);
+      assert.deepEqual(sent, []);
+      assert.ok(fs.existsSync(cache));
+      assert.match(fs.readFileSync(config, "utf8"), /note = "mine"/);
+    }
+    t.mock.restoreAll();
+  }
+});
+
+// Codex's settings are read from the file actually opened, which must be the plain file the place held when it was
+// looked at: another file put there between that look and the open is refused before anything in it is read.
+test("codex settings replaced as they are opened are not read for add or the last check before remove", (t) => {
+  for (const step of ["add", "remove"] as const) {
+    const sent: string[][] = [];
+    const { homes, engine } = withRunner(t, (homes, agent, args) => {
+      if (agent === "codex") sent.push(args);
+      if (agent === "codex" && args[1] === "add") codexAdd(homes, args[2]);
+      if (agent === "codex" && args[1] === "remove") fs.rmSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work"), { recursive: true, force: true });
+    });
+    const config = path.join(homes.codex, "config.toml");
+    const caller = step === "add" ? "registerCodex" : "restoreCodex";
+    if (step === "add") engine.off("Work");
+    const { openSync, readFileSync } = fs;
+    let opens = 0;
+    let read = false;
+    // For add the first opening is the one replaced, for remove the last check's, the second.
+    t.mock.method(fs, "openSync", (target: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
+      if (calledFrom("readCodexSettings") && calledFrom(caller) && ++opens === (step === "add" ? 1 : 2)) {
+        const text = readFileSync(config, "utf8");
+        fs.renameSync(config, `${config}.aside`);
+        fs.writeFileSync(config, text);
+        fs.rmSync(`${config}.aside`);
+      }
+      return openSync(target, flags, mode);
+    });
+    t.mock.method(fs, "readFileSync", (target: fs.PathOrFileDescriptor, options?: unknown) => {
+      if (calledFrom("readCodexSettings") && calledFrom(caller) && opens === (step === "add" ? 1 : 2)) read = true;
+      return readFileSync(target, options as never);
+    });
+    sent.length = 0;
+    if (step === "add") {
+      const { effects } = engine.on("Work");
+      assert.deepEqual(sent.filter((args) => args[1] === "add"), []);
+      assert.ok(effects.some((line) => line.startsWith("Codex: did not install pd-work@packdeck, since Packdeck's marketplace settings in") && line.includes("could not be read")), effects.join("\n"));
+    } else {
+      assert.throws(() => engine.restore(), /config\.toml was replaced as Packdeck opened it; nothing was read there/);
+      assert.deepEqual(sent, []);
+    }
+    assert.equal(read, false, `nothing was read from the file put in place before ${step}`);
+    t.mock.restoreAll();
+  }
 });
 
 // Codex's settings are opened only once their place is confirmed: a settings route that leads elsewhere when add or
@@ -3170,7 +3317,7 @@ test("codex settings reached elsewhere are not opened before add or the last che
     let putBack: (() => void) | null = null;
     // The route is pointed elsewhere as the settings reader begins: for add its first reading, for remove its second.
     const reading = t.mock.method(fs, "readFileSync", (target: fs.PathOrFileDescriptor, options?: unknown) => {
-      if (path.basename(String(target)) === "config.toml" && calledFrom(caller)) reads++;
+      if (calledFrom("readCodexSettings") && calledFrom(caller)) reads++;
       return read(target, options as never);
     });
     const resolving = t.mock.method(fs.realpathSync, "native", (target: fs.PathLike, options?: unknown) => {
