@@ -593,6 +593,34 @@ test("a blocker in a skill a source@skill choice leaves out stays off the chosen
   assert.throws(() => engine.confirmDraft(referring.id), /fix or drop the blockers first: outside-skill/);
 });
 
+test("a Git link inside a skill a source@skill choice leaves out does not stop confirming the chosen skill, while one in the chosen skill still does", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const engine = engineFromEnv(env);
+  const stageWithLink = async (name: string, link: string) => {
+    const repo = localGithubFixture(path.join(dir, name), (folder) => {
+      fs.mkdirSync(path.join(folder, "skills", "grill-with-docs", "extra", "nested"), { recursive: true });
+      fs.writeFileSync(path.join(folder, "skills", "grill-with-docs", "extra", "nested", "SKILL.md"), "---\nname: nested\ndescription: A skill inside another skill's folder\n---\n");
+    });
+    runGit(repo, ["update-index", "--add", "--cacheinfo", `120000,${runGit(repo, ["hash-object", "-w", "--stdin"], "SKILL.md")},${link}`]);
+    runGit(repo, ["commit", "--quiet", "-m", "Link"]);
+    const draft = await stageLocalGithub(env, repo, "example/skills@grill-with-docs");
+    assert.ok("choices" in draft);
+    assert.ok(draft.links.includes(link), draft.links.join(", "));
+    return draft;
+  };
+  fs.mkdirSync(path.join(dir, "nested"));
+  const nested = await stageWithLink("nested", "skills/grill-with-docs/extra/nested/notes.md");
+  engine.validateDraft(nested.id, { selection: ["S1"] });
+  const saved = engine.confirmDraft(nested.id) as { id: string; skills: { directory: string }[] };
+  assert.equal(fs.existsSync(path.join(saved.skills[0].directory, "extra", "nested")), false);
+  engine.removePack(saved.id);
+
+  fs.mkdirSync(path.join(dir, "chosen"));
+  const chosen = await stageWithLink("chosen", "skills/grill-with-docs/notes.md");
+  assert.throws(() => engine.validateDraft(chosen.id, { selection: ["S1"] }), /links are not allowed inside selected skills/);
+});
+
 test("one source's archives share the 10,000-file limit and stop before writing past it", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -912,6 +940,46 @@ for (const stop of [
     });
     await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }), stop.expected);
     assert.equal(checkReads, 10);
+    assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+  });
+}
+
+// One plugin config can name thousands of command and agent paths, each looked up in the staged files, so a
+// cancel or the limit arriving while that one config is read must stop the checks inside it.
+for (const stop of [
+  { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
+  { name: "the two-minute limit", jump: 3 * 60 * 1000, expected: /took too long/, cancel: false },
+]) {
+  test(`${stop.name} arriving while the built-in checks read one plugin config stops them inside it, and removes its scratch`, async (t) => {
+    const { dir, env } = workspace();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const named = 20000;
+    const manifest = JSON.stringify({ name: "many", commands: Array.from({ length: named }, (_, index) => `./commands/${index}.md`) });
+    const bytes = tarGz([{ name: "SKILL.md", data: tddSkill }, { name: ".claude-plugin/plugin.json", data: Buffer.from(manifest) }, { name: "commands/0.md", data: Buffer.from("A command") }]);
+    const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
+    let id = "";
+    let resolved: number | null = null;
+    const parse = JSON.parse;
+    const normalize = path.posix.normalize;
+    const now = Date.now;
+    t.mock.method(path.posix, "normalize", (value: string) => {
+      if (resolved !== null) resolved++;
+      return normalize(value);
+    });
+    // The checks' own reading of the config marks the moment; staging parses the same file earlier to name the plugin.
+    t.mock.method(JSON, "parse", (text: string, ...rest: unknown[]) => {
+      const value = (parse as (...args: unknown[]) => unknown)(text, ...rest);
+      if (resolved === null && text === manifest && new Error().stack?.includes("parseConfig")) {
+        resolved = 0;
+        if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);
+        t.mock.method(Date, "now", () => now() + stop.jump);
+      }
+      return value;
+    });
+    await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }), stop.expected);
+    assert.notEqual(resolved, null, "the checks never read the plugin config");
+    // Finishing the config would resolve every one of its named paths before the next config's check.
+    assert.ok(resolved! < 10, `resolved ${resolved} of the config's ${named} paths after the stop`);
     assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
   });
 }
