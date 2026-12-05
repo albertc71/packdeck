@@ -72,7 +72,8 @@ if (args[0] === "--help" && mode === "hang-help") {
     });
   } else if (mode === "group-cannot-stop") {
     // A helper leaves claude's process group, then leaves behind in it a finished program it never collects, which
-    // no signal can end: the group stays until the helper goes. Python's setpgid does what Node cannot.
+    // no signal can end: the group stays until the helper goes. Python's setpgid does what Node cannot. The helper
+    // also holds claude's output open, so Packdeck can exit only by letting go of it.
     const helper = spawn("python3", ["-c", [
       "import os, sys, time",
       "group = os.getpgid(0)",
@@ -81,7 +82,7 @@ if (args[0] === "--help" && mode === "hang-help") {
       "    os.setpgid(0, group)",
       "    os._exit(0)",
       "time.sleep(120)",
-    ].join("\n")], { stdio: "ignore" });
+    ].join("\n")], { stdio: ["ignore", "inherit", "ignore"] });
     helper.unref();
     setTimeout(() => record(stdin, helper.pid), 500);
     setInterval(() => undefined, 1000);
