@@ -218,7 +218,11 @@ function settingsExcerpts(text: string): { format: string; body: string }[] {
   // fence belongs to all of them, its opener's own included, so it ends where any of them does, whichever way a
   // list and a quote nest and whether the fence opens on an item's line or a continuation line.
   const containers: Mark[] = [];
-  for (const line of text.split(/\r?\n/)) {
+  // Markdown measures indents in columns, a tab reaching the next multiple of four, so each tab is written out as the
+  // spaces it stands for before any mark is read: a tab-indented continuation then keeps its list item.
+  const columns = (line: string) => [...line].reduce((written, char) => written + (char === "\t" ? " ".repeat(4 - (written.length % 4)) : char), "");
+  for (const raw of text.split(/\r?\n/)) {
+    const line = columns(raw);
     if (open) {
       const { kept, rest } = enter(line, open.marks);
       const body = kept === open.marks.length ? rest.slice(Math.min(open.pad, /^ */.exec(rest)![0].length)) : null;
@@ -388,8 +392,12 @@ const HOME = String.raw`~[A-Za-z0-9_.-]*`;
 const QUOTED = 0;
 // A Markdown link destination in angle brackets, as in [notes](</ledger.md>) or [notes]: </srv/My Files/x.md>, ends
 // at its closing bracket, so a local one is cleaned whole, however many folders it names. Markdown allows spaces and
-// one line break before the opening bracket, as in [notes]( </ledger.md>).
-const ANGLE_LINK = new RegExp(String.raw`(?<=\](?:\(|:)[ \t]*(?:\r?\n[ \t]*)?<)(?:/(?!${SYSTEM})(?=[^\s>])|${HOME}${SEP}|[A-Za-z]:${SEP}|\\{2,}|file:)[^<>\r\n]*(?=>)`, "gi");
+// one line break before the opening bracket, as in [notes]( </ledger.md>), and the next line may carry its block
+// quote markers. A backslash before a mark escapes it, so \> is part of the name, not its end, while a backslash
+// before a letter is a Windows separator. A destination that does not close on its line is not a link, and is read
+// as any other path, so a name running on after it has no known end.
+const ESCAPABLE = String.raw`[!-/:-@[-\x60{-~]`;
+const ANGLE_LINK = new RegExp(String.raw`(?<=\](?:\(|:)[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)?<)(?:/(?!${SYSTEM})(?=[^\s>])|${HOME}${SEP}|[A-Za-z]:${SEP}|\\{2,}|file:)(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])*(?=>)`, "gi");
 const FILE_URL = 1;
 // The paths that may run on into words, for the ambiguity rule below: file URL, drive, network, Unix, home and
 // drive-root.
