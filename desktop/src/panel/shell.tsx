@@ -31,8 +31,8 @@ export function PanelSidebar() {
     ["settings", "Settings", SlidersHorizontalIcon, ""],
   ]
   const hint = (name: string) => state.reload.find((r) => r.agent === name)
-  const agent = (name: string, warn: boolean, label?: string, title?: string) => (
-    <div key={name} title={name} className="flex flex-wrap items-center gap-x-[7px] gap-y-[3px] px-1.5 text-xs group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
+  const agent = (name: string, warn: boolean, label?: string, title?: string, rowTitle = name) => (
+    <div key={name} title={rowTitle} className="flex flex-wrap items-center gap-x-[7px] gap-y-[3px] px-1.5 text-xs group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
       <i className={`size-[7px] shrink-0 rounded-full ${warn ? "bg-warning" : "bg-success"}`} />
       <span className="whitespace-nowrap group-data-[collapsible=icon]:hidden">{name}</span>
       {/* Wider fonts cannot fit a name and a long reload hint on one line; the hint then moves under the name. */}
@@ -71,7 +71,7 @@ export function PanelSidebar() {
       <SidebarFooter className="gap-1.5 border-t border-sidebar-border">
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Agents</Cap>
         {RELOAD_AGENTS.map((name) => { const h = hint(name); return agent(name, false, h && shortStep(h.step), h?.step) })}
-        {agent("Grok Build", true, "scan only")}
+        {agent("Grok Build", true, "scan only", undefined, "Grok Build: scan only")}
       </SidebarFooter>
     </Sidebar>
   )

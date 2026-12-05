@@ -45,7 +45,7 @@ export function Library() {
         onValueChange={(value: string[]) => { if (value[0]) set({ filter: value[0] as Filter }) }}
       >
         {FILTERS.map(([value, name]) => (
-          <ToggleGroupItem key={value} value={value} data-focus-key={`filter:${value}`} disabled={state.busy} className="h-6 rounded-full px-2.5 text-[11.5px] data-pressed:border-primary data-pressed:bg-primary data-pressed:text-primary-foreground">{name}</ToggleGroupItem>
+          <ToggleGroupItem key={value} value={value} data-focus-key={`filter:${value}`} disabled={state.busy} className="h-6 rounded-full px-2.5 text-[11.5px] aria-pressed:border-primary aria-pressed:bg-primary aria-pressed:text-primary-foreground">{name}</ToggleGroupItem>
         ))}
       </ToggleGroup>
     </>
@@ -86,7 +86,7 @@ function PackDetail({ pack: p, skills }: { pack: Pack; skills: Skill[] }) {
   // Only the rows on screen are read; another pack, search or view replaces the list, and Refresh, Scan or Add
   // reads them afresh.
   const names = p.libraryOnly ? "" : skills.map((s) => s.name).join("\n")
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     want(p.id, names ? names.split("\n") : [])
     return () => want(p.id, [])
   }, [p.id, names, generation, want])
@@ -138,7 +138,7 @@ function PackDetail({ pack: p, skills }: { pack: Pack; skills: Skill[] }) {
                 return (
                   <TableRow key={s.name} className="hover:bg-transparent">
                     <TableCell className="px-3 whitespace-normal">
-                      <Button variant="link" className="link h-auto p-0 font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} disabled={busy} onClick={() => actions.openReader(p.id, s.name)}>{s.name}</Button>
+                      <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} disabled={busy} onClick={() => actions.openReader(p.id, s.name)}>{s.name}</Button>
                       {enabled(p.id, s.name) ? null : <Badge variant="secondary" className="ml-1.5">off</Badge>}
                       {description ? <div className="sub text-xs text-muted-foreground [overflow-wrap:anywhere]">{description}</div> : null}
                     </TableCell>
