@@ -235,7 +235,9 @@ export function openEngine(options: EngineOptions) {
     },
   };
   // A draft step's file system failure is named by the step and the system's error code, never by a path: a draft's
-  // paths and the library's may hold names a request never shows.
+  // paths and the library's may hold names a request never shows. A step that finished keeps its result when
+  // releasing the write lock fails afterwards, with the trouble reported beside it.
+  const draftStep = <T>(operation: string, run: () => T): T => fileStep(operation, () => withWriteLock(options.home, run, (result) => withLockWarning(result)));
   return {
     ...engine,
     add: (...args: Parameters<typeof engine.add>) => withWriteLock(options.home, () => engine.add(...args)),
@@ -249,16 +251,24 @@ export function openEngine(options: EngineOptions) {
     skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => withWriteLock(options.home, () => engine.skillSwitch(...args)),
     setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => withWriteLock(options.home, () => engine.setSingleSkillSwitch(...args)),
     restore: () => withWriteLock(options.home, () => engine.restore()),
-    stageMix: (...args: Parameters<typeof engine.stageMix>) => fileStep("stage the mix", () => withWriteLock(options.home, () => engine.stageMix(...args))),
-    stageFolder: (...args: Parameters<typeof engine.stageFolder>) => fileStep("stage the folder", () => withWriteLock(options.home, () => engine.stageFolder(...args))),
-    stageBuild: (...args: Parameters<typeof engine.stageBuild>) => fileStep("stage the build", () => withWriteLock(options.home, () => engine.stageBuild(...args))),
-    inspectDraft: (...args: Parameters<typeof engine.inspectDraft>) => fileStep("read the draft", () => withWriteLock(options.home, () => engine.inspectDraft(...args))),
-    draftRequest: (...args: Parameters<typeof engine.draftRequest>) => fileStep("make the request", () => withWriteLock(options.home, () => engine.draftRequest(...args))),
-    validateDraft: (...args: Parameters<typeof engine.validateDraft>) => fileStep("validate the reply", () => withWriteLock(options.home, () => engine.validateDraft(...args))),
-    confirmDraft: (...args: Parameters<typeof engine.confirmDraft>) => fileStep("save the draft as a pack", () => withWriteLock(options.home, () => engine.confirmDraft(...args))),
-    cancelDraft: (...args: Parameters<typeof engine.cancelDraft>) => fileStep("cancel the draft", () => withWriteLock(options.home, () => engine.cancelDraft(...args))),
-    check: (...args: Parameters<typeof engine.check>) => fileStep("check the draft", () => withWriteLock(options.home, () => engine.check(...args))),
+    stageMix: (...args: Parameters<typeof engine.stageMix>) => draftStep("stage the mix", () => engine.stageMix(...args)),
+    stageFolder: (...args: Parameters<typeof engine.stageFolder>) => draftStep("stage the folder", () => engine.stageFolder(...args)),
+    stageBuild: (...args: Parameters<typeof engine.stageBuild>) => draftStep("stage the build", () => engine.stageBuild(...args)),
+    inspectDraft: (...args: Parameters<typeof engine.inspectDraft>) => draftStep("read the draft", () => engine.inspectDraft(...args)),
+    draftRequest: (...args: Parameters<typeof engine.draftRequest>) => draftStep("make the request", () => engine.draftRequest(...args)),
+    validateDraft: (...args: Parameters<typeof engine.validateDraft>) => draftStep("validate the reply", () => engine.validateDraft(...args)),
+    confirmDraft: (...args: Parameters<typeof engine.confirmDraft>) => draftStep("save the draft as a pack", () => engine.confirmDraft(...args)),
+    cancelDraft: (...args: Parameters<typeof engine.cancelDraft>) => draftStep("cancel the draft", () => engine.cancelDraft(...args)),
+    check: (...args: Parameters<typeof engine.check>) => draftStep("check the draft", () => engine.check(...args)),
   };
+}
+
+const LOCK_WARNING = "Packdeck could not finish releasing its write lock; the next Packdeck write tries again";
+
+function withLockWarning<T>(result: T): T {
+  if (result === null || typeof result !== "object" || Array.isArray(result)) return result;
+  const earlier = (result as { cleanupWarning?: unknown }).cleanupWarning;
+  return { ...result, cleanupWarning: typeof earlier === "string" ? `${earlier}. ${LOCK_WARNING}` : LOCK_WARNING };
 }
 
 // Imports and builds keep a folder with draft.json (an import also while it is fetching); a mix keeps one file.

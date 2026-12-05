@@ -174,23 +174,21 @@ test("a fix reply gets a file's own line back only where the shown line matches 
   assert.equal(saved, skillText("release-notes", "Writes notes.", "Read the log.\nTemplate: <local path>.\nTemplate: <local path>.\nTwice: <local path>.\nTwice: <local path>.\nOnce: /home/morgan/once.md.\n"));
 });
 
-// Intent: the review of the AI build part asked that a fix reply handing a whole file back exactly as the request
-// showed it keeps that file as it was, even where several of its lines are shown the same way.
-test("a fix reply that hands a whole file back as shown keeps it, however many of its lines read the same", (t) => {
+test("a fix reply that hands a whole file back as shown keeps it byte for byte, however many of its lines read the same", (t) => {
   const { env, engine } = workspace(t);
   const draft = engine.stageBuild("Release notes", [], "skill") as Build;
-  const reference = "Drafts: /home/morgan/drafts.md.\nDrafts: /srv/shared/drafts.md.\n";
+  // A byte-order mark, as some Windows editors save, is part of the file too.
+  const reference = "\uFEFFDrafts: /home/morgan/drafts.md.\nDrafts: /srv/shared/drafts.md.\n";
   engine.validateDraft(draft.id, JSON.stringify({ ...RELEASE_NOTES, files: [{ path: "release-notes/SKILL.md", text: skillText("release-notes", "Writes notes.", `Read the log${String.fromCodePoint(0x200b)}.\n`) }, { path: "release-notes/reference/drafts.md", text: reference }] }));
   const request = engine.draftRequest(draft.id, undefined, { fix: true }) as Request;
   const shown = JSON.parse(/\nFiles:\nBEGIN DATA\n([^]*?)\nEND DATA\n/.exec(request.prompt.text)![1]) as { path: string; text: string }[];
-  assert.equal(shown.find((file) => file.path === "release-notes/reference/drafts.md")!.text, "Drafts: <local path>.\nDrafts: <local path>.\n");
+  assert.match(request.prompt.text, /"text": "\\ufeffDrafts: <local path>\.\\nDrafts: <local path>\.\\n"/);
+  assert.equal(shown.find((file) => file.path === "release-notes/reference/drafts.md")!.text, "\uFEFFDrafts: <local path>.\nDrafts: <local path>.\n");
   const files = shown.map((file) => ({ path: file.path, text: file.text.replaceAll(String.fromCodePoint(0x200b), "") }));
   engine.validateDraft(draft.id, JSON.stringify({ fix: true, name: "release-notes", description: "Writes release notes.", files }));
-  assert.equal(fs.readFileSync(path.join(previewFiles(env.PACKDECK_HOME, draft.id), "release-notes", "reference", "drafts.md"), "utf8"), reference);
+  assert.deepEqual(fs.readFileSync(path.join(previewFiles(env.PACKDECK_HOME, draft.id), "release-notes", "reference", "drafts.md")), Buffer.from(reference, "utf8"));
 });
 
-// Intent: the review of the AI build part asked that a reply saved as the preview is never reported refused because
-// what an earlier validate left could not be removed afterwards.
 test("a saved reply is reported saved even when what an earlier validate left cannot be removed", (t) => {
   const { env, engine } = workspace(t);
   const draft = engine.stageBuild("Release notes", [], "skill") as Build;
@@ -211,11 +209,81 @@ test("a saved reply is reported saved even when what an earlier validate left ca
     fs.readdirSync = list;
   }
   assert.equal(saved.preview!.description, "Writes release notes, second round.");
-  assert.equal(saved.cleanupWarning, "Saved; the next validate removes what an earlier one left in the draft's scratch");
+  assert.equal(saved.cleanupWarning, "Saved; the next validate tries again to remove what an earlier one left in the draft's scratch");
   assert.equal((engine.inspectDraft(draft.id) as Build).preview!.description, "Writes release notes, second round.");
   assert.ok(fs.readdirSync(folder).includes(earlier));
-  engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES));
+
+  // One leftover that cannot be removed, while the folder lists as usual.
+  const latest = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8")).preview.filesFolder;
+  const remove = fs.rmSync;
+  fs.rmSync = ((target: fs.PathLike, ...rest: unknown[]) => {
+    if (path.resolve(String(target)) === path.join(folder, latest)) throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+    return (remove as (...values: unknown[]) => unknown)(target, ...rest);
+  }) as typeof fs.rmSync;
+  try {
+    saved = engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES)) as Build & { cleanupWarning?: string };
+  } finally {
+    fs.rmSync = remove;
+  }
+  assert.equal(saved.preview!.description, RELEASE_NOTES.description);
+  assert.equal(saved.cleanupWarning, "Saved; the next validate tries again to remove what an earlier one left in the draft's scratch");
   assert.ok(!fs.readdirSync(folder).includes(earlier));
+  assert.ok(fs.readdirSync(folder).includes(latest));
+  const third = engine.validateDraft(draft.id, JSON.stringify(second)) as Build & { cleanupWarning?: string };
+  assert.equal(third.cleanupWarning, undefined);
+  assert.ok(!fs.readdirSync(folder).includes(latest));
+});
+
+test("a saved reply is reported saved even when the write lock cannot be released after it, and the next write takes the lock again", (t) => {
+  const { env, engine } = workspace(t);
+  const draft = engine.stageBuild("Release notes", [], "skill") as Build;
+  engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES));
+  const lock = path.resolve(env.PACKDECK_HOME, ".write-lock");
+  const retiring = (from: fs.PathLike, to: fs.PathLike) => path.resolve(String(from)) === lock && path.basename(String(to)).startsWith(".retired-lock-");
+  const rename = fs.renameSync;
+  const remove = fs.rmSync;
+  const second = { ...RELEASE_NOTES, description: "Writes release notes, second round." };
+  const lockWarning = "Packdeck could not finish releasing its write lock; the next Packdeck write tries again";
+  // The lock cannot be retired: it stays in place, owned by this process.
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (retiring(from, to)) throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+    return rename(from, to);
+  }) as typeof fs.renameSync;
+  let saved: Build & { cleanupWarning?: string };
+  try {
+    saved = engine.validateDraft(draft.id, JSON.stringify(second)) as Build & { cleanupWarning?: string };
+  } finally {
+    fs.renameSync = rename;
+  }
+  assert.equal(saved.preview!.description, "Writes release notes, second round.");
+  assert.equal(saved.cleanupWarning, lockWarning);
+  assert.ok(fs.existsSync(lock));
+  // The next write retires the lock this process left and runs.
+  assert.equal((engine.inspectDraft(draft.id) as Build & { cleanupWarning?: string }).cleanupWarning, undefined);
+  assert.ok(!fs.existsSync(lock));
+  // The retired lock cannot be removed: the lock is released, and its folder stays behind.
+  let retired = "";
+  fs.rmSync = ((target: fs.PathLike, ...rest: unknown[]) => {
+    if (path.basename(String(target)).startsWith(".retired-lock-")) {
+      retired = path.resolve(String(target));
+      throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+    }
+    return (remove as (...values: unknown[]) => unknown)(target, ...rest);
+  }) as typeof fs.rmSync;
+  try {
+    saved = engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES)) as Build & { cleanupWarning?: string };
+  } finally {
+    fs.rmSync = remove;
+  }
+  assert.equal(saved.preview!.description, RELEASE_NOTES.description);
+  assert.equal(saved.cleanupWarning, lockWarning);
+  assert.ok(!fs.existsSync(lock));
+  assert.ok(fs.existsSync(retired));
+  // The next write runs and removes what is left.
+  const next = engine.validateDraft(draft.id, JSON.stringify(second)) as Build & { cleanupWarning?: string };
+  assert.equal(next.cleanupWarning, undefined);
+  assert.ok(!fs.existsSync(retired));
+  assert.ok(!fs.existsSync(lock));
 });
 
 test("a refused reply names its reason and leaves the earlier preview, files and findings as they were", (t) => {
@@ -428,12 +496,18 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/settings/nested.json", "{\"auth\": {\"token\":\n  {\"value\": \"nested-hunter2\"}}}\n");
   write("skills/deploy/settings/listed.json", "{\"password\":\n  [\"listed-hunter2\"]}\n");
   write("skills/deploy/settings/spaced.properties", "db.password   spaced-hunter2\n");
+  // A byte-order mark before the first key, as some Windows editors save, hides nothing.
+  write("skills/deploy/settings/marked.properties", "\uFEFFdb.password   marked-hunter2\n");
   // A JSON key spelled as a settings key, with dotted parts before the field name, is a credential key too.
   write("skills/deploy/settings/qualified.json", "{\"spring.datasource.password\":\n  {\"value\": \"qualified-hunter2\"}}\n");
   // A settings excerpt pasted into a skill's Markdown holds its value below the key just as a settings file does.
   write("skills/deploy/notes/excerpt.md", "Use these settings:\n\n```yaml\ndatabase:\n  password:\n    excerpt-hunter2\n```\n");
   // A fenced excerpt named as a properties file is read as one, so a key parted from its value by spaces counts.
   write("skills/deploy/notes/excerpt-properties.md", "Use these settings:\n\n```properties\ndb.password   fenced-hunter2\n```\n");
+  // The same excerpt inside a block quote, a list item's indent or on the list item's own line.
+  write("skills/deploy/notes/quoted-excerpt.md", "> Use these settings:\n>\n> ```properties\n> db.password   quoted-hunter2\n> ```\n");
+  write("skills/deploy/notes/listed-excerpt.md", "- Use these settings:\n\n    ```properties\n    db.password   listed-hunter2\n    ```\n");
+  write("skills/deploy/notes/item-excerpt.md", "- ```properties\n  db.password   item-hunter2\n  ```\n");
   write("skills/deploy/notes/excerpt-json.md", "Use these settings:\n\n```json\n{\"spring.datasource.password\":\n{\"value\": \"excerpt-json-hunter2\"}}\n```\n");
   // Whole placeholders in settings stay shared.
   write("skills/deploy/settings/template.yaml", "token: <your token>\npassword: ''\nsecret:\nname: deploy\n");
@@ -454,8 +528,11 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/excerpt-properties.md", "looks like it holds a credential"],
     ["skills/deploy/notes/excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/first-word.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/item-excerpt.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/listed-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/passphrase.md", "looks like it holds a credential"],
     ["skills/deploy/notes/punctuated.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/quoted-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/registry.md", "looks like it holds a credential"],
     ["skills/deploy/notes/settings.yaml", "looks like it holds a credential"],
     ["skills/deploy/notes/short.md", "looks like it holds a credential"],
@@ -467,6 +544,7 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/settings/continued.properties", "looks like it holds a credential"],
     ["skills/deploy/settings/db.yaml", "looks like it holds a credential"],
     ["skills/deploy/settings/listed.json", "looks like it holds a credential"],
+    ["skills/deploy/settings/marked.properties", "looks like it holds a credential"],
     ["skills/deploy/settings/nested.json", "looks like it holds a credential"],
     ["skills/deploy/settings/next-line.json", "looks like it holds a credential"],
     ["skills/deploy/settings/qualified.json", "looks like it holds a credential"],
@@ -476,7 +554,8 @@ test("credential stores and fields stay out of a request whatever their names or
   assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|correct horse|dbpassword2026|hunter2|p@ss|7Qz2k/);
   for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in", "Open it with passphrase: correct horse battery staple", "Set password: dbpassword2026", "Set secret: required hunter2 first",
     // Settings pasted into the request hold a value below its key, or continued past its line, as a file does.
-    "Use these settings:\ndatabase:\n  password:\n    pasted-hunter2", "Use these settings:\n\"spring.datasource.password\":\n{\"value\": \"pasted-hunter2\"}", "Use db.password=\\\n  pasted-hunter2", "Use these settings:\n```properties\ndb.password   pasted-hunter2\n```"]) {
+    "Use these settings:\ndatabase:\n  password:\n    pasted-hunter2", "Use these settings:\n\"spring.datasource.password\":\n{\"value\": \"pasted-hunter2\"}", "Use db.password=\\\n  pasted-hunter2", "Use these settings:\n```properties\ndb.password   pasted-hunter2\n```",
+    "Use these settings:\n> ```properties\n> db.password   pasted-hunter2\n> ```", "Use these settings:\n- ```properties\n  db.password   pasted-hunter2\n  ```"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), /looks like it holds a credential/, text);
   }
 });
@@ -791,6 +870,7 @@ test("a local path whose end cannot be told apart from the words after it is nev
   for (const text of ["Keep the notes in /home/morgan/Secret Plans for later", "Keep the notes in C:\\Notes\\Secret Plans.md for later", "Keep the notes in /home/morgan/Plans v1.2 for later", "Keep the notes in /home/morgan/plans-v1.2 for later", "Keep the notes in /home/morgan/plans.md for later", "Keep the notes in /Morgan Files/notes/plan for later", "Keep the notes in /Morgan Files/plan for later", "Keep the notes in ~/Secret Plans for later", "Keep the notes in file:///home/morgan/Secret Plans for later",
     // A comma or semicolon may sit inside a name, so one followed by more words leaves the end unknown too.
     "Keep the notes in file:///home/morgan/Secret, Plans for later", "Keep the notes in /home/morgan/plans.md, for later", "Keep the notes in C:\\Notes\\Secret; Plans for later",
+    "Keep the notes in file:///home/morgan/Secret,, Plans for later", "Keep the notes in /home/morgan/plans.md;, for later", "Keep the notes in C:\\Notes\\Secret;; Plans for later",
     // A word may start with a dot, so a dot joined to more text after the space is no sentence's end.
     "Keep the notes in file:///home/morgan/Secret .plans for later", "Keep the notes in /home/morgan/Secret .plans for later"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), ambiguous, text);
@@ -963,6 +1043,42 @@ test("the build prompt and request steps work from the packdeck command", (t) =>
   assert.equal(confirmed.status, 0, confirmed.stderr);
   assert.equal(JSON.parse(confirmed.stdout).builtWithAi.kind, "plugin");
   assert.equal(fs.readFileSync(path.join(env.PACKDECK_HOME, "library", "built--release-tools", "files", "commands", "notes.md"), "utf8"), plugin.files[2].text);
+});
+
+test("the packdeck command refuses nested credentials and punctuated paths, keeps a marked file handed back, and reports cleanup trouble beside a saved reply", (t) => {
+  const { dir, env } = workspace(t);
+  const nested = run(env, "stage", "build", "--text", "Use these settings:\n> ```properties\n> db.password   cli-hunter2\n> ```", "--json");
+  assert.equal(nested.status, 1);
+  assert.match(nested.stderr, /looks like it holds a credential/);
+  assert.doesNotMatch(`${nested.stdout}${nested.stderr}`, /hunter2/);
+  const punctuated = run(env, "stage", "build", "--text", "Keep the notes in file:///home/morgan/Secret;, Plans for later", "--json");
+  assert.equal(punctuated.status, 1);
+  assert.match(punctuated.stderr, /names a local path without quotes whose end cannot be told apart from the words after it/);
+  assert.doesNotMatch(`${punctuated.stdout}${punctuated.stderr}`, /morgan|Secret/);
+
+  const staged = run(env, "stage", "build", "--text", "Release notes", "--json");
+  const id = JSON.parse(staged.stdout).id;
+  const reference = "\uFEFFDrafts: /home/morgan/drafts.md.\n";
+  const reply = path.join(dir, "reply.json");
+  fs.writeFileSync(reply, JSON.stringify({ ...RELEASE_NOTES, files: [{ path: "release-notes/SKILL.md", text: skillText("release-notes", "Writes notes.", `Read the log${String.fromCodePoint(0x200b)}.\n`) }, { path: "release-notes/reference/drafts.md", text: reference }] }));
+  assert.equal(run(env, "validate", id, "--draft", reply, "--json").status, 0);
+  const request = run(env, "request", id, "--fix");
+  assert.equal(request.status, 0, request.stderr);
+  const shown = JSON.parse(/\nFiles:\nBEGIN DATA\n([^]*?)\nEND DATA\n/.exec(request.stdout)![1]) as { path: string; text: string }[];
+  fs.writeFileSync(reply, JSON.stringify({ fix: true, name: "release-notes", description: "Writes release notes.", files: shown.map((file) => ({ path: file.path, text: file.text.replaceAll(String.fromCodePoint(0x200b), "") })) }));
+  // A module loaded before the command makes removing any revision folder fail, as a file held open would on Windows.
+  const busy = `data:text/javascript,${encodeURIComponent(`import fs from "node:fs"; import path from "node:path"; const rm = fs.rmSync; fs.rmSync = (target, ...rest) => { if (/^rev-/.test(path.basename(String(target)))) throw Object.assign(new Error("resource busy"), { code: "EBUSY" }); return rm(target, ...rest); };`)}`;
+  const fixed = spawnSync(process.execPath, ["--experimental-strip-types", "--import", busy, cli, "validate", id, "--draft", reply, "--json"], { encoding: "utf8", env });
+  assert.equal(fixed.status, 0, fixed.stderr);
+  assert.equal(JSON.parse(fixed.stdout).cleanupWarning, "Saved; the next validate tries again to remove what an earlier one left in the draft's scratch");
+  const folder = path.join(env.PACKDECK_HOME, "drafts", id);
+  assert.equal(fs.readdirSync(folder).filter((entry) => entry.startsWith("rev-")).length, 2);
+  assert.deepEqual(fs.readFileSync(path.join(previewFiles(env.PACKDECK_HOME, id), "release-notes", "reference", "drafts.md")), Buffer.from(reference, "utf8"));
+  fs.writeFileSync(reply, JSON.stringify(RELEASE_NOTES));
+  const again = run(env, "validate", id, "--draft", reply, "--json");
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(JSON.parse(again.stdout).cleanupWarning, undefined);
+  assert.equal(fs.readdirSync(folder).filter((entry) => entry.startsWith("rev-")).length, 1);
 });
 
 test("the panel request table builds, checks and saves a pack built with AI", (t) => {
