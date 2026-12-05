@@ -306,6 +306,8 @@ test("credential stores and fields stay out of a request whatever their names or
   // A credential is any literal in a credential field: a short one, and one with punctuation, as much as a long one.
   write("skills/deploy/notes/short.md", "The test database takes pwd: hunter2\n");
   write("skills/deploy/notes/punctuated.md", "Set token = \"p@ss.w0rd!\" in the config.\n");
+  // Only a whole placeholder is one: a real value that starts with a placeholder word is still a credential.
+  write("skills/deploy/notes/team.md", "Use secret: example-7Qz2k for the team account.\n");
   const staged = engine.stageFolder(source) as { id: string };
   const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
   assert.deepEqual(security.shared.map((file) => file.path), ["skills/deploy/SKILL.md", "skills/deploy/notes/fields.md", "skills/deploy/notes/template.md"]);
@@ -321,8 +323,9 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/registry.md", "looks like it holds a credential"],
     ["skills/deploy/notes/settings.yaml", "looks like it holds a credential"],
     ["skills/deploy/notes/short.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/team.md", "looks like it holds a credential"],
   ]);
-  assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|hunter2|p@ss/);
+  assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|hunter2|p@ss|7Qz2k/);
   for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), /looks like it holds a credential/, text);
   }
