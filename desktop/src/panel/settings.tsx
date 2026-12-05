@@ -194,7 +194,7 @@ export function Settings() {
         <section className="flex flex-col gap-2">
           <Cap>Danger zone</Cap>
           <Card size="sm" className="gap-0 py-0 ring-destructive/30">
-            <Setting title="Restore agent settings" detail="Turns profiles off, releases skill switches, restores quarantined folders and puts back the settings Packdeck changed. Your library stays.">
+            <Setting title="Restore agent settings" detail="Turns profiles off, releases skill switches, restores quarantined folders, takes hooks and tool servers out of generated plugins, forgets every yes given to them and puts back the settings Packdeck changed. Your library stays.">
               {state.confirmRestore ? (
                 <>
                   <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { const result = await request("packdeck.restore"); set({ confirmRestore: false }); return result })}>Confirm restore</Button>

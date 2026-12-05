@@ -152,5 +152,6 @@ export interface CommandResult {
 }
 
 export interface CommandRunner {
-  run(command: string, args: string[]): CommandResult;
+  // home, when given, is the agent home Packdeck checked for this command: the command acts there.
+  run(command: string, args: string[], home?: string): CommandResult;
 }
