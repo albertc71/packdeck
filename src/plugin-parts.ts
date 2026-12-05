@@ -18,7 +18,7 @@ const MANIFESTS = [".claude-plugin/plugin.json", "plugin.json", ".codex-plugin/p
 // Every hook and tool server of one plugin root together brings at most this much from the pack.
 const SUPPORT_LIMITS = { files: 1000, bytes: 20 * 1024 * 1024 };
 // A copy of a generated plugin is read up to this much: a pack's own files are imported under the same limits.
-const SOURCE_LIMITS = { files: 10000, bytes: 100 * 1024 * 1024 };
+export const SOURCE_LIMITS = { files: 10000, bytes: 100 * 1024 * 1024 };
 // Front matter keys with which Claude Code runs programs for a command, a subagent or a skill.
 const EMBEDDED_KEYS = ["hooks", "mcpServers"];
 // Programs that run the code their next word names. Packdeck switches one on only when that word is a file in the
@@ -305,9 +305,14 @@ function programName(token: string): string {
 }
 
 const WINDOWS_PROGRAM = "a Windows program (PE)";
+// Windows starts a file as a program only by these extensions; any other, a batch file included, it hands to the
+// program its type names, whatever the file's first bytes.
+const WINDOWS_STARTS = /\.(?:exe|com)$/i;
 
-// Whether a file is a Windows program, read by its header as the pack checks read program files.
+// Whether Windows starts a file as a program of its own: a .exe or .com name and a program header, read as the pack
+// checks read program files.
 function windowsProgram(file: string): boolean {
+  if (!WINDOWS_STARTS.test(file)) return false;
   try {
     const handle = fs.openSync(file, "r");
     try {
@@ -406,8 +411,8 @@ function interpreterLine(bytes: Buffer): { refused: string } | { program: string
   if (launchOf(words.slice(at)).runner || FETCHERS.has(name) || WRAPPERS.has(name)) return { refused: `its first line starts ${words[at]}, which can run code Packdeck cannot see` };
   const windows = process.platform === "win32";
   // Windows has no /bin or /usr/bin, and an agent's POSIX shell there maps such a path itself, so a POSIX path is
-  // found by its name on PATH; a Windows path names its program exactly.
-  const found = installedAt(windows && !/^[A-Za-z]:[\\/]/.test(words[at]) ? name : words[at]);
+  // found by its name on PATH; a Windows path, on a drive or a network share, names its program exactly.
+  const found = installedAt(windows && !/^(?:[A-Za-z]:[\\/]|\\\\|\/\/)/.test(words[at]) ? name : words[at]);
   if (found && windows && !windowsProgram(found)) return { refused: `its first line starts ${words[at]}, which is ${found}, not a Windows program Packdeck can check` };
   return found ? { program: found, options: words.slice(at + 1), ...(at === 1 || windows ? { pinned: true as const } : {}) } : { refused: `its first line starts ${words[at]}, which is not installed on this computer` };
 }
@@ -437,9 +442,12 @@ function judgeLaunch(tokens: string[], context: RootContext): Judged {
     if ("refused" in first) return refuse(first.refused);
     // Windows starts a file without a first line by its type, through whichever program the agent's shell picks, so
     // only a program file of its own is started that way.
-    if (process.platform === "win32" && first.program === null && programKind(bytes) !== WINDOWS_PROGRAM) return refuse(`it runs ${program.inside} directly, which Windows would start by its file type rather than a program Packdeck can check`);
+    if (process.platform === "win32" && first.program === null && !(WINDOWS_STARTS.test(program.inside) && programKind(bytes) === WINDOWS_PROGRAM)) return refuse(`it runs ${program.inside} directly, which Windows would start by its file type rather than a program Packdeck can check`);
     return { refused: null, named, entryPoints: [program.inside], program: null, interpreter: first.program, runWith: first.pinned ? [first.program!, ...(first.options ?? [])] : null };
   }
+  // Packdeck writes the path it found, which Windows starts only as a program of its own; a batch file would run
+  // through cmd, which reads its words again.
+  if (process.platform === "win32" && !windowsProgram(program.installed)) return refuse(`it runs ${tokens[0]}, which is ${program.installed}, not a Windows program Packdeck can check`);
   const name = programName(tokens[0]);
   if (FETCHERS.has(name)) return refuse(`it starts through ${name}, which can download and run code`);
   if (WRAPPERS.has(name)) return refuse(`it starts through ${name}; Packdeck switches on a part only when it names its program directly`);
@@ -545,6 +553,9 @@ function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoi
 }
 
 const refusedAs = (refused: string): Judged => ({ refused, named: [], entryPoints: [], program: null });
+// Packdeck stands this word in for the plugin folder while it reads a launch, so a launch already holding it would
+// have a literal word read as a file in the pack while the agent is given the word itself.
+const MARKED = `it names ${ROOT_MARK} itself, the word Packdeck reads in place of the plugin folder, so Packdeck cannot tell what it starts`;
 // The fields Packdeck reads and writes for a hook; another, such as Codex's commandWindows or a shell choice, could
 // change what runs, so a hook setting one is refused rather than written without it.
 const HOOK_FIELDS = new Set(["type", "command", "timeout"]);
@@ -604,6 +615,7 @@ function serverPart(context: RootContext, config: string, name: string, server: 
     return finish(context, part, declared, refusedAs("it sets environment variables that change which program it starts or what it loads first, or that are not text"));
   }
   if (server.cwd !== undefined) return finish(context, part, declared, refusedAs("it sets the folder it starts in, which changes which files its words name"));
+  if (launch.some((token) => token.includes(ROOT_MARK))) return finish(context, part, declared, refusedAs(MARKED));
   return finish(context, part, declared, judgeLaunch(launch.map((token) => token.replaceAll(ROOT_WORD, ROOT_MARK)), context));
 }
 
@@ -638,6 +650,7 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         else if (entry.type !== "command" || typeof entry.command !== "string" || !entry.command.trim()) judged = refusedAs(`it is a ${typeof entry.type === "string" ? literal(entry.type) : "untyped"} hook; Packdeck switches on only command hooks`);
         else if (entry.timeout !== undefined && !(typeof entry.timeout === "number" && entry.timeout > 0)) judged = refusedAs("its timeout is not a number of seconds");
         else if (Object.keys(entry).some((field) => !HOOK_FIELDS.has(field))) judged = refusedAs(`it sets ${Object.keys(entry).filter((field) => !HOOK_FIELDS.has(field)).map(literal).join(", ")}, which Packdeck does not write, so the hook would not run as shown`);
+        else if (entry.command.includes(ROOT_MARK)) judged = refusedAs(MARKED);
         else if (!tokens) judged = refusedAs("its command uses shell syntax Packdeck does not follow, such as several commands, variables or redirections");
         else judged = judgeLaunch(tokens, context);
         parts.push(finish(context, base, { event, ...(matcher !== undefined ? { matcher } : {}), entry }, judged));
@@ -1028,10 +1041,34 @@ export type PayloadSource = {
   list(relative: string): { name: string; folder: boolean }[] | null | "unreadable";
 };
 
+// Visits a folder's entries one at a time, stopping when visit answers false, so a folder past a limit is never read
+// whole; false when it stopped.
+export function eachEntry(folder: string, visit: (entry: fs.Dirent) => boolean): boolean {
+  const dir = fs.opendirSync(folder);
+  try {
+    for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) if (!visit(entry)) return false;
+    return true;
+  } finally {
+    dir.closeSync();
+  }
+}
+
 // A copy is read the way a pack is: never through a link, only plain files and folders, and no more of it than the
 // limits a pack's own files are read under; anything else is unreadable, so it is named rather than trusted.
 export function folderSource(folder: string): PayloadSource {
   const budget = { files: SOURCE_LIMITS.files, bytes: SOURCE_LIMITS.bytes };
+  // Each path counts once against the file limit, and each file's bytes once, whether it is met in a listing, a read
+  // or both, and however often a manifest names it again.
+  const counted = new Set<string>();
+  const weighed = new Set<string>();
+  const count = (relative: string) => {
+    const key = path.posix.normalize(relative);
+    if (counted.has(key)) return true;
+    if (budget.files === 0) return false;
+    counted.add(key);
+    budget.files -= 1;
+    return true;
+  };
   const look = (relative: string): fs.Stats | null | "unreadable" => {
     const target = path.join(folder, relative);
     let stats: fs.Stats;
@@ -1046,9 +1083,12 @@ export function folderSource(folder: string): PayloadSource {
     read: (relative) => {
       const stats = look(relative);
       if (stats === null || stats === "unreadable") return stats;
-      if (!stats.isFile() || stats.size > budget.bytes || budget.files === 0) return "unreadable";
-      budget.files -= 1;
-      budget.bytes -= stats.size;
+      const key = path.posix.normalize(relative);
+      if (!stats.isFile() || (!weighed.has(key) && stats.size > budget.bytes) || !count(relative)) return "unreadable";
+      if (!weighed.has(key)) {
+        weighed.add(key);
+        budget.bytes -= stats.size;
+      }
       try {
         return fs.readFileSync(path.join(folder, relative));
       } catch {
@@ -1060,10 +1100,12 @@ export function folderSource(folder: string): PayloadSource {
       if (stats === null || stats === "unreadable") return stats;
       if (!stats.isDirectory()) return "unreadable";
       try {
-        const entries = fs.readdirSync(path.join(folder, relative), { withFileTypes: true });
-        if (entries.length > budget.files) return "unreadable";
-        budget.files -= entries.length;
-        return entries.map((entry) => ({ name: entry.name, folder: entry.isDirectory() }));
+        const entries: { name: string; folder: boolean }[] = [];
+        const whole = eachEntry(path.join(folder, relative), (entry) => {
+          entries.push({ name: entry.name, folder: entry.isDirectory() });
+          return count(`${relative}/${entry.name}`);
+        });
+        return whole ? entries : "unreadable";
       } catch {
         return "unreadable";
       }

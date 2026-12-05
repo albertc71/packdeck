@@ -109,6 +109,9 @@ export interface StateFile {
   // Each Antigravity copy of a generated plugin, by plugin name, as Packdeck's install left it: the folder's identity
   // and its content hash. A bare hash, as earlier versions kept, proves no ownership.
   antigravityCopies?: Record<string, string | { identity: string; hash: string }>;
+  // Every Codex and Antigravity home Packdeck has written plugins for, so copies there are still checked when the
+  // library is opened with other homes.
+  agentHomes?: { codex: string[]; gemini: string[] };
 }
 
 export type AgentId = "claude" | "codex" | "antigravity" | "grok";
