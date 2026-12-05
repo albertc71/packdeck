@@ -4,8 +4,8 @@ import path from "node:path";
 import { attachReview, describeBlockers } from "./checks.ts";
 import { AGENTS } from "./compatibility.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
-import { agentLabels, assertNoCredential, filesText, findingsText, finishRequest, shareFiles, type DraftRequest } from "./draft-requests.ts";
-import { describeTree, directory, listTree, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
+import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, findingsText, finishRequest, pathLabel, shareFiles, type DraftRequest } from "./draft-requests.ts";
+import { describeTree, directory, listTree, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
 import { packDir } from "./paths.ts";
 import { getPrompt, promptVersions } from "./prompts.ts";
 import { FILES_REPLY_LIMITS, parseFilesReply, parseReplyText, type FilesReply } from "./replies.ts";
@@ -75,6 +75,7 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
   if (typeof text !== "string" || !text.trim()) throw new PackdeckError("say what the skill or plugin should do");
   if (text.length > REQUEST_CHARS) throw new PackdeckError("request is too long");
   assertNoCredential(text, "the request");
+  if (ambiguousPathIn(text)) throw new PackdeckError(`the request ${AMBIGUOUS_PATH}`);
   if (kind !== "skill" && kind !== "plugin") throw new PackdeckError("--kind needs skill or plugin");
   if (!Array.isArray(agents) || agents.some((agent) => typeof agent !== "string")) throw new PackdeckError("agents must be a list of agent names");
   const known = AGENTS.map((agent) => agent.id);
@@ -108,16 +109,42 @@ export function buildRequest(home: string, id: string): DraftRequest {
   return finishRequest(home, id, "build", promptFor(draft.buildKind), { request: draft.request, agents: agentLabels(draft.agents) }, [], [], replyHint(id));
 }
 
+// A fix request carries the skill files only, as the file-sharing answer allows, with the findings about them. A
+// plugin's other parts, such as its manifest, hooks, commands and subagents, stay on this computer, and validate
+// keeps them as they are when the fix reply comes back.
 export function fixRequest(home: string, id: string): DraftRequest {
   const draft = readCurrent(home, id);
   if (!draft.preview) throw new PackdeckError("validate a reply before asking for fixes");
   const preview = currentPreview(home, draft);
-  if (!preview.checks || preview.checks.findings.length === 0) throw new PackdeckError("the checks found nothing to fix");
+  const { files, shareable } = skillFilesOfBuild(home, preview);
+  const { shared, omitted } = shareFiles(files, shareable);
+  // A fix reply replaces every skill file, so a skill file left out of the request would be lost.
+  if (omitted.length > 0) throw new PackdeckError(`a fix request must carry every skill file; ${pathLabel(omitted[0].path)} cannot be shared (${omitted[0].reason})`);
+  const findings = findingsText(preview.checks, shared.map((file) => file.path), true);
+  if (findings === "[]") throw new PackdeckError(preview.checks && preview.checks.findings.length > 0 ? "the checks found nothing to fix in the skill files; change the plugin's other parts on this computer" : "the checks found nothing to fix");
+  return finishRequest(home, id, "fix", "fix-findings", { name: preview.name, findings, files: filesText(shared) }, shared, omitted, replyHint(id));
+}
+
+// The preview's files a request may share: the skill files, never a part the checks read as a plugin part.
+function skillFilesOfBuild(home: string, preview: BuildPreview): { files: string; all: string[]; shareable: string[] } {
   const files = filesOf(home, preview);
-  const { shared, omitted } = shareFiles(files, listTree(files));
-  // A fix reply replaces every file, so a file left out of the request would be lost.
-  if (omitted.length > 0) throw new PackdeckError(`a fix request must carry every file; ${omitted[0].path} cannot be shared (${omitted[0].reason})`);
-  return finishRequest(home, id, "fix", "fix-findings", { findings: findingsText(preview.checks), files: filesText(shared) }, shared, omitted, replyHint(id));
+  const parts = partFilesOf(home, preview);
+  const skills = preview.choices.map((choice) => choice.code);
+  const all = listTree(files);
+  return { files, all, shareable: all.filter((relative) => skillFileOf(preview.choices, relative, skills, parts)) };
+}
+
+// A reply that keeps the preview's name and writes none of the files a fix request left out is a fix reply: those
+// files, the plugin's other parts, carry over unchanged from the checked preview. Any other reply replaces it all.
+function carriedFiles(home: string, draft: BuildDraft, reply: FilesReply): { from: string; paths: string[] } | null {
+  if (!draft.preview || draft.preview.name !== reply.name) return null;
+  let preview: BuildPreview;
+  try { preview = currentPreview(home, draft); } catch { return null; }
+  const { files, all, shareable } = skillFilesOfBuild(home, preview);
+  const left = all.filter((relative) => !shareable.includes(relative));
+  const written = new Set(reply.files.map((file) => file.path.toLowerCase()));
+  if (left.length === 0 || left.some((relative) => written.has(relative.toLowerCase()))) return null;
+  return { from: files, paths: left };
 }
 
 function replyHint(id: string): string {
@@ -200,16 +227,21 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
   const dir = directory(home, id);
   const earlier = draft.preview ? draft.preview.filesFolder ?? "files" : null;
   removeLeftovers(dir, earlier);
+  const carried = carriedFiles(home, draft, reply);
+  const kept = (carried?.paths ?? []).map((relative) => ({ path: relative, text: fs.readFileSync(path.join(carried!.from, ...relative.split("/")), "utf8") }));
+  const merged = [...reply.files, ...kept];
+  if (merged.length > FILES_REPLY_LIMITS.files) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.files} files`);
+  if (merged.reduce((total, file) => total + Buffer.byteLength(file.text, "utf8"), 0) > FILES_REPLY_LIMITS.totalBytes) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.totalBytes} bytes`);
   const folder = `rev-${randomUUID()}`;
   const files = path.join(dir, folder);
   fs.mkdirSync(files);
   let saved = false;
   try {
-    writeFiles(files, reply.files);
+    writeFiles(files, merged);
     // A file system that changes names, such as one storing another Unicode form, would save other names than
     // the ones checked and shown.
     const written = buildInventory(files);
-    const wanted = reply.files.map((file) => file.path).sort();
+    const wanted = merged.map((file) => file.path).sort();
     if (written.length !== wanted.length || written.some((name, index) => name !== wanted[index])) throw new PackdeckError("invalid reply: this computer cannot keep every file name as written");
     const preview = describeTree(home, id, BUILT_SOURCE, false, null, packId, BUILT_AUTHOR, null, null, null, "", folder);
     checkKind(preview, reply, draft.buildKind);
@@ -227,27 +259,36 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
   return read(home, id);
 }
 
-// Every entry of a build's files, .git folders included, in one sorted list; anything but a file or folder is refused.
-// The shared hash, scans and file list skip .git folders, which a reply can never hold, so a build's files must list
-// the same here as there: otherwise something was added after the checks and would be saved unchecked.
+// Every file of a build, .git folders included, in one sorted list. The root must be a real folder, not a link or
+// junction, and anything but a file or a folder holding files is refused: a reply writes only files, so an empty
+// folder or a link was added after the checks. The shared hash, scans and file list skip .git folders, which a
+// reply can never hold, so a build's files must list the same here as there: otherwise something was added after
+// the checks and would be saved unchecked.
 function buildInventory(root: string): string[] {
+  const changed = () => new PackdeckError("preview changed; validate the reply again");
+  let stat: fs.Stats;
+  try { stat = fs.lstatSync(root); } catch { throw changed(); }
+  if (!stat.isDirectory()) throw changed();
   const found: string[] = [];
   const visit = (folder: string) => {
+    const before = found.length;
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
       const file = path.join(folder, entry.name);
       if (entry.isDirectory()) visit(file);
       else if (entry.isFile()) found.push(path.relative(root, file).replaceAll("\\", "/"));
-      else throw new PackdeckError("preview changed; validate the reply again");
+      else throw changed();
     }
+    if (found.length === before && folder !== root) throw changed();
   };
   visit(root);
   return found.sort();
 }
 
-function assertChecked(folder: string, hash: string): void {
-  const listed = listTree(folder).sort();
+function assertChecked(folder: string, hash: string): string[] {
   const all = buildInventory(folder);
+  const listed = listTree(folder).sort();
   if (all.length !== listed.length || all.some((name, index) => name !== listed[index]) || treeHash(folder) !== hash) throw new PackdeckError("preview changed; validate the reply again");
+  return all;
 }
 
 function currentPreview(home: string, draft: BuildDraft): BuildPreview {
@@ -270,9 +311,8 @@ export function checkBuild(home: string, id: string, review?: { kind: "security"
 export function reviewFilesOfBuild(home: string, id: string) {
   const draft = readCurrent(home, id);
   const preview = currentPreview(home, draft);
-  const files = filesOf(home, preview);
-  const skills = preview.choices.map((choice) => choice.code);
-  return { draft, preview, ...shareFiles(files, listTree(files).filter((relative) => skillFileOf(preview.choices, relative, skills))) };
+  const { files, shareable } = skillFilesOfBuild(home, preview);
+  return { draft, preview, ...shareFiles(files, shareable) };
 }
 
 export function confirmBuild(home: string, id: string): PackRecord & { builtWithAi: BuiltWithAi } {
@@ -298,7 +338,14 @@ export function confirmBuild(home: string, id: string): PackRecord & { builtWith
   let pack: PackRecord & { builtWithAi: BuiltWithAi };
   try {
     const output = path.join(temporary, "files");
-    fs.cpSync(sourceFiles, output, { recursive: true });
+    // Only the checked files are written, as new files with this library's default permissions; nothing else of
+    // the preview folder, such as its folders' or files' permissions, is carried over.
+    fs.mkdirSync(output);
+    for (const relative of assertChecked(sourceFiles, preview.hash)) {
+      const target = path.join(output, ...relative.split("/"));
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, fs.readFileSync(path.join(sourceFiles, ...relative.split("/"))), { flag: "wx" });
+    }
     assertChecked(output, preview.hash);
     const described = describePack(output, preview.packId, BUILT_SOURCE, BUILT_AUTHOR, null, null, null, [], null);
     const files = path.join(target, "files");

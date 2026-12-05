@@ -41,16 +41,25 @@ export interface ImportDraft {
   filesFolder?: string;
 }
 
-export function runChecks(home: string, draft: ImportDraft): CheckReport {
+function scanDraft(home: string, draft: ImportDraft) {
   const files = path.join(directory(home, draft.id), draft.filesFolder ?? "files");
   const skills = draft.choices.map((choice) => ({ key: choice.code, folder: choice.folder, folderName: choice.folder ? path.posix.basename(choice.folder) : null }));
-  const library = loadPacks(home).flatMap((pack) => pack.skills.map((skill) => ({ name: skill.name, packId: pack.id })));
   const manifests = draft.manifests.map((manifest) => manifest.replaceAll("\\", "/"));
+  return { files, manifests, scan: scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests } }) };
+}
+
+// The files the checks read as plugin parts, by the same rules, so a request can leave them out before reading any.
+export function partFilesOf(home: string, draft: ImportDraft): Set<string> {
+  return new Set(scanDraft(home, draft).scan.partFiles);
+}
+
+export function runChecks(home: string, draft: ImportDraft): CheckReport {
+  const { files, manifests, scan } = scanDraft(home, draft);
+  const library = loadPacks(home).flatMap((pack) => pack.skills.map((skill) => ({ name: skill.name, packId: pack.id })));
   // Confirm always copies the license, and copies the manifests when the source has no skills.
   const kept = draft.keepsAll
     ? new Set(listTree(files))
     : new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? manifests : [])]);
-  const scan = scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests } });
   return buildReport({
     scan,
     extra: clashFindings(draft.choices, library),
@@ -391,21 +400,24 @@ export function reviewFilesOfImport(home: string, id: string) {
   const chosen = draft.selection ?? draft.choices.map((choice) => choice.code);
   // Git writes a link as a plain file holding its target, a path that may name a place on the author's computer.
   const links = new Set((draft.links ?? []).map((link) => link.replaceAll("\\", "/")));
-  const wanted = listTree(files).filter((relative) => !links.has(relative) && skillFileOf(draft.choices, relative, chosen));
+  const parts = partFilesOf(home, draft);
+  const wanted = listTree(files).filter((relative) => !links.has(relative) && skillFileOf(draft.choices, relative, chosen, parts));
   return { draft, skills: chosen, ...shareFiles(files, wanted) };
 }
 
-// Files at the top of a source that belong to the plugin or the repository rather than to a skill kept there:
-// licenses, plugin manifests, tool server settings, and commands, subagents and hooks.
-const SOURCE_PART = /^(?:(?:licen[cs]e|copying|notice)(?:[.-][^/]*)?|plugin\.json|\.mcp\.json|\.lsp\.json)$|^(?:commands|agents|hooks)\/|(?:^|\/)\.(?:claude|codex|cursor)-plugin(?:\/|$)/i;
+// A license at the source's top belongs to the repository, and a plugin folder such as .claude-plugin to the plugin,
+// even beside a skill kept there.
+const SOURCE_LICENSE = /^(?:licen[cs]e|copying|notice)(?:[.-][^/]*)?$/i;
+const PLUGIN_FOLDER = /(?:^|\/)\.(?:claude|codex|cursor)-plugin(?:\/|$)/i;
 
-// True when the file sits in a chosen skill's folder; a file of a nested skill belongs to that nested skill only.
-// A skill at the source's top owns the whole tree by folder, so there only the skill's own files count.
-export function skillFileOf(choices: ImportDraft["choices"], relative: string, chosen: string[]): boolean {
+// True when the file sits in a chosen skill's folder and is not a plugin part; a file of a nested skill belongs to
+// that nested skill only. parts are the files the checks read as plugin parts (partFilesOf), wherever they sit.
+export function skillFileOf(choices: ImportDraft["choices"], relative: string, chosen: string[], parts: Set<string>): boolean {
+  if (parts.has(relative) || PLUGIN_FOLDER.test(relative)) return false;
   const inside = (folder: string) => folder === "" || relative === folder || relative.startsWith(folder + "/");
   const owner = choices.filter((choice) => inside(choice.folder)).sort((left, right) => right.folder.length - left.folder.length)[0];
   if (owner === undefined || !chosen.includes(owner.code)) return false;
-  return owner.folder !== "" || !SOURCE_PART.test(relative);
+  return owner.folder !== "" || !SOURCE_LICENSE.test(relative);
 }
 
 export function confirmImport(home: string, id: string) {

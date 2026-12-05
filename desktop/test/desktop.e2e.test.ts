@@ -456,9 +456,24 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   const reply = JSON.stringify({
     name: "release-notes",
     description: "Writes release notes from the git log.",
-    files: [{ path: "release-notes/SKILL.md", text: "---\nname: release-notes\ndescription: Writes release notes from the git log.\n---\n\nGroup changes by type.\n" }],
+    files: [
+      { path: "release-notes/SKILL.md", text: "---\nname: release-notes\ndescription: Writes release notes from the git log.\n---\n\nGroup changes by type.\n" },
+      // A credential field keeps its file out of every request; a local path is sent only as a placeholder.
+      { path: "release-notes/reference/publish.md", text: "api_key: rn-live-4f8a2c91\n" },
+      { path: "release-notes/reference/paths.md", text: "Drafts are kept in /home/morgan/release-drafts.md before review.\n" },
+    ],
   });
-  const result = await page.evaluate(async (reply) => {
+  // A plugin's fix request carries only its skill files; its command stays on this computer.
+  const plugin = JSON.stringify({
+    name: "release-tools",
+    description: "Release helpers.",
+    files: [
+      { path: ".claude-plugin/plugin.json", text: JSON.stringify({ name: "release-tools", description: "Release helpers.", version: "0.1.0" }) },
+      { path: "commands/ship.md", text: "Tag the release and push the tag.\n" },
+      { path: "skills/release-notes/SKILL.md", text: "---\nname: release-notes\ndescription: Writes release notes.\n---\n\nRead the log\u200b.\n" },
+    ],
+  });
+  const result = await page.evaluate(async ([reply, plugin]) => {
     const request = (window as any).packdeckRequest;
     const draft = await request("packdeck.draft.build", { text: "Write release notes", agents: ["claude", "codex"], kind: "skill" });
     const build = await request("packdeck.draft.request", { id: draft.id });
@@ -467,10 +482,19 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     const checked = await request("packdeck.draft.check", { id: draft.id, review: { kind: "security", reply: '{"findings":[{"severity":"warning","rule":"no-tests","message":"No example output."}]}' } });
     await request("packdeck.draft.confirm", { id: draft.id });
     const snapshot = await request("packdeck.snapshot");
-    return { build: build.prompt.text, review: review.shared, checked: [checked.blocked, checked.aiFindings.map((finding: { rule: string }) => finding.rule)], packs: snapshot.packs.map((pack: { id: string; builtWithAi?: { agents: string[] } }) => [pack.id, pack.builtWithAi?.agents]), profiles: snapshot.profiles };
-  }, reply);
+    const tools = await request("packdeck.draft.build", { text: "Release tools", agents: ["claude"], kind: "plugin" });
+    await request("packdeck.draft.validate", { id: tools.id, reply: plugin });
+    const fix = await request("packdeck.draft.request", { id: tools.id, fix: true });
+    return { build: build.prompt.text, review: review.shared, reviewOmitted: review.omitted.map((item: { path: string }) => item.path), reviewText: review.prompt.text, fixShared: fix.shared.map((file: { path: string }) => file.path), fixText: fix.prompt.text, checked: [checked.blocked, checked.aiFindings.map((finding: { rule: string }) => finding.rule)], packs: snapshot.packs.map((pack: { id: string; builtWithAi?: { agents: string[] } }) => [pack.id, pack.builtWithAi?.agents]), profiles: snapshot.profiles };
+  }, [reply, plugin]);
   assert.match(result.build, /installs skills into these agents: Claude Code, Codex\./);
-  assert.deepEqual(result.review, [{ path: "release-notes/SKILL.md", bytes: 104 }]);
+  assert.deepEqual(result.review.map((file: { path: string }) => file.path), ["release-notes/SKILL.md", "release-notes/reference/paths.md"]);
+  assert.deepEqual(result.reviewOmitted, ["release-notes/reference/publish.md"]);
+  assert.match(result.reviewText, /Drafts are kept in <local path> before review\./);
+  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan/);
+  assert.deepEqual(result.fixShared, ["skills/release-notes/SKILL.md"]);
+  assert.match(result.fixText, /"rule": "hidden-character"/);
+  assert.doesNotMatch(result.fixText, /Tag the release|plugin\.json/);
   assert.deepEqual(result.checked, [false, ["no-tests"]]);
   assert.deepEqual(result.packs, [["built:release-notes", ["claude", "codex"]]]);
   assert.deepEqual(result.profiles, []);

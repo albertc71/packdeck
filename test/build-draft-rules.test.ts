@@ -94,6 +94,13 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
     }
     const reply = JSON.stringify({ name, description: "Keeps notes.", files });
     const before = { draft: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), folder: tree(folder), outside: outside() };
+    // A plugin's parts never go out in a fix request, so a reply with the same name that writes none of them is a fix
+    // reply and keeps them: here the manifest's folder and the top hooks folder of the earlier preview.
+    const earlier = JSON.parse(before.draft).preview;
+    const parts = earlier && earlier.name === name && draft.kind === "plugin"
+      ? [...tree(scratch()!)].filter(([relative, text]) => text !== "<folder>" && /^(?:\.claude-plugin|hooks)\//.test(relative))
+      : [];
+    const kept = parts.some(([relative]) => files.some((file) => file.path.toLowerCase() === relative.toLowerCase())) ? [] : parts;
     let ok = true;
     try { engine.validateDraft(draft.id, reply); } catch { ok = false; }
     const label = `case ${index} ${draft.kind} ${name}: ${JSON.stringify(files.map((file) => file.path))}`;
@@ -104,7 +111,7 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
       assert.deepEqual(fs.readdirSync(folder).sort(), ["draft.json", path.basename(current)].sort(), label);
       const written = tree(current);
       const expected = new Map<string, string>();
-      for (const file of files) {
+      for (const file of [...files, ...kept.map(([relative, text]) => ({ path: relative, text }))]) {
         const parts = file.path.split("/");
         for (let step = 1; step < parts.length; step += 1) expected.set(parts.slice(0, step).join("/"), "<folder>");
         expected.set(file.path, file.text);
@@ -300,4 +307,130 @@ test("a validate stopped or failing at any file-system step keeps the earlier pr
     }
   }
   assert.ok(tried >= 16, `tried ${tried} stop points`);
+});
+
+// The order-of-events spec of the same design, written from the rule rather than read from the code: a validate
+// removes leftovers, writes its revision folder, saves a copy of the record and renames it over draft.json (the one
+// commit point), then removes the earlier folder. A failed step before the commit removes the new folder; a stopped
+// process does nothing more. Every order of up to three validates, each whole or cut at any of its steps, failing or
+// stopped, is explored and the rule checked after each.
+type SpecState = { record: string | null; folders: Map<string, "partial" | "whole">; copy: boolean };
+type Cut = { at: number; mode: "fails" | "stops" } | null;
+
+function specValidate(state: SpecState, name: string, cut: Cut, broken = false): { state: SpecState; steps: number } {
+  const next: SpecState = { record: state.record, folders: new Map(state.folders), copy: state.copy };
+  const steps: { act: () => void; commit?: boolean }[] = [];
+  for (const folder of [...next.folders.keys()].filter((folder) => folder !== next.record)) steps.push({ act: () => next.folders.delete(folder) });
+  if (next.copy) steps.push({ act: () => { next.copy = false; } });
+  steps.push({ act: () => next.folders.set(name, "partial") });
+  const write = { act: () => next.folders.set(name, "whole") };
+  let made = false;
+  const save = [{ act: () => { next.copy = true; made = true; } }, { act: () => { next.record = name; next.copy = false; }, commit: true }];
+  // The break this spec must catch: the record saved before the files are whole.
+  steps.push(...(broken ? [...save, { act: () => {} }, write] : [{ act: () => {} }, write, ...save]));
+  const earlier = state.record;
+  if (earlier) steps.push({ act: () => next.folders.delete(earlier) });
+  let committed = false;
+  for (let index = 0; index < steps.length; index += 1) {
+    if (cut && cut.at === index + 1) {
+      // A failed step is undone where the code undoes it: the copy of the record, then the new folder.
+      if (cut.mode === "fails" && !committed) {
+        if (made) next.copy = false;
+        next.folders.delete(name);
+      }
+      return { state: next, steps: steps.length };
+    }
+    steps[index].act();
+    if (steps[index].commit) committed = true;
+  }
+  return { state: next, steps: steps.length };
+}
+
+function specOrders(broken: boolean): { orders: number; failures: string[] } {
+  const failures: string[] = [];
+  let orders = 0;
+  const explore = (state: SpecState, depth: number, trail: string[], previous: string | null) => {
+    // The rule after any validate, whole or cut: the record names a whole folder, the earlier one or the new one.
+    if (state.record !== null && state.folders.get(state.record) !== "whole") failures.push(`${trail.join(", ")}: record names a ${state.folders.get(state.record) ?? "missing"} folder`);
+    // A whole validate after any of them leaves only the record and its folder.
+    const after = specValidate(state, `v${depth}-clean`, null, broken).state;
+    orders += 1;
+    if (after.copy || [...after.folders.keys()].join() !== after.record) failures.push(`${trail.join(", ")}, then a whole validate: leaves ${[...after.folders.keys()].join(" ")}`);
+    if (depth === 3) return;
+    const name = `v${depth}`;
+    const { steps } = specValidate(state, name, null, broken);
+    for (const mode of ["fails", "stops"] as const) {
+      for (let at = 1; at <= steps; at += 1) {
+        const { state: cut } = specValidate(state, name, { at, mode }, broken);
+        if (![previous, name].includes(cut.record)) failures.push(`${trail.join(", ")}, ${name} ${mode} at ${at}: record ${cut.record}`);
+        explore(cut, depth + 1, [...trail, `${name} ${mode} at step ${at} of ${steps}`], cut.record);
+      }
+    }
+  };
+  const start: SpecState = { record: null, folders: new Map(), copy: false };
+  explore(start, 0, ["no preview"], null);
+  const earlier = specValidate(start, "first", null, broken).state;
+  explore(earlier, 0, ["a preview"], "first");
+  return { orders, failures };
+}
+
+test("the order-of-events spec of validate keeps a whole preview across any order of up to three cut validates", () => {
+  const good = specOrders(false);
+  assert.deepEqual(good.failures, []);
+  assert.ok(good.orders > 1000, `${good.orders} orders`);
+  // The spec can fail: with the record saved before the files are whole, it finds the order that loses the preview.
+  assert.ok(specOrders(true).failures.length > 0);
+});
+
+// The spec's orders on the real engine: a first validate cut at any write, failing or stopped, then a recovering
+// validate cut at any of its own writes, then a whole validate. Each step is checked as in the test above.
+test("a validate cut while recovering from an earlier cut validate still keeps a whole preview, and a whole one cleans up", (t) => {
+  const { env, engine } = workspace(t);
+  const reply = (round: number) => JSON.stringify({ name: "notes", description: `Round ${round}.`, files: [{ path: "notes/SKILL.md", text: SKILL }, { path: "notes/reference/round.md", text: `Round ${round}.\n` }] });
+  const ended = spawnSync(process.execPath, ["-e", ""]).pid!;
+  const drafts = path.resolve(env.PACKDECK_HOME, "drafts");
+  const owner = path.join(env.PACKDECK_HOME, ".write-lock", "owner.json");
+  const cut = (id: string, round: number, at: number, mode: "fails" | "stops", label: string) => {
+    const stop = interrupt(drafts, at, mode);
+    try { engine.validateDraft(id, reply(round)); } catch (error) { assert.match((error as Error).message, /interrupted/, label); } finally { stop.restore(); }
+    if (mode === "stops" && fs.existsSync(owner)) fs.writeFileSync(owner, JSON.stringify({ pid: ended }));
+    return stop.calls();
+  };
+  const holds = (folder: string, allowed: (string | null)[], label: string) => {
+    const record = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8"));
+    const round = record.preview ? record.preview.description : null;
+    assert.ok(allowed.includes(round), `${label}: preview ${round}`);
+    if (round !== null) assert.equal(tree(path.join(folder, record.preview.filesFolder)).get("notes/reference/round.md"), `${round}\n`, label);
+    return round;
+  };
+  let tried = 0;
+  for (const earlier of [false, true]) {
+    for (const firstMode of ["fails", "stops"] as const) {
+      for (let first = 1; ; first += 1) {
+        let reached = true;
+        for (const secondMode of ["fails", "stops"] as const) {
+          for (let second = 1; ; second += 1) {
+            const id = (engine.stageBuild("Keep notes", [], "skill") as { id: string }).id;
+            const folder = path.join(env.PACKDECK_HOME, "drafts", id);
+            if (earlier) engine.validateDraft(id, reply(1));
+            const label = `${earlier ? "with" : "without"} an earlier preview, ${firstMode} at write ${first}, then ${secondMode} at write ${second}`;
+            if (cut(id, 2, first, firstMode, label) < first) reached = false;
+            const after = holds(folder, earlier ? ["Round 1.", "Round 2."] : [null, "Round 2."], label);
+            const made = cut(id, 3, second, secondMode, label);
+            holds(folder, [after, "Round 3."], label);
+            engine.validateDraft(id, reply(4));
+            const kept = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8")).preview.filesFolder;
+            assert.deepEqual(fs.readdirSync(folder).sort(), ["draft.json", kept].sort(), label);
+            assert.equal((engine.check(id) as { blocked: boolean }).blocked, false, label);
+            engine.cancelDraft(id);
+            tried += 1;
+            if (made < second || !reached) break;
+          }
+          if (!reached) break;
+        }
+        if (!reached) break;
+      }
+    }
+  }
+  assert.ok(tried > 200, `tried ${tried} orders`);
 });

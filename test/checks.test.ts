@@ -224,7 +224,7 @@ test("built-in prompts are versioned, readable and recorded on each draft", asyn
   const engine = engineFromEnv(env);
   const listed = engine.prompts() as { id: string; version: number }[];
   assert.deepEqual(listed.map((prompt) => prompt.id), ["build-skill", "build-plugin", "fix-findings", "security-review", "compatibility-review", "mix"]);
-  assert.deepEqual(Object.fromEntries(listed.map((prompt) => [prompt.id, prompt.version])), { "build-skill": 2, "build-plugin": 2, "fix-findings": 2, "security-review": 1, "compatibility-review": 1, mix: 1 });
+  assert.deepEqual(Object.fromEntries(listed.map((prompt) => [prompt.id, prompt.version])), { "build-skill": 2, "build-plugin": 3, "fix-findings": 3, "security-review": 1, "compatibility-review": 1, mix: 1 });
   assert.throws(() => engine.prompts("install-anything"), /no built-in prompt/);
   const printed = spawnSync(process.execPath, ["--experimental-strip-types", cli, "prompts", "security-review"], { encoding: "utf8", env });
   assert.equal(printed.status, 0, printed.stderr);
