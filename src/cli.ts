@@ -102,7 +102,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "routes") {
-    emit(engine.routes());
+    emit(await engine.routes());
     return;
   }
   if (command === "account" && rest[0] === "list") {

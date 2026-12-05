@@ -959,8 +959,8 @@ test("an accounts folder or account file that another account may open is refuse
     const found = access(target);
     const store = openAccounts(accountsHome, homes.packdeck);
     assert.throws(() => store.list(), /can be opened by other/, target);
-    assert.equal(engine.routes().find((route) => route.agent === "grok")!.state, "off");
-    assert.match(engine.routes().find((route) => route.agent === "grok")!.note, /can be opened by other/);
+    assert.equal((await engine.routes()).find((route) => route.agent === "grok")!.state, "off");
+    assert.match((await engine.routes()).find((route) => route.agent === "grok")!.note, /can be opened by other/);
     await assert.rejects(freshAccount(store, "grok", { endpoints: provider.endpoints }), /can be opened by other/);
     await assert.rejects(engine.send(mix.id, { agent: "grok", sha256: shown.sha256!, text: "Only testing skills" }), /can be opened by other/);
     assert.throws(() => store.save({ route: "grok", access: "a", refresh: "r", expires: 1, connectedAt: 1 }), /can be opened by other/);
@@ -971,7 +971,7 @@ test("an accounts folder or account file that another account may open is refuse
   fs.rmSync(path.join(accountsHome, "grok.json"));
   open(accountsHome);
   const found = access(accountsHome);
-  for (const route of engine.routes().filter((route) => route.agent === "codex" || route.agent === "grok")) {
+  for (const route of (await engine.routes()).filter((route) => route.agent === "codex" || route.agent === "grok")) {
     assert.equal(route.state, "off");
     assert.match(route.note, /the accounts folder .* can be opened by other/, route.agent);
   }
@@ -1226,7 +1226,7 @@ test("the panel request table lists routes and accounts and disconnects an accou
   const { homes, accountsHome } = scratch(t);
   const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome }));
   connected(accountsHome, homes.packdeck, "codex");
-  assert.deepEqual(requests["packdeck.routes"]().map((route) => [route.agent, route.state, route.model, route.account]), [
+  assert.deepEqual((await requests["packdeck.routes"]()).map((route) => [route.agent, route.state, route.model, route.account]), [
     ["codex", "ready", "gpt-6.1-terra", "person@example.com"],
     ["grok", "off", "grok-4.7", null],
     ["claude", "off", "sonnet", null],
@@ -1236,7 +1236,7 @@ test("the panel request table lists routes and accounts and disconnects an accou
   assert.deepEqual(await requests["packdeck.account.disconnect"]({ id: "codex" }), { disconnected: "codex" });
   await assert.rejects(requests["packdeck.account.disconnect"]({ id: "codex" }), /no codex account is connected/);
   await assert.rejects(requests["packdeck.account.disconnect"]({ id: "claude" }), /no account claude/);
-  assert.equal(requests["packdeck.routes"]()[0].state, "off");
+  assert.equal((await requests["packdeck.routes"]())[0].state, "off");
 });
 
 async function freePort(): Promise<number> {
@@ -1265,12 +1265,12 @@ test("the panel signs in to Grok as a session: start answers with the device cod
   await new Promise((resolve) => setTimeout(resolve, 2500));
   assert.equal(polls, 0);
   await assert.rejects(requests["packdeck.account.connect.wait"]({ session: cancelled.session }), /sign-in cancelled/);
-  assert.equal(requests["packdeck.routes"]()[1].state, "off");
+  assert.equal((await requests["packdeck.routes"]())[1].state, "off");
   const started = await requests["packdeck.account.connect"]({ route: "grok" });
   assert.deepEqual(started.event, { event: "device-code", route: "grok", url: "https://accounts.x.ai/device?user_code=QXRT-PLMN", code: "QXRT-PLMN", expiresIn: 600 });
   approve = true;
   assert.deepEqual(await requests["packdeck.account.connect.wait"]({ session: started.session }), { connected: "grok", account: null });
-  assert.equal(requests["packdeck.routes"]()[1].state, "ready");
+  assert.equal((await requests["packdeck.routes"]())[1].state, "ready");
 });
 
 test("a disconnect waits for a running refresh, so the refresh cannot write the account back", async (t) => {

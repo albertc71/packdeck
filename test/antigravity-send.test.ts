@@ -301,21 +301,21 @@ test("cancelling the draft or the time limit stops a running Antigravity Send an
   assert.equal((engine.inspectDraft(second.id) as { selection: unknown }).selection, null);
 });
 
-test("routes show Antigravity ready when its program is installed and off when it is not", (t) => {
+test("routes show Antigravity ready when its program is installed and off when it is not", async (t) => {
   const { homes, accountsHome, program } = setUp(t);
   const found = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, agy: () => program });
-  const row = found.routes().find((route) => route.agent === "antigravity")!;
+  const row = (await found.routes()).find((route) => route.agent === "antigravity")!;
   assert.equal(row.state, "ready");
   assert.equal(row.route, "antigravity");
   const missing = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, agy: () => null });
-  const off = missing.routes().find((route) => route.agent === "antigravity")!;
+  const off = (await missing.routes()).find((route) => route.agent === "antigravity")!;
   assert.equal(off.state, "off");
   assert.match(off.note, /agy\) was not found/);
 });
 
 // Intent: part 1's rule that an accounts folder another account may open is refused, which the Antigravity
 // folder inside it keeps: the route says so instead of reading ready, and nothing is changed.
-test("routes show Antigravity off when the accounts folder or its Antigravity folder may be opened by other accounts", (t) => {
+test("routes show Antigravity off when the accounts folder or its Antigravity folder may be opened by other accounts", async (t) => {
   const { homes, accountsHome, program } = setUp(t);
   const icacls = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
   const open = (target: string) => {
@@ -323,13 +323,13 @@ test("routes show Antigravity off when the accounts folder or its Antigravity fo
     else fs.chmodSync(target, 0o755);
   };
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, agy: () => program });
-  const row = () => engine.routes().find((route) => route.agent === "antigravity")!;
+  const row = async () => (await engine.routes()).find((route) => route.agent === "antigravity")!;
   const folder = openAccounts(accountsHome, homes.packdeck).antigravityFolder();
-  assert.equal(row().state, "ready");
+  assert.equal((await row()).state, "ready");
   for (const target of [folder, accountsHome]) {
     open(target);
-    assert.equal(row().state, "off", target);
-    assert.match(row().note, /can be opened by other/, target);
+    assert.equal((await row()).state, "off", target);
+    assert.match((await row()).note, /can be opened by other/, target);
   }
 });
 
