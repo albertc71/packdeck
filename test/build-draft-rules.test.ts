@@ -61,6 +61,7 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
   const drafts = (["skill", "plugin"] as const).map((kind) => ({ kind, id: (engine.stageBuild("Keep notes", [], kind) as { id: string }).id }));
   const { int, pick, next } = random(20261205);
   let accepted = 0;
+  let carried = 0;
   for (let index = 0; index < CASES; index += 1) {
     const draft = pick(drafts);
     const folder = path.join(home, "drafts", draft.id);
@@ -106,6 +107,7 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
     const label = `case ${index} ${draft.kind} ${name}: ${JSON.stringify(files.map((file) => file.path))}`;
     if (ok) {
       accepted += 1;
+      if (kept.length > 0) carried += 1;
       const current = scratch()!;
       // The draft keeps its record and the accepted reply's folder, nothing else.
       assert.deepEqual(fs.readdirSync(folder).sort(), ["draft.json", path.basename(current)].sort(), label);
@@ -124,6 +126,7 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
   }
   // Both sides of the rule were reached.
   assert.ok(accepted > 20 && accepted < CASES - 20, `accepted ${accepted} of ${CASES}`);
+  assert.ok(carried > 0, `accepted ${carried} fix replies that kept a plugin's parts`);
 });
 
 const TOKEN_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
