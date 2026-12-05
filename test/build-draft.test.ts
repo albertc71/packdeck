@@ -140,7 +140,7 @@ test("a refused reply names its reason and leaves the earlier preview, files and
     ["absolute path", reply([file("/release-notes/a.md")]), /unsafe path/],
     ["drive letter", reply([file("C:/release-notes/a.md")]), /unsafe path/],
     ["backslash", reply([file("release-notes\\a.md")]), /unsafe path/],
-    ["outside the skill folder", reply([file("other/a.md")]), /files\[1\] is outside the skill folder release-notes\//],
+    ["outside the skill folder", reply([file("other/a.md")]), /files\[1\] is outside the skill folder that name gives/],
     ["41 files", reply(Array.from({ length: 40 }, (_, index) => file(`release-notes/f${index}.md`))), /more than 40 files/],
     ["a file over 128 KB", reply([file("release-notes/big.md", "a".repeat(128 * 1024 + 1))]), /files\[1\] is over 131072 bytes/],
     ["over 512 KB in total", reply(Array.from({ length: 5 }, (_, index) => file(`release-notes/f${index}.md`, "a".repeat(120 * 1024)))), /over 524288 bytes in total/],
@@ -152,9 +152,12 @@ test("a refused reply names its reason and leaves the earlier preview, files and
     ["a NUL character", reply([file("release-notes/a.txt", "a\0b")]), /files\[1\] is not text/],
     ["a lone surrogate", reply([file("release-notes/a.md", "a\ud800b")]), /files\[1\] is not UTF-8 text/],
     ["bytes that are not UTF-8", Buffer.from([0x7b, 0xff, 0x7d]), /invalid reply: not UTF-8 text/],
-    ["no SKILL.md", JSON.stringify({ ...RELEASE_NOTES, files: [file("release-notes/a.md")] }), /a skill needs release-notes\/SKILL.md/],
+    ["no SKILL.md", JSON.stringify({ ...RELEASE_NOTES, files: [file("release-notes/a.md")] }), /a skill needs a SKILL.md in the folder its name gives/],
     ["a lone surrogate in a path", reply([file("release-notes/a\ud800.md")]), /files\[1\] has a path that is not UTF-8 text/],
-    ["a second skill in a skill reply", reply([file("release-notes/extra/SKILL.md", skillText("extra", "Another skill."))]), /a skill reply must hold exactly one skill, in release-notes\//],
+    ["a second skill in a skill reply", reply([file("release-notes/extra/SKILL.md", skillText("extra", "Another skill."))]), /a skill reply must hold exactly one skill, in the folder its name gives/],
+    // The path rules allow 300 characters in all; a file system allows about 255 in one name, and its refusal names
+    // the file by place, never by the folder its error message holds.
+    ["a name longer than the file system allows", reply([file(`release-notes/${"n".repeat(260)}.md`)]), /^PackdeckError: invalid reply: this computer cannot write files\[1\](?: \([A-Z0-9_]+\))?$/],
   ];
   for (const [label, raw, reason] of refused) {
     assert.throws(() => engine.validateDraft(draft.id, raw), reason, label);
@@ -329,12 +332,18 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/settings/below.yaml", "secret:\n  nested-hunter2\n");
   write("skills/deploy/settings/next-line.json", "{\n  \"password\":\n    \"json-hunter2\"\n}\n");
   write("skills/deploy/settings/continued.properties", "db.password=\\\n  continued-hunter2\n");
+  // A JSON value is judged whole, a list or object under a credential key included, and a properties key may be
+  // parted from its value by spaces alone.
+  write("skills/deploy/settings/nested.json", "{\"auth\": {\"token\":\n  {\"value\": \"nested-hunter2\"}}}\n");
+  write("skills/deploy/settings/listed.json", "{\"password\":\n  [\"listed-hunter2\"]}\n");
+  write("skills/deploy/settings/spaced.properties", "db.password   spaced-hunter2\n");
   // Whole placeholders in settings stay shared.
   write("skills/deploy/settings/template.yaml", "token: <your token>\npassword: ''\nsecret:\nname: deploy\n");
   write("skills/deploy/settings/template.json", JSON.stringify({ token: null, password: "<your password>" }));
+  write("skills/deploy/settings/template.properties", "db.password <your password>\n# token rotation runs weekly\n");
   const staged = engine.stageFolder(source) as { id: string };
   const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
-  assert.deepEqual(security.shared.map((file) => file.path), ["skills/deploy/SKILL.md", "skills/deploy/notes/fields.md", "skills/deploy/notes/template.md", "skills/deploy/settings/template.json", "skills/deploy/settings/template.yaml"]);
+  assert.deepEqual(security.shared.map((file) => file.path), ["skills/deploy/SKILL.md", "skills/deploy/notes/fields.md", "skills/deploy/notes/template.md", "skills/deploy/settings/template.json", "skills/deploy/settings/template.properties", "skills/deploy/settings/template.yaml"]);
   assert.deepEqual(security.omitted.map((item) => [item.path, item.reason]), [
     ["skills/deploy/.aws/credentials", "a file that holds credentials by name"],
     ["skills/deploy/.docker/config.json", "a file that holds credentials by name"],
@@ -356,7 +365,10 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/settings/block.yaml", "looks like it holds a credential"],
     ["skills/deploy/settings/continued.properties", "looks like it holds a credential"],
     ["skills/deploy/settings/db.yaml", "looks like it holds a credential"],
+    ["skills/deploy/settings/listed.json", "looks like it holds a credential"],
+    ["skills/deploy/settings/nested.json", "looks like it holds a credential"],
     ["skills/deploy/settings/next-line.json", "looks like it holds a credential"],
+    ["skills/deploy/settings/spaced.properties", "looks like it holds a credential"],
     ["skills/deploy/settings/split.yaml", "looks like it holds a credential"],
   ]);
   assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|correct horse|dbpassword2026|hunter2|p@ss|7Qz2k/);
@@ -386,6 +398,7 @@ test("a review request names no absolute path of any computer, and shares only t
     "Tools: /opt/acme corp/morgan-tools/run.",
     // A first folder may hold spaces too.
     "Files: /Morgan Files/ledger/2027.md.",
+    "Short: /Morgan Archive/budget.md.",
     "Program: C:\\Program Files\\Acme Corp\\morgan private\\secret plan.md.",
     // A home path, a path from the drive's root and a file URL name local files as the checks read them.
     "Home: ~/morgan-notes/ledger.md.",
@@ -417,7 +430,7 @@ test("a review request names no absolute path of any computer, and shares only t
   }
   assert.doesNotMatch(security.prompt.text, /Secret|Plans live/);
   assert.match(security.prompt.text, /Source: ~\./);
-  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger"]) {
+  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget"]) {
     assert.equal(security.prompt.text.includes(local), false, local);
   }
   assert.match(security.prompt.text, /Runs \/usr\/bin\/env node with \.\/scripts\/run\.sh\./);
@@ -667,7 +680,7 @@ test("a local path whose end cannot be told apart from the words after it is nev
   const { env, engine } = workspace(t);
   const ambiguous = /names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it/;
   // A last name with spaces may run on even after an extension, and a version number is no extension.
-  for (const text of ["Keep the notes in /home/morgan/Secret Plans for later", "Keep the notes in C:\\Notes\\Secret Plans.md for later", "Keep the notes in /home/morgan/Plans v1.2 for later", "Keep the notes in /home/morgan/plans-v1.2 for later", "Keep the notes in /home/morgan/plans.md for later", "Keep the notes in /Morgan Files/notes/plan for later", "Keep the notes in ~/Secret Plans for later"]) {
+  for (const text of ["Keep the notes in /home/morgan/Secret Plans for later", "Keep the notes in C:\\Notes\\Secret Plans.md for later", "Keep the notes in /home/morgan/Plans v1.2 for later", "Keep the notes in /home/morgan/plans-v1.2 for later", "Keep the notes in /home/morgan/plans.md for later", "Keep the notes in /Morgan Files/notes/plan for later", "Keep the notes in /Morgan Files/plan for later", "Keep the notes in ~/Secret Plans for later"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), ambiguous, text);
   }
   // Quoted, or ending its line or meeting punctuation, the whole path is known and is replaced.
@@ -683,6 +696,11 @@ test("a local path whose end cannot be told apart from the words after it is nev
   const printed = run(env, "request", draft.id, "--fix");
   assert.equal(printed.status, 1);
   assert.doesNotMatch(`${printed.stdout}${printed.stderr}`, /morgan|Release Log/);
+  // A reply marked as a fix answers a fix request, so it is refused while that request would be, and changes nothing.
+  const folder = path.join(env.PACKDECK_HOME, "drafts", draft.id);
+  const kept = { record: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), files: snapshot(folder) };
+  assert.throws(() => engine.validateDraft(draft.id, JSON.stringify({ fix: true, ...RELEASE_NOTES })), /^PackdeckError: invalid reply: a fix request must carry every skill file; release-notes\/SKILL\.md cannot be shared/);
+  assert.deepEqual({ record: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), files: snapshot(folder) }, kept);
 
   // The refusal names the skill file it cannot carry the way a review lists it, with a credential in its name hidden.
   const token = "ghp_Rk7Qm2Xp9Ls4Vt8Wn3Yc6Bd1Fh5Jg0Za2Uex";
@@ -723,6 +741,10 @@ test("a fix request refuses files changed since they were checked, and a nested 
   const validated = engine.validateDraft(plugin.id, JSON.stringify(nested)) as Build;
   assert.equal(validated.preview!.checks.findings.some((finding) => finding.rule === "outside-skill" && finding.file === "skills/release/SKILL.md"), true);
   assert.equal(validated.preview!.checks.blocked, false);
+  // A request names the other skill by kind, never by its folder, which it may not share.
+  const review = engine.draftRequest(plugin.id, undefined, { review: "security" }) as Request;
+  assert.match(review.prompt.text, /refers to notes\/SKILL\.md, which belongs to another skill and is saved only when that skill is chosen too\./);
+  assert.doesNotMatch(review.prompt.text, /belongs to the skill in/);
   assert.equal((engine.confirmDraft(plugin.id) as { id: string }).id, "built:release-tools");
 });
 

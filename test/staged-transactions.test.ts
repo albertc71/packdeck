@@ -42,7 +42,7 @@ function localGithubFixture(dir: string) {
   return repo;
 }
 
-async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string) {
+async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, link = "https://github.com/example/skills") {
   const remote = "https://github.com/example/skills.git";
   const { url: local, protocol } = localGitTransport(repo, pathToFileURL(repo).href);
   const trace = path.join(path.dirname(repo), "git-trace.json");
@@ -54,7 +54,7 @@ async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string) {
   let gitEnv: NodeJS.ProcessEnv | undefined;
   let resolved: ReturnType<typeof capture> | undefined;
   try {
-    return await stageImport(env.PACKDECK_HOME!, "https://github.com/example/skills", (id) => {
+    return await stageImport(env.PACKDECK_HOME!, link, (id) => {
       const home = path.join(env.PACKDECK_HOME!, "drafts", id);
       const config = path.join(home, ".gitconfig");
       gitEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: home, USERPROFILE: home, GIT_ALLOW_PROTOCOL: protocol, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
@@ -105,6 +105,41 @@ test("built-in checks list repository links as blockers only for the skill that 
   assert.deepEqual(links, [["CLAUDE.md", null, false], ["skills/tdd/reference.md", tdd.code, true]]);
   const checked = engineFromEnv(env).validateDraft(preview.id, { selection: [safe.code] });
   assert.equal(checked.checks!.blocked, false);
+});
+
+test("a review of a skill imported from a repository's subfolder shares its skill files, not the plugin parts at that folder's top", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // The file-sharing answer allows skill files only; the subfolder is the source, so its commands, agents, hooks,
+  // license and tool server settings are the plugin parts that stay on this computer.
+  const repo = path.join(dir, "repository");
+  const files: Record<string, string> = {
+    "tools/notes/SKILL.md": "---\nname: notes\ndescription: Keeps notes.\n---\n\nKeep notes short.\n",
+    "tools/notes/reference.md": "Notes are dated.\n",
+    "tools/notes/commands/deploy.md": "Deploy the notes site.\n",
+    "tools/notes/agents/helper.md": "---\nname: helper\ndescription: Helps.\n---\n\nHelp with notes.\n",
+    "tools/notes/hooks/hooks.json": JSON.stringify({ hooks: {} }),
+    "tools/notes/LICENSE": "MIT License\n",
+    "tools/notes/.mcp.json": JSON.stringify({ mcpServers: {} }),
+  };
+  for (const [relative, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(repo, relative)), { recursive: true });
+    fs.writeFileSync(path.join(repo, relative), text);
+  }
+  const git = (args: string[]) => assert.equal(spawnSync("git", ["-C", repo, "-c", `core.hooksPath=${path.join(dir, "no-hooks")}`, ...args], { encoding: "utf8" }).status, 0);
+  git(["init", "--quiet", "-b", "main"]);
+  git(["add", "."]);
+  git(["-c", "user.email=packdeck@example.com", "-c", "user.name=Packdeck", "commit", "--quiet", "-m", "Fixture"]);
+  const preview = await stageLocalGithub(env, repo, "https://github.com/example/skills/tree/main/tools/notes");
+  const engine = engineFromEnv(env);
+  for (const review of ["security", "compatibility"] as const) {
+    const request = engine.draftRequest(preview.id, undefined, { review });
+    assert.deepEqual(request.shared.map((file: { path: string }) => file.path), ["tools/notes/SKILL.md", "tools/notes/reference.md"], review);
+    assert.doesNotMatch(request.prompt.text, /Deploy the notes site|Help with notes|MIT License|mcpServers/, review);
+  }
+  const printed = run(env, "request", preview.id, "--review", "security");
+  assert.equal(printed.status, 0, printed.stderr);
+  assert.deepEqual(JSON.parse(printed.stdout).shared.map((file: { path: string }) => file.path), ["tools/notes/SKILL.md", "tools/notes/reference.md"]);
 });
 
 test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {
