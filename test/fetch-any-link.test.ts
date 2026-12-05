@@ -570,6 +570,64 @@ test("one source's archives share the 10,000-file limit and stop before writing 
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });
 
+test("one source's downloads share the 100 MB allowance, so a download that fits alone stops while it arrives once the source's earlier downloads used the rest", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Two 60 MB files, each under 100 MB alone, sent a megabyte at a time with no declared length,
+  // so only counting as they arrive can stop the second. Packdeck's later check of the files it
+  // wrote would refuse them too, but only after all of the second had arrived.
+  const chunk = Buffer.alloc(1024 * 1024, 0x61);
+  const large = 60;
+  const site = "https://shared.example.com/.well-known/agent-skills/";
+  const pulled: Record<string, number> = {};
+  const network: NetworkOptions = {
+    lookup: async () => [{ address: "140.82.112.3", family: 4 } as ResolvedAddress],
+    transport: async (url): Promise<TransportResponse> => {
+      const name = url.href.slice(site.length);
+      pulled[name] = 0;
+      if (name === "index.json") {
+        const body = Buffer.from(JSON.stringify({ skills: [{ name: "tdd", files: ["SKILL.md", "first.bin", "second.bin"] }] }));
+        return { status: 200, headers: {}, body: (async function* () { pulled[name] += body.length; yield body; })(), close() {} };
+      }
+      if (name === "tdd/SKILL.md") return { status: 200, headers: {}, body: (async function* () { pulled[name] += tddSkill.length; yield tddSkill; })(), close() {} };
+      return { status: 200, headers: {}, body: (async function* () { for (let index = 0; index < large; index++) { pulled[name] += chunk.length; yield chunk; } })(), close() {} };
+    },
+  };
+  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://shared.example.com", undefined, { network }), /download is too large/);
+  assert.equal(pulled["tdd/first.bin"], large * chunk.length);
+  // What was left of 100 MB after the first file, plus the one megabyte read when it was passed.
+  const left = 100 * 1024 * 1024 - large * chunk.length - (pulled["index.json"] + pulled["tdd/SKILL.md"]);
+  assert.ok(pulled["tdd/second.bin"] <= left + chunk.length, `the second file sent ${pulled["tdd/second.bin"]} bytes`);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+});
+
+test("a marketplace entry kept elsewhere draws on what is left after Git fetched the marketplace's repository", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Random bytes do not compress, so Git's pack is over 60 MB; the entry's 60 MB archive, sent a
+  // megabyte at a time with no declared length, fits alone but not in what the pack left.
+  const archive = "https://archive.example.com/skills.tar.gz";
+  const marketplace = JSON.stringify({ name: "example", owner: { name: "Example" }, plugins: [{ name: "away", source: { source: "archive", url: archive } }] });
+  const repo = localGithubFixture(dir, (folder) => {
+    fs.writeFileSync(path.join(folder, "large.bin"), randomBytes(60 * 1024 * 1024));
+    fs.mkdirSync(path.join(folder, ".claude-plugin"));
+    fs.writeFileSync(path.join(folder, ".claude-plugin", "marketplace.json"), marketplace);
+  });
+  const chunk = Buffer.alloc(1024 * 1024, 0x61);
+  let pulled = 0;
+  const network: NetworkOptions = {
+    transport: async (url) => url.href === archive
+      ? { status: 200, headers: {}, body: (async function* () { for (let index = 0; index < 60; index++) { pulled += chunk.length; yield chunk; } })(), close() {} }
+      : answer(404),
+  };
+  const seen = { sent: 0 };
+  const link = `https://github.com/example/skills/blob/${runGit(repo, ["branch", "--show-current"])}/.claude-plugin/marketplace.json`;
+  await assert.rejects(stageLocalGithub(env, repo, link, { network, entry: "away" }, [], seen), /download is too large/);
+  assert.ok(seen.sent > 60 * 1024 * 1024, `the server sent ${seen.sent} bytes`);
+  assert.ok(pulled <= 100 * 1024 * 1024 - 60 * 1024 * 1024 + chunk.length, `the archive sent ${pulled} bytes`);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+});
+
 test("cancelling a stage stops it while it waits on DNS and removes its scratch", { timeout: 20000 }, async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -792,12 +850,25 @@ test("the object count in a Git pack's header, over what a source within the lim
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });
 
-test("a Git trace Packdeck cannot read stops the stage, the fetch waiting on the host and its tunnel, and removes its scratch", async (t) => {
+test("a Git trace Packdeck cannot read stops the stage, the fetch waiting on the host and its tunnel, and removes its scratch", { timeout: 120000 }, async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const repo = localGithubFixture(dir);
   let events = "";
+  let forwarder: "refused" | "listening" | "not found" = "not found";
   const seen: FixtureServer = {
+    // Once the stage has settled, and before the fixture ends the held request, the forwarder's
+    // port, which Git's trace records in the address its remote helper was given, takes no
+    // connection.
+    beforeTeardown: async () => {
+      const port = /http:\/\/127\.0\.0\.1:(\d+)\//.exec(gitTrace(dir).started.join("\n"))?.[1];
+      if (!port) return;
+      forwarder = await new Promise((resolve) => {
+        const socket = net.connect(Number(port), "127.0.0.1");
+        socket.once("connect", () => { socket.destroy(); resolve("listening"); });
+        socket.once("error", () => resolve("refused"));
+      });
+    },
     sent: 0,
     atStart: (draft) => { events = path.join(draft, "fetch-events.json"); },
     // Only Packdeck's fetch writes this trace, so the first request made once it exists is the
@@ -811,6 +882,9 @@ test("a Git trace Packdeck cannot read stops the stage, the fetch waiting on the
   };
   await assert.rejects(stageLocalGithub(env, repo, undefined, {}, [], seen), /could not read Git's trace/);
   assert.equal(seen.held, 1);
+  // Packdeck stopped the fetch, rather than the fixture's twenty-second bound ending the request.
+  assert.equal(seen.heldExpired, undefined);
+  assert.equal(forwarder, "refused");
   // The stopped fetch's connection closed before the fixture's teardown would have closed it.
   assert.equal(seen.openAtTeardown, 0);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
