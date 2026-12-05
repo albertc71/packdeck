@@ -231,7 +231,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
         moved[key] = journal;
         continue;
       }
-      if (journal.codexInstalls?.length) notices.push(...restoreCodex(home, writeOptions, state, journal));
+      const deferred = journal.codexInstalls?.length ? restoreCodex(home, writeOptions, state, journal, notices) : [];
       // An install whose copy could not be checked stays on record, with the settings entries kept for it, so a later
       // restore can finish once its route is plain again.
       const retry = journal.codexInstalls?.length ? journal : null;
@@ -240,7 +240,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
         if (retry) moved[key] = { ...retry, entries: [] };
         continue;
       }
-      const kept = sameFile(journal.path, path.join(options.homes.codex, "config.toml")) ? keptCodexTables(path.dirname(journal.path), journal) : [];
+      const kept = sameFile(journal.path, path.join(options.homes.codex, "config.toml")) ? keptCodexTables(path.dirname(journal.path), journal, deferred) : [];
       const read = fs.readFileSync(journal.path, "utf8");
       let next = read;
       const undone: string[] = [];
@@ -1276,10 +1276,12 @@ function hasCodexVersion(home: string, slug: string): boolean {
 
 // A Codex plugin from Packdeck's marketplace that restore leaves in Codex's cache, because it is not Packdeck's, stays
 // installed only with its own settings table and the marketplace it came from, so restore keeps both as they are now.
-function keptCodexTables(codex: string, book: FileJournal): string[] {
+// deferred names the installs restore left on record because their copy could not be checked: their settings are kept
+// by that one decision, never by looking at the copy again.
+function keptCodexTables(codex: string, book: FileJournal, deferred: string[]): string[] {
   const plugins = book.entries
     .map((entry) => /^toml-present:(\[plugins\."([^"@]+)@packdeck"\])$/.exec(entry.pointer))
-    .filter((match): match is RegExpExecArray => Boolean(match) && hasCodexVersion(codex, match![2]))
+    .filter((match): match is RegExpExecArray => Boolean(match) && (deferred.includes(`${match![2]}@packdeck`) || hasCodexVersion(codex, match![2])))
     .map((match) => match[1]);
   return plugins.length ? [...plugins, "[marketplaces.packdeck]"] : [];
 }
@@ -1290,7 +1292,9 @@ function keptCodexTables(codex: string, book: FileJournal): string[] {
 // never Packdeck's. The cache is read only on a route Packdeck can check, by the copy audit's rule: home, a Codex
 // home's place, must still be that place, and nothing from it down to each version folder may be a link. Otherwise
 // the copy is UNCHECKED, which is neither absent nor Packdeck's, and keeps an install on record for a later retry.
-// Codex may leave the profile directory after removing its version directory, so a folder without one is absent.
+// Codex may leave the profile directory after removing its version directory, so a folder without one is absent; only
+// a profile folder missing on a plain route is absent too. One that is there but cannot be listed, such as a file in
+// its place, and a version entry that is not a plain folder when looked at itself, are unchecked.
 const UNCHECKED = Symbol("unchecked");
 function codexVersions(home: string, slug: string): string | null | typeof UNCHECKED {
   const cache = path.join(home, "plugins", "cache", "packdeck", slug);
@@ -1300,15 +1304,19 @@ function codexVersions(home: string, slug: string): string | null | typeof UNCHE
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(cache, { withFileTypes: true });
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return "";
-    throw error;
+  } catch {
+    return UNCHECKED;
   }
   if (entries.some((entry) => !entry.isDirectory() && !entry.isFile())) return UNCHECKED;
   const versions: string[] = [];
   for (const entry of entries.filter((item) => item.isDirectory())) {
-    const stat = fs.lstatSync(path.join(cache, entry.name), { bigint: true });
+    let stat: fs.BigIntStats;
+    try {
+      stat = fs.lstatSync(path.join(cache, entry.name), { bigint: true });
+    } catch {
+      return UNCHECKED;
+    }
+    if (!stat.isDirectory()) return UNCHECKED;
     if (stat.ino === 0n || stat.birthtimeNs === 0n) return null;
     versions.push(`${entry.name}/${stat.dev}/${stat.ino}/${stat.birthtimeNs}`);
   }
@@ -1469,7 +1477,7 @@ function assertCodexCopiesOwned(options: ApplyOptions, state: StateFile, place: 
   for (const profile of profiles) {
     const slug = pluginSlug(profile.name);
     const id = `${slug}@packdeck`;
-    if (hasCodexVersion(codex, slug) && !ownsCodexCopy(state.files[place], codex, id)) {
+    if (foreignCodexCopy(state.files[place], codex, id)) {
       throw new PackdeckError(
         `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck switches nothing with agent commands on while it stays; ${codexChoices(codex, id)}`,
       );
@@ -1477,9 +1485,13 @@ function assertCodexCopiesOwned(options: ApplyOptions, state: StateFile, place: 
   }
 }
 
-function ownsCodexCopy(book: FileJournal | undefined, codex: string, id: string): boolean {
-  const copy = book?.codexCopies?.[id];
-  return Boolean(book?.codexInstalls?.includes(id) && copy && codexVersions(codex, id.split("@")[0]) === copy);
+// A copy is there and not the one Packdeck's install left, from one reading of the cache: a copy Packdeck cannot check
+// is there and not Packdeck's.
+function foreignCodexCopy(book: FileJournal | undefined, codex: string, id: string): boolean {
+  const copy = codexVersions(codex, id.split("@")[0]);
+  if (copy === "") return false;
+  const recorded = book?.codexCopies?.[id];
+  return !(book?.codexInstalls?.includes(id) && recorded && copy === recorded);
 }
 
 // place is where this switch wrote Codex's settings: Codex runs there, and its copies there are checked and recorded,
@@ -1503,7 +1515,7 @@ function registerCodex(
     // Codex enables a plugin on install. Off profiles use the settings switch without reinstalling.
     if (desired.get(id) !== true) continue;
     // Checked again here, after the settings writes, so a copy put there meanwhile is not installed over.
-    if (hasCodexVersion(verified, slug) && !ownsCodexCopy(book, verified, id)) {
+    if (foreignCodexCopy(book, verified, id)) {
       notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
       continue;
     }
@@ -1542,18 +1554,24 @@ function codexChoices(codex: string, id: string): string {
   return `packdeck restore puts back Packdeck's other changes and leaves the copy installed, or, to let Packdeck switch again, you can remove it with codex plugin remove ${id} run with CODEX_HOME set to ${path.resolve(codex)}`;
 }
 
-// Returns a notice for each install left on record because its copy could not be checked.
-function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string]): string[] {
+// Each install's copy is looked at once, and that one reading decides it. Returns the installs left on record because
+// their copy could not be checked, each named in notices, so their settings are kept for a later restore.
+function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string], notices: string[]): string[] {
   if (placeIf(book.path, options.allowRoots) !== book.path || book.path !== copyKey(path.join(options.homes.codex, "config.toml"))) {
     throw new PackdeckError("restore needs the Codex home Packdeck installed into");
   }
-  const unchecked: string[] = [];
+  const codex = path.dirname(book.path);
+  const deferred: string[] = [];
   for (const id of book.codexInstalls ?? []) {
-    if (codexVersions(path.dirname(book.path), id.split("@")[0]) === UNCHECKED) {
-      unchecked.push(`Codex's copy of ${id} could not be checked, since the Codex home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it and its Codex settings as they are; run packdeck restore again once that folder is a plain folder in the Codex home ${path.dirname(book.path)}`);
+    const slug = id.split("@")[0];
+    const copy = codexVersions(codex, slug);
+    if (copy === UNCHECKED) {
+      deferred.push(id);
+      notices.push(`Codex's copy of ${id} could not be checked, since the Codex home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it and its Codex settings as they are; run packdeck restore again once that folder is a plain folder in the Codex home ${codex}`);
       continue;
     }
-    if (ownsCodexCopy(book, path.dirname(book.path), id)) {
+    const original = book.codexCopies?.[id];
+    if (original && copy === original) {
       if (!options.registerWithCli || !options.runner) {
         throw new PackdeckError("restore needs plugin commands to remove installed Codex plugins");
       }
@@ -1567,25 +1585,35 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
         throw new PackdeckError(`restore would remove other Codex settings for ${id}`);
       }
       // Packdeck gives up the install before Codex may delete it: if Packdeck stops or fails before it sees the
-      // outcome, a copy found later may be one installed by hand, so it is left alone. Only a removal that failed and
-      // left every version directory of the original copy in place gives the install back.
-      const original = book.codexCopies![id];
+      // outcome, a copy found later may be one installed by hand, so it is left alone. Only a removal never sent, or
+      // one that failed and left every version directory of the original copy in place, gives the install back.
+      const giveBack = () => {
+        book.codexInstalls = [...(book.codexInstalls ?? []), id];
+        book.codexCopies = { ...book.codexCopies, [id]: original };
+        saveState(home, state);
+      };
       retireCodexInstall(home, state, book, id);
-      const result = options.runner.run("codex", ["plugin", "remove", id], path.dirname(book.path));
+      // Checked again after the record is saved, just before Codex is sent the removal: the settings file at its place,
+      // the copy and the settings as read. A change meanwhile sends nothing and keeps the install for a later restore.
+      try {
+        samePlace(book.path, book.path, options);
+        if (codexVersions(codex, slug) !== original) throw new PackdeckError(`Codex's copy of ${id} changed while Packdeck was checking it; it was not removed`);
+        if (readIf(book.path) !== current) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
+      } catch (error) {
+        giveBack();
+        throw error;
+      }
+      const result = options.runner.run("codex", ["plugin", "remove", id], codex);
       const after = fs.existsSync(book.path) ? fs.readFileSync(book.path, "utf8") : null;
       if (after !== current) options[writes]?.push({ file: book.path, before: current, after });
       if (result.code !== 0) {
-        if (codexVersions(path.dirname(book.path), id.split("@")[0]) === original) {
-          book.codexInstalls = [...(book.codexInstalls ?? []), id];
-          book.codexCopies = { ...book.codexCopies, [id]: original };
-          saveState(home, state);
-        }
+        if (codexVersions(codex, slug) === original) giveBack();
         throw new PackdeckError(`Codex could not remove ${id}: ${result.stderr || result.stdout}`);
       }
     // Gone, or not the copy Packdeck's install left: no longer Packdeck's, and any copy there is left alone.
     } else retireCodexInstall(home, state, book, id);
   }
-  return unchecked;
+  return deferred;
 }
 
 function retireCodexInstall(home: string, state: StateFile, book: StateFile["files"][string], id: string): void {
