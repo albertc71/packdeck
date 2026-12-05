@@ -1994,12 +1994,140 @@ test("a place a copy's manifest spells in another letter case counts once agains
   const manifest = (place: string) => fs.writeFileSync(path.join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "copy", commands: [place] }));
   const limit = SOURCE_LIMITS.files;
   t.after(() => (SOURCE_LIMITS.files = limit));
-  // The smallest limit this copy fits within, its manifest naming the command as the disk spells it.
+  // The smallest limit this copy fits within, its manifest naming the command as the disk spells it. The copy holds
+  // 42 files in 5 folders: a limit of twice that, 94, is more than reading them all takes, so a copy that does not fit
+  // even then is a reader that fails.
   manifest("commands/deploy.md");
   SOURCE_LIMITS.files = 1;
-  while (readPayload(folderSource(root)).unreadable.length > 0) SOURCE_LIMITS.files += 1;
+  while (readPayload(folderSource(root)).unreadable.length > 0 && SOURCE_LIMITS.files < 94) SOURCE_LIMITS.files += 1;
+  assert.deepEqual(readPayload(folderSource(root)).unreadable, [], "the copy is read whole with its command spelled as on disk");
   manifest("COMMANDS/Deploy.md");
   assert.deepEqual(readPayload(folderSource(root)).unreadable, []);
+});
+
+// Restore and the audit go to the settings file and the copies Packdeck wrote to, not to wherever a home link points
+// later.
+test("a home link pointed elsewhere after a switch sends neither restore nor the audit to the other folder", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const [first, second] = [path.join(root, "gemini-first"), path.join(root, "gemini-second")];
+  const original = `${JSON.stringify({ theme: "light" }, null, 2)}\n`;
+  const other = `${JSON.stringify({ theme: "other" }, null, 2)}\n`;
+  for (const [folder, text] of [[first, original], [second, other]]) {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "config.json"), text);
+  }
+  const link = path.join(root, "gemini-link");
+  fs.symlinkSync(first, link, "junction");
+  const engine = openEngine({ home: homes.packdeck, homes: { ...homes, gemini: link }, allowRoots: [root], registerWithCli: false });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(first, "config.json"), "utf8")).plugins["pd-work"], { enabled: true });
+  fs.unlinkSync(link);
+  fs.symlinkSync(second, link, "junction");
+  engine.restore();
+  assert.equal(fs.readFileSync(path.join(second, "config.json"), "utf8"), other);
+  assert.equal(fs.readFileSync(path.join(first, "config.json"), "utf8"), original);
+  // A copy left in the first home holding a tool server Packdeck never wrote is still found by the next audit.
+  const copy = path.join(fs.realpathSync.native(first), "plugins", "pd-work");
+  fs.mkdirSync(copy, { recursive: true });
+  fs.writeFileSync(path.join(copy, "mcp_config.json"), JSON.stringify({ mcpServers: { stray: { command: "node", args: ["stray.js"] } } }));
+  const notices = engine.restore();
+  assert.ok(notices.some((line) => line.includes(path.join(copy, "mcp_config.json"))), notices.join("\n"));
+});
+
+// A settings file whose folder is reached through a link that was not there when Packdeck wrote it is another file:
+// restore writes nothing there and keeps what it needs to restore the file once it is back.
+test("restore writes nothing to a settings file whose folder became a link after the switch, and keeps its record", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.gemini, { recursive: true });
+  const original = `${JSON.stringify({ theme: "light" }, null, 2)}\n`;
+  fs.writeFileSync(path.join(homes.gemini, "config.json"), original);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const place = path.join(fs.realpathSync.native(homes.gemini), "config.json");
+  const moved = path.join(root, "gemini-moved");
+  const elsewhere = path.join(root, "elsewhere");
+  const other = `${JSON.stringify({ theme: "other", plugins: { "pd-work": { enabled: true } } }, null, 2)}\n`;
+  fs.renameSync(homes.gemini, moved);
+  fs.mkdirSync(elsewhere);
+  fs.writeFileSync(path.join(elsewhere, "config.json"), other);
+  fs.symlinkSync(elsewhere, homes.gemini, "junction");
+  const notices = engine.restore();
+  assert.equal(fs.readFileSync(path.join(elsewhere, "config.json"), "utf8"), other);
+  assert.ok(notices.includes(`${place} is no longer where Packdeck wrote it, so Packdeck restored nothing there; put it back and run restore again`), notices.join("\n"));
+  fs.unlinkSync(homes.gemini);
+  fs.renameSync(moved, homes.gemini);
+  engine.restore();
+  assert.equal(fs.readFileSync(path.join(homes.gemini, "config.json"), "utf8"), original);
+});
+
+// Undoing a settings write passes the same copy check the write passed, so a copy replaced by another before the
+// rollback keeps its setting as Packdeck left it.
+test("a rollback leaves the setting of an Antigravity copy replaced since the write as it is", (t) => {
+  const { homes } = withRunner(t, agyInstall);
+  const settings = path.join(homes.gemini, "config.json");
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"], { enabled: true });
+  const hooked = openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: [path.dirname(homes.packdeck)],
+    registerWithCli: false,
+    beforeWrite: (file) => {
+      if (path.resolve(file) !== path.resolve(path.join(homes.gemini, "skills.json"))) return;
+      fs.rmSync(copy, { recursive: true, force: true });
+      fs.mkdirSync(copy);
+      fs.writeFileSync(path.join(copy, "mine.txt"), "put here by hand");
+      throw new Error("stopped after the Antigravity settings write");
+    },
+  });
+  assert.throws(() => hooked.off("Work"), (error: Error) => error.message.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed`) && error.message.includes("could not be fully rolled back"));
+  assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"], { enabled: false });
+});
+
+// A copy missing behind a link may be there for the agent: it is named as not checked, and Antigravity's setting for it
+// is left as it is, rather than counted as no copy.
+test("a copy missing behind a linked plugins folder is named as not checked rather than absent", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  for (const [home, target] of [[homes.gemini, "gemini-plugins"], [homes.codex, "codex-plugins"]]) {
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(path.join(root, target));
+    fs.symlinkSync(path.join(root, target), path.join(home, "plugins"), "junction");
+  }
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  const { effects } = engine.on("Work");
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  assert.ok(effects.some((line) => line.startsWith(`Antigravity's copy at ${copy} could not be checked`)), effects.join("\n"));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(homes.gemini, "config.json"), "utf8")).plugins?.["pd-work"], undefined);
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck");
+  assert.ok(effects.some((line) => line.startsWith("copies Packdeck cannot check, since a folder on the way to them is a link or cannot be read is still in ") && line.includes(cache)), effects.join("\n"));
+});
+
+// A place a copy's manifest names, missing behind a link inside the copy, is one Packdeck cannot read, not one that is
+// not there.
+test("a manifest place missing behind a link inside a copy is unreadable rather than absent", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const copy = path.join(root, "copy");
+  fs.mkdirSync(path.join(copy, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(root, "outside"));
+  fs.symlinkSync(path.join(root, "outside"), path.join(copy, "linked"), "junction");
+  fs.writeFileSync(path.join(copy, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "copy", commands: ["linked/deploy.md"] }));
+  assert.notDeepEqual(readPayload(folderSource(copy)).unreadable, []);
 });
 
 // Restore replaces an Antigravity copy only while it is the very folder Packdeck's install left, and counts it cleaned
