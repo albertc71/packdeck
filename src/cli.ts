@@ -7,6 +7,7 @@ import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replie
 import type { SignInEvent } from "./sign-in.ts";
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
+import { literal } from "./plugin-parts.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
 const asJson = process.argv.includes("--json");
@@ -305,21 +306,24 @@ async function main(): Promise<void> {
     if (part.refused) throw new PackdeckError(`the ${part.label} cannot be switched on: ${part.refused}`);
     // The yes is a person's: a script or an agent without a terminal cannot give it.
     if (!process.stdin.isTTY || !process.stderr.isTTY) throw new PackdeckError("parts allow asks you in a terminal; run it yourself, not from a script or an agent");
-    console.error(`${part.packId}: ${part.label} in ${part.config}`);
-    console.error(part.host ? `connects to ${part.host}: ${part.command}` : `runs: ${part.command}`);
-    if (part.files.length > 0) console.error(`with these files from the pack: ${part.files.join(", ")}`);
+    // Every word from the pack is printed as a literal, so a control or direction character cannot redraw the prompt.
+    console.error(`${literal(part.packId)}: ${literal(part.label)} in ${literal(part.config)}`);
+    console.error(part.host ? `connects to ${literal(part.host)}: ${literal(part.command)}` : `runs: ${literal(part.command)}`);
+    if (part.launch) console.error(`program: ${literal(part.launch[0])}; arguments: ${part.launch.slice(1).map(literal).join(" ") || "none"}`);
+    if (part.files.length > 0) console.error(`with these files from the pack: ${part.files.map(literal).join(", ")}`);
+    if (part.nativePlugins) console.error(`also installed as its own plugin, which runs without this yes: ${part.nativePlugins.map((item) => `${item.agent} ${literal(item.pluginId)}`).join(", ")}`);
     console.error(`loaded by: ${part.loadedBy.join(", ")}`);
     console.error("Type yes to switch it on whenever a profile holding this pack is on:");
     if (readLine().trim() !== "yes") throw new PackdeckError("nothing was switched on");
     const report = engine.allowPart(id, part.hash);
     emit({ allowed: id, hash: part.hash });
-    if (report) printReport(report);
+    printReport(report);
     return;
   }
   if (command === "parts" && rest[0] === "deny") {
     const report = engine.denyPart(required(rest[1], "parts deny needs a hook or tool server id"));
     emit({ denied: rest[1] });
-    if (report) printReport(report);
+    printReport(report);
     return;
   }
   if (command === "parts") {
@@ -327,8 +331,9 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "restore") {
-    engine.restore();
+    const notices = engine.restore();
     emit({ restored: true });
+    for (const line of notices) console.error(line);
     return;
   }
   if (command === "pack" && (rest[0] === "on" || rest[0] === "off")) {
@@ -399,10 +404,10 @@ function required(value: string | undefined, message: string): string {
   return value;
 }
 
-function printReport(report: { effects: string[]; clashes: { name: string; profiles: string[] }[]; commands: { code: number; command: string; stderr: string; stdout: string }[] }): void {
+function printReport(report: { effects: string[]; clashes?: { name: string; profiles: string[] }[]; commands?: { code: number; command: string; stderr: string; stdout: string }[] }): void {
   for (const line of report.effects) console.error(line);
-  for (const clash of report.clashes) console.error(`same name ${clash.name} is in ${clash.profiles.join(" and ")}`);
-  for (const command of report.commands.filter((item) => item.code !== 0)) {
+  for (const clash of report.clashes ?? []) console.error(`same name ${clash.name} is in ${clash.profiles.join(" and ")}`);
+  for (const command of (report.commands ?? []).filter((item) => item.code !== 0)) {
     console.error(`${command.command} failed: ${command.stderr || command.stdout}`);
   }
 }

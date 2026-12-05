@@ -16,7 +16,7 @@ import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS
 import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
 import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
-import { pluginRoots, readPluginParts } from "./plugin-parts.ts";
+import { PackReader, pluginRoots, readPluginParts } from "./plugin-parts.ts";
 
 export interface ImportDraft {
   kind: "import";
@@ -33,7 +33,10 @@ export interface ImportDraft {
   expires: number;
   license: string | null;
   licenseExcerpt: string | null;
+  // Every plugin part kind found; the name stays for drafts saved before Save kept parts. pluginParts splits it into
+  // what Save keeps beside the chosen skills and what it only lists.
   ignored: string[];
+  pluginParts?: { kept: string[]; listedOnly: string[] };
   manifests: string[];
   links: string[];
   hash: string;
@@ -55,10 +58,21 @@ export interface ImportDraft {
 
 // The plugin part files Save keeps beside the chosen skills: the commands, subagents, hook and tool server configs, and
 // the files those parts run, of each plugin that holds a chosen skill. Relative to the staged files, with forward slashes.
+// The reader takes each file only by its exact spelling and never through a link, so a kept path is the file the scan
+// read. A link in the repository arrives as a plain file holding its target's path; such a file is never kept as a part.
 function partFiles(files: string, draft: ImportDraft, selection: string[]): string[] {
   const chosen = draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => path.join(files, choice.folder));
-  return pluginRoots(files, chosen).flatMap((root) => readPluginParts(draft.packId, root, files).files.map((file) => path.relative(files, path.join(root, file)).split(path.sep).join("/")));
+  const reader = new PackReader(files);
+  const fold = (relative: string) => (process.platform === "win32" ? relative.toLowerCase() : relative);
+  const links = draft.links.map((link) => fold(link.replaceAll("\\", "/")));
+  const linked = (relative: string) => links.some((link) => fold(relative) === link || fold(relative).startsWith(`${link}/`));
+  return pluginRoots(files, chosen, reader)
+    .flatMap((root) => readPluginParts(draft.packId, root, files, reader).files.map((file) => path.relative(files, path.join(root, file)).split(path.sep).join("/")))
+    .filter((relative) => !linked(relative));
 }
+
+// The part kinds partFiles keeps; language servers are listed only.
+const SAVED_PARTS = ["commands", "agents", "hooks", "mcpServers"];
 
 function scanDraft(home: string, draft: ImportDraft, step?: () => void) {
   const files = path.join(directory(home, draft.id), draft.filesFolder ?? "files");
@@ -204,7 +218,7 @@ export function describeTree(home: string, id: string, source: string, publicSou
   if ([author, ...skills.map((skill) => skill.author)].some((label) => label.length > 120 || /[\u0000-\u001f\u007f]/.test(label))) throw new PackdeckError("source has invalid author labels");
   const license = fs.readdirSync(files).find((name) => /^licen[cs]e(?:\..*)?$/i.test(name) && fs.statSync(path.join(files, name)).isFile()) ?? null;
   const licenseExcerpt = license ? fs.readFileSync(path.join(files, license)).subarray(0, 1024).toString("utf8") : null;
-  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + DRAFT_LIFETIME_MS, license, licenseExcerpt, ignored: [...ignored], manifests, links: [], hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null, prompts: promptVersions(["security-review", "compatibility-review"]), checks: null };
+  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + DRAFT_LIFETIME_MS, license, licenseExcerpt, ignored: [...ignored], pluginParts: { kept: [...ignored].filter((kind) => SAVED_PARTS.includes(kind)), listedOnly: [...ignored].filter((kind) => !SAVED_PARTS.includes(kind)) }, manifests, links: [], hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null, prompts: promptVersions(["security-review", "compatibility-review"]), checks: null };
 }
 
 export interface StageOptions {
