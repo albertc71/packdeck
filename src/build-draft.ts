@@ -8,7 +8,7 @@ import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, files
 import { describeTree, directory, listTree, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
 import { packDir } from "./paths.ts";
 import { getPrompt, promptVersions } from "./prompts.ts";
-import { FILES_REPLY_LIMITS, parseFilesReply, parseReplyText, type FilesReply } from "./replies.ts";
+import { checkReplyPaths, FILES_REPLY_LIMITS, parseFilesReply, parseReplyText, type FilesReply } from "./replies.ts";
 import { removeTree } from "./remove-tree.ts";
 import { describePack, loadPacks, PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -126,25 +126,32 @@ export function fixRequest(home: string, id: string): DraftRequest {
 }
 
 // The preview's files a request may share: the skill files, never a part the checks read as a plugin part.
-function skillFilesOfBuild(home: string, preview: BuildPreview): { files: string; all: string[]; shareable: string[] } {
+function skillFilesOfBuild(home: string, preview: BuildPreview): { files: string; all: string[]; shareable: string[]; parts: Set<string> } {
   const files = filesOf(home, preview);
   const parts = partFilesOf(home, preview);
   const skills = preview.choices.map((choice) => choice.code);
   const all = listTree(files);
-  return { files, all, shareable: all.filter((relative) => skillFileOf(preview.choices, relative, skills, parts)) };
+  return { files, all, shareable: all.filter((relative) => skillFileOf(preview.choices, relative, skills, parts)), parts };
 }
 
-// A reply that keeps the preview's name and writes none of the files a fix request left out is a fix reply: those
-// files, the plugin's other parts, carry over unchanged from the checked preview. Any other reply replaces it all.
-function carriedFiles(home: string, draft: BuildDraft, reply: FilesReply): { from: string; paths: string[] } | null {
-  if (!draft.preview || draft.preview.name !== reply.name) return null;
-  let preview: BuildPreview;
-  try { preview = currentPreview(home, draft); } catch { return null; }
-  const { files, all, shareable } = skillFilesOfBuild(home, preview);
+// A fix reply, marked "fix": true as the fix prompt asks, answers a fix request: it keeps the checked preview's name
+// and writes only skill files of that preview, new ones inside a skill's folder included. Every other file of the
+// preview, such as a plugin's manifest, hooks, commands and subagents, is kept byte for byte. A reply without the
+// mark replaces the whole preview, so it must be a whole skill or plugin.
+function keptParts(home: string, draft: BuildDraft, reply: FilesReply): { path: string; text: string }[] {
+  if (!draft.preview) throw new PackdeckError("invalid reply: a fix reply needs a checked preview; validate a whole reply first");
+  if (draft.preview.name !== reply.name) throw new PackdeckError(`invalid reply: a fix reply keeps the name ${draft.preview.name}`);
+  const preview = currentPreview(home, draft);
+  const { files, all, shareable, parts } = skillFilesOfBuild(home, preview);
   const left = all.filter((relative) => !shareable.includes(relative));
-  const written = new Set(reply.files.map((file) => file.path.toLowerCase()));
-  if (left.length === 0 || left.some((relative) => written.has(relative.toLowerCase()))) return null;
-  return { from: files, paths: left };
+  const leftFolded = new Set(left.map((relative) => relative.toLowerCase()));
+  const skills = preview.choices.map((choice) => choice.code);
+  for (const file of reply.files) {
+    if (leftFolded.has(file.path.toLowerCase()) || !skillFileOf(preview.choices, file.path, skills, parts)) {
+      throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and ${pathLabel(file.path)} is not one`);
+    }
+  }
+  return left.map((relative) => ({ path: relative, text: fs.readFileSync(path.join(files, ...relative.split("/")), "utf8") }));
 }
 
 function replyHint(id: string): string {
@@ -227,9 +234,10 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
   const dir = directory(home, id);
   const earlier = draft.preview ? draft.preview.filesFolder ?? "files" : null;
   removeLeftovers(dir, earlier);
-  const carried = carriedFiles(home, draft, reply);
-  const kept = (carried?.paths ?? []).map((relative) => ({ path: relative, text: fs.readFileSync(path.join(carried!.from, ...relative.split("/")), "utf8") }));
+  const kept = reply.fix ? keptParts(home, draft, reply) : [];
   const merged = [...reply.files, ...kept];
+  // The kept parts and the reply's files must keep the path rules together, on every file system.
+  checkReplyPaths(merged);
   if (merged.length > FILES_REPLY_LIMITS.files) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.files} files`);
   if (merged.reduce((total, file) => total + Buffer.byteLength(file.text, "utf8"), 0) > FILES_REPLY_LIMITS.totalBytes) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.totalBytes} bytes`);
   const folder = `rev-${randomUUID()}`;
@@ -250,6 +258,12 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
     preview.selection = preview.choices.map((choice) => choice.code);
     preview.prompts = draft.prompts;
     preview.checks = runChecks(home, preview);
+    // A skill file the reply adds must not become a plugin part, such as a hooks file the kept manifest names.
+    if (reply.fix) {
+      const keptPaths = new Set(kept.map((file) => file.path));
+      const added = [...partFilesOf(home, preview)].find((relative) => !keptPaths.has(relative));
+      if (added !== undefined) throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and ${pathLabel(added)} is a part of the plugin`);
+    }
     save(home, { ...draft, preview: { ...preview, name: reply.name, description: reply.description }, rounds: draft.rounds + 1 });
     saved = true;
   } finally {

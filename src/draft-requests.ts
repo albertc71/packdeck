@@ -77,9 +77,11 @@ const PLACEHOLDER_FORMS = [/^<[^<>]*>$/, /^\$\{[^{}]*\}$/, /^\$?\{\{[^{}]*\}\}$/
 const PLACEHOLDER_WORDS = new Set(["your", "my", "the", "a", "an", "example", "sample", "dummy", "placeholder", "changeme", "change", "me", "redacted", "here", "goes", "replace", "with", "fake", "test", "api", "key", "token", "secret", "password", "pass", "value", "access", "auth", "client", "private", "bearer"]);
 const PLACEHOLDER_MARKS = new Set(["your", "my", "example", "sample", "dummy", "placeholder", "changeme", "change", "redacted", "replace", "fake"]);
 const TYPE_WORDS = /^(?:required|optional|string|str|boolean|bool|number|int|integer|undefined|null|nil|none|true|false|empty|unset)$/i;
-const FIELD_WORD = new RegExp(`(?:${FIELD_NAMES}|key)`, "i");
+// A whole field name, with any prefix, as the last part of a member read such as user.token or cfg.api_key.
+const FIELD_IDENTIFIER = new RegExp(`^(?:[A-Za-z0-9]+[_-])*(?:${FIELD_NAMES})$`, "i");
 // Unquoted code that reads the value from elsewhere: process.env.KEY, os.environ["KEY"], config.apiKey, getToken(),
-// or a variable named for the field, as in password = password or token: user.token.
+// a member read whose last part is a field name, as in token: user.token, or the field's own name, as in
+// password = password.
 const CODE_ROOT = /^(?:process\.env|import\.meta\.env|os\.environ|env|config|settings|options|opts|args|vars|secrets|inputs|credentials|context|ctx|this|self)(?:\.[A-Za-z_$][\w$]*|\[[^\]]*\])+$/;
 const CALL = /^[A-Za-z_$][\w$.]*\([^()]*\)$/;
 const NAMED_REFERENCE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
@@ -90,9 +92,9 @@ function placeholder(value: string): boolean {
   return words.length > 0 && words.every((word) => PLACEHOLDER_WORDS.has(word)) && words.some((word) => PLACEHOLDER_MARKS.has(word));
 }
 
-// rest is what follows an unquoted value on its line: a plain word followed by more words is prose, such as
-// "the password: never log it", not a value.
-function realValue(raw: string, quoted: boolean, rest: string): boolean {
+// Any other value counts as written out, prose after a field name included: a value cannot be told apart from
+// words, as in password: correct horse battery staple, so text holding one is never sent.
+function realValue(raw: string, quoted: boolean, field: string): boolean {
   const value = raw.replace(/^(?:Bearer|Basic|Token)[ \t]+/i, "").trim();
   if (value === "" || placeholder(value)) return false;
   if (quoted) return true;
@@ -100,16 +102,16 @@ function realValue(raw: string, quoted: boolean, rest: string): boolean {
   const word = value.replace(/[.,!?]+$/, "");
   if (word === "" || placeholder(word)) return false;
   if (CODE_ROOT.test(word) || CALL.test(word)) return false;
-  if (NAMED_REFERENCE.test(word) && FIELD_WORD.test(word.split(".").pop()!)) return false;
-  if (/^[A-Za-z]+$/.test(word) && /^[ \t]+[A-Za-z]/.test(rest)) return false;
+  if (NAMED_REFERENCE.test(word) && word.includes(".") && FIELD_IDENTIFIER.test(word.split(".").pop()!)) return false;
+  if (word.toLowerCase() === field.toLowerCase()) return false;
   return true;
 }
 
 function credentialField(text: string): boolean {
   for (const match of text.matchAll(CREDENTIAL_FIELD)) {
     const quoted = match[1] ?? match[2] ?? match[3];
-    const end = match.index + match[0].length;
-    if (realValue(quoted ?? match[4], quoted !== undefined, text.slice(end, text.indexOf("\n", end) === -1 ? undefined : text.indexOf("\n", end)))) return true;
+    const field = /^[A-Za-z0-9_-]+/.exec(match[0])![0];
+    if (realValue(quoted ?? match[4], quoted !== undefined, field)) return true;
   }
   return false;
 }
@@ -215,7 +217,8 @@ export interface DraftRequest {
 // absolute Unix path of two or more parts outside the shared system folders, so /usr/bin/env stays. A folder inside
 // a path may hold spaces, as in C:\Program Files\Acme Corp\notes, since a separator follows it. The last part ends
 // at a space, quote or bracket, unless up to three more spaced words end in a file extension, as in
-// C:\Notes\secret plan.md; a sentence's closing dot stays. A quoted Windows path is replaced up to its closing quote.
+// C:\Notes\secret plan.md; a sentence's closing dot stays. A quoted path, Windows, network or Unix, is replaced up to
+// its closing quote, spaces and all.
 const SEP = String.raw`(?:\\+|/)`;
 const WORD_END = String.raw`[^\s"'<>|*?\\/:]*[^\s"'<>|*?\\/:.,;]`;
 const WORD = String.raw`[^\s"'<>|*?\\/:]+`;
@@ -224,7 +227,7 @@ const INNER = String.raw`[^"'<>|*?\\/:\r\n\t]*[^\s"'<>|*?\\/:]`;
 const FIRST = String.raw`[^\s"'<>|*?\\/:]+`;
 const SYSTEM = "(?:usr|bin|sbin|etc|dev|proc|sys|lib|lib64)(?![^/\\s])";
 const LOCAL_PATHS = [
-  new RegExp(String.raw`(?<q>\\*["'\x60])[A-Za-z]:${SEP}(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
+  new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})${FIRST}/|/root(?![\w-]))(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
   new RegExp(String.raw`(?<![\w~])[A-Za-z]:${SEP}(?:${INNER}${SEP})*(?:${LAST})?`, "g"),
   new RegExp(String.raw`(?<![\w:/\\~])(?:\\{2,}|//)(?:(?=\S)${INNER}(?=[\\/])|${FIRST})(?:${SEP}${INNER}(?=[\\/]))*(?:${SEP}${LAST})?`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\-])/(?!${SYSTEM})${FIRST}(?:/${INNER}(?=/))*/${LAST}`, "g"),
@@ -234,7 +237,7 @@ const LOCAL_PATHS = [
 // A local path written without quotes whose last name has no file extension and is followed by more words, as in
 // C:\Notes\Secret Plans then more: the words may be the rest of the name or the sentence, so no cleaning can tell
 // which part is private. Such text is never sent: a build or fix request is refused and a review leaves the file
-// or finding out. A quoted Windows path is cleaned whole, so it is not ambiguous.
+// or finding out. A quoted path is cleaned whole, so it is not ambiguous.
 const AFTER_PATH = /^[ \t]+[^\s"'<>|*?\\/:,;.!?)\]}]/;
 const ENDS_IN_EXTENSION = /\.[A-Za-z0-9]{1,8}$/;
 
@@ -253,21 +256,22 @@ export const AMBIGUOUS_PATH = "names a local path without quotes whose end canno
 // The folders a request must never name: this computer's home folder, the Packdeck library, the temporary folder
 // and any other folder the caller names, such as an imported folder, then any other local path. A file's own text
 // can mention them, so they are replaced in the finished text, which is then exactly what the person sees and copies.
+// A quoted path goes first, whole; a known folder goes with every name under it, which is as private as the folder.
 export function withoutLocalPaths(text: string, home: string, others: string[] = []): string {
   const real = (folder: string) => { try { return fs.realpathSync.native(folder); } catch { return folder; } };
   const folders = [...new Set([path.resolve(home), os.homedir(), os.tmpdir(), ...others.map((folder) => path.resolve(folder))].flatMap((folder) => [folder, real(folder)]))]
     .filter((folder) => folder.length > 3)
     .sort((left, right) => right.length - left.length);
-  let result = text;
+  let result = text.replace(LOCAL_PATHS[0], (...args) => `${(args.at(-1) as { q: string }).q}<local path>`);
   for (const folder of folders) {
     const parts = folder.split(/[\\/]+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
     // Any run of backslashes or one slash between the folder's parts: a file may already escape a Windows path,
     // and writing it as JSON doubles every backslash again. Only the whole folder name is replaced, so
     // C:\Users\Ann leaves C:\Users\Anna and C:\Users\Ann.old alone, while a sentence may end after it.
-    const pattern = `${parts.join("(?:\\\\+|/)")}(?![\\w-]|\\.[\\w-])`;
+    const pattern = `${parts.join("(?:\\\\+|/)")}(?![\\w-]|\\.[\\w-])(?:${SEP}(?:${INNER}${SEP})*(?:${LAST})?)?`;
     result = result.replace(new RegExp(pattern, process.platform === "win32" ? "gi" : "g"), "~");
   }
-  for (const pattern of LOCAL_PATHS) result = result.replace(pattern, (...args) => `${(args.at(-1) as { q?: string }).q ?? ""}<local path>`);
+  for (const pattern of LOCAL_PATHS.slice(1)) result = result.replace(pattern, "<local path>");
   return result;
 }
 

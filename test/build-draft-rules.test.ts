@@ -74,8 +74,10 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
     const name = pick(NAMES);
     const top = next() < 0.85 ? name : "notes";
     const files = [{ path: `${top}/SKILL.md`, text: SKILL }];
-    // Most plugin replies carry their manifest; one without is not a plugin.
-    if (draft.kind === "plugin" && next() < 0.85) files.push({ path: ".claude-plugin/plugin.json", text: JSON.stringify({ name, description: "Keeps notes.", version: "0.1.0" }) });
+    // A quarter of the replies are fix replies, which hold skill files only and keep the preview's other files.
+    const fix = next() < 0.25;
+    // Most whole plugin replies carry their manifest; one without is not a plugin.
+    if (draft.kind === "plugin" && !fix && next() < 0.85) files.push({ path: ".claude-plugin/plugin.json", text: JSON.stringify({ name, description: "Keeps notes.", version: "0.1.0" }) });
     const count = int(4) === 0 ? 38 + int(5) : int(5);
     // In a third of the cases every path is safe, so replies also reach the checks made after writing: one skill in
     // a skill reply, a plugin's manifest, and the names written back.
@@ -93,25 +95,22 @@ test("every file of an accepted build reply lands inside the draft's scratch wit
       const folder = pick(["reference", "Docs", "scripts"]);
       files.push({ path: `${top}/${folder}/one.md`, text: "o" }, { path: `${top}/${pick([folder.toUpperCase(), folder.toLowerCase(), folder])}/two.md`, text: "t" });
     }
-    const reply = JSON.stringify({ name, description: "Keeps notes.", files });
+    const reply = JSON.stringify(fix ? { fix: true, name, description: "Keeps notes.", files } : { name, description: "Keeps notes.", files });
     const before = { draft: fs.readFileSync(path.join(folder, "draft.json"), "utf8"), folder: tree(folder), outside: outside() };
-    // A plugin's parts never go out in a fix request, so a reply with the same name that writes none of them is a fix
-    // reply and keeps them: here the manifest's folder and the top hooks folder of the earlier preview.
-    const earlier = JSON.parse(before.draft).preview;
-    const parts = earlier && earlier.name === name && draft.kind === "plugin"
-      ? [...tree(scratch()!)].filter(([relative, text]) => text !== "<folder>" && /^(?:\.claude-plugin|hooks)\//.test(relative))
-      : [];
-    const kept = parts.some(([relative]) => files.some((file) => file.path.toLowerCase() === relative.toLowerCase())) ? [] : parts;
+    const earlier = scratch() ? tree(scratch()!) : new Map<string, string>();
     let ok = true;
     try { engine.validateDraft(draft.id, reply); } catch { ok = false; }
     const label = `case ${index} ${draft.kind} ${name}: ${JSON.stringify(files.map((file) => file.path))}`;
     if (ok) {
       accepted += 1;
-      if (kept.length > 0) carried += 1;
       const current = scratch()!;
       // The draft keeps its record and the accepted reply's folder, nothing else.
       assert.deepEqual(fs.readdirSync(folder).sort(), ["draft.json", path.basename(current)].sort(), label);
       const written = tree(current);
+      // A fix reply keeps some of the earlier preview's files: each exactly as it was, and none the reply wrote.
+      const kept = fix ? [...written].filter(([relative, text]) => text !== "<folder>" && !files.some((file) => file.path === relative)) : [];
+      for (const [relative, text] of kept) assert.equal(earlier.get(relative), text, `${label}: kept ${relative}`);
+      if (kept.length > 0) carried += 1;
       const expected = new Map<string, string>();
       for (const file of [...files, ...kept.map(([relative, text]) => ({ path: relative, text }))]) {
         const parts = file.path.split("/");
@@ -389,7 +388,9 @@ test("the order-of-events spec of validate keeps a whole preview across any orde
 // validate cut at any of its own writes, then a whole validate. Each step is checked as in the test above.
 test("a validate cut while recovering from an earlier cut validate still keeps a whole preview, and a whole one cleans up", (t) => {
   const { env, engine } = workspace(t);
-  const reply = (round: number) => JSON.stringify({ name: "notes", description: `Round ${round}.`, files: [{ path: "notes/SKILL.md", text: SKILL }, { path: "notes/reference/round.md", text: `Round ${round}.\n` }] });
+  const files = (round: number) => [{ path: "notes/SKILL.md", text: SKILL }, { path: "notes/reference/round.md", text: `Round ${round}.\n` }, { path: "notes/reference/guide.md", text: `Guide for round ${round}.\n` }];
+  const reply = (round: number) => JSON.stringify({ name: "notes", description: `Round ${round}.`, files: files(round) });
+  const whole = (round: number) => new Map([["notes", "<folder>"], ["notes/reference", "<folder>"], ...files(round).map((file) => [file.path, file.text] as [string, string])]);
   const ended = spawnSync(process.execPath, ["-e", ""]).pid!;
   const drafts = path.resolve(env.PACKDECK_HOME, "drafts");
   const owner = path.join(env.PACKDECK_HOME, ".write-lock", "owner.json");
@@ -399,11 +400,15 @@ test("a validate cut while recovering from an earlier cut validate still keeps a
     if (mode === "stops" && fs.existsSync(owner)) fs.writeFileSync(owner, JSON.stringify({ pid: ended }));
     return stop.calls();
   };
-  const holds = (folder: string, allowed: (string | null)[], label: string) => {
+  const holds = (id: string, folder: string, allowed: (string | null)[], label: string) => {
     const record = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8"));
     const round = record.preview ? record.preview.description : null;
     assert.ok(allowed.includes(round), `${label}: preview ${round}`);
-    if (round !== null) assert.equal(tree(path.join(folder, record.preview.filesFolder)).get("notes/reference/round.md"), `${round}\n`, label);
+    if (round !== null) {
+      // Every file of the preview, as that round's reply wrote it, and the checks still read it as unchanged.
+      assert.deepEqual(tree(path.join(folder, record.preview.filesFolder)), whole(Number(/\d+/.exec(round)![0])), label);
+      assert.equal((engine.check(id) as { blocked: boolean }).blocked, false, label);
+    }
     return round;
   };
   let tried = 0;
@@ -418,9 +423,9 @@ test("a validate cut while recovering from an earlier cut validate still keeps a
             if (earlier) engine.validateDraft(id, reply(1));
             const label = `${earlier ? "with" : "without"} an earlier preview, ${firstMode} at write ${first}, then ${secondMode} at write ${second}`;
             if (cut(id, 2, first, firstMode, label) < first) reached = false;
-            const after = holds(folder, earlier ? ["Round 1.", "Round 2."] : [null, "Round 2."], label);
+            const after = holds(id, folder, earlier ? ["Round 1.", "Round 2."] : [null, "Round 2."], label);
             const made = cut(id, 3, second, secondMode, label);
-            holds(folder, [after, "Round 3."], label);
+            holds(id, folder, [after, "Round 3."], label);
             engine.validateDraft(id, reply(4));
             const kept = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8")).preview.filesFolder;
             assert.deepEqual(fs.readdirSync(folder).sort(), ["draft.json", kept].sort(), label);
