@@ -73,10 +73,10 @@ function isPanelFile(url: string): boolean {
 
 function createWindow(): void {
   window = new BrowserWindow({
-    width: 1100,
-    height: 720,
+    width: 1180,
+    height: 760,
     minWidth: 760,
-    minHeight: 520,
+    minHeight: 560,
     // The panel's own window colour, so the window shows no other colour before the page paints.
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#111113" : "#ffffff",
     title: "Packdeck",
