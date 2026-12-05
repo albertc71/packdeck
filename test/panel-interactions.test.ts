@@ -12,9 +12,11 @@ import { EFFECTS } from '../src/apply.ts';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const fixtures = path.join(root, 'test', 'fixtures');
-// The tests drive the panel the app ships: the bundle desktop/build.mjs writes, built once for this file.
-const panel = path.join(root, 'desktop', 'dist', 'panel');
-execFileSync(process.execPath, [path.join(root, 'desktop', 'build.mjs')], { stdio: ['ignore', 'ignore', 'inherit'] });
+// The tests drive the panel the app ships, built once for this file by the build step that writes dist/panel, into a
+// scratch folder so a desktop build or end-to-end run going on at the same time keeps its own dist.
+const panel = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-build-'));
+process.on('exit', () => fs.rmSync(panel, { recursive: true, force: true }));
+execFileSync(process.execPath, [path.join(root, 'desktop', 'build.mjs'), '--panel', panel], { stdio: ['ignore', 'ignore', 'inherit'] });
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 async function setup(t: import('node:test').TestContext, answer: (name: string, result: any, input: any) => any = (_name, result) => result) {
@@ -283,4 +285,85 @@ test('library reads each description once across redraws during a read', async t
   release(); for (let i = 0; i < 20; i++) await tick();
   assert.ok(reads.length > 1, 'More than one description was read');
   assert.equal(new Set(reads).size, reads.length, `Duplicate reads: ${reads.join(', ')}`);
+});
+
+// SCR-290's panel kept the pack it showed in place of one a search hid, so clearing the search stays on it and does
+// not bring back that pack's Remove confirmation.
+test('clearing a search keeps the pack shown while the chosen one was hidden', async t => {
+  const { doc, button, nav, row, type } = await setup(t);
+  nav('library'); row('matt').click(); button('Remove pack').click();
+  assert.ok(button('Confirm remove'));
+  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
+  type(search, 'blast');
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'pstack');
+  type(search, '');
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'pstack');
+  assert.ok(![...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Confirm remove'), 'no Remove confirmation');
+});
+
+// SCR-290's page had a sidebar, a top bar and the screen as separate landmarks for screen readers.
+test('the sidebar, top bar and screen are separate landmarks', async t => {
+  const { doc } = await setup(t);
+  assert.ok(doc.querySelector('[role=complementary] nav[aria-label="Packdeck sections"]'), 'the sections sit in a complementary region');
+  const top = doc.querySelector('header#top');
+  assert.ok(top && !top.closest('main, aside, nav, section, article, [role=complementary], [role=main]'), 'the top bar is the page banner');
+  assert.equal(doc.querySelectorAll('main').length, 1);
+  assert.ok(doc.querySelector('main#content'), 'the screen is the main content');
+});
+
+// The panel's sidebar follows the window's width, so Ctrl+B is left to the page.
+test('Ctrl+B is not taken by the sidebar', async t => {
+  const { doc } = await setup(t);
+  const press = new doc.defaultView!.KeyboardEvent('keydown', { key: 'b', ctrlKey: true, bubbles: true, cancelable: true });
+  doc.body.dispatchEvent(press);
+  assert.equal(press.defaultPrevented, false);
+});
+
+// SCR-290's rule for the Library's background description reads, checked on every order of up to three of these
+// events after the Library opens on a pack with a read in flight: a read answers (R), Refresh starts and its snapshot
+// waits (F), that snapshot arrives (E), a search changes the rows (S), another pack on screen is picked (P). The rule: a read
+// starts only while no foreground request runs and only for a skill on screen, and once Refresh has started no
+// description read before it is ever shown.
+test('description reads follow the Library and never show a reply from before Refresh, in every order of three events', async t => {
+  const steps = ['R', 'F', 'E', 'S', 'P'];
+  const orders = steps.flatMap(a => steps.flatMap(b => steps.map(c => a + b + c)));
+  assert.equal(orders.length, 125);
+  for (const order of orders) {
+    await t.test(order, async t => {
+      let epoch = 0;
+      const epochOf: number[] = [], waiting: Array<() => void> = [], broken: string[] = [];
+      let doc!: Document;
+      const onScreen = () => {
+        const pack = doc.querySelector('.detail h2')?.textContent;
+        return new Set([...doc.querySelectorAll('.detail .link')].map(node => `${pack}/${node.textContent}`));
+      };
+      const panel = await setup(t, (name, result, input) => {
+        if (name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
+        if (doc.querySelector('#app')?.getAttribute('aria-busy') !== 'false') broken.push(`read of ${input.skill} started during a request`);
+        if (!onScreen().has(`${input.pack}/${input.skill}`)) broken.push(`read of ${input.pack}/${input.skill} started off screen`);
+        const n = epochOf.push(epoch) - 1;
+        return new Promise(resolve => waiting.push(() => resolve({ ...result, text: `---\ndescription: read-${n}\n---\n` })));
+      });
+      doc = panel.doc;
+      const { button, nav, row, tick, holdSnapshot, type } = panel;
+      const settle = async () => { for (let i = 0; i < 5; i++) await tick(); };
+      nav('library'); row('matt').click(); await settle();
+      assert.equal(waiting.length, 1, 'a description read is in flight');
+      let release: (() => void) | undefined;
+      for (const step of order) {
+        if (step === 'R') waiting.shift()?.();
+        if (step === 'F' && !button('Refresh').disabled) { release = holdSnapshot(); button('Refresh').click(); epoch++; }
+        if (step === 'E') { release?.(); release = undefined; }
+        if (step === 'S') { const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; type(search, search.value ? '' : 'blast'); }
+        if (step === 'P') [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main:not([aria-current])')][0]?.click();
+        await settle();
+        for (const node of doc.querySelectorAll('.detail td .sub')) {
+          const n = Number(node.textContent!.match(/^read-(\d+)$/)?.[1] ?? NaN);
+          if (epochOf[n] !== epoch) broken.push(`after ${step}: ${node.textContent} from before Refresh is shown`);
+        }
+      }
+      release?.(); while (waiting.length) waiting.shift()!(); await settle();
+      assert.deepEqual(broken, []);
+    });
+  }
 });

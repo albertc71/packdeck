@@ -333,6 +333,37 @@ test("desktop window drives every panel action through the shared engine", { tim
   assert.ok(!(await rows(page)).includes("matt"));
 });
 
+// The reader shows a Markdown file rendered or as its raw text, and Copy puts that exact text on the clipboard. The
+// clipboard is the system's, so its check runs only on an X display of the test's own, named in
+// PACKDECK_TEST_DISPLAY (such as a scratch Xvfb), never on the person's desktop.
+const testDisplay = process.env.PACKDECK_TEST_DISPLAY;
+test("the reader shows a file rendered and raw, and Copy copies its exact text", { timeout: 90_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const env = { ...scratch(root), ...(testDisplay ? { DISPLAY: testDisplay, WAYLAND_DISPLAY: "" } : {}) };
+  const { page } = await launch(t, root, env);
+  const file = fs.readFileSync(path.join(root, "matt", "skills", "tdd", "SKILL.md"), "utf8");
+  await addPack(page, path.join(root, "matt"));
+  await tab(page, "Library");
+  await select(page, "matt");
+  await page.locator(".detail").getByRole("button", { name: "tdd", exact: true }).click();
+  await idle(page);
+  const document = page.locator(".doc-scroll .document");
+  await assert.doesNotReject(document.getByRole("heading", { name: "Test-Driven Development" }).waitFor());
+  assert.equal(await document.locator("pre").count(), 0, "rendered Markdown shows no raw text");
+  await page.getByRole("radio", { name: "Raw" }).or(page.getByRole("button", { name: "Raw" })).click();
+  assert.equal(await document.locator("pre.raw").textContent(), file);
+  await page.getByRole("radio", { name: "Rendered" }).or(page.getByRole("button", { name: "Rendered" })).click();
+  await assert.doesNotReject(document.getByRole("heading", { name: "Test-Driven Development" }).waitFor());
+  if (!testDisplay) { t.diagnostic("Copy's clipboard check skipped: it needs an X display of its own in PACKDECK_TEST_DISPLAY"); return; }
+  await page.bringToFront();
+  await click(page, "Copy");
+  assert.match(await page.locator("#messages").innerText(), /Copied/);
+  // A paste into a field of the test's own reads the clipboard back the way a person would.
+  await page.evaluate(() => { const box = document.createElement("textarea"); box.id = "paste-check"; document.body.append(box); box.focus(); });
+  await page.keyboard.press("Control+V");
+  assert.equal(await page.locator("#paste-check").inputValue(), file);
+});
+
 test("the window loads only the panel's own files and refuses navigation", { timeout: 60_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
   let hits = 0;
@@ -343,6 +374,14 @@ test("the window loads only the panel's own files and refuses navigation", { tim
   const { page } = await launch(t, root, scratch(root));
 
   await assert.rejects(page.evaluate((url) => fetch(url), elsewhere));
+  // The panel's own content security policy refuses that fetch before it leaves the page. With the policy bypassed
+  // the request is made, so only the window's page filter can refuse it, which Chromium reports as blocked by client.
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Page.setBypassCSP", { enabled: true });
+  await page.reload();
+  const refused = page.waitForEvent("requestfailed", { predicate: (request) => request.url() === elsewhere, timeout: 5000 });
+  await assert.rejects(page.evaluate((url) => fetch(url), elsewhere));
+  assert.match((await refused).failure()?.errorText ?? "", /ERR_BLOCKED_BY_CLIENT/);
   await page.evaluate((url) => { location.href = url; }, elsewhere);
   await assert.rejects(page.waitForURL(elsewhere, { timeout: 3000 }));
   assert.match(page.url(), /panel\.html$/);

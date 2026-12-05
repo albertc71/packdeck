@@ -33,7 +33,13 @@ async function buildUi(entry, outdir) {
   fs.copyFileSync(path.join(geist, "LICENSE"), path.join(fonts, "OFL.txt"));
 }
 
-if (process.argv.includes("--gallery")) {
+const panelOnly = process.argv.indexOf("--panel");
+if (panelOnly !== -1) {
+  // node build.mjs --panel <folder> builds only the panel page into <folder>, leaving dist alone, for the panel tests.
+  const out = path.resolve(process.argv[panelOnly + 1]);
+  await buildUi(path.join(root, "src/panel/panel.tsx"), out);
+  fs.copyFileSync(path.join(root, "src/panel/panel.html"), path.join(out, "panel.html"));
+} else if (process.argv.includes("--gallery")) {
   // The gallery builds into dist-gallery, outside dist, so the installer never packs it.
   const out = path.join(root, "dist-gallery");
   fs.rmSync(out, { recursive: true, force: true });

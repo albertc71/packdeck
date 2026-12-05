@@ -2,7 +2,7 @@
 import * as React from "react"
 import { createRoot } from "react-dom/client"
 
-import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
+import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 
 import { Library } from "./library"
@@ -31,16 +31,18 @@ function Panel() {
   const { state } = usePanel()
   const narrow = useNarrow()
   return (
-    <SidebarProvider id="app" open={!narrow} aria-busy={state.busy} className="h-svh min-h-0 overflow-hidden">
+    <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={state.busy} className="h-svh min-h-0 overflow-hidden">
       <PanelSidebar />
-      <SidebarInset className="h-svh min-w-0">
+      {/* Not SidebarInset, which is a main element: the top bar is the page's banner and only the screen is its main
+          content, as in the hand-built panel. */}
+      <div className="relative flex h-svh w-full min-w-0 flex-1 flex-col bg-background">
         <TopBar />
         <AddForm />
         <Notices />
-        <div id="content" className="flex min-h-0 flex-1 border-t">
+        <main id="content" className="flex min-h-0 flex-1 border-t">
           {state.reader ? <Reader /> : state.view === "profiles" ? <Profiles /> : state.view === "library" ? <Library /> : <Settings />}
-        </div>
-      </SidebarInset>
+        </main>
+      </div>
     </SidebarProvider>
   )
 }

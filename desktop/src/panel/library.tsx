@@ -11,14 +11,13 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 
 import { count, grokOnly, inProfile, request, type Pack, type Skill } from "./model"
-import { usePanel, type Filter } from "./panel-state"
+import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
 import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows } from "./parts"
 
 const FILTERS: Array<[Filter, string]> = [["all", "All"], ["github", "GitHub"], ["installed", "Installed"], ["overrides", "Overrides"]]
 
 export function Library() {
   const { state, set, packs, enabled } = usePanel()
-  if (!packs.length) return <EmptyView kind="library" />
   const query = state.search.toLowerCase().trim()
   const shown: Array<{ pack: Pack; skills: Skill[] }> = []
   for (const p of packs) {
@@ -29,6 +28,8 @@ export function Library() {
     shown.push({ pack: p, skills: query || state.filter === "overrides" ? matches : p.skills })
   }
   const selected = shown.find((x) => x.pack.id === state.pack) ?? shown[0]
+  useKeepShown("pack", selected?.pack.id)
+  if (!packs.length) return <EmptyView kind="library" />
   const head = (
     <>
       <InputGroup className="h-8">
@@ -81,7 +82,7 @@ export function Library() {
 }
 
 function PackDetail({ pack: p, skills }: { pack: Pack; skills: Skill[] }) {
-  const { state, set, run, profiles, target, memberSkills, enabled, want, generation, descriptions, descriptionKey, actions } = usePanel()
+  const { state, set, run, profiles, target, memberSkills, enabled, want, generation, actions } = usePanel()
   const busy = state.busy
   // Only the rows on screen are read; another pack, search or view replaces the list, and Refresh, Scan or Add
   // reads them afresh.
@@ -134,13 +135,12 @@ function PackDetail({ pack: p, skills }: { pack: Pack; skills: Skill[] }) {
               {skills.map((s) => {
                 const inside = inProfile(target, p.id, s.name)
                 const taken = !inside && target && memberSkills(target).some((x) => x.name === s.name)
-                const description = descriptions.get(descriptionKey(p.id, s.name))
                 return (
                   <TableRow key={s.name} className="hover:bg-transparent">
                     <TableCell className="px-3 whitespace-normal">
                       <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} disabled={busy} onClick={() => actions.openReader(p.id, s.name)}>{s.name}</Button>
                       {enabled(p.id, s.name) ? null : <Badge variant="secondary" className="ml-1.5">off</Badge>}
-                      {description ? <div className="sub text-xs text-muted-foreground [overflow-wrap:anywhere]">{description}</div> : null}
+                      <SkillDescription pack={p.id} skill={s.name} />
                     </TableCell>
                     <TableCell className="w-px px-3 text-right">
                       {grokOnly(p) || !target ? null : inside ? (
@@ -177,4 +177,9 @@ function PackDetail({ pack: p, skills }: { pack: Pack; skills: Skill[] }) {
       )}
     </>
   )
+}
+
+function SkillDescription({ pack, skill }: { pack: string; skill: string }) {
+  const description = useDescription(pack, skill)
+  return description ? <div className="sub text-xs text-muted-foreground [overflow-wrap:anywhere]">{description}</div> : null
 }

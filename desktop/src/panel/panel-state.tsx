@@ -47,14 +47,21 @@ function usePanelState() {
   // form can be followed at once by one inside it, and a new list replaces the description queue before a read that
   // is already answering picks its next skill. set is never called while React renders or runs effects.
   const set = React.useCallback((patch: Patch) => flushSync(() => setState((s) => ({ ...s, ...(typeof patch === "function" ? patch(s) : patch) }))), [])
+  // keep stores what a screen already shows without drawing again, so a layout effect may call it.
+  const keep = React.useCallback((patch: Partial<State>) => setState((s) => ({ ...s, ...patch })), [])
   const busy = React.useRef(false)
 
   // Library rows show each skill's front-matter description, which the snapshot does not carry. The engine answers
   // requests one at a time, so the panel reads one SKILL.md at a time, only for rows on screen, and never while a
   // foreground request runs; leaving a pack replaces the waiting list, so its reads stop. Refresh, Scan and Add
   // forget every description, because each can change a pack's files. A failed read shows nothing.
+  // Each answer redraws only the description cells that show it, not the panel (useDescription).
   const descriptions = React.useRef(new Map<string, string>())
-  const [, setRead] = React.useState(0)
+  const listeners = React.useRef(new Set<() => void>())
+  const subscribeDescriptions = React.useCallback((listener: () => void) => {
+    listeners.current.add(listener)
+    return () => { listeners.current.delete(listener) }
+  }, [])
   const reader = React.useRef({ wanted: [] as Array<{ pack: string; skill: string }>, reading: false, generation: 0 })
   const key = (pack: string, skill: string) => `${pack}\n${skill}`
   const readDescription = React.useCallback(async () => {
@@ -67,7 +74,7 @@ function usePanelState() {
     let description = ""
     try { description = frontMatter((await request("packdeck.read", { pack, skill, file: "SKILL.md" }))?.text ?? "").description } catch {}
     // A read from before Refresh is stale, so its skill stays unread and is read afresh.
-    if (at === r.generation) { descriptions.current.set(key(pack, skill), description); flushSync(() => setRead((n) => n + 1)) }
+    if (at === r.generation) { descriptions.current.set(key(pack, skill), description); flushSync(() => listeners.current.forEach((listener) => listener())) }
     r.reading = false
     void readDescription()
   }, [])
@@ -156,7 +163,7 @@ function usePanelState() {
   }
 
   return {
-    state, set, run, actions, want, forgetDescriptions, generation, descriptions: descriptions.current, descriptionKey: key,
+    state, set, keep, run, actions, want, forgetDescriptions, generation, descriptions: descriptions.current, descriptionKey: key, subscribeDescriptions,
     profiles, packs, packFor, profileFor, target, memberSkills, enabled, clashes,
   }
 }
@@ -169,6 +176,20 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
   React.useEffect(() => { const timer = setTimeout(() => void panel.run(async () => undefined)); return () => clearTimeout(timer) }, [])
   return <PanelContext.Provider value={panel}>{children}</PanelContext.Provider>
 }
+// A list that shows its first row because the chosen one is hidden or gone makes that row the choice, as the
+// hand-built panel did, so clearing a search or filter later does not jump back to the hidden one.
+export function useKeepShown(field: "pack" | "selected", shown: string | undefined) {
+  const { state, keep } = usePanel()
+  const chosen = state[field]
+  React.useLayoutEffect(() => { if (shown !== undefined && chosen !== shown) keep({ [field]: shown }) }, [field, shown, chosen, keep])
+}
+
+// The description a Library row shows for a skill, once its read has answered.
+export function useDescription(pack: string, skill: string): string | undefined {
+  const { descriptions, descriptionKey, subscribeDescriptions } = usePanel()
+  return React.useSyncExternalStore(subscribeDescriptions, () => descriptions.get(descriptionKey(pack, skill)))
+}
+
 export function usePanel(): Panel {
   const panel = React.useContext(PanelContext)
   if (!panel) throw new Error("usePanel must be used inside PanelProvider")
