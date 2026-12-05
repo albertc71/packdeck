@@ -114,13 +114,13 @@ A reply is limited to 1 MB and a Send to ten minutes. Ctrl+C, or `packdeck cance
 
 `--model` asks for another model on the same route. A route is off until you connect an account with Packdeck's own sign-in; there is no paid fallback. Packdeck never reads the Codex or Grok programs' logins, `~/.pi`, or API-key variables such as `OPENAI_API_KEY` or `XAI_API_KEY`.
 
-- `packdeck account connect codex` signs in to ChatGPT the way the Codex program does: it prints a link to `auth.openai.com`, and the browser returns to `http://localhost:1455/auth/callback`, where Packdeck listens. If that port is taken, often by the Codex program itself, Packdeck says so; sign in, then paste the address the browser shows into the waiting command. An address from another sign-in is refused, and so is a sign-in that names no ChatGPT plan account.
+- `packdeck account connect codex` signs in to ChatGPT the way the Codex program does: it prints a link to `auth.openai.com`, and the browser returns to `http://localhost:1455/auth/callback`, where Packdeck listens. If that port is taken, often by the Codex program itself, Packdeck says so; sign in, then paste the address the browser shows into the waiting command; if the command's input ends first, it stops. An address from another sign-in is refused, and so is a sign-in that names no ChatGPT plan account.
 - `packdeck account connect grok` signs in to xAI with a device code: it prints an `https` link and a short code to enter there, then waits for your approval.
-- `packdeck account list` shows each connected account's email and expiry, never a token. `packdeck account disconnect <id>` removes it.
+- `packdeck account list` shows each connected account's email and expiry, never a token. `packdeck account disconnect <id>` removes it, after any refresh already running for that account finishes.
 
 Packdeck refreshes a sign-in shortly before it expires, one process at a time per account, and writes the new tokens back whole. A refresh the provider refuses leaves the account as it was and asks you to connect again.
 
-Accounts are kept in a folder only your user can read, outside the Packdeck library: `%LOCALAPPDATA%\Packdeck\accounts` on Windows, `~/Library/Application Support/Packdeck/accounts` on macOS, and `$XDG_STATE_HOME/packdeck/accounts` (`~/.local/state/packdeck/accounts` when it is unset) on Linux. `PACKDECK_ACCOUNTS_HOME` chooses another folder; a folder inside the library, or one that holds it, is refused.
+Accounts are kept in a folder only your user can read, outside the Packdeck library: `%LOCALAPPDATA%\Packdeck\accounts` on Windows, `~/Library/Application Support/Packdeck/accounts` on macOS, and `$XDG_STATE_HOME/packdeck/accounts` (`~/.local/state/packdeck/accounts` when it is unset) on Linux. `PACKDECK_ACCOUNTS_HOME` chooses another folder; a folder inside the library, or one that holds it, is refused, also when reached through a link, and so is an accounts folder that is itself a link.
 
 ## Homes
 

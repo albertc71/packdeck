@@ -118,8 +118,14 @@ else {
   });
   // Stopping the engine mid-request could leave an agent's settings half changed,
   // so quitting waits for requests already sent; settle() quits once they answer.
-  // The engine bounds its git and agent commands, so a stuck command cannot hold the quit forever.
+  // The engine bounds its git and agent commands, so a stuck command cannot hold the quit forever,
+  // and it stops a running Send or sign-in when asked, since those change nothing until they finish.
   app.on("before-quit", (event) => {
+    if (!quitting && pending.size && worker) {
+      const id = nextId++;
+      pending.set(id, () => undefined);
+      worker.postMessage({ id, name: "packdeck.stop-ai", input: {} });
+    }
     quitting = true;
     if (pending.size) event.preventDefault();
   });

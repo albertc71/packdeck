@@ -15,25 +15,32 @@ function signInSessions(engine: Engine) {
     return session;
   };
   return {
-    start(route: string): Promise<{ session: string; event: SignInEvent }> {
+    // portBusy says the ChatGPT return port was taken, so the address must be pasted to finish.
+    start(route: string): Promise<{ session: string; event: SignInEvent; portBusy: boolean }> {
       const session = crypto.randomUUID();
       const controller = new AbortController();
       let paste: (address: string) => void = () => undefined;
       return new Promise((resolve, reject) => {
         let first = true;
+        let portBusy = false;
         const done = engine.connect(route, {
           signal: controller.signal,
           emit: (event) => {
+            if (event.event === "port-busy") portBusy = true;
             if (first && (event.event === "link" || event.event === "device-code")) {
               first = false;
-              resolve({ session, event });
+              resolve({ session, event, portBusy });
             }
           },
           pasted: () => new Promise<string>((give) => { paste = give; }),
         }).then((account) => ({ connected: account.route, account: account.label ?? null }));
-        done.catch(reject).finally(() => setTimeout(() => sessions.delete(session), 60_000));
+        // A finished session stays a minute for a late wait; the timer never holds the process open.
+        done.catch(reject).finally(() => setTimeout(() => sessions.delete(session), 60_000).unref());
         sessions.set(session, { controller, done, paste: (address) => paste(address) });
       });
+    },
+    cancelAll() {
+      for (const session of sessions.values()) session.controller.abort();
     },
     paste(id: string, address: string) {
       find(id).paste(address);
@@ -51,6 +58,7 @@ function signInSessions(engine: Engine) {
 
 export function createPanelRequests(engine = engineFromEnv()) {
   const signIns = signInSessions(engine);
+  const sends = new Set<AbortController>();
   return {
     "packdeck.snapshot": () => ({ packs: engine.list().packs, ...engine.status() }),
     "packdeck.add": ({ source, folders }: { source: string; folders: string[] }) => engine.add(source, folders),
@@ -73,6 +81,21 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.account.connect.paste": ({ session, address }: { session: string; address: string }) => signIns.paste(session, address),
     "packdeck.account.connect.wait": ({ session }: { session: string }) => signIns.wait(session),
     "packdeck.account.connect.cancel": ({ session }: { session: string }) => signIns.cancel(session),
-    "packdeck.send": ({ id, agent, request, text, model }: { id: string; agent: string; request: string; text: string; model?: string }) => engine.send(id, { agent, sha256: request, text, model }),
+    "packdeck.send": async ({ id, agent, request, text, model }: { id: string; agent: string; request: string; text: string; model?: string }) => {
+      const controller = new AbortController();
+      sends.add(controller);
+      try {
+        return await engine.send(id, { agent, sha256: request, text, model, signal: controller.signal });
+      } finally {
+        sends.delete(controller);
+      }
+    },
+    // Asked when the app quits: a Send or sign-in stops at once and applies nothing, so only settings
+    // changes, which must not be cut off, keep the quit waiting.
+    "packdeck.stop-ai": () => {
+      for (const controller of sends) controller.abort();
+      signIns.cancelAll();
+      return { stopped: true };
+    },
   };
 }

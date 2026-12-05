@@ -26,7 +26,7 @@ import {
 } from "./store.ts";
 import type { ApplyOptions, ApplyReport, Homes, Profile, SkillRecord } from "./types.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
-import { cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
+import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
 import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from "./accounts.ts";
@@ -128,7 +128,7 @@ export function openEngine(options: EngineOptions) {
     accounts() {
       return accountStore().list();
     },
-    disconnect(id: string) {
+    async disconnect(id: string) {
       return accountStore().remove(id);
     },
     connect(route: string, signIn: SignInOptions) {
@@ -149,7 +149,12 @@ export function openEngine(options: EngineOptions) {
         if (request.sha256 !== input.sha256) throw new PackdeckError("the request differs from the one shown for that sha256; run packdeck request again, read it, and send its sha256");
         return request.prompt;
       };
-      const prompt = withWriteLock(options.home, shown);
+      // An expired or changed preview would refuse the reply, so it is refused before any allowance is spent.
+      const prompt = withWriteLock(options.home, () => {
+        const request = shown();
+        assertMixCurrent(options.home, options.homes.skillRoots, id);
+        return request;
+      });
       const system = getPrompt("send");
       const controller = new AbortController();
       const forward = () => controller.abort();

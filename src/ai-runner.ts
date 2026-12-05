@@ -3,12 +3,12 @@
 // The Codex call follows Pi 1.5.0's api/openai-codex-responses.js (MIT) for its address, headers and body.
 import { PackdeckError } from "./store.ts";
 import { isRoute, type AccountStore, type RouteId } from "./accounts.ts";
-import { freshAccount, PROVIDER_ENDPOINTS, type Endpoints } from "./sign-in.ts";
+import { freshAccount, PROVIDER_ENDPOINTS, readLimited, stopReason, type Endpoints } from "./sign-in.ts";
 
 export type AgentId = "codex" | "grok" | "claude" | "antigravity";
 export const AGENTS: AgentId[] = ["codex", "grok", "claude", "antigravity"];
 
-// One default per route, as Infinitary seeds its medium level for these providers.
+// One default per route: each provider's current general model for one-shot text, at medium cost and speed.
 export const DEFAULT_MODELS: Record<RouteId, string> = {
   codex: "gpt-6.1-terra",
   grok: "grok-4.7",
@@ -110,11 +110,10 @@ export type Runner = ReturnType<typeof createRunner>;
 async function callRoute(store: AccountStore, route: RouteId, spec: SendSpec, endpoints: Endpoints, now?: () => number): Promise<SendResult> {
   const controller = new AbortController();
   const timeoutMs = spec.timeoutMs ?? SEND_TIMEOUT_MS;
-  let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
-  const forward = () => controller.abort();
+  const timer = setTimeout(() => controller.abort(new PackdeckError(`Send timed out after ${seconds(timeoutMs)}`)), timeoutMs);
+  const forward = () => controller.abort(new PackdeckError("Send cancelled"));
   spec.signal?.addEventListener("abort", forward, { once: true });
-  if (spec.signal?.aborted) controller.abort();
+  if (spec.signal?.aborted) forward();
   const model = spec.model ?? DEFAULT_MODELS[route];
   const maxBytes = spec.maxOutputBytes ?? SEND_OUTPUT_BYTES;
   try {
@@ -147,20 +146,15 @@ async function callRoute(store: AccountStore, route: RouteId, spec: SendSpec, en
     try {
       response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: controller.signal, redirect: "error" });
     } catch (error) {
-      if (controller.signal.aborted) throw new PackdeckError(timedOut ? `Send timed out after ${Math.round(timeoutMs / 1000)} seconds` : "Send cancelled");
+      if (controller.signal.aborted) throw error;
       throw new PackdeckError(`cannot reach ${new URL(url).host}: ${(error as Error).message}`);
     }
     if (!response.ok) throw await httpFailure(route, response);
-    try {
-      return { route, ...(await readStream(response, maxBytes, model)) };
-    } catch (error) {
-      if (controller.signal.aborted) throw new PackdeckError(timedOut ? `Send timed out after ${Math.round(timeoutMs / 1000)} seconds` : "Send cancelled");
-      throw error;
-    }
+    return { route, ...(await readStream(response, maxBytes, model)) };
   } catch (error) {
-    if (controller.signal.aborted && !(error instanceof PackdeckError)) {
-      throw new PackdeckError(timedOut ? `Send timed out after ${Math.round(timeoutMs / 1000)} seconds` : "Send cancelled");
-    }
+    // Whatever was waiting when the Send was stopped - the refresh lock, a token call, the reply - reports why
+    // the Send stopped, not its own words for an abort.
+    if (controller.signal.aborted) throw stopReason(controller.signal, "Send cancelled");
     throw error;
   } finally {
     clearTimeout(timer);
@@ -171,9 +165,9 @@ async function callRoute(store: AccountStore, route: RouteId, spec: SendSpec, en
 
 async function httpFailure(route: RouteId, response: Response): Promise<PackdeckError> {
   const name = route === "codex" ? "ChatGPT" : "xAI";
+  const raw = await readLimited(response, 4096);
   let detail = "";
   try {
-    const raw = (await response.text()).slice(0, 4096);
     const parsed = JSON.parse(raw);
     const error = parsed?.error && typeof parsed.error === "object" ? parsed.error : parsed;
     const code = typeof error?.code === "string" ? error.code : typeof error?.type === "string" ? error.type : "";
@@ -252,6 +246,10 @@ export async function readStream(response: Response, maxBytes: number, requested
       const finished = event.response as Record<string, unknown> | undefined;
       const status = finished?.status;
       if (status === "incomplete") throw new PackdeckError("the reply was cut off");
+      if (status === "failed" || status === "cancelled") {
+        const failed = finished?.error as Record<string, unknown> | undefined;
+        throw new PackdeckError(`the AI stopped with an error: ${String(failed?.message ?? failed?.code ?? `response ${status}`).slice(0, 300)}`);
+      }
       const full = text || outputText(finished);
       if (Buffer.byteLength(full, "utf8") > maxBytes) throw new PackdeckError(`the reply is over ${maxBytes} bytes`);
       return { model: typeof finished?.model === "string" ? finished.model : requestedModel, text: full, usage: usageOf(finished) };
@@ -280,4 +278,9 @@ export async function readStream(response: Response, maxBytes: number, requested
     await reader.cancel().catch(() => undefined);
   }
   throw new PackdeckError("the reply ended before the AI finished");
+}
+
+function seconds(ms: number): string {
+  const whole = Math.max(1, Math.round(ms / 1000));
+  return `${whole} second${whole === 1 ? "" : "s"}`;
 }

@@ -76,8 +76,8 @@ test("a Codex Send posts exactly the shown request with the Send prompt, no tool
   assert.equal(call.headers.accept, "text/event-stream");
 
   assert.deepEqual(sent.draft.selection, ["S1"]);
-  assert.equal(sent.draft.name, "Testing mix");
-  const saved = engine.inspectDraft(mix.id) as { selection: string[]; sends: unknown[] };
+  assert.equal((sent.draft as { name?: string }).name, "Testing mix");
+  const saved = engine.inspectDraft(mix.id) as unknown as { selection: string[]; sends: unknown[] };
   assert.deepEqual(saved.selection, ["S1"]);
   assert.deepEqual(saved.sends, [{
     route: "codex",
@@ -172,7 +172,7 @@ test("a reply that is not one JSON object is refused and the draft keeps its sel
   assert.equal(saved.sends, undefined);
 });
 
-test("a reply over the output cap, a cut-off reply and a failed reply are refused", async (t) => {
+test("a reply over the output cap, a cut-off reply and a failed or cancelled reply are refused", async (t) => {
   const { homes, accountsHome } = scratch(t);
   let mode = "big";
   const answer = (_seen: unknown, response: import("node:http").ServerResponse) => {
@@ -182,8 +182,10 @@ test("a reply over the output cap, a cut-off reply and a failed reply are refuse
       response.end(chunk.repeat(20));
     } else if (mode === "cut") {
       response.end(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "{\"selection\":" })}\n\n`);
-    } else {
+    } else if (mode === "failed") {
       response.end(`data: ${JSON.stringify({ type: "response.failed", response: { status: "failed", error: { code: "server_error", message: "The model failed" } } })}\n\n`);
+    } else {
+      response.end(`data: ${JSON.stringify({ type: "response.done", response: { status: mode === "failed-done" ? "failed" : mode, error: mode === "failed-done" ? { message: "Overloaded" } : null, output: [{ type: "message", content: [{ type: "output_text", text: "{\"selection\":[\"S1\"]}" }] }] } })}\n\n`);
     }
   };
   const provider = await providerStandIn({ "POST /backend-api/codex/responses": answer });
@@ -198,6 +200,10 @@ test("a reply over the output cap, a cut-off reply and a failed reply are refuse
   await assert.rejects(send(), /ended before the AI finished/);
   mode = "failed";
   await assert.rejects(send(), /The model failed/);
+  mode = "failed-done";
+  await assert.rejects(send(), /the AI stopped with an error: Overloaded/);
+  mode = "cancelled";
+  await assert.rejects(send(), /the AI stopped with an error: response cancelled/);
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
@@ -227,7 +233,7 @@ test("cancelling the draft stops a running Send and a Send over its time limit s
   held = undefined;
   const second = engine.stageMix("Second", ["Source"]);
   const again = engine.draftRequest(second.id, "Only testing skills");
-  await assert.rejects(engine.send(second.id, { agent: "codex", sha256: again.sha256!, text: "Only testing skills", timeoutMs: 300 }), /Send timed out after 0 seconds/);
+  await assert.rejects(engine.send(second.id, { agent: "codex", sha256: again.sha256!, text: "Only testing skills", timeoutMs: 300 }), /Send timed out after 1 second$/);
   assert.equal((engine.inspectDraft(second.id) as { selection: unknown }).selection, null);
 });
 
@@ -406,10 +412,11 @@ test("an expiring sign-in is refreshed once and written back whole, and a refuse
   assert.deepEqual(store.read("codex"), expiring);
 });
 
-// Formal verification, bounded check: for every count of 2, 3 and 4 Packdeck processes that find the same
-// sign-in expiring at once, exactly one refresh call reaches the provider and every process ends with the
-// token that refresh returned.
-test("processes that refresh one sign-in at once make one refresh call between them", async (t) => {
+// Formal verification: the lock's every order of three processes and one crash is explored by a spec check
+// kept with this change's evidence; these replay its orders on the real code. For 2, 3 and 4 Packdeck
+// processes that find the same sign-in expiring at once, with the lock free and with a lock left by a holder
+// that died, exactly one refresh call reaches the provider and every process ends with the token it returned.
+test("processes that refresh one sign-in at once make one refresh call between them, after a holder that died too", async (t) => {
   const { homes, accountsHome } = scratch(t);
   let issued = 0;
   const provider = await providerStandIn({
@@ -422,10 +429,15 @@ test("processes that refresh one sign-in at once make one refresh call between t
   });
   t.after(provider.close);
   const worker = path.join(here, "refresh-worker.ts");
-  for (const count of [2, 3, 4]) {
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+  for (const [count, leftByDead] of [2, 3, 4].flatMap((count) => [[count, false], [count, true]] as const)) {
     issued = 0;
     provider.seen.length = 0;
     connected(accountsHome, homes.packdeck, "grok", Date.now() - 1000);
+    if (leftByDead) {
+      fs.mkdirSync(path.join(accountsHome, "grok.lock"));
+      fs.writeFileSync(path.join(accountsHome, "grok.lock", "owner.json"), JSON.stringify({ pid: dead }));
+    }
     const runs = await Promise.all(Array.from({ length: count }, () => new Promise<string>((resolve, reject) => {
       const child = spawn(process.execPath, ["--experimental-strip-types", worker, accountsHome, homes.packdeck, JSON.stringify(provider.endpoints)]);
       let out = "";
@@ -433,16 +445,30 @@ test("processes that refresh one sign-in at once make one refresh call between t
       child.stderr.on("data", (chunk: Buffer) => { out += chunk; });
       child.on("exit", (code: number) => code === 0 ? resolve(out.trim()) : reject(new Error(out)));
     })));
-    assert.equal(provider.seen.filter((seen) => seen.path === "/oauth2/token").length, 1, `${count} processes`);
+    assert.equal(provider.seen.filter((seen) => seen.path === "/oauth2/token").length, 1, `${count} processes, lock left by a dead holder: ${leftByDead}`);
+    assert.equal(fs.existsSync(path.join(accountsHome, "grok.lock")), false);
     assert.deepEqual(runs, Array(count).fill("xai-access-1"));
     assert.equal(openAccounts(accountsHome, homes.packdeck).read("grok")!.refresh, "xai-refresh-1");
   }
 });
 
-test("the accounts folder is refused inside or around the library and is private to its owner", (t) => {
-  const { homes, accountsHome } = scratch(t);
+test("the accounts folder is refused inside or around the library, through a link, or as a link, and is private to its owner", (t) => {
+  const { root, homes, accountsHome } = scratch(t);
+  fs.mkdirSync(homes.packdeck, { recursive: true });
   assert.throws(() => openAccounts(path.join(homes.packdeck, "accounts"), homes.packdeck), /outside the Packdeck library/);
+  assert.throws(() => openAccounts(path.join(homes.packdeck, "..accounts"), homes.packdeck), /outside the Packdeck library/);
   assert.throws(() => openAccounts(path.dirname(homes.packdeck), homes.packdeck), /outside the Packdeck library/);
+  assert.doesNotThrow(() => openAccounts(path.join(root, "library-accounts"), homes.packdeck));
+  // A junction on Windows and a symbolic link elsewhere: both are what a person can make without admin rights.
+  const into = path.join(root, "into-library");
+  fs.symlinkSync(homes.packdeck, into, "junction");
+  assert.throws(() => openAccounts(path.join(into, "accounts"), homes.packdeck), /outside the Packdeck library/);
+  const elsewhere = path.join(root, "elsewhere");
+  fs.mkdirSync(elsewhere);
+  const linked = path.join(root, "linked-accounts");
+  fs.symlinkSync(elsewhere, linked, "junction");
+  assert.throws(() => openAccounts(linked, homes.packdeck).save({ route: "grok", access: "a", refresh: "r", expires: 1, connectedAt: 1 }), /is a link/);
+  assert.deepEqual(fs.readdirSync(elsewhere), []);
   connected(accountsHome, homes.packdeck, "grok");
   if (process.platform === "win32") {
     const listed = spawnSync(path.join(process.env.SystemRoot!, "System32", "icacls.exe"), [accountsHome], { encoding: "utf8" }).stdout;
@@ -455,7 +481,7 @@ test("the accounts folder is refused inside or around the library and is private
   }
 });
 
-test("the panel request table lists routes and accounts and disconnects an account", (t) => {
+test("the panel request table lists routes and accounts and disconnects an account", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome }));
   connected(accountsHome, homes.packdeck, "codex");
@@ -466,9 +492,9 @@ test("the panel request table lists routes and accounts and disconnects an accou
     ["antigravity", "not set up", null, null],
   ]);
   assert.deepEqual(requests["packdeck.account.list"]().map((account) => account.id), ["codex"]);
-  assert.deepEqual(requests["packdeck.account.disconnect"]({ id: "codex" }), { disconnected: "codex" });
-  assert.throws(() => requests["packdeck.account.disconnect"]({ id: "codex" }), /no codex account is connected/);
-  assert.throws(() => requests["packdeck.account.disconnect"]({ id: "claude" }), /no account claude/);
+  assert.deepEqual(await requests["packdeck.account.disconnect"]({ id: "codex" }), { disconnected: "codex" });
+  await assert.rejects(requests["packdeck.account.disconnect"]({ id: "codex" }), /no codex account is connected/);
+  await assert.rejects(requests["packdeck.account.disconnect"]({ id: "claude" }), /no account claude/);
   assert.equal(requests["packdeck.routes"]()[0].state, "off");
 });
 
@@ -500,4 +526,156 @@ test("the panel signs in to Grok as a session: start answers with the device cod
   approve = true;
   assert.deepEqual(await requests["packdeck.account.connect.wait"]({ session: started.session }), { connected: "grok", account: null });
   assert.equal(requests["packdeck.routes"]()[1].state, "ready");
+});
+
+test("a disconnect waits for a running refresh, so the refresh cannot write the account back", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const provider = await providerStandIn({
+    "POST /oauth/token": async (seen, response) => {
+      await held;
+      json(200, { access_token: codexAccess(), refresh_token: "rt_codex_2", expires_in: 864000 })(seen, response);
+    },
+  });
+  t.after(provider.close);
+  const store = openAccounts(accountsHome, homes.packdeck);
+  connected(accountsHome, homes.packdeck, "codex", Date.now() + 1000);
+  const refreshing = freshAccount(store, "codex", { endpoints: provider.endpoints });
+  while (provider.seen.length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+  let removed = false;
+  const removing = store.remove("codex").then((result) => { removed = true; return result; });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(removed, false, "the disconnect waited for the refresh");
+  release();
+  assert.equal((await refreshing).refresh, "rt_codex_2");
+  assert.deepEqual(await removing, { disconnected: "codex" });
+  assert.equal(store.read("codex"), null);
+});
+
+test("a Send stopped while its sign-in refreshes says the Send timed out, and the refreshed sign-in is not half written", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const provider = await providerStandIn({ "POST /oauth/token": () => undefined });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  const before = connected(accountsHome, homes.packdeck, "codex", Date.now() + 1000);
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  await assert.rejects(engine.send(mix.id, { agent: "codex", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 500 }), /^PackdeckError: Send timed out after 1 second$/);
+  assert.deepEqual(openAccounts(accountsHome, homes.packdeck).read("codex"), before);
+  assert.equal(provider.seen.filter((seen) => seen.path === "/backend-api/codex/responses").length, 0);
+});
+
+test("a Send on an expired or changed preview is refused before any call", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const provider = await providerStandIn({ "POST /backend-api/codex/responses": stream("codex-mix-reply.sse") });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  connected(accountsHome, homes.packdeck, "codex");
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const file = path.join(homes.packdeck, "drafts", `${mix.id}.json`);
+  const draft = JSON.parse(fs.readFileSync(file, "utf8"));
+  fs.writeFileSync(file, JSON.stringify({ ...draft, expires: Date.now() - 1000 }));
+  await assert.rejects(engine.send(mix.id, { agent: "codex", sha256: shown.sha256!, text: "Only testing skills" }), /preview expired; stage again/);
+  fs.writeFileSync(file, JSON.stringify({ ...draft, revision: "0".repeat(64) }));
+  await assert.rejects(engine.send(mix.id, { agent: "codex", sha256: shown.sha256!, text: "Only testing skills" }), /preview changed; stage again/);
+  assert.equal(provider.seen.length, 0);
+});
+
+test("a Grok refresh answer with a null refresh token keeps the one it has", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const provider = await providerStandIn({ "POST /oauth2/token": json(200, { access_token: "xai-access-2", refresh_token: null, expires_in: 3600 }) });
+  t.after(provider.close);
+  const store = openAccounts(accountsHome, homes.packdeck);
+  connected(accountsHome, homes.packdeck, "grok", Date.now() + 1000);
+  const fresh = await freshAccount(store, "grok", { endpoints: provider.endpoints });
+  assert.equal(fresh.access, "xai-access-2");
+  assert.equal(fresh.refresh, "xai-refresh-1");
+});
+
+test("the Grok sign-in never polls sooner than the interval and stops at the code's expiry", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const pollAt: number[] = [];
+  const provider = await providerStandIn({
+    "POST /oauth2/device/code": json(200, { device_code: "dev-1", user_code: "ABCD-EFGH", verification_uri_complete: "https://accounts.x.ai/device?user_code=ABCD-EFGH", expires_in: 2.5, interval: 1 }),
+    "POST /oauth2/token": (seen, response) => { pollAt.push(Date.now()); json(400, { error: "authorization_pending" })(seen, response); },
+  });
+  t.after(provider.close);
+  const store = openAccounts(accountsHome, homes.packdeck);
+  const started = Date.now();
+  await assert.rejects(connectGrok(store, { endpoints: provider.endpoints, emit: () => undefined }), /the xAI sign-in code expired/);
+  const gaps = [pollAt[0] - started, ...pollAt.slice(1).map((at, index) => at - pollAt[index])];
+  assert.equal(pollAt.length, 2, `polls at ${gaps.join(", ")} ms apart`);
+  assert.ok(gaps.every((gap) => gap >= 950), `polls at ${gaps.join(", ")} ms apart`);
+});
+
+test("the ChatGPT return address answers a malformed request with a refusal and still finishes the sign-in", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const provider = await providerStandIn({ "POST /oauth/token": json(200, { access_token: codexAccess(), refresh_token: "rt", expires_in: 3600 }) });
+  t.after(provider.close);
+  const port = await freePort();
+  let state = "";
+  const connecting = connectCodex(openAccounts(accountsHome, homes.packdeck), {
+    endpoints: provider.endpoints,
+    callbackPort: port,
+    emit: (event) => { if (event.event === "link") state = new URL(event.url).searchParams.get("state")!; },
+  });
+  while (!state) await new Promise((resolve) => setTimeout(resolve, 10));
+  const answer = await new Promise<string>((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1", () => socket.end("GET http://[ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+    let text = "";
+    socket.on("data", (chunk) => { text += chunk; });
+    socket.on("end", () => resolve(text));
+    socket.on("error", reject);
+  });
+  assert.match(answer, /^HTTP\/1\.1 400 /);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/auth/callback?code=c&state=${state}`)).status, 200);
+  assert.equal((await connecting).route, "codex");
+});
+
+test("packdeck account connect codex ends when its input ends while the return port is taken", async (t) => {
+  const { root } = scratch(t);
+  const blocker = net.createServer();
+  await new Promise<void>((resolve) => blocker.once("error", () => resolve()).listen(1455, "127.0.0.1", resolve));
+  t.after(() => blocker.close());
+  const env = { ...process.env, PACKDECK_HOME: path.join(root, "library"), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts"), PACKDECK_REGISTER_CLI: "0" };
+  const run = spawnSync(process.execPath, ["--experimental-strip-types", cli, "account", "connect", "codex"], { encoding: "utf8", env, input: "", timeout: 30_000 });
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stderr, /Port 1455 is in use/);
+  assert.match(run.stderr, /input ended before an address was pasted/);
+  assert.equal(fs.existsSync(path.join(root, "accounts", "codex.json")), false);
+});
+
+test("the panel reports a taken ChatGPT return port and quitting stops a running Send and sign-in", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  let held = false;
+  const provider = await providerStandIn({
+    "POST /backend-api/codex/responses": (_seen, response) => { held = true; response.writeHead(200, { "content-type": "text/event-stream" }); response.write(": waiting\n\n"); },
+    "POST /oauth2/device/code": json(200, { device_code: "dev-1", user_code: "ABCD-EFGH", verification_uri_complete: "https://accounts.x.ai/device?user_code=ABCD-EFGH", expires_in: 600, interval: 5 }),
+  });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  const requests = createPanelRequests(engine);
+  const blocker = net.createServer();
+  await new Promise<void>((resolve) => blocker.once("error", () => resolve()).listen(1455, "127.0.0.1", resolve));
+  t.after(() => blocker.close());
+  const codex = await requests["packdeck.account.connect"]({ route: "codex" });
+  assert.equal(codex.portBusy, true);
+  assert.equal(codex.event.event, "link");
+  requests["packdeck.account.connect.cancel"]({ session: codex.session });
+  await assert.rejects(requests["packdeck.account.connect.wait"]({ session: codex.session }), /sign-in cancelled/);
+
+  connected(accountsHome, homes.packdeck, "codex");
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const sending = requests["packdeck.send"]({ id: mix.id, agent: "codex", request: shown.sha256!, text: "Only testing skills" });
+  const grok = await requests["packdeck.account.connect"]({ route: "grok" });
+  while (!held) await new Promise((resolve) => setTimeout(resolve, 10));
+  const stoppedAt = Date.now();
+  assert.deepEqual(requests["packdeck.stop-ai"](), { stopped: true });
+  await assert.rejects(sending, /Send cancelled/);
+  await assert.rejects(requests["packdeck.account.connect.wait"]({ session: grok.session }), /sign-in cancelled/);
+  assert.ok(Date.now() - stoppedAt < 2000);
+  assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
