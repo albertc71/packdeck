@@ -932,6 +932,47 @@ test("a Git source whose refs list as more than a fifth of 100 MB stages its def
   }
 });
 
+test("a tree link takes the longest leading part that names a branch or tag, and a branch before a tag of the same name", async (t) => {
+  // The precedence ref lookup has kept since links could name a branch or tag with slashes in it.
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir);
+  const head = runGit(repo, ["rev-parse", "HEAD"]);
+  const tagged = runGit(repo, ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Tagged"]);
+  // A commit whose top folder holds the skills, so that under the tag v/skills the link's tdd is
+  // a top-level folder.
+  const skills = runGit(repo, ["commit-tree", "HEAD:skills", "-m", "Skills"]);
+  const link = "https://github.com/example/skills/tree/v/skills/tdd";
+  const stage = async () => {
+    const draft = await stageLocalGithub(env, repo, link);
+    fs.rmSync(path.join(env.PACKDECK_HOME, "drafts"), { recursive: true, force: true });
+    return "choices" in draft ? draft.version : "no draft";
+  };
+  // Listed in the packed refs, where a branch v and a tag v/skills can sit beside a tag v.
+  fs.appendFileSync(path.join(repo, ".git", "packed-refs"), `${head} refs/heads/v\n${tagged} refs/tags/v\n`);
+  assert.equal(await stage(), head);
+  fs.appendFileSync(path.join(repo, ".git", "packed-refs"), `${skills} refs/tags/v/skills\n`);
+  assert.equal(await stage(), skills);
+});
+
+test("the forwarder's authorization stays out of the addresses Git's trace records, and Git's connections go to the checked address", async (t) => {
+  // An address carrying the secret would show in the arguments of the program Git starts for
+  // http, which other programs on this computer can read, and in Git's trace.
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir);
+  const seen: FixtureServer = { sent: 0, dials: [] };
+  const draft = await stageLocalGithub(env, repo, undefined, {}, [], seen);
+  assert.ok("choices" in draft);
+  const { started } = gitTrace(dir);
+  const addresses = started.flatMap((child) => child.split(" ")).filter((word) => word.includes("127.0.0.1"));
+  assert.ok(addresses.length > 0, started.join("\n"));
+  for (const address of addresses) assert.match(address, /^http:\/\/127\.0\.0\.1:\d+\/example\/skills\.git\/?$/);
+  assert.doesNotMatch(fs.readFileSync(path.join(dir, "git-trace.txt"), "utf8"), /[0-9a-f]{64}/);
+  assert.ok(seen.dials!.length > 0);
+  for (const dial of seen.dials!) assert.deepEqual(dial, { address: githubAddress, port: 443, servername: "github.com" });
+});
+
 // A stand-in for a Git host on this computer, with the fixture's certificate for github.com, and the
 // connection to it that Packdeck's forwarder makes in place of one to github.com's address.
 async function gitHost(t: test.TestContext, handle: (request: http.IncomingMessage, body: string, response: http.ServerResponse) => void) {
@@ -943,15 +984,20 @@ async function gitHost(t: test.TestContext, handle: (request: http.IncomingMessa
   await new Promise<void>((resolve) => host.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => { host.closeAllConnections(); host.close(resolve); }));
   const port = (host.address() as net.AddressInfo).port;
-  return (_address: ResolvedAddress, _port: number, servername: string | undefined) => tls.connect({ host: "127.0.0.1", port, servername, ca: githubCertificate().cert });
+  // `dials` keeps what the forwarder asked to connect to, which this stand-in replaces.
+  const dials: { address: ResolvedAddress; port: number; servername: string | undefined }[] = [];
+  return Object.assign((address: ResolvedAddress, dialed: number, servername: string | undefined) => {
+    dials.push({ address, port: dialed, servername });
+    return tls.connect({ host: "127.0.0.1", port, servername, ca: githubCertificate().cert });
+  }, { dials });
 }
 
 // A request as Git sends it to the forwarder; `got` follows the bytes of the answer as they come.
 // A connection closed before any answer, as when the byte limit stops it, leaves status 0.
-function ask(url: string, method = "GET", body = "") {
+function ask(url: string, method = "GET", body = "", authorization?: string) {
   const answer = { status: 0, got: 0, done: false };
   const finished = new Promise<typeof answer>((resolve) => {
-    const request = http.request(url, { method, agent: false }, (response) => {
+    const request = http.request(url, { method, agent: false, headers: authorization === undefined ? {} : { authorization } }, (response) => {
       answer.status = response.statusCode ?? 0;
       response.on("data", (chunk: Buffer) => { answer.got += chunk.length; });
       response.on("error", () => {});
@@ -975,12 +1021,12 @@ test("Git's forwarder passes on only the smart protocol's requests for the one r
     if (compress) response.setHeader("content-encoding", "gzip");
     response.end(Buffer.alloc(3000, 7));
   });
-  const through = async (maxBytes: number, where: string, options: { method?: string; secret?: boolean; laterLimit?: number } = {}) => {
+  const through = async (maxBytes: number, where: string, options: { method?: string; authorization?: string | null; laterLimit?: number } = {}) => {
     let over = false;
     const tunnel = await openTunnel(gitRemote, githubAddress, maxBytes, () => { over = true; }, connect);
     if (options.laterLimit !== undefined) tunnel.holdAfter(Infinity, options.laterLimit);
     try {
-      const { answer, finished } = ask((options.secret === false ? new URL(tunnel.url).origin : tunnel.url) + where, options.method);
+      const { answer, finished } = ask(tunnel.url + where, options.method, "", options.authorization === undefined ? tunnel.authorization : options.authorization ?? undefined);
       await within(finished, `the answer to ${where}`);
       return { status: answer.status, body: answer.got, over };
     } finally {
@@ -991,6 +1037,8 @@ test("Git's forwarder passes on only the smart protocol's requests for the one r
   assert.deepEqual(whole, { status: 200, body: 3000, over: false });
   // The host is asked for exactly what Git asked, under its own name, with nothing compressed.
   assert.deepEqual(seen.at(-1), { method: "GET", url: refsPath, host: "github.com", encoding: "identity" });
+  // The connection is asked for at the checked address, on https's port, under the site's name.
+  assert.deepEqual(connect.dials.at(-1), { address: githubAddress, port: 443, servername: "github.com" });
   const cut = await through(1000, refsPath);
   assert.equal(cut.over, true);
   assert.ok(cut.body <= 1000, String(cut.body));
@@ -1005,8 +1053,9 @@ test("Git's forwarder passes on only the smart protocol's requests for the one r
   for (const [where, method] of [["/example/other.git/info/refs?service=git-upload-pack", "GET"], ["/example/skills.git/objects/info/packs", "GET"], [packPath, "GET"], [refsPath, "POST"]]) {
     assert.equal((await through(5000, where, { method })).status, 404, `${method} ${where}`);
   }
-  // Another program on this computer that can reach the port but was not given the random path.
-  assert.equal((await through(5000, refsPath, { secret: false })).status, 403);
+  // Another program on this computer that can reach the port but was not given the authorization.
+  assert.equal((await through(5000, refsPath, { authorization: null })).status, 403);
+  assert.equal((await through(5000, refsPath, { authorization: `Bearer ${"0".repeat(64)}` })).status, 403);
   assert.equal(seen.length, before);
   // An answer compressed on the way would reach Git larger than the bytes counted.
   compress = true;
@@ -1019,7 +1068,7 @@ test("Git's forwarder holds what an answer to a pack request brings past the cou
   const tunnel = await openTunnel(gitRemote, githubAddress, 5000, () => {}, connect);
   t.after(() => tunnel.close());
   tunnel.holdAfter(1000, 5000);
-  const { answer, finished } = ask(tunnel.url + packPath, "POST", "0032want 0123456789012345678901234567890123456789\n00000009done\n");
+  const { answer, finished } = ask(tunnel.url + packPath, "POST", "0032want 0123456789012345678901234567890123456789\n00000009done\n", tunnel.authorization);
   // The read that crosses the allowance is the one held, however the 3,000 bytes were split.
   await until(() => tunnel.received > 1000, "the forwarder to read past the allowance");
   // Fifty turns of the event loop give anything the forwarder wrote time to reach the client.
@@ -1041,13 +1090,13 @@ test("Git's forwarder passes the list of refs whatever its size and gives each p
   const tunnel = await openTunnel(gitRemote, githubAddress, 100000, () => {}, connect);
   t.after(() => tunnel.close());
   tunnel.holdAfter(1000, 100000);
-  const whole = async (where: string, method = "GET", body = "") => (await within(ask(tunnel.url + where, method, body).finished, `the answer to ${method} ${where}`)).got;
+  const whole = async (where: string, method = "GET", body = "") => (await within(ask(tunnel.url + where, method, body, tunnel.authorization).finished, `the answer to ${method} ${where}`)).got;
   assert.equal(await whole(refsPath), 2000);
   assert.equal(await whole(packPath, "POST", "0014command=ls-refs\n0000"), 2000);
   // Each answer that could bring a pack has the allowance to itself: two of 800 bytes pass.
   assert.equal(await whole(packPath, "POST", "0011command=fetch0000"), 800);
   assert.equal(await whole(packPath, "POST", "0011command=fetch0000"), 800);
-  const { answer, finished } = ask(tunnel.url + packPath, "POST", "0011command=fetch0000");
+  const { answer, finished } = ask(tunnel.url + packPath, "POST", "0011command=fetch0000", tunnel.authorization);
   await until(() => tunnel.received === 7100, "the forwarder to read the last answer");
   for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setTimeout(resolve, 1));
   assert.ok(answer.got <= 1000, `${answer.got} bytes passed before release`);

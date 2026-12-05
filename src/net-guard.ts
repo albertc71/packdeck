@@ -164,6 +164,8 @@ export function stopReason(signal: AbortSignal): PackdeckError {
 export interface Tunnel {
   // Where Git sends its requests for the repository, in place of the repository's own address.
   url: string;
+  // The Authorization header's value every request must carry.
+  authorization: string;
   // The bytes the source has sent through every request so far.
   readonly received: number;
   // From now on, holds what the source sends in answer to a request that can bring a pack once
@@ -181,13 +183,16 @@ export interface Tunnel {
 // which answers can bring a pack: those to upload-pack's requests with a body, other than a request
 // for the list of refs. It counts what the source sends; once that passes maxBytes it stops every
 // request and calls overLimit, so Git cannot keep writing past the limit while nothing is watching.
-// Other programs on this computer can reach the port too, so a request is served only on the
-// random path in url, which is handed to Git alone.
+// Other programs on this computer can reach the port too, so a request is served only with the
+// random authorization, which is handed to Git alone. It is a header rather than part of url,
+// because Git passes the address its remote helper uses as an argument, which other programs can
+// see and Git's trace records, while Git's traces hide Authorization headers.
 export function openTunnel(remote: URL, address: ResolvedAddress, maxBytes: number, overLimit: () => void, connect: NonNullable<NetworkOptions["connect"]> = defaultConnect): Promise<Tunnel> {
   let received = 0;
   let holdBytes: number | null = null;
   const held: (() => void)[] = [];
-  const secret = Buffer.from(`/${randomBytes(32).toString("hex")}`);
+  const authorization = `Bearer ${randomBytes(32).toString("hex")}`;
+  const secret = Buffer.from(authorization);
   const repository = remote.pathname.replace(/\/+$/, "");
   const port = Number(remote.port || 443);
   const host = remote.hostname.replace(/^\[|\]$/g, "");
@@ -201,13 +206,14 @@ export function openTunnel(remote: URL, address: ResolvedAddress, maxBytes: numb
   const closeAll = () => { for (const item of open) item.destroy(); };
   const server = http.createServer((request, response) => {
     track(response);
-    const given = Buffer.from(request.url ?? "", "latin1");
-    const target = given.length > secret.length && timingSafeEqual(given.subarray(0, secret.length), secret) ? given.subarray(secret.length).toString("latin1") : null;
+    const given = Buffer.from(request.headers.authorization ?? "", "latin1");
+    const known = given.length === secret.length && timingSafeEqual(given, secret);
+    const target = request.url;
     // The dumb protocol, which downloads whole packs and loose objects by name, is never passed on.
     const allowed = (request.method === "GET" && target === `${repository}/info/refs?service=git-upload-pack`) || (request.method === "POST" && target === `${repository}/git-upload-pack`);
-    if (!allowed) {
+    if (!known || !allowed) {
       request.resume();
-      response.writeHead(target === null ? 403 : 404).end();
+      response.writeHead(known ? 404 : 403).end();
       return;
     }
     // A request for the list of refs starts with that command, in protocol version 2's framing.
@@ -270,7 +276,8 @@ export function openTunnel(remote: URL, address: ResolvedAddress, maxBytes: numb
     server.listen(0, "127.0.0.1", () => {
       const { port: local } = server.address() as net.AddressInfo;
       resolve({
-        url: `http://127.0.0.1:${local}${secret.toString("latin1")}`,
+        url: `http://127.0.0.1:${local}`,
+        authorization,
         get received() { return received; },
         holdAfter(bytes, limit) {
           holdBytes = bytes;

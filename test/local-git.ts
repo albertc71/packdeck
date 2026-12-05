@@ -83,7 +83,7 @@ export function githubCertificate() {
 // http-backend. Git's file transport starts upload-pack through sh.exe on Windows, which fails
 // now and then before it runs; http-backend starts upload-pack as Git itself, with no shell, on
 // every platform.
-export type FixtureServer = { sent: number; oldProtocol?: boolean; atStart?: (draft: string) => void; hold?: () => boolean; held?: number; openAtTeardown?: number };
+export type FixtureServer = { sent: number; oldProtocol?: boolean; atStart?: (draft: string) => void; hold?: () => boolean; held?: number; openAtTeardown?: number; dials?: { address: ResolvedAddress; port: number; servername: string | undefined }[] };
 
 function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: number; errors: string[]; close: () => Promise<void> }> {
   const errors: string[] = [];
@@ -224,7 +224,8 @@ export function gitTrace(dir: string): { commands: string[]; started: string[] }
 // `seen.oldProtocol` makes it answer as a host that speaks only version 0 of Git's protocol.
 // `seen.atStart` is given the draft's folder before Git runs. Each request for which `seen.hold`
 // answers true is never answered: `seen.held` counts them, and `seen.openAtTeardown` how many
-// were still open when the fixture's server was stopped. A
+// were still open when the fixture's server was stopped. `seen.dials` gets what Packdeck's
+// forwarder asked to connect to, which the fixture's server stands in for. A
 // failure other than Packdeck's own refusal reports what the fixture saw, so a fixture fault is
 // told apart from a product one.
 export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, source = "https://github.com/example/skills", options: StageOptions = {}, config: [string, string][] = [], seen: FixtureServer = { sent: 0 }) {
@@ -234,7 +235,10 @@ export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, sou
   // other request goes to the caller's transport, or gets 404.
   const network: NetworkOptions = {
     lookup: async () => [githubAddress],
-    connect: (_address, _port, servername) => tls.connect({ host: "127.0.0.1", port: served.port, servername, ca: githubCertificate().cert }),
+    connect: (address, port, servername) => {
+      seen.dials?.push({ address, port, servername });
+      return tls.connect({ host: "127.0.0.1", port: served.port, servername, ca: githubCertificate().cert });
+    },
     ...options.network,
     transport: async (url, address, signal) => url.href === refList ? answer(200) : options.network?.transport ? options.network.transport(url, address, signal) : answer(404),
   };
