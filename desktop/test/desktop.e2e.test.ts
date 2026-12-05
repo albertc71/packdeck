@@ -474,7 +474,7 @@ test("a refused command time limit shows its reason in the panel", { timeout: 60
 // Intent: the AI runner's plan: a Send can be cancelled, and quitting stops it and applies nothing. The Send
 // here waits for its sign-in's refresh, held by this test process, with no network call, so without the stop
 // the quit would wait for the lock's own one-minute limit. Closing the last window quits on every system.
-test("quitting during a running Send stops it at once and applies nothing", { timeout: 60_000 }, async (t) => {
+test("quitting during a running Send stops it at once and applies nothing", { timeout: 120_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const engine = engineFromEnv({ ...inherited, ...env });
@@ -493,17 +493,40 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
   const app = await launch(t, root, env);
   const main = await mainPid(app);
   const sending = app.page.evaluate(([id, sha256]) => (window as any).packdeckRequest("packdeck.send", { id, agent: "codex", request: sha256, text: "Only testing skills" }), [mix.id, shown.sha256!]).catch(() => undefined);
-  await new Promise((resolve) => setTimeout(resolve, 1000));
-  assert.equal(alive(main), true, "the Send was still waiting when the window closed");
-  const closedAt = Date.now();
-  app.page.evaluate(() => window.close()).catch(() => undefined);
-  await until("the app to quit", Date.now() + 20_000, () => !alive(main));
-  assert.ok(Date.now() - closedAt < 10_000, `quit took ${Date.now() - closedAt} ms`);
+  // The Send's own claim on the lock, waiting beside the test's, shows it reached the refresh.
+  await until("the Send to wait for the sign-in's lock", Date.now() + 20_000, () => fs.readdirSync(env.PACKDECK_ACCOUNTS_HOME!).some((name) => name.startsWith(".codex-claim-")));
+  await quitWithin(app, main, 30_000);
   await sending;
   assert.equal(engine.inspectDraft(mix.id).selection, null);
   assert.equal(JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")).token, "held-by-the-test");
   assert.equal(accounts.read("codex")!.refresh, "expired-refresh");
 });
+
+// Intent: the AI runner's plan: a sign-in can be cancelled, and quitting stops it at once, also when the panel
+// has asked for no answer since it showed the link, so no request of the panel's keeps the quit waiting.
+test("quitting during a sign-in the panel is not waiting on stops it at once and saves nothing", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
+  const app = await launch(t, root, env);
+  const main = await mainPid(app);
+  const started = await app.page.evaluate(() => (window as any).packdeckRequest("packdeck.account.connect", { route: "codex" }));
+  assert.match(started.event.url, /^https:\/\/auth\.openai\.com\/oauth\/authorize\?/);
+  await quitWithin(app, main, 30_000);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false);
+});
+
+// Quits as each system's Quit does: closing the last window on Windows, and on macOS and Linux the SIGTERM
+// Electron treats as its menu's Quit, since closing the window does not quit on macOS. Packdeck stops its AI
+// work within two seconds, but Electron's own shutdown after that took up to 15 seconds on a busy Windows PC,
+// so the bound tells a quit at once apart from one held for the sign-in lock's 60-second wait.
+async function quitWithin(app: App, main: number, ms: number): Promise<void> {
+  assert.equal(alive(main), true, "the app was running when asked to quit");
+  const askedAt = Date.now();
+  if (windows) app.page.evaluate(() => window.close()).catch(() => undefined);
+  else process.kill(main, "SIGTERM");
+  await until("the app to quit", Date.now() + 50_000, () => !alive(main));
+  assert.ok(Date.now() - askedAt < ms, `quit took ${Date.now() - askedAt} ms`);
+}
 
 // The packaging config's fuses must be what the packaged app carries.
 test("the packaged app carries every configured fuse", { skip: (!packaged || packaged.endsWith(".AppImage")) && "needs an unpacked packaged app in PACKDECK_DESKTOP_EXE" }, async () => {
