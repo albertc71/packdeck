@@ -471,6 +471,9 @@ export class Collector implements Sink {
   // Kept apart from findings, so no display cap can drop a switch-on restriction or a part.
   private blocked = new Map<string, SwitchOnBlock>();
   parts = new Set<PartKind>();
+  // Files that belong to a plugin's parts rather than to a skill: manifests, hook and tool server configs, and the
+  // files in command, subagent and hook folders. Kept apart from findings, like parts.
+  partFiles = new Set<string>();
   private counts = new Map<string, number>();
 
   add(finding: Finding): Finding | null {
@@ -502,6 +505,7 @@ export interface ScanResult {
   truncated: number;
   switchOnBlocked: SwitchOnBlock[];
   parts: PartKind[];
+  partFiles: string[];
 }
 
 export interface ScanOptions {
@@ -586,7 +590,7 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
     if (total > LIMITS.skillBytes) sink.add({ rule: "oversize", severity: "blocker", file: skills.find((item) => item.key === skill)!.folder || ".", line: null, message: `The skill holds ${total} bytes; the limit is ${LIMITS.skillBytes}.`, skill });
   }
   scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts, label);
-  return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts] };
+  return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts], partFiles: [...out.partFiles].sort() };
 }
 
 // Local files an instruction relies on: Markdown link and image targets, reference definitions ([id]: target),
@@ -816,19 +820,29 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     placed.set(finding.file!, items);
   };
   const resolve = (base: string, item: string) => path.posix.normalize(path.posix.join(base === "." ? "" : base, posix(item).replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "")));
-  const holdsFiles = (target: string) => target !== ".." && !target.startsWith("../") && inventory.some((file) => file === target || file.startsWith(target === "." ? "" : target + "/"));
+  const filesAt = (target: string) => (target === ".." || target.startsWith("../") ? [] : inventory.filter((file) => file === target || file.startsWith(target === "." ? "" : target + "/")));
+  const holdsFiles = (target: string) => filesAt(target).length > 0;
+  const known = new Set(inventory);
+  const mark = (files: string[]) => { for (const file of files) out.partFiles.add(label(file)); };
   const visit = (relative: string, kind: ConfigKind) => {
     const base = path.posix.basename(relative);
     const role = kind !== "any" ? kind : base === "plugin.json" ? "manifest" : base === "hooks.json" ? "hooks" : base === ".lsp.json" ? "lspServers" : "mcpServers";
     if (seen.has(`${relative}\0${role}`)) return;
     seen.add(`${relative}\0${role}`);
+    if (known.has(relative)) mark([relative]);
+    const folder = path.posix.dirname(relative);
+    const pluginRoot = path.posix.basename(folder).startsWith(".") ? path.posix.dirname(folder) : folder;
+    // A manifest makes its own folder, such as .claude-plugin, and its root's hook, command and subagent folders plugin
+    // parts, even when it cannot be read.
+    if (role === "manifest" && known.has(relative)) {
+      if (folder !== pluginRoot) mark(filesAt(folder));
+      for (const part of ["hooks", "commands", "agents"]) mark(filesAt(resolve(pluginRoot, part)));
+    }
     const text = texts.get(relative);
     if (text === undefined) return;
     if (!parsed.has(relative)) parsed.set(relative, parseConfig(text));
     const record = parsed.get(relative);
     if (!record) return;
-    const folder = path.posix.dirname(relative);
-    const pluginRoot = path.posix.basename(folder).startsWith(".") ? path.posix.dirname(folder) : folder;
     const follow = (declared: unknown, as: Exclude<ConfigKind, "any">) => {
       const items = Array.isArray(declared) ? declared : [declared];
       items.forEach((item, index) => {
@@ -845,6 +859,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const declared = record[part];
         const inline = Boolean(declared) && typeof declared === "object" && !Array.isArray(declared) && Object.keys(declared as object).length > 0;
         const named = (Array.isArray(declared) ? declared : [declared]).filter((item): item is string => typeof item === "string" && item.trim() !== "").map((item) => resolve(pluginRoot, item));
+        for (const target of named) mark(filesAt(target));
         if (inline || [...named, resolve(pluginRoot, part)].some(holdsFiles)) out.parts.add(part);
       }
       if (record.hooks) follow(record.hooks, "hooks");

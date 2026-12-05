@@ -65,27 +65,51 @@ const CREDENTIAL_TEXT = [
 ];
 
 // A credential field written with its value, in any common notation: password = hunter-secret, DB_PASSWORD=...,
-// "Authorization": "Bearer ...", apiKey: '...'. A name may carry a prefix such as db_ or client-.
+// "Authorization": "Bearer ...", apiKey: '...'. A name may carry a prefix such as db_ or client-. The field may
+// also sit inside JSON text, where its quotes are written \" and a line break \n ends an unquoted value.
 const FIELD_NAMES = "password|passwd|passphrase|pwd|secret|token|authorization|api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token";
-const CREDENTIAL_FIELD = new RegExp(String.raw`(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*(?:${FIELD_NAMES})["']?\s*[:=]\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|((?:Bearer|Basic|Token)\s+[^\s,;}\])]+|[^\s,;}\])]+))`, "gi");
+const CREDENTIAL_FIELD = new RegExp(String.raw`(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*(?:${FIELD_NAMES})\\?["']?[ \t]*[:=][ \t]*(?:\\"([^"\\\r\n]*)\\"|"([^"\r\n]*)"|'([^'\r\n]*)'|((?:(?:Bearer|Basic|Token)[ \t]+)?(?:<[^<>\r\n]*>|\$?\{\{[^{}\r\n]*\}\}|\$\{[^{}\r\n]*\})|(?:Bearer|Basic|Token)[ \t]+[^\s,;}\])\\"]+|[^\s,;}\])\\"]+))`, "gi");
 
-// What a field holds when it is not a credential: a placeholder such as <your key>, ${KEY}, {{key}}, %KEY% or ***,
-// a type or plain word such as string or required, or, unquoted, code that reads it from somewhere such as
-// process.env.KEY or getToken().
-function realValue(raw: string, quoted: boolean): boolean {
-  const value = raw.replace(/^(?:Bearer|Basic|Token)\s+/i, "").trim();
-  if (value.length < 8) return false;
-  if (/[<>{}$%]|\*{3}|\.{3}/.test(value)) return false;
-  if (/your|example|placeholder|change-?me|redacted|dummy|sample|xxxx/i.test(value)) return false;
-  if (/^(?:required|optional|string|boolean|number|undefined|null|none|true|false|empty|unset)$/i.test(value)) return false;
-  if (!quoted && /[.()[\]]/.test(value)) return false;
+// A field's value is a credential unless the whole value is one of these forms; a value that only contains one,
+// such as p@ss<word>, is still a credential, and so is a short one. Placeholders: <your key>, ${KEY}, ${{ secrets.KEY }},
+// {{key}}, %KEY%, $KEY, [REDACTED], ***, ..., xxxx, or words such as YOUR_API_KEY or change-me.
+const PLACEHOLDER_FORMS = [/^<[^<>]*>$/, /^\$\{[^{}]*\}$/, /^\$?\{\{[^{}]*\}\}$/, /^%[A-Za-z0-9_]+%$/, /^\$[A-Za-z_][A-Za-z0-9_]*$/, /^\[[A-Za-z _-]*\]$/, /^\*+$/, /^\.{3,}$/, /^x{3,}$/i];
+const PLACEHOLDER_WORDS = new Set(["your", "my", "the", "a", "an", "example", "sample", "dummy", "placeholder", "changeme", "change", "me", "redacted", "here", "goes", "replace", "with", "fake", "test", "api", "key", "token", "secret", "password", "pass", "value", "access", "auth", "client", "private", "bearer"]);
+const PLACEHOLDER_MARKS = new Set(["your", "my", "example", "sample", "dummy", "placeholder", "changeme", "change", "redacted", "replace", "fake"]);
+const TYPE_WORDS = /^(?:required|optional|string|str|boolean|bool|number|int|integer|undefined|null|nil|none|true|false|empty|unset)$/i;
+const FIELD_WORD = new RegExp(`(?:${FIELD_NAMES}|key)`, "i");
+// Unquoted code that reads the value from elsewhere: process.env.KEY, os.environ["KEY"], config.apiKey, getToken(),
+// or a variable named for the field, as in password = password or token: user.token.
+const CODE_ROOT = /^(?:process\.env|import\.meta\.env|os\.environ|env|config|settings|options|opts|args|vars|secrets|inputs|credentials|context|ctx|this|self)(?:\.[A-Za-z_$][\w$]*|\[[^\]]*\])+$/;
+const CALL = /^[A-Za-z_$][\w$.]*\([^()]*\)$/;
+const NAMED_REFERENCE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
+
+function placeholder(value: string): boolean {
+  if (PLACEHOLDER_FORMS.some((form) => form.test(value)) || TYPE_WORDS.test(value)) return true;
+  const words = value.toLowerCase().split(/[-_ .]+/).filter(Boolean);
+  return words.length > 0 && words.every((word) => PLACEHOLDER_WORDS.has(word)) && words.some((word) => PLACEHOLDER_MARKS.has(word));
+}
+
+// rest is what follows an unquoted value on its line: a plain word followed by more words is prose, such as
+// "the password: never log it", not a value.
+function realValue(raw: string, quoted: boolean, rest: string): boolean {
+  const value = raw.replace(/^(?:Bearer|Basic|Token)[ \t]+/i, "").trim();
+  if (value === "" || placeholder(value)) return false;
+  if (quoted) return true;
+  // An unquoted value may end a sentence, as in secret: required.
+  const word = value.replace(/[.,!?]+$/, "");
+  if (word === "" || placeholder(word)) return false;
+  if (CODE_ROOT.test(word) || CALL.test(word)) return false;
+  if (NAMED_REFERENCE.test(word) && FIELD_WORD.test(word.split(".").pop()!)) return false;
+  if (/^[A-Za-z]+$/.test(word) && /^[ \t]+[A-Za-z]/.test(rest)) return false;
   return true;
 }
 
 function credentialField(text: string): boolean {
   for (const match of text.matchAll(CREDENTIAL_FIELD)) {
-    const quoted = match[1] ?? match[2];
-    if (realValue(quoted ?? match[3], quoted !== undefined)) return true;
+    const quoted = match[1] ?? match[2] ?? match[3];
+    const end = match.index + match[0].length;
+    if (realValue(quoted ?? match[4], quoted !== undefined, text.slice(end, text.indexOf("\n", end) === -1 ? undefined : text.indexOf("\n", end)))) return true;
   }
   return false;
 }
@@ -131,6 +155,7 @@ export function shareFiles(root: string, relatives: string[]): { shared: SharedF
     try { text = decoder.decode(fs.readFileSync(file)); } catch { leave("not UTF-8 text"); continue; }
     if (text.includes("\0")) { leave("not text"); continue; }
     if (credentialIn(text)) { leave("looks like it holds a credential"); continue; }
+    if (ambiguousPathIn(text)) { leave(`it ${AMBIGUOUS_PATH}`); continue; }
     if (shared.length >= SHARE_LIMITS.files) { leave(`more than ${SHARE_LIMITS.files} files`); continue; }
     const size = Buffer.byteLength(text, "utf8");
     if (total + size > SHARE_LIMITS.totalBytes) { leave(`over ${SHARE_LIMITS.totalBytes} bytes in total`); continue; }
@@ -152,10 +177,17 @@ export function agentLabels(agents: AgentId[]): string {
 const LIBRARY_CLASH = "The library already has another skill with this name; one profile cannot hold both, so give this skill a different name.";
 const libraryClash = (finding: CheckReport["findings"][number]) => finding.rule === "name-clash" && finding.file === null && !finding.clash;
 
-export function findingsText(checks: CheckReport | null, sharedFiles?: string[]): string {
+// A fix request also takes the findings about the draft as a whole, such as a name clash, and about a shared skill's
+// folder, such as its size, since the reply must clear them too.
+export function findingsText(checks: CheckReport | null, sharedFiles?: string[], forFix = false): string {
   if (!checks) return "[]";
-  const inScope = (finding: CheckReport["findings"][number]) => !sharedFiles || (finding.file !== null && sharedFiles.includes(finding.file));
-  const findings = checks.findings.filter((finding) => inScope(finding) && !credentialIn(finding.message));
+  const inScope = (finding: CheckReport["findings"][number]) => {
+    if (!sharedFiles) return true;
+    if (finding.file === null) return forFix;
+    return sharedFiles.includes(finding.file) || (forFix && sharedFiles.some((file) => file.startsWith(`${finding.file}/`)));
+  };
+  // A review leaves out a finding that names an ambiguous path; a fix keeps it, so the request is refused instead.
+  const findings = checks.findings.filter((finding) => inScope(finding) && !credentialIn(finding.message) && (forFix || !ambiguousPathIn(finding.message)));
   return JSON.stringify(findings.map((finding) => ({
     rule: finding.rule,
     severity: finding.severity,
@@ -187,7 +219,7 @@ export interface DraftRequest {
 const SEP = String.raw`(?:\\+|/)`;
 const WORD_END = String.raw`[^\s"'<>|*?\\/:]*[^\s"'<>|*?\\/:.,;]`;
 const WORD = String.raw`[^\s"'<>|*?\\/:]+`;
-const LAST = String.raw`(?:(?:${WORD} +){0,3}${WORD}\.[A-Za-z0-9]{1,8}(?![^\s"'<>|*?\\/:])|${WORD_END})`;
+const LAST = String.raw`(?:(?:${WORD} +){0,3}${WORD}\.[A-Za-z0-9]{1,8}(?=[.,;!?)\]]*(?:[\s"'<>|*?\\/:]|$))|${WORD_END})`;
 const INNER = String.raw`[^"'<>|*?\\/:\r\n\t]*[^\s"'<>|*?\\/:]`;
 const FIRST = String.raw`[^\s"'<>|*?\\/:]+`;
 const SYSTEM = "(?:usr|bin|sbin|etc|dev|proc|sys|lib|lib64)(?![^/\\s])";
@@ -198,6 +230,25 @@ const LOCAL_PATHS = [
   new RegExp(String.raw`(?<![\w.~$/\\-])/(?!${SYSTEM})${FIRST}(?:/${INNER}(?=/))*/${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\-])/root(?![\w-])`, "g"),
 ];
+
+// A local path written without quotes whose last name has no file extension and is followed by more words, as in
+// C:\Notes\Secret Plans then more: the words may be the rest of the name or the sentence, so no cleaning can tell
+// which part is private. Such text is never sent: a build or fix request is refused and a review leaves the file
+// or finding out. A quoted Windows path is cleaned whole, so it is not ambiguous.
+const AFTER_PATH = /^[ \t]+[^\s"'<>|*?\\/:,;.!?)\]}]/;
+const ENDS_IN_EXTENSION = /\.[A-Za-z0-9]{1,8}$/;
+
+export function ambiguousPathIn(text: string): boolean {
+  const rest = text.replace(LOCAL_PATHS[0], "<local path>");
+  for (const pattern of LOCAL_PATHS.slice(1, 4)) {
+    for (const match of rest.matchAll(pattern)) {
+      if (!ENDS_IN_EXTENSION.test(match[0]) && AFTER_PATH.test(rest.slice(match.index + match[0].length))) return true;
+    }
+  }
+  return false;
+}
+
+export const AMBIGUOUS_PATH = "names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it";
 
 // The folders a request must never name: this computer's home folder, the Packdeck library, the temporary folder
 // and any other folder the caller names, such as an imported folder, then any other local path. A file's own text
@@ -229,6 +280,12 @@ export function visible(text: string): string {
   return text.replace(/\r\n/g, "\n").replace(INVISIBLE, (match) => Array.from({ length: match.length }, (_, index) => `\\u${match.charCodeAt(index).toString(16).padStart(4, "0")}`).join(""));
 }
 
+// A file path is shown on one line, so a line feed or tab in a file name is written as an escape too: otherwise a
+// name could add lines to a list of paths.
+export function pathLabel(relative: string): string {
+  return visible(relative).replace(/[\n\t]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 // Values a prompt receives as JSON text.
 const JSON_VALUES = new Set(["findings", "files", "compatibility"]);
 
@@ -243,6 +300,12 @@ export function finishRequest(
   reply: string,
   folders: string[] = [],
 ): DraftRequest {
+  const strings = (value: unknown): string[] => typeof value === "string" ? [value]
+    : Array.isArray(value) ? value.flatMap(strings)
+    : value && typeof value === "object" ? Object.entries(value).flatMap(([key, item]) => [key, ...strings(item)])
+    : [];
+  const raw = Object.entries(values).flatMap(([key, value]) => (JSON_VALUES.has(key) ? strings(JSON.parse(value)) : [value]));
+  if (raw.some(ambiguousPathIn)) throw new PackdeckError(`the request ${AMBIGUOUS_PATH}`);
   const local = (value: string) => withoutLocalPaths(value, home, folders);
   // Paths are cleaned in each value before it is placed, and in each string of a JSON value before it is written
   // as JSON: in JSON text a line break is \n, which a Windows path pattern would read as one more folder.
@@ -252,7 +315,7 @@ export function finishRequest(
     : value;
   const placed = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, JSON_VALUES.has(key) ? JSON.stringify(leaves(JSON.parse(value)), null, 2) : local(value)]));
   const rendered = renderPrompt(promptId, placed);
-  const clean = (value: string) => visible(local(value));
+  const clean = (value: string) => pathLabel(local(value));
   const text = visible(rendered.text);
   // The parts are screened one by one; this holds the whole finished text to the same rule, so a credential that
   // reached it some other way, such as in a skill name, stops the request instead of going out.

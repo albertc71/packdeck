@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { PackdeckError } from "./store.ts";
 import { engineFromEnv } from "./engine.ts";
-import { visible } from "./draft-requests.ts";
+import { pathLabel, visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
@@ -41,7 +41,7 @@ async function main(): Promise<void> {
     if (!asJson && request && typeof request === "object" && "prompt" in request && "shared" in request) {
       const { prompt, omitted, reply } = request as { prompt: { text: string }; omitted: { path: string; reason: string }[]; reply: string };
       process.stdout.write(prompt.text + "\n");
-      for (const item of omitted) console.error(`left out ${item.path}: ${item.reason}`);
+      for (const item of omitted) console.error(`left out ${pathLabel(item.path)}: ${item.reason}`);
       console.error(reply);
       return;
     }
