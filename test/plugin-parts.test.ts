@@ -2626,3 +2626,93 @@ test("an Antigravity install is not recorded for a home that leads elsewhere by 
   assert.deepEqual(recorded.filter((key) => key.startsWith(fs.realpathSync.native(second))), []);
   assert.ok(effects.includes(`Antigravity's copy at ${path.join(fs.realpathSync.native(first), "plugins", "pd-work")} could not be checked after its install, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck does not count it as its own; it may still run hooks or tool servers`), effects.join("\n"));
 });
+
+// agy opens the Antigravity home by its usual route, so once that route leads to another folder than the one whose
+// copies the switch checked, agy is sent nothing for a profile's plugin: the copy it would change was never checked.
+test("agy is sent nothing once the Antigravity home leads to another folder than the one checked", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const [first, second] = [path.join(root, "gemini-first"), path.join(root, "gemini-second")];
+  for (const folder of [first, second]) fs.mkdirSync(folder);
+  fs.mkdirSync(path.dirname(homes.gemini), { recursive: true });
+  fs.symlinkSync(first, homes.gemini, "junction");
+  const sent: string[][] = [];
+  const runner: CommandRunner = {
+    run: (agent, args) => {
+      if (agent === "agy") sent.push(args);
+      agyInstall(homes, agent, args);
+      // Claude's install runs just before agy's; the Antigravity home is pointed at another folder then.
+      if (agent === "claude" && args[1] === "install") {
+        fs.unlinkSync(homes.gemini);
+        fs.symlinkSync(second, homes.gemini, "junction");
+      }
+      return success;
+    },
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  const { effects } = engine.on("Work");
+  assert.deepEqual(sent.filter((args) => args.includes("pd-work") || args.some((arg) => arg.endsWith("pd-work"))), []);
+  assert.ok(!fs.existsSync(path.join(second, "plugins", "pd-work")));
+  const copy = path.join(fs.realpathSync.native(first), "plugins", "pd-work");
+  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+});
+
+// Codex's settings are written only where no copy of a profile's plugin is one this library cannot verify it
+// installed, checked at the very place they are about to be written, though the Codex home led elsewhere as the switch began.
+test("codex settings are not written beside a copy Packdeck did not install, though the home moved there during the switch", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const [first, second] = [path.join(root, "codex-first"), path.join(root, "codex-second")];
+  for (const folder of [first, second]) fs.mkdirSync(folder);
+  // A copy installed by hand in the second home, in the version folder Codex's cache uses.
+  fs.mkdirSync(path.join(second, "plugins", "cache", "packdeck", "pd-work", "0.1.0"), { recursive: true });
+  fs.mkdirSync(path.dirname(homes.codex), { recursive: true });
+  fs.symlinkSync(first, homes.codex, "junction");
+  const sent: string[][] = [];
+  let moved = false;
+  const engine = openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: [root],
+    registerWithCli: true,
+    runner: { run: (agent, args) => (agent === "codex" && sent.push(args), success) },
+    beforeWrite: (file) => {
+      // Claude's settings are written before Codex's; the Codex home is pointed at the second folder then.
+      if (moved || path.basename(file) !== "settings.json") return;
+      moved = true;
+      fs.unlinkSync(homes.codex);
+      fs.symlinkSync(second, homes.codex, "junction");
+    },
+  });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  assert.throws(() => engine.on("Work"), /Codex plugin pd-work@packdeck is installed, but this Packdeck library cannot verify it installed that copy/);
+  assert.ok(moved);
+  assert.ok(!fs.existsSync(path.join(second, "config.toml")));
+  assert.deepEqual(sent, []);
+});
+
+// Codex's cached copy counts as Packdeck's only on a route from the Codex home with no link: a cache folder moved and
+// linked back holds the very folder Packdeck's install left, yet restore does not ask Codex to remove it.
+test("restore does not remove a Codex copy whose cache folder is reached through a link", (t) => {
+  const sent: string[][] = [];
+  const { homes, engine } = withRunner(t, (homes, agent, args) => {
+    if (agent === "codex") sent.push(args);
+    if (agent === "codex" && args[1] === "add") codexAdd(homes, args[2]);
+  });
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck");
+  assert.ok(fs.readdirSync(path.join(cache, "pd-work")).length > 0);
+  const moved = path.join(homes.codex, "plugins", "cache-moved");
+  fs.renameSync(cache, moved);
+  fs.symlinkSync(moved, cache, "junction");
+  sent.length = 0;
+  engine.restore();
+  assert.deepEqual(sent.filter((args) => args[1] === "remove"), []);
+  assert.match(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /\[plugins\."pd-work@packdeck"\]/);
+});
