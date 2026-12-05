@@ -505,18 +505,33 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
 });
 
 // Intent: the AI runner's plan: a sign-in can be cancelled, and quitting stops it at once, also when the panel
-// has asked for no answer since it showed the link, so no request of the panel's keeps the quit waiting. That the
-// quit waits for the engine's acknowledgement is owned by test/desktop-requests.test.ts.
-test("quitting during a sign-in the panel is not waiting on stops it at once and saves nothing", { timeout: 120_000 }, async (t) => {
+// has asked for no answer since it showed the link, so no request of the panel's keeps the quit waiting. The
+// ChatGPT return address was free before the app started and answers once the sign-in starts, so Packdeck
+// opened it; after the quit nothing answers there. That the quit waits for the engine's acknowledgement is
+// owned by test/desktop-requests.test.ts.
+test("quitting during a sign-in the panel is not waiting on stops it at once, closes its return address and saves nothing", { timeout: 120_000 }, async (t) => {
+  if (await answers(1455)) return t.skip("another program holds the ChatGPT return port 1455");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const app = await launch(t, root, env);
   const main = await mainPid(app);
   const started = await app.page.evaluate(() => (window as any).packdeckRequest("packdeck.account.connect", { route: "codex" }));
   assert.match(started.event.url, /^https:\/\/auth\.openai\.com\/oauth\/authorize\?/);
+  assert.equal(started.portBusy, false);
+  assert.equal(await answers(1455), true, "the sign-in opened its return address");
   await quitWithin(app, main, 30_000);
+  assert.equal(await answers(1455), false, "the return address closed with the quit");
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false);
 });
+
+// Whether something accepts a connection on a local TCP port.
+async function answers(port: number): Promise<boolean> {
+  const socket = net.connect(port, "127.0.0.1");
+  // once() rejects when the socket reports an error first, as a refused connection does.
+  const result = await once(socket, "connect").then(() => true, () => false);
+  socket.destroy();
+  return result;
+}
 
 // Quits as each system's Quit does: closing the last window on Windows, and on macOS and Linux the SIGTERM
 // Electron treats as its menu's Quit, since closing the window does not quit on macOS. Packdeck stops its AI

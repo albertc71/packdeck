@@ -507,8 +507,9 @@ test("the accounts folder is refused inside or around the library, through a lin
 });
 
 // Intent: the approved plan's "Folder owner-only, file owner-only": a reused folder or file that someone else
-// may open is refused for every use, and Packdeck leaves the access it found as it was.
-test("an accounts folder or account file that another account may open is refused for list, routes, Send, refresh and saving", async (t) => {
+// may open is refused for every use, and Packdeck leaves the access it found as it was. A sign-in into such a
+// store is refused before it starts, so the person never approves one that could not be kept.
+test("an accounts folder or account file that another account may open is refused for list, routes, connect, Send, refresh and saving", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const icacls = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
   // Everyone (S-1-1-0) may read, as a folder shared by hand would allow; elsewhere, group and others may read.
@@ -534,15 +535,27 @@ test("an accounts folder or account file that another account may open is refuse
     await assert.rejects(freshAccount(store, "grok", { endpoints: provider.endpoints }), /can be opened by other/);
     await assert.rejects(engine.send(mix.id, { agent: "grok", sha256: shown.sha256!, text: "Only testing skills" }), /can be opened by other/);
     assert.throws(() => store.save({ route: "grok", access: "a", refresh: "r", expires: 1, connectedAt: 1 }), /can be opened by other/);
+    for (const route of ["codex", "grok"]) assert.throws(() => engine.connect(route, { emit: () => assert.fail("the sign-in started") }), /can be opened by other/, route);
     assert.equal(access(target), found);
   }
+  // An open folder with no account in it yet: every route is off and says why, and no sign-in starts.
+  fs.rmSync(path.join(accountsHome, "grok.json"));
+  open(accountsHome);
+  const found = access(accountsHome);
+  for (const route of engine.routes().filter((route) => route.agent === "codex" || route.agent === "grok")) {
+    assert.equal(route.state, "off");
+    assert.match(route.note, /the accounts folder .* can be opened by other/, route.agent);
+  }
+  assert.throws(() => engine.accounts(), /can be opened by other/);
+  for (const route of ["codex", "grok"]) assert.throws(() => engine.connect(route, { emit: () => assert.fail("the sign-in started") }), /can be opened by other/, route);
+  assert.equal(access(accountsHome), found);
   assert.equal(provider.seen.length, 0);
   // A folder made before Packdeck used it, with the access its parent passes down, is refused as it stands.
   const reused = path.join(path.dirname(accountsHome), "reused-accounts");
   fs.mkdirSync(reused, { mode: 0o755 });
-  const found = access(reused);
+  const foundReused = access(reused);
   assert.throws(() => openAccounts(reused, homes.packdeck).save({ route: "grok", access: "a", refresh: "r", expires: 1, connectedAt: 1 }), /can be opened by other/);
-  assert.equal(access(reused), found);
+  assert.equal(access(reused), foundReused);
   assert.deepEqual(fs.readdirSync(reused), []);
 });
 
@@ -593,6 +606,15 @@ test("an accounts folder or file another Windows account owns is refused, also a
   foreign.add(home);
   assert.throws(() => store.read("grok"), /the accounts folder .* belongs to another account/);
   assert.throws(() => store.save({ ...account, access: "xai-access-3" }), /the accounts folder .* belongs to another account/);
+
+  // Every entry of the access list is judged, also past a conditional entry whose condition has its own
+  // parentheses: here it names this account, and the plain entry after it lets everyone (WD) read the folder.
+  foreign.clear();
+  const sid = /^O:(S-1-[0-9-]+)/.exec(seen[0])![1];
+  const widened = (target: string, sddl: string) => (target === home ? `${sddl}(XA;;FA;;;${sid};(@User.packdeck == 1))(A;;FR;;;WD)` : sddl);
+  const widenedStore = openAccounts(home, homes.packdeck, { descriptor: widened });
+  assert.throws(() => widenedStore.read("grok"), /the accounts folder .* can be opened by other accounts/);
+  assert.throws(() => widenedStore.save({ ...account, access: "xai-access-4" }), /the accounts folder .* can be opened by other accounts/);
   assert.deepEqual(fs.readdirSync(home), ["grok.json"]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(home, "grok.json"), "utf8")).access, "xai-access-1");
 });
