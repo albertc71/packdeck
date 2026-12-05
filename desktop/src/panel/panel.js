@@ -112,21 +112,33 @@
   }
   const startCreate = () => { state.view = 'profiles'; state.reader = null; state.create = true; render(); $('input-name')?.focus() }
   const startAdd = () => { state.add = true; render(); $('input-source')?.focus() }
-  const scan = () => void run(async () => { const result = await request('packdeck.scan'); descriptions.clear(); state.view = 'library'; state.reader = null; return result })
-  // Library rows show each skill's front-matter description, which the snapshot does not carry. The panel reads the open
-  // pack's SKILL.md files once each, outside run(), so the reads leave buttons enabled and a skill without one shows nothing.
-  // Adding or scanning can replace a pack's files, so both clear what was read.
+  const scan = () => void run(async () => { const result = await request('packdeck.scan'); forgetDescriptions(); state.view = 'library'; state.reader = null; return result })
+  // Library rows show each skill's front-matter description, which the snapshot does not carry. The engine answers
+  // requests one at a time, so the panel reads one SKILL.md at a time, only for rows on screen, and never while a
+  // foreground request runs; each render replaces the waiting list, so leaving a pack stops its reads. A read fills in
+  // its own row rather than redrawing the window, and a failed read shows nothing. Refresh, Scan and Add forget every
+  // description, because each can change a pack's files.
   const descriptions = new Map()
-  function loadDescriptions(pack) {
-    for (const skill of pack.skills) {
-      const key = `${pack.id}\n${skill.name}`
-      if (descriptions.has(key)) continue
-      descriptions.set(key, '')
-      request('packdeck.read', { pack: pack.id, skill: skill.name, file: 'SKILL.md' }).then(result => {
-        const { description } = frontMatter(result?.text ?? '')
-        if (description && descriptions.get(key) === '') { descriptions.set(key, description); render() }
-      }, () => undefined)
+  const descriptionKey = (pack, skill) => `${pack}\n${skill}`
+  let wanted = [], reading = false, generation = 0
+  function forgetDescriptions() { descriptions.clear(); generation++ }
+  function loadDescriptions(pack, skills) {
+    wanted = skills.filter(s => !descriptions.has(descriptionKey(pack.id, s.name))).map(s => ({ pack: pack.id, skill: s.name }))
+    void readDescription()
+  }
+  async function readDescription() {
+    if (reading || state.busy || !wanted.length) return
+    reading = true
+    const { pack, skill } = wanted.shift(), key = descriptionKey(pack, skill), at = generation
+    let description = ''
+    try { description = frontMatter((await request('packdeck.read', { pack, skill, file: 'SKILL.md' }))?.text ?? '').description } catch {}
+    if (at === generation) {
+      descriptions.set(key, description)
+      const cell = [...document.querySelectorAll('td[data-skill]')].find(node => node.dataset.skill === key)
+      if (description && cell && !cell.querySelector('.sub')) cell.append(div('sub', description))
     }
+    reading = false
+    void readDescription()
   }
 
   function sidebar() {
@@ -139,7 +151,7 @@
     $('agents').replaceChildren(span('cap', 'Agents'), ...RELOAD_AGENTS.map(name => el('div', { class: 'agent', title: name }, el('i'), span('', name), hint(name) ? el('em', { title: hint(name).step }, shortStep(hint(name).step)) : null)), el('div', { class: 'agent warn', title: 'Grok Build: scan only' }, el('i'), span('', 'Grok Build'), el('em', null, 'scan only')))
   }
   function top() {
-    const tools = [iconButton('scan', 'Scan installed agent skills', scan), iconButton('refresh', 'Refresh', () => void run(async () => undefined))]
+    const tools = [iconButton('scan', 'Scan installed agent skills', scan), iconButton('refresh', 'Refresh', () => void run(async () => { forgetDescriptions() }))]
     const add = button([icon('plus', 13), 'Add pack'], () => { if (state.add) { state.add = false; render() } else startAdd() }, { id: 'open-add', class: 'btn primary', 'aria-expanded': String(state.add) })
     if (state.reader) {
       const r = state.reader
@@ -151,7 +163,7 @@
   }
   function addForm() {
     if (!state.add) return []
-    const submit = () => void run(async () => { const source = state.source.trim(); if (!source) throw new Error('Enter a GitHub link or folder.'); const result = await request('packdeck.add', { source, folders: state.folders.split(',').map(s => s.trim()).filter(Boolean) }); descriptions.clear(); state.pack = result.id; state.source = ''; state.folders = ''; state.add = false; state.view = 'library'; state.reader = null })
+    const submit = () => void run(async () => { const source = state.source.trim(); if (!source) throw new Error('Enter a GitHub link or folder.'); const result = await request('packdeck.add', { source, folders: state.folders.split(',').map(s => s.trim()).filter(Boolean) }); forgetDescriptions(); state.pack = result.id; state.source = ''; state.folders = ''; state.add = false; state.view = 'library'; state.reader = null })
     return [el('form', { class: 'card add-form', 'aria-label': 'Add pack to library', onSubmit: e => { e.preventDefault(); submit() } }, field('GitHub link or local folder', 'source'), field('Optional skill folders (comma separated)', 'folders'), el('button', { type: 'submit', class: 'btn primary', disabled: state.busy }, 'Add to library'), button('Cancel', () => { state.add = false; render() }, { class: 'btn' }))]
   }
 
@@ -171,8 +183,8 @@
       switcher(q.on, `Switch ${q.name}`, () => void run(() => request('packdeck.profile.switch', { name: q.name, enabled: !q.on })), false))))
     const remove = m => () => void run(() => request('packdeck.profile.remove', { name: p.name, pack: m.packId, ...(m.skillName ? { skill: m.skillName } : {}) }))
     const whole = p.members.filter(m => !m.skillName), single = p.members.filter(m => m.skillName)
-    const wholeCards = whole.map(m => { const pack = packFor(m.packId); return div('card', div('card-head', el('b', null, m.packId), span('sub', pack?.author || ''), pack ? packBadge(pack) : null, span('grow'), button('Remove', remove(m), { class: 'btn ghost sm', 'aria-label': `Remove ${m.packId} from ${p.name}`, 'data-focus-key': `member-remove:${p.name}:${m.packId}:` })), div('card-body', ...(pack?.skills || []).map(s => button([icon('file', 12), s.name], () => void openReader(s.packId, s.name), { class: `chip${clashIn(p.name, s.name) ? ' warn' : ''}`, 'aria-label': `Read ${s.name}`, 'data-focus-key': `profile-reader:${p.name}:${s.packId}:${s.name}` })))) })
-    const singleTable = single.length ? div('card', el('table', { class: 'table' }, el('tbody', null, ...single.map(m => el('tr', null, el('td', null, button(m.skillName, () => void openReader(m.packId, m.skillName), { class: 'link', 'data-focus-key': `profile-reader:${p.name}:${m.packId}:${m.skillName}` }), badge(m.packId), clashIn(p.name, m.skillName) ? badge('clash', 'warn') : null), el('td', { class: 'end' }, iconButton('x', `Remove ${m.skillName} from ${p.name}`, remove(m), { small: true, size: 12, 'data-focus-key': `member-remove:${p.name}:${m.packId}:${m.skillName}` }))))))) : null
+    const wholeCards = whole.map(m => { const pack = packFor(m.packId); return div('card', div('card-head', el('b', null, m.packId), span('sub', pack?.author || ''), pack ? packBadge(pack) : null, span('grow'), button('Remove', remove(m), { class: 'btn ghost sm', 'aria-label': `Remove ${m.packId} from ${p.name}`, 'data-focus-key': `member-remove:${p.name}:${m.packId}:` })), div('card-body', ...(pack?.skills || []).map(s => button([icon('file', 12), s.name], () => void openReader(s.packId, s.name), { class: `chip wrap${clashIn(p.name, s.name) ? ' warn' : ''}`, 'aria-label': `Read ${s.name}`, 'data-focus-key': `profile-reader:${p.name}:${s.packId}:${s.name}` })))) })
+    const singleTable = single.length ? div('card', el('table', { class: 'table' }, el('tbody', null, ...single.map(m => el('tr', null, el('td', null, button(m.skillName, () => void openReader(m.packId, m.skillName), { class: 'link', 'data-focus-key': `profile-reader:${p.name}:${m.packId}:${m.skillName}` }), badge(m.packId, 'wrap'), clashIn(p.name, m.skillName) ? badge('clash', 'warn') : null), el('td', { class: 'end' }, iconButton('x', `Remove ${m.skillName} from ${p.name}`, remove(m), { small: true, size: 12, 'data-focus-key': `member-remove:${p.name}:${m.packId}:${m.skillName}` }))))))) : null
     return [div('list', div('list-head', span('cap', count(profiles().length, 'profile')), createRow), rows),
       div('detail', div('detail-head', div('', el('h2', null, p.name), div('sub', summary(p))), div('actions', badge(p.on ? 'On' : 'Off', p.on ? 'ok' : ''), switcher(p.on, `Switch ${p.name}`, () => void run(() => request('packdeck.profile.switch', { name: p.name, enabled: !p.on })), false, true))),
         whole.length ? div('section', span('cap', 'Whole packs'), ...wholeCards) : null,
@@ -207,11 +219,12 @@
       const whole = target.members.some(m => m.packId === p.id && !m.skillName)
       out.push(div('note target', span('', 'Add to'), el('select', { class: 'field', 'aria-label': 'Profile to add to', onChange: e => { state.target = e.target.value; render() } }, profiles().map(q => el('option', { value: q.name, ...(q.name === state.target ? { selected: 'selected' } : {}) }, q.name))), span('grow'), button([icon('plus', 13), whole ? 'Whole pack added' : 'Whole pack'], () => addMember(p.id), { class: 'btn sm', disabled: whole, 'aria-label': whole ? `Whole pack added to ${target.name}` : `Add whole pack to ${target.name}`, 'data-focus-key': `pack-add:${p.id}` })))
     } else out.push(div('note', 'Create a profile to add skills from this pack.', button([icon('plus', 13), 'New profile'], startCreate, { class: 'btn sm' })))
-    if (!p.libraryOnly) loadDescriptions(p)
+    if (!p.libraryOnly) loadDescriptions(p, skills)
     if (!p.libraryOnly && skills.length) out.push(div('card', el('table', { class: 'table' }, el('tbody', null, ...skills.map(s => {
       const inside = inProfile(target, p.id, s.name), taken = !inside && target && memberSkills(target).some(x => x.name === s.name)
-      const add = grokOnly(p) || !target ? null : inside ? badge(`In ${target.name}`, 'ok') : taken ? el('span', { class: 'badge warn', title: 'This profile already holds a skill with this name' }, 'Name taken') : button([icon('plus', 12), 'Add'], () => addMember(p.id, s.name), { class: 'btn sm', 'aria-label': `Add ${s.name} to ${target.name}`, 'data-focus-key': `skill-add:${p.id}:${s.name}` })
-      return el('tr', null, el('td', null, button(s.name, () => void openReader(p.id, s.name), { class: 'link', 'data-focus-key': `library-reader:${p.id}:${s.name}` }), enabled(p.id, s.name) ? null : badge('off'), descriptions.get(`${p.id}\n${s.name}`) ? div('sub', descriptions.get(`${p.id}\n${s.name}`)) : null), el('td', { class: 'end' }, add), el('td', { class: 'end' }, switcher(enabled(p.id, s.name), grokOnly(p) ? `${s.name} is locked to protect Grok settings` : `Switch ${s.name}`, () => toggleSkill(p.id, s.name), grokOnly(p))))
+      const add = grokOnly(p) || !target ? null : inside ? badge(`In ${target.name}`, 'ok wrap') : taken ? el('span', { class: 'badge warn', title: 'This profile already holds a skill with this name' }, 'Name taken') : button([icon('plus', 12), 'Add'], () => addMember(p.id, s.name), { class: 'btn sm', 'aria-label': `Add ${s.name} to ${target.name}`, 'data-focus-key': `skill-add:${p.id}:${s.name}` })
+      const description = descriptions.get(descriptionKey(p.id, s.name))
+      return el('tr', null, el('td', { 'data-skill': descriptionKey(p.id, s.name) }, button(s.name, () => void openReader(p.id, s.name), { class: 'link', 'data-focus-key': `library-reader:${p.id}:${s.name}` }), enabled(p.id, s.name) ? null : badge('off'), description ? div('sub', description) : null), el('td', { class: 'end' }, add), el('td', { class: 'end' }, switcher(enabled(p.id, s.name), grokOnly(p) ? `${s.name} is locked to protect Grok settings` : `Switch ${s.name}`, () => toggleSkill(p.id, s.name), grokOnly(p))))
     })))))
     const lock = profiles().find(profile => profile.members.some(m => m.packId === p.id))
     const switched = state.data?.switches.some(s => s.packId === p.id)
@@ -226,12 +239,23 @@
     if (lines[0] === '---') {
       const end = lines.indexOf('---', 1)
       if (end > 0) {
-        const line = lines.slice(1, end).find(item => /^description:\s*/i.test(item))
-        if (line) description = line.replace(/^description:\s*/i, '').replace(/^(['"])(.*)\1$/, '$2')
+        const body = lines.slice(1, end), at = body.findIndex(item => /^description:/i.test(item))
+        if (at >= 0) description = yamlValue(body[at].replace(/^description:\s*/i, ''), body.slice(at + 1))
         lines.splice(0, end + 1)
       }
     }
     return { description, lines }
+  }
+  // A YAML value may go on over indented lines: a | block keeps its line breaks, while a > block and a plain or quoted
+  // value fold lines into spaces and keep a blank line as a break. Indentation inside a block is not kept.
+  function yamlValue(first, rest) {
+    const more = []
+    for (const item of rest) { if (item.trim() && !/^\s/.test(item)) break; more.push(item.trim()) }
+    while (more.length && !more[more.length - 1]) more.pop()
+    const block = /^([|>])[+-]?\d*\s*$/.exec(first)
+    if (block?.[1] === '|') return more.join('\n')
+    const fold = items => items.join('\n').split(/\n{2,}/).map(part => part.replace(/\n/g, ' ')).join('\n')
+    return block ? fold(more) : fold([first.trim(), ...more]).replace(/^(['"])([\s\S]*)\1$/, '$2')
   }
   function markdown(text) {
     const container = div('document')
@@ -275,12 +299,13 @@
     const isMarkdown = /\.(?:md|markdown)$/i.test(state.file)
     const raw = state.mode === 'raw' || !isMarkdown
     const holders = profiles().filter(q => inProfile(q, r.pack, r.skill))
+    const override = state.data?.switches.find(item => item.packId === r.pack && item.name === r.skill)
     const copy = async () => { try { await navigator.clipboard.writeText(state.text); state.notice = 'Copied' } catch (error) { state.error = error?.message || String(error) } render() }
     const meta = div('meta',
       div('', el('h2', null, r.skill), div('sub', `${r.pack} · ${p?.author || 'Skill'}`)),
       div('section', span('cap', 'Files'), div('files', ...state.files.map(file => button([icon('file', 12), file], () => void readFile(file), { 'aria-pressed': String(state.file === file), 'data-focus-key': `file:${file}` })))),
-      div('section', span('cap', 'Skill switch'), div('line', switcher(enabled(r.pack, r.skill), grok ? `${r.skill} is locked to protect Grok settings` : `Switch ${r.skill}`, () => toggleSkill(r.pack, r.skill), grok), span('sub', grok ? 'Grok Build: scan only' : enabled(r.pack, r.skill) ? 'On for every agent' : 'Off for every agent'))),
-      div('section', span('cap', 'In profiles'), div('badges', ...(holders.length ? holders.map(q => badge(`${q.name} · ${q.on ? 'on' : 'off'}`, q.on ? 'ok' : '')) : [span('sub', 'None yet')])), grok || !target || inProfile(target, r.pack, r.skill) ? null : memberSkills(target).some(x => x.name === r.skill) ? el('span', { class: 'badge warn', title: `${target.name} already holds a skill with this name` }, `Name taken in ${target.name}`) : button([icon('plus', 12), `Add to ${target.name}`], () => addMember(r.pack, r.skill), { class: 'btn sm' })))
+      div('section', span('cap', 'Skill switch'), div('line', switcher(enabled(r.pack, r.skill), grok ? `${r.skill} is locked to protect Grok settings` : `Switch ${r.skill}`, () => toggleSkill(r.pack, r.skill), grok), span('sub', grok ? 'Grok Build: scan only' : override ? override.enabled ? 'Packdeck switched it on' : 'Packdeck switched it off' : 'No Packdeck switch: profiles decide'))),
+      div('section', span('cap', 'In profiles'), div('badges', ...(holders.length ? holders.map(q => badge(`${q.name} · ${q.on ? 'on' : 'off'}`, q.on ? 'ok wrap' : 'wrap')) : [span('sub', 'None yet')])), grok || !target || inProfile(target, r.pack, r.skill) ? null : memberSkills(target).some(x => x.name === r.skill) ? el('span', { class: 'badge warn wrap', title: `${target.name} already holds a skill with this name` }, `Name taken in ${target.name}`) : button([icon('plus', 12), `Add to ${target.name}`], () => addMember(r.pack, r.skill), { class: 'btn sm wrap' })))
     const content = state.file ? raw ? div('document', el('pre', { class: 'raw' }, state.text)) : markdown(state.text ?? '') : div('document', span('sub', state.files.length ? 'No file selected.' : 'This skill has no files to show.'))
     const doc = div('doc', div('doc-bar', el('code', null, state.file || 'No file'), span('grow'), div('segment', button('Rendered', () => { state.mode = 'rendered'; render() }, { 'aria-pressed': String(!raw), disabled: !isMarkdown, 'data-focus-key': 'mode:rendered' }), button('Raw', () => { state.mode = 'raw'; render() }, { 'aria-pressed': String(raw), disabled: !isMarkdown, 'data-focus-key': 'mode:raw' })), button([icon('copy', 13), 'Copy'], copy, { class: 'btn sm', disabled: state.text == null })), div('doc-scroll', content))
     return [meta, doc]
@@ -316,6 +341,15 @@
     for (const node of box.querySelectorAll('button')) node.disabled = state.busy
   }
 
+  // Every render replaces the panes, so each scrolling pane keeps its position while it shows the same thing; a pane
+  // showing another view, profile, pack, skill or file starts at the top.
+  const SCROLLERS = ['.rows', '.detail', '.meta', '.doc-scroll', '.settings', '.fingerprints']
+  let scrollShown = {}
+  function scrollShows() {
+    const view = state.reader ? `reader:${state.reader.pack}\n${state.reader.skill}` : state.view
+    const item = state.reader ? state.file : state.view === 'profiles' ? state.selected : state.view === 'library' ? state.pack : ''
+    return { '.rows': view, '.detail': `${view}\n${item}`, '.meta': view, '.doc-scroll': `${view}\n${item}`, '.settings': view, '.fingerprints': view }
+  }
   let pendingFocus = null
   function render() {
     const app = $('app'), activeElement = document.activeElement
@@ -326,7 +360,11 @@
     $('top').replaceChildren(...top())
     $('add-form').replaceChildren(...addForm())
     messages()
-    $('content').replaceChildren(...(state.reader ? readerView() : state.view === 'profiles' ? profileView() : state.view === 'library' ? libraryView() : settingsView()).filter(Boolean))
+    const content = $('content'), before = scrollShown, scrolled = SCROLLERS.map(selector => content.querySelector(selector)?.scrollTop ?? 0)
+    wanted = []
+    content.replaceChildren(...(state.reader ? readerView() : state.view === 'profiles' ? profileView() : state.view === 'library' ? libraryView() : settingsView()).filter(Boolean))
+    scrollShown = scrollShows()
+    SCROLLERS.forEach((selector, i) => { const node = content.querySelector(selector); if (node && scrolled[i] && before[selector] === scrollShown[selector]) node.scrollTop = scrolled[i] })
     const occurrences = new Map()
     for (const node of app.querySelectorAll('button, input, select')) {
       if (node.id || node.dataset.focusKey) continue
