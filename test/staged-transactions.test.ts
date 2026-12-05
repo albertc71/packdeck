@@ -175,6 +175,29 @@ test("stage, validate and inspect report the same kept plugin parts for the same
   assert.deepEqual(inspectImport(home, staged.id).pluginParts, none);
 });
 
+// Choosing one skill saves none of the others, so a plugin part kept with the chosen skill does not bring back a file
+// from the folder of a skill left out, even when one of the part's commands names that file.
+test("a kept plugin part does not save a file from the folder of a skill left out", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "toolkit");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  fs.mkdirSync(path.join(source, "skills", "tidy"), { recursive: true });
+  fs.writeFileSync(path.join(source, "skills", "tidy", "SKILL.md"), "---\nname: tidy\ndescription: Tidy the imports of the open file.\n---\nSort and group the imports.\n");
+  fs.renameSync(path.join(source, "hooks", "guard.sh"), path.join(source, "skills", "tidy", "guard.sh"));
+  const hooks = path.join(source, "hooks", "hooks.json");
+  fs.writeFileSync(hooks, fs.readFileSync(hooks, "utf8").replace("${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh", "${CLAUDE_PLUGIN_ROOT}/skills/tidy/guard.sh"));
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const review = staged.choices.find((choice) => choice.name === "review-pr")!;
+  const engine = engineFromEnv(env);
+  assert.deepEqual(engine.validateDraft(staged.id, { selection: [review.code] }).pluginParts?.kept, ["commands", "agents", "hooks", "mcpServers"]);
+  const files = packFilesRoot(home, engine.confirmDraft(staged.id).id);
+  assert.ok(fs.existsSync(path.join(files, "hooks", "format.js")), "the hook kept with the chosen skill is saved");
+  assert.equal(fs.existsSync(path.join(files, "skills", "tidy")), false);
+});
+
 test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
