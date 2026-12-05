@@ -448,6 +448,7 @@ test("with a short inherited PATH the app finds git and agent commands through t
   await select(page, "example/ponytail");
   await page.getByLabel("Profile to add to").selectOption("Daily");
   await click(page, "Add whole pack to Daily");
+  assert.equal(await page.getByRole("button", { name: "Whole pack added to Daily" }).count(), 1, "the pack is in Daily before Daily is switched on");
   await tab(page, "Profiles");
   await profileSwitch(page, "Daily").click();
   await idle(page);
