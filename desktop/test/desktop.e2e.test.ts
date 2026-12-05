@@ -334,9 +334,10 @@ test("desktop window drives every panel action through the shared engine", { tim
 });
 
 // The reader shows a Markdown file rendered or as its raw text, and Copy puts that exact text on the clipboard. The
-// clipboard is the system's, so its check runs only on an X display of the test's own, named in
-// PACKDECK_TEST_DISPLAY (such as a scratch Xvfb), never on the person's desktop.
-const testDisplay = process.env.PACKDECK_TEST_DISPLAY;
+// clipboard is the system's, so its check runs only on Linux with an X display of the test's own named in
+// PACKDECK_TEST_DISPLAY (such as a scratch Xvfb). The platform guard keeps a display variable left over on Windows or
+// macOS from writing to the person's real clipboard.
+const testDisplay = process.platform === "linux" ? process.env.PACKDECK_TEST_DISPLAY : undefined;
 test("the reader shows a file rendered and raw, and Copy copies its exact text", { timeout: 90_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
   const env = { ...scratch(root), ...(testDisplay ? { DISPLAY: testDisplay, WAYLAND_DISPLAY: "" } : {}) };
@@ -352,16 +353,21 @@ test("the reader shows a file rendered and raw, and Copy copies its exact text",
   assert.equal(await document.locator("pre").count(), 0, "rendered Markdown shows no raw text");
   await page.getByRole("radio", { name: "Raw" }).or(page.getByRole("button", { name: "Raw" })).click();
   assert.equal(await document.locator("pre.raw").textContent(), file);
+  if (testDisplay) {
+    await page.bringToFront();
+    await click(page, "Copy");
+    assert.match(await page.locator("#messages").innerText(), /Copied/);
+    // A paste into a field of the test's own reads the clipboard back the way a person would.
+    await page.evaluate(() => { const box = document.createElement("textarea"); box.id = "paste-check"; document.body.append(box); box.focus(); });
+    await page.keyboard.press("Control+V");
+    assert.equal(await page.locator("#paste-check").inputValue(), file, "the pasted text is the file's exact text");
+    t.diagnostic(`Copy's clipboard check passed on X display ${testDisplay}`);
+  } else {
+    t.diagnostic("Copy's clipboard check skipped: it runs only on Linux with an X display of its own in PACKDECK_TEST_DISPLAY");
+  }
   await page.getByRole("radio", { name: "Rendered" }).or(page.getByRole("button", { name: "Rendered" })).click();
   await assert.doesNotReject(document.getByRole("heading", { name: "Test-Driven Development" }).waitFor());
-  if (!testDisplay) { t.diagnostic("Copy's clipboard check skipped: it needs an X display of its own in PACKDECK_TEST_DISPLAY"); return; }
-  await page.bringToFront();
-  await click(page, "Copy");
-  assert.match(await page.locator("#messages").innerText(), /Copied/);
-  // A paste into a field of the test's own reads the clipboard back the way a person would.
-  await page.evaluate(() => { const box = document.createElement("textarea"); box.id = "paste-check"; document.body.append(box); box.focus(); });
-  await page.keyboard.press("Control+V");
-  assert.equal(await page.locator("#paste-check").inputValue(), file);
+  assert.equal(await document.locator("pre").count(), 0, "Rendered after Raw shows no raw text");
 });
 
 test("the window loads only the panel's own files and refuses navigation", { timeout: 60_000 }, async (t) => {
