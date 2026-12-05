@@ -301,8 +301,13 @@ test("credential stores and fields stay out of a request whatever their names or
   // A JSON Authorization field and a password of letters only are credentials as much as a token is.
   write("skills/deploy/notes/client.json", JSON.stringify({ headers: { Authorization: "Bearer abcdefghijklmnopqrstuvwx" } }));
   write("skills/deploy/notes/database.md", "Connect with password = \"correcthorsebatterystaple\".\n");
-  write("skills/deploy/notes/fields.md", "Fill in \"token\": \"${DEPLOY_TOKEN}\", password: YOUR_PASSWORD and secret: required.\n" +
-    "Send Authorization: Bearer <your token>, set api_key: ${{ secrets.API_KEY }}, and in code write password = password and token: session.token.\n");
+  write("skills/deploy/notes/fields.md", "Fill in \"token\": \"${DEPLOY_TOKEN}\", password: YOUR_PASSWORD, and secret: required.\n" +
+    "Send Authorization: Bearer <your token>, set api_key: ${{ secrets.API_KEY }}, and in code write password = password, and token: session.token.\n");
+  // An unquoted value is judged whole: a placeholder word followed by more words is no placeholder.
+  write("skills/deploy/notes/first-word.md", "Set secret: required hunter2 before you start.\n");
+  // In a configuration file an unquoted value is a literal, even one spelled like code or like the field itself.
+  write("skills/deploy/settings/app.yaml", "auth:\n  token: session.token\n");
+  write("skills/deploy/settings/app.properties", "db.password=password\n");
   // A credential is any literal in a credential field: a short one, and one with punctuation, as much as a long one.
   write("skills/deploy/notes/short.md", "The test database takes pwd: hunter2\n");
   write("skills/deploy/notes/punctuated.md", "Set token = \"p@ss.w0rd!\" in the config.\n");
@@ -322,16 +327,19 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/api.md", "looks like it holds a credential"],
     ["skills/deploy/notes/client.json", "looks like it holds a credential"],
     ["skills/deploy/notes/database.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/first-word.md", "looks like it holds a credential"],
     ["skills/deploy/notes/passphrase.md", "looks like it holds a credential"],
     ["skills/deploy/notes/punctuated.md", "looks like it holds a credential"],
     ["skills/deploy/notes/registry.md", "looks like it holds a credential"],
     ["skills/deploy/notes/settings.yaml", "looks like it holds a credential"],
     ["skills/deploy/notes/short.md", "looks like it holds a credential"],
     ["skills/deploy/notes/team.md", "looks like it holds a credential"],
+    ["skills/deploy/settings/app.properties", "looks like it holds a credential"],
+    ["skills/deploy/settings/app.yaml", "looks like it holds a credential"],
     ["skills/deploy/settings/db.yaml", "looks like it holds a credential"],
   ]);
   assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|correct horse|dbpassword2026|hunter2|p@ss|7Qz2k/);
-  for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in", "Open it with passphrase: correct horse battery staple", "Set password: dbpassword2026"]) {
+  for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in", "Open it with passphrase: correct horse battery staple", "Set password: dbpassword2026", "Set secret: required hunter2 first"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), /looks like it holds a credential/, text);
   }
 });
@@ -353,12 +361,18 @@ test("a review request names no absolute path of any computer, and shares only t
     "Runs /usr/bin/env node with ./scripts/run.sh.",
     // Any other absolute Unix path names someone's files, and a Windows folder or file name may hold spaces.
     "Server: /srv/acme/client-ledger.db and /opt/acme corp/morgan-tools/run.",
-    "Program: C:\\Program Files\\Acme Corp\\morgan private\\secret plan.md here.",
+    "Program: C:\\Program Files\\Acme Corp\\morgan private\\secret plan.md.",
+    // A home path, a path from the drive's root and a file URL name local files as the checks read them.
+    "Home: ~/morgan-notes/ledger.md.",
+    "User home: ~morgan/notes/ledger.md.",
+    "Drive root: \\Users\\morgan\\notes.",
+    "Link: file:///home/morgan/ledger.md and file://localhost/C:/Users/morgan/notes.",
     "Quoted: \"C:\\Users\\Morgan Lee\\My Notes\\plan for 2027\" and \\\\file server\\team docs\\board review.docx.",
     // Quoted, a Unix or network path with spaces is cleaned whole, so it is not ambiguous.
     "Quoted Unix: \"/home/morgan/Secret Plans\" and '\\\\file server\\board plans\\next year'.",
     // A name under a known folder is as private as the folder.
-    `Client: ${path.join(source, "Private Client", "ledger 2027.md")} and ${path.join(source, "archive")}.`,
+    `Client: ${path.join(source, "archive")}.`,
+    `Ledger: ${path.join(source, "Private Client", "ledger 2027.md")}.`,
   ];
   write("skills/notes/SKILL.md", skillText("notes", "Keeps notes.", lines.join("\n") + "\n"));
   // A path without quotes whose last name has no extension and runs on into more words cannot be cleaned without
@@ -378,9 +392,11 @@ test("a review request names no absolute path of any computer, and shares only t
     assert.equal(security.prompt.text.includes(local), false, local);
   }
   assert.match(security.prompt.text, /Runs \/usr\/bin\/env node with \.\/scripts\/run\.sh\./);
-  assert.match(security.prompt.text, /Program: <local path> here\./);
+  assert.match(security.prompt.text, /Program: <local path>\./);
+  assert.match(security.prompt.text, /Home: <local path>\.\\nUser home: <local path>\.\\nDrive root: <local path>\./);
+  assert.match(security.prompt.text, /Link: <local path> and <local path>\./);
   assert.match(security.prompt.text, /Quoted Unix: \\"<local path>\\" and '<local path>'\./);
-  assert.match(security.prompt.text, /Client: ~ and ~\./);
+  assert.match(security.prompt.text, /Client: ~\.\\nLedger: ~\./);
   assert.doesNotMatch(security.prompt.text, /MIT License|Write notes\.|Built in/);
   const compatibility = engine.draftRequest(staged.id, undefined, { review: "compatibility" }) as Request;
   assert.deepEqual(compatibility.shared.map((file) => file.path), ["skills/notes/SKILL.md"]);
@@ -402,15 +418,18 @@ test("a skill at the top of a source shares only its own files, never plugin par
   write("reference/shortcut.md", "../../private/notes.md");
   const parts = ["LICENSE", "LICENSE.txt", "NOTICE", ".mcp.json", ".lsp.json", "commands/notes.md", "agents/reviewer.md", "hooks/hooks.json"];
   for (const part of manifest ? [...parts, "plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] : parts) write(part, "{}\n");
+  // A SKILL.md inside a conventional plugin folder does not make that folder a skill's to share.
+  write("commands/helper/SKILL.md", skillText("helper", "Helps."));
+  write("commands/helper/steps.md", "Helper steps.\n");
   const staged = engine.stageFolder(source) as { id: string; choices: { folder: string }[] };
-  assert.deepEqual(staged.choices.map((choice) => choice.folder), [""]);
+  assert.deepEqual(staged.choices.map((choice) => choice.folder).sort(), ["", "commands/helper"]);
   // A Git import records which files were links; its checkout writes each as a plain file holding the target.
   const record = path.join(env.PACKDECK_HOME, "drafts", staged.id, "draft.json");
   fs.writeFileSync(record, JSON.stringify({ ...JSON.parse(fs.readFileSync(record, "utf8")), links: ["reference/shortcut.md"] }));
   for (const review of ["security", "compatibility"] as const) {
     const request = engine.draftRequest(staged.id, undefined, { review }) as Request;
     assert.deepEqual(request.shared.map((file) => file.path), ["reference/guide.md", "SKILL.md"].sort(), review);
-    assert.doesNotMatch(request.prompt.text, /private\/notes|"path": "(?:LICENSE|NOTICE|plugin\.json|\.mcp|\.lsp|\.claude-plugin|\.codex-plugin|commands|agents|hooks)/, review);
+    assert.doesNotMatch(request.prompt.text, /private\/notes|Helper steps|"path": "(?:LICENSE|NOTICE|plugin\.json|\.mcp|\.lsp|\.claude-plugin|\.codex-plugin|commands|agents|hooks)/, review);
   }
   }
 });
@@ -430,7 +449,9 @@ test("a fix request keeps a library name clash without naming the other pack, an
   const validated = engine.validateDraft(draft.id, JSON.stringify(blocked)) as Build & { preview: { checks: { findings: { message: string }[] } } };
   assert.equal(validated.preview.checks.findings.some((finding) => finding.message.includes(other)), true);
   const fix = engine.draftRequest(draft.id, undefined, { fix: true }) as Request;
-  assert.match(fix.prompt.text, /The library already has another skill with this name; one profile cannot hold both, so give this skill a different name\./);
+  // A fix reply must keep the name, so the clash asks for no rename there.
+  assert.match(fix.prompt.text, /The library already has another skill with this name, and one profile cannot hold both\. A fix reply keeps this name, so leave the name as it is; renaming the skill takes a whole new reply without the fix mark\./);
+  assert.doesNotMatch(fix.prompt.text, /give this skill a different name/);
   assert.equal(fix.prompt.text.includes(other), false);
   // Text the command prints reaches the terminal with its controls as escapes, including the 8-bit ones that JSON
   // leaves as they are.
@@ -582,7 +603,10 @@ test("confirm saves only the checked files, refusing an added empty folder or a 
 test("a local path whose end cannot be told apart from the words after it is never sent: build and fix requests refuse it", (t) => {
   const { env, engine } = workspace(t);
   const ambiguous = /names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it/;
-  assert.throws(() => engine.stageBuild("Keep the notes in /home/morgan/Secret Plans for later", [], "skill"), ambiguous);
+  // A last name with spaces may run on even after an extension, and a version number is no extension.
+  for (const text of ["Keep the notes in /home/morgan/Secret Plans for later", "Keep the notes in C:\\Notes\\Secret Plans.md for later", "Keep the notes in /home/morgan/Plans v1.2 for later", "Keep the notes in /home/morgan/plans-v1.2 for later", "Keep the notes in ~/Secret Plans for later"]) {
+    assert.throws(() => engine.stageBuild(text, [], "skill"), ambiguous, text);
+  }
   // Quoted, or ending in a file name, the whole path is known and is replaced.
   const quoted = engine.stageBuild("Keep the notes in \"C:\\Users\\Morgan\\Secret Plans\" and in /home/morgan/plans.md for later", [], "skill") as Build;
   const text = engine.draftRequest(quoted.id).prompt.text;
