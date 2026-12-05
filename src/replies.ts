@@ -54,7 +54,12 @@ function text(value: unknown, where: string, min: number, max: number): string {
 export function parseReplyText(raw: string | Buffer, maxBytes: number): unknown {
   const bytes = typeof raw === "string" ? Buffer.byteLength(raw, "utf8") : raw.length;
   if (bytes > maxBytes) fail(`over ${maxBytes} bytes`);
-  const source = typeof raw === "string" ? raw : new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  let source: string;
+  try {
+    source = typeof raw === "string" ? raw : new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  } catch {
+    fail("not UTF-8 text");
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(source.replace(/^\uFEFF/, ""));

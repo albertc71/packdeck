@@ -24,10 +24,13 @@ import {
   saveSwitches,
   scanInstalled,
 } from "./store.ts";
-import type { ApplyOptions, ApplyReport, Homes, Profile, SkillRecord } from "./types.ts";
+import type { AgentId, ApplyOptions, ApplyReport, Homes, Profile, SkillRecord } from "./types.ts";
 import { withWriteLock } from "./transaction.ts";
 import { cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
-import { cancelImport, checkImport, confirmImport, inspectImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
+import { cancelImport, checkImport, confirmImport, inspectImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
+import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, inspectBuild, reviewFilesOfBuild, stageBuild, validateBuild } from "./build-draft.ts";
+import { agentLabels, assertNoCredential, filesText, findingsText, finishRequest, type DraftRequest } from "./draft-requests.ts";
+import { parseReplyText } from "./replies.ts";
 import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
 
 export interface EngineOptions extends ApplyOptions {
@@ -49,12 +52,33 @@ export function openEngine(options: EngineOptions) {
     stageFolder(source: string, started?: (id: string) => void) {
       return stageFolder(options.home, source, started);
     },
-    inspectDraft(id: string) {
-      return isImport(options.home, id) ? inspectImport(options.home, id) : inspectMix(options.home, id);
+    stageBuild(text: string, agents: string[], kind: string) {
+      return stageBuild(options.home, text, agents, kind);
     },
-    draftRequest(id: string, text: string) {
+    inspectDraft(id: string) {
+      const kind = draftKind(options.home, id);
+      return kind === "build" ? inspectBuild(options.home, id) : kind === "import" ? inspectImport(options.home, id) : inspectMix(options.home, id);
+    },
+    // A build draft's request is its build prompt; fix and review ask for files back or findings about them.
+    // Every one is returned whole, so the person sees each byte before copying it.
+    draftRequest(id: string, text?: string, ask: { fix?: boolean; review?: "security" | "compatibility" } = {}): unknown {
+      const kind = draftKind(options.home, id);
+      if (ask.fix && ask.review) throw new PackdeckError("ask for fixes or a review, not both");
+      if (ask.review !== undefined && ask.review !== "security" && ask.review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
+      if ((ask.fix || ask.review) && text !== undefined) throw new PackdeckError("fix and review requests take no --text");
+      if (ask.review) return reviewRequest(options.home, id, kind, ask.review);
+      if (ask.fix) {
+        if (kind !== "build") throw new PackdeckError("fix requests are for build drafts");
+        return fixRequest(options.home, id);
+      }
+      if (kind === "build") {
+        if (text !== undefined) throw new PackdeckError("a build draft keeps the text given when it was staged");
+        return buildRequest(options.home, id);
+      }
+      if (text === undefined || text === "") throw new PackdeckError("request needs --text");
       if (text.length > 4096) throw new PackdeckError("request is too long");
-      const draft = isImport(options.home, id) ? inspectImport(options.home, id) : inspectMix(options.home, id);
+      assertNoCredential(text, "the request");
+      const draft = kind === "import" ? inspectImport(options.home, id) : inspectMix(options.home, id);
       if (!("choices" in draft)) throw new PackdeckError("import is still running");
       const publicSource = draft.kind === "import" && "publicSource" in draft && draft.publicSource;
       const packs = new Map(loadPacks(options.home).map((pack) => [pack.id, pack]));
@@ -70,19 +94,31 @@ export function openEngine(options: EngineOptions) {
       return { request: text, choices, response: { selection: ["selection codes"] }, ...prompt };
     },
     check(id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
-      return isImport(options.home, id) ? checkImport(options.home, id, review) : checkMix(options.home, options.homes.skillRoots, id, review);
+      const kind = draftKind(options.home, id);
+      if (kind === "build") return checkBuild(options.home, id, review);
+      return kind === "import" ? checkImport(options.home, id, review) : checkMix(options.home, options.homes.skillRoots, id, review);
     },
     prompts(id?: string) {
       return id ? getPrompt(id) : listPrompts();
     },
+    // A build reply arrives as text or bytes and is parsed strictly within its own cap; a selection reply is small.
     validateDraft(id: string, draft: unknown) {
-      return isImport(options.home, id) ? validateImport(options.home, id, draft) : validateMix(options.home, options.homes.skillRoots, id, draft);
+      const kind = draftKind(options.home, id);
+      if (kind === "build") return validateBuild(options.home, id, draft);
+      const raw = typeof draft === "string" || Buffer.isBuffer(draft) ? draft : undefined;
+      if (raw !== undefined && Buffer.byteLength(raw) > 65536) throw new PackdeckError("draft is too large");
+      const value = raw !== undefined ? parseReplyText(raw, 65536) : draft;
+      return kind === "import" ? validateImport(options.home, id, value) : validateMix(options.home, options.homes.skillRoots, id, value);
     },
     confirmDraft(id: string) {
-      return isImport(options.home, id) ? confirmImport(options.home, id) : confirmMix(options.home, options.homes.skillRoots, id);
+      const kind = draftKind(options.home, id);
+      if (kind === "build") return confirmBuild(options.home, id);
+      return kind === "import" ? confirmImport(options.home, id) : confirmMix(options.home, options.homes.skillRoots, id);
     },
     cancelDraft(id: string) {
-      return isImport(options.home, id) ? cancelImport(options.home, id) : cancelMix(options.home, id);
+      const kind = draftKind(options.home, id);
+      if (kind === "build") return cancelBuild(options.home, id);
+      return kind === "import" ? cancelImport(options.home, id) : cancelMix(options.home, id);
     },
     list() {
       const packs = loadPacks(options.home);
@@ -207,6 +243,7 @@ export function openEngine(options: EngineOptions) {
     restore: () => withWriteLock(options.home, () => engine.restore()),
     stageMix: (...args: Parameters<typeof engine.stageMix>) => withWriteLock(options.home, () => engine.stageMix(...args)),
     stageFolder: (...args: Parameters<typeof engine.stageFolder>) => withWriteLock(options.home, () => engine.stageFolder(...args)),
+    stageBuild: (...args: Parameters<typeof engine.stageBuild>) => withWriteLock(options.home, () => engine.stageBuild(...args)),
     inspectDraft: (...args: Parameters<typeof engine.inspectDraft>) => withWriteLock(options.home, () => engine.inspectDraft(...args)),
     draftRequest: (...args: Parameters<typeof engine.draftRequest>) => withWriteLock(options.home, () => engine.draftRequest(...args)),
     validateDraft: (...args: Parameters<typeof engine.validateDraft>) => withWriteLock(options.home, () => engine.validateDraft(...args)),
@@ -216,9 +253,29 @@ export function openEngine(options: EngineOptions) {
   };
 }
 
-function isImport(home: string, id: string): boolean {
+// Imports and builds keep a folder with draft.json (an import also while it is fetching); a mix keeps one file.
+function draftKind(home: string, id: string): "import" | "build" | "mix" {
   if (!/^[0-9a-f-]{36}$/.test(id)) throw new PackdeckError("invalid draft id");
-  return fs.existsSync(path.join(home, "drafts", id, "draft.json")) || fs.existsSync(path.join(home, "drafts", id, "running"));
+  const folder = path.join(home, "drafts", id);
+  if (fs.existsSync(path.join(folder, "running"))) return "import";
+  try {
+    return JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8")).kind === "build" ? "build" : "import";
+  } catch {
+    return fs.existsSync(path.join(folder, "draft.json")) ? "import" : "mix";
+  }
+}
+
+// Reviews share only the files Save would keep, shown whole, with Packdeck's current findings and nothing earlier.
+function reviewRequest(home: string, id: string, kind: "import" | "build" | "mix", review: "security" | "compatibility"): DraftRequest {
+  if (kind === "mix") throw new PackdeckError("review requests are for imports and builds");
+  const found = kind === "build" ? reviewFilesOfBuild(home, id) : reviewFilesOfImport(home, id);
+  const checks = "preview" in found ? found.preview.checks : found.draft.checks;
+  const agents: AgentId[] = "preview" in found ? found.draft.agents : ["claude", "codex", "antigravity", "grok"];
+  if (found.shared.length === 0) throw new PackdeckError("no file in this draft can be shared for review");
+  const reply = `Save the reply, unchanged, as a JSON file and run packdeck check ${id} --review ${review} --reply <file>.`;
+  if (review === "security") return finishRequest(home, id, "security", "security-review", { findings: findingsText(checks, found.shared.map((file) => file.path)), files: filesText(found.shared) }, found.shared, found.omitted, reply);
+  const compatibility = checks ? JSON.stringify(checks.compatibility, null, 2) : "{}";
+  return finishRequest(home, id, "compatibility", "compatibility-review", { agents: agentLabels(agents), compatibility, files: filesText(found.shared) }, found.shared, found.omitted, reply);
 }
 
 export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {

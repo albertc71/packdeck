@@ -448,6 +448,35 @@ test("with a short inherited PATH the app finds git and agent commands through t
   assert.match(agents, /^agy plugin install /m);
 });
 
+// The approved plan's AI build part puts its steps in the shared request table, so the window's bridge reaches them.
+test("the window's bridge builds, reviews and saves a pack built with AI", { timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const env = scratch(root);
+  const { page } = await launch(t, root, env);
+  const reply = JSON.stringify({
+    name: "release-notes",
+    description: "Writes release notes from the git log.",
+    files: [{ path: "release-notes/SKILL.md", text: "---\nname: release-notes\ndescription: Writes release notes from the git log.\n---\n\nGroup changes by type.\n" }],
+  });
+  const result = await page.evaluate(async (reply) => {
+    const request = (window as any).packdeckRequest;
+    const draft = await request("packdeck.draft.build", { text: "Write release notes", agents: ["claude", "codex"], kind: "skill" });
+    const build = await request("packdeck.draft.request", { id: draft.id });
+    await request("packdeck.draft.validate", { id: draft.id, reply });
+    const review = await request("packdeck.draft.request", { id: draft.id, review: "security" });
+    const checked = await request("packdeck.draft.check", { id: draft.id, review: { kind: "security", reply: '{"findings":[{"severity":"warning","rule":"no-tests","message":"No example output."}]}' } });
+    await request("packdeck.draft.confirm", { id: draft.id });
+    const snapshot = await request("packdeck.snapshot");
+    return { build: build.prompt.text, review: review.shared, checked: [checked.blocked, checked.aiFindings.map((finding: { rule: string }) => finding.rule)], packs: snapshot.packs.map((pack: { id: string; builtWithAi?: { agents: string[] } }) => [pack.id, pack.builtWithAi?.agents]), profiles: snapshot.profiles };
+  }, reply);
+  assert.match(result.build, /installs skills into these agents: Claude Code, Codex\./);
+  assert.deepEqual(result.review, [{ path: "release-notes/SKILL.md", bytes: 104 }]);
+  assert.deepEqual(result.checked, [false, ["no-tests"]]);
+  assert.deepEqual(result.packs, [["built:release-notes", ["claude", "codex"]]]);
+  assert.deepEqual(result.profiles, []);
+  assert.ok(fs.existsSync(path.join(env.PACKDECK_HOME!, "library", "built--release-notes", "files", "release-notes", "SKILL.md")));
+});
+
 test("a refused command time limit shows its reason in the panel", { timeout: 60_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
   const { page } = await launch(t, root, { ...scratch(root), PACKDECK_COMMAND_TIMEOUT_MS: "5m" });

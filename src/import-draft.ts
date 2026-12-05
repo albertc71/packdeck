@@ -10,8 +10,9 @@ import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive } from "./draft-lif
 import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
+import { shareFiles } from "./draft-requests.ts";
 
-interface ImportDraft {
+export interface ImportDraft {
   kind: "import";
   id: string;
   source: string;
@@ -34,15 +35,19 @@ interface ImportDraft {
   selection: string[] | null;
   prompts: Record<string, number>;
   checks: CheckReport | null;
+  // Set on a build preview: Save keeps every file, so a blocker in any file stops saving.
+  keepsAll?: true;
 }
 
-function runChecks(home: string, draft: ImportDraft): CheckReport {
+export function runChecks(home: string, draft: ImportDraft): CheckReport {
   const files = path.join(directory(home, draft.id), "files");
   const skills = draft.choices.map((choice) => ({ key: choice.code, folder: choice.folder, folderName: choice.folder ? path.posix.basename(choice.folder) : null }));
   const library = loadPacks(home).flatMap((pack) => pack.skills.map((skill) => ({ name: skill.name, packId: pack.id })));
   const manifests = draft.manifests.map((manifest) => manifest.replaceAll("\\", "/"));
   // Confirm always copies the license, and copies the manifests when the source has no skills.
-  const kept = new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? manifests : [])]);
+  const kept = draft.keepsAll
+    ? new Set(listTree(files))
+    : new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? manifests : [])]);
   const scan = scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests } });
   return buildReport({
     scan,
@@ -56,7 +61,7 @@ function runChecks(home: string, draft: ImportDraft): CheckReport {
   });
 }
 
-function directory(home: string, id: string): string {
+export function directory(home: string, id: string): string {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) throw new PackdeckError("invalid draft id");
   return path.join(home, "drafts", id);
 }
@@ -71,6 +76,21 @@ function read(home: string, id: string): ImportDraft {
 
 function save(home: string, draft: ImportDraft): void {
   atomicWrite(path.join(directory(home, draft.id), "draft.json"), JSON.stringify(draft));
+}
+
+// Every file under root by its relative path with forward slashes, never through a link.
+export function listTree(root: string): string[] {
+  const found: string[] = [];
+  const visit = (folder: string) => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name === ".git") continue;
+      const file = path.join(folder, entry.name);
+      if (entry.isDirectory()) visit(file);
+      else if (entry.isFile()) found.push(path.relative(root, file).replaceAll("\\", "/"));
+    }
+  };
+  visit(root);
+  return found;
 }
 
 function findManifests(root: string, selected: string): string[] {
@@ -95,7 +115,7 @@ function findManifests(root: string, selected: string): string[] {
   return [...new Set(found)].sort();
 }
 
-function treeHash(root: string): string {
+export function treeHash(root: string): string {
   const hash = createHash("sha256");
   let size = 0;
   let count = 0;
@@ -119,7 +139,7 @@ function treeHash(root: string): string {
   return hash.digest("hex");
 }
 
-function describeTree(home: string, id: string, source: string, publicSource: boolean, originalHash: string | null, packId: string, fallback: string, commit: string | null, branch: string | null, defaultBranch: string | null, subpath: string): ImportDraft {
+export function describeTree(home: string, id: string, source: string, publicSource: boolean, originalHash: string | null, packId: string, fallback: string, commit: string | null, branch: string | null, defaultBranch: string | null, subpath: string): ImportDraft {
   const files = path.join(directory(home, id), "files");
   const hash = treeHash(files);
   const selectedRoot = path.resolve(files, subpath);
@@ -349,6 +369,29 @@ export function checkImport(home: string, id: string, review?: { kind: "security
   draft.checks = checks;
   save(home, draft);
   return { id, kind: "import" as const, selection: draft.selection, ...checks };
+}
+
+// The files a review request may share: those Save would keep, that is the chosen skills (all of them before a
+// selection) without the nested skills left out, the license, and the manifests of a source without skills.
+export function reviewFilesOfImport(home: string, id: string) {
+  const dir = directory(home, id);
+  if (fs.existsSync(path.join(dir, "running"))) throw new PackdeckError("import is still running");
+  const draft = read(home, id);
+  if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
+  const files = path.join(dir, "files");
+  if (treeHash(files) !== draft.hash) throw new PackdeckError("preview changed; stage again");
+  const chosen = draft.selection ?? draft.choices.map((choice) => choice.code);
+  const inside = (relative: string, folder: string) => folder === "" || relative === folder || relative.startsWith(folder + "/");
+  const kept = new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? draft.manifests.map((manifest) => manifest.replaceAll("\\", "/")) : [])]);
+  const owner = (relative: string) => draft.choices
+    .filter((choice) => inside(relative, choice.folder))
+    .sort((left, right) => right.folder.length - left.folder.length)[0];
+  const wanted = listTree(files).filter((relative) => {
+    if (kept.has(relative)) return true;
+    const skill = owner(relative);
+    return skill !== undefined && chosen.includes(skill.code);
+  });
+  return { draft, ...shareFiles(files, wanted) };
 }
 
 export function confirmImport(home: string, id: string) {

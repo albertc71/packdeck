@@ -18,6 +18,16 @@ export interface PackRecord {
   // Set only by scanInstalled, for skills registered where they already are on this computer. Packdeck alone
   // writes pack.json, so a source cannot claim it.
   origin?: "installed";
+  // Set only when a build draft is confirmed: the pack's files were written by an AI from Packdeck's build prompt.
+  builtWithAi?: {
+    kind: "skill" | "plugin";
+    agents: AgentId[];
+    description: string;
+    prompt: string;
+    promptVersion: number;
+    rounds: number;
+    built: string;
+  };
 }
 
 export interface ProfileMember {
