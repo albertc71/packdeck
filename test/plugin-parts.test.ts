@@ -12,7 +12,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { saveApprovals, type Approval } from "../src/approvals.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
-import { defaultHomes } from "../src/paths.ts";
+import { defaultHomes, missingPlainly } from "../src/paths.ts";
 import { declareIn, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS } from "../src/plugin-parts.ts";
 import type { CommandRunner } from "../src/types.ts";
 
@@ -2179,4 +2179,187 @@ test("a pack is removed and its yes forgotten even when the agents' copies canno
   assert.deepEqual(engine.list().packs, []);
   assert.ok(!fs.existsSync(path.join(homes.packdeck, "library", pack.id)));
   assert.ok(!fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8").includes(notes.id));
+});
+
+// The engine allows writes under each agent home as it is spelled; restore writes the place a switch through that
+// spelling recorded, so a home that is a link to another folder is restored under the same allowed homes.
+test("restore under the homes the engine allows puts back a settings file switched through a home link", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(path.join(root, "user"));
+  const real = path.join(root, "elsewhere", "gemini");
+  fs.mkdirSync(real, { recursive: true });
+  const original = `${JSON.stringify({ theme: "light" }, null, 2)}\n`;
+  fs.writeFileSync(path.join(real, "config.json"), original);
+  fs.mkdirSync(path.dirname(homes.gemini), { recursive: true });
+  fs.symlinkSync(real, homes.gemini, "junction");
+  const allowRoots = [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok];
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots, registerWithCli: false });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(real, "config.json"), "utf8")).plugins["pd-work"], { enabled: true });
+  engine.restore();
+  assert.equal(fs.readFileSync(path.join(real, "config.json"), "utf8"), original);
+});
+
+// A settings file's record belongs to the place it was made for: a folder later replaced by a link to another settings
+// folder lends that folder none of its record, so each is restored to what it held before Packdeck.
+test("a settings folder replaced by a link lends its record to no other settings file", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const other = path.join(root, "other-gemini");
+  const first = `${JSON.stringify({ theme: "light" }, null, 2)}\n`;
+  const second = `${JSON.stringify({ theme: "dark", plugins: { "pd-work": { enabled: false } } }, null, 2)}\n`;
+  for (const [folder, text] of [[homes.gemini, first], [other, second]]) {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "config.json"), text);
+  }
+  const open = (gemini: string) => openEngine({ home: homes.packdeck, homes: { ...homes, gemini }, allowRoots: [root], registerWithCli: false });
+  const pack = open(homes.gemini).add(toolkit);
+  open(homes.gemini).createProfile("Work");
+  open(homes.gemini).addToProfile("Work", pack.id);
+  open(homes.gemini).on("Work");
+  const moved = path.join(root, "gemini-moved");
+  fs.renameSync(homes.gemini, moved);
+  fs.symlinkSync(other, homes.gemini, "junction");
+  open(other).on("Work");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(other, "config.json"), "utf8")).plugins["pd-work"], { enabled: true });
+  open(other).restore();
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(other, "config.json"), "utf8")), JSON.parse(second));
+});
+
+// A settings file replaced by a link after Packdeck wrote it leads elsewhere: restore writes nothing through it.
+test("restore writes nothing through a settings file that became a link", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.gemini, { recursive: true });
+  const settings = path.join(homes.gemini, "config.json");
+  fs.writeFileSync(settings, `${JSON.stringify({ theme: "light" }, null, 2)}\n`);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const outside = path.join(root, "outside.json");
+  const kept = fs.readFileSync(settings, "utf8");
+  fs.writeFileSync(outside, kept);
+  fs.renameSync(settings, path.join(root, "config-moved.json"));
+  try {
+    fs.symlinkSync(outside, settings, "file");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EPERM") return t.skip("this account cannot make file links");
+    throw error;
+  }
+  const notices = engine.restore();
+  assert.equal(fs.readFileSync(outside, "utf8"), kept);
+  assert.ok(notices.some((line) => line.endsWith("is no longer where Packdeck wrote it, so Packdeck restored nothing there; put it back and run restore again")), notices.join("\n"));
+});
+
+// The place a settings write was read from is the place it writes, checked again after the work just before it.
+test("a settings write stops when its home is pointed at another folder just before it", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const text = `${JSON.stringify({ theme: "light" }, null, 2)}\n`;
+  const other = path.join(root, "other-gemini");
+  for (const folder of [homes.gemini, other]) {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "config.json"), text);
+  }
+  const settings = path.join(homes.gemini, "config.json");
+  const engine = openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: [root],
+    registerWithCli: false,
+    beforeWrite: (file) => {
+      if (path.resolve(file) !== path.resolve(settings)) return;
+      fs.renameSync(homes.gemini, path.join(root, "gemini-moved"));
+      fs.symlinkSync(other, homes.gemini, "junction");
+    },
+  });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  assert.throws(() => engine.on("Work"), /config\.json is no longer at /);
+  assert.equal(fs.readFileSync(path.join(other, "config.json"), "utf8"), text);
+});
+
+// Undoing a write checks the written place first, so a home pointed at another folder holding the same bytes is left
+// as it is.
+test("a rollback writes nothing to a folder its settings home was pointed at after the write", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.gemini, { recursive: true });
+  const settings = path.join(homes.gemini, "config.json");
+  fs.writeFileSync(settings, `${JSON.stringify({ theme: "light" }, null, 2)}\n`);
+  const other = path.join(root, "other-gemini");
+  let written = "";
+  const engine = openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: [root],
+    registerWithCli: false,
+    beforeWrite: (file) => {
+      if (path.resolve(file) !== path.resolve(path.join(homes.gemini, "skills.json"))) return;
+      written = fs.readFileSync(settings, "utf8");
+      fs.mkdirSync(other);
+      fs.writeFileSync(path.join(other, "config.json"), written);
+      fs.renameSync(homes.gemini, path.join(root, "gemini-moved"));
+      fs.symlinkSync(other, homes.gemini, "junction");
+      throw new Error("stopped after the Antigravity settings write");
+    },
+  });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  assert.throws(() => engine.on("Work"), /could not be fully rolled back.*config\.json is no longer at /s);
+  assert.equal(fs.readFileSync(path.join(other, "config.json"), "utf8"), written);
+});
+
+// An agent home not made yet is recorded as the place it turns out to be once made, and the audit walks the recorded
+// place rather than the spelling now in use.
+test("the audit walks the place an agent home was made in, not its spelling through a link pointed elsewhere later", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const [first, second] = [path.join(root, "first"), path.join(root, "second")];
+  for (const folder of [first, second]) fs.mkdirSync(folder);
+  const link = path.join(root, "agents");
+  fs.symlinkSync(first, link, "junction");
+  const gemini = path.join(link, "gemini");
+  const engine = openEngine({ home: homes.packdeck, homes: { ...homes, gemini }, allowRoots: [root], registerWithCli: false });
+  const pack = engine.add(toolkit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  engine.restore();
+  const copy = path.join(fs.realpathSync.native(first), "gemini", "plugins", "pd-work");
+  fs.mkdirSync(copy, { recursive: true });
+  fs.writeFileSync(path.join(copy, "mcp_config.json"), JSON.stringify({ mcpServers: { stray: { command: "node", args: ["stray.js"] } } }));
+  // While the link still leads to the home, the copy in it is read, not only named as reached through a link.
+  assert.ok(engine.restore().some((line) => line.includes(path.join(copy, "mcp_config.json"))));
+  fs.unlinkSync(link);
+  fs.symlinkSync(second, link, "junction");
+  const notices = engine.restore();
+  assert.ok(notices.some((line) => line.includes(path.join(copy, "mcp_config.json"))), notices.join("\n"));
+});
+
+// A missing place counts as nothing there only when the folders above it, up to one that is there, are plain.
+test("a place below a link that leads nowhere is not counted as missing", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const gone = path.join(root, "gone");
+  fs.mkdirSync(gone);
+  fs.symlinkSync(gone, path.join(root, "dangling"), "junction");
+  fs.rmdirSync(gone);
+  const home = path.join(root, "dangling", "gemini");
+  assert.equal(missingPlainly(path.join(home, "plugins", "pd-work"), path.join(home, "plugins")), false);
+  const plain = path.join(root, "plain", "gemini");
+  assert.equal(missingPlainly(path.join(plain, "plugins", "pd-work"), path.join(plain, "plugins")), true);
 });
