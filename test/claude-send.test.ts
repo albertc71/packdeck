@@ -238,14 +238,17 @@ test("packdeck send exits with the unconfirmed-stop error when claude's process 
   const cli = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", path.join(here, "..", "src", "cli.ts"), "send", mix.id, "--agent", "claude", "--request", shown.sha256!, "--text", "x"], { env, stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
   cli.stderr.on("data", (chunk) => { stderr += chunk; });
-  const exited = new Promise<number | null>((resolve) => cli.on("exit", resolve));
+  // close, not exit: only then has all of its error output been read.
+  const exited = new Promise<number | null>((resolve) => cli.on("close", resolve));
   t.after(() => cli.kill("SIGKILL"));
   while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
   const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; descendant: number };
   endAfter(t, run.pid);
   endAfter(t, run.descendant);
   cli.kill("SIGINT");
-  const code = await Promise.race([exited, new Promise((resolve) => setTimeout(() => resolve("still running"), 60_000))]);
+  let deadline: NodeJS.Timeout | undefined;
+  const code = await Promise.race([exited, new Promise((resolve) => { deadline = setTimeout(() => resolve("still running"), 60_000); })]);
+  clearTimeout(deadline);
   assert.equal(code, 1, stderr);
   assert.match(stderr, /Packdeck could not confirm that Claude Code and the programs it started have stopped/);
 });
@@ -254,10 +257,10 @@ test("packdeck send exits with the unconfirmed-stop error when claude's process 
 // its job, a second or more after the Send began; a cancel in that time must mean the program never runs. The
 // launcher reports that as not-started, and a program it let run and then ended as stopped.
 test("the Windows job launcher never runs a command whose cancel came before it started, and runs it without one", { skip: process.platform !== "win32", timeout: 60_000 }, (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-test-"));
+  // A folder name with a space, as a Windows user name can have.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck claude test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const started = path.join(root, "started");
-  const cmd = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
   const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const launch = (cancelFirst: boolean) => {
     const record = fs.mkdtempSync(path.join(root, "job-"));
@@ -267,7 +270,7 @@ test("the Windows job launcher never runs a command whose cancel came before it 
     spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")], {
       env: {
         ...launcherEnv(process.env),
-        PACKDECK_JOB_LINE: [cmd, "/d", "/c", "echo", `started>>${started}`].map(quoteWindowsArgument).join(" "),
+        PACKDECK_JOB_LINE: [process.execPath, "-e", "require('node:fs').appendFileSync(process.argv[1], 'started')", started].map(quoteWindowsArgument).join(" "),
         PACKDECK_JOB_LIMIT: "60000",
         PACKDECK_JOB_NAME: `Local\\packdeck-claude-test-${process.pid}-${cancelFirst}`,
         PACKDECK_JOB_RESULT: path.join(record, "result"),

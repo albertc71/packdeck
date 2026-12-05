@@ -1123,12 +1123,6 @@ public static class PackdeckJob {
   // left running as soon as the command itself exits. Settings commands set neither.
   public static int Run(string line, uint limit, string name, string record, string cancel, bool endWithCommand) {
     if (string.IsNullOrEmpty(cancel)) cancel = null;
-    // A cancel can arrive while PowerShell is still starting; then the command never starts.
-    if (cancel != null && File.Exists(cancel)) {
-      NeverRan = true;
-      Outcome = 1;
-      return 1;
-    }
     Stopwatch clock = Stopwatch.StartNew();
     IntPtr job = CreateJobObject(IntPtr.Zero, name);
     if (job == IntPtr.Zero) throw new Win32Exception();
@@ -1165,7 +1159,9 @@ public static class PackdeckJob {
       if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
       throw;
     }
-    // One that arrived while the command was being created leaves it suspended; the wait below ends the job.
+    // A cancel that came at any time before this, even while PowerShell was still starting, leaves the command
+    // suspended, so it never runs any of its own code; the wait below then ends the job. This is the one check
+    // that keeps a cancelled command from running.
     if (cancel != null && File.Exists(cancel)) NeverRan = true;
     else ResumeThread(info.thread);
     IntPtr accounting = Marshal.AllocHGlobal(48);
