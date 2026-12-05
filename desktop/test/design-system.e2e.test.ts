@@ -128,48 +128,81 @@ test("the switch is Packdeck's green with a white thumb when on, in both themes,
 });
 
 test("status, error, tab and sidebar labels keep 4.5:1 contrast on what is drawn behind them in both themes", async () => {
-  // WCAG AA for body text, which the panel already meets for the same labels. Each colour is painted on a
-  // canvas over the colours behind it, so translucent fills and colour-mix values are measured as drawn.
-  const low = await page.evaluate(() => {
-    const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = 1;
-    const context = canvas.getContext("2d", { willReadFrequently: true })!;
-    const paint = (colours: string[]) => {
-      context.clearRect(0, 0, 1, 1);
-      for (const colour of ["#ffffff", ...colours]) { context.fillStyle = colour; context.fillRect(0, 0, 1, 1); }
-      return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3);
-    };
-    const luminance = (rgb: number[]) => {
-      const [r, g, b] = rgb.map((v) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
-      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    };
-    const backgrounds = (element: Element) => {
-      const layers: string[] = [];
-      for (let at: Element | null = element; at; at = at.parentElement) layers.unshift(getComputedStyle(at).backgroundColor);
-      return layers;
-    };
-    const selectors = [
-      "[data-theme] [data-slot=badge]",
-      "[data-theme] [data-slot=alert] [data-slot=alert-title]",
-      "[data-theme] [data-slot=alert] [data-slot=alert-description]",
-      "[data-theme] [data-slot=button][class*=destructive]",
-      "[data-slot=packdeck-brand] [data-slot=badge]",
-      "[data-theme] [data-slot=tabs-trigger]",
-      "[data-slot=sidebar-group-label]",
-    ];
-    const results: string[] = [];
-    for (const element of document.querySelectorAll(selectors.join(","))) {
-      const behind = backgrounds(element);
-      const text = paint([...behind, getComputedStyle(element).color]);
-      const fill = paint(behind);
-      const [light, dark] = [luminance(text), luminance(fill)].sort((a, b) => b - a);
-      const ratio = (light + 0.05) / (dark + 0.05);
-      const theme = element.closest("[data-theme]")?.getAttribute("data-theme") ?? "page";
-      if (ratio < 4.5) results.push(`${theme}: "${element.textContent}" ${ratio.toFixed(2)}:1`);
-    }
-    return results;
-  });
-  assert.deepEqual(low, []);
+  // WCAG AA for body text, which the panel already meets for the same labels. The showcase columns force
+  // their own theme; the sidebar follows the page, so the page is forced light and then dark.
+  const low = new Set<string>();
+  for (const theme of ["light", "dark"]) {
+    const found = await page.evaluate(async (theme) => {
+      const root = document.documentElement;
+      const before = root.getAttribute("data-theme");
+      root.setAttribute("data-theme", theme);
+      try {
+        // Badges and buttons fade their colours, so right after the switch they still report the old theme's.
+        // Only transitions are awaited: the Spinner's endless rotation never finishes.
+        await Promise.all(document.getAnimations().filter((animation) => animation instanceof CSSTransition).map((animation) => animation.finished.catch(() => undefined)));
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 1;
+        const context = canvas.getContext("2d", { willReadFrequently: true })!;
+        // A canvas only turns a colour (rgb, oklab, color(...)) into sRGB; it is always painted opaque, because an
+        // 8-bit canvas rounds translucent blends enough to move a ratio across 4.5. Alpha is blended here instead.
+        const parse = (colour: string): [number[], number] => {
+          let alpha = 1;
+          let opaque = colour;
+          const rgba = colour.match(/^rgba\((.+),\s*([\d.]+)\)$/);
+          const slash = colour.match(/^(.*)\/\s*([\d.]+)(%?)\s*\)$/);
+          if (rgba) { alpha = Number(rgba[2]); opaque = `rgb(${rgba[1]})`; }
+          else if (slash) { alpha = Number(slash[2]) / (slash[3] ? 100 : 1); opaque = `${slash[1]})`; }
+          context.clearRect(0, 0, 1, 1);
+          context.fillStyle = opaque;
+          context.fillRect(0, 0, 1, 1);
+          return [[...context.getImageData(0, 0, 1, 1).data].slice(0, 3), alpha];
+        };
+        const blend = (colours: string[]) => {
+          let drawn = [255, 255, 255];
+          for (const colour of colours) {
+            const [rgb, alpha] = parse(colour);
+            drawn = drawn.map((value, i) => rgb[i] * alpha + value * (1 - alpha));
+          }
+          return drawn;
+        };
+        const luminance = (rgb: number[]) => {
+          const [r, g, b] = rgb.map((v) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        const backgrounds = (element: Element) => {
+          const layers: string[] = [];
+          for (let at: Element | null = element; at; at = at.parentElement) layers.unshift(getComputedStyle(at).backgroundColor);
+          return layers;
+        };
+        const selectors = [
+          "[data-theme] [data-slot=badge]",
+          "[data-theme] [data-slot=alert] [data-slot=alert-title]",
+          "[data-theme] [data-slot=alert] [data-slot=alert-description]",
+          // A disabled control is exempt from the contrast rule and is drawn faded on purpose.
+          "[data-theme] [data-slot=button]:not(:disabled)",
+          "[data-theme] [data-slot=tabs-trigger]",
+          "[data-slot=sidebar-group-label]",
+          "[data-slot=sidebar-menu-badge]",
+        ];
+        const results: string[] = [];
+        for (const element of document.querySelectorAll(selectors.join(","))) {
+          const behind = backgrounds(element);
+          const text = blend([...behind, getComputedStyle(element).color]);
+          const fill = blend(behind);
+          const [light, dark] = [luminance(text), luminance(fill)].sort((a, b) => b - a);
+          const ratio = (light + 0.05) / (dark + 0.05);
+          const where = element.closest("[data-theme]")!.getAttribute("data-theme");
+          if (ratio < 4.5) results.push(`${where}: "${element.textContent}" ${ratio.toFixed(2)}:1`);
+        }
+        return results;
+      } finally {
+        if (before === null) root.removeAttribute("data-theme");
+        else root.setAttribute("data-theme", before);
+      }
+    }, theme);
+    for (const line of found) low.add(line);
+  }
+  assert.deepEqual([...low], []);
 });
 
 test("text is set in the bundled Geist at 13 px and the page loads with no errors or warnings", async () => {
