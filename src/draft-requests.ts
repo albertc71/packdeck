@@ -186,25 +186,36 @@ function settingsCredential(text: string, relative: string, continuedOnly = fals
 
 // A fenced block in other text that names a settings format, as in ```properties or ```yaml, is an excerpt of such
 // a file, so it is judged the way that file is, a key parted from its value by spaces included. The fence may sit in
-// a block quote or a list item; each line of its block then loses the quote markers and indent the opener had, so a
-// value's own indent below its key still reads as it would in the file. A fence in a container ends where the
-// container does, as a Markdown reader ends it: at a line without the quote marker, or a written line without the
-// item's indent. That line is read afresh, so a later settings fence is never taken into an earlier fence's block.
+// a block quote or a list item, or be indented; each line of its block then loses the quote markers, the item's
+// indent and the padding Markdown allows, so a value's own indent below its key still reads as it would in the file.
+// A fence in a container ends where the container does, as a Markdown reader ends it: at a line without the quote
+// marker, or a written line without the item's indent. That line is read afresh, so a later settings fence is never taken into an earlier fence's block.
 function settingsExcerpts(text: string): { format: string; body: string }[] {
   const found: { format: string; body: string }[] = [];
-  let open: { close: RegExp; container: string; format: string; lines: string[] } | null = null;
-  const inside = (line: string, container: string): string | null => {
+  // A container is a list of marks: a quote marker, or a list item's content indent. Padding is optional where
+  // Markdown makes it so: up to three spaces before a quote marker and one after it, and up to the opener's own
+  // indent before each line of the block.
+  type Mark = { quote: true } | { quote: false; width: number };
+  let open: { close: RegExp; marks: Mark[]; pad: number; format: string; lines: string[] } | null = null;
+  const inside = (line: string, marks: Mark[], pad: number): string | null => {
     let rest = line;
-    for (const mark of container) {
-      const next = mark === ">" ? rest.replace(/^[ \t]*>/, "") : rest.replace(/^[ \t]/, "");
-      if (next === rest && (mark === ">" || rest.trim() !== "")) return null;
-      rest = next;
+    for (const mark of marks) {
+      if (mark.quote) {
+        const quoted = /^ {0,3}>[ \t]?/.exec(rest);
+        if (!quoted) return null;
+        rest = rest.slice(quoted[0].length);
+      } else if (rest.trim() === "") {
+        rest = "";
+      } else {
+        if (/^[ \t]*/.exec(rest)![0].length < mark.width) return null;
+        rest = rest.slice(mark.width);
+      }
     }
-    return rest;
+    return rest.slice(Math.min(pad, /^ */.exec(rest)![0].length));
   };
   for (const line of text.split(/\r?\n/)) {
     if (open) {
-      const rest = inside(line, open.container);
+      const rest = inside(line, open.marks, open.pad);
       if (rest !== null && !open.close.test(rest)) { open.lines.push(rest); continue; }
       found.push({ format: open.format, body: open.lines.join("\n") });
       open = null;
@@ -213,7 +224,17 @@ function settingsExcerpts(text: string): { format: string; body: string }[] {
     const fence = /^([ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*)*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(line);
     if (!fence) continue;
     const format = fence[3].toLowerCase() === "dotenv" ? "env" : fence[3].toLowerCase();
-    open = { close: new RegExp(String.raw`^[ \t]*${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), container: fence[1], format, lines: [] };
+    const marks: Mark[] = [];
+    let container = fence[1];
+    for (;;) {
+      const quote = /^ {0,3}>[ \t]?/.exec(container);
+      const item = quote ? null : /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+/.exec(container);
+      if (quote) marks.push({ quote: true });
+      else if (item) marks.push({ quote: false, width: item[0].length });
+      else break;
+      container = container.slice((quote ?? item)![0].length);
+    }
+    open = { close: new RegExp(String.raw`^[ \t]*${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks, pad: container.length, format, lines: [] };
   }
   if (open) found.push({ format: open.format, body: open.lines.join("\n") });
   return found.filter((excerpt) => excerpt.format !== "" && LITERAL_FORMATS.test(`.${excerpt.format}`));
@@ -352,6 +373,9 @@ const EXTENSION = String.raw`\.(?=[A-Za-z0-9]{0,7}[A-Za-z])[A-Za-z0-9]{1,8}`;
 const LAST = String.raw`(?:(?:${WORD} +){0,3}${WORD}${EXTENSION}(?=[.,;!?)\]]*(?:[\s"'<>|*?\\/:]|$))|${WORD_END})`;
 const INNER = String.raw`[^"'<>|*?\\/:\r\n\t]*[^\s"'<>|*?\\/:]`;
 const FIRST = String.raw`[^\s"'<>|*?\\/:]+`;
+// A Mac or Linux folder name may hold any mark but a slash, such as a colon, quote or question mark; the first
+// folder of an unquoted Unix path is read that way, so the path is found whole rather than missed.
+const POSIX_FIRST = String.raw`[^\\/\r\n\t]*[^\s\\/]`;
 const SYSTEM = "(?:usr|bin|sbin|etc|dev|proc|sys|lib|lib64)(?![^/\\s])";
 const HOME = String.raw`~[A-Za-z0-9_.-]*`;
 const QUOTED = 0;
@@ -360,13 +384,14 @@ const FILE_URL = 1;
 // drive-root.
 const UNQUOTED = [FILE_URL, 2, 3, 4, 5, 6];
 const LOCAL_PATHS = [
-  new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})(?=\S)[^"'<>|*?\\/:\r\n]+/|/root(?![\w-])|${HOME}${SEP}|\\(?!\\)[A-Za-z0-9_$][A-Za-z0-9_$.-]+\\|file:)(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
+  new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})(?=\S)(?:(?!\k<q>)[^\\/\r\n])+/|/root(?![\w-])|${HOME}${SEP}|\\(?!\\)[A-Za-z0-9_$][A-Za-z0-9_$.-]+\\|file:)(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
   new RegExp(String.raw`\bfile:(?://[^\s/"'<>]*)?/[^\s"'<>]*?(?=[.,;:!?)\]]*(?:[\s"'<>]|$))`, "gi"),
   new RegExp(String.raw`(?<![\w~])[A-Za-z]:${SEP}(?:${INNER}${SEP})*(?:${LAST})?`, "g"),
   new RegExp(String.raw`(?<![\w:/\\~])(?:\\{2,}|//)(?:(?=\S)${INNER}(?=[\\/])|${FIRST})(?:${SEP}${INNER}(?=[\\/]))*(?:${SEP}${LAST})?`, "g"),
   // A first folder may hold spaces, as in /My Files/plan.md. Prose with a slash command and a later slash, as in
   // /review then A/B, reads the same way and is cleaned or held back as a path: a private path is never let through.
-  new RegExp(String.raw`(?<![\w.~$/\\-])/(?!${SYSTEM})(?=\S)${INNER}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
+  // A slash after < starts a closing tag, as in </b>, not a path.
+  new RegExp(String.raw`(?<![\w.~$/\\<-])/(?!${SYSTEM})(?=\S)${POSIX_FIRST}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\-])${HOME}(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\:-])\\(?!\\)[A-Za-z0-9_$][A-Za-z0-9_$.-]+(?:${SEP}${INNER}(?=[\\/]))*${SEP}${LAST}`, "g"),
   new RegExp(String.raw`(?<![\w.~$/\\-])/root(?![\w-])`, "g"),

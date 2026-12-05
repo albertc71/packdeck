@@ -306,7 +306,7 @@ test("a saved reply is reported saved even when the write lock cannot be release
   assert.ok(!fs.existsSync(lock));
 });
 
-test("a refused draft step keeps its own reason when the write lock, its candidate or a stale lock cannot be cleared", (t) => {
+test("a refused draft step keeps its own reason when the write lock, its candidate, its recovery claim or a stale lock cannot be cleared", (t) => {
   const { env, engine } = workspace(t);
   const draft = engine.stageBuild("Release notes", [], "skill") as Build;
   engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES));
@@ -365,6 +365,28 @@ test("a refused draft step keeps its own reason when the write lock, its candida
     fs.rmSync = remove;
   }
   assert.ok(fs.existsSync(candidate));
+  // The claim this write makes to recover the lock cannot be closed: the step is still refused as busy, and the claim
+  // is removed, so the live writer's lock is not left looking claimed.
+  const open = fs.openSync;
+  const close = fs.closeSync;
+  let claim: number | undefined;
+  fs.openSync = ((target: fs.PathLike, ...rest: unknown[]) => {
+    const fd = (open as (...values: unknown[]) => number)(target, ...rest);
+    if (path.resolve(String(target)) === path.join(lock, "recovery")) claim = fd;
+    return fd;
+  }) as typeof fs.openSync;
+  fs.closeSync = ((fd: number) => {
+    close(fd);
+    if (fd === claim) throw Object.assign(new Error("i/o error"), { code: "EIO" });
+  }) as typeof fs.closeSync;
+  try {
+    assert.throws(() => engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES)), /Packdeck is writing this library; try again/);
+  } finally {
+    fs.openSync = open;
+    fs.closeSync = close;
+  }
+  assert.notEqual(claim, undefined);
+  assert.ok(!fs.existsSync(path.join(lock, "recovery")));
   // Once the writer is gone, the next write removes the candidate and the retired folders left behind.
   remove(lock, { recursive: true, force: true });
   const next = engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES)) as Build & { cleanupWarning?: string };
@@ -597,6 +619,9 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/notes/item-excerpt.md", "- ```properties\n  db.password   item-hunter2\n  ```\n");
   // A fence left open in a block quote ends with the quote, so a settings fence after it is read on its own.
   write("skills/deploy/notes/after-quote.md", "> ```md\n> Notes.\n\n```properties\ndb.password   after-quote-hunter2\n```\n");
+  // Markdown padding is optional: a quote marker without its space, and a fence indented from the margin.
+  write("skills/deploy/notes/padded-excerpt.md", "> ```properties\n>db.password   padded-hunter2\n> ```\n");
+  write("skills/deploy/notes/indented-excerpt.md", "   ```properties\ndb.password   indented-hunter2\n   ```\n");
   write("skills/deploy/notes/excerpt-json.md", "Use these settings:\n\n```json\n{\"spring.datasource.password\":\n{\"value\": \"excerpt-json-hunter2\"}}\n```\n");
   // Whole placeholders in settings stay shared.
   write("skills/deploy/settings/template.yaml", "token: <your token>\npassword: ''\nsecret:\nname: deploy\n");
@@ -618,8 +643,10 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/excerpt-properties.md", "looks like it holds a credential"],
     ["skills/deploy/notes/excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/first-word.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/indented-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/item-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/listed-excerpt.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/padded-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/passphrase.md", "looks like it holds a credential"],
     ["skills/deploy/notes/punctuated.md", "looks like it holds a credential"],
     ["skills/deploy/notes/quoted-excerpt.md", "looks like it holds a credential"],
@@ -647,7 +674,8 @@ test("credential stores and fields stay out of a request whatever their names or
     "Use these settings:\ndatabase:\n  password:\n    pasted-hunter2", "Use these settings:\n\"spring.datasource.password\":\n{\"value\": \"pasted-hunter2\"}", "Use db.password=\\\n  pasted-hunter2", "Use these settings:\n```properties\ndb.password   pasted-hunter2\n```",
     "Use these settings:\n> ```properties\n> db.password   pasted-hunter2\n> ```", "Use these settings:\n- ```properties\n  db.password   pasted-hunter2\n  ```",
     // A fence left open in a quote or list item ends with it, so a later settings fence is read on its own.
-    "> ```md\n> Notes.\n\n```properties\ndb.password   pasted-hunter2\n```", "- ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   pasted-hunter2\n```"]) {
+    "> ```md\n> Notes.\n\n```properties\ndb.password   pasted-hunter2\n```", "- ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   pasted-hunter2\n```",
+    "> ```properties\n>db.password   pasted-hunter2\n> ```", "   ```properties\ndb.password   pasted-hunter2\n   ```"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), /looks like it holds a credential/, text);
   }
 });
@@ -675,6 +703,9 @@ test("a review request names no absolute path of any computer, and shares only t
     "Tools: /opt/acme corp/morgan-tools/run.",
     // A first folder may hold spaces too.
     "Files: /Morgan Files/ledger/2027.md.",
+    // A Mac or Linux folder name may hold a colon or quote, the first folder included.
+    "Colon folder: /team:alpha/ledger.md.",
+    "Quoted mark: \"/it's mine/budget.md\".",
     "Short: /Morgan Archive/budget.md.",
     "Program: C:\\Program Files\\Acme Corp\\morgan private\\secret plan.md.",
     // A home path, a path from the drive's root and a file URL name local files as the checks read them.
@@ -699,6 +730,7 @@ test("a review request names no absolute path of any computer, and shares only t
   write("skills/links/SKILL.md", skillText("links", "Keeps links.", "Open file:///home/morgan/Secret Plans for later.\n"));
   // A Unix name may hold a colon, so a path running straight on after one has an unknown end too.
   write("skills/colons/SKILL.md", skillText("colons", "Keeps colons.", "Notes are in /home/morgan/notes:Secret Plans.\n"));
+  write("skills/first-colon/SKILL.md", skillText("first-colon", "Keeps folders.", "Notes are in /team:alpha/notes for later.\n"));
   write(".claude-plugin/plugin.json", JSON.stringify({ name: "paths-pack", description: `Built in ${source}`, version: "1.0.0" }));
   write("LICENSE", "MIT License\n");
   write("commands/notes.md", "Write notes.\n");
@@ -706,12 +738,12 @@ test("a review request names no absolute path of any computer, and shares only t
   const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
   // The file-sharing answer allows skill files: no license, manifest or command leaves this computer.
   assert.deepEqual(security.shared.map((file) => file.path), ["skills/notes/SKILL.md"]);
-  for (const omitted of ["skills/plans/SKILL.md", "skills/ledger/SKILL.md", "skills/links/SKILL.md", "skills/colons/SKILL.md"]) {
+  for (const omitted of ["skills/plans/SKILL.md", "skills/ledger/SKILL.md", "skills/links/SKILL.md", "skills/colons/SKILL.md", "skills/first-colon/SKILL.md"]) {
     assert.deepEqual(security.omitted.find((item) => item.path === omitted)?.reason, "it names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it", omitted);
   }
   assert.doesNotMatch(security.prompt.text, /Secret|Plans live/);
   assert.match(security.prompt.text, /Source: ~\./);
-  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget"]) {
+  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget", "team:alpha", "it's mine"]) {
     assert.equal(security.prompt.text.includes(local), false, local);
   }
   assert.match(security.prompt.text, /Runs \/usr\/bin\/env node with \.\/scripts\/run\.sh\./);
@@ -968,7 +1000,7 @@ test("a local path whose end cannot be told apart from the words after it is nev
     // A word may start with a dot, so a dot joined to more text after the space is no sentence's end.
     "Keep the notes in file:///home/morgan/Secret .plans for later", "Keep the notes in /home/morgan/Secret .plans for later",
     // A Unix name may hold a colon, a question mark or a bar, so a path running straight on after one has no known end.
-    "Keep the notes in /home/morgan/notes:Secret", "Keep the notes in ~/notes/plan?Secret", "Keep the notes in /home/morgan/notes|Secret for later"]) {
+    "Keep the notes in /home/morgan/notes:Secret", "Keep the notes in ~/notes/plan?Secret", "Keep the notes in /home/morgan/notes|Secret for later", "Keep the notes in /team:alpha/notes for later"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), ambiguous, text);
   }
   // Quoted, or ending its line or a sentence, the whole path is known and is replaced.
@@ -1159,6 +1191,14 @@ test("the packdeck command refuses nested credentials and punctuated paths, keep
   assert.equal(colon.status, 1);
   assert.match(colon.stderr, /names a local path without quotes whose end cannot be told apart from the words after it/);
   assert.doesNotMatch(`${colon.stdout}${colon.stderr}`, /morgan|Secret/);
+  const padded = run(env, "stage", "build", "--text", "> ```properties\n>db.password   cli-hunter2\n> ```", "--json");
+  assert.equal(padded.status, 1);
+  assert.match(padded.stderr, /looks like it holds a credential/);
+  assert.doesNotMatch(`${padded.stdout}${padded.stderr}`, /hunter2/);
+  const firstColon = run(env, "stage", "build", "--text", "Keep the notes in /team:alpha/notes for later", "--json");
+  assert.equal(firstColon.status, 1);
+  assert.match(firstColon.stderr, /names a local path without quotes whose end cannot be told apart from the words after it/);
+  assert.doesNotMatch(`${firstColon.stdout}${firstColon.stderr}`, /team:alpha|later/);
 
   const staged = run(env, "stage", "build", "--text", "Release notes", "--json");
   const id = JSON.parse(staged.stdout).id;

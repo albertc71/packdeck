@@ -32,13 +32,19 @@ function recoverDeadWriter(home: string, lock: string): boolean {
   }
   let moved = false;
   let closed = false;
+  // Closing the claim and removing it are separate steps: neither may stop the other or replace why recovery
+  // stopped. A claim that cannot be closed is still tried, since Windows cannot move a folder with a file open in it.
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    try { fs.closeSync(fd); } catch { /* the move or the claim's removal below reports what it stops */ }
+  };
   try {
     const owner = JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")) as { pid: number };
     if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return busy(lock);
     if ((owner.pid !== process.pid || held > 0) && alive(owner.pid)) return busy(lock);
     const retired = path.join(home, `.retired-lock-${randomUUID()}`);
-    fs.closeSync(fd);
-    closed = true;
+    close();
     fs.renameSync(lock, retired);
     moved = true;
     // The lock is retired once moved; a retired folder left behind is removed by the next write.
@@ -50,7 +56,7 @@ function recoverDeadWriter(home: string, lock: string): boolean {
     }
   } finally {
     if (!moved) {
-      if (!closed) fs.closeSync(fd);
+      close();
       // A claim left behind keeps the lock busy for a person to inspect; it must not replace why recovery stopped.
       try { fs.rmSync(claim, { force: true }); } catch { /* the lock reads as busy */ }
     }
