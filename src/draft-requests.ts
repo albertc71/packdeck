@@ -213,9 +213,10 @@ function settingsExcerpts(text: string): { format: string; body: string }[] {
     }
     return rest.slice(Math.min(pad, /^ */.exec(rest)![0].length));
   };
-  // The content columns of the list items a line outside a fence sits in, innermost last. A fence on an item's
-  // continuation line belongs to that item, so it ends where the item does, as one opened on the item's line does.
-  const items: number[] = [];
+  // The list items a line outside a fence sits in, innermost last: how many quote markers hold the item and its
+  // content column after them. A fence on an item's continuation line belongs to that item, so it ends where the
+  // item does, as one opened on the item's line does; the same holds for a list inside a block quote.
+  const items: { quotes: number; width: number }[] = [];
   for (const line of text.split(/\r?\n/)) {
     if (open) {
       const rest = inside(line, open.marks, open.pad);
@@ -224,12 +225,14 @@ function settingsExcerpts(text: string): { format: string; body: string }[] {
       open = null;
       if (rest !== null) continue;
     }
-    if (line.trim() !== "") {
-      const indent = /^[ \t]*/.exec(line)![0].length;
-      while (items.length > 0 && items.at(-1)! > indent) items.pop();
-      const item = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+/.exec(line);
-      if (item) items.push(item[0].length);
-    }
+    let content = line;
+    let quotes = 0;
+    for (let quote; (quote = /^ {0,3}>[ \t]?/.exec(content)); quotes++) content = content.slice(quote[0].length);
+    const written = content.trim() !== "";
+    const indent = /^[ \t]*/.exec(content)![0].length;
+    while (items.length > 0 && (items.at(-1)!.quotes > quotes || (written && items.at(-1)!.quotes === quotes && items.at(-1)!.width > indent))) items.pop();
+    const item = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+/.exec(content);
+    if (written && item) items.push({ quotes, width: item[0].length });
     const fence = /^([ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*)*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(line);
     if (!fence) continue;
     const format = fence[3].toLowerCase() === "dotenv" ? "env" : fence[3].toLowerCase();
@@ -244,9 +247,10 @@ function settingsExcerpts(text: string): { format: string; body: string }[] {
       container = container.slice((quote ?? item)![0].length);
     }
     let pad = container.length;
-    if (marks.length === 0 && items.length > 0) {
-      marks.push({ quote: false, width: items.at(-1)! });
-      pad -= items.at(-1)!;
+    const owner = items.at(-1);
+    if (marks.every((mark) => mark.quote) && owner !== undefined && owner.quotes === marks.length) {
+      marks.push({ quote: false, width: owner.width });
+      pad -= owner.width;
     }
     open = { close: new RegExp(String.raw`^[ \t]*${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks, pad, format, lines: [] };
   }
@@ -393,6 +397,9 @@ const POSIX_FIRST = String.raw`[^\\/\r\n\t]*[^\s\\/]`;
 const SYSTEM = "(?:usr|bin|sbin|etc|dev|proc|sys|lib|lib64)(?![^/\\s])";
 const HOME = String.raw`~[A-Za-z0-9_.-]*`;
 const QUOTED = 0;
+// A Markdown link destination in angle brackets, as in [notes](</ledger.md>) or [notes]: </srv/My Files/x.md>, ends
+// at its closing bracket, so a local one is cleaned whole, however many folders it names.
+const ANGLE_LINK = new RegExp(String.raw`(?<=\]\(<|\]:[ \t]*<)(?:/(?!${SYSTEM})(?=[^\s>])|${HOME}${SEP}|[A-Za-z]:${SEP}|\\{2,}|file:)[^<>\r\n]*(?=>)`, "gi");
 const FILE_URL = 1;
 // The paths that may run on into words, for the ambiguity rule below: file URL, drive, network, Unix, home and
 // drive-root.
@@ -424,7 +431,7 @@ const LOCAL_PATHS = [
 const AFTER_PATH = /^(?:[,;]*[ \t]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s"'<>|*?\\/:,;.!?)\]}])|[.,;:!?)\]}"'`>\\/]*[^\s.,;:!?)\]}"'`>\\/])/;
 
 export function ambiguousPathIn(text: string): boolean {
-  const rest = text.replace(LOCAL_PATHS[QUOTED], "<local path>");
+  const rest = text.replace(LOCAL_PATHS[QUOTED], "<local path>").replace(ANGLE_LINK, "<local path>");
   return UNQUOTED.some((at) => [...rest.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(match.index + match[0].length))));
 }
 
@@ -440,7 +447,7 @@ export function withoutLocalPaths(text: string, home: string, others: string[] =
   const folders = [...new Set([path.resolve(home), os.homedir(), os.tmpdir(), ...others.map((folder) => path.resolve(folder))].flatMap((folder) => [folder, real(folder)]))]
     .filter((folder) => folder.length > 3)
     .sort((left, right) => right.length - left.length);
-  let result = text.replace(LOCAL_PATHS[QUOTED], (...args) => `${(args.at(-1) as { q: string }).q}<local path>`).replace(LOCAL_PATHS[FILE_URL], "<local path>");
+  let result = text.replace(LOCAL_PATHS[QUOTED], (...args) => `${(args.at(-1) as { q: string }).q}<local path>`).replace(ANGLE_LINK, "<local path>").replace(LOCAL_PATHS[FILE_URL], "<local path>");
   for (const folder of folders) {
     const parts = folder.split(/[\\/]+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
     // Any run of backslashes or one slash between the folder's parts: a file may already escape a Windows path,
