@@ -179,7 +179,8 @@ function settingsCredential(text: string, relative: string, continuedOnly = fals
     /^[ \t]*["']?$/.test(line.slice(0, at)) && indent(next) === indent(line) && /^[ \t]*-(?:[ \t]|$)/.test(next);
   return lines.some((line, at) => keys(line).some((match) => {
     const rest = line.slice(match.index + match[0].length).trim();
-    const next = lines.slice(at + 1).find((later) => later.trim() !== "");
+    // A comment line, as in password:\n# rotated weekly\n- hunter2, sits between a key and its value without ending it.
+    const next = lines.slice(at + 1).find((later) => !/^[ \t]*(?:#.*)?$/.test(later));
     if (rest === "" || /^[|>][-+0-9]*$/.test(rest)) return next !== undefined && (indent(next) > indent(line) || (rest === "" && (/^[ \t]*[{["']/.test(next) || listUnder(line, match.index, next))));
     if (rest.endsWith("\\")) return true;
     const quote = rest[0] === '"' ? /^"((?:[^"\\]|\\.)*)"(.*)$/.exec(rest) : rest[0] === "'" ? /^'((?:[^']|'')*)'(.*)$/.exec(rest) : null;
@@ -422,12 +423,42 @@ const LOCAL_START = new RegExp(String.raw`^${LOCAL_ROOT}`, "i");
 const ANGLE_OPEN = new RegExp(String.raw`${AT_ANGLE_LINK}\\?${LOCAL_ROOT}`, "i");
 const localDestination = (destination: string) =>
   LOCAL_START.test(destination) || LOCAL_START.test(destination.replace(new RegExp(String.raw`\\(${ESCAPABLE})`, "g"), "$1"));
-// A destination written without angle brackets, as in [notes](/Plans.md) or [notes]: \Plans.md, holds no space, so
-// it is read whole too, one folder or many, when what follows it closes a link: the closing parenthesis, a title or
-// the line's end. Text such as [x](/srv/My Plans.md) is no link, and is read as any other path.
-const PLAIN_LINK = new RegExp(String.raw`(?<=${AT_LINK})(?![<\s])(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|\([^\s()\\]*\)|[^\s<>()\\])+(?=[ \t]*(?:[)"']|\r?\n|$)|[ \t]+\()`, "g");
-const angleLinks = (text: string) => text.replace(ANGLE_LINK, (destination) => localDestination(destination) ? "<local path>" : destination)
-  .replace(PLAIN_LINK, (destination) => localDestination(destination) ? "<local path>" : destination);
+// A destination written without angle brackets, as in [notes](/Plans.md) or [notes]: \Plans.md, holds no space and
+// may hold parentheses that balance, nested as deep as they go, as in [notes](/Plans(2026(draft)).md). It is read
+// whole, one folder or many, only when the link is complete after it: an inline link closes, after an optional title
+// closed on its line, and a reference definition ends its line the same way. Any other text, such as
+// [x](/srv/My Plans.md) or [x](/Plans.md "unfinished, starts a local path with no known end, as an unclosed
+// angle-bracket destination does.
+const PLAIN_START = new RegExp(String.raw`${AT_LINK}(?![<\s])`, "g");
+const PLAIN_OPEN = new RegExp(String.raw`${AT_LINK}\\?${LOCAL_ROOT}`, "i");
+const ESCAPED = new RegExp(String.raw`^${ESCAPABLE}$`);
+const TITLE = String.raw`(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\((?:\\.|[^()\\\r\n])*\))`;
+const INLINE_END = new RegExp(String.raw`^(?:[ \t]+${TITLE})?[ \t]*\)`);
+const REFERENCE_END = new RegExp(String.raw`^(?:[ \t]+${TITLE})?[ \t]*(?:\r?\n|$)`);
+function plainLinks(text: string): string {
+  let result = "";
+  let done = 0;
+  for (const start of text.matchAll(PLAIN_START)) {
+    const from = start.index + start[0].length;
+    if (from <= done) continue;
+    let depth = 0;
+    let at = from;
+    for (; at < text.length; at++) {
+      const char = text[at];
+      if (char === "\\" && ESCAPED.test(text[at + 1] ?? "")) at++;
+      else if (char === "(") depth++;
+      else if (char === ")" && depth-- === 0) break;
+      else if (/[\s<>]/.test(char)) break;
+    }
+    const destination = text.slice(from, at);
+    const complete = depth <= 0 && destination !== "" && (start[0][1] === "(" ? INLINE_END : REFERENCE_END).test(text.slice(at));
+    if (!complete || !localDestination(destination)) continue;
+    result += `${text.slice(done, from)}<local path>`;
+    done = at;
+  }
+  return result + text.slice(done);
+}
+const angleLinks = (text: string) => plainLinks(text.replace(ANGLE_LINK, (destination) => localDestination(destination) ? "<local path>" : destination));
 const FILE_URL = 1;
 // The paths that may run on into words, for the ambiguity rule below: file URL, drive, network, Unix, home and
 // drive-root.
@@ -466,7 +497,7 @@ const AFTER_PATH = /^(?:[,;]*[ \t]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s
 
 export function ambiguousPathIn(text: string): boolean {
   const rest = angleLinks(text.replace(LOCAL_PATHS[QUOTED], "<local path>"));
-  return ANGLE_OPEN.test(rest) || UNQUOTED.some((at) => [...rest.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(match.index + match[0].length))));
+  return ANGLE_OPEN.test(rest) || PLAIN_OPEN.test(rest) || UNQUOTED.some((at) => [...rest.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(match.index + match[0].length))));
 }
 
 export const AMBIGUOUS_PATH = "names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it";
