@@ -12,9 +12,51 @@ From this folder:
 npm install
 npm start          # build and open the app
 npm run test:e2e   # drive the panel in the app with scratch settings
+npm run gallery    # open the design system gallery
+npm run test:ui    # check the design system in the gallery
 npm run dist       # build installers for this system
 ```
 
 `npm run dist` builds an NSIS installer on Windows, a dmg on macOS, and an AppImage and a deb on Linux, in `release`. A dmg builds only on macOS. The installers are not code signed and nothing is published: Windows signing is turned off, the macOS signing identity is set to none so no certificate is looked up, the macOS app keeps only the ad hoc signature written after its fuses are set, and the app does not update itself.
 
 Set `PACKDECK_DESKTOP_EXE` to a packaged app's executable to run the end-to-end test against it, and `PACKDECK_DESKTOP_SHOTS` to a folder to save its screenshots there. The test starts the app with its own scratch Packdeck library, agent settings, empty Git configuration and Electron profile, and with agent commands off. On macOS and Linux every launch uses a scratch login shell that puts a logging `git` and stand-in `claude`, `codex` and `agy` commands first on `PATH`. There the test also checks that a request already sent finishes before the app quits when asked to (it sends the app SIGTERM, which quits like the app menu's Quit), and that with a short inherited `PATH` the app still finds `git` and the agent commands. Against an unpacked packaged executable (not an AppImage) it also checks each fuse set in `package.json`.
+
+## Design system
+
+Packdeck's design system is built from [shadcn/ui](https://ui.shadcn.com/docs): its components are copied into `src/ui` and styled with Packdeck's own colours. `components.json` sets the Base UI style (`base-nova`), the zinc base colour, CSS variables, lucide icons and the `@/` alias for `src/ui`. Everything it needs (React, Base UI, Tailwind and the `shadcn` command, pinned at 4.24.1) is a devDependency: esbuild and the Tailwind CLI bundle it into plain files, so the installer still packs only `dist`.
+
+- `src/ui/components/ui` holds the copied components. They are changed for Packdeck: Alert has `warning` and `info` variants; Badge has `brand`, `success` and `warning`; Switch is green when on; Input and Textarea keep 14 px text at every width; and the Sidebar never turns into a phone sheet. It stays in the window at the 760 px minimum and collapses to an icon rail (<kbd>Ctrl</kbd>+<kbd>B</kbd>).
+- `src/ui/components` holds Packdeck's own pieces built from them, such as `PackdeckBrand`, the sidebar header that shows only the logo in the icon rail.
+- `src/ui/styles/globals.css` holds the colours, the bundled Geist font and 13 px body text.
+- `src/ui/gallery` is a page that shows every component in the light theme beside the dark one. `npm run gallery` builds it into `dist-gallery` and opens it. It is never packaged.
+
+### Add a component
+
+From this folder, run `npx shadcn add <component>`, for example `npx shadcn add accordion`. Then:
+
+1. Check `package.json`. The command can add packages under `dependencies`; move each one to `devDependencies` with `npm install -D <package>`, because the installer packs only `dist`.
+2. Look for classes that change at a web breakpoint (`md:`, `lg:`). Packdeck's window is 760 px wide at least, so a phone layout below 768 px must not apply.
+3. Use Packdeck's colour names in place of fixed colours.
+4. Add the component to `src/ui/gallery/gallery.tsx` and check it with `npm run gallery` in both themes.
+
+### Use the colours
+
+Write the colour names as Tailwind classes, such as `bg-background`, `text-muted-foreground`, `border-border`, `bg-brand-soft` or `text-warning-foreground`. Never write a colour value in a component. The window follows the system's light or dark theme. Each name has a light and a dark value in `globals.css`. `data-theme="light"` or `data-theme="dark"` on an element sets one theme for that element and everything inside it.
+
+| Names | Use |
+| --- | --- |
+| `background`, `foreground`, `surface`, `card`, `popover`, `muted`, `accent`, `border`, `input`, `ring` | shadcn's surfaces, text and lines |
+| `primary`, `secondary`, `destructive` | shadcn's buttons and errors |
+| `sidebar`, `sidebar-foreground`, `sidebar-primary`, `sidebar-accent`, `sidebar-border` | the sidebar |
+| `brand`, `brand-soft`, `brand-border`, `brand-foreground` | Packdeck's indigo: the current item, information and reload hints |
+| `success`, `success-soft`, `success-border`, `success-foreground` | something on or up to date |
+| `warning`, `warning-soft`, `warning-border`, `warning-foreground` | clashes and other warnings |
+| `switch`, `switch-off`, `switch-thumb`, `switch-thumb-off` | the switch track and thumb |
+
+The `-soft` names are fills, the `-border` names are outlines, and the `-foreground` names are text on those fills.
+
+Body text is 13 px. Text is set in Geist, which ships with the app (Latin and Latin Extended, about 46 KB, under the SIL Open Font License) so Linux does not fall back to a wider font. Code is set in the system's monospace font.
+
+### Build
+
+`build.mjs` has a `buildUi(entry, outdir)` step for a design system page. It bundles the TSX entry with esbuild into `<entry>.js` and builds `globals.css` with the Tailwind CLI into `ui.css`, which reads class names only from `src/ui`. It also copies the Geist files into `fonts`. `npm run build` builds the current panel as before.
