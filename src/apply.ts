@@ -231,14 +231,24 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
         moved[key] = journal;
         continue;
       }
-      if (journal.codexInstalls?.length) restoreCodex(home, writeOptions, state, journal);
-      if (!fs.existsSync(journal.path)) continue;
+      if (journal.codexInstalls?.length) notices.push(...restoreCodex(home, writeOptions, state, journal));
+      // An install whose copy could not be checked stays on record, with the settings entries kept for it, so a later
+      // restore can finish once its route is plain again.
+      const retry = journal.codexInstalls?.length ? journal : null;
+      const left: typeof journal.entries = [];
+      if (!fs.existsSync(journal.path)) {
+        if (retry) moved[key] = { ...retry, entries: [] };
+        continue;
+      }
       const kept = sameFile(journal.path, path.join(options.homes.codex, "config.toml")) ? keptCodexTables(path.dirname(journal.path), journal) : [];
       const read = fs.readFileSync(journal.path, "utf8");
       let next = read;
       const undone: string[] = [];
       for (const entry of [...journal.entries].reverse()) {
-        if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) continue;
+        if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) {
+          left.unshift(entry);
+          continue;
+        }
         // Antigravity's own setting for a copy Packdeck did not install is left as it is, like the copy, in whichever
         // Antigravity home the setting is, checked as it is about to change.
         const plugin = /^json:plugins\/([^/]+)$/.exec(entry.pointer)?.[1];
@@ -265,6 +275,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
         fs.rmSync(journal.path, { force: true });
         writeOptions[writes]?.push({ file: journal.path, before: next, after: null, confirm: () => confirmAntigravity(path.dirname(journal.path), state, undone) });
       }
+      if (retry) moved[key] = { ...retry, entries: left };
     }
     state.files = moved;
     saveState(home, state);
@@ -1258,20 +1269,9 @@ function jsonArray(text: string, keyPath: string[], key: string): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
-// home is a Codex home's place. A cache folder reached through a link from it is counted as a copy Packdeck cannot
-// verify, as the copy audit counts it, and one missing counts as absent only when the folders on the way were seen plainly.
+// A copy Packdeck cannot check is never absent: it counts as there, and as not Packdeck's.
 function hasCodexVersion(home: string, slug: string): boolean {
-  const cache = path.join(home, "plugins", "cache", "packdeck", slug);
-  if (missingPlainly(cache, home)) return false;
-  if (reachedThroughLink(cache, home)) return true;
-  try {
-    // Codex may leave the profile directory after removing its version directory.
-    return fs.readdirSync(cache, { withFileTypes: true }).some((entry) => entry.isDirectory());
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return false;
-    throw error;
-  }
+  return codexVersions(home, slug) !== "";
 }
 
 // A Codex plugin from Packdeck's marketplace that restore leaves in Codex's cache, because it is not Packdeck's, stays
@@ -1287,12 +1287,16 @@ function keptCodexTables(codex: string, book: FileJournal): string[] {
 // Names each version directory Codex keeps for a plugin with the identity of the directory itself, so a copy put back
 // under the same name after the original was deleted does not read as the original. A file system that reports no
 // inode or no birth time cannot tell a new directory from the original, so such a copy has no identity (null) and is
-// never Packdeck's. Nor is a copy reached through a link from the Codex home's place: its identity says nothing about
-// the route Codex itself takes.
-function codexVersions(home: string, slug: string): string | null {
+// never Packdeck's. The cache is read only on a route Packdeck can check, by the copy audit's rule: home, a Codex
+// home's place, must still be that place, and nothing from it down to each version folder may be a link. Otherwise
+// the copy is UNCHECKED, which is neither absent nor Packdeck's, and keeps an install on record for a later retry.
+// Codex may leave the profile directory after removing its version directory, so a folder without one is absent.
+const UNCHECKED = Symbol("unchecked");
+function codexVersions(home: string, slug: string): string | null | typeof UNCHECKED {
   const cache = path.join(home, "plugins", "cache", "packdeck", slug);
+  if (resolvedPlace(home) !== home) return UNCHECKED;
   if (missingPlainly(cache, home)) return "";
-  if (reachedThroughLink(cache, home)) return null;
+  if (reachedThroughLink(cache, home)) return UNCHECKED;
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(cache, { withFileTypes: true });
@@ -1301,6 +1305,7 @@ function codexVersions(home: string, slug: string): string | null {
     if (code === "ENOENT" || code === "ENOTDIR") return "";
     throw error;
   }
+  if (entries.some((entry) => !entry.isDirectory() && !entry.isFile())) return UNCHECKED;
   const versions: string[] = [];
   for (const entry of entries.filter((item) => item.isDirectory())) {
     const stat = fs.lstatSync(path.join(cache, entry.name), { bigint: true });
@@ -1409,11 +1414,13 @@ function sameFile(a: string, b: string): boolean {
 // was pointed elsewhere or a folder above it became a link, the copy agy or a settings write would change is not the
 // one checked, so nothing is changed.
 function foreignAntigravityCopy(configured: string, home: string, state: StateFile, slug: string): string | null {
-  if (!isPluginSlug(slug)) return null;
   // The copy is looked at from the home's place down, by the rule the audit reads copies by: a link on the way, even
-  // one leading to a copy Packdeck installed, leaves it unchecked.
+  // one leading to a copy Packdeck installed, leaves it unchecked. The home itself is checked for every name, a native
+  // plugin's too, so a takeover or release never switches a plugin in another home; only the ownership rule below is
+  // for names a profile plugin can have.
   const copy = path.join(home, "plugins", slug);
   if (resolvedPlace(configured) !== home) return `Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  if (!isPluginSlug(slug)) return null;
   try {
     fs.lstatSync(copy);
   } catch (error) {
@@ -1509,16 +1516,16 @@ function registerCodex(
     // tells them apart. Such a plugin is left alone, and a later switch refuses it as a copy Packdeck cannot verify.
     if (result.code === 0) {
       const copy = codexVersions(verified, slug);
-      if (copy) {
+      if (typeof copy === "string" && copy) {
         if (!book.codexInstalls?.includes(id)) book.codexInstalls = [...(book.codexInstalls ?? []), id];
         book.codexCopies = { ...book.codexCopies, [id]: copy };
         saveState(home, state);
       } else {
-        if (book.codexInstalls?.includes(id)) retireCodexInstall(home, state, book, id);
+        if (copy !== UNCHECKED && book.codexInstalls?.includes(id)) retireCodexInstall(home, state, book, id);
         // An empty listing means Codex left no cached copy at all, which a later switch does not refuse; null means a
         // copy is there but this file system gives it no lasting identity, which a later switch does refuse.
         notices.push(
-          copy === null
+          copy !== ""
             ? `Codex: installed ${id}, but Packdeck has no way to recognise that copy later, since this file system gives it no lasting identity or a folder on the way to it is a link, so Packdeck does not manage it and switches nothing with agent commands on while it stays; ${codexChoices(verified, id)}`
             : `Codex: reported installing ${id}, but Packdeck found no copy of it in the Codex home ${verified}, so Packdeck does not manage it and packdeck restore will not uninstall it`,
         );
@@ -1535,11 +1542,17 @@ function codexChoices(codex: string, id: string): string {
   return `packdeck restore puts back Packdeck's other changes and leaves the copy installed, or, to let Packdeck switch again, you can remove it with codex plugin remove ${id} run with CODEX_HOME set to ${path.resolve(codex)}`;
 }
 
-function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string]): void {
+// Returns a notice for each install left on record because its copy could not be checked.
+function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string]): string[] {
   if (placeIf(book.path, options.allowRoots) !== book.path || book.path !== copyKey(path.join(options.homes.codex, "config.toml"))) {
     throw new PackdeckError("restore needs the Codex home Packdeck installed into");
   }
+  const unchecked: string[] = [];
   for (const id of book.codexInstalls ?? []) {
+    if (codexVersions(path.dirname(book.path), id.split("@")[0]) === UNCHECKED) {
+      unchecked.push(`Codex's copy of ${id} could not be checked, since the Codex home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it and its Codex settings as they are; run packdeck restore again once that folder is a plain folder in the Codex home ${path.dirname(book.path)}`);
+      continue;
+    }
     if (ownsCodexCopy(book, path.dirname(book.path), id)) {
       if (!options.registerWithCli || !options.runner) {
         throw new PackdeckError("restore needs plugin commands to remove installed Codex plugins");
@@ -1572,6 +1585,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
     // Gone, or not the copy Packdeck's install left: no longer Packdeck's, and any copy there is left alone.
     } else retireCodexInstall(home, state, book, id);
   }
+  return unchecked;
 }
 
 function retireCodexInstall(home: string, state: StateFile, book: StateFile["files"][string], id: string): void {
