@@ -51,10 +51,12 @@ function usePanelState() {
   const keep = React.useCallback((patch: Partial<State>) => setState((s) => ({ ...s, ...patch })), [])
   const busy = React.useRef(false)
 
-  // Library rows show each skill's front-matter description, which the snapshot does not carry. The engine answers
-  // requests one at a time, so the panel reads one SKILL.md at a time, only for rows on screen, and never while a
-  // foreground request runs; leaving a pack replaces the waiting list, so its reads stop. Refresh, Scan and Add
-  // forget every description, because each can change a pack's files. A failed read shows nothing.
+  // Library rows show each skill's front-matter description, which the snapshot does not carry. The panel keeps at
+  // most one SKILL.md read in flight, only for rows on screen, and starts none while a foreground request runs, so
+  // background reads never queue ahead of what a person asked for; leaving a pack replaces the waiting list, so its
+  // reads stop. Each of Refresh, Scan and Add can change a pack's files: Refresh forgets every description when it
+  // starts, and Scan and Add forget them once they succeed, before their new snapshot is applied. A reply to a read
+  // started before that is dropped. A failed read shows nothing.
   // Each answer redraws only the description cells that show it, not the panel (useDescription).
   const descriptions = React.useRef(new Map<string, string>())
   const listeners = React.useRef(new Set<() => void>())
@@ -73,7 +75,7 @@ function usePanelState() {
     r.reading = true
     let description = ""
     try { description = frontMatter((await request("packdeck.read", { pack, skill, file: "SKILL.md" }))?.text ?? "").description } catch {}
-    // A read from before Refresh is stale, so its skill stays unread and is read afresh.
+    // A read started before descriptions were last forgotten is stale, so its skill stays unread and is read afresh.
     if (at === r.generation) { descriptions.current.set(key(pack, skill), description); flushSync(() => listeners.current.forEach((listener) => listener())) }
     r.reading = false
     void readDescription()
@@ -177,13 +179,13 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
   return <PanelContext.Provider value={panel}>{children}</PanelContext.Provider>
 }
 // A list that shows its first row because the chosen one is hidden or gone makes that row the choice, as the
-// hand-built panel did, so clearing a search or filter later does not jump back to the hidden one. While a request
-// runs the list may still be the snapshot from before it, without the pack or profile that request just added and
-// chose, so the choice is settled only once the request and its new snapshot are in.
-export function useKeepShown(field: "pack" | "selected", shown: string | undefined) {
+// hand-built panel did, so clearing a search or filter later does not jump back to the hidden one. A choice missing
+// from the snapshot while a request runs is the pack or profile that request just added, which only its new snapshot
+// carries, so it is left alone until the request is in; a choice the snapshot has is settled at once, busy or not.
+export function useKeepShown(field: "pack" | "selected", shown: string | undefined, known: boolean) {
   const { state, keep } = usePanel()
-  const chosen = state[field], busy = state.busy
-  React.useLayoutEffect(() => { if (!busy && shown !== undefined && chosen !== shown) keep({ [field]: shown }) }, [field, shown, chosen, busy, keep])
+  const chosen = state[field], waiting = state.busy && !known
+  React.useLayoutEffect(() => { if (!waiting && shown !== undefined && chosen !== shown) keep({ [field]: shown }) }, [field, shown, chosen, waiting, keep])
 }
 
 // The description a Library row shows for a skill, once its read has answered.

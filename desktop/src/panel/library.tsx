@@ -17,7 +17,7 @@ import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows } from "./
 const FILTERS: Array<[Filter, string]> = [["all", "All"], ["github", "GitHub"], ["installed", "Installed"], ["overrides", "Overrides"]]
 
 export function Library() {
-  const { state, set, packs, enabled } = usePanel()
+  const { state, set, packs, packFor, enabled } = usePanel()
   const query = state.search.toLowerCase().trim()
   const shown: Array<{ pack: Pack; skills: Skill[] }> = []
   for (const p of packs) {
@@ -28,7 +28,7 @@ export function Library() {
     shown.push({ pack: p, skills: query || state.filter === "overrides" ? matches : p.skills })
   }
   const selected = shown.find((x) => x.pack.id === state.pack) ?? shown[0]
-  useKeepShown("pack", selected?.pack.id)
+  useKeepShown("pack", selected?.pack.id, Boolean(packFor(state.pack)))
   if (!packs.length) return <EmptyView kind="library" />
   const head = (
     <>

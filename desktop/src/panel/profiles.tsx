@@ -30,7 +30,7 @@ export function Profiles() {
       <Button type="submit" size="sm" disabled={busy}>Create</Button>
     </form>
   ) : null
-  useKeepShown("selected", (profileFor(state.selected) ?? profiles[0])?.name)
+  useKeepShown("selected", (profileFor(state.selected) ?? profiles[0])?.name, Boolean(profileFor(state.selected)))
   if (!profiles.length) {
     if (!state.create) return <EmptyView kind="profiles" />
     return (

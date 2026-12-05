@@ -301,6 +301,20 @@ test('clearing a search keeps the pack shown while the chosen one was hidden', a
   assert.ok(![...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Confirm remove'), 'no Remove confirmation');
 });
 
+// The search stays editable while Refresh waits for its snapshot, and SCR-290 kept the pack it showed then too.
+test('clearing a search while Refresh waits keeps the pack shown', async t => {
+  const { doc, button, nav, row, tick, holdSnapshot, type } = await setup(t);
+  nav('library'); row('pstack').click();
+  const release = holdSnapshot();
+  button('Refresh').click(); await tick();
+  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
+  type(search, 'grill-with-docs');
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'matt');
+  type(search, '');
+  release(); for (let i = 0; i < 5; i++) await tick();
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'matt');
+});
+
 // SCR-290's page had a sidebar, a top bar and the screen as separate landmarks for screen readers.
 test('the sidebar, top bar and screen are separate landmarks', async t => {
   const { doc } = await setup(t);
@@ -389,8 +403,8 @@ test('Add pack and Create profile show what they made after a slow snapshot', as
   assert.equal(doc.querySelector('.detail h2')?.textContent, 'Review');
 });
 
-// The description rule above also holds for Scan and Add, which forget descriptions on their own paths: a reply read
-// before either one, even one that answers while its snapshot is still on the way, is never shown afterwards.
+// SCR-290's Scan and Add forget descriptions once they succeed, before their new snapshot is applied: a reply to a read
+// started before that point, even one that answers while the snapshot is still on the way, is never shown afterwards.
 for (const action of ['Scan', 'Add'] as const) {
   test(`no description read before ${action} is shown after it, even a late reply`, async t => {
     let epoch = 0;
