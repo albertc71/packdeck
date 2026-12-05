@@ -82,13 +82,21 @@ export function apply(
   let released: ReturnType<typeof releasePlugins>;
   let marketplace: string;
   let notices: string[];
-  // An Antigravity copy Packdeck did not install is left as it is: neither installed over nor switched on or off.
+  // An Antigravity copy Packdeck did not install is left as it is: neither installed over nor switched on or off. It
+  // is checked again right before each change to it or its setting, since the steps before take time and the copy may
+  // be replaced meanwhile; one found foreign stays so for the rest of the switch.
   const foreignNotices: string[] = [];
-  const foreign = new Set(profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => {
-    const refusal = foreignAntigravityCopy(options.homes, state, slug);
-    if (refusal) foreignNotices.push(refusal);
-    return refusal !== null;
-  }));
+  const foreign = new Set<string>();
+  const mayChange = (slug: string) => {
+    if (foreign.has(slug)) return false;
+    const refusal = foreignAntigravityCopy(options.homes.gemini, state, slug);
+    if (refusal) {
+      foreign.add(slug);
+      foreignNotices.push(refusal);
+    }
+    return refusal === null;
+  };
+  for (const profile of profiles) mayChange(pluginSlug(profile.name));
   try {
     // Inside the rollback: when one plugin or the settings cannot be written, every plugin is written again from the
     // saved profiles and yeses.
@@ -99,7 +107,7 @@ export function apply(
       const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
         ? releasePlugins(home, writeOptions, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch)
         : [];
-      writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, foreign);
+      writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange);
       saveState(home, state);
       return released;
     });
@@ -113,23 +121,13 @@ export function apply(
     }
     throw error;
   }
-  notices.push(...foreignNotices);
   const commands =
     options.registerWithCli && options.runner
       ? [
           ...registerCodex(home, options.homes.codex, state, options.runner, profiles, singleSkillSwitch, notices),
           ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch, {
-            // A copy is checked again just before each Antigravity command, since the commands before it take time and
-            // the copy may have been replaced meanwhile; one Packdeck has just installed is recorded as its own.
-            mayChange: (slug) => {
-              if (foreign.has(slug)) return false;
-              const refusal = foreignAntigravityCopy(options.homes, state, slug);
-              if (refusal) {
-                foreign.add(slug);
-                notices.push(refusal);
-              }
-              return refusal === null;
-            },
+            mayChange,
+            // One Packdeck has just installed is recorded as its own.
             installed: (slug) => {
               const left = antigravityCopy(path.join(options.homes.gemini, "plugins", slug));
               if (left) state.antigravityCopies = { ...state.antigravityCopies, [slug]: left };
@@ -142,7 +140,7 @@ export function apply(
       : [];
   // The commands above record each Antigravity copy Packdeck installed, the only kind a later switch or restore installs over.
   if (options.runner && options.registerWithCli) saveState(home, state);
-  return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices, ...stillActive(home, options.homes, approvals, inventory, profiles)], commands };
+  return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices, ...foreignNotices, ...stillActive(home, options.homes, approvals, inventory, profiles)], commands };
 }
 
 // Notices naming each agent copy that still holds a hook or tool server without a current yes.
@@ -183,15 +181,12 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
   writeProfilePlugins(home, [], inventory);
   const notices: string[] = [];
   const nothing: Payload = { declarations: [], files: new Map(), unreadable: [] };
-  // Antigravity's own setting for a copy Packdeck did not install is left as it is, like the copy.
-  const gemini = path.join(options.homes.gemini, "config.json");
-  const foreign = loadProfiles(home).map((profile) => pluginSlug(profile.name)).filter((slug) => foreignAntigravityCopy(options.homes, state, slug) !== null);
   const holding = (copy: string) => unexpectedPayload(readPayload(folderSource(copy)), nothing, true);
   for (const profile of loadProfiles(home)) {
     const slug = pluginSlug(profile.name);
     const copy = path.join(options.homes.gemini, "plugins", slug);
     if (!fs.existsSync(copy) || holding(copy).length === 0) continue;
-    const refusal = foreignAntigravityCopy(options.homes, state, slug);
+    const refusal = foreignAntigravityCopy(options.homes.gemini, state, slug);
     if (refusal) notices.push(refusal);
     else if (!options.registerWithCli || !options.runner) {
       notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${path.join(home, "generated", "marketplace", "plugins", slug)} to replace it`);
@@ -212,7 +207,14 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile): string
       let next = fs.readFileSync(journal.path, "utf8");
       for (const entry of [...journal.entries].reverse()) {
         if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) continue;
-        if (sameFile(journal.path, gemini) && foreign.some((slug) => entry.pointer === `json:plugins/${slug}`)) continue;
+        // Antigravity's own setting for a copy Packdeck did not install is left as it is, like the copy, in whichever
+        // Antigravity home the setting is, checked as it is about to change.
+        const plugin = /^json:plugins\/([^/]+)$/.exec(entry.pointer)?.[1];
+        const refusal = plugin && path.basename(journal.path) === "config.json" ? foreignAntigravityCopy(path.dirname(journal.path), state, plugin) : null;
+        if (refusal) {
+          notices.push(refusal);
+          continue;
+        }
         next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
       }
       if (journal.backup && fs.existsSync(journal.backup)) {
@@ -775,7 +777,7 @@ function writeAgentSettings(
   takeovers: StateFile["takeovers"],
   switches: SkillSwitch[],
   singleSkillSwitch: boolean,
-  foreign: Set<string>,
+  mayChange: (slug: string) => boolean,
 ): void {
   const claudeSettings = path.join(options.homes.claude, "settings.json");
   const codex = path.join(options.homes.codex, "config.toml");
@@ -817,7 +819,7 @@ function writeAgentSettings(
   editOwned(home, state, gemini, options, (text) => {
     let next = text.trim() === "" ? "{}\n" : text;
     for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
-      if (!foreign.has(id)) next = rememberJsonKey(state, gemini, next, ["plugins"], id.split("@")[0], { enabled });
+      if (mayChange(id.split("@")[0])) next = rememberJsonKey(state, gemini, next, ["plugins"], id.split("@")[0], { enabled });
     }
     return next;
   });
@@ -1237,8 +1239,8 @@ function sameFile(a: string, b: string): boolean {
 // Antigravity's install replaces its copy whole, so Packdeck installs over a copy only while it is still the very
 // folder Packdeck's own install left; anything else there, including a copy from before Packdeck kept that record, is
 // left as it is and named.
-function foreignAntigravityCopy(homes: Homes, state: StateFile, slug: string): string | null {
-  const copy = path.join(homes.gemini, "plugins", slug);
+function foreignAntigravityCopy(geminiHome: string, state: StateFile, slug: string): string | null {
+  const copy = path.join(geminiHome, "plugins", slug);
   if (!fs.existsSync(copy) || ownsAntigravityCopy(state.antigravityCopies?.[slug], copy)) return null;
   return `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
 }
