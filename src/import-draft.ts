@@ -37,10 +37,12 @@ export interface ImportDraft {
   checks: CheckReport | null;
   // Set on a build preview: Save keeps every file, so a blocker in any file stops saving.
   keepsAll?: true;
+  // Set on a build preview: the draft's folder holding this preview's files. Each validated reply gets its own.
+  filesFolder?: string;
 }
 
 export function runChecks(home: string, draft: ImportDraft): CheckReport {
-  const files = path.join(directory(home, draft.id), "files");
+  const files = path.join(directory(home, draft.id), draft.filesFolder ?? "files");
   const skills = draft.choices.map((choice) => ({ key: choice.code, folder: choice.folder, folderName: choice.folder ? path.posix.basename(choice.folder) : null }));
   const library = loadPacks(home).flatMap((pack) => pack.skills.map((skill) => ({ name: skill.name, packId: pack.id })));
   const manifests = draft.manifests.map((manifest) => manifest.replaceAll("\\", "/"));
@@ -140,8 +142,8 @@ export function treeHash(root: string): string {
   return hash.digest("hex");
 }
 
-export function describeTree(home: string, id: string, source: string, publicSource: boolean, originalHash: string | null, packId: string, fallback: string, commit: string | null, branch: string | null, defaultBranch: string | null, subpath: string): ImportDraft {
-  const files = path.join(directory(home, id), "files");
+export function describeTree(home: string, id: string, source: string, publicSource: boolean, originalHash: string | null, packId: string, fallback: string, commit: string | null, branch: string | null, defaultBranch: string | null, subpath: string, folder = "files"): ImportDraft {
+  const files = path.join(directory(home, id), folder);
   const hash = treeHash(files);
   const selectedRoot = path.resolve(files, subpath);
   if (selectedRoot !== files && !selectedRoot.startsWith(files + path.sep)) throw new PackdeckError("source is outside the repository");
@@ -372,8 +374,9 @@ export function checkImport(home: string, id: string, review?: { kind: "security
   return { id, kind: "import" as const, selection: draft.selection, ...checks };
 }
 
-// The files a review request may share: those Save would keep, that is the chosen skills (all of them before a
-// selection) without the nested skills left out, the license, and the manifests of a source without skills.
+// The files a review request may share: the skill files of the chosen skills (all of them before a selection),
+// without the nested skills left out. The file-sharing answer allows skill files only, so a license, manifest or
+// other plugin part stays on this computer.
 export function reviewFilesOfImport(home: string, id: string) {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
@@ -386,17 +389,15 @@ export function reviewFilesOfImport(home: string, id: string) {
   const files = path.join(dir, "files");
   if (treeHash(files) !== draft.hash) throw new PackdeckError("preview changed; stage again");
   const chosen = draft.selection ?? draft.choices.map((choice) => choice.code);
-  const inside = (relative: string, folder: string) => folder === "" || relative === folder || relative.startsWith(folder + "/");
-  const kept = new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? draft.manifests.map((manifest) => manifest.replaceAll("\\", "/")) : [])]);
-  const owner = (relative: string) => draft.choices
-    .filter((choice) => inside(relative, choice.folder))
-    .sort((left, right) => right.folder.length - left.folder.length)[0];
-  const wanted = listTree(files).filter((relative) => {
-    if (kept.has(relative)) return true;
-    const skill = owner(relative);
-    return skill !== undefined && chosen.includes(skill.code);
-  });
-  return { draft, ...shareFiles(files, wanted) };
+  const wanted = listTree(files).filter((relative) => skillFileOf(draft.choices, relative, chosen));
+  return { draft, skills: chosen, ...shareFiles(files, wanted) };
+}
+
+// True when the file sits in a chosen skill's folder; a file of a nested skill belongs to that nested skill only.
+export function skillFileOf(choices: ImportDraft["choices"], relative: string, chosen: string[]): boolean {
+  const inside = (folder: string) => folder === "" || relative === folder || relative.startsWith(folder + "/");
+  const owner = choices.filter((choice) => inside(choice.folder)).sort((left, right) => right.folder.length - left.folder.length)[0];
+  return owner !== undefined && chosen.includes(owner.code);
 }
 
 export function confirmImport(home: string, id: string) {
