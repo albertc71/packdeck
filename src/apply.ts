@@ -5,7 +5,7 @@ import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { configHarnessesForRoot, insideRoot, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
-import { commandSkill, declareIn, gateFrontMatter, packParts, writtenEntry, type TextFile } from "./plugin-parts.ts";
+import { allowedPayload, commandSkill, declareIn, gateFrontMatter, packParts, targetEntry, unexpectedPayload, type ExecPart, type Inventory, type Target, type TextFile } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
 import { assignmentValue, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
@@ -73,8 +73,10 @@ export function apply(
       }
     }
   }
-  // A yes or a taking back is passed here before it is saved, so the saved yeses never describe plugins not yet written.
+  // The yeses to write with are passed here by a switch, which saves a yes given before this and a yes taken back only
+  // after the generated plugins leave it, so the saved yeses always cover what an agent can run.
   const approvals = pending?.approvals ?? loadApprovals(home);
+  const inventory: Inventory = new Map();
   const singleSkillSwitch = loadSettings(home).singleSkillSwitch === "on";
   let released: ReturnType<typeof releasePlugins>;
   let marketplace: string;
@@ -83,7 +85,7 @@ export function apply(
     // Inside the rollback: when one plugin or the settings cannot be written, every plugin is written again from the
     // saved profiles and yeses.
     marketplace = writeMarketplace(home, profiles, packs);
-    notices = profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals));
+    notices = profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory));
     released = settingsTransaction(home, options, (writeOptions) => {
       state.takeovers = discoverTakeovers(options.homes, packs);
       const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
@@ -119,16 +121,17 @@ export function apply(
       const slug = pluginSlug(profile.name);
       const copy = path.join(options.homes.gemini, "plugins", slug);
       const installed = commands.some((item) => item.code === 0 && item.command === ["agy", "plugin", "install", path.join(marketplace, "plugins", slug)].join(" "));
-      if (installed && fs.existsSync(copy)) state.antigravityCopies = { ...state.antigravityCopies, [slug]: contentHash(copy) };
+      const left = installed ? antigravityCopy(copy) : null;
+      if (left) state.antigravityCopies = { ...state.antigravityCopies, [slug]: left };
     }
     saveState(home, state);
   }
-  return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices, ...stillActive(home, options.homes, approvals)], commands };
+  return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices, ...stillActive(home, options.homes, approvals, inventory)], commands };
 }
 
 // Notices naming each agent copy that still holds a hook or tool server without a current yes.
-export function stillActive(home: string, homes: Homes, approvals: Approval[]): string[] {
-  return activeCopies(home, homes, approvals).map(({ id, where }) => `${id} is still in ${where}; remove that copy or reinstall the plugin there to take it out`);
+export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map()): string[] {
+  return activeCopies(home, homes, approvals, inventory).map(({ id, where }) => `${id} is still in ${where}; remove that copy or reinstall the plugin there to take it out`);
 }
 
 // Returns notices for agent copies that still hold a hook or tool server.
@@ -141,22 +144,27 @@ export function restore(home: string, options: ApplyOptions): string[] {
   assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path));
   // Claude Code loads Packdeck's plugins where they are, so every hook and tool server leaves them first, and each yes
   // is forgotten only after that: a failure on the way keeps a yes that still matches what an agent can run.
-  writeProfilePlugins(home, []);
+  const inventory: Inventory = new Map();
+  writeProfilePlugins(home, [], inventory);
   const notices: string[] = [];
+  const nothing = allowedPayload([]);
   for (const profile of loadProfiles(home)) {
     const slug = pluginSlug(profile.name);
     const copy = path.join(options.homes.gemini, "plugins", slug);
-    if (!fs.existsSync(path.join(copy, PARTS_RECORD))) continue;
+    if (!fs.existsSync(copy) || unexpectedPayload(copy, nothing).length === 0) continue;
     // Antigravity runs its own copy; installing the cleaned folder over it replaces that copy whole, but only a copy
-    // that is still the one Packdeck installed, so nothing someone else put there is overwritten.
-    if (state.antigravityCopies?.[slug] === undefined || contentHash(copy) !== state.antigravityCopies[slug]) {
+    // that is still the very folder Packdeck installed, so nothing someone else put there is overwritten.
+    if (!ownsAntigravityCopy(state.antigravityCopies?.[slug], copy)) {
       notices.push(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
     } else if (!options.registerWithCli || !options.runner) {
       notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${path.join(home, "generated", "marketplace", "plugins", slug)} to replace it`);
     } else {
       const result = runAgentCommand(options.runner, "agy", ["plugin", "install", path.join(home, "generated", "marketplace", "plugins", slug)]);
-      if (result.code !== 0 || fs.existsSync(path.join(copy, PARTS_RECORD))) notices.push(`Antigravity did not replace its copy at ${copy}: ${(result.stderr || result.stdout).trim() || `exit ${result.code}`}`);
-      else state.antigravityCopies = { ...state.antigravityCopies, [slug]: contentHash(copy) };
+      // The copy counts as cleaned only when what it now holds carries no hook, tool server or part file.
+      const left = unexpectedPayload(copy, nothing);
+      if (result.code !== 0 || left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: ${result.code !== 0 ? (result.stderr || result.stdout).trim() || `exit ${result.code}` : `it still holds ${left.map((item) => item.file).join(", ")}`}`);
+      const now = antigravityCopy(copy);
+      if (result.code === 0 && now) state.antigravityCopies = { ...state.antigravityCopies, [slug]: now };
     }
   }
   settingsTransaction(home, options, (writeOptions) => {
@@ -185,7 +193,7 @@ export function restore(home: string, options: ApplyOptions): string[] {
   });
   saveApprovals(home, []);
   // A copy named above also appears among the still active ones; each line is said once.
-  return [...new Set([...notices, ...stillActive(home, options.homes, [])])];
+  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory)])];
 }
 
 function assertGrokSettingsProtected(options: ApplyOptions, files: string[]): void {
@@ -322,43 +330,19 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
   return directory;
 }
 
-// Antigravity's names for the Claude Code tools a hook matcher names, as agy plugin validate 1.5 gives them. A matcher
-// that names anything else is not written for Antigravity, since it would match something else or nothing.
-const ANTIGRAVITY_TOOLS: Record<string, string[]> = {
-  Bash: ["run_command"],
-  Edit: ["replace_file_content", "edit_file"],
-  MultiEdit: ["multi_replace_file_content", "edit_file"],
-  Write: ["write_to_file", "write_file"],
-  Read: ["view_file", "read_file"],
-  Grep: ["grep_search"],
-  Glob: ["find_by_name"],
-  WebFetch: ["read_url_content"],
-  Task: ["invoke_subagent"],
-};
-// Events Antigravity runs plugin hooks on; the tool events take matcher groups, the others a list of hooks.
-const ANTIGRAVITY_EVENTS = new Set(["PreToolUse", "PostToolUse", "SessionStart", "Stop"]);
 // Lists each hook and tool server written into a generated plugin, so an agent's copy of it can be checked later.
 export const PARTS_RECORD = ".packdeck-parts.json";
-// The files through which an agent runs a generated plugin's hooks and tool servers.
-const PART_FILES = ["hooks/hooks.json", ".mcp.json", "hooks.json", "mcp_config.json", "hooks/codex-hooks.json"];
-// Codex's own hooks file in a generated plugin, which its manifest names so Codex never reads hooks/hooks.json.
+// Codex's own hook and tool server files in a generated plugin, which its manifest names so Codex never reads
+// hooks/hooks.json or .mcp.json, which hold the Claude Code forms.
 const CODEX_HOOKS = "hooks/codex-hooks.json";
-// Events Codex runs hooks on, as its hooks documentation lists them for command hooks.
-const CODEX_EVENTS = new Set(["PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "SessionStart", "SessionEnd"]);
-
-function antigravityMatcher(matcher: string | undefined): string | null | undefined {
-  if (matcher === undefined || matcher === "" || matcher === "*") return matcher;
-  const names = matcher.split("|");
-  if (!names.every((item) => Object.hasOwn(ANTIGRAVITY_TOOLS, item))) return null;
-  return [...new Set(names.flatMap((item) => ANTIGRAVITY_TOOLS[item]))].join("|");
-}
+const CODEX_SERVERS = "codex-mcp.json";
 
 // One folder serves every agent, and each reads its own manifest and the folders it knows: Claude Code reads
 // .claude-plugin/plugin.json with commands/, agents/, hooks/hooks.json and .mcp.json; Codex reads
-// .codex-plugin/plugin.json, whose skills list adds command-skills/ and whose hooks entry names hooks/codex-hooks.json,
-// and .mcp.json; Antigravity reads plugin.json, agents/, hooks.json and mcp_config.json, and turns commands/ into
-// skills when it installs the plugin. Returns notices for parts left out.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[]): string[] {
+// .codex-plugin/plugin.json, whose skills list adds command-skills/, whose hooks entry names hooks/codex-hooks.json and
+// whose mcpServers entry names codex-mcp.json; Antigravity reads plugin.json, agents/, hooks.json and mcp_config.json,
+// and turns commands/ into skills when it installs the plugin. Returns notices for parts left out.
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map()): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
@@ -381,22 +365,27 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const hooks = new Map<string, unknown[]>();
     const codexHooks = new Map<string, unknown[]>();
     const servers = new Map<string, unknown>();
+    const codexServers = new Map<string, unknown>();
     const antigravityHooks = new Map<string, unknown>();
     const antigravityServers = new Map<string, unknown>();
     // What each command, subagent or skill file gets back of the hooks and tool servers its front matter declares,
     // by the file's full path.
     const inText = new Map<string, { hooks: Map<string, unknown[]>; servers: Map<string, unknown> }>();
     const written: { id: string; hash: string }[] = [];
+    // Each part file to write, with the bytes read and hashed in this pass, never a later read of the pack. A file
+    // several parts bring is written once, executable when any of them starts it directly.
+    const partFiles = new Map<string, { bytes: Buffer; executable: boolean }>();
     const addGroup = (into: Map<string, unknown[]>, event: string, group: unknown) => {
       const list = into.get(event);
       if (list) list.push(group);
       else into.set(event, [group]);
     };
+    const group = (written: { entry: Record<string, unknown>; matcher?: string }) => ({ ...(written.matcher !== undefined ? { matcher: written.matcher } : {}), hooks: [written.entry] });
     // Parts come with a whole pack only: a profile that picks single skills from a pack picks only those skills.
     const whole = profile.members
       .filter((member) => member.skillName === undefined)
       .map((member) => packs.find((pack) => pack.id === member.packId)!)
-      .map((pack) => ({ pack, roots: packParts(packFilesRoot(home, pack.id), pack) }));
+      .map((pack) => ({ pack, roots: packParts(packFilesRoot(home, pack.id), pack, inventory) }));
     for (const { pack, roots } of whole) {
       for (const parts of roots) {
         for (const part of [...parts.hooks, ...parts.servers]) {
@@ -409,44 +398,41 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
             }
             taken.server.set(part.key.toLowerCase(), pack.id);
           }
-          // The bytes written are the ones read and hashed in this pass, never a later read of the pack; a file several
-          // parts of one plugin bring is written once.
-          const place = `parts/${part.alias}`;
           for (const [file, bytes] of part.support) {
-            if (!wrote.has(`${place}/${file}`)) write(`${place}/${file}`, bytes, part.entryPoints.includes(file) ? 0o755 : 0o644);
+            const key = `parts/${part.alias}/${file}`;
+            const known = partFiles.get(key);
+            partFiles.set(key, { bytes, executable: (known?.executable ?? false) || part.entryPoints.includes(file) });
           }
           written.push({ id: part.id, hash: part.hash });
-          const entry = writtenEntry(part, "claude");
+          const forAgent = (target: Target, into: (entry: { entry: Record<string, unknown>; matcher?: string }) => void) => {
+            const result = targetEntry(part, target);
+            if ("reason" in result) {
+              if (!part.inText || target === "claude") notices.push(`${target === "claude" ? "Claude Code" : target === "codex" ? "Codex" : "Antigravity"}: left out the ${part.label} from ${pack.id}; ${result.reason}`);
+            } else into(result);
+          };
           if (part.inText) {
             const file = path.resolve(parts.root, part.config);
             const held = inText.get(file) ?? { hooks: new Map(), servers: new Map() };
             inText.set(file, held);
-            if (part.kind === "server") held.servers.set(part.key, entry);
-            else addGroup(held.hooks, part.event!, { ...(part.matcher !== undefined ? { matcher: part.matcher } : {}), hooks: [entry] });
+            forAgent("claude", (result) => (part.kind === "server" ? held.servers.set(part.key, result.entry) : addGroup(held.hooks, part.event!, group(result))));
             continue;
           }
-          const native = writtenEntry(part, "antigravity");
           if (part.kind === "server") {
-            servers.set(part.key, entry);
-            antigravityServers.set(part.key, native);
+            forAgent("claude", (result) => servers.set(part.key, result.entry));
+            forAgent("codex", (result) => codexServers.set(part.key, result.entry));
+            forAgent("antigravity", (result) => antigravityServers.set(part.key, result.entry));
             continue;
           }
-          addGroup(hooks, part.event!, { ...(part.matcher !== undefined ? { matcher: part.matcher } : {}), hooks: [entry] });
-          const codexEntry = writtenEntry(part, "codex");
-          if (!CODEX_EVENTS.has(part.event!)) notices.push(`Codex: left out the ${part.label} from ${pack.id}; Codex has no ${part.event} event`);
-          else if (!codexEntry) notices.push(`Codex: left out the ${part.label} from ${pack.id}; its command has a double quote, which PowerShell passes on differently between versions`);
-          else addGroup(codexHooks, part.event!, { ...(part.matcher !== undefined ? { matcher: part.matcher } : {}), hooks: [codexEntry] });
-          const matcher = antigravityMatcher(part.matcher);
-          if (!ANTIGRAVITY_EVENTS.has(part.event!)) notices.push(`Antigravity: left out the ${part.label} from ${pack.id}; Antigravity has no ${part.event} event`);
-          else if (matcher === null) notices.push(`Antigravity: left out the ${part.label} from ${pack.id}; its matcher names tools Antigravity calls by other names`);
-          else if (!native) notices.push(`Antigravity: left out the ${part.label} from ${pack.id}; its command has words that need quoting, and Packdeck does not know which shell Antigravity reads them with`);
-          else {
+          forAgent("claude", (result) => addGroup(hooks, part.event!, group(result)));
+          forAgent("codex", (result) => addGroup(codexHooks, part.event!, group(result)));
+          forAgent("antigravity", (result) => {
             const grouped = part.event === "PreToolUse" || part.event === "PostToolUse";
-            antigravityHooks.set(part.id, { [part.event!]: grouped ? [{ ...(matcher ? { matcher } : {}), hooks: [native] }] : [native] });
-          }
+            antigravityHooks.set(part.id, { [part.event!]: grouped ? [group(result)] : [result.entry] });
+          });
         }
       }
     }
+    for (const [file, { bytes, executable }] of partFiles) write(file, bytes, executable ? 0o755 : 0o644);
     // A command, subagent or skill file is written without the hooks and tool servers its front matter declares, and
     // with each of them that has a current yes put back in the same file; a file Packdeck cannot read that way is left
     // out whole, since it could declare parts Packdeck cannot see.
@@ -522,12 +508,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         }
       }
     }
-    if (hooks.size > 0) {
-      write("hooks/hooks.json", JSON.stringify({ hooks: Object.fromEntries(hooks) }, null, 2) + "\n");
-      // Codex would read hooks/hooks.json too; its own file holds each hook in the form its launcher runs.
-      write(CODEX_HOOKS, JSON.stringify({ hooks: Object.fromEntries(codexHooks) }, null, 2) + "\n");
-    }
+    if (hooks.size > 0) write("hooks/hooks.json", JSON.stringify({ hooks: Object.fromEntries(hooks) }, null, 2) + "\n");
     if (servers.size > 0) write(".mcp.json", JSON.stringify({ mcpServers: Object.fromEntries(servers) }, null, 2) + "\n");
+    // Codex would read hooks/hooks.json and .mcp.json without its manifest naming its own files, where it substitutes no
+    // plugin root in a server and takes an SSE address as streamable HTTP; its own files hold each part in the form it
+    // runs. Its manifest names a file whenever Claude Code's exists, so Codex never falls back to Claude Code's.
+    if (hooks.size > 0) write(CODEX_HOOKS, JSON.stringify({ hooks: Object.fromEntries(codexHooks) }, null, 2) + "\n");
+    if (servers.size > 0) write(CODEX_SERVERS, JSON.stringify({ mcpServers: Object.fromEntries(codexServers) }, null, 2) + "\n");
     if (antigravityHooks.size > 0) write("hooks.json", JSON.stringify(Object.fromEntries(antigravityHooks), null, 2) + "\n");
     if (antigravityServers.size > 0) write("mcp_config.json", JSON.stringify({ mcpServers: Object.fromEntries(antigravityServers) }, null, 2) + "\n");
     if (written.length > 0) write(PARTS_RECORD, JSON.stringify({ parts: written }, null, 2) + "\n");
@@ -537,7 +524,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     write("plugin.json", text);
     // Codex keeps its own copy of a plugin and replaces it only for a new version, so the version follows the content.
     const codexSkills = taken.commandSkill.size > 0 ? ["./skills/", "./command-skills/"] : "./skills/";
-    const codexManifest = { ...manifest, version: `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: codexSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}) };
+    const codexManifest = { ...manifest, version: `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: codexSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
     write(".codex-plugin/plugin.json", JSON.stringify(codexManifest, null, 2) + "\n");
     removeTree(directory, true);
     fs.renameSync(staging, directory);
@@ -550,21 +537,24 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
 }
 
 // Rewrites each generated plugin already written with these yeses, without touching agent settings.
-export function writeProfilePlugins(home: string, approvals: Approval[]): string[] {
+export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map()): string[] {
   const packs = loadPacks(home);
   return loadProfiles(home)
     .filter((profile) => fs.existsSync(path.join(home, "generated", "marketplace", "plugins", pluginSlug(profile.name))))
-    .flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals));
+    .flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory));
 }
 
 // Each copy of a generated plugin an agent may load that holds a hook or tool server that is not switched on now - no
 // current yes for the part as the pack holds it today, which also covers a part whose files changed since - or whose
 // list of parts cannot be read: Packdeck's own folder, Codex's cached versions and Antigravity's installed copy.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[]): { id: string; where: string }[] {
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map()): { id: string; where: string }[] {
+  const found: { id: string; where: string }[] = [];
+  // A folder that exists but cannot be read may hold copies, so it is named rather than taken as empty.
   const children = (folder: string) => {
     try {
       return fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => path.join(folder, entry.name));
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push({ id: "copies Packdeck cannot list", where: folder });
       return [];
     }
   };
@@ -572,22 +562,26 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[]):
   const folders = [...generated];
   for (const slug of generated.map((folder) => path.basename(folder))) {
     folders.push(...children(path.join(homes.codex, "plugins", "cache", "packdeck", slug)));
-    folders.push(path.join(homes.gemini, "plugins", slug));
+    const antigravity = path.join(homes.gemini, "plugins", slug);
+    if (fs.existsSync(antigravity)) folders.push(antigravity);
   }
   const eligible = new Set<string>();
+  const allowed: ExecPart[] = [];
   for (const pack of loadPacks(home)) {
-    for (const parts of packParts(packFilesRoot(home, pack.id), pack)) {
-      for (const part of [...parts.hooks, ...parts.servers]) if (approvedNow(approvals, part)) eligible.add(`${part.id}\0${part.hash}`);
+    for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory)) {
+      for (const part of [...parts.hooks, ...parts.servers]) {
+        if (!approvedNow(approvals, part)) continue;
+        eligible.add(`${part.id}\0${part.hash}`);
+        allowed.push(part);
+      }
     }
   }
-  const found: { id: string; where: string }[] = [];
+  const payload = allowedPayload(allowed);
   for (const folder of folders) {
+    // What the copy holds is checked whatever its list says, since an agent runs the files, not the list.
+    for (const { what, file } of unexpectedPayload(folder, payload)) found.push({ id: what, where: path.join(folder, file) });
     const record = path.join(folder, PARTS_RECORD);
-    if (!fs.existsSync(record)) {
-      // A copy with hook or tool server files and no list of what they are cannot be checked.
-      if (PART_FILES.some((file) => fs.existsSync(path.join(folder, file)))) found.push({ id: "unlisted hooks or tool servers", where: folder });
-      continue;
-    }
+    if (!fs.existsSync(record)) continue;
     let parts: unknown;
     try {
       parts = (JSON.parse(fs.readFileSync(record, "utf8")) as { parts?: unknown }).parts;
@@ -1075,6 +1069,25 @@ function codexVersions(home: string, slug: string): string | null {
     versions.push(`${entry.name}/${stat.dev}/${stat.ino}/${stat.birthtimeNs}`);
   }
   return versions.sort().join(",");
+}
+
+// An Antigravity copy as Packdeck's install left it: the folder's own identity and its content, or null when the
+// volume gives no identity. A copy put back by hand with the same bytes is another folder, so it is not Packdeck's.
+function antigravityCopy(copy: string): { identity: string; hash: string } | null {
+  try {
+    const stat = fs.lstatSync(copy, { bigint: true });
+    if (!stat.isDirectory() || stat.ino === 0n || stat.birthtimeNs === 0n) return null;
+    return { identity: `${stat.dev}/${stat.ino}/${stat.birthtimeNs}`, hash: contentHash(copy) };
+  } catch {
+    return null;
+  }
+}
+
+function ownsAntigravityCopy(recorded: unknown, copy: string): boolean {
+  if (!recorded || typeof recorded !== "object") return false;
+  const now = antigravityCopy(copy);
+  const { identity, hash } = recorded as { identity?: unknown; hash?: unknown };
+  return Boolean(now && now.identity === identity && now.hash === hash);
 }
 
 // A Codex plugin is Packdeck's only while Codex's cache holds the very copy it held when Codex reported Packdeck's own

@@ -9,7 +9,7 @@ import { configHarnessesForRoot, homesFromEnv, packDir, packFilesRoot, pathsOver
 import { quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
-import { packParts, shownEntry, type ExecPart } from "./plugin-parts.ts";
+import { packParts, shownEntries, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
   commandLimit,
@@ -862,13 +862,16 @@ export function openEngine(options: EngineOptions) {
         chosen = packs.filter((pack) => profile.members.some((member) => member.packId === pack.id && member.skillName === undefined));
       }
       const approvals = loadApprovals(options.home);
-      const active = activeCopies(options.home, options.homes, approvals);
+      const inventory: Inventory = new Map();
+      const active = activeCopies(options.home, options.homes, approvals, inventory);
       const takeovers = discoverTakeovers(options.homes, packs);
-      return chosen.flatMap((pack) => {
+      const listed = new Set<string>();
+      const rows = chosen.flatMap((pack) => {
         const filesRoot = packFilesRoot(options.home, pack.id);
         // An agent can run the pack's own installed plugin, parts included, without any yes given here.
         const native = takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
-        return packParts(filesRoot, pack).flatMap((parts) => {
+        return packParts(filesRoot, pack, inventory).flatMap((parts) => {
+          for (const part of [...parts.hooks, ...parts.servers]) listed.add(part.id);
           const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
           const text = [...parts.commands, ...parts.agents].map((part) => ({
             kind: part.kind,
@@ -883,6 +886,16 @@ export function openEngine(options: EngineOptions) {
           return [...text, ...[...parts.hooks, ...parts.servers].map((part) => describePart(part, approvals, active, native))];
         });
       });
+      // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
+      // nothing an agent may run is missing from the list. A profile's list names only copies of that profile's plugin.
+      const slug = profileName === undefined ? null : pluginSlug(profileName);
+      const unknown = new Map<string, string[]>();
+      for (const { id, where } of active) {
+        if (listed.has(id)) continue;
+        if (slug !== null && !where.split(/[\\/]/).includes(slug)) continue;
+        unknown.set(id, [...(unknown.get(id) ?? []), where]);
+      }
+      return [...rows, ...[...unknown].map(([id, activeIn]) => ({ id, kind: "unknown" as const, status: "still-active" as const, activeIn }))];
     },
     // Records a person's yes to one hook or tool server, for the exact hash they were shown.
     allowPart(id: string, hash: string): ApplyReport | { effects: string[] } {
@@ -1473,7 +1486,7 @@ function describePart(part: ExecPart, approvals: Approval[], active: { id: strin
     command: part.command,
     ...(part.launch ? { launch: part.launch } : {}),
     ...(part.program ? { program: part.program } : {}),
-    ...(part.refused ? {} : { writes: shownEntry(part) }),
+    ...(part.refused ? {} : { writes: shownEntries(part) }),
     ...(part.host !== null ? { host: part.host } : {}),
     files: [...part.support.keys()],
     hash: part.hash,
@@ -1496,19 +1509,44 @@ function findPart(home: string, id: string): ExecPart {
   throw new PackdeckError(`no hook or tool server ${id}`);
 }
 
-// Writes the plugins with the new yeses first and saves them only after that succeeds, so a failed write never leaves
-// a saved yes that differs from what the agents load. A plugin already written for a profile that is off is rewritten
-// too, since an agent may still hold it.
+// The saved yeses always cover every copy an agent can run. A yes given is saved before any plugin holding it is
+// written, and taken back again, with the plugins rewritten without it, when writing fails. A yes taken back leaves
+// every generated plugin first, a profile that is off included, and is forgotten only then; refreshing the agents'
+// own copies comes after, and when that fails the copies still holding the part are named rather than the taking back
+// undone.
 function reapply(options: EngineOptions, packId: string, approvals: Approval[]): ApplyReport | { effects: string[] } {
+  const previous = loadApprovals(options.home);
   const holds = loadProfiles(options.home).some((profile) => profile.on && profile.members.some((member) => member.packId === packId && member.skillName === undefined));
-  if (holds) {
-    const report = apply(options.home, options, { approvals });
+  const grants = approvals.some((approval) => !previous.some((item) => item.id === approval.id && item.hash === approval.hash));
+  const inventory: Inventory = new Map();
+  if (grants) {
     saveApprovals(options.home, approvals);
-    return report;
+    try {
+      if (holds) return apply(options.home, options, { approvals });
+      const effects = writeProfilePlugins(options.home, approvals, inventory);
+      return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
+    } catch (error) {
+      saveApprovals(options.home, previous);
+      try {
+        writeProfilePlugins(options.home, previous);
+      } catch (rewriteError) {
+        throw new AggregateError([error, rewriteError], `The yes was taken back, but the plugins could not be written without it: ${error instanceof Error ? error.message : String(error)}; ${rewriteError instanceof Error ? rewriteError.message : String(rewriteError)}`);
+      }
+      const left = stillActive(options.home, options.homes, previous);
+      if (left.length > 0 && error instanceof Error) error.message += `; ${left.join("; ")}`;
+      throw error;
+    }
   }
-  const effects = writeProfilePlugins(options.home, approvals);
+  const effects = writeProfilePlugins(options.home, approvals, inventory);
   saveApprovals(options.home, approvals);
-  return { effects: [...effects, ...stillActive(options.home, options.homes, approvals)] };
+  if (holds) {
+    try {
+      return apply(options.home, options, { approvals });
+    } catch (error) {
+      return { effects: [...effects, `Packdeck took the yes back, but could not refresh the agents' copies: ${error instanceof Error ? error.message : String(error)}`, ...stillActive(options.home, options.homes, approvals)] };
+    }
+  }
+  return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
 }
 
 function findSkill(home: string, packId: string, skillName: string, relativePath?: string): SkillRecord {

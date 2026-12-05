@@ -94,6 +94,14 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[]): 
   return { files: [...new Set(kept)].sort(), kinds: SAVED_PARTS.filter((kind) => kinds.has(kind)) };
 }
 
+// Sets what Save keeps of the draft's plugin parts and what it only lists, worked out from its files and current
+// selection, or every skill before one is made, so staging, validating and inspecting a draft all say the same.
+function withRetention(home: string, draft: ImportDraft): ImportDraft {
+  const kept = retainedParts(path.join(directory(home, draft.id), "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code)).kinds;
+  draft.pluginParts = { kept, listedOnly: draft.ignored.filter((kind) => !kept.includes(kind)) };
+  return draft;
+}
+
 // The part kinds Save can keep; language servers are listed only.
 const SAVED_PARTS = ["commands", "agents", "hooks", "mcpServers"];
 
@@ -241,7 +249,7 @@ export function describeTree(home: string, id: string, source: string, publicSou
   if ([author, ...skills.map((skill) => skill.author)].some((label) => label.length > 120 || /[\u0000-\u001f\u007f]/.test(label))) throw new PackdeckError("source has invalid author labels");
   const license = fs.readdirSync(files).find((name) => /^licen[cs]e(?:\..*)?$/i.test(name) && fs.statSync(path.join(files, name)).isFile()) ?? null;
   const licenseExcerpt = license ? fs.readFileSync(path.join(files, license)).subarray(0, 1024).toString("utf8") : null;
-  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + DRAFT_LIFETIME_MS, license, licenseExcerpt, ignored: [...ignored], pluginParts: { kept: [...ignored].filter((kind) => SAVED_PARTS.includes(kind)), listedOnly: [...ignored].filter((kind) => !SAVED_PARTS.includes(kind)) }, manifests, links: [], hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null, prompts: promptVersions(["security-review", "compatibility-review"]), checks: null };
+  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + DRAFT_LIFETIME_MS, license, licenseExcerpt, ignored: [...ignored], manifests, links: [], hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null, prompts: promptVersions(["security-review", "compatibility-review"]), checks: null };
 }
 
 export interface StageOptions {
@@ -837,6 +845,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
     });
     const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile: path.join(dir, "cancel") }, received: 0, git, cleanups };
     const draft = await resolveStage(context, parsed, options.entry);
+    withRetention(home, draft);
     draft.checks = runChecks(home, draft, () => inTime(context.totals));
     cancelled();
     // Hashing and skill discovery run without yielding, so the timer may not have fired yet.
@@ -876,6 +885,7 @@ export function stageFolder(home: string, source: string, started?: (id: string)
     if (treeHash(original) !== before) throw new PackdeckError("source changed; stage again");
     const draft = describeTree(home, id, original, false, before, packId, packId, null, null, null, "");
     if (draft.hash !== before) throw new PackdeckError("source changed; stage again");
+    withRetention(home, draft);
     draft.checks = runChecks(home, draft);
     save(home, draft);
     fs.rmSync(path.join(dir, "running"));
@@ -896,9 +906,7 @@ export function inspectImport(home: string, id: string) {
     return { kind: "import" as const, id, state: fs.existsSync(path.join(dir, "cancel")) ? "cancelling" : "running" };
   }
   const draft = read(home, id);
-  // What Save would keep follows the current selection, or every skill before one is made.
-  const kept = retainedParts(path.join(dir, "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code)).kinds;
-  return { ...draft, pluginParts: { kept, listedOnly: draft.ignored.filter((kind) => !kept.includes(kind)) } };
+  return withRetention(home, draft);
 }
 
 // Validate and confirm share this list, so a link validate refuses is one confirm would save.
@@ -940,6 +948,7 @@ export function validateImport(home: string, id: string, value: unknown) {
   if (new Set(names).size !== names.length) throw new PackdeckError("selected skills have conflicting names");
   if (loadPacks(home).some((pack) => pack.id === draft.packId)) throw new PackdeckError("pack already exists");
   draft.selection = selection;
+  withRetention(home, draft);
   draft.checks = runChecks(home, draft);
   save(home, draft);
   return draft;
