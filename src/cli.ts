@@ -312,7 +312,7 @@ async function main(): Promise<void> {
     console.error(part.host ? `connects to ${literal(part.host)}: ${literal(part.command)}` : `runs: ${literal(part.command)}`);
     // Each argument sits on its own numbered line, so where one ends and the next begins cannot be disguised.
     if (part.launch) {
-      console.error(`program: ${literal(part.launch[0])}${part.program ? ` (starts ${literal(part.program)})` : part.runWith ? ` (run by ${literal(part.runWith)})` : ""}`);
+      console.error(`program: ${literal(part.launch[0])}${part.program ? ` (starts ${literal(part.program)})` : part.runWith ? ` (run by ${part.runWith.map(literal).join(" ")})` : ""}`);
       part.launch.slice(1).forEach((word, index) => console.error(`  argument ${index + 1}: ${literal(word)}`));
     }
     // What each agent is given, with environment and header values hidden, or why it is given nothing: each agent's
