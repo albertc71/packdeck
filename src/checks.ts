@@ -755,7 +755,7 @@ type ConfigKind = "hooks" | "mcpServers" | "lspServers" | "any";
 // a frame is kept only for a container on the way to a wanted field, so frames never outnumber the longest wanted
 // path, and every other subtree is passed over by counting its brackets. A later duplicate key replaces an
 // earlier one, as JSON.parse does.
-function fieldLines(text: string, wanted: string[][]): Map<string, number> {
+function fieldLines(text: string, wanted: string[][], step?: () => void): Map<string, number> {
   const targets = new Set(wanted.map((at) => JSON.stringify(at)));
   const prefixes = new Set(wanted.flatMap((at) => at.map((_, end) => JSON.stringify(at.slice(0, end)))));
   const lines = new Map<string, number>();
@@ -764,11 +764,23 @@ function fieldLines(text: string, wanted: string[][]): Map<string, number> {
   const frames: { object: boolean; index: number; key: string; expectKey: boolean }[] = [];
   const here = () => JSON.stringify(frames.map((frame) => (frame.object ? frame.key : String(frame.index))));
   let skipped = 0;
+  // The stop check runs at each string and every 4,096 characters between, not at every character.
+  let checked = 0;
+  const tick = (at: number) => {
+    if (at - checked < 4096) return;
+    step?.();
+    checked = at;
+  };
   for (let at = 0; at < text.length; at++) {
+    tick(at);
     const char = text[at];
     if (char === '"') {
+      step?.();
       const begin = at;
-      for (at++; at < text.length && text[at] !== '"'; at++) if (text[at] === "\\") at++;
+      for (at++; at < text.length && text[at] !== '"'; at++) {
+        tick(at);
+        if (text[at] === "\\") at++;
+      }
       const top = frames[frames.length - 1];
       if (skipped > 0 || !top) continue;
       if (top.expectKey) {
@@ -838,11 +850,12 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     return present.has(target);
   };
   const visit = (relative: string, kind: ConfigKind) => {
+    // Checked before the seen test too: a config may name the same file many times.
+    step?.();
     const base = path.posix.basename(relative);
     const role = kind !== "any" ? kind : base === "plugin.json" ? "manifest" : base === "hooks.json" ? "hooks" : base === ".lsp.json" ? "lspServers" : "mcpServers";
     if (seen.has(`${relative}\0${role}`)) return;
     seen.add(`${relative}\0${role}`);
-    step?.();
     const text = texts.get(relative);
     if (text === undefined) return;
     if (!parsed.has(relative)) parsed.set(relative, parseConfig(text));
@@ -853,6 +866,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     const follow = (declared: unknown, as: Exclude<ConfigKind, "any">) => {
       const items = Array.isArray(declared) ? declared : [declared];
       items.forEach((item, index) => {
+        step?.();
         const where = Array.isArray(declared) ? [as, String(index)] : [as];
         if (typeof item === "string" && item.trim()) visit(resolve(pluginRoot, item), as);
         else if (item && typeof item === "object") {
@@ -864,11 +878,16 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     if (role === "manifest") {
       for (const part of ["commands", "agents"] as const) {
         const declared = record[part];
-        const inline = Boolean(declared) && typeof declared === "object" && !Array.isArray(declared) && Object.keys(declared as object).length > 0;
-        const named = (Array.isArray(declared) ? declared : [declared]).filter((item): item is string => typeof item === "string" && item.trim() !== "").map((item) => {
+        let inline = false;
+        if (declared && typeof declared === "object" && !Array.isArray(declared)) for (const _ in declared) {
+          inline = true;
+          break;
+        }
+        const named: string[] = [];
+        for (const item of Array.isArray(declared) ? declared : [declared]) {
           step?.();
-          return resolve(pluginRoot, item);
-        });
+          if (typeof item === "string" && item.trim() !== "") named.push(resolve(pluginRoot, item));
+        }
         if (inline || [...named, resolve(pluginRoot, part)].some(holdsFiles)) out.parts.add(part);
       }
       if (record.hooks) follow(record.hooks, "hooks");
@@ -889,6 +908,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     // A branch past the depth limit is skipped on its own; only the node budget stops the whole walk.
     const walkHooks = (node: unknown, trail: string[], depth: number, where: string[]) => {
       if (stopped) return;
+      step?.();
       if (++nodes > HOOK_LIMITS.nodes) {
         out.truncated++;
         stopped = true;
@@ -922,6 +942,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     const what = kind === "mcpServers" ? "tool server" : "language server";
     for (const [name, server] of Object.entries(value)) {
+      step?.();
       if (!server || typeof server !== "object" || Array.isArray(server)) continue;
       const record = server as Record<string, unknown>;
       if (typeof record.command === "string" && record.command.trim()) {
@@ -972,11 +993,18 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     }
   };
   const under = scope?.under ? posix(scope.under).replace(/\/+$/, "") : "";
-  const entries = [...texts.keys()].filter((file) => PART_FILES.has(path.posix.basename(file)) && (!under || file === under || file.startsWith(under + "/")));
+  const entries: string[] = [];
+  for (const file of texts.keys()) {
+    step?.();
+    if (PART_FILES.has(path.posix.basename(file)) && (!under || file === under || file.startsWith(under + "/"))) entries.push(file);
+  }
   for (const file of [...new Set([...entries, ...(scope?.also ?? []).map(posix)])].sort()) visit(file, "any");
   for (const [file, items] of placed) {
-    const lines = fieldLines(texts.get(file)!, items.map((item) => item.at));
-    for (const { kept, at } of items) kept.line = lines.get(JSON.stringify(at)) ?? null;
+    const lines = fieldLines(texts.get(file)!, items.map((item) => item.at), step);
+    for (const { kept, at } of items) {
+      step?.();
+      kept.line = lines.get(JSON.stringify(at)) ?? null;
+    }
   }
 }
 

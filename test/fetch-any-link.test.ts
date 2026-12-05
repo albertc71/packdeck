@@ -621,6 +621,31 @@ test("a Git link inside a skill a source@skill choice leaves out does not stop c
   assert.throws(() => engine.validateDraft(chosen.id, { selection: ["S1"] }), /links are not allowed inside selected skills/);
 });
 
+test("in a folder that tells case apart, a Git link in Nested beside a left-out nested skill is refused at validation, since confirm would save it", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  if (process.platform === "win32") {
+    // Folders made inside this one, the staged draft's among them, tell case apart too.
+    const result = spawnSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "fsutil.exe"), ["file", "setCaseSensitiveInfo", dir, "enable"], { encoding: "utf8", windowsHide: true });
+    assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+  } else if (process.platform === "darwin") return t.skip("macOS folders do not tell case apart by default");
+  fs.mkdirSync(path.join(dir, "repo"));
+  const repo = localGithubFixture(path.join(dir, "repo"), (folder) => {
+    fs.mkdirSync(path.join(folder, "skills", "grill-with-docs", "extra", "nested"), { recursive: true });
+    fs.writeFileSync(path.join(folder, "skills", "grill-with-docs", "extra", "nested", "SKILL.md"), "---\nname: nested\ndescription: A skill inside another skill's folder\n---\n");
+  });
+  // Added to the index only, so the fixture's own folder never needs to hold both spellings.
+  const link = "skills/grill-with-docs/extra/Nested/notes.md";
+  runGit(repo, ["update-index", "--add", "--cacheinfo", `120000,${runGit(repo, ["hash-object", "-w", "--stdin"], "SKILL.md")},${link}`]);
+  runGit(repo, ["commit", "--quiet", "-m", "Link"]);
+  const draft = await stageLocalGithub(env, repo, "example/skills@grill-with-docs");
+  assert.ok("choices" in draft);
+  assert.ok(draft.links.includes(link), draft.links.join(", "));
+  const files = path.join(env.PACKDECK_HOME, "drafts", draft.id, "files");
+  assert.deepEqual(fs.readdirSync(path.join(files, "skills", "grill-with-docs", "extra")).sort(), ["Nested", "nested"]);
+  assert.throws(() => engineFromEnv(env).validateDraft(draft.id, { selection: ["S1"] }), /links are not allowed inside selected skills/);
+});
+
 test("one source's archives share the 10,000-file limit and stop before writing past it", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -944,44 +969,94 @@ for (const stop of [
   });
 }
 
-// One plugin config can name thousands of command and agent paths, each looked up in the staged files, so a
-// cancel or the limit arriving while that one config is read must stop the checks inside it.
-for (const stop of [
-  { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
-  { name: "the two-minute limit", jump: 3 * 60 * 1000, expected: /took too long/, cancel: false },
-]) {
-  test(`${stop.name} arriving while the built-in checks read one plugin config stops them inside it, and removes its scratch`, async (t) => {
-    const { dir, env } = workspace();
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const named = 20000;
-    const manifest = JSON.stringify({ name: "many", commands: Array.from({ length: named }, (_, index) => `./commands/${index}.md`) });
-    const bytes = tarGz([{ name: "SKILL.md", data: tddSkill }, { name: ".claude-plugin/plugin.json", data: Buffer.from(manifest) }, { name: "commands/0.md", data: Buffer.from("A command") }]);
-    const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
-    let id = "";
-    let resolved: number | null = null;
-    const parse = JSON.parse;
-    const normalize = path.posix.normalize;
-    const now = Date.now;
-    t.mock.method(path.posix, "normalize", (value: string) => {
-      if (resolved !== null) resolved++;
-      return normalize(value);
+// One plugin config can hold thousands of entries, so a cancel or the limit arriving partway through any walk of
+// one config must stop the checks inside that walk. Each walk is counted by a call it makes once per entry, in the
+// function named here; the stop arrives after 1,000 of them, partway through the walk rather than at its start.
+const many = 20000;
+const configWalks: { name: string; files: { name: string; data: Buffer }[]; spy: [object, string]; within: string }[] = [
+  {
+    name: "the command paths a manifest names",
+    files: [{ name: ".claude-plugin/plugin.json", data: Buffer.from(JSON.stringify({ name: "many", commands: Array.from({ length: many }, (_, index) => `./commands/${index}.md`) })) }, { name: "commands/0.md", data: Buffer.from("A command") }],
+    spy: [String.prototype, "trim"],
+    within: "visit",
+  },
+  {
+    // Each spelling differs, as one repeated text would pass the archive's 100-to-1 limit, but all name one file.
+    name: "one hooks file a manifest names many times",
+    files: [{ name: ".claude-plugin/plugin.json", data: Buffer.from(JSON.stringify({ name: "many", hooks: Array.from({ length: many }, (_, index) => `./unused${index}/../hooks/hooks.json`) })) }, { name: "hooks/hooks.json", data: Buffer.from("{}") }],
+    spy: [path.posix, "normalize"],
+    within: "follow",
+  },
+  {
+    name: "the entries of a hooks file",
+    // Five nodes each, under the 5,000-node limit on one file's hooks.
+    files: [{ name: "hooks/hooks.json", data: Buffer.from(JSON.stringify({ hooks: { PreToolUse: Array.from({ length: 900 }, (_, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", command: `echo ${index}` }] })) } })) }],
+    spy: [Object, "hasOwn"],
+    within: "walkHooks",
+  },
+  {
+    name: "the servers of a tool-server config",
+    files: [{ name: ".mcp.json", data: Buffer.from(JSON.stringify({ mcpServers: Object.fromEntries(Array.from({ length: many }, (_, index) => [`server${index}`, { command: "node", args: [`server${index}.js`] }])) })) }],
+    spy: [path, "basename"],
+    within: "programName",
+  },
+  {
+    // Every server name is read again to find the lines of the findings kept for display.
+    name: "the finding lines of a tool-server config",
+    files: [{ name: ".mcp.json", data: Buffer.from(JSON.stringify({ mcpServers: Object.fromEntries(Array.from({ length: many }, (_, index) => [`server${index}`, { command: "node", args: [`server${index}.js`] }])) })) }],
+    spy: [JSON, "parse"],
+    within: "fieldLines",
+  },
+];
+for (const walk of configWalks) {
+  for (const stop of [
+    { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
+    { name: "the two-minute limit", jump: 3 * 60 * 1000, expected: /took too long/, cancel: false },
+  ]) {
+    test(`${stop.name} arriving partway through ${walk.name} stops the built-in checks inside that walk, and removes its scratch`, async (t) => {
+      const { dir, env } = workspace();
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const bytes = tarGz([{ name: "SKILL.md", data: tddSkill }, ...walk.files]);
+      const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
+      let id = "";
+      let units = 0;
+      let after: number | null = null;
+      const now = Date.now;
+      const frame = new RegExp(`\\bat (?:\\S+\\.)?${walk.within} \\(`);
+      const limit = Error.stackTraceLimit;
+      // Deep enough to see past the mock's own frames to the walk.
+      Error.stackTraceLimit = 40;
+      t.after(() => { Error.stackTraceLimit = limit; });
+      const [owner, name] = walk.spy;
+      const original = (owner as Record<string, (...args: unknown[]) => unknown>)[name];
+      let reading = false;
+      t.mock.method(owner, name, function (this: unknown, ...args: unknown[]) {
+        // Reading the stack may itself call the spied method.
+        if (reading) return original.apply(this, args);
+        reading = true;
+        let inWalk: boolean;
+        try {
+          inWalk = frame.test(new Error().stack ?? "");
+        } finally {
+          reading = false;
+        }
+        if (inWalk) {
+          if (after !== null) after++;
+          else if (++units === 1000) {
+            after = 0;
+            if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);
+            t.mock.method(Date, "now", () => now() + stop.jump);
+          }
+        }
+        return original.apply(this, args);
+      });
+      await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }), stop.expected);
+      assert.notEqual(after, null, `the checks reached ${units} entries of ${walk.name}, not 1,000`);
+      // Finishing the walk would go through each of its remaining entries.
+      assert.ok(after! < 10, `${after} more entries of ${walk.name} after the stop`);
+      assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
     });
-    // The checks' own reading of the config marks the moment; staging parses the same file earlier to name the plugin.
-    t.mock.method(JSON, "parse", (text: string, ...rest: unknown[]) => {
-      const value = (parse as (...args: unknown[]) => unknown)(text, ...rest);
-      if (resolved === null && text === manifest && new Error().stack?.includes("parseConfig")) {
-        resolved = 0;
-        if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);
-        t.mock.method(Date, "now", () => now() + stop.jump);
-      }
-      return value;
-    });
-    await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }), stop.expected);
-    assert.notEqual(resolved, null, "the checks never read the plugin config");
-    // Finishing the config would resolve every one of its named paths before the next config's check.
-    assert.ok(resolved! < 10, `resolved ${resolved} of the config's ${named} paths after the stop`);
-    assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
-  });
+  }
 }
 
 test("finding the skills' plugin and author reads each manifest once and stops between folder levels", (t) => {

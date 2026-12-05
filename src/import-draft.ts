@@ -843,10 +843,9 @@ export function validateImport(home: string, id: string, value: unknown) {
   if (draft.choices.length > 0 && selection.length === 0) throw new PackdeckError("select at least one skill");
   const selected = draft.choices.filter((choice) => selection.includes(choice.code));
   const files = path.join(directory(home, id), "files");
-  const canonical = (relative: string) => {
-    const resolved = fs.realpathSync(path.join(files, relative));
-    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  };
+  // Each path as the disk spells it, compared exactly as confirm's copy filter compares the folders it walks: a
+  // folder that tells case apart may hold Nested beside nested, and folding case here would join them.
+  const canonical = (relative: string) => fs.realpathSync.native(path.join(files, relative));
   const links = draft.links.map(canonical);
   const within = (child: string, parent: string) => child === parent || child.startsWith(parent + path.sep);
   // Only links confirm would save are refused: confirm skips a skill left out that sits inside a chosen one.
