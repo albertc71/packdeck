@@ -81,6 +81,13 @@ export function apply(
   let released: ReturnType<typeof releasePlugins>;
   let marketplace: string;
   let notices: string[];
+  // An Antigravity copy Packdeck did not install is left as it is: neither installed over nor switched on or off.
+  const foreignNotices: string[] = [];
+  const foreign = new Set(profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => {
+    const refusal = options.registerWithCli && options.runner ? foreignAntigravityCopy(options.homes, state, slug) : null;
+    if (refusal) foreignNotices.push(refusal);
+    return refusal !== null;
+  }));
   try {
     // Inside the rollback: when one plugin or the settings cannot be written, every plugin is written again from the
     // saved profiles and yeses.
@@ -91,7 +98,7 @@ export function apply(
       const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
         ? releasePlugins(home, writeOptions, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch)
         : [];
-      writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch);
+      writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, foreign);
       saveState(home, state);
       return released;
     });
@@ -105,11 +112,7 @@ export function apply(
     }
     throw error;
   }
-  const foreign = new Set(profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => {
-    const refusal = options.registerWithCli && options.runner ? foreignAntigravityCopy(options.homes, state, slug) : null;
-    if (refusal) notices.push(refusal);
-    return refusal !== null;
-  }));
+  notices.push(...foreignNotices);
   const commands =
     options.registerWithCli && options.runner
       ? [
@@ -131,13 +134,15 @@ export function apply(
     }
     saveState(home, state);
   }
-  return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices, ...stillActive(home, options.homes, approvals, inventory)], commands };
+  return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices, ...stillActive(home, options.homes, approvals, inventory, profiles)], commands };
 }
 
 // Notices naming each agent copy that still holds a hook or tool server without a current yes.
-export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map()): string[] {
-  return activeCopies(home, homes, approvals, inventory).map(({ id, where }) => `${id} is still in ${where}; remove that copy or reinstall the plugin there to take it out`);
+export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[]): string[] {
+  return activeCopies(home, homes, approvals, inventory, profiles).map(activeLine);
 }
+
+export const activeLine = ({ id, where }: { id: string; where: string }) => `${id} is still in ${where}; remove that copy or reinstall the plugin there to take it out`;
 
 // Returns notices for agent copies that still hold a hook or tool server.
 export function restore(home: string, options: ApplyOptions): string[] {
@@ -150,6 +155,21 @@ export function restore(home: string, options: ApplyOptions): string[] {
   // Every yes is withdrawn on record first, so a failure on the way can never bring a part back with a later switch;
   // Claude Code loads Packdeck's plugins where they are, so every hook and tool server leaves them next.
   saveApprovals(home, []);
+  try {
+    return cleanAll(home, options, state);
+  } catch (error) {
+    let left: string[];
+    try {
+      left = stillActive(home, options.homes, []);
+    } catch (auditError) {
+      left = [`the agents' copies could not be checked: ${errorMessage(auditError)}`];
+    }
+    if (left.length > 0 && error instanceof Error) error.message += `; ${left.join("; ")}`;
+    throw error;
+  }
+}
+
+function cleanAll(home: string, options: ApplyOptions, state: StateFile): string[] {
   const inventory: Inventory = new Map();
   writeProfilePlugins(home, [], inventory);
   const notices: string[] = [];
@@ -572,13 +592,15 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
 // files changed since, or one in another place or more times than Packdeck writes it - or whose list of parts cannot be
 // read: Packdeck's own folder, Codex's cached versions and Antigravity's installed copy. Copies are looked for under
 // every name Packdeck has used, not only the plugins written now, and a place that cannot be read is named.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map()): { id: string; where: string }[] {
-  const found: { id: string; where: string }[] = [];
+// Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
+// written holds the profiles a switch has just written when they are not saved yet.
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; unverified?: true }[] {
+  const found: { id: string; where: string; unverified?: true }[] = [];
   const children = (folder: string) => {
     try {
       return fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => path.join(folder, entry.name));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push({ id: "copies Packdeck cannot list", where: folder });
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push({ id: "copies Packdeck cannot list", where: folder, unverified: true });
       return [];
     }
   };
@@ -587,13 +609,13 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       fs.lstatSync(folder);
       return true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push({ id: "copies Packdeck cannot list", where: folder });
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push({ id: "copies Packdeck cannot list", where: folder, unverified: true });
       return false;
     }
   };
   const generated = path.join(home, "generated", "marketplace", "plugins");
   const codexCache = path.join(homes.codex, "plugins", "cache", "packdeck");
-  const profiles = loadProfiles(home);
+  const profiles = written ?? loadProfiles(home);
   const slugs = new Set([
     ...children(generated).map((folder) => path.basename(folder)),
     ...profiles.map((profile) => pluginSlug(profile.name)),
@@ -615,7 +637,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, files);
     } catch (error) {
       files.clear();
-      found.push({ id: `what Packdeck writes for ${profile!.name}, which it cannot work out (${error instanceof Error ? error.message : String(error)})`, where: path.join(generated, slug) });
+      found.push({ id: `what Packdeck writes for ${profile!.name}, which it cannot work out (${error instanceof Error ? error.message : String(error)})`, where: path.join(generated, slug), unverified: true });
     }
     const expected = readPayload(filesSource(files));
     const folders: { folder: string; moved: boolean }[] = [];
@@ -625,7 +647,9 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     if (there(path.join(homes.gemini, "plugins", slug))) folders.push({ folder: path.join(homes.gemini, "plugins", slug), moved: true });
     for (const { folder, moved } of folders) {
       // What the copy holds is checked whatever its list says, since an agent runs the files, not the list.
-      for (const { what, file } of unexpectedPayload(readPayload(folderSource(folder)), expected, moved)) found.push({ id: what, where: path.join(folder, file) });
+      const copy = readPayload(folderSource(folder));
+      const unreadable = new Set(copy.unreadable.map((item) => `${item.what}\0${item.file}`));
+      for (const { what, file } of unexpectedPayload(copy, expected, moved)) found.push({ id: what, where: path.join(folder, file), ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
       const record = path.join(folder, PARTS_RECORD);
       if (!fs.existsSync(record)) continue;
       let parts: unknown;
@@ -635,7 +659,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
         parts = null;
       }
       if (!Array.isArray(parts) || !parts.every((part) => part && typeof part.id === "string" && typeof part.hash === "string")) {
-        found.push({ id: "unreadable list of hooks and tool servers", where: folder });
+        found.push({ id: "unreadable list of hooks and tool servers", where: folder, unverified: true });
         continue;
       }
       for (const part of parts as { id: string; hash: string }[]) if (!eligible.has(`${part.id}\0${part.hash}`)) found.push({ id: part.id, where: folder });
@@ -716,6 +740,7 @@ function writeAgentSettings(
   takeovers: StateFile["takeovers"],
   switches: SkillSwitch[],
   singleSkillSwitch: boolean,
+  foreign: Set<string>,
 ): void {
   const claudeSettings = path.join(options.homes.claude, "settings.json");
   const codex = path.join(options.homes.codex, "config.toml");
@@ -757,7 +782,7 @@ function writeAgentSettings(
   editOwned(home, state, gemini, options, (text) => {
     let next = text.trim() === "" ? "{}\n" : text;
     for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
-      next = rememberJsonKey(state, gemini, next, ["plugins"], id.split("@")[0], { enabled });
+      if (!foreign.has(id)) next = rememberJsonKey(state, gemini, next, ["plugins"], id.split("@")[0], { enabled });
     }
     return next;
   });
@@ -1271,7 +1296,7 @@ function registerWithAgents(
   ];
   for (const [command, agent] of commands) {
     for (const [id, enabled] of desiredPlugins(agent, profiles, takeovers, singleSkillSwitch)) {
-      calls.push([command, ["plugin", enabled ? "enable" : "disable", id]]);
+      if (agent !== "antigravity" || !foreign.has(id)) calls.push([command, ["plugin", enabled ? "enable" : "disable", id]]);
     }
   }
   return calls.map(([command, args]) => runAgentCommand(runner, command, args));

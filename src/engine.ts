@@ -2,7 +2,7 @@ import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { activeCopies, apply, clashes, discoverTakeovers, restore, stillActive, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { activeCopies, activeLine, apply, clashes, discoverTakeovers, restore, stillActive, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { configHarnessesForRoot, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
@@ -1535,9 +1535,15 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
       } catch (reconcileError) {
         problems.push(`the plugins could not all be put back without it: ${message(reconcileError)}`);
       }
-      // Only the copies that hold a part because of this yes keep it; a copy that was already stale says nothing here.
-      const before = new Set(stillActive(options.home, options.homes, approvals));
-      const held = stillActive(options.home, options.homes, previous).filter((line) => !before.has(line));
+      // Only the copies that hold a part because of this yes keep it; a copy that was already stale says nothing here,
+      // and one that cannot be checked may hold it, so it keeps the yes too.
+      let held: string[];
+      try {
+        const before = new Set(activeCopies(options.home, options.homes, approvals).map(activeLine));
+        held = activeCopies(options.home, options.homes, previous).filter((item) => item.unverified || !before.has(activeLine(item))).map(activeLine);
+      } catch (auditError) {
+        held = [`the agents' copies could not be checked: ${message(auditError)}`];
+      }
       if (held.length === 0) saveApprovals(options.home, previous);
       else problems.push(`the yes stays recorded while these copies hold it: ${held.join("; ")}`);
       if (problems.length > 0 && error instanceof Error) error.message += `; ${problems.join("; ")}`;

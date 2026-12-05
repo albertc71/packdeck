@@ -370,7 +370,9 @@ function locate(word: string, context: RootContext): { inside: string } | { inst
 
 // What a file the agent starts directly runs first: the program its first line names, which must pass the same rules
 // as a program named in the config.
-// The program found is returned so the yes covers it too, and pinned when the line finds it through env.
+// The program found is returned so the yes covers it too, and pinned when the line finds it through env. Windows has
+// no such paths, and an agent's POSIX shell there maps them itself, so Windows finds the program by its name on PATH
+// and always pins it.
 function interpreterLine(bytes: Buffer): { refused: string } | { program: string | null; pinned?: true } {
   const first = bytes.subarray(0, 512).toString("utf8").split(/\r?\n/)[0];
   if (!first.startsWith("#!")) return { program: null };
@@ -383,10 +385,9 @@ function interpreterLine(bytes: Buffer): { refused: string } | { program: string
   } else if (words.length > 2 || (words[1] !== undefined && !/^-[A-Za-z]$/.test(words[1]))) return { refused: `its first line starts ${words.join(" ")}, which Packdeck does not follow` };
   const name = programName(words[at]);
   if (launchOf(words.slice(at)).runner || FETCHERS.has(name) || WRAPPERS.has(name)) return { refused: `its first line starts ${words[at]}, which can run code Packdeck cannot see` };
-  // A first line is read on macOS and Linux only, where the program must be installed there.
-  if (process.platform === "win32") return { program: null };
-  const found = installedAt(words[at]);
-  return found ? { program: found, ...(at === 1 ? { pinned: true as const } : {}) } : { refused: `its first line starts ${words[at]}, which is not installed on this computer` };
+  const windows = process.platform === "win32";
+  const found = installedAt(windows ? name : words[at]);
+  return found ? { program: found, ...(at === 1 || windows ? { pinned: true as const } : {}) } : { refused: `its first line starts ${words[at]}, which is not installed on this computer` };
 }
 
 // One launch policy for hooks and tool servers: the program the agent starts, and the code that program runs, must
@@ -517,6 +518,9 @@ function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoi
 }
 
 const refusedAs = (refused: string): Judged => ({ refused, named: [], entryPoints: [], program: null });
+// The fields Packdeck reads and writes for a hook; another, such as Codex's commandWindows or a shell choice, could
+// change what runs, so a hook setting one is refused rather than written without it.
+const HOOK_FIELDS = new Set(["type", "command", "timeout"]);
 const URL_FIELDS = ["url", "serverUrl", "httpUrl"];
 const TRANSPORTS = new Set(["stdio", "http", "sse"]);
 // The fields Packdeck reads and writes for a tool server; headers come as headers, or as http_headers in Codex's own
@@ -604,6 +608,7 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         if (!EVENT_NAME.test(event)) judged = refusedAs("its event is not a plain event name");
         else if (entry.type !== "command" || typeof entry.command !== "string" || !entry.command.trim()) judged = refusedAs(`it is a ${typeof entry.type === "string" ? literal(entry.type) : "untyped"} hook; Packdeck switches on only command hooks`);
         else if (entry.timeout !== undefined && !(typeof entry.timeout === "number" && entry.timeout > 0)) judged = refusedAs("its timeout is not a number of seconds");
+        else if (Object.keys(entry).some((field) => !HOOK_FIELDS.has(field))) judged = refusedAs(`it sets ${Object.keys(entry).filter((field) => !HOOK_FIELDS.has(field)).map(literal).join(", ")}, which Packdeck does not write, so the hook would not run as shown`);
         else if (!tokens) judged = refusedAs("its command uses shell syntax Packdeck does not follow, such as several commands, variables or redirections");
         else judged = judgeLaunch(tokens, context);
         parts.push(finish(context, base, { event, ...(matcher !== undefined ? { matcher } : {}), entry }, judged));
@@ -1014,17 +1019,20 @@ export function folderSource(folder: string): PayloadSource {
 }
 
 export function filesSource(files: Map<string, Buffer>): PayloadSource {
+  const folders = new Map<string, Map<string, boolean>>();
+  for (const file of files.keys()) {
+    const pieces = file.split("/");
+    for (let at = 1; at < pieces.length; at += 1) {
+      const names = folders.get(pieces.slice(0, at).join("/")) ?? new Map<string, boolean>();
+      names.set(pieces[at], (names.get(pieces[at]) ?? false) || at < pieces.length - 1);
+      folders.set(pieces.slice(0, at).join("/"), names);
+    }
+  }
   return {
     read: (relative) => files.get(relative) ?? null,
     list: (relative) => {
-      const prefix = `${relative}/`;
-      const names = new Map<string, boolean>();
-      for (const file of files.keys()) {
-        if (!file.startsWith(prefix)) continue;
-        const [name, ...rest] = file.slice(prefix.length).split("/");
-        names.set(name, (names.get(name) ?? false) || rest.length > 0);
-      }
-      return names.size > 0 ? [...names].map(([name, folder]) => ({ name, folder })) : null;
+      const names = folders.get(relative);
+      return names ? [...names].map(([name, folder]) => ({ name, folder })) : null;
     },
   };
 }
@@ -1043,7 +1051,41 @@ export function readPayload(source: PayloadSource): Payload {
     if (declarations === null) payload.unreadable.push({ what: "hooks or tool servers Packdeck cannot read", file });
     else for (const { name, text } of declarations) payload.declarations.push({ name, file, text, inText });
   };
-  for (const { file, form, kind } of DECLARATION_FILES) {
+  // An agent reads hooks and tool servers where a plugin manifest points it, as well as at the usual places, so each
+  // manifest is followed: a declaration it holds is read as its own, and a file or folder it names is read too.
+  const configs = [...DECLARATION_FILES];
+  const textPlaces: { key: string; place: string }[] = [];
+  for (const manifest of MANIFESTS) {
+    const bytes = source.read(manifest);
+    if (bytes === null) continue;
+    const record = bytes === "unreadable" ? null : parseObject(bytes);
+    if (record === null) {
+      payload.unreadable.push({ what: "a plugin manifest Packdeck cannot read", file: manifest });
+      continue;
+    }
+    const form: Target = manifest.startsWith(".codex-plugin/") ? "codex" : "claude";
+    const places = (key: string, found: (relative: string) => void) => {
+      const value = record[key];
+      if (value === undefined) return;
+      const items = Array.isArray(value) ? value : [value];
+      for (const item of items) {
+        const relative = typeof item === "string" ? underRoot(item) : null;
+        if (relative === null || relative === ".") payload.unreadable.push({ what: `a ${key} place Packdeck cannot follow`, file: manifest });
+        else found(relative);
+      }
+    };
+    for (const [key, kind] of [["hooks", "hook"], ["mcpServers", "server"]] as const) {
+      const value = record[key];
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        const inline = value as Record<string, unknown>;
+        add(readDeclarations(form, kind, kind === "hook" ? { hooks: inline.hooks ?? inline } : { mcpServers: value }, false), manifest, false);
+      } else places(key, (file) => {
+        if (!configs.some((item) => item.file === file && item.kind === kind)) configs.push({ file, form, kind });
+      });
+    }
+    for (const key of ["commands", "agents", "skills"]) places(key, (place) => textPlaces.push({ key, place }));
+  }
+  for (const { file, form, kind } of configs) {
     const bytes = source.read(file);
     if (bytes === null) continue;
     const value = bytes === "unreadable" ? null : parseObject(bytes);
@@ -1058,10 +1100,12 @@ export function readPayload(source: PayloadSource): Payload {
       else visit(child);
     }
   };
-  for (const top of TEXT_FOLDERS) {
-    walk(top, (file) => {
+  const visited = new Set<string>();
+  const readText = (top: string) => (file: string) => {
       // Skill folders are read as skills through their SKILL.md alone; the other files in them are what a skill reads.
-      if (top === "skills" || top === "command-skills" ? path.posix.basename(file) !== "SKILL.md" : !file.endsWith(".md")) return;
+      if (top === "file" ? false : top === "skills" || top === "command-skills" ? path.posix.basename(file) !== "SKILL.md" : !file.endsWith(".md")) return;
+      if (visited.has(file)) return;
+      visited.add(file);
       const bytes = source.read(file);
       const gated = bytes && bytes !== "unreadable" ? gateFrontMatter(bytes) : null;
       if (!gated) {
@@ -1070,7 +1114,12 @@ export function readPayload(source: PayloadSource): Payload {
       }
       if (gated.values.has("hooks")) add(readDeclarations("claude", "hook", gated.values.get("hooks"), true), file, true);
       if (gated.values.has("mcpServers")) add(readDeclarations("claude", "server", gated.values.get("mcpServers"), true), file, true);
-    });
+  };
+  for (const top of TEXT_FOLDERS) walk(top, readText(top));
+  // A place a manifest names is a folder of such files, or one file read whatever its name.
+  for (const { key, place } of textPlaces) {
+    if (Array.isArray(source.list(place))) walk(place, readText(key));
+    else if (source.read(place) !== null) readText("file")(place);
   }
   walk("parts", (file) => {
     const bytes = source.read(file);
