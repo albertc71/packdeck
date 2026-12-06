@@ -1560,9 +1560,12 @@ test("a rejected opener is read as ordinary text and a quoted pre opener only th
   const inValue = build("> <pre>\n> <svg:q2\n> b=\"</svg:q2>\">z\n> </pre>");
   assert.ok(!inValue.includes("</svg:q2>") && inValue.includes("<<local path>>"), inValue.slice(-400));
   // A closer whose next line holds only a quote marker before more text is incomplete, so the later real closer pairs;
-  // one whose bracket follows the marker is complete.
-  const continued = build("> <pre>\n> <svg:k1>y</svg:k1\n> foo then </svg:k1>.\n> </pre>\n\n> <pre>\n> <svg:k2>y</svg:k2\n> >z\n> </pre>");
-  assert.ok(continued.includes("> foo then </svg:k1>.") && continued.includes("> <svg:k2>y</svg:k2\n> >z"), continued.slice(-400));
+  // one whose bracket follows the marker is complete and closes its opener, so a later lone closer is cleaned.
+  const continued = build("> <pre>\n> <svg:k1>y</svg:k1\n> foo then </svg:k1>.\n> </pre>\n\n> <pre>\n> <svg:k2>y</svg:k2\n> >z then </svg:k2>.\n> </pre>");
+  assert.ok(continued.includes("> foo then </svg:k1>.") && continued.includes("> <svg:k2>y</svg:k2\n> >z then <<local path>>."), continued.slice(-400));
+  // XML white space holds no form feed, so a closer with one before its bracket closes nothing and the later real closer pairs.
+  const formFeed = build("F <svg:f>y</svg:f \f> then </svg:f>.");
+  assert.ok(formFeed.includes(" then </svg:f>.") && !formFeed.includes("</svg:f \f>"), formFeed.slice(-400));
   // A closer whose only bracket lies past its block is incomplete there.
   const pastBlock = build("L <svg:L>y</svg:L\n\n> a </svg:L>.");
   assert.ok(pastBlock.includes("> a </svg:L>."), pastBlock.slice(-400));

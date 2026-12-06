@@ -914,7 +914,7 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       // A closer's bracket is read on its owner's content within the tag's limit, so a continuation line's quote marker
       // or a bracket past the owner never completes it. A rejected opener or closer is ordinary text, read on, so
       // delimiters inside it still count; an opener counts toward pairing only when the owner-aware reader verified it.
-      const end = closerEnd(text, at + 2 + name.length, quotesFor(at, inPre ? pre[preAt][2] : -1), tagLimit);
+      const end = closerEnd(text, at + 2 + name.length, quotesFor(at, inPre ? pre[preAt][2] : -1), tagLimit, /[\t\r ]/);
       if (end === -1) { at++; continue; }
       if ((open.get(name) ?? 0) > 0) {
         open.set(name, open.get(name)! - 1);
@@ -1076,7 +1076,8 @@ function markersBetween(text: string, from: number, to: number): number {
 }
 // Where a raw-text closing tag whose name ends at from ends, or -1: whitespace, which may run over lines whose quote
 // markers are stripped (as many as the opener's line held) with any list indentation, then the bracket, all before limit.
-function closerEnd(text: string, from: number, quotes: number, limit: number): number {
+// An HTML closer also takes a form feed as white space; a namespaced XML closer passes space without it.
+function closerEnd(text: string, from: number, quotes: number, limit: number, space = /[\t\f\r ]/): number {
   const QUOTE = /[ \t]*>[ \t]?/y;
   let at = from;
   while (at < limit) {
@@ -1089,7 +1090,7 @@ function closerEnd(text: string, from: number, quotes: number, limit: number): n
         if (!QUOTE.test(text)) return -1;
         at = QUOTE.lastIndex;
       }
-    } else if (/[\t\f\r ]/.test(char)) at++;
+    } else if (space.test(char)) at++;
     else return -1;
   }
   return -1;
