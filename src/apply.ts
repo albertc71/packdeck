@@ -1227,10 +1227,15 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
       if (!route) return fs.existsSync(path.join(home, "generated", "marketplace", "plugins", slug));
       if (!route.absent(slug)) return true;
       if (!route.absent(`${slug}.previous`)) {
-        // absent says no both for something seen there and for a name it could not check, so the route says which.
-        const cause = route.allows(slug, path.join(home, "generated", "marketplace", "plugins", `${slug}.previous`));
-        const there = cause === null ? `something is at ${slug}.previous` : `Packdeck could not check ${slug}.previous (${ROUTE_CAUSES[cause]})`;
-        (route.left ?? route.skipped).push(`Packdeck's generated plugin ${slug} is not in its place, and ${there}, where a write that did not finish leaves the plugin it was replacing; Packdeck neither put it back nor removed it, and it may hold hooks or tool servers`);
+        // absent says no both for something seen there and for a name it could not check, so the aside's own look on an
+        // accepted route says which; one that finds it gone by then says nothing, as for a plugin never written.
+        const aside = path.resolve(home, "generated", "marketplace", "plugins", `${slug}.previous`);
+        const seen: StagingSeen = { looks: [], places: new Map() };
+        const cause = route.allows(slug, aside, seen);
+        const sights = seen.places?.get(aside) ?? [];
+        const gone = cause === null && sights.length > 0 && sights.every((one) => one === "absent");
+        const there = cause === null && sights.some((one) => one !== "absent") ? `something is at ${slug}.previous` : `Packdeck could not check ${slug}.previous (${ROUTE_CAUSES[cause ?? "link"]})`;
+        if (!gone) (route.left ?? route.skipped).push(`Packdeck's generated plugin ${slug} is not in its place, and ${there}, where a write that did not finish leaves the plugin it was replacing; Packdeck neither put it back nor removed it, and it may hold hooks or tool servers`);
       }
       return false;
     })
@@ -1271,7 +1276,14 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     found.push({ id: fs.existsSync(folder) ? "copies Packdeck does not follow, since they are reached through a link" : "copies Packdeck cannot check, since a folder on the way to them is a link or cannot be read", where: folder, unverified: true });
     return true;
   };
-  const children = (folder: string, within: string) => {
+  // A generated plugin's aside and staging names are named as kept folders, never audited as copies agents load.
+  const SET_ASIDE: Record<string, string> = {
+    ".previous": "an earlier generated plugin Packdeck moved aside while replacing it, or a folder put under that name since",
+    ".next": "a generated plugin Packdeck was building when its write did not finish, or a folder put under that name since",
+  };
+  const asideOf = (name: string) => Object.keys(SET_ASIDE).find((end) => name.endsWith(end) && isPluginSlug(name.slice(0, -end.length)));
+  // keep, given for the generated folder only, takes those names out of the listing as kept rows.
+  const children = (folder: string, within: string, keep = false) => {
     if (linked(folder, within)) return [];
     try {
       const entries: fs.Dirent[] = [];
@@ -1281,6 +1293,13 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
         return [];
       }
       entries.sort(byName);
+      if (keep) {
+        for (const entry of entries) {
+          const suffix = asideOf(entry.name);
+          if (suffix !== undefined) found.push({ id: SET_ASIDE[suffix], where: path.join(folder, entry.name), kept: true });
+        }
+        entries.splice(0, entries.length, ...entries.filter((entry) => asideOf(entry.name) === undefined));
+      }
       for (const entry of entries) if (!entry.isDirectory() && !entry.isFile()) found.push({ id: "a copy Packdeck does not follow, since it is a link", where: path.join(folder, entry.name), unverified: true });
       return entries.filter((entry) => entry.isDirectory()).map((entry) => path.join(folder, entry.name));
     } catch (error) {
@@ -1320,19 +1339,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const codexHomes = known(homes.codex, state.agentHomes?.codex);
   const geminiHomes = known(homes.gemini, state.agentHomes?.gemini);
   const caches = codexHomes.map((codexHome) => ({ codexHome, cache: path.join(codexHome, "plugins", "cache", "packdeck") }));
-  // A generated plugin's aside and staging names are named as kept folders, never audited as copies agents load.
-  const SET_ASIDE: Record<string, string> = {
-    ".previous": "an earlier generated plugin Packdeck moved aside while replacing it, or a folder put under that name since",
-    ".next": "a generated plugin Packdeck was building when its write did not finish, or a folder put under that name since",
-  };
-  const setAside = (folder: string) => {
-    const name = path.basename(folder);
-    const suffix = Object.keys(SET_ASIDE).find((end) => name.endsWith(end) && isPluginSlug(name.slice(0, -end.length)));
-    if (suffix !== undefined) found.push({ id: SET_ASIDE[suffix], where: folder, kept: true });
-    return suffix !== undefined;
-  };
   const slugs = new Set([
-    ...children(generated, home).filter((folder) => !setAside(folder)).map((folder) => path.basename(folder)),
+    ...children(generated, home, true).map((folder) => path.basename(folder)),
     ...profiles.map((profile) => pluginSlug(profile.name)),
     ...Object.keys(state.antigravityCopies ?? {}).map((copy) => path.basename(copy)),
     ...caches.flatMap(({ codexHome, cache }) => children(cache, codexHome).map((folder) => path.basename(folder))),
@@ -1356,7 +1364,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     }
     const expected = readPayload(filesSource(files));
     const folders: { folder: string; moved: boolean }[] = [];
-    if (there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), moved: false });
+    if (asideOf(slug) === undefined && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), moved: false });
     for (const { codexHome, cache } of caches) for (const folder of children(path.join(cache, slug), codexHome)) folders.push({ folder, moved: false });
     // Antigravity's install turns commands into skills, so its copy's front matter is matched by text alone.
     for (const geminiHome of geminiHomes) if (there(path.join(geminiHome, "plugins", slug), geminiHome)) folders.push({ folder: path.join(geminiHome, "plugins", slug), moved: true });

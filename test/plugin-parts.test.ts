@@ -4418,6 +4418,76 @@ test("restore names a plugin left only under the aside name, without putting it 
   assert.deepEqual(lines.filter((line) => line.includes(previous) && line.includes("remove")), []);
 });
 
+// Source: review of restore's publication backup. A folder or link under a generated plugin's aside name is no copy
+// agents load: Deny's audit names it as kept without removal advice, and Parts lists it as kept, never still active, even
+// when an agent's cache holds a folder of that name too.
+test("aside names in the generated plugins are kept rows in Deny and Parts, never copies to remove", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const previous = `${plugin}.previous`;
+  const staging = `${plugin}.next`;
+  // The aside name is a link to a copy of the plugin; Deny's own write does not touch that name.
+  const elsewhere = path.join(path.dirname(homes.packdeck), "aside-elsewhere");
+  fs.cpSync(plugin, elsewhere, { recursive: true });
+  fs.symlinkSync(elsewhere, previous, "junction");
+  fs.mkdirSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work.previous", "1.0.0"), { recursive: true });
+  const effects = (engine.denyPart(part.id) as { effects: string[] }).effects;
+  // Deny's write replaces any staging folder, so the plain one Parts is shown is made after it.
+  fs.cpSync(plugin, staging, { recursive: true });
+  const kept = (where: string, id: string) => `${where} holds ${id}; Packdeck kept it as it is and did not check it, so it may still hold hooks or tool servers`;
+  const asideId = "an earlier generated plugin Packdeck moved aside while replacing it, or a folder put under that name since";
+  const stagingId = "a generated plugin Packdeck was building when its write did not finish, or a folder put under that name since";
+  assert.ok(effects.includes(kept(previous, asideId)), effects.join(String.fromCharCode(10)));
+  assert.deepEqual(effects.filter((line) => line.includes(previous) && line.includes("remove")), []);
+  for (const rows of [engine.parts(), engine.parts("Work")]) {
+    const listed = rows as { kind: string; status?: string; activeIn?: string[]; keptIn?: string[] }[];
+    assert.deepEqual(listed.filter((row) => row.kind === "kept").map((row) => (row as { id: string }).id + " @ " + row.keptIn!.join()).sort(), [`${stagingId} @ ${staging}`, `${asideId} @ ${previous}`]);
+    assert.deepEqual(listed.filter((row) => row.status === "still-active" && (row.activeIn ?? []).some((where) => where.startsWith(previous) || where.startsWith(staging))), []);
+  }
+});
+
+// Source: review of restore's publication backup. The notice for a plugin missing from its place reads the aside name's
+// own look: one that finds it gone says nothing, and one that never reached it says it could not check it.
+test("restore's stranded aside notice follows the aside name's own look", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
+  const plugin = path.join(plugins, "pd-work");
+  const absent = (slug: string) => !slug.endsWith(".previous");
+  const sight = (where: string): fs.BigIntStats | "absent" => {
+    try {
+      return fs.lstatSync(where, { bigint: true });
+    } catch {
+      return "absent";
+    }
+  };
+  type Seen = { looks: (fs.BigIntStats | "absent")[]; places?: Map<string, (fs.BigIntStats | "absent")[]> };
+  // The plugin and its aside name are both gone by the aside's own look.
+  fs.rmSync(plugin, { recursive: true, force: true });
+  {
+    const skipped: string[] = [];
+    const left: string[] = [];
+    const allows = (_slug: string, place?: string, seen?: Seen) => {
+      if (place !== undefined) seen?.places?.set(path.resolve(place), [sight(place)]);
+      return null;
+    };
+    writeProfilePlugins(homes.packdeck, [], new Map(), new Map(), { allows, absent, skipped, left } as Parameters<typeof writeProfilePlugins>[4]);
+    assert.deepEqual([...skipped, ...left], []);
+  }
+  // Something is at the aside name, but the check refuses before it reaches that name.
+  fs.mkdirSync(`${plugin}.previous`);
+  {
+    const skipped: string[] = [];
+    const left: string[] = [];
+    const allows = () => "link" as const;
+    writeProfilePlugins(homes.packdeck, [], new Map(), new Map(), { allows, absent, skipped, left } as Parameters<typeof writeProfilePlugins>[4]);
+    assert.deepEqual(left, ["Packdeck's generated plugin pd-work is not in its place, and Packdeck could not check pd-work.previous (reached through a link or its route could not be checked), where a write that did not finish leaves the plugin it was replacing; Packdeck neither put it back nor removed it, and it may hold hooks or tool servers"]);
+  }
+});
+
 // Source: review of restore's publication backup. A name Packdeck could not check is said to be unchecked, not seen.
 test("restore says it could not check the aside name when that name is a link", (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
