@@ -87,7 +87,7 @@ function PackDetail({ pack: p, skills }: { pack: Pack; skills: Skill[] }) {
   const lock = profiles.find((profile) => profile.members.some((m) => m.packId === p.id))
   const switched = state.data?.switches.some((s) => s.packId === p.id)
   let add: React.ReactNode
-  if (grokOnly(p)) add = <Note><LockIcon />Grok Build skills are scan only. Packdeck reads them and leaves Grok settings alone.</Note>
+  if (grokOnly(p)) add = <Note><LockIcon />Grok Build profiles and settings stay untouched. Toggle installed Grok skills in the Installed tab.</Note>
   else if (p.libraryOnly) add = <Note>This pack is available in the library only.</Note>
   else if (target) {
     const whole = target.members.some((m) => m.packId === p.id && !m.skillName)

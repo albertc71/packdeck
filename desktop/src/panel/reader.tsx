@@ -124,8 +124,8 @@ export function Reader() {
         <section className="flex flex-col gap-2">
           <Cap>Skill switch</Cap>
           <div className="line flex items-center gap-2">
-            <PanelSwitch checked={enabled(r.pack, r.skill)} label={grok ? `${r.skill} is locked to protect Grok settings` : `Switch ${r.skill}`} disabled={busy || grok} onChange={() => actions.toggleSkill(r.pack, r.skill)} />
-            <span className="sub text-xs text-muted-foreground">{grok ? "Grok Build: scan only" : override ? (override.enabled ? "Packdeck switched it on" : "Packdeck switched it off") : "No Packdeck switch: profiles decide"}</span>
+            <PanelSwitch checked={enabled(r.pack, r.skill)} label={grok ? `${r.skill} toggles in Installed; Grok settings stay untouched` : `Switch ${r.skill}`} disabled={busy || grok} onChange={() => actions.toggleSkill(r.pack, r.skill)} />
+            <span className="sub text-xs text-muted-foreground">{grok ? "Grok Build: toggle in Installed (profiles and settings stay untouched)" : override ? (override.enabled ? "Packdeck switched it on" : "Packdeck switched it off") : "No Packdeck switch: profiles decide"}</span>
           </div>
         </section>
         <section className="flex flex-col gap-2">

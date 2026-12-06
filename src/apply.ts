@@ -14,7 +14,7 @@ export const EFFECTS = [
   "Claude Code: run /reload-plugins",
   "Codex: start a new session",
   "Antigravity: start a new conversation",
-  "Grok Build: profile and skill switches are unavailable to protect existing settings",
+  "Grok Build: profiles and settings stay untouched; installed skills toggle by moving folders",
 ];
 
 const writes = Symbol("agent settings writes");
