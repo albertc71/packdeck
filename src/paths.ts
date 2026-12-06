@@ -13,12 +13,12 @@ interface SkillRootSpec {
 }
 
 const SKILL_ROOT_SPECS: SkillRootSpec[] = [
-  { id: "claude", relPath: [".claude", "skills"], envVar: "PACKDECK_CLAUDE_SKILLS", harnesses: ["claude"], configHarnesses: ["claude"] },
+  { id: "claude", relPath: [".claude", "skills"], envVar: "PACKDECK_CLAUDE_SKILLS", harnesses: ["claude", "grok"], configHarnesses: ["claude"] },
   { id: "agents", relPath: [".agents", "skills"], envVar: "PACKDECK_AGENTS_SKILLS", harnesses: ["codex", "antigravity", "grok"], configHarnesses: ["codex"] },
   { id: "grok", relPath: [".grok", "skills"], envVar: "PACKDECK_GROK_SKILLS", harnesses: ["grok"], configHarnesses: [] },
   { id: "codex", relPath: [".codex", "skills"], envVar: "PACKDECK_CODEX_SKILLS", harnesses: ["codex"], configHarnesses: ["codex"] },
   { id: "gemini", relPath: [".gemini", "config", "skills"], envVar: "PACKDECK_GEMINI_SKILLS", harnesses: ["antigravity"], configHarnesses: ["antigravity"] },
-  { id: "cursor", relPath: [".cursor", "skills"], envVar: "PACKDECK_CURSOR_SKILLS", harnesses: ["cursor"], configHarnesses: [] },
+  { id: "cursor", relPath: [".cursor", "skills"], envVar: "PACKDECK_CURSOR_SKILLS", harnesses: ["cursor", "grok"], configHarnesses: [] },
   { id: "cursor-system", relPath: [".cursor", "skills-cursor"], envVar: "PACKDECK_CURSOR_SYSTEM_SKILLS", harnesses: ["cursor"], configHarnesses: [], system: true },
   { id: "pi", relPath: [".pi", "agent", "skills"], envVar: "PACKDECK_PI_SKILLS", harnesses: ["pi"], configHarnesses: [] },
 ];
