@@ -234,12 +234,16 @@ type Verified = { copy: string; ok: () => boolean; native: boolean; advice?: str
 
 // A copy restore verified no plugin to replace it with is not told to be reinstalled.
 // What is at a name a write sets a generated plugin aside or builds it under is no copy agents load, so no one is told to
-// remove it; it is named by that name alone, since Packdeck does not look at what it is.
-const keptLine = ({ id, where }: { id: string; where: string }) => `${where} is ${id}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`;
+// remove it; it is named by that name alone, since Packdeck does not look at what it is. One Packdeck could not compare
+// with the writer's spelling may be such a name, and is said to be one it could not check.
+const keptLine = ({ id, where, unverified }: { id: string; where: string; unverified?: true }) =>
+  unverified
+    ? `${where} may be ${id}, which Packdeck could not check; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`
+    : `${where} is ${id}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`;
 
-const bareLine = (item: { id: string; where: string; kept?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
+const bareLine = (item: { id: string; where: string; kept?: true; unverified?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
 
-export const activeLine = (item: { id: string; where: string; kept?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
+export const activeLine = (item: { id: string; where: string; kept?: true; unverified?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
 
 // Returns notices for agent copies that still hold a hook or tool server.
 export function restore(home: string, options: ApplyOptions): string[] {
@@ -1287,17 +1291,20 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     return suffix === undefined ? undefined : { suffix, slug: spelling.slice(0, -suffix.length) };
   };
   // The writer reaches these names by their lowercase spelling, so an entry spelled otherwise is one of them when that
-  // spelling leads to the very same entry, as on a volume that treats letter case as the same name.
-  const asideOf = (folder: string, name: string) => {
+  // spelling leads to the very same entry, as on a volume that treats letter case as the same name; another entry, or
+  // none, at the lowercase spelling means it is not. Only an entry the listing of a checked folder gave is compared, and
+  // a comparison that fails is answered as unchecked, so such a name is never audited as a copy.
+  const asideOf = (folder: string, name: string): { suffix: string; slug: string; unchecked?: true } | undefined => {
     const literal = reserved(name);
     if (literal !== undefined || name.toLowerCase() === name) return literal;
     const folded = reserved(name.toLowerCase());
     if (folded === undefined) return undefined;
     try {
-      const [entry, written] = [name, name.toLowerCase()].map((spelling) => fs.lstatSync(path.join(folder, spelling), { bigint: true }));
-      return entry.dev === written.dev && entry.ino === written.ino ? folded : undefined;
+      const entry = fs.lstatSync(path.join(folder, name), { bigint: true });
+      const written = fs.lstatSync(path.join(folder, name.toLowerCase()), { bigint: true, throwIfNoEntry: false });
+      return written !== undefined && entry.dev === written.dev && entry.ino === written.ino ? folded : undefined;
     } catch {
-      return undefined;
+      return { ...folded, unchecked: true };
     }
   };
   // keep, given for the generated folder only, takes those names out of the listing as kept rows.
@@ -1314,7 +1321,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       if (keep) {
         const named = entries.map((entry) => ({ entry, aside: asideOf(folder, entry.name) }));
         for (const { entry, aside } of named) {
-          if (aside !== undefined) found.push({ id: SET_ASIDE[aside.suffix], where: path.join(folder, entry.name), kept: true, slug: aside.slug });
+          if (aside !== undefined) found.push({ id: SET_ASIDE[aside.suffix], where: path.join(folder, entry.name), kept: true, slug: aside.slug, ...(aside.unchecked ? { unverified: true as const } : {}) });
         }
         entries.splice(0, entries.length, ...named.filter(({ aside }) => aside === undefined).map(({ entry }) => entry));
       }
@@ -1357,8 +1364,11 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const codexHomes = known(homes.codex, state.agentHomes?.codex);
   const geminiHomes = known(homes.gemini, state.agentHomes?.gemini);
   const caches = codexHomes.map((codexHome) => ({ codexHome, cache: path.join(codexHome, "plugins", "cache", "packdeck") }));
+  // Only the plain folders the checked listing of the generated plugins gave are read there under a name of the aside or
+  // staging form; another place may hold that name, as an agent's cache does, without the generated folder being looked at.
+  const listedGenerated = new Set(children(generated, home, true).map((folder) => path.basename(folder)));
   const slugs = new Set([
-    ...children(generated, home, true).map((folder) => path.basename(folder)),
+    ...listedGenerated,
     ...profiles.map((profile) => pluginSlug(profile.name)),
     ...Object.keys(state.antigravityCopies ?? {}).map((copy) => path.basename(copy)),
     ...caches.flatMap(({ codexHome, cache }) => children(cache, codexHome).map((folder) => path.basename(folder))),
@@ -1382,7 +1392,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     }
     const expected = readPayload(filesSource(files));
     const folders: { folder: string; moved: boolean }[] = [];
-    if (asideOf(generated, slug) === undefined && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), moved: false });
+    if ((reserved(slug.toLowerCase()) === undefined || listedGenerated.has(slug)) && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), moved: false });
     for (const { codexHome, cache } of caches) for (const folder of children(path.join(cache, slug), codexHome)) folders.push({ folder, moved: false });
     // Antigravity's install turns commands into skills, so its copy's front matter is matched by text alone.
     for (const geminiHome of geminiHomes) if (there(path.join(geminiHome, "plugins", slug), geminiHome)) folders.push({ folder: path.join(geminiHome, "plugins", slug), moved: true });
