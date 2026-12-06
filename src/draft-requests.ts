@@ -742,12 +742,12 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
   let htmlAt = 0;
   let preAt = 0;
   // Where each raw-text element's closing tag starts, found once, and how many of them the scan has passed.
-  const rawEnds = new Map<string, { at: number; length: number }[]>();
-  for (const close of text.matchAll(/<\/(script|style|textarea)[\t\n\f\r ]*>/gi)) {
+  const rawEnds = new Map<string, number[]>();
+  for (const close of text.matchAll(/<\/(script|style|textarea)(?=[\t\n\f\r >])/gi)) {
     const name = close[1].toLowerCase();
     const list = rawEnds.get(name);
-    if (list) list.push({ at: close.index, length: close[0].length });
-    else rawEnds.set(name, [{ at: close.index, length: close[0].length }]);
+    if (list) list.push(close.index);
+    else rawEnds.set(name, [close.index]);
   }
   const rawSeen = new Map<string, number>();
   let commentEnd = text.indexOf("-->");
@@ -813,14 +813,23 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       const opener = START_TAG.exec(text);
       const bodyAt = opener && at + opener[0].length <= limit ? at + opener[0].length : -1;
       let n = rawSeen.get(name) ?? 0;
-      while (n < ends.length && ends[n].at < Math.max(at, bodyAt)) n++;
+      // A closing tag that runs over lines is read on the owner's content, each continuation line without the quote
+      // markers of the opener's line, and only candidates inside the owner are walked or passed.
+      let close = -1;
+      if (bodyAt !== -1) {
+        const quotes = markersBetween(text, text.lastIndexOf("\n", at) + 1, at);
+        while (n < ends.length && ends[n] < limit) {
+          if (ends[n] >= bodyAt) {
+            close = closerEnd(text, ends[n] + 2 + name.length, quotes, limit);
+            if (close !== -1) break;
+          }
+          n++;
+        }
+      }
       rawSeen.set(name, n);
       // A verified opening tag is one token whether or not a closer follows, so its attribute text is never read as markup;
       // the closer must fit the owning block whole.
-      // A closer split over lines ends at a `>` that must be content, not a quote marker of a continuation line.
-      while (n < ends.length && !realCloser(text, at, ends[n])) n++;
-      rawSeen.set(name, n);
-      at = bodyAt === -1 ? at + 1 : n < ends.length && ends[n].at + ends[n].length <= limit ? ends[n].at + ends[n].length : bodyAt;
+      at = bodyAt === -1 ? at + 1 : close !== -1 ? close : bodyAt;
     } else {
       START_TAG.lastIndex = at;
       const start = inPre || !opensLink(text, at) ? START_TAG.exec(text) : null;
@@ -997,13 +1006,25 @@ function markersBetween(text: string, from: number, to: number): number {
   }
   return count;
 }
-// A raw-text closer that runs over lines is real only when its `>` stands beyond the quote markers of its own line.
-function realCloser(text: string, opener: number, end: { at: number; length: number }): boolean {
-  const last = end.at + end.length - 1;
-  const lineStart = text.lastIndexOf("\n", last) + 1;
-  if (lineStart <= end.at) return true;
-  const openerLine = text.lastIndexOf("\n", opener) + 1;
-  return markersBetween(text, lineStart, last + 1) > markersBetween(text, openerLine, opener);
+// Where a raw-text closing tag whose name ends at from ends, or -1: whitespace, which may run over lines whose quote
+// markers are stripped (as many as the opener's line held), then the bracket, all before limit.
+function closerEnd(text: string, from: number, quotes: number, limit: number): number {
+  const QUOTE = / {0,3}>[ \t]?/y;
+  let at = from;
+  while (at < limit) {
+    const char = text[at];
+    if (char === ">") return at + 1;
+    if (char === "\n") {
+      at++;
+      for (let seen = 0; seen < quotes; seen++) {
+        QUOTE.lastIndex = at;
+        if (!QUOTE.test(text)) return -1;
+        at = QUOTE.lastIndex;
+      }
+    } else if (/[\t\f\r ]/.test(char)) at++;
+    else return -1;
+  }
+  return -1;
 }
 // The quote markers on the line holding a position, counted once per line however many links it holds, for
 // positions that only move forward.
