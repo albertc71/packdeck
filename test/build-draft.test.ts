@@ -1499,6 +1499,14 @@ test("the build prompt and request steps work from the packdeck command", (t) =>
   assert.equal(fs.readFileSync(path.join(env.PACKDECK_HOME, "library", "built--release-tools", "files", "commands", "notes.md"), "utf8"), plugin.files[2].text);
 });
 
+test("a quoted pre element's start tag that runs over more than a hundred lines is read whole, so its attribute text pairs nothing", (t) => {
+  const { env } = workspace(t);
+  const text = "> <pre>\n> <script\n" + "> a\n".repeat(120) + "> title=\"</script>\">x <svg:g1>y</script> foo </svg:g1>.\n> </pre>";
+  const built = run(env, "stage", "build", "--text", text, "--json");
+  assert.equal(built.status, 0, built.stderr);
+  const request = run(env, "request", JSON.parse(built.stdout).id);
+  assert.ok(request.stdout.includes("foo <<local path>>."), request.stdout.slice(-300));
+});
 test("the packdeck command refuses nested credentials and punctuated paths, keeps a marked file handed back, and reports cleanup and lock trouble beside a saved step", (t) => {
   const { dir, env } = workspace(t);
   const nested = run(env, "stage", "build", "--text", "Use these settings:\n> ```properties\n> db.password   cli-hunter2\n> ```", "--json");

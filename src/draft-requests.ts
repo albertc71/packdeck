@@ -771,22 +771,54 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
     if (lineFrom !== quotesLine) { quotesLine = lineFrom; quotesHeld = owned !== -1 ? owned : markersBetween(text, lineFrom, at); }
     return quotesHeld;
   };
-  // A start tag at at that ends before limit, read as its owner reads it: a tag over several lines is read with each
-  // continuation line's quote markers stripped, so a marker is never taken for the tag's own bracket.
-  const tagAt = (at: number, limit: number, owned: number): { length: number; name: string } | null => {
-    START_TAG.lastIndex = at;
-    const found = START_TAG.exec(text);
-    if (!found) return null;
-    let length = found[0].length;
-    if (found[0].includes("\n")) {
-      const quotes = quotesFor(at, owned);
-      if (quotes > 0) {
-        const closed = ownerTagEnd(text, at, limit, quotes);
-        if (closed === -1) return null;
-        length = closed - at;
+  // The owner's content from a point to limit with each continuation line's quote markers stripped, built once per owner
+  // extent and read at the offsets of the source: pieces pair each stripped line start with its source start.
+  let view: { from: number; limit: number; quotes: number; content: string; pieces: [number, number][] } | null = null;
+  const ownerView = (at: number, limit: number, quotes: number) => {
+    if (view && view.limit === limit && view.quotes === quotes && view.from <= at) return view;
+    const QUOTE = /[ \t]*>[ \t]?/y;
+    const pieces: [number, number][] = [];
+    let content = "";
+    for (let pos = at; pos < limit;) {
+      const lineEnd = text.indexOf("\n", pos);
+      const end = lineEnd === -1 || lineEnd + 1 > limit ? limit : lineEnd + 1;
+      pieces.push([content.length, pos]);
+      content += text.slice(pos, end);
+      pos = end;
+      for (let seen = 0; seen < quotes && pos < limit; seen++) {
+        QUOTE.lastIndex = pos;
+        if (!QUOTE.test(text)) { pos = limit; break; }
+        pos = QUOTE.lastIndex;
       }
     }
-    return at + length <= limit ? { length, name: found.groups!.name } : null;
+    view = { from: at, limit, quotes, content, pieces };
+    return view;
+  };
+  const pieceAt = (pieces: [number, number][], at: number, by: 0 | 1) => {
+    let low = 0;
+    let high = pieces.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (pieces[mid][by] <= at) low = mid; else high = mid - 1;
+    }
+    return pieces[low];
+  };
+  // A start tag at at that ends before limit, read as its owner reads it: inside pre it is read on the owner's content,
+  // so a continuation line's quote marker is never taken for the tag's own bracket and the tag may run to the owner's end.
+  const tagAt = (at: number, limit: number, owned: number): { length: number; name: string } | null => {
+    if (owned > 0) {
+      const { content, pieces } = ownerView(at, limit, owned);
+      const first = pieceAt(pieces, at, 1);
+      START_TAG.lastIndex = first[0] + (at - first[1]);
+      const found = START_TAG.exec(content);
+      if (!found) return null;
+      const last = pieceAt(pieces, START_TAG.lastIndex - 1, 0);
+      const end = last[1] + (START_TAG.lastIndex - last[0]);
+      return { length: end - at, name: found.groups!.name };
+    }
+    START_TAG.lastIndex = at;
+    const found = START_TAG.exec(text);
+    return found && at + found[0].length <= limit ? { length: found[0].length, name: found.groups!.name } : null;
   };
   let commentEnd = text.indexOf("-->");
   for (let at = 0; at < text.length;) {
@@ -1040,34 +1072,6 @@ function markersBetween(text: string, from: number, to: number): number {
     else if (!/[ \t\-+*\d.)]/.test(text[i])) break;
   }
   return count;
-}
-// Where the start tag opening at from ends in the source, reading it on its owner's content, or -1: lines are
-// appended one at a time with their quote markers stripped, up to a bounded number, until the tag is complete.
-function ownerTagEnd(text: string, from: number, limit: number, quotes: number): number {
-  const QUOTE = /[ \t]*>[ \t]?/y;
-  const pieces: [number, number][] = [];
-  let content = "";
-  let at = from;
-  for (let lines = 0; lines < 100 && at < limit; lines++) {
-    const lineEnd = text.indexOf("\n", at);
-    const end = lineEnd === -1 || lineEnd + 1 > limit ? limit : lineEnd + 1;
-    pieces.push([content.length, at]);
-    content += text.slice(at, end);
-    START_TAG.lastIndex = 0;
-    const found = START_TAG.exec(content);
-    if (found && (found[0].length < content.length || end === limit)) {
-      const piece = pieces.findLast((entry) => entry[0] <= found[0].length - 1)!;
-      return piece[1] + (found[0].length - piece[0]);
-    }
-    if (end >= limit) return -1;
-    at = end;
-    for (let seen = 0; seen < quotes; seen++) {
-      QUOTE.lastIndex = at;
-      if (!QUOTE.test(text)) return -1;
-      at = QUOTE.lastIndex;
-    }
-  }
-  return -1;
 }
 // Where a raw-text closing tag whose name ends at from ends, or -1: whitespace, which may run over lines whose quote
 // markers are stripped (as many as the opener's line held) with any list indentation, then the bracket, all before limit.
