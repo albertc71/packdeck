@@ -464,6 +464,34 @@ test("tool servers sharing a name in one front matter list each have their own i
   assert.equal(new Set(servers.map((part) => part.id)).size, servers.length);
 });
 
+// Fail closed without stopping: a declaration nested far deeper than any Packdeck writes, in front matter or in a
+// config file, is unreadable, so listing a pack's parts and auditing a copy both finish and name it rather than
+// running out of stack while reading or hashing it.
+test("a declaration nested too deep to read is unreadable, and listing and the copy audit still finish", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const deep = `${"[".repeat(20000)}${"]".repeat(20000)}`;
+  const source = path.join(root, "embedded");
+  fs.cpSync(embedded, source, { recursive: true });
+  const agent = path.join(source, "agents", "release-manager.md");
+  fs.writeFileSync(agent, fs.readFileSync(agent, "utf8").replace(/( {2}- tracker:\r?\n)/, (line) => `  - {"deep": {"command": "node", "env": {"A": ${deep}}}}${line.endsWith("\r\n") ? "\r\n" : "\n"}${line}`));
+  const kit = path.join(root, "toolkit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  const config = path.join(kit, ".mcp.json");
+  fs.writeFileSync(config, fs.readFileSync(config, "utf8").replace('"mcpServers": {', `"mcpServers": {"deep": {"command": "node", "env": {"A": ${deep}}},`));
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  engine.add(source);
+  engine.add(kit);
+  // Each pack's only tool servers sit in the file with the deep declaration, so none is offered; the toolkit's hooks,
+  // in a file of their own, still are.
+  const parts = engine.parts() as Part[];
+  assert.deepEqual(parts.filter((part) => part.kind === "server").map((part) => part.label), []);
+  assert.ok(parts.some((part) => part.kind === "hook" && part.command === "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh"));
+  assert.deepEqual(readPayload(folderSource(source)).unreadable, [{ what: "hooks or tool servers Packdeck cannot read", file: "agents/release-manager.md" }]);
+  assert.deepEqual(readPayload(folderSource(kit)).unreadable, [{ what: "hooks or tool servers Packdeck cannot read", file: ".mcp.json" }]);
+});
+
 // Fail closed without stopping: a tool server whose type is an object that has no text form is refused like any other
 // type Packdeck does not write, alone or sharing its name, and the listing still shows every part.
 test("a tool server whose type is not text is refused, and listing still finishes", (t) => {
