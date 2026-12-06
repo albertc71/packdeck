@@ -115,6 +115,8 @@ export interface ExecPart {
   refused: string | null;
   // Set when the part is declared in a command, subagent or skill's front matter, which config names.
   inText?: true;
+  // Which of the tool servers sharing its name in one file it is, counting from 1; key is still the name it was given.
+  occurrence?: number;
 }
 
 export interface PluginParts {
@@ -395,7 +397,10 @@ function canonical(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-export function partId(packId: string, root: string, kind: ExecPart["kind"], config: string, key: string): string {
+// occurrence tells apart tool servers that share a name in one file. Their ids carry it as a word of their own, so no
+// declaration's name, whatever it holds, can give another declaration's id.
+export function partId(packId: string, root: string, kind: ExecPart["kind"], config: string, key: string, occurrence?: number): string {
+  if (occurrence !== undefined) return `${kind}-${occurrence}-${sha256(JSON.stringify([packId, root, kind, config, key, occurrence])).slice(0, 12)}`;
   return `${kind}-${sha256([packId, root, kind, config, key].join("\0")).slice(0, 12)}`;
 }
 
@@ -617,21 +622,19 @@ const TRANSPORTS = new Set(["stdio", "http", "sse"]);
 const SERVER_FIELDS = new Set(["type", "command", "args", "env", "cwd", ...URL_FIELDS, "headers", "http_headers"]);
 
 // occurrence is set when one file lists several tool servers of this name: an agent knows a tool server by its name and
-// runs only one of them, so none is offered, and each has its own address for its record and any yes.
+// runs only one of them, so each is shown as it is declared and refused, with an id of its own for its record.
 function serverPart(context: RootContext, config: string, name: string, server: Record<string, unknown>, occurrence?: number): ExecPart {
   context.reader.checkpoint();
-  const key = occurrence === undefined ? name : `${name}/${occurrence}`;
-  const base = { id: partId(context.packId, context.rootName, "server", config, key), packId: context.packId, kind: "server" as const, root: context.rootName, alias: context.alias, config, key, label: `tool server ${name}`, entry: server };
+  const key = name;
+  const base = { id: partId(context.packId, context.rootName, "server", config, key, occurrence), packId: context.packId, kind: "server" as const, root: context.rootName, alias: context.alias, config, key, label: `tool server ${name}`, entry: server, ...(occurrence !== undefined ? { occurrence } : {}) };
   const declared = { name, server };
+  const conflict = occurrence === undefined ? null : refusedAs(`another tool server in ${config} is also named ${name}, and an agent runs only one tool server of a name`);
+  const done = (part: Parameters<typeof finish>[1], judged: Judged) => finish(context, part, declared, conflict ?? judged);
   const urls = URL_FIELDS.filter((field) => server[field] !== undefined);
   const url = urls.length > 0 && typeof server[urls[0]] === "string" ? (server[urls[0]] as string) : null;
   const type = server.type;
   const others = Object.keys(server).filter((field) => !SERVER_FIELDS.has(field));
   const headers = server.headers ?? server.http_headers;
-  if (occurrence !== undefined) {
-    const shown = typeof server.command === "string" ? commandLine(server.command, Array.isArray(server.args) ? server.args.filter((arg): arg is string => typeof arg === "string") : []) : url ?? "";
-    return finish(context, { ...base, command: shown, launch: null, host: null }, declared, refusedAs(`another tool server in ${config} is also named ${name}, and an agent runs only one tool server of a name`));
-  }
   // One way to reach the server, which Packdeck writes in each agent's own fields; a declaration that names two, or
   // a transport Packdeck does not write, is refused rather than written in a form an agent could read either way.
   const transport =
@@ -660,19 +663,20 @@ function serverPart(context: RootContext, config: string, name: string, server: 
     if (!refused && headers !== undefined && (!headers || typeof headers !== "object" || Array.isArray(headers) || Object.values(headers).some((value) => typeof value !== "string"))) {
       refused = "its headers are not a map of text";
     }
-    return finish(context, { ...base, command: url ?? "", launch: null, host }, declared, refused ? refusedAs(refused) : { refused: null, named: [], entryPoints: [], program: null });
+    return done({ ...base, command: url ?? "", launch: null, host }, refused ? refusedAs(refused) : { refused: null, named: [], entryPoints: [], program: null });
   }
   const args = server.args === undefined ? [] : Array.isArray(server.args) && server.args.every((arg) => typeof arg === "string") ? (server.args as string[]) : null;
   const command = commandLine(server.command, args ?? []);
   const tokens = [server.command, ...(args ?? [])].map((token) => canonicalRoot(token.replaceAll(ROOT_WORD, ROOT_MARK)));
   const part = { ...base, command, launch: tokens.map((token) => token.replaceAll(ROOT_MARK, ROOT_WORD)), host: null };
-  if (transport) return finish(context, part, declared, refusedAs(transport));
-  if (!args) return finish(context, part, declared, refusedAs("its args are not a list of text, so Packdeck cannot read what it starts"));
+  if (transport) return done(part, refusedAs(transport));
+  if (!args) return done(part, refusedAs("its args are not a list of text, so Packdeck cannot read what it starts"));
   if (setsStartupEnv(server.env) || (server.env !== undefined && Object.values(server.env as object).some((value) => typeof value !== "string"))) {
-    return finish(context, part, declared, refusedAs("it sets environment variables that change which program it starts or what it loads first, or that are not text"));
+    return done(part, refusedAs("it sets environment variables that change which program it starts or what it loads first, or that are not text"));
   }
-  if (server.cwd !== undefined) return finish(context, part, declared, refusedAs("it sets the folder it starts in, which changes which files its words name"));
-  return finish(context, part, declared, judgeLaunch(tokens, context));
+  if (server.cwd !== undefined) return done(part, refusedAs("it sets the folder it starts in, which changes which files its words name"));
+  // A conflict refuses it before its launch is judged, so nothing is looked up for a server that is never offered.
+  return done(part, conflict ?? judgeLaunch(tokens, context));
 }
 
 function hookParts(context: RootContext, config: string, value: unknown): ExecPart[] {
@@ -737,20 +741,21 @@ function textFile(context: RootContext, file: string, bytes: Buffer, found: Exec
       };
       if (Array.isArray(value)) {
         serverList = true;
-        const single = (item: unknown): item is Record<string, unknown> => Boolean(item) && typeof item === "object" && !Array.isArray(item) && Object.keys(item as object).length === 1;
+        // Each item is read once, with a check for a stop before it; the servers are then judged knowing how many share
+        // each name, and judging each checks for a stop first.
+        const servers: { name: string; server: unknown; at: number }[] = [];
         const named = new Map<string, number>();
-        for (const item of value) if (single(item)) named.set(Object.keys(item)[0], (named.get(Object.keys(item)[0]) ?? 0) + 1);
-        const seen = new Map<string, number>();
         for (const item of value) {
+          context.reader.checkpoint();
+          const names = item && typeof item === "object" && !Array.isArray(item) ? Object.keys(item) : null;
           if (typeof item === "string") references.push(item);
-          else if (single(item)) {
-            const name = Object.keys(item)[0];
-            const at = (seen.get(name) ?? 0) + 1;
-            seen.set(name, at);
-            add(name, item[name], named.get(name)! > 1 ? at : undefined);
-          }
-          else unreadable.push("mcpServers");
+          else if (names?.length === 1) {
+            const at = (named.get(names[0]) ?? 0) + 1;
+            named.set(names[0], at);
+            servers.push({ name: names[0], server: (item as Record<string, unknown>)[names[0]], at });
+          } else unreadable.push("mcpServers");
         }
+        for (const { name, server, at } of servers) add(name, server, named.get(name)! > 1 ? at : undefined);
       } else if (value && typeof value === "object") for (const [name, server] of Object.entries(value)) add(name, server);
       else unreadable.push("mcpServers");
     }
