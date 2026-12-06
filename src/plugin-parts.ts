@@ -165,6 +165,11 @@ export class PackReader {
     this.step = step;
   }
 
+  // The caller's cancel and time limit check, run before work that touches no file, such as judging a declaration.
+  checkpoint(): void {
+    this.step();
+  }
+
   private entries(folder: string): Set<string> | null {
     if (!this.names.has(folder)) {
       this.step();
@@ -407,10 +412,17 @@ interface RootContext {
   listings: Map<string, string[] | string>;
   digests: Map<string, string>;
   sets: Map<string, { files: Map<string, Buffer>; units: string[] } | string>;
-  // Whether a part declared in this file, relative to the root, is kept; a part that is not brings no files and
-  // spends none of the root's limit, so a part left out cannot leave a kept one without its files.
-  charges: (config: string) => boolean;
+  keeps: Keeps;
 }
+
+// What a caller keeps of a root, by paths relative to it: a part whose declaring file it does not keep brings no files,
+// and a file it does not keep is neither read nor counted, so a part or folder left out cannot spend the root's limit
+// and leave a kept part without its files.
+export interface Keeps {
+  declares: (config: string) => boolean;
+  takes: (file: string) => boolean;
+}
+const KEEP_ALL: Keeps = { declares: () => true, takes: () => true };
 
 // Judges a program word: a file inside the plugin root, an installed program, or neither.
 function locate(word: string, context: RootContext): { inside: string } | { installed: string } | null {
@@ -515,7 +527,7 @@ function supportFiles(named: string[], context: RootContext): { files: Map<strin
 function gatherUnits(units: string[], context: RootContext): { files: Map<string, Buffer>; units: string[] } | string {
   const files = new Map<string, Buffer>();
   const add = (relative: string): string | null => {
-    if (files.has(relative)) return null;
+    if (files.has(relative) || !context.keeps.takes(relative)) return null;
     const read = context.reader.read(path.join(context.root, relative));
     if (!read) return `${relative} is not a regular file in the pack`;
     if (!context.seen.has(relative)) {
@@ -533,6 +545,7 @@ function gatherUnits(units: string[], context: RootContext): { files: Map<string
     const visit = (current: string): string | null => {
       for (const entry of context.reader.list(path.join(context.root, current))) {
         const relativeEntry = `${current}/${entry.name}`;
+        if (!context.keeps.takes(relativeEntry)) continue;
         if (entry.isSymbolicLink()) return `${relativeEntry} is a link`;
         if (entry.isDirectory()) {
           const problem = visit(relativeEntry);
@@ -583,7 +596,7 @@ function hashOf(context: RootContext, part: { kind: string; config: string; key:
 }
 
 function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program" | "runWith">, declared: unknown, judged: Judged): ExecPart {
-  const support = judged.refused ? null : context.charges(part.config) ? supportFiles(judged.named, context) : { files: new Map<string, Buffer>(), units: [] };
+  const support = judged.refused ? null : context.keeps.declares(part.config) ? supportFiles(judged.named, context) : { files: new Map<string, Buffer>(), units: [] };
   const refused = typeof support === "string" ? support : judged.refused;
   const kept = support && typeof support !== "string" ? support : null;
   const settled: Judged = refused ? { ...judged, refused, entryPoints: [], program: null, interpreter: null, runWith: null } : judged;
@@ -602,6 +615,7 @@ const TRANSPORTS = new Set(["stdio", "http", "sse"]);
 const SERVER_FIELDS = new Set(["type", "command", "args", "env", "cwd", ...URL_FIELDS, "headers", "http_headers"]);
 
 function serverPart(context: RootContext, config: string, name: string, server: Record<string, unknown>): ExecPart {
+  context.reader.checkpoint();
   const key = name;
   const base = { id: partId(context.packId, context.rootName, "server", config, key), packId: context.packId, kind: "server" as const, root: context.rootName, alias: context.alias, config, key, label: `tool server ${name}`, entry: server };
   const declared = { name, server };
@@ -669,6 +683,7 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
       if (!Array.isArray(record.hooks)) return;
       record.hooks.forEach((hook) => {
         if (!hook || typeof hook !== "object" || Array.isArray(hook)) return;
+        context.reader.checkpoint();
         const entry = hook as Record<string, unknown>;
         const declaration = `${event}/${sha256(canonical({ matcher: matcher ?? null, entry })).slice(0, 16)}`;
         const seen = occurrences.get(declaration) ?? 0;
@@ -771,11 +786,11 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
 }
 
 // skillFiles are the SKILL.md files of the pack's skills under this root, relative to it; skillsOnly reads only them,
-// for skills under no plugin manifest, whose own folder stands as their root. charges is RootContext's: a caller
-// keeping only some declarations passes which, and reads the support of those alone.
-export function readPluginParts(packId: string, root: string, filesRoot: string, reader = new PackReader(filesRoot), skillFiles: string[] = [], skillsOnly = false, charges: (config: string) => boolean = () => true): PluginParts {
+// for skills under no plugin manifest, whose own folder stands as their root. A caller keeping only part of the root
+// passes what it keeps.
+export function readPluginParts(packId: string, root: string, filesRoot: string, reader = new PackReader(filesRoot), skillFiles: string[] = [], skillsOnly = false, keeps: Keeps = KEEP_ALL): PluginParts {
   const rootName = posix(path.relative(reader.filesRoot, path.resolve(root))) || ".";
-  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), charges };
+  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps };
   const readConfig = (relative: string | null): { bytes: Buffer; record: Record<string, unknown> } | null => {
     if (!relative) return null;
     const bytes = reader.read(path.join(root, relative));
