@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { activeLinkTargets } from "./harness-state.ts";
+import { activeLinkTargets, nestedSkillParents, skillKey } from "./harness-state.ts";
 import { insideRoot } from "./paths.ts";
 import { removeTree } from "./remove-tree.ts";
 import { listSkillFiles } from "./skills.ts";
@@ -18,6 +18,9 @@ export function quarantineSkill(
     throw new PackdeckError(`Built-in system skill ${skill.name} cannot be quarantined`);
   }
   const rel = skill.relativePath ?? path.basename(skill.directory);
+  if (rel === ".") {
+    throw new PackdeckError(`Cannot quarantine ${skill.name}: SKILL.md is at the root of the skill folder`);
+  }
   const rootId = skill.rootId ?? (skill.packId.startsWith("installed:") ? skill.packId.slice("installed:".length) : "library");
   const manifest = loadQuarantine(home);
   const existing = manifest.find((entry) => entry.packId === skill.packId && entry.relativePath === rel);
@@ -33,9 +36,15 @@ export function quarantineSkill(
     if (linkedBy?.length) {
       throw new PackdeckError(`Cannot quarantine ${skill.name} because ${linkedBy[0]} links to it`);
     }
+    if (nestedSkillParents(allSkills).has(skillKey(skill.packId, rel))) {
+      throw new PackdeckError(`Cannot quarantine ${skill.name} because it contains nested skills`);
+    }
   }
 
   const quarantinePath = path.join(home, "disabled", rootId, rel);
+  if (fs.existsSync(quarantinePath) || isLink(quarantinePath)) {
+    throw new PackdeckError(`Quarantine destination already exists for ${skill.name}: ${quarantinePath}`);
+  }
   const isSymlink = Boolean(skill.isSymlink) || isLink(skill.directory);
   const symlinkTarget = isSymlink ? readLinkTarget(skill.directory, skill.symlinkTarget) : undefined;
   const sha256 = hashSkill(skill.directory);
@@ -64,12 +73,25 @@ export function quarantineSkill(
   }
 
   fs.mkdirSync(path.dirname(quarantinePath), { recursive: true });
-  moveDirectory(skill.directory, quarantinePath);
   try {
-    saveQuarantine(home, [...manifest, entry]);
+    fs.renameSync(skill.directory, quarantinePath);
+    try {
+      saveQuarantine(home, [...manifest, entry]);
+    } catch (error) {
+      fs.renameSync(quarantinePath, skill.directory);
+      throw error;
+    }
   } catch (error) {
-    moveDirectory(quarantinePath, skill.directory);
-    throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EXDEV") throw error;
+    // Cross-device fallback: copy first, verify digest, record manifest, and only then remove source.
+    fs.cpSync(skill.directory, quarantinePath, { recursive: true, verbatimSymlinks: true });
+    if (hashSkill(quarantinePath) !== sha256) {
+      removeTree(quarantinePath, true);
+      throw new PackdeckError(`Quarantine copy verification failed for ${skill.name}; original folder left intact`);
+    }
+    saveQuarantine(home, [...manifest, entry]);
+    removeTree(skill.directory, true);
   }
   return entry;
 }
@@ -91,18 +113,40 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
     if (!fs.existsSync(entry.quarantinePath)) {
       throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is missing`);
     }
-    moveDirectory(entry.quarantinePath, entry.originalPath);
+    try {
+      fs.renameSync(entry.quarantinePath, entry.originalPath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EXDEV") throw error;
+      fs.cpSync(entry.quarantinePath, entry.originalPath, { recursive: true, verbatimSymlinks: true });
+      if (entry.sha256 && hashSkill(entry.originalPath) !== entry.sha256) {
+        removeTree(entry.originalPath, true);
+        throw new PackdeckError(`Restore copy verification failed for ${entry.name}; quarantined folder left intact`);
+      }
+      removeTree(entry.quarantinePath, true);
+    }
   }
   const remaining = loadQuarantine(home).filter((item) => item.id !== entry.id);
   saveQuarantine(home, remaining);
   pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
 }
 
-export function restoreAllQuarantined(home: string, allowRoots: string[]): void {
+export function restoreAllQuarantined(
+  home: string,
+  allowRoots: string[],
+): { restored: QuarantineEntry[]; failed: Array<{ entry: QuarantineEntry; error: string }> } {
   const entries = [...loadQuarantine(home)].reverse();
+  const restored: QuarantineEntry[] = [];
+  const failed: Array<{ entry: QuarantineEntry; error: string }> = [];
   for (const entry of entries) {
-    restoreQuarantinedSkill(home, entry, allowRoots);
+    try {
+      restoreQuarantinedSkill(home, entry, allowRoots);
+      restored.push(entry);
+    } catch (error) {
+      failed.push({ entry, error: error instanceof Error ? error.message : String(error) });
+    }
   }
+  return { restored, failed };
 }
 
 function isLink(target: string): boolean {
@@ -132,18 +176,6 @@ function removeLink(target: string): void {
       return;
     }
     throw error;
-  }
-}
-
-function moveDirectory(from: string, to: string): void {
-  if (fs.existsSync(to)) removeTree(to, true);
-  try {
-    fs.renameSync(from, to);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "EXDEV" && code !== "EPERM") throw error;
-    fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true });
-    removeTree(from, true);
   }
 }
 

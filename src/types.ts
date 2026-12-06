@@ -34,6 +34,7 @@ export interface PackRecord {
 export interface ProfileMember {
   packId: string;
   skillName?: string;
+  relativePath?: string;
 }
 
 export interface Profile {
@@ -101,6 +102,7 @@ export interface SkillRoot {
   id: string;
   path: string;
   harnesses?: HarnessId[];
+  configHarnesses?: HarnessId[];
   custom?: boolean;
   system?: boolean;
 }

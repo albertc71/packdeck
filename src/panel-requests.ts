@@ -76,14 +76,16 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.customRoot.add": ({ path }: { path: string }) => engine.addCustomSkillRoot(path),
     "packdeck.customRoot.remove": ({ id }: { id: string }) => engine.removeCustomSkillRoot(id),
     "packdeck.profile.create": ({ name }: { name: string }) => engine.createProfile(name),
-    "packdeck.profile.add": ({ name, pack, skill }: { name: string; pack: string; skill?: string }) => engine.addToProfile(name, pack, skill),
+    "packdeck.profile.add": ({ name, pack, skill, relativePath }: { name: string; pack: string; skill?: string; relativePath?: string }) =>
+      engine.addToProfile(name, pack, skill, relativePath),
     "packdeck.profile.remove": ({ name, pack, skill }: { name: string; pack: string; skill?: string }) => engine.removeFromProfile(name, pack, skill),
     "packdeck.pack.remove": ({ pack }: { pack: string }) => { engine.removePack(pack); return { removed: true }; },
     "packdeck.fingerprint": () => engine.fingerprint(),
     "packdeck.profile.switch": ({ name, enabled }: { name: string; enabled: boolean }) => enabled ? engine.on(name) : engine.off(name),
     "packdeck.skill.switch": ({ name, enabled, pack }: { name: string; enabled: boolean; pack: string }) => engine.skillSwitch(name, enabled, pack),
     "packdeck.setting": ({ enabled }: { enabled: boolean }) => engine.setSingleSkillSwitch(enabled),
-    "packdeck.read": ({ pack, skill, file }: { pack: string; skill: string; file?: string }) => engine.read(pack, skill, file),
+    "packdeck.read": ({ pack, skill, file, relativePath }: { pack: string; skill: string; file?: string; relativePath?: string }) =>
+      engine.read(pack, skill, file, relativePath),
     "packdeck.restore": () => { engine.restore(); return { restored: true, effects: EFFECTS }; },
     "packdeck.routes": () => engine.routes(),
     "packdeck.account.list": () => engine.accounts(),

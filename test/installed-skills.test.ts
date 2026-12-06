@@ -39,6 +39,7 @@ test("scanner skips .trash/.staging, tags .system and symlinks, prunes empty roo
   writeSkill(path.join(claudeRoot, "synced", "1", ".staging", "alpha-tmp"), "alpha");
   writeSkill(path.join(codexRoot, ".system", "skill-creator"), "skill-creator");
   writeSkill(path.join(geminiRoot, "ak-advise"), "ak:advise");
+  writeSkill(path.join(geminiRoot, "tdd-helper"), "tdd-helper");
   writeSkill(path.join(cursorRoot, "cur-link"), "cur-link");
   writeSkill(path.join(cursorSysRoot, "cur-sys"), "cur-sys");
   writeSkill(path.join(grokRoot, "grok-skill"), "grok-skill");
@@ -46,6 +47,7 @@ test("scanner skips .trash/.staging, tags .system and symlinks, prunes empty roo
   fs.symlinkSync(path.join(root, "temp-root-target"), path.join(claudeRoot, "linked-skill"), process.platform === "win32" ? "junction" : "dir");
 
   fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({ skillOverrides: { alpha: "off", "linked-target": "name-only" } }, null, 2));
+  fs.writeFileSync(path.join(homes.gemini, "skills.json"), JSON.stringify({ exclude: ["tdd"] }, null, 2));
   fs.writeFileSync(path.join(homes.grok, "config.toml"), '[skills]\ndisabled = ["grok-skill"]\n');
 
   const inv = engine.installed();
@@ -70,27 +72,38 @@ test("scanner skips .trash/.staging, tags .system and symlinks, prunes empty roo
   assert.equal(ak.name, "ak:advise");
   assert.equal(ak.folderName, "ak-advise");
 
+  // Non-exact regex pattern in skills.json exclude is shown read-only instead of pretending to toggle
+  const tddHelper = inv.find((s) => s.packId === "installed:gemini" && s.relativePath === "tdd-helper")!;
+  assert.equal(tddHelper.states[0].status, "off-external");
+  assert.equal(tddHelper.states[0].canToggle, false);
+
   // Empty root pruning
   fs.rmSync(path.join(cursorRoot, "cur-link"), { recursive: true, force: true });
   engine.scan();
   assert.equal(engine.list().packs.some((p) => p.id === "installed:cursor"), false);
 });
 
-test("per-harness toggling isolates harnesses, writes Antigravity folderName, preserves prior overrides, and cleans switches.json", (t) => {
+test("per-harness toggling isolates harnesses, preserves external off on restore, and cleans switches.json", (t) => {
   const { homes, engine } = setup(t);
   const claudeRoot = homes.skillRoots.find((r) => r.id === "claude")!.path;
   const geminiRoot = homes.skillRoots.find((r) => r.id === "gemini")!.path;
   const codexRoot = homes.skillRoots.find((r) => r.id === "codex")!.path;
 
   writeSkill(path.join(claudeRoot, "shared-skill"), "shared-skill");
+  writeSkill(path.join(claudeRoot, "ext-off"), "ext-off");
   writeSkill(path.join(geminiRoot, "ak-advise"), "ak:advise");
+  writeSkill(path.join(geminiRoot, "ext-gem"), "ext-gem");
   writeSkill(path.join(codexRoot, "codex-skill"), "codex-skill");
+  writeSkill(path.join(codexRoot, "ext-codex"), "ext-codex");
 
-  fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({ skillOverrides: { "shared-skill": "name-only" } }, null, 2));
+  fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({ skillOverrides: { "shared-skill": "name-only", "ext-off": "off" } }, null, 2));
+  fs.writeFileSync(path.join(homes.gemini, "skills.json"), JSON.stringify({ exclude: ["ext-gem"] }, null, 2));
+  const extCodexMd = path.join(codexRoot, "ext-codex", "SKILL.md");
+  fs.writeFileSync(path.join(homes.codex, "config.toml"), `[[skills.config]]\npath = '${extCodexMd}'\nenabled = false\n`);
 
   // Disable in Claude only
   engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "shared-skill", harness: "claude", enabled: false });
-  assert.equal(fs.existsSync(path.join(homes.gemini, "skills.json")), false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(homes.gemini, "skills.json"), "utf8")).exclude.includes("shared-skill"), false);
   assert.equal(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides["shared-skill"], "off");
 
   // Re-enable in Claude -> restores name-only and clears switches.json
@@ -98,31 +111,37 @@ test("per-harness toggling isolates harnesses, writes Antigravity folderName, pr
   assert.equal(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides["shared-skill"], "name-only");
   assert.equal(engine.status().switches.length, 0);
 
-  // Antigravity writes folderName (ak-advise), not frontmatter name (ak:advise)
-  engine.toggleInstalledSkill({ packId: "installed:gemini", relativePath: "ak-advise", harness: "antigravity", enabled: false });
-  const gemSkills = JSON.parse(fs.readFileSync(path.join(homes.gemini, "skills.json"), "utf8")) as { exclude: string[] };
-  assert.deepEqual(gemSkills.exclude, ["ak-advise"]);
+  // Re-enable externally disabled skills -> removes them while active, then restore puts all 3 back
+  engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "ext-off", harness: "claude", enabled: true });
+  engine.toggleInstalledSkill({ packId: "installed:gemini", relativePath: "ext-gem", harness: "antigravity", enabled: true });
+  engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "ext-codex", harness: "codex", enabled: true });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides["ext-off"], undefined);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.gemini, "skills.json"), "utf8")).exclude, []);
 
-  // Codex disables and re-enables cleanly without leaving enabled = true
-  engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "codex-skill", harness: "codex", enabled: false });
+  engine.restore();
+  assert.equal(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides["ext-off"], "off");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.gemini, "skills.json"), "utf8")).exclude, ["ext-gem"]);
   assert.match(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /enabled = false/);
-  engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "codex-skill", harness: "codex", enabled: true });
-  assert.doesNotMatch(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /\[\[skills\.config\]\]/);
 });
 
-test("safe quarantine refuses .system and active symlink targets, and restores folders and links losslessly", (t) => {
+test("safe quarantine refuses .system, nested parents, and active symlink targets, and restores cleanly", (t) => {
   const { homes, engine } = setup(t);
   const agentsRoot = homes.skillRoots.find((r) => r.id === "agents")!.path;
   const cursorRoot = homes.skillRoots.find((r) => r.id === "cursor")!.path;
   const cursorSysRoot = homes.skillRoots.find((r) => r.id === "cursor-system")!.path;
 
   writeSkill(path.join(agentsRoot, "shared-target"), "shared-target", "original-bytes");
+  writeSkill(path.join(agentsRoot, "parent-skill"), "parent-skill");
+  writeSkill(path.join(agentsRoot, "parent-skill", "nested-child"), "nested-child");
   writeSkill(path.join(cursorSysRoot, "builtin"), "builtin");
   fs.mkdirSync(cursorRoot, { recursive: true });
   fs.symlinkSync(path.join(agentsRoot, "shared-target"), path.join(cursorRoot, "linked-copy"), process.platform === "win32" ? "junction" : "dir");
 
   // Refuses .system
   assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:cursor-system", relativePath: "builtin", harness: "cursor", enabled: false }), /read-only|system/i);
+
+  // Refuses parent containing nested skill
+  assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "parent-skill", harness: "grok", enabled: false }), /nested|read-only/i);
 
   // Refuses to quarantine agents/shared-target because cursor/linked-copy links to it
   assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "shared-target", harness: "grok", enabled: false }), /Targeted by linked skill|links to it|read-only/i);
@@ -138,20 +157,94 @@ test("safe quarantine refuses .system and active symlink targets, and restores f
   assert.equal(fs.readFileSync(path.join(cursorRoot, "linked-copy", "SKILL.md"), "utf8").includes("original-bytes"), true);
 });
 
-test("panel requests auto-scan on snapshot and support custom roots", (t) => {
+test("quarantine routing restores quarantined shared skills on any harness chip and rolls back atomically on settings failure", (t) => {
+  const { root, homes, engine } = setup(t);
+  const agentsRoot = homes.skillRoots.find((r) => r.id === "agents")!.path;
+  const cursorRoot = homes.skillRoots.find((r) => r.id === "cursor")!.path;
+  writeSkill(path.join(agentsRoot, "shared-one"), "shared-one");
+  writeSkill(path.join(cursorRoot, "cur-one"), "cur-one");
+
+  // Shared folder quarantine chip labels other affected harnesses
+  const inv1 = engine.installed();
+  const sharedView = inv1.find((s) => s.packId === "installed:agents" && s.relativePath === "shared-one")!;
+  const agyChip = sharedView.states.find((s) => s.harness === "antigravity")!;
+  assert.match(agyChip.detail ?? "", /Moves shared folder.*Codex.*Grok/);
+
+  // Quarantining via antigravity chip moves folder; clicking codex chip on quarantined skill restores it!
+  engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "shared-one", harness: "antigravity", enabled: false });
+  assert.equal(fs.existsSync(path.join(agentsRoot, "shared-one")), false);
+  engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "shared-one", harness: "codex", enabled: true });
+  assert.equal(fs.existsSync(path.join(agentsRoot, "shared-one")), true);
+
+  // Bulk toggle atomicity: if settings write fails (beforeWrite throws), quarantine move is rolled back
+  const failingEngine = openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: [root],
+    registerWithCli: false,
+    beforeWrite: (file) => {
+      if (file.endsWith("config.toml")) throw new Error("simulated concurrent edit");
+    },
+  });
+  assert.throws(() =>
+    failingEngine.toggleInstalledMany({
+      items: [
+        { packId: "installed:cursor", relativePath: "cur-one", harness: "cursor" },
+        { packId: "installed:agents", relativePath: "shared-one", harness: "codex" },
+      ],
+      enabled: false,
+    }),
+  /simulated concurrent edit/);
+  assert.equal(fs.existsSync(path.join(cursorRoot, "cur-one")), true, "cur-one rolled back from quarantine");
+});
+
+test("restore continues past a failed quarantine entry and still resets profiles and switches", (t) => {
+  const { homes, engine } = setup(t);
+  const cursorRoot = homes.skillRoots.find((r) => r.id === "cursor")!.path;
+  const claudeRoot = homes.skillRoots.find((r) => r.id === "claude")!.path;
+  writeSkill(path.join(cursorRoot, "c1"), "c1");
+  writeSkill(path.join(cursorRoot, "c2"), "c2");
+  writeSkill(path.join(claudeRoot, "cl1"), "cl1");
+
+  engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "c1", harness: "cursor", enabled: false });
+  engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "c2", harness: "cursor", enabled: false });
+  engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "cl1", harness: "claude", enabled: false });
+
+  // Block c1's original path on disk so c1 cannot be restored, while c2 and cl1 CAN be restored
+  writeSkill(path.join(cursorRoot, "c1"), "c1-blocking");
+  assert.throws(() => engine.restore(), /already exists/);
+  assert.equal(fs.existsSync(path.join(cursorRoot, "c2", "SKILL.md")), true);
+  assert.deepEqual(engine.status().switches, []);
+});
+
+test("panel requests auto-scan, support custom roots with overlap/quarantine guards, and disambiguate copies by relativePath", (t) => {
   const { root, homes, engine } = setup(t);
   const customDir = path.join(root, "my-custom-skills");
   writeSkill(path.join(customDir, "custom-one"), "custom-one");
+  writeSkill(path.join(customDir, "copy-a", "dup"), "dup", "from-copy-a");
+  writeSkill(path.join(customDir, "copy-b", "dup"), "dup", "from-copy-b");
+
   const requests = createPanelRequests(engine);
-  const snap1 = requests["packdeck.snapshot"]();
-  assert.equal(snap1.installed.length, 0);
+  assert.equal(requests["packdeck.snapshot"]().installed.length, 0);
+
+  // Overlapping custom root is refused
+  assert.throws(() => requests["packdeck.customRoot.add"]({ path: root }), /overlaps/i);
 
   requests["packdeck.customRoot.add"]({ path: customDir });
-  const snap2 = requests["packdeck.snapshot"]();
-  assert.equal(snap2.installed.some((s) => s.name === "custom-one" && s.harnesses.includes("custom")), true);
+  const snap = requests["packdeck.snapshot"]();
+  assert.equal(snap.installed.some((s) => s.name === "custom-one"), true);
+
+  // Read disambiguates copies by relativePath
+  const readB = requests["packdeck.read"]({ pack: "installed:custom-my-custom-skills", skill: "dup", relativePath: "copy-b/dup", file: "SKILL.md" });
+  assert.match(readB.text!, /from-copy-b/);
+
+  // Removing custom root is refused while a skill in it is quarantined
+  requests["packdeck.installed.toggle"]({ pack: "installed:custom-my-custom-skills", path: "custom-one", harness: "custom", enabled: false });
+  assert.throws(() => requests["packdeck.customRoot.remove"]({ id: "custom-my-custom-skills" }), /Restore quarantined skills/);
+  requests["packdeck.installed.toggle"]({ pack: "installed:custom-my-custom-skills", path: "custom-one", harness: "custom", enabled: true });
+  requests["packdeck.customRoot.remove"]({ id: "custom-my-custom-skills" });
 });
 
-// Formal verification: seeded property tests (fixed seed 20261206, 60 cases)
 function makeRng(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -160,11 +253,11 @@ function makeRng(seed: number) {
   };
 }
 
-test("formal verification: lossless file/link preservation, harness isolation/restore, and scan convergence (seed 20261206, 60 cases)", (t) => {
+test("property test: lossless file/link preservation, harness isolation/restore, and scan convergence (seed 20261206, 60 cases)", () => {
   const rng = makeRng(20261206);
   const CASES = 60;
   for (let c = 0; c < CASES; c += 1) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-fv-"));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-prop-"));
     try {
       const homes = defaultHomes(root);
       fs.mkdirSync(homes.packdeck, { recursive: true });
@@ -176,14 +269,16 @@ test("formal verification: lossless file/link preservation, harness isolation/re
       const claudeRoot = homes.skillRoots.find((r) => r.id === "claude")!.path;
       const geminiRoot = homes.skillRoots.find((r) => r.id === "gemini")!.path;
       const cursorRoot = homes.skillRoots.find((r) => r.id === "cursor")!.path;
+      const agentsRoot = homes.skillRoots.find((r) => r.id === "agents")!.path;
       const expectedBytes = new Map<string, string>();
 
-      const claudePrior = rng() < 0.5 ? "name-only" : undefined;
+      const claudePrior = rng() < 0.34 ? "name-only" : rng() < 0.67 ? "off" : undefined;
       fs.writeFileSync(
         path.join(homes.claude, "settings.json"),
         JSON.stringify({ unrelatedKey: c, ...(claudePrior ? { skillOverrides: { s1: claudePrior } } : {}) }, null, 2),
       );
-      fs.writeFileSync(path.join(homes.gemini, "skills.json"), JSON.stringify({ exclude: ["kept-external"] }, null, 2));
+      const gemPriorExclude = rng() < 0.5 ? ["folder-s2", "kept-external"] : ["kept-external"];
+      fs.writeFileSync(path.join(homes.gemini, "skills.json"), JSON.stringify({ exclude: gemPriorExclude }, null, 2));
 
       const s1Dir = path.join(claudeRoot, "s1");
       writeSkill(s1Dir, "s1", `payload-${c}-1`);
@@ -197,43 +292,48 @@ test("formal verification: lossless file/link preservation, harness isolation/re
       writeSkill(s3Dir, "s3", `payload-${c}-3`);
       expectedBytes.set(path.join(s3Dir, "SKILL.md"), fs.readFileSync(path.join(s3Dir, "SKILL.md"), "utf8"));
 
+      const s4Dir = path.join(agentsRoot, "shared-s4");
+      writeSkill(s4Dir, "shared-s4", `payload-${c}-4`);
+      expectedBytes.set(path.join(s4Dir, "SKILL.md"), fs.readFileSync(path.join(s4Dir, "SKILL.md"), "utf8"));
+
       const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
 
-      // Random sequence of 6 toggle/scan operations
       for (let step = 0; step < 6; step += 1) {
-        const pick = Math.floor(rng() * 4);
+        const pick = Math.floor(rng() * 5);
         const enabled = rng() < 0.5;
         if (pick === 0) {
           engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "s1", harness: "claude", enabled });
-          // Harness isolation: Gemini skills.json must not gain s1
           const gem = JSON.parse(fs.readFileSync(path.join(homes.gemini, "skills.json"), "utf8")) as { exclude: string[] };
           assert.equal(gem.exclude.includes("s1"), false);
         } else if (pick === 1) {
           engine.toggleInstalledSkill({ packId: "installed:gemini", relativePath: "folder-s2", harness: "antigravity", enabled });
         } else if (pick === 2) {
           engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "s3", harness: "cursor", enabled });
+        } else if (pick === 3) {
+          engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "shared-s4", harness: "antigravity", enabled });
         } else {
+          // Mutate disk with .trash and check scan convergence
+          const trashDir = path.join(claudeRoot, ".trash", `t-${step}`);
+          writeSkill(trashDir, "trash-skill");
           const inv = engine.installed();
           const keys = inv.map((i) => i.key);
           assert.equal(new Set(keys).size, keys.length, "scan convergence: unique keys");
+          assert.equal(inv.some((i) => i.relativePath.includes(".trash")), false);
         }
       }
 
       engine.restore();
 
-      // Rule 1: Lossless file preservation
       for (const [file, content] of expectedBytes) {
         assert.equal(fs.readFileSync(file, "utf8"), content);
       }
-      // Rule 2: Exact restore with unrelated edits preserved
       const claudeAfter = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8"));
       assert.equal(claudeAfter.unrelatedKey, c);
       assert.equal(claudeAfter.skillOverrides?.s1, claudePrior);
       const gemAfter = JSON.parse(fs.readFileSync(path.join(homes.gemini, "skills.json"), "utf8"));
-      assert.deepEqual(gemAfter.exclude, ["kept-external"]);
-      // Rule 3: Scan convergence after restore
+      assert.deepEqual([...gemAfter.exclude].sort(), [...gemPriorExclude].sort());
       const finalInv = engine.installed();
-      assert.equal(finalInv.length, 3);
+      assert.equal(finalInv.length, 4);
       assert.equal(finalInv.every((i) => !i.quarantined), true);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });

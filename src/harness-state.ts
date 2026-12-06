@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { harnessesForRoot } from "./paths.ts";
-import { loadQuarantine, loadState, loadSwitches } from "./store.ts";
+import { configHarnessesForRoot, harnessesForRoot, insideRoot } from "./paths.ts";
+import { loadQuarantine, loadSwitches } from "./store.ts";
 import { assignmentValue, skillsConfigValue } from "./toml-edit.ts";
 import type {
   HarnessId,
@@ -10,7 +10,6 @@ import type {
   QuarantineEntry,
   SkillRecord,
   SkillSwitch,
-  StateFile,
 } from "./types.ts";
 
 export interface InstalledSkillView extends SkillRecord {
@@ -22,7 +21,18 @@ export interface InstalledSkillView extends SkillRecord {
   states: HarnessSkillState[];
   quarantined: boolean;
   linkedBy?: string[];
+  hasNested?: boolean;
 }
+
+const HARNESS_DISPLAY: Record<HarnessId, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  grok: "Grok",
+  cursor: "Cursor",
+  pi: "Pi",
+  custom: "Custom",
+};
 
 export function skillKey(packId: string, relativePath: string): string {
   return `${packId}:${relativePath}`;
@@ -40,65 +50,69 @@ export function activeLinkTargets(skills: SkillRecord[]): Map<string, string[]> 
   return targets;
 }
 
-export function readHarnessSkillStates(
-  homes: Homes,
-  home: string,
-  skills: SkillRecord[],
-): Map<string, HarnessSkillState[]> {
+export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
+  const parents = new Set<string>();
+  for (const parent of skills) {
+    const rel = parent.relativePath ?? path.basename(parent.directory);
+    if (rel === ".") {
+      parents.add(skillKey(parent.packId, rel));
+      continue;
+    }
+    if (parent.isSymlink) continue;
+    const hasChild = skills.some(
+      (child) =>
+        child !== parent &&
+        normalizePath(child.directory) !== normalizePath(parent.directory) &&
+        insideRoot(child.directory, [parent.directory]),
+    );
+    if (hasChild) parents.add(skillKey(parent.packId, rel));
+  }
+  return parents;
+}
+
+export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[]): InstalledSkillView[] {
   const claudeOverrides = readClaudeOverrides(path.join(homes.claude, "settings.json"));
-  const codexFile = path.join(homes.codex, "config.toml");
-  const codexText = readIf(codexFile);
+  const codexText = readIf(path.join(homes.codex, "config.toml"));
   const geminiExcludes = readGeminiExcludes(path.join(homes.gemini, "skills.json"));
   const grokDisabled = readGrokDisabled(path.join(homes.grok, "config.toml"));
   const switches = loadSwitches(home);
-  const state = loadState(home);
   const quarantine = loadQuarantine(home);
+  const quarantineByKey = new Map(quarantine.map((entry) => [skillKey(entry.packId, entry.relativePath), entry]));
   const linkTargets = activeLinkTargets(skills);
+  const nestedParents = nestedSkillParents(skills);
+  const rootById = new Map(homes.skillRoots.map((r) => [r.id, r]));
 
-  const result = new Map<string, HarnessSkillState[]>();
-  for (const skill of skills) {
+  return skills.map((skill) => {
     const rel = skill.relativePath ?? path.basename(skill.directory);
     const rootId = skill.rootId ?? (skill.packId.startsWith("installed:") ? skill.packId.slice("installed:".length) : "library");
-    const harnesses = skill.harnesses ?? harnessesForRoot(rootId);
+    const root = rootById.get(rootId);
+    const harnesses = skill.harnesses ?? root?.harnesses ?? harnessesForRoot(rootId);
+    const configHarnesses = root?.configHarnesses ?? configHarnessesForRoot(skill.packId);
     const folderName = skill.folderName ?? path.basename(skill.directory);
-    const quarantinedEntry = quarantine.find((entry) => entry.packId === skill.packId && entry.relativePath === rel);
+    const key = skillKey(skill.packId, rel);
+    const quarantinedEntry = quarantineByKey.get(key);
     const linkedBy = !skill.isSymlink ? linkTargets.get(normalizePath(skill.directory)) : undefined;
+    const hasNested = nestedParents.has(key);
 
     const states = harnesses.map((harness) =>
       evaluateHarnessState({
         harness,
-        rootId,
+        harnesses,
+        usesConfig: configHarnesses.includes(harness),
         skill,
         relativePath: rel,
         folderName,
         quarantinedEntry,
         linkedBy,
+        hasNested,
         claudeOverrides,
-        codexFile,
         codexText,
         geminiExcludes,
         grokDisabled,
         switches,
-        state,
       }),
     );
-    result.set(skillKey(skill.packId, rel), states);
-  }
-  return result;
-}
 
-export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[]): InstalledSkillView[] {
-  const stateMap = readHarnessSkillStates(homes, home, skills);
-  const quarantine = loadQuarantine(home);
-  const linkTargets = activeLinkTargets(skills);
-  return skills.map((skill) => {
-    const rel = skill.relativePath ?? path.basename(skill.directory);
-    const rootId = skill.rootId ?? (skill.packId.startsWith("installed:") ? skill.packId.slice("installed:".length) : "library");
-    const folderName = skill.folderName ?? path.basename(skill.directory);
-    const harnesses = skill.harnesses ?? harnessesForRoot(rootId);
-    const key = skillKey(skill.packId, rel);
-    const quarantined = quarantine.some((entry) => entry.packId === skill.packId && entry.relativePath === rel);
-    const linkedBy = !skill.isSymlink ? linkTargets.get(normalizePath(skill.directory)) : undefined;
     return {
       ...skill,
       key,
@@ -106,35 +120,40 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
       relativePath: rel,
       folderName,
       harnesses,
-      states: stateMap.get(key) ?? [],
-      quarantined,
+      states,
+      quarantined: Boolean(quarantinedEntry),
       ...(linkedBy?.length ? { linkedBy } : {}),
+      ...(hasNested ? { hasNested: true } : {}),
     };
   });
 }
 
+export function readHarnessSkillStates(homes: Homes, home: string, skills: SkillRecord[]): Map<string, HarnessSkillState[]> {
+  return new Map(buildInstalledInventory(homes, home, skills).map((item) => [item.key, item.states]));
+}
+
 function evaluateHarnessState(ctx: {
   harness: HarnessId;
-  rootId: string;
+  harnesses: HarnessId[];
+  usesConfig: boolean;
   skill: SkillRecord;
   relativePath: string;
   folderName: string;
   quarantinedEntry: QuarantineEntry | undefined;
   linkedBy: string[] | undefined;
+  hasNested: boolean;
   claudeOverrides: Record<string, unknown>;
-  codexFile: string;
   codexText: string;
   geminiExcludes: string[];
   grokDisabled: Set<string>;
   switches: SkillSwitch[];
-  state: StateFile;
 }): HarnessSkillState {
-  const { harness, rootId, skill, relativePath, folderName, quarantinedEntry, linkedBy } = ctx;
+  const { harness, harnesses, usesConfig, skill, relativePath, folderName, quarantinedEntry, linkedBy, hasNested } = ctx;
   if (quarantinedEntry) {
     return {
       harness,
       status: "quarantined",
-      detail: "Disabled via Packdeck quarantine",
+      detail: harnesses.length > 1 ? "Disabled via Packdeck quarantine (shared folder)" : "Disabled via Packdeck quarantine",
       canToggle: true,
       mode: "quarantine",
     };
@@ -150,7 +169,7 @@ function evaluateHarnessState(ctx: {
         (!item.harness || item.harness === targetHarness),
     );
 
-  if (harness === "claude") {
+  if (harness === "claude" && usesConfig) {
     const raw = ctx.claudeOverrides[skill.name];
     if (raw === "off") {
       return {
@@ -173,7 +192,7 @@ function evaluateHarnessState(ctx: {
     return { harness, status: "on", canToggle: true, mode: "config" };
   }
 
-  if (harness === "codex") {
+  if (harness === "codex" && usesConfig) {
     const skillMd = path.join(skill.directory, "SKILL.md");
     const candidates = [skillMd];
     try {
@@ -200,22 +219,27 @@ function evaluateHarnessState(ctx: {
     return { harness, status: "on", canToggle: true, mode: "config" };
   }
 
-  if (harness === "antigravity") {
-    if (rootId === "gemini") {
-      const matched = ctx.geminiExcludes.some((pattern) => matchesExcludePattern(pattern, folderName));
-      if (matched) {
-        return {
-          harness,
-          status: hasPackdeckSwitch("antigravity") ? "off-packdeck" : "off-external",
-          detail: hasPackdeckSwitch("antigravity") ? "Excluded in Antigravity skills.json" : "Excluded externally in Antigravity skills.json",
-          canToggle: true,
-          mode: "config",
-        };
-      }
-      return { harness, status: "on", canToggle: true, mode: "config" };
+  if (harness === "antigravity" && usesConfig) {
+    const exactMatch = ctx.geminiExcludes.find((pattern) => isExactExcludeMatch(pattern, folderName));
+    if (exactMatch) {
+      return {
+        harness,
+        status: hasPackdeckSwitch("antigravity") ? "off-packdeck" : "off-external",
+        detail: hasPackdeckSwitch("antigravity") ? "Excluded in Antigravity skills.json" : "Excluded externally in Antigravity skills.json",
+        canToggle: true,
+        mode: "config",
+      };
     }
-    // Antigravity skills.json top-level exclude does not filter ~/.agents/skills.
-    return quarantineState(harness, skill, linkedBy, "Antigravity skills.json does not filter ~/.agents/skills");
+    const regexMatch = ctx.geminiExcludes.find((pattern) => matchesRegexExcludePattern(pattern, folderName));
+    if (regexMatch) {
+      return {
+        harness,
+        status: "off-external",
+        detail: `Matched by external exclude pattern: ${regexMatch}`,
+        canToggle: false,
+      };
+    }
+    return { harness, status: "on", canToggle: true, mode: "config" };
   }
 
   if (harness === "grok") {
@@ -227,17 +251,17 @@ function evaluateHarnessState(ctx: {
         canToggle: false,
       };
     }
-    return quarantineState(harness, skill, linkedBy, "Grok config.toml is locked (PACK-23)");
   }
 
-  return quarantineState(harness, skill, linkedBy);
+  return quarantineState(harness, harnesses, skill, linkedBy, hasNested);
 }
 
 function quarantineState(
   harness: HarnessId,
+  harnesses: HarnessId[],
   skill: SkillRecord,
   linkedBy: string[] | undefined,
-  extraReason?: string,
+  hasNested: boolean,
 ): HarnessSkillState {
   if (skill.system) {
     return {
@@ -255,10 +279,22 @@ function quarantineState(
       canToggle: false,
     };
   }
+  if (hasNested) {
+    return {
+      harness,
+      status: "read-only",
+      detail: "Contains nested skills; cannot quarantine",
+      canToggle: false,
+    };
+  }
+  const others = harnesses.filter((h) => h !== harness).map((h) => HARNESS_DISPLAY[h] ?? h);
+  const detail = others.length > 0
+    ? `Moves shared folder; also turns off ${others.join(", ")}`
+    : "Uses safe quarantine";
   return {
     harness,
     status: "on",
-    ...(extraReason ? { detail: `${extraReason}; uses safe quarantine` } : {}),
+    detail,
     canToggle: true,
     mode: "quarantine",
   };
@@ -301,8 +337,16 @@ function readGrokDisabled(file: string): Set<string> {
   return out;
 }
 
-export function matchesExcludePattern(pattern: string, folderName: string): boolean {
-  if (pattern === folderName) return true;
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function isExactExcludeMatch(pattern: string, folderName: string): boolean {
+  return pattern === folderName || pattern === `^${escapeRegex(folderName)}$`;
+}
+
+function matchesRegexExcludePattern(pattern: string, folderName: string): boolean {
+  if (isExactExcludeMatch(pattern, folderName)) return false;
   try {
     return new RegExp(`^(?:${pattern})$`).test(folderName) || new RegExp(pattern).test(folderName);
   } catch {

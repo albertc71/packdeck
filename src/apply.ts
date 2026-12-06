@@ -3,12 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
-import { insideRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { insideRoot, configHarnessesForRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { listSkillFiles } from "./skills.ts";
 import { restoreAllQuarantined } from "./quarantine.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
 import { assignmentValue, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
-import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export const EFFECTS = [
   "Claude Code: run /reload-plugins",
@@ -110,7 +110,7 @@ export function apply(
   return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices], commands };
 }
 
-export function restore(home: string, options: ApplyOptions): void {
+export function restore(home: string, options: ApplyOptions): Array<{ entry: QuarantineEntry; error: string }> {
   assertCommandsStopped(home);
   const state = loadState(home);
   if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
@@ -141,7 +141,7 @@ export function restore(home: string, options: ApplyOptions): void {
     state.files = {};
     saveState(home, state);
   });
-  restoreAllQuarantined(home, options.allowRoots);
+  return restoreAllQuarantined(home, options.allowRoots).failed;
 }
 
 function assertGrokSettingsProtected(options: ApplyOptions, files: string[]): void {
@@ -423,7 +423,9 @@ function writeAgentSettings(
       next = rememberJsonArray(state, geminiSkills, next, [], "exclude", routed.antigravity.off, routed.antigravity.on);
       for (const folder of routed.antigravity.on) {
         const book = state.files[geminiSkills];
-        if (book) book.entries = book.entries.filter((entry) => entry.pointer !== `jarray:exclude/${folder}`);
+        if (book) {
+          book.entries = book.entries.filter((entry) => !(entry.pointer === `jarray:exclude/${folder}` && entry.before === "absent"));
+        }
       }
       if (routed.antigravity.off.length === 0 && jsonArray(next, [], "exclude").length === 0) {
         const book = state.files[geminiSkills];
@@ -922,8 +924,8 @@ function routeSwitches(switches: SkillSwitch[], packs: PackRecord[]): {
   const agyStates = new Map<string, boolean>();
 
   for (const sw of switches) {
-    const legacy = !sw.harness;
-    const targets: HarnessId[] = sw.harness ? [sw.harness] : ["claude", "codex", "antigravity"];
+    const allowed = configHarnessesForRoot(sw.packId);
+    const targets: HarnessId[] = sw.harness ? (allowed.includes(sw.harness) ? [sw.harness] : []) : allowed;
     const records: SkillRecord[] = packs
       .filter((pack) => pack.id === sw.packId)
       .flatMap((pack) => pack.skills)
@@ -934,7 +936,7 @@ function routeSwitches(switches: SkillSwitch[], packs: PackRecord[]): {
       claudeStates.set(sw.name, prev === undefined ? sw.enabled : prev && sw.enabled);
     }
 
-    if (targets.includes("codex") && (legacy || sw.packId === "installed:codex" || sw.packId === "installed:agents" || !sw.packId.startsWith("installed:"))) {
+    if (targets.includes("codex")) {
       for (const record of records) {
         const skillMd = path.join(record.directory, "SKILL.md");
         const prev = codexMap.get(skillMd);
@@ -942,14 +944,11 @@ function routeSwitches(switches: SkillSwitch[], packs: PackRecord[]): {
       }
     }
 
-    if (targets.includes("antigravity") && (legacy || sw.packId === "installed:gemini" || !sw.packId.startsWith("installed:"))) {
+    if (targets.includes("antigravity")) {
       for (const record of records) {
         const folder = record.folderName ?? path.basename(record.directory);
         const prev = agyStates.get(folder);
         agyStates.set(folder, prev === undefined ? sw.enabled : prev && sw.enabled);
-        if (sw.enabled && record.name !== folder) {
-          agyStates.set(record.name, true);
-        }
       }
     }
   }
@@ -987,7 +986,7 @@ function restoreClaudeOverride(state: StateFile, file: string, text: string, nam
     return next;
   }
   if (jsonValue(next, ["skillOverrides"], name) === "off") {
-    return setJsonKey(next, ["skillOverrides"], name, undefined);
+    return rememberJsonKey(state, file, next, ["skillOverrides"], name, undefined);
   }
   return next;
 }
@@ -996,13 +995,17 @@ function restoreCodexSkillConfig(state: StateFile, file: string, text: string, s
   const book = state.files[file];
   const pointer = `skill:${skillMd}`;
   const entry = book?.entries.find((item) => item.pointer === pointer);
-  let next = text;
   if (entry) {
-    next = entry.before === "absent" ? upsertSkillsConfig(next, skillMd, null) : upsertSkillsConfig(next, skillMd, entry.before === "true");
+    const next = entry.before === "absent" ? upsertSkillsConfig(text, skillMd, null) : upsertSkillsConfig(text, skillMd, entry.before === "true");
     book!.entries = book!.entries.filter((item) => item !== entry);
     return next;
   }
-  return upsertSkillsConfig(next, skillMd, null);
+  const current = skillsConfigValue(text, skillMd);
+  if (current !== "absent") {
+    remember(state, file, pointer, current);
+    return upsertSkillsConfig(text, skillMd, null);
+  }
+  return text;
 }
 
 function undoAbsentJson(text: string, keyPath: string[], key: string, wrote?: string): string {

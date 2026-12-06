@@ -571,14 +571,14 @@ export function profileSkills(profile: Profile, packs: PackRecord[], within?: (p
     if (!pack) throw new PackdeckError(`unknown pack ${member.packId}`);
     if (pack.libraryOnly) throw new PackdeckError(`${pack.id} is library-only and cannot be switched on`);
     // A named skill keeps one copy when the pack has two folders with that name.
-    const skills = member.skillName ? copiesOf(pack, member.skillName, within) : pack.skills;
+    const skills = member.skillName ? copiesOf(pack, member.skillName, within, member.relativePath) : pack.skills;
     chosen.push(...skills);
   }
   return chosen;
 }
 
-function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string) => string): SkillRecord[] {
-  const matches = pack.skills.filter((skill) => skill.name === skillName);
+function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string) => string, relativePath?: string): SkillRecord[] {
+  const matches = pack.skills.filter((skill) => skill.name === skillName && (!relativePath || skill.relativePath === relativePath));
   if (matches.length === 0) throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
   if (matches.length === 1 || sameSkillText(matches, within?.(pack.id))) return [matches[0]];
   const folders = matches.map((skill) => skill.directory.split(path.sep).slice(-3).join("/"));

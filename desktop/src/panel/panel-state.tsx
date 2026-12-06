@@ -30,7 +30,7 @@ export type State = {
   confirmPack: string
   confirmRestore: boolean
   fingerprints: unknown
-  reader: { pack: string; skill: string; from: View } | null
+  reader: { pack: string; skill: string; relativePath?: string; from: View } | null
   files: string[]
   file: string
   text: string | null
@@ -140,14 +140,22 @@ function usePanelState() {
   // The profile Library and the Reader add to: the chosen one, else the selected one, else the first.
   const target = profileFor(state.target) ?? profileFor(state.selected) ?? profiles[0]
   const memberSkills = (p: Profile) => p.members.flatMap((m) => (packFor(m.packId)?.skills ?? []).filter((s) => !m.skillName || m.skillName === s.name))
-  const enabled = (pack: string, name: string) => state.data?.switches.find((s) => s.packId === pack && s.name === name)?.enabled !== false
+  const enabled = (pack: string, name: string) => {
+    if (pack.startsWith("installed:")) {
+      const matches = installed.filter((item) => item.packId === pack && item.name === name)
+      if (matches.length > 0) {
+        return !matches.some((item) => item.states.some((s) => s.status === "off-packdeck" || s.status === "quarantined"))
+      }
+    }
+    return state.data?.switches.find((s) => s.packId === pack && s.name === name && !s.harness)?.enabled !== false
+  }
   const clashes = state.data?.clashes ?? []
 
   const actions = {
     go: (view: View) => set({ view, reader: null, confirmPack: "", confirmRestore: false }),
-    addMember: (pack: string, skill?: string) => {
+    addMember: (pack: string, skill?: string, relativePath?: string) => {
       if (!target) { set({ error: "Create a profile first to add skills." }); return }
-      void run(() => request("packdeck.profile.add", { name: target.name, pack, ...(skill ? { skill } : {}) }))
+      void run(() => request("packdeck.profile.add", { name: target.name, pack, ...(skill ? { skill } : {}), ...(relativePath ? { relativePath } : {}) }))
     },
     toggleSkill: (pack: string, name: string) => void run(() => request("packdeck.skill.switch", { name, pack, enabled: !enabled(pack, name) })),
     toggleInstalled: (pack: string, path: string, enabled: boolean, harness?: HarnessId | "all") =>
@@ -157,16 +165,16 @@ function usePanelState() {
     readFile: (file: string) => {
       const r = state.reader!
       set({ file, text: null })
-      void run(async () => { const result = await request("packdeck.read", { pack: r.pack, skill: r.skill, file }); set({ text: result.text ?? "" }) })
+      void run(async () => { const result = await request("packdeck.read", { pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file }); set({ text: result.text ?? "" }) })
     },
-    openReader: (pack: string, skill: string) => {
-      set((s) => ({ reader: { pack, skill, from: s.view }, files: [], file: "", text: null, mode: "rendered" }))
+    openReader: (pack: string, skill: string, relativePath?: string) => {
+      set((s) => ({ reader: { pack, skill, ...(relativePath ? { relativePath } : {}), from: s.view }, files: [], file: "", text: null, mode: "rendered" }))
       void run(async () => {
-        const result = await request("packdeck.read", { pack, skill })
+        const result = await request("packdeck.read", { pack, skill, ...(relativePath ? { relativePath } : {}) })
         const files: string[] = result.files
         const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
         set({ files, file })
-        if (file) { const content = await request("packdeck.read", { pack, skill, file }); set({ text: content.text ?? "" }) }
+        if (file) { const content = await request("packdeck.read", { pack, skill, ...(relativePath ? { relativePath } : {}), file }); set({ text: content.text ?? "" }) }
       })
     },
     // The new profile and Add pack fields take focus as they appear (autoFocus).
