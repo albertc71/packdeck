@@ -23,10 +23,11 @@ import { usePanel, type View } from "./panel-state"
 import { Cap, IconButton } from "./parts"
 
 export function PanelSidebar() {
-  const { state, profiles, packs, actions } = usePanel()
+  const { state, profiles, packs, installed, actions } = usePanel()
   const view = state.reader ? state.reader.from : state.view
   const sections: Array<[View, string, React.ComponentType, number | ""]> = [
     ["profiles", "Profiles", LayersIcon, profiles.length],
+    ["installed", "Installed", ScanLineIcon, installed.length],
     ["library", "Library", LibraryIcon, packs.length],
     ["settings", "Settings", SlidersHorizontalIcon, ""],
   ]
@@ -78,7 +79,7 @@ export function PanelSidebar() {
 }
 
 export function TopBar() {
-  const { state, set, packs, actions } = usePanel()
+  const { state, set, packs, installed, actions } = usePanel()
   const busy = state.busy
   const tools = (
     <>
@@ -95,7 +96,7 @@ export function TopBar() {
   const sub = (text: string) => <span className="sub min-w-0 truncate text-xs text-muted-foreground max-[900px]:hidden">{text}</span>
   let head: React.ReactNode
   if (state.reader) {
-    const back = state.reader.from === "profiles" ? "Profiles" : "Library"
+    const back = state.reader.from === "profiles" ? "Profiles" : state.reader.from === "installed" ? "Installed" : "Library"
     head = (
       <>
         <Button variant="ghost" size="sm" aria-label={`Back to ${back}`} disabled={busy} onClick={() => set({ reader: null })}>
@@ -107,6 +108,8 @@ export function TopBar() {
     )
   } else if (state.view === "profiles") {
     head = <>{title("Profiles")}{sub("Profiles that are on stack together")}</>
+  } else if (state.view === "installed") {
+    head = <>{title("Installed skills")}{sub(`${installed.length} ${installed.length === 1 ? "copy" : "copies"} · auto-scanned`)}</>
   } else if (state.view === "library") {
     head = <>{title("Library")}{sub(`${count(packs.length, "pack")} · ${count(packs.reduce((n, p) => n + p.skills.length, 0), "skill")}`)}</>
   } else head = title("Settings")

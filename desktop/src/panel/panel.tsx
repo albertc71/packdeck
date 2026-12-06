@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 
+import { Installed } from "./installed"
 import { Library } from "./library"
 import { Notices } from "./notices"
 import { PanelProvider, usePanel } from "./panel-state"
@@ -40,7 +41,7 @@ function Panel() {
         <AddForm />
         <Notices />
         <main id="content" className="flex min-h-0 flex-1 border-t">
-          {state.reader ? <Reader /> : state.view === "profiles" ? <Profiles /> : state.view === "library" ? <Library /> : <Settings />}
+          {state.reader ? <Reader /> : state.view === "profiles" ? <Profiles /> : state.view === "installed" ? <Installed /> : state.view === "library" ? <Library /> : <Settings />}
         </main>
       </div>
     </SidebarProvider>

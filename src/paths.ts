@@ -1,7 +1,29 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { Homes } from "./types.ts";
+import type { HarnessId, Homes, SkillRoot } from "./types.ts";
+
+export function harnessesForRoot(rootId: string): HarnessId[] {
+  switch (rootId) {
+    case "claude":
+      return ["claude"];
+    case "agents":
+      return ["codex", "antigravity", "grok"];
+    case "grok":
+      return ["grok"];
+    case "codex":
+      return ["codex"];
+    case "gemini":
+      return ["antigravity"];
+    case "cursor":
+    case "cursor-system":
+      return ["cursor"];
+    case "pi":
+      return ["pi"];
+    default:
+      return ["custom"];
+  }
+}
 
 export function defaultHomes(home = os.homedir()): Homes {
   return {
@@ -11,11 +33,14 @@ export function defaultHomes(home = os.homedir()): Homes {
     gemini: path.join(home, ".gemini", "config"),
     grok: path.join(home, ".grok"),
     skillRoots: [
-      { id: "claude", path: path.join(home, ".claude", "skills") },
-      { id: "agents", path: path.join(home, ".agents", "skills") },
-      { id: "grok", path: path.join(home, ".grok", "skills") },
-      { id: "codex", path: path.join(home, ".codex", "skills") },
-      { id: "gemini", path: path.join(home, ".gemini", "config", "skills") },
+      { id: "claude", path: path.join(home, ".claude", "skills"), harnesses: ["claude"] },
+      { id: "agents", path: path.join(home, ".agents", "skills"), harnesses: ["codex", "antigravity", "grok"] },
+      { id: "grok", path: path.join(home, ".grok", "skills"), harnesses: ["grok"] },
+      { id: "codex", path: path.join(home, ".codex", "skills"), harnesses: ["codex"] },
+      { id: "gemini", path: path.join(home, ".gemini", "config", "skills"), harnesses: ["antigravity"] },
+      { id: "cursor", path: path.join(home, ".cursor", "skills"), harnesses: ["cursor"] },
+      { id: "cursor-system", path: path.join(home, ".cursor", "skills-cursor"), harnesses: ["cursor"], system: true },
+      { id: "pi", path: path.join(home, ".pi", "agent", "skills"), harnesses: ["pi"] },
     ],
   };
 }
@@ -32,13 +57,26 @@ export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): H
     gemini: env.PACKDECK_GEMINI_HOME ?? base.gemini,
     grok,
     skillRoots: [
-      { id: "claude", path: env.PACKDECK_CLAUDE_SKILLS ?? path.join(claude, "skills") },
-      { id: "agents", path: env.PACKDECK_AGENTS_SKILLS ?? base.skillRoots[1].path },
-      { id: "grok", path: env.PACKDECK_GROK_SKILLS ?? path.join(grok, "skills") },
-      { id: "codex", path: env.PACKDECK_CODEX_SKILLS ?? path.join(codex, "skills") },
-      { id: "gemini", path: env.PACKDECK_GEMINI_SKILLS ?? base.skillRoots[4].path },
+      { id: "claude", path: env.PACKDECK_CLAUDE_SKILLS ?? path.join(claude, "skills"), harnesses: ["claude"] },
+      { id: "agents", path: env.PACKDECK_AGENTS_SKILLS ?? base.skillRoots[1].path, harnesses: ["codex", "antigravity", "grok"] },
+      { id: "grok", path: env.PACKDECK_GROK_SKILLS ?? path.join(grok, "skills"), harnesses: ["grok"] },
+      { id: "codex", path: env.PACKDECK_CODEX_SKILLS ?? path.join(codex, "skills"), harnesses: ["codex"] },
+      { id: "gemini", path: env.PACKDECK_GEMINI_SKILLS ?? base.skillRoots[4].path, harnesses: ["antigravity"] },
+      { id: "cursor", path: env.PACKDECK_CURSOR_SKILLS ?? base.skillRoots[5].path, harnesses: ["cursor"] },
+      { id: "cursor-system", path: env.PACKDECK_CURSOR_SYSTEM_SKILLS ?? base.skillRoots[6].path, harnesses: ["cursor"], system: true },
+      { id: "pi", path: env.PACKDECK_PI_SKILLS ?? base.skillRoots[7].path, harnesses: ["pi"] },
     ],
   };
+}
+
+export function withCustomSkillRoots(homes: Homes, customRoots: Array<{ id: string; path: string }>): Homes {
+  if (!customRoots.length) return homes;
+  const existing = new Set(homes.skillRoots.map((root) => root.id));
+  const extra: SkillRoot[] = customRoots
+    .filter((root) => root.id && root.path && !existing.has(root.id))
+    .map((root) => ({ id: root.id, path: path.resolve(root.path), harnesses: ["custom"], custom: true }));
+  if (!extra.length) return homes;
+  return { ...homes, skillRoots: [...homes.skillRoots, ...extra] };
 }
 
 export function packDir(home: string, packId: string): string {

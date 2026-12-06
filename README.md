@@ -8,7 +8,7 @@ Packdeck keeps a library under `~/.packdeck`. It packages each profile with loca
 
 ## Desktop app
 
-The desktop app in `desktop` runs on Windows, macOS and Linux. Its window has a sidebar with Profiles, Library and Settings, a list and a detail pane for profiles and packs, and a reader for skill files. It follows the system light or dark theme. It can add and remove packs, scan existing skills, build and switch profiles, read skill files, and restore Packdeck's settings changes. Remove a pack's members from profiles before removing the pack. If Packdeck manages an individual skill switch from that pack, restore settings before removing it. See [desktop/README.md](desktop/README.md) to run it and build its installers.
+The desktop app in `desktop` runs on Windows, macOS and Linux. Its window has a sidebar with Profiles, Installed, Library and Settings, a list and a detail pane for profiles and packs, and a reader for skill files. It follows the system light or dark theme. It can add and remove packs, scan existing skills, toggle installed skills per harness, build and switch profiles, read skill files, and restore Packdeck's settings changes. Remove a pack's members from profiles before removing the pack. If Packdeck manages an individual skill switch from that pack, restore settings before removing it. See [desktop/README.md](desktop/README.md) to run it and build its installers.
 
 The repository's `npm test` includes tests of the desktop panel that build it, so run `npm install` in `desktop` as well as in this folder before running it.
 
@@ -34,13 +34,14 @@ packdeck cancel <draft-id>
 packdeck remove <pack>
 packdeck list
 packdeck scan
+packdeck installed [--harness <id>] [--status on|off|external-off]
 packdeck profile create <name>
 packdeck profile add <name> --pack <pack> [--skill <skill>]
 packdeck profile remove <name> --pack <pack> [--skill <skill>]
 packdeck on <name>
 packdeck off <name>
-packdeck skill on <skill> [--pack <pack>]
-packdeck skill off <skill> [--pack <pack>]
+packdeck skill on <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath>]
+packdeck skill off <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath>]
 packdeck read --pack <pack> --skill <skill> [--file <path>]
 packdeck status
 packdeck setting single-skill-switch on

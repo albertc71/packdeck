@@ -64,7 +64,7 @@ function scratch(root: string): NodeJS.ProcessEnv {
     fs.copyFileSync(path.join(fixtures, "settings", fixture), path.join(home, file));
     env[`PACKDECK_${name}_HOME`] = home;
   }
-  for (const name of ["CLAUDE", "AGENTS", "GROK", "CODEX", "GEMINI"]) {
+  for (const name of ["CLAUDE", "AGENTS", "GROK", "CODEX", "GEMINI", "CURSOR", "CURSOR_SYSTEM", "PI"]) {
     env[`PACKDECK_${name}_SKILLS`] = path.join(root, "skills", name.toLowerCase());
     fs.mkdirSync(env[`PACKDECK_${name}_SKILLS`]!, { recursive: true });
   }
@@ -240,6 +240,15 @@ test("desktop window drives every panel action through the shared engine", { tim
   const library = await rows(page);
   for (const pack of ["matt", "example/ponytail", "installed:claude"]) assert.ok(library.includes(pack), `${pack} is in the library: ${library}`);
   assert.equal(await page.locator('#nav [data-focus-key="nav:library"] .count').innerText(), "3");
+  await tab(page, "Installed");
+  assert.match(await page.locator("#content").innerText(), /ub-mode/);
+  await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude on" }).click();
+  await page.waitForFunction(() => !document.getElementById("app")?.getAttribute("aria-busy") || document.getElementById("app")?.getAttribute("aria-busy") === "false");
+  assert.match(await page.locator("#content").innerText(), /Claude off/);
+  await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude off" }).click();
+  await page.waitForFunction(() => !document.getElementById("app")?.getAttribute("aria-busy") || document.getElementById("app")?.getAttribute("aria-busy") === "false");
+  assert.match(await page.locator("#content").innerText(), /Claude on/);
+  await tab(page, "Library");
   if (!windows) assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/, "the engine found git on the login shell's PATH");
 
   // Profiles: a single skill in one, a whole pack in another, each with its own switch.

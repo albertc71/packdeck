@@ -2,12 +2,25 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { frontMatterText, SKILL_MD_BYTES } from "./front-matter.ts";
-import type { SkillRecord } from "./types.ts";
+import type { HarnessId, SkillRecord } from "./types.ts";
 
-const SKIP = new Set([".git", "node_modules"]);
+const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
+
+export interface DiscoverOptions {
+  rootId?: string;
+  systemRoot?: boolean;
+  harnesses?: HarnessId[];
+}
 
 // check runs before each folder entry and each file is looked at; staging passes its time limit.
-export function discoverSkills(root: string, packId: string, author: string, followLinks = false, check?: () => void): SkillRecord[] {
+export function discoverSkills(
+  root: string,
+  packId: string,
+  author: string,
+  followLinks = false,
+  check?: () => void,
+  options?: DiscoverOptions,
+): SkillRecord[] {
   const skills: SkillRecord[] = [];
   if (!fs.existsSync(root)) return skills;
   for (const file of walk(root, followLinks, check)) {
@@ -15,12 +28,54 @@ export function discoverSkills(root: string, packId: string, author: string, fol
     if (path.basename(file) !== "SKILL.md") continue;
     const directory = path.dirname(file);
     const text = readHead(file, SKILL_MD_BYTES);
-    const name = frontmatter(text, "name") ?? path.basename(directory);
+    const folderName = path.basename(directory);
+    const name = frontmatter(text, "name") ?? folderName;
     const skillAuthor = frontmatter(text, "author") ?? author;
-    skills.push({ packId, name, author: skillAuthor, directory });
+    const relativePath = path.relative(root, directory).replaceAll("\\", "/") || ".";
+    const link = linkInfo(root, directory);
+    const system = Boolean(options?.systemRoot) || relativePath === ".system" || relativePath.startsWith(".system/");
+    skills.push({
+      packId,
+      name,
+      author: skillAuthor,
+      directory,
+      ...(options?.rootId ? { rootId: options.rootId } : {}),
+      relativePath,
+      folderName,
+      isSymlink: link.isSymlink,
+      ...(link.symlinkTarget ? { symlinkTarget: link.symlinkTarget } : {}),
+      ...(system ? { system: true } : {}),
+      ...(options?.harnesses ? { harnesses: options.harnesses } : {}),
+    });
   }
-  skills.sort((left, right) => left.name.localeCompare(right.name) || left.directory.localeCompare(right.directory));
+  skills.sort((left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory));
   return skills;
+}
+
+function linkInfo(root: string, directory: string): { isSymlink: boolean; symlinkTarget?: string } {
+  const base = path.resolve(root);
+  const full = path.resolve(directory);
+  const rel = path.relative(base, full);
+  const steps = rel ? rel.split(path.sep).filter(Boolean) : [];
+  let current = base;
+  let linked = false;
+  for (const step of steps) {
+    current = path.join(current, step);
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) {
+        linked = true;
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+  if (!linked) return { isSymlink: false };
+  try {
+    return { isSymlink: true, symlinkTarget: fs.realpathSync(full) };
+  } catch {
+    return { isSymlink: true };
+  }
 }
 
 export function packAuthor(root: string, fallback: string): { author: string; pluginNames: string[] } {

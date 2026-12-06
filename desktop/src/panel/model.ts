@@ -1,18 +1,58 @@
 // What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
 
-export type Skill = { name: string; packId: string }
+export type HarnessId = "claude" | "codex" | "antigravity" | "grok" | "cursor" | "pi" | "custom"
+export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "read-only"
+export type HarnessSkillState = {
+  harness: HarnessId
+  status: HarnessSkillStateKind
+  detail?: string
+  canToggle: boolean
+  mode?: "config" | "quarantine"
+}
+export type InstalledSkill = {
+  key: string
+  packId: string
+  rootId: string
+  relativePath: string
+  folderName: string
+  name: string
+  author: string
+  directory: string
+  isSymlink?: boolean
+  symlinkTarget?: string
+  system?: boolean
+  harnesses: HarnessId[]
+  states: HarnessSkillState[]
+  quarantined: boolean
+  linkedBy?: string[]
+}
+export type CustomSkillRoot = { id: string; path: string }
+
+export type Skill = { name: string; packId: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
 export type Pack = { id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; skills: Skill[] }
 export type Member = { packId: string; skillName?: string }
 export type Profile = { name: string; on: boolean; members: Member[] }
 export type Clash = { name: string; profiles: string[] }
 export type Snapshot = {
   packs: Pack[]
+  installed?: InstalledSkill[]
   profiles: Profile[]
-  switches: Array<{ packId: string; name: string; enabled: boolean }>
+  switches: Array<{ packId: string; name: string; enabled: boolean; harness?: HarnessId; relativePath?: string }>
   clashes: Clash[]
   singleSkillSwitch?: "on" | "off"
+  customSkillRoots?: CustomSkillRoot[]
 }
 export type Reload = { agent: string; step: string }
+
+export const HARNESS_LABELS: Record<HarnessId, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  grok: "Grok",
+  cursor: "Cursor",
+  pi: "Pi",
+  custom: "Custom",
+}
 
 declare global {
   interface Window { packdeckRequest: (name: string, input?: unknown) => Promise<any> }

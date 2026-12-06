@@ -1,10 +1,11 @@
 import * as React from "react"
 import { flushSync } from "react-dom"
 
-import { frontMatter, report, request, type Profile, type Reload, type Snapshot } from "./model"
+import { frontMatter, report, request, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 
-export type View = "profiles" | "library" | "settings"
+export type View = "profiles" | "installed" | "library" | "settings"
 export type Filter = "all" | "github" | "installed" | "overrides"
+export type InstalledStatusFilter = "all" | "on" | "off" | "external-off"
 export type State = {
   data: Snapshot | null
   view: View
@@ -13,6 +14,10 @@ export type State = {
   target: string
   search: string
   filter: Filter
+  installedSearch: string
+  installedHarness: string
+  installedStatus: InstalledStatusFilter
+  customRootInput: string
   add: boolean
   create: boolean
   source: string
@@ -34,7 +39,9 @@ export type State = {
 
 // The panel counts as busy until its first snapshot arrives.
 const initial: State = {
-  data: null, view: "profiles", selected: "", pack: "", target: "", search: "", filter: "all", add: false, create: false,
+  data: null, view: "profiles", selected: "", pack: "", target: "", search: "", filter: "all",
+  installedSearch: "", installedHarness: "all", installedStatus: "all", customRootInput: "",
+  add: false, create: false,
   source: "", folders: "", name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmRestore: false,
   fingerprints: null, reader: null, files: [], file: "", text: null, mode: "rendered",
 }
@@ -127,6 +134,7 @@ function usePanelState() {
 
   const profiles = state.data?.profiles ?? []
   const packs = state.data?.packs ?? []
+  const installed = state.data?.installed ?? []
   const packFor = (id: string) => packs.find((p) => p.id === id)
   const profileFor = (name: string) => profiles.find((p) => p.name === name)
   // The profile Library and the Reader add to: the chosen one, else the selected one, else the first.
@@ -142,6 +150,10 @@ function usePanelState() {
       void run(() => request("packdeck.profile.add", { name: target.name, pack, ...(skill ? { skill } : {}) }))
     },
     toggleSkill: (pack: string, name: string) => void run(() => request("packdeck.skill.switch", { name, pack, enabled: !enabled(pack, name) })),
+    toggleInstalled: (pack: string, path: string, enabled: boolean, harness?: HarnessId | "all") =>
+      void run(() => request("packdeck.installed.toggle", { pack, path, enabled, ...(harness ? { harness } : {}) })),
+    toggleInstalledMany: (items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>, enabled: boolean) =>
+      void run(() => request("packdeck.installed.toggleMany", { items, enabled })),
     readFile: (file: string) => {
       const r = state.reader!
       set({ file, text: null })
@@ -160,13 +172,13 @@ function usePanelState() {
     // The new profile and Add pack fields take focus as they appear (autoFocus).
     startCreate: () => set({ view: "profiles", reader: null, create: true }),
     startAdd: () => set({ add: true }),
-    scan: () => void run(async () => { const result = await request("packdeck.scan"); forgetDescriptions(); set({ view: "library", reader: null }); return result }),
+    scan: () => void run(async () => { const result = await request("packdeck.scan"); forgetDescriptions(); set((s) => ({ view: s.view === "installed" ? "installed" : "library", reader: null })); return result }),
     refresh: () => void run(async () => { forgetDescriptions() }),
   }
 
   return {
     state, set, keep, run, actions, want, forgetDescriptions, generation, descriptions: descriptions.current, descriptionKey: key, subscribeDescriptions,
-    profiles, packs, packFor, profileFor, target, memberSkills, enabled, clashes,
+    profiles, packs, installed, packFor, profileFor, target, memberSkills, enabled, clashes,
   }
 }
 
