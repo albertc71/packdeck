@@ -66,9 +66,10 @@ const CREDENTIAL_TEXT = [
 
 // A credential field written with its value, in any common notation: password = hunter-secret, DB_PASSWORD=...,
 // "Authorization": "Bearer ...", apiKey: '...'. A name may carry a prefix such as db_ or client-. The field may
-// also sit inside JSON text, where its quotes are written \" and a line break \n ends an unquoted value.
+// also sit inside JSON text, where its quotes are written \" and a line break \n ends an unquoted value. Prose names a
+// value with a verb instead, as in the passphrase is correct horse battery staple, which is read the same way.
 const FIELD_NAMES = "password|passwd|passphrase|pwd|secret|token|authorization|api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token";
-const CREDENTIAL_FIELD = new RegExp(String.raw`(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*(?:${FIELD_NAMES})\\?["']?[ \t]*[:=][ \t]*(?:\\"([^"\\\r\n]*)\\"|"([^"\r\n]*)"|'([^'\r\n]*)'|((?:(?:Bearer|Basic|Token)[ \t]+)?(?:<[^<>\r\n]*>|\$?\{\{[^{}\r\n]*\}\}|\$\{[^{}\r\n]*\})|(?:Bearer|Basic|Token)[ \t]+[^\s,;}\])\\"]+|[^\s,;}\])\\"]+))`, "gi");
+const CREDENTIAL_FIELD = new RegExp(String.raw`(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*(?:${FIELD_NAMES})\\?["']?(?:[ \t]*[:=][ \t]*|[ \t]+(?:is|was|are)[ \t]+)(?:\\"([^"\\\r\n]*)\\"|"([^"\r\n]*)"|'([^'\r\n]*)'|((?:(?:Bearer|Basic|Token)[ \t]+)?(?:<[^<>\r\n]*>|\$?\{\{[^{}\r\n]*\}\}|\$\{[^{}\r\n]*\})|(?:Bearer|Basic|Token)[ \t]+[^\s,;}\])\\"]+|[^\s,;}\])\\"]+))`, "gi");
 
 // A field's value is a credential unless the whole value is one of these forms; a value that only contains one,
 // such as p@ss<word>, is still a credential, and so is a short one. Placeholders: <your key>, ${KEY}, ${{ secrets.KEY }},
