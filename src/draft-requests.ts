@@ -803,22 +803,24 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
     }
     return pieces[low];
   };
-  // A start tag at at that ends before limit, read as its owner reads it: inside pre it is read on the owner's content,
-  // so a continuation line's quote marker is never taken for the tag's own bracket and the tag may run to the owner's end.
+  // A start tag at at that ends before limit, read as its owner reads it: where the owner strips quote markers, a tag over
+  // several lines is read on the owner's content, so a continuation line's marker is never taken for the tag's own
+  // bracket and a tag inside pre may run to the owner's end.
   const tagAt = (at: number, limit: number, owned: number): { length: number; name: string } | null => {
-    if (owned > 0) {
-      const { content, pieces } = ownerView(at, limit, owned);
-      const first = pieceAt(pieces, at, 1);
-      START_TAG.lastIndex = first[0] + (at - first[1]);
-      const found = START_TAG.exec(content);
-      if (!found) return null;
-      const last = pieceAt(pieces, START_TAG.lastIndex - 1, 0);
-      const end = last[1] + (START_TAG.lastIndex - last[0]);
-      return { length: end - at, name: found.groups!.name };
-    }
     START_TAG.lastIndex = at;
     const found = START_TAG.exec(text);
-    return found && at + found[0].length <= limit ? { length: found[0].length, name: found.groups!.name } : null;
+    if (owned <= 0 && (!found || !found[0].includes("\n"))) {
+      return found && at + found[0].length <= limit ? { length: found[0].length, name: found.groups!.name } : null;
+    }
+    const quotes = owned > 0 ? owned : quotesFor(at, owned);
+    if (quotes <= 0) return found && at + found[0].length <= limit ? { length: found[0].length, name: found.groups!.name } : null;
+    const { content, pieces } = ownerView(at, limit, quotes);
+    const first = pieceAt(pieces, at, 1);
+    START_TAG.lastIndex = first[0] + (at - first[1]);
+    const read = START_TAG.exec(content);
+    if (!read) return null;
+    const last = pieceAt(pieces, START_TAG.lastIndex - 1, 0);
+    return { length: last[1] + (START_TAG.lastIndex - last[0]) - at, name: read.groups!.name };
   };
   let commentEnd = text.indexOf("-->");
   for (let at = 0; at < text.length;) {
