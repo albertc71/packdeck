@@ -3168,12 +3168,12 @@ for (const above of [[], ["plugins"]]) test(`restore sends Antigravity no instal
   const before = treeOf(`${marketplace}-real`);
   const copyBefore = treeOf(path.join(homes.gemini, "plugins", "pd-work"));
   const lines = engine.restore();
+  // Outcomes first: nothing is written through the link, the copy Antigravity holds is as it was and no install is sent.
+  assert.deepEqual(treeOf(`${marketplace}-real`), before);
+  assert.deepEqual(treeOf(path.join(homes.gemini, "plugins", "pd-work")), copyBefore);
   assert.deepEqual(installs, []);
   assert.ok(lines.some((line) => line.includes("reached through a link, or Packdeck's home has moved, so Packdeck did not rewrite them")), lines.join("\n"));
   assert.ok(!lines.some((line) => line.includes("reinstall the plugin there")), lines.join("\n"));
-  // Nothing is written through the link, and the copy Antigravity holds is as it was.
-  assert.deepEqual(treeOf(`${marketplace}-real`), before);
-  assert.deepEqual(treeOf(path.join(homes.gemini, "plugins", "pd-work")), copyBefore);
 });
 
 // A copy whose install failed is not one Packdeck has recorded as replaced, so restore names it without telling anyone
@@ -3332,11 +3332,32 @@ test("a companion file is copied whole with the digest of what was written, and 
       return answer;
     }) as typeof fs.lstatSync;
     try {
-      assert.throws(() => copyDigest(from, path.join(root, "swapped.md"), { bytes: 0 }));
+      // ELOOP comes from the open itself, not from the identity check after it.
+      assert.throws(() => copyDigest(from, path.join(root, "swapped.md"), { bytes: 0 }), (error: NodeJS.ErrnoException) => error.code === "ELOOP");
     } finally {
       fs.lstatSync = lstat;
     }
     assert.ok(swapped && !fs.existsSync(path.join(root, "swapped.md")));
+    fs.rmSync(from);
+    fs.writeFileSync(from, bytes);
+    // A different plain file under the name by the time it is opened passes the open and is refused by the identity check.
+    let replaced = false;
+    fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+      const answer = (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+      if (!replaced && String(file) === from) {
+        replaced = true;
+        // Made before the old file goes, so the two cannot share an inode number.
+        fs.writeFileSync(`${from}.new`, "replacement\n");
+        fs.renameSync(`${from}.new`, from);
+      }
+      return answer;
+    }) as typeof fs.lstatSync;
+    try {
+      assert.throws(() => copyDigest(from, path.join(root, "replaced.md"), { bytes: 0 }), /changed while it was opened/);
+    } finally {
+      fs.lstatSync = lstat;
+    }
+    assert.ok(replaced && !fs.existsSync(path.join(root, "replaced.md")));
     fs.rmSync(from);
     fs.writeFileSync(from, bytes);
   }
@@ -3981,6 +4002,51 @@ test("restore takes every yes back and empties the generated plugins when Grok's
   assert.deepEqual(loadApprovals(homes.packdeck), []);
   assert.deepEqual(readPayload(folderSource(plugin)).declarations, []);
   assert.equal(fs.readFileSync(grok, "utf8"), "[plugins]\npaths = []\n");
+});
+
+// When the generated plugins sit behind a link, restore rewrites none of them, and Grok's refusal says so instead of
+// claiming they hold nothing; the folder behind the link is left as it was.
+test("restore under Grok's protection reports a generated rewrite it skipped behind a link", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const marketplace = path.join(homes.packdeck, "generated", "marketplace");
+  fs.renameSync(marketplace, `${marketplace}-real`);
+  fs.symlinkSync(`${marketplace}-real`, marketplace, "junction");
+  const behind = path.join(`${marketplace}-real`, "plugins", "pd-work");
+  const before = readPayload(folderSource(behind)).declarations.length;
+  assert.ok(before > 0);
+  const statePath = path.join(homes.packdeck, "state.json");
+  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const grok = path.join(homes.grok, "config.toml");
+  fs.mkdirSync(homes.grok, { recursive: true });
+  fs.writeFileSync(grok, "[plugins]\npaths = []\n");
+  state.files[grok] = { path: grok, backup: null, created: false, entries: [{ pointer: "tarray:plugins.paths/x", before: "absent" }] };
+  fs.writeFileSync(statePath, JSON.stringify(state));
+  assert.throws(() => engine.restore(), (error: Error) => /did not rewrite them/.test(error.message) && !/hold no hooks or tool servers/.test(error.message), "the skipped rewrite is reported");
+  assert.equal(readPayload(folderSource(behind)).declarations.length, before, "nothing was written behind the link");
+});
+
+// One plugin whose staging folder is a link does not stop the others from being cleaned.
+test("restore still cleans the generated plugins of other profiles when one profile's staging folder is a link", (t) => {
+  const { homes, engine, pack } = withRunner(t, () => {});
+  engine.createProfile("Play");
+  engine.addToProfile("Play", pack.id);
+  engine.on("Play");
+  const part = (engine.parts() as Array<{ id: string; hash: string; label: string }>).find((item) => item.label === "tool server notes")!;
+  engine.allowPart(part.id, part.hash);
+  const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
+  assert.ok(readPayload(folderSource(path.join(plugins, "pd-work"))).declarations.length > 0);
+  assert.ok(readPayload(folderSource(path.join(plugins, "pd-play"))).declarations.length > 0);
+  const behind = path.join(path.dirname(homes.packdeck), "behind-staging");
+  fs.mkdirSync(behind, { recursive: true });
+  fs.writeFileSync(path.join(behind, "keep.txt"), "kept\n");
+  fs.symlinkSync(behind, path.join(plugins, "pd-play.next"), "junction");
+  const lines = engine.restore();
+  assert.deepEqual(readPayload(folderSource(path.join(plugins, "pd-work"))).declarations, [], "the plugin with a plain route is cleaned");
+  assert.ok(readPayload(folderSource(path.join(plugins, "pd-play"))).declarations.length > 0, "the plugin whose route is a link is left");
+  assert.deepEqual(fs.readdirSync(behind), ["keep.txt"], "nothing was written or removed behind the link");
+  assert.ok(lines.some((line) => line.includes("pd-play") && line.includes("did not rewrite them")) && !lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite")), lines.join(String.fromCharCode(10)));
 });
 
 // Codex's own install runs, as a real process, with CODEX_HOME set to the place Packdeck wrote Codex's settings, even
