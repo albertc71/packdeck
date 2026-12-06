@@ -2970,7 +2970,8 @@ test("restore sends Antigravity no install when either side changes at any look 
   prepare();
   fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
     const where = path.resolve(String(file));
-    if (installs.length === 0) {
+    // The writer's own route check comes before it rewrites the plugin, so a change made there is overwritten and is no look.
+    if (installs.length === 0 && !new Error().stack?.includes("plainPlace")) {
       if (inside(where, published)) looks.push(`source:${kindOf()}`);
       else if (inside(where, copy)) looks.push(`copy:${kindOf()}`);
     }
@@ -3049,7 +3050,7 @@ test("restore sends Antigravity no install when either side changes at any look 
     let fired = false;
     fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
       const where = path.resolve(String(file));
-      if (!fired && installs.length === 0 && (inside(where, published) || inside(where, copy))) {
+      if (!fired && installs.length === 0 && !new Error().stack?.includes("plainPlace") && (inside(where, published) || inside(where, copy))) {
         count += 1;
         if (count === point) {
           fired = true;
@@ -3117,6 +3118,7 @@ test("restore sends Antigravity no install when either side changes at any look 
       },
     },
     "the copy is gone": { point: afterCopyStamp, change: () => fs.rmSync(copy, { recursive: true, force: true }), cleaned: true },
+    "the copy is gone at its last look": { point: looks.reduce((last, label, index) => (label.startsWith("copy:") ? index : last), -1), change: () => fs.rmSync(copy, { recursive: true, force: true }), cleaned: true },
   };
   for (const [name, { point, change, cleaned }] of Object.entries(late)) {
     const { fired, notices } = run(point, change);
@@ -3128,7 +3130,7 @@ test("restore sends Antigravity no install when either side changes at any look 
 
 // The plugin agy would install from is read only on the route the writer wrote it by: with a folder above it made a
 // link to another place, restore reads nothing through it and sends agy no install.
-test("restore sends Antigravity no install from a plugin reached through a link", (t) => {
+for (const above of [[], ["plugins"]]) test(`restore sends Antigravity no install from a plugin reached through a link${above.length ? " at the plugins folder" : ""}`, (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
@@ -3158,7 +3160,7 @@ test("restore sends Antigravity no install from a plugin reached through a link"
   engine.on("Work");
   tamper = false;
   installs.length = 0;
-  const marketplace = path.join(homes.packdeck, "generated", "marketplace");
+  const marketplace = path.join(homes.packdeck, "generated", "marketplace", ...above);
   fs.renameSync(marketplace, `${marketplace}-real`);
   fs.symlinkSync(`${marketplace}-real`, marketplace, "junction");
   const treeOf = (folder: string): string[] =>
@@ -3315,6 +3317,28 @@ test("a companion file is copied whole with the digest of what was written, and 
     fs.chmodSync(from, 0o750);
     copyDigest(from, path.join(root, "mode.md"), { bytes: 0 });
     assert.equal(fs.statSync(path.join(root, "mode.md")).mode & 0o7777, 0o750);
+    // A name that becomes a link between the look and the open is refused at the open, and nothing is written.
+    const other = path.join(root, "other.md");
+    fs.writeFileSync(other, "other\n");
+    const lstat = fs.lstatSync;
+    let swapped = false;
+    fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+      const answer = (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+      if (!swapped && String(file) === from) {
+        swapped = true;
+        fs.rmSync(from);
+        fs.symlinkSync(other, from);
+      }
+      return answer;
+    }) as typeof fs.lstatSync;
+    try {
+      assert.throws(() => copyDigest(from, path.join(root, "swapped.md"), { bytes: 0 }));
+    } finally {
+      fs.lstatSync = lstat;
+    }
+    assert.ok(swapped && !fs.existsSync(path.join(root, "swapped.md")));
+    fs.rmSync(from);
+    fs.writeFileSync(from, bytes);
   }
   const full = { bytes: SOURCE_LIMITS.bytes - 3 };
   assert.equal(copyDigest(from, path.join(root, "two.md"), full), "over the verification limit");
@@ -3348,9 +3372,11 @@ test("restore does not tell anyone to remove a copy that has a row it could not 
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
   // Edited after the install, so it is no longer the copy Packdeck installed and restore verifies no replacement for it.
-  const edited = path.join(homes.gemini, "plugins", "pd-work", "hooks");
-  fs.mkdirSync(edited, { recursive: true });
-  fs.writeFileSync(path.join(edited, "hooks.json"), "{");
+  // The only row that cannot be read is below a second folder called plugins, a skill's own name, so it belongs to the copy
+  // and not to the nearest plugins folder on its path.
+  const nested = path.join(homes.gemini, "plugins", "pd-work", "skills", "plugins");
+  fs.mkdirSync(nested, { recursive: true });
+  fs.writeFileSync(path.join(nested, "SKILL.md"), "---\nname: plugins\ndescription: x\nhooks:\n  Stop: [{ hooks: [{ type: command, command: \"node ok.js\" }] }]\n---\n");
   const lines = engine.restore();
   const all = lines.join("\n");
   assert.ok(lines.some((line) => line.includes("could not be checked, so Packdeck does not know what it holds")), all);
@@ -3430,6 +3456,12 @@ test("restore advises installing the plugin only while the plugin is still the c
       fs.symlinkSync(`${homes.gemini}-moved`, homes.gemini, "junction");
     },
     () => fs.rmSync(copy, { recursive: true, force: true }),
+    // The plugin replaced by a folder with the very same files is still a different folder than the one that was read.
+    () => {
+      fs.renameSync(published, `${published}-old`);
+      fs.cpSync(`${published}-old`, published, { recursive: true });
+      fs.rmSync(`${published}-old`, { recursive: true, force: true });
+    },
     () => {
       const file = path.join(copy, "agents", "release-manager.md");
       fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace('"other"', '"after"'));
@@ -3460,7 +3492,7 @@ test("restore advises installing the plugin only while the plugin is still the c
         fs.renameSync(`${homes.gemini}-moved`, homes.gemini);
       }
     }
-    assert.ok(fired, "the change came at the audit's last listing");
+    assert.ok(fired, `the change came at the audit's last listing: ${listings} of ${swapAt + 1}`);
     assert.ok(!advised(lines), lines.join("\n"));
     assert.ok(!lines.some((line) => line.includes("reinstall the plugin there")), lines.join("\n"));
   }
