@@ -4057,7 +4057,7 @@ test("restore still cleans the generated plugins of other profiles when one prof
 // or publication under the plugin folder or its staging folder follows an accepted route check of that very place, made
 // after the effect before it, and a refused check lets nothing follow until another check is accepted. A trace is the
 // route checks and effects, in order, each naming its places.
-type RouteEvent = { op: "look"; places: string[]; plain: boolean } | { op: "read" | "change" | "cleanup" | "publish"; places: string[] };
+type RouteEvent = { op: "look"; places: string[]; plain: boolean } | { op: "read" | "change" | "cleanup" | "publish"; places: string[]; handle?: true };
 function everyEffectIsLookedAt(trace: RouteEvent[], within: string[]): boolean {
   const inside = (place: string) => within.some((root) => place === root || place.startsWith(root + path.sep));
   let accepted = new Set<string>();
@@ -4101,9 +4101,15 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
   const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
   const plugin = path.join(plugins, "pd-work");
   const staging = `${plugin}.next`;
-  const within = [plugin, staging];
+  const previous = `${plugin}.previous`;
+  const within = [plugin, staging, previous];
   const inside = (place: string) => within.some((root) => place === root || place.startsWith(root + path.sep));
   const snapshot = path.join(path.dirname(homes.packdeck), "plugin-before");
+  // Every file under a folder with its bytes, to tell a plugin left whole from one changed.
+  const tree = (root: string): string[] => fs.existsSync(root) ? (fs.readdirSync(root, { recursive: true }) as string[]).sort().map((name) => {
+    const place = path.join(root, name);
+    return fs.statSync(place).isDirectory() ? `${name}/` : `${name}=${fs.readFileSync(place).toString("base64")}`;
+  }) : [];
   fs.cpSync(plugin, snapshot, { recursive: true });
   assert.ok(fs.existsSync(path.join(snapshot, "codex-mcp.json")), "the plugin starts with its tool server written");
   let trace: RouteEvent[] | null = null;
@@ -4129,9 +4135,26 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
   const rename = fs.renameSync;
   t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => recorded("publish", [from, to], () => rename(from, to)));
   const open = fs.openSync;
+  // Each handle the writer opened itself for reading under the plugin's folders, until its first read is recorded.
+  const handles = new Map<number, string>();
   t.mock.method(fs, "openSync", (file: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
     const writes = typeof flags === "number" ? (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT)) !== 0 : flags !== undefined && flags !== "r";
-    return recorded(writes ? "change" : "read", [file], () => (open as (...args: unknown[]) => number)(file, flags, ...rest));
+    const own = trace !== null && depth === 0;
+    const fd = recorded(writes ? "change" : "read", [file], () => (open as (...args: unknown[]) => number)(file, flags, ...rest));
+    const place = path.resolve(String(file));
+    if (own && !writes && inside(place)) handles.set(fd, place);
+    else handles.delete(fd);
+    return fd;
+  });
+  // The first bytes read from such a handle are their own read, after the check that follows the open.
+  const readSync = fs.readSync;
+  t.mock.method(fs, "readSync", (fd: number, ...rest: unknown[]) => {
+    const place = handles.get(fd);
+    if (place !== undefined && trace && depth === 0) {
+      handles.delete(fd);
+      trace.push({ op: "read", places: [place], handle: true });
+    }
+    return (readSync as (...args: unknown[]) => number)(fd, ...rest);
   });
   const lstat = fs.lstatSync;
   // refused(index) says whether the index-th route check of the run is refused.
@@ -4139,6 +4162,7 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
   let touched = false;
   const runWith = (refused: (index: number) => boolean) => {
     fs.rmSync(staging, { recursive: true, force: true });
+    fs.rmSync(previous, { recursive: true, force: true });
     if (touched) {
       fs.rmSync(plugin, { recursive: true, force: true });
       fs.cpSync(snapshot, plugin, { recursive: true });
@@ -4162,19 +4186,24 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
       return plain ? null : "link";
     };
     trace = events;
+    let notices: string[];
     try {
-      writeProfilePlugins(homes.packdeck, [], new Map(), new Map(), { allows, absent: () => false, skipped } as Parameters<typeof writeProfilePlugins>[4]);
+      notices = writeProfilePlugins(homes.packdeck, [], new Map(), new Map(), { allows, absent: () => false, skipped } as Parameters<typeof writeProfilePlugins>[4]);
     } finally {
       trace = null;
     }
     touched = events.some((event) => event.op !== "look" && event.op !== "read" && event.places.some((place) => place === plugin || place.startsWith(plugin + path.sep)));
-    return { events, skipped, checks };
+    return { events, skipped, checks, notices };
   };
   const healthy = runWith(() => false);
   assert.equal(everyEffectIsLookedAt(healthy.events, within), true, JSON.stringify(healthy.events));
   assert.deepEqual(healthy.skipped, []);
-  assert.ok(healthy.events.some((event) => event.op === "publish"), "the healthy run published the plugin");
+  const publication = (event: RouteEvent) => event.op === "publish" && event.places[0] === staging;
+  assert.ok(healthy.events.some(publication), "the healthy run published the plugin");
   assert.equal(fs.existsSync(path.join(plugin, "codex-mcp.json")), false, "the healthy run took the tool server out");
+  assert.ok(fs.existsSync(path.join(plugin, ".codex-plugin", "plugin.json")), "the healthy run left a whole plugin in its place");
+  assert.equal(fs.existsSync(previous), false, "the healthy run removed the plugin it replaced");
+  assert.ok(healthy.events.some((event) => event.op === "read" && event.handle), "the healthy run read bytes from a handle it opened");
   // For each check of the healthy run, the effect it let through next; refusing it must stop that effect.
   const next: Array<RouteEvent["op"] | undefined> = [];
   healthy.events.forEach((event, at) => {
@@ -4184,7 +4213,21 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
   assert.deepEqual([...new Set(next.filter((op) => op !== undefined))].sort(), ["change", "cleanup", "publish", "read"], "checks come before each kind of effect");
   // A refusal of the check before the first effect of each kind that lasts for the rest of the run, as a link that stays.
   const lasting = new Set(["change", "read", "cleanup", "publish"].map((op) => next.indexOf(op as RouteEvent["op"]) + 1));
+  // And of the check just before the staged plugin takes its name, once the plugin agents load is moved aside.
+  const looks = healthy.events.slice(0, healthy.events.findIndex(publication)).filter((event) => event.op === "look").length;
+  lasting.add(looks);
+  // The checks whose next effect is the first read from an opened handle.
+  const beforeHandle = new Set<number>();
+  let counted = 0;
+  healthy.events.forEach((event, at) => {
+    if (event.op !== "look") return;
+    counted += 1;
+    const after = healthy.events.slice(at + 1).find((later) => later.op !== "look");
+    if (after?.op === "read" && after.handle) beforeHandle.add(counted);
+  });
+  assert.ok(beforeHandle.size > 0, "a check comes between opening a file and reading it");
   let cleaned = 0;
+  let movedAside = 0;
   for (let index = 1; index <= healthy.checks; index += 1) {
     for (const lasts of lasting.has(index) ? [false, true] : [false]) {
       const run = runWith((at) => (lasts ? at >= index : at === index));
@@ -4192,14 +4235,34 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
       const refusal = run.events.findIndex((event) => event.op === "look" && !event.plain);
       assert.ok(refusal >= 0, where);
       assert.equal(everyEffectIsLookedAt(run.events, within), true, where);
-      assert.ok(!run.events.some((event) => event.op === "publish"), where);
+      if (index > looks) {
+        // Refused once the staged plugin has its name: it stays published, and the plugin it replaced is left whole aside
+        // and said, not removed.
+        assert.ok(run.events.some(publication), where);
+        assert.deepEqual(run.skipped, [], where);
+        assert.equal(fs.existsSync(path.join(plugin, "codex-mcp.json")), false, where);
+        assert.deepEqual(tree(previous), tree(snapshot), `the replaced plugin is left whole; ${where}`);
+        assert.ok(run.notices.some((line) => line.includes("its earlier plugin, moved aside to pd-work.previous, was left there")), `${run.notices.join(" | ")}; ${where}`);
+        continue;
+      }
+      assert.ok(!run.events.some(publication), where);
       assert.ok(run.skipped.some((line) => line.startsWith("pd-work")), where);
-      if (!touched) assert.ok(fs.existsSync(path.join(plugin, "codex-mcp.json")), `the plugin agents load is as it was; ${where}`);
+      if (beforeHandle.has(index)) assert.ok(!run.events.slice(refusal).some((event) => event.op === "read" && event.handle), `no bytes are read after the refused check; ${where}`);
+      // The plugin agents load is whole: in its place, or, when the check that would put it back is refused too, under
+      // the name it was moved aside to, which the skip names.
+      if (fs.existsSync(plugin)) assert.deepEqual(tree(plugin), tree(snapshot), `the plugin agents load is as it was; ${where}`);
+      else {
+        movedAside += 1;
+        assert.ok(lasts, `only a lasting refusal leaves the plugin aside; ${where}`);
+        assert.deepEqual(tree(previous), tree(snapshot), `the plugin moved aside is whole; ${where}`);
+        assert.ok(run.skipped.some((line) => line.includes("its earlier plugin was moved aside to pd-work.previous and left there whole")), `${run.skipped.join(" | ")}; ${where}`);
+      }
       if (run.events.slice(refusal).some((event) => event.op === "cleanup" && event.places.includes(staging))) cleaned += 1;
       if (lasts) assert.ok(!run.events.slice(refusal).some((event) => event.op !== "look"), `nothing follows a lasting refusal; ${where}`);
     }
   }
   assert.ok(cleaned > 0, "a refusal followed by an accepted check cleaned the staging folder");
+  assert.equal(movedAside, 1, "the lasting refusal before publication left the plugin aside, whole");
 });
 
 // A link that appears at the staging folder after the first file is written takes the rest of the writes: none of them
@@ -5081,7 +5144,7 @@ test("restore reports a staging folder seen by one walk and missing to another a
   assert.ok(fs.existsSync(staging), "the staging folder was left as it is");
   assert.equal(fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"), before, "the plugin was not republished");
   assert.ok(fs.existsSync(path.join(plugin, "codex-mcp.json")), "the published server inventory is still there");
-  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging folder was seen at one look and found missing at another")), text);
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging folder was seen at one look and found missing at another") && line.includes("its staging folder was left as it is")), text);
   assert.ok(!lines.some((line) => line.includes("pd-work") && line.includes("disappeared")), text);
 });
 
@@ -5106,7 +5169,7 @@ test("restore leaves a plain folder that replaced its staging folder alone", (t)
   const lines = engine.restore();
   assert.ok(swapped);
   assert.deepEqual(fs.readdirSync(staging), ["keep.txt"], "the replacement folder was not written into or removed");
-  assert.ok(lines.some((line) => line.includes("pd-work (its staging folder was replaced while it was written)") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
+  assert.ok(lines.some((line) => line.includes("pd-work (its staging folder was replaced while it was written; its staging folder was left as it is)") &&line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
 });
 
 // A missing leaf below a link is not a plugin that was never written: restore names it as not rewritten.
