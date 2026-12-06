@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
 import { activeCopies, activeLine, copyDigest, writeProfilePlugins } from "../src/apply.ts";
@@ -4474,9 +4474,27 @@ test("aside names in the generated plugins are kept rows in Deny and Parts, neve
   }
 });
 
+// The two ways a look at the writer's lowercase spelling leaves it uncompared with an entry spelled otherwise: the look
+// fails, or the volume gives no file identity (an inode of 0) to compare, so the entry's own look stands in for it.
+const UNCOMPARED = {
+  "the look fails": (_spelled: string, _lstat: typeof fs.lstatSync) => (written: string) => {
+    throw Object.assign(new Error(`EACCES: permission denied, lstat '${written}'`), { code: "EACCES" });
+  },
+  "the look gives no file identity": (spelled: string, lstat: typeof fs.lstatSync) => (_written: string) => {
+    const own = lstat(spelled, { bigint: true });
+    return Object.assign(Object.create(Object.getPrototypeOf(own)), own, { ino: 0n });
+  },
+} as const;
+const leaveUncompared = (t: TestContext, how: keyof typeof UNCOMPARED, spelled: string) => {
+  const written = path.join(path.dirname(spelled), path.basename(spelled).toLowerCase());
+  const lstat = fs.lstatSync;
+  const answer = UNCOMPARED[how](spelled, lstat);
+  t.mock.method(fs, "lstatSync", (file: fs.PathLike, ...rest: []) => (path.resolve(String(file)) === written ? answer(written) : lstat(file, ...rest)));
+};
+
 // Source: README, Parts and Restore: a name Packdeck cannot compare with the aside name it writes is named as kept and
 // unchecked, never audited as a copy or given removal advice.
-test("an aside-form name Packdeck cannot compare with its own spelling is kept as unchecked", (t) => {
+for (const how of Object.keys(UNCOMPARED) as (keyof typeof UNCOMPARED)[]) test(`an aside-form name Packdeck cannot compare with its own spelling is kept as unchecked when ${how}`, (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
   const part = notes();
   engine.allowPart(part.id, part.hash);
@@ -4484,13 +4502,7 @@ test("an aside-form name Packdeck cannot compare with its own spelling is kept a
   const spelled = path.join(plugins, "PD-Work.Previous");
   fs.cpSync(path.join(plugins, "pd-work"), spelled, { recursive: true });
   engine.denyPart(part.id);
-  // The look at the lowercase spelling the writer uses fails, so the two spellings cannot be compared.
-  const written = path.join(plugins, "pd-work.previous");
-  const lstat = fs.lstatSync;
-  t.mock.method(fs, "lstatSync", (file: fs.PathLike, ...rest: []) => {
-    if (path.resolve(String(file)) === written) throw Object.assign(new Error(`EACCES: permission denied, lstat '${written}'`), { code: "EACCES" });
-    return lstat(file, ...rest);
-  });
+  leaveUncompared(t, how, spelled);
   const id = "the name a write moves the generated plugin it replaces aside to";
   const lines = activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)).filter((item) => item.where.toLowerCase().startsWith(spelled.toLowerCase())).map(activeLine);
   assert.deepEqual(lines, [`${spelled} may be ${id}, which Packdeck could not check; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`]);
@@ -4499,6 +4511,34 @@ test("an aside-form name Packdeck cannot compare with its own spelling is kept a
     assert.deepEqual(listed.filter((row) => row.kind === "kept"), [{ id, kind: "kept", status: "kept", keptIn: [spelled], unchecked: true }]);
     assert.deepEqual(listed.flatMap((row) => (row.status === "still-active" ? row.activeIn ?? [] : [])).filter((where) => where.toLowerCase().startsWith(spelled.toLowerCase())), []);
   }
+});
+
+// Source: README, Allow and Restore: a kept name whose spelling could not be compared is no copy Packdeck could not read,
+// so it holds no yes back after a failed Allow and Restore names it as kept, not as a copy it could not check.
+test("an uncompared aside-form name neither holds a failed yes back nor reads as an unchecked copy on Restore", (t) => {
+  let failing = false;
+  const { homes, engine, notes } = withRunner(t, (_homes, agent) => {
+    if (agent === "claude" && failing) {
+      failing = false;
+      throw new Error("an agent command is still running");
+    }
+  });
+  const part = notes();
+  // A name of the aside form for a plugin Packdeck does not write now, so no write in this test reaches it.
+  const spelled = path.join(homes.packdeck, "generated", "marketplace", "plugins", "PD-Other.Previous");
+  fs.mkdirSync(spelled, { recursive: true });
+  leaveUncompared(t, "the look fails", spelled);
+  const line = `${spelled} may be the name a write moves the generated plugin it replaces aside to, which Packdeck could not check; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`;
+  failing = true;
+  assert.throws(() => engine.allowPart(part.id, part.hash), (error: Error) => {
+    assert.match(error.message, /an agent command is still running/);
+    assert.ok(!error.message.includes("the yes stays recorded"), error.message);
+    return true;
+  });
+  assert.equal(notes().status, "needs-yes");
+  const effects = engine.restore();
+  assert.ok(effects.includes(line), effects.join(String.fromCharCode(10)));
+  assert.deepEqual(effects.filter((item) => item.includes(spelled) && item !== line), []);
 });
 
 // Source: README, Parts: an aside name is kept in any spelling the volume treats as that name.
