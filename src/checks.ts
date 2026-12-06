@@ -8,7 +8,7 @@ import { parseCompatibilityReply, parseSecurityReply, reviewReply, type AiFindin
 import { PackdeckError } from "./store.ts";
 
 // Bump when a rule is added, removed or changes what it reports.
-export const CHECKS_VERSION = 1;
+export const CHECKS_VERSION = 2;
 
 export const LIMITS = {
   fileBytes: 5 * 1024 * 1024,
