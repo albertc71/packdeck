@@ -249,6 +249,7 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
   const columns = (line: string) => [...line].reduce((written, char) => written + (char === "\t" ? " ".repeat(4 - (written.length % 4)) : char), "");
   let next = 0;
   let codeMayStart = true;
+  let htmlClose: RegExp | null = null;
   for (const piece of text.split("\n")) {
     const from = next;
     next += piece.length + 1;
@@ -304,13 +305,16 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
     if (!fence || (fence[2][0] === "`" && rest.slice(fence[1].length + fence[2].length).includes("`"))) {
       const blank = rest.trim() === "";
       let ended = blank;
-      if (blank) breaks.push(from);
+      // The closing line of a comment, instruction, CDATA section, declaration or raw element opened on an earlier line
+      // ends that block as a same-line close does.
+      if (htmlClose !== null && htmlClose.test(rest)) { ended = true; breaks.push(from); htmlClose = null; }      if (blank) breaks.push(from);
       else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest) || THEMATIC.test(rest) || /^ {0,3}=+[ \t]*$/.test(rest)) { breaks.push(from, next); ended = true; }
       else if (HTML_START.test(rest)) {
         breaks.push(from);
         // A comment, instruction, CDATA section, declaration or raw element that closes on its own line ends its block
         // there, so what follows can open a list; any other HTML block runs to the next blank line.
         ended = /^ {0,3}(?:<!--[^]*-->|<\?[^]*\?>|<!\[CDATA\[[^]*\]\]>|<![A-Za-z][^>]*>|<(script|pre|style|textarea)[\s>][^]*<\/\1>)/i.test(rest);
+        if (!ended) htmlClose = HTML_CLOSE.find(([opener]) => opener.test(rest))?.[1] ?? null;
       }
       if (!blank && /^ */.exec(rest)![0].length >= 4 && (codeMayStart || containers.length > depth)) {
         literal(from, next);
@@ -744,7 +748,9 @@ const HTML_BLOCK = "address|article|aside|base|basefont|blockquote|body|caption|
 // The lines that end a paragraph, shared by the link reading below and by the blocks inline spans stay within.
 const THEMATIC = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 const HTML_START = new RegExp(String.raw`^ {0,3}<(?:!(?:--|\[CDATA\[|[A-Za-z])|\?|(?:${RAW_HTML})(?=[\s>]|$)|\/?(?:${HTML_BLOCK})(?=[\s/>]|$))`, "i");
-const PLAIN_START = new RegExp(String.raw`${AT_LINK}(?![<\s])`, "g");
+// What ends an HTML block that opens with one of these and runs past its own line; other HTML blocks end at a blank line.
+const HTML_CLOSE: [RegExp, RegExp][] = [[/^ {0,3}<!--/, /-->/], [/^ {0,3}<\?/, /\?>/], [/^ {0,3}<!\[CDATA\[/, /\]\]>/], [/^ {0,3}<![A-Za-z]/, />/], [/^ {0,3}<script[\s>]/i, /<\/script>/i], [/^ {0,3}<pre[\s>]/i, /<\/pre>/i], [/^ {0,3}<style[\s>]/i, /<\/style>/i], [/^ {0,3}<textarea[\s>]/i, /<\/textarea>/i]];
+const PLAIN_START =new RegExp(String.raw`${AT_LINK}(?![<\s])`, "g");
 const ESCAPED = new RegExp(String.raw`^${ESCAPABLE}$`);
 const ENDS = new Map<string, RegExp>();
 function linkEnd(reference: boolean, depth: number): RegExp {
