@@ -4055,12 +4055,16 @@ test("restore still cleans the generated plugins of other profiles when one prof
 // A look that found a link refuses; only a look that found a plain folder lets a change follow.
 type RouteEvent = { op: "look" | "change"; place: string; plain?: boolean };
 function everyChangeIsLookedAt(trace: RouteEvent[], staging: string): boolean {
-  let looked = false;
+  // A change is allowed by a plain look at the very place it changes, taken since the previous change; a look at the staging
+  // root says nothing about a nested target.
+  const accepted = new Set<string>();
   for (const event of trace) {
-    if (event.op === "look" && event.place === staging) looked = event.plain !== false;
-    else if (event.op === "change" && (event.place === staging || event.place.startsWith(staging + path.sep))) {
-      if (!looked) return false;
-      looked = false;
+    if (event.op === "look") {
+      if (event.plain === false) accepted.delete(event.place);
+      else accepted.add(event.place);
+    } else if (event.place === staging || event.place.startsWith(staging + path.sep)) {
+      if (!accepted.has(event.place)) return false;
+      accepted.clear();
     }
   }
   return true;
@@ -4068,10 +4072,13 @@ function everyChangeIsLookedAt(trace: RouteEvent[], staging: string): boolean {
 
 test("the staging order rule accepts a looked-at write order and rejects an unchecked one", () => {
   const staging = path.join("plugins", "pd-work.next");
-  const file = path.join(staging, "a.md");
-  assert.equal(everyChangeIsLookedAt([{ op: "look", place: staging, plain: true }, { op: "change", place: file }, { op: "look", place: staging, plain: true }, { op: "change", place: file }], staging), true);
-  assert.equal(everyChangeIsLookedAt([{ op: "look", place: staging, plain: true }, { op: "change", place: file }, { op: "change", place: file }], staging), false);
-  assert.equal(everyChangeIsLookedAt([{ op: "look", place: staging, plain: false }, { op: "change", place: file }], staging), false, "a look that found a link is a refusal");
+  const file = path.join(staging, "skills", "a.md");
+  const plain = (place: string): RouteEvent => ({ op: "look", place, plain: true });
+  const change = (place: string): RouteEvent => ({ op: "change", place });
+  assert.equal(everyChangeIsLookedAt([plain(file), change(file), plain(file), change(file)], staging), true);
+  assert.equal(everyChangeIsLookedAt([plain(file), change(file), change(file)], staging), false, "a second change needs its own look");
+  assert.equal(everyChangeIsLookedAt([{ op: "look", place: file, plain: false }, change(file)], staging), false, "a look that found a link is a refusal");
+  assert.equal(everyChangeIsLookedAt([plain(staging), change(file)], staging), false, "a look at the staging root does not cover a nested target");
 });
 
 // A link that appears at the staging folder after the first file is written takes the rest of the writes: none of them
@@ -4194,32 +4201,69 @@ test("restore writes no companion file through a folder that becomes a link whil
   assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
 });
 
-// The version hash reads staging after the files are written: a folder in it that becomes a link before those reads is
-// refused, not hashed and published.
-test("restore does not hash and publish a staging folder that becomes a link while its version is read", (t) => {
+// The version hash lists and reads staging after the files are written. A folder in it that becomes a link before the
+// listing, or before a file is opened, is refused: the plugin is not hashed, not published, and is named as not rewritten.
+for (const moment of ["listing", "opening a file"] as const) {
+  test(`restore does not hash and publish a staging folder that becomes a link before ${moment}`, (t) => {
+    const { homes, engine, notes } = withRunner(t, () => {});
+    const part = notes();
+    engine.allowPart(part.id, part.hash);
+    const staging = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work.next");
+    const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+    const behind = path.join(path.dirname(homes.packdeck), "behind-skills");
+    fs.mkdirSync(behind, { recursive: true });
+    for (const skill of fs.readdirSync(path.join(plugin, "skills"))) {
+      fs.mkdirSync(path.join(behind, skill), { recursive: true });
+      fs.writeFileSync(path.join(behind, skill, "SKILL.md"), "other\n");
+    }
+    const before = fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8");
+    let swapped = false;
+    const swap = () => {
+      swapped = true;
+      fs.renameSync(path.join(staging, "skills"), path.join(staging, "skills-moved"));
+      fs.symlinkSync(behind, path.join(staging, "skills"), "junction");
+    };
+    const inHash = (file: unknown) => !swapped && typeof file === "string" && file.includes("pd-work.next") && !file.includes("skills-moved") && new Error().stack?.includes("contentHash");
+    const list = fs.readdirSync;
+    const open = fs.openSync;
+    if (moment === "listing") {
+      t.mock.method(fs, "readdirSync", (file: fs.PathLike, ...rest: unknown[]) => {
+        if (inHash(file) && String(file) === staging) swap();
+        return (list as (...args: unknown[]) => unknown)(file, ...rest);
+      });
+    } else {
+      t.mock.method(fs, "openSync", (file: fs.PathLike, ...rest: unknown[]) => {
+        if (inHash(file) && String(file).includes(`${path.sep}skills${path.sep}`)) swap();
+        return (open as (...args: unknown[]) => unknown)(file, ...rest);
+      });
+    }
+    const lines = engine.restore();
+    assert.ok(swapped);
+    assert.equal(fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"), before, "the plugin was not republished");
+    assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
+  });
+}
+
+// A staging folder that is gone is named as gone, not as replaced.
+test("restore names a staging folder that disappeared as gone, not replaced", (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
   const part = notes();
   engine.allowPart(part.id, part.hash);
   const staging = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work.next");
-  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
-  const behind = path.join(path.dirname(homes.packdeck), "behind-skills");
-  fs.mkdirSync(behind, { recursive: true });
-  fs.writeFileSync(path.join(behind, "SKILL.md"), "other\n");
-  const before = fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8");
-  let swapped = false;
-  const read = fs.readFileSync;
-  t.mock.method(fs, "readFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-    if (!swapped && typeof file === "string" && file.includes("pd-work.next") && !file.includes("skills-moved") && new Error().stack?.includes("contentHash")) {
-      swapped = true;
-      fs.renameSync(path.join(staging, "skills"), path.join(staging, "skills-moved"));
-      fs.symlinkSync(behind, path.join(staging, "skills"), "junction");
+  let removed = false;
+  const chmod = fs.chmodSync;
+  t.mock.method(fs, "chmodSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    const answer = (chmod as (...args: unknown[]) => unknown)(file, ...rest);
+    if (!removed) {
+      removed = true;
+      fs.rmSync(staging, { recursive: true, force: true });
     }
-    return (read as (...args: unknown[]) => unknown)(file, ...rest);
+    return answer;
   });
   const lines = engine.restore();
-  assert.ok(swapped);
-  assert.equal(fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"), before, "the plugin was not republished");
-  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
+  assert.ok(removed);
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging folder disappeared while it was written")), lines.join(String.fromCharCode(10)));
+  assert.ok(!lines.some((line) => line.includes("pd-work") && line.includes("was replaced")), lines.join(String.fromCharCode(10)));
 });
 
 // A plain folder put in the staging folder's place after it was made is neither written into nor removed.
