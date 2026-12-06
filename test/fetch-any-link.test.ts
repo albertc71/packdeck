@@ -1003,7 +1003,7 @@ const retentionPlugin = (commands: number, skills = 0) => tarGz([
 ]);
 const inCommands = (target: string) => target.includes(`${path.sep}commands${path.sep}group`);
 const retentionSteps: { name: string; spy: [object, string]; counts: (target: string, stack: string) => boolean; skills: number }[] = [
-  { name: "the spelling of links and skill folders", spy: [fs.realpathSync, "native"], counts: (target, stack) => target.includes(`${path.sep}skills${path.sep}extra`) && /\bat spell \(/.test(stack) && !/\bat leftBehind \(/.test(stack), skills: 40 },
+  { name: "the spelling of links and skill folders", spy: [fs.realpathSync, "native"], counts: (target) => /[\\/]skills[\\/]extra\d+$/.test(target), skills: 40 },
   { name: "the folder listings", spy: [fs, "readdirSync"], counts: inCommands, skills: 0 },
   { name: "the file reads", spy: [fs, "readFileSync"], counts: inCommands, skills: 0 },
   { name: "the matching against links and skills left out", spy: [fs.realpathSync, "native"], counts: inCommands, skills: 0 },
@@ -1033,8 +1033,10 @@ for (const step of retentionSteps) {
         }
         return original.call(this, target, ...rest);
       });
-      await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }), stop.expected);
+      const outcome = await stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }).then(() => null, (error: Error) => error);
+      // The count comes first, so a walk that runs on past its stop fails by how far it ran.
       assert.equal(units, 10);
+      assert.match(outcome?.message ?? "staged without stopping", stop.expected);
       assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
     });
   }
