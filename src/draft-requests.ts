@@ -307,7 +307,13 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
       let ended = blank;
       // The closing line of a comment, instruction, CDATA section, declaration or raw element opened on an earlier line
       // ends that block as a same-line close does.
-      if (htmlClose !== null && htmlClose.test(rest)) { ended = true; breaks.push(from); htmlClose = null; }      if (blank) breaks.push(from);
+      // A quote or item that ends, or a line that opens a new container, ends the block it held; inside an open block
+      // no line starts another, so a tag-shaped line there leaves the pending close alone.
+      if (closed || starts) htmlClose = null;
+      const inHtml = htmlClose !== null;
+      if (inHtml && htmlClose!.test(rest)) { ended = true; breaks.push(from); htmlClose = null; }
+      if (blank) breaks.push(from);
+      else if (inHtml) { /* text of the open block */ }
       else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest) || THEMATIC.test(rest) || /^ {0,3}=+[ \t]*$/.test(rest)) { breaks.push(from, next); ended = true; }
       else if (HTML_START.test(rest)) {
         breaks.push(from);
