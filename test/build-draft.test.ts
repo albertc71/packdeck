@@ -1499,18 +1499,30 @@ test("the build prompt and request steps work from the packdeck command", (t) =>
   assert.equal(fs.readFileSync(path.join(env.PACKDECK_HOME, "library", "built--release-tools", "files", "commands", "notes.md"), "utf8"), plugin.files[2].text);
 });
 
-test("a plain link to a file outside the skill shows its path in the local finding and only <local path> in the review request", (t) => {
-  const { engine } = workspace(t);
-  const draft = engine.stageBuild("A skill that reads notes", [], "skill") as Build;
-  const body = "Read [notes](/PlainRoot.md), then:\n\n> <pre>\n> <script\n> title=\"</script>\">x <svg:f1>y</script> foo </svg:f1>.\n> </pre>\n";
-  const saved = engine.validateDraft(draft.id, JSON.stringify({ ...RELEASE_NOTES, files: [{ path: "release-notes/SKILL.md", text: skillText("release-notes", "Reads notes.", body) }] })) as Build;
-  const local = saved.preview!.checks.findings.filter((finding) => finding.rule === "outside-skill");
-  assert.equal(local.length > 0, true, JSON.stringify(saved.preview!.checks.findings));
-  assert.match(JSON.stringify(local), /PlainRoot\.md/);
-  const review = engine.draftRequest(draft.id, undefined, { review: "security" }) as Request;
-  assert.doesNotMatch(review.prompt.text, /PlainRoot/);
-  assert.match(review.prompt.text, /Line \d+ refers to <local path>, which is outside the skill/);
-  assert.match(review.prompt.text, /foo <<local path>>\./);
+test("the packdeck command shows a path outside the skill in the saved local finding and the same finding in the review request without it, beside quoted openers that run over lines", (t) => {
+  const { dir, env } = workspace(t);
+  const built = run(env, "stage", "build", "--text", "A skill that reads notes", "--json");
+  assert.equal(built.status, 0, built.stderr);
+  const id = JSON.parse(built.stdout).id as string;
+  const body = "Read [notes](/PlainRoot.md), then:\n\n> <pre>\n> <script\n> title=\"</script>\">x <svg:f1>y</script> foo </svg:f1>.\n> </pre>\n\n> Inline <script\n> title=\"</script>\">x <svg:h1>y</script> foo </svg:h1>.\n";
+  const reply = path.join(dir, "reply.json");
+  fs.writeFileSync(reply, JSON.stringify({ ...RELEASE_NOTES, files: [{ path: "release-notes/SKILL.md", text: skillText("release-notes", "Reads notes.", body) }] }));
+  const validated = run(env, "validate", id, "--draft", reply, "--json");
+  assert.equal(validated.status, 0, validated.stderr);
+  type Finding = { rule: string; file: string | null; line: number | null; message: string };
+  const key = (finding: Finding) => `${finding.rule} ${finding.file} ${finding.line}`;
+  const local = (JSON.parse(validated.stdout).preview.checks.findings as Finding[]).find((finding) => finding.rule === "outside-skill")!;
+  assert.match(local.message, /PlainRoot\.md/);
+  const review = run(env, "request", id, "--review", "security").stdout;
+  const sent = (JSON.parse(/\nPackdeck's own findings so far[^\n]*\nBEGIN DATA\n([^]*?)\nEND DATA\n/.exec(review)![1]) as Finding[]).find((finding) => key(finding) === key(local));
+  assert.ok(sent, "the review request carries the same finding");
+  assert.match(sent.message, /refers to <local path>/);
+  assert.doesNotMatch(review, /PlainRoot/);
+  const shown = JSON.parse(/\nFiles:\nBEGIN DATA\n([^]*?)\nEND DATA\n/.exec(review)![1]) as { path: string; text: string }[];
+  const text = shown.find((file) => file.path === "release-notes/SKILL.md")!.text;
+  // Each unpaired closer is cleaned, because the raw-text body and the attribute text of its opener pair nothing.
+  assert.match(text, /> foo <<local path>>\.\n> <\/pre>/);
+  assert.match(text, /> foo <<local path>>\.\n$/);
 });
 test("a quoted pre element's start tag that runs over more than a hundred lines is read whole, so its attribute text pairs nothing", (t) => {
   const { env } = workspace(t);
