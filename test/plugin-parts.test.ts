@@ -427,22 +427,41 @@ test("hooks and tool servers declared in front matter each wait for their own ye
   assert.equal(read("commands/deploy.md"), deployBare);
 });
 
-// Each part has its own yes. An agent knows a tool server by its name and runs only one of a name, so two that share a
-// name in one front matter list each keep an id of their own and are refused rather than one standing in for the other.
+// Each part has its own yes. An agent knows a tool server by its name and runs only one of a name, so tool servers that
+// share a name in one front matter list are each shown as declared, with an id of their own, and refused; a server
+// whose own name reads like a numbered copy of theirs keeps an id of its own and can still be switched on.
 test("tool servers sharing a name in one front matter list each have their own id and are refused", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "embedded");
   fs.cpSync(embedded, source, { recursive: true });
   const agent = path.join(source, "agents", "release-manager.md");
-  fs.writeFileSync(agent, fs.readFileSync(agent, "utf8").replace(/( {2}- tracker:\r?\n(?: {6}.*\r?\n)+)/, "$1$1"));
+  const extra = (indent: string) => [
+    `${indent}- "tracker/1":`, `${indent}    command: node`, `${indent}    args: ["\${CLAUDE_PLUGIN_ROOT}/servers/tracker.js"]`,
+    `${indent}- remote:`, `${indent}    url: https://mcp.example.com/one`,
+    `${indent}- remote:`, `${indent}    url: https://mcp.example.com/two`,
+  ];
+  fs.writeFileSync(agent, fs.readFileSync(agent, "utf8").replace(/( {2}- tracker:\r?\n(?: {6}.*\r?\n)+)/, (block) => {
+    const newline = block.includes("\r\n") ? "\r\n" : "\n";
+    return `${block}${block}${extra("  ").join(newline)}${newline}`;
+  }));
   const homes = defaultHomes(root);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
   engine.add(source);
-  const trackers = (engine.parts() as Part[]).filter((part) => part.label === "tool server tracker in agents/release-manager.md") as (Part & { id: string })[];
-  assert.equal(trackers.length, 2);
-  assert.equal(new Set(trackers.map((part) => part.id)).size, 2);
-  for (const part of trackers) assert.equal(part.refused, "another tool server in agents/release-manager.md is also named tracker, and an agent runs only one tool server of a name");
+  const servers = (engine.parts() as (Part & { id: string; launch?: string[]; host?: string })[]).filter((part) => part.declaredIn === "agents/release-manager.md");
+  const shown = (label: string) => servers.filter((part) => part.label === label).map(({ refused, launch, host }) => ({ refused, launch, host }));
+  const conflict = (name: string) => `another tool server in agents/release-manager.md is also named ${name}, and an agent runs only one tool server of a name`;
+  const trackerLaunch = ["node", "${CLAUDE_PLUGIN_ROOT}/servers/tracker.js"];
+  assert.deepEqual(shown("tool server tracker in agents/release-manager.md"), [
+    { refused: conflict("tracker"), launch: trackerLaunch, host: undefined },
+    { refused: conflict("tracker"), launch: trackerLaunch, host: undefined },
+  ]);
+  assert.deepEqual(shown("tool server remote in agents/release-manager.md"), [
+    { refused: conflict("remote"), launch: undefined, host: "mcp.example.com" },
+    { refused: conflict("remote"), launch: undefined, host: "mcp.example.com" },
+  ]);
+  assert.deepEqual(shown("tool server tracker/1 in agents/release-manager.md"), [{ refused: undefined, launch: trackerLaunch, host: undefined }]);
+  assert.equal(new Set(servers.map((part) => part.id)).size, servers.length);
 });
 
 // Fail closed: a front matter block Packdeck's reader cannot read as YAML reads it gives no file at all, and a value it
