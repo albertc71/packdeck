@@ -4,7 +4,7 @@ import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, skillLinkName } from "./paths.ts";
+import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
@@ -325,11 +325,18 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     // changed while it was read is no clean source, and the route is checked again after the last stamp.
     const publication = path.join(homePlace, "generated", "marketplace", "plugins", slug);
     const published = publication;
-    const publicationLink = (): string | null => {
+    // One look at the plugin's route, which also gives the identity of the folder that very look accepted: null with no
+    // refusal when the leaf has no identity to compare.
+    const publicationLook = (): { why: string | null; identity: string | null } => {
       const now = resolvedPlace(home);
-      const why = now === null ? "its home could not be resolved" : now !== homePlace ? "its home has moved" : reachedThroughLink(publication, homePlace) ? "it is reached through a link or its route could not be checked" : null;
-      return why === null ? null : `Packdeck's plugin ${slug} was not read: ${why}`;
+      const refused = (why: string) => ({ why: `Packdeck's plugin ${slug} was not read: ${why}`, identity: null });
+      if (now === null) return refused("its home could not be resolved");
+      if (now !== homePlace) return refused("its home has moved");
+      const leaf = routeLeaf(publication, homePlace);
+      if (leaf === null) return refused("it is reached through a link or its route could not be checked");
+      return { why: null, identity: identityOfStat(leaf) };
     };
+    const publicationLink = (): string | null => publicationLook().why;
     let sourceRoot: string | null = null;
     const sourceProblem = (): string | null => {
       const kept = keptFor(slug);
@@ -444,11 +451,9 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     // Read only when nothing refused the source before, after one look at its route and before another, so the identity is
     // the one of a plain route seen on both sides.
     const sourceIdentityProblem = (): string | null => {
-      const linked = publicationLink();
-      if (linked) return linked;
-      const nowRoot = rootIdentity(publication);
-      const stillLinked = publicationLink();
-      if (stillLinked) return stillLinked;
+      const look = publicationLook();
+      if (look.why) return look.why;
+      const nowRoot = look.identity;
       if (nowRoot === null || sourceRoot === null) return `Packdeck's plugin ${slug} could not be read to confirm it is the one that was read`;
       return nowRoot === sourceRoot ? null : `Packdeck's plugin ${slug} was replaced after it was read`;
     };
@@ -471,7 +476,12 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     };
     let seen: string | null = last;
     const native = options.agyOpensCheckedHome !== false;
-    const entry: Verified = { copy, native, ok: () => seen !== null && sourceProblem() === null && closing() === seen && publicationLink() === null && pinnedSource !== null && rootIdentity(publication) === pinnedSource && publicationLink() === null };
+    // The route and the folder identity from one look, so a different plain folder at the closing look is refused.
+    const sourceStill = (pinned: string): boolean => {
+      const look = publicationLook();
+      return look.why === null && look.identity === pinned;
+    };
+    const entry: Verified = { copy, native, ok: () => seen !== null && sourceProblem() === null && closing() === seen && pinnedSource !== null && sourceStill(pinnedSource) };
     verified.push(entry);
     if (!options.registerWithCli || !options.runner) {
       // Said after the audit, when the plugin and the home are checked once more. agy changes the Antigravity home under the
@@ -486,7 +496,10 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       // The copy counts as cleaned only when what it now holds carries no hook, tool server or part file, read on the
       // route checked before the install, still free of links.
       const afterInstall = checkedCopy(options.homes.gemini, gemini, slug);
+      // An install that failed is said beside whatever the copy is found to be, never lost behind it.
+      const installFailure = result.code !== 0 ? `Antigravity did not replace its copy at ${copy}: ${(result.stderr || result.stdout).trim() || `exit ${result.code}`}` : null;
       if ("fault" in afterInstall) {
+        if (installFailure !== null) notices.push(installFailure);
         notices.push(afterInstall.absent ? missingAfterInstall(copy) : uncheckedAfterInstall(copy, afterInstall.fault));
         continue;
       }
@@ -498,10 +511,12 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       const now = first === null ? null : antigravityCopy(copy);
       const second = first === null ? null : closing();
       if (first === null || first !== second) {
+        if (installFailure !== null) notices.push(installFailure);
         notices.push(`Antigravity's copy at ${copy} changed or could not be listed whole while it was checked after its install, so Packdeck does not count it as its own; it may still run hooks or tool servers`);
         continue;
       }
-      if (result.code !== 0 || left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: ${result.code !== 0 ? (result.stderr || result.stdout).trim() || `exit ${result.code}` : `it still holds ${left.map((item) => item.file).join(", ")}`}`);
+      if (installFailure !== null) notices.push(installFailure);
+      else if (left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: it still holds ${left.map((item) => item.file).join(", ")}`);
       // Saved at once: the copy is replaced whatever happens to the settings after, and a retry must know it as Packdeck's.
       if (result.code === 0 && now) {
         state.antigravityCopies = { ...state.antigravityCopies, [key]: now };
@@ -745,6 +760,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   // The place itself is checked too, so a nested folder turned into a link is caught where it is written, and the staging
   // folder must still be the very directory this call made: a plain replacement is not written into or removed.
   let made: string | null = null;
+  // Set once this call's own mkdir of the staging folder succeeded, whether or not its identity could then be taken.
+  let created = false;
   const stagingState = (): "same" | "replaced" | "gone" => {
     const now = fs.lstatSync(staging, { bigint: true, throwIfNoEntry: false });
     return now === undefined ? "gone" : `${now.dev}:${now.ino}` === made ? "same" : "replaced";
@@ -765,7 +782,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // Setup is under the same reporting as the writes: a failure here leaves staging as this call can vouch for it, and says so.
     if (!dry) {
       routed(staging);
-      removeTree(staging, true);
+      // With a route, a folder already at the name is never removed: it may be one an earlier attempt of this write refused
+      // as not its own, and nothing now shows who made it. Without one, an earlier attempt's leftover is cleared as before.
+      if (!route) removeTree(staging, true);
       // Not recursive, so a folder that already holds the name is refused rather than taken: the staging folder is this
       // call's own only when this call made it; only the plugins folder above it is made when missing.
       // The route is looked at again after the removal and before each creation, and once more before the new folder's
@@ -775,6 +794,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       routed(staging);
       try {
         fs.mkdirSync(staging);
+        created = true;
       } catch (error) {
         if (route && (error as NodeJS.ErrnoException).code === "EEXIST") throw new RouteChanged(name, "occupied");
         throw error;
@@ -782,7 +802,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       if (route) {
         routed(staging);
         const stat = fs.lstatSync(staging, { bigint: true });
-        if (!stat.isDirectory()) throw new RouteChanged(name, "occupied");
+        // A folder just made is empty; one that already holds something was not made by this call.
+        if (!stat.isDirectory() || fs.readdirSync(staging).length > 0) throw new RouteChanged(name, "occupied");
         made = `${stat.dev}:${stat.ino}`;
       }
       routed(path.join(staging, "skills"));
@@ -1019,16 +1040,19 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   } catch (error) {
     // What became of the staging folder, kept beside the primary error, which stays the reason whatever the cleanup does.
     let cleanup: string | undefined;
+    let now: RouteCause | null;
     try {
       if (!dry) {
         if (!route) removeTree(staging, true);
-        else if (route() !== null) {
-          // The same fact as a refused route, so it is said once; beside any other reason it is a separate outcome.
-          if (!(error instanceof RouteChanged && ["link", "moved", "unchecked"].includes(error.cause))) cleanup = "its staging folder was left as it is, since its route could not be confirmed";
+        else if ((now = route()) !== null) {
+          // The same fact as the refusal, so it is said once; a different cause is a separate outcome and is named.
+          if (!(error instanceof RouteChanged && error.cause === now)) cleanup = `its staging folder was left as it is, since ${ROUTE_CAUSES[now]}`;
         } else if (made === null) {
-          // Nothing this write made: a folder under the name is someone else's and stays; none there is only said.
+          // A folder this write made but could not confirm stays, and is said; one under the name it did not make is someone
+          // else's and stays; none there is only said.
           const there = fs.lstatSync(staging, { throwIfNoEntry: false });
-          if (there === undefined) cleanup = "its staging folder was not made";
+          if (there === undefined) cleanup = created ? "its staging folder was made but is no longer there" : "its staging folder was not made";
+          else if (created) cleanup = "its staging folder was made but could not be confirmed as the one made, so it was left as it is";
           else if (!(error instanceof RouteChanged && error.cause === "occupied")) cleanup = "its staging folder was left as it is, since it was not confirmed to be the one this write made";
         } else {
           const state = stagingState();
@@ -1966,11 +1990,16 @@ function foreignAntigravityCopy(configured: string, home: string, state: StateFi
 // A copy's folders and files as one string, by identity, size and change time, without opening any file; null when it
 // cannot be listed whole, holds a link or a file that is neither plain file nor folder, or is not there.
 // A folder's identity by lstat, the same plain folder while it is equal.
+function identityOfStat(entry: fs.BigIntStats): string | null {
+  // No inode or birth time gives no identity to compare, as the ownership read holds too.
+  return entry.isDirectory() && entry.ino !== 0n && entry.birthtimeNs !== 0n ? `${entry.dev}:${entry.ino}:${entry.birthtimeNs}` : null;
+}
+
 function rootIdentity(target: string): string | null {
   try {
     const entry = fs.lstatSync(target, { bigint: true });
     // No inode or birth time gives no identity to compare, as the ownership read holds too.
-    return entry.isDirectory() && entry.ino !== 0n && entry.birthtimeNs !== 0n ? `${entry.dev}:${entry.ino}:${entry.birthtimeNs}` : null;
+    return identityOfStat(entry);
   } catch {
     return null;
   }
