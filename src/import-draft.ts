@@ -91,25 +91,30 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
   const chosen = draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => path.join(files, choice.folder));
   // Each chosen skill is read with its nearest plugin root alone, as a profile's plugin reads it.
   const nearest = new Map(chosen.map((folder) => [folder, pluginRootOf(files, folder, reader)]));
-  const roots =
+  // A chosen skill under no plugin manifest is read with its own folder as its root, as a profile's plugin reads it.
+  const roots: { root: string; skillsOnly: boolean }[] =
     draft.choices.length > 0
-      ? [...new Set([...nearest.values()].filter((root): root is string => root !== null))].sort()
+      ? [
+          ...[...new Set([...nearest.values()].filter((root): root is string => root !== null))].sort().map((root) => ({ root, skillsOnly: false })),
+          ...chosen.filter((folder) => nearest.get(folder) === null).sort().map((root) => ({ root, skillsOnly: true })),
+        ]
       : [...new Set(draft.manifests.map((manifest) => {
           const parent = path.dirname(path.join(files, manifest));
           return path.basename(parent).startsWith(".") ? path.dirname(parent) : parent;
-        }))].sort();
+        }))].sort().map((root) => ({ root, skillsOnly: false }));
   const kept: string[] = [];
   const kinds = new Set<string>();
-  for (const root of roots) {
+  for (const { root, skillsOnly } of roots) {
     // The chosen skills whose nearest root this is are read too, so the files their own front matter's hooks and tool
     // servers run are kept with them.
-    const skillFiles = chosen
-      .filter((folder) => nearest.get(folder) === root)
-      .map((folder) => path.relative(root, path.join(folder, "SKILL.md")).split(path.sep).join("/"));
+    const skillFiles = skillsOnly
+      ? ["SKILL.md"]
+      : chosen.filter((folder) => nearest.get(folder) === root).map((folder) => path.relative(root, path.join(folder, "SKILL.md")).split(path.sep).join("/"));
     const relative = (file: string) => path.relative(files, path.join(root, file)).split(path.sep).join("/");
-    // A part is kept when the file declaring it is: a chosen skill, or a manifest, config, command or subagent Save keeps.
+    // A part is kept when the file declaring it is: a chosen skill, or a manifest, config, command or subagent Save
+    // keeps; and it brings only the files Save keeps.
     const declares = (config: string) => skillFiles.includes(config) || !leftBehind(relative(config));
-    const parts = readPluginParts(draft.packId, root, files, reader, skillFiles, false, declares);
+    const parts = readPluginParts(draft.packId, root, files, reader, skillFiles, skillsOnly, { declares, takes: (file) => !leftBehind(relative(file)) });
     const keep = new Set(parts.declarations.filter(declares).map(relative));
     // Parts naming the same files share one map of them, which is visited once.
     const visited = new Set<Map<string, Buffer>>();
@@ -118,7 +123,7 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
       kinds.add(part.kind === "hook" ? "hooks" : "mcpServers");
       if (visited.has(part.support)) continue;
       visited.add(part.support);
-      for (const item of [...part.support.keys()].map(relative)) if (!leftBehind(item)) keep.add(item);
+      for (const item of part.support.keys()) keep.add(relative(item));
     }
     kept.push(...keep);
     if (parts.commands.some((part) => keep.has(relative(part.file)))) kinds.add("commands");
