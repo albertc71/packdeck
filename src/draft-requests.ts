@@ -914,12 +914,13 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       if (!tag || at + tag[0].length > blockStart || (!inPre && opensLink(text, at))) { at++; continue; }
       const { closing, name, rest } = tag.groups!;
       // An opening tag the owner-aware reader rejected is unverified text and never counts toward pairing.
-      if (closing && ONLY_SPACE.test(rest) && (open.get(name) ?? 0) > 0) {
+      const grammar = closing && ONLY_SPACE.test(rest);
+      if (grammar && (open.get(name) ?? 0) > 0) {
         open.set(name, open.get(name)! - 1);
         closers.push({ index: at, tag: tag[0] });
       }
-      // A rejected opener is read as ordinary text, so delimiters inside it still count.
-      at += closing ? tag[0].length : 1;
+      // Only a candidate that meets the closer grammar is skipped whole; any other is ordinary text, so delimiters inside it still count.
+      at += grammar ? tag[0].length : 1;
     }
   }
   return closers;
