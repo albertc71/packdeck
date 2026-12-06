@@ -194,7 +194,7 @@ export function copyDigest(from: string, to: string, budget: { bytes: number }):
   let over = false;
   const named = fs.lstatSync(from, { bigint: true });
   if (!named.isFile()) throw new PackdeckError(`${from} is not a plain file, so Packdeck did not copy it`);
-  const input = fs.openSync(from, "r");
+  const input = fs.openSync(from, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
     const opened = fs.fstatSync(input, { bigint: true });
     if (!opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) throw new PackdeckError(`${from} changed while it was opened, so Packdeck did not copy it`);
@@ -241,12 +241,14 @@ export function restore(home: string, options: ApplyOptions): string[] {
   const unrouted: string[] = [];
   try {
     // Nothing is written through a link or a home that moved: the generated plugins would be changed where they are not.
-    const marketplace = path.join(homePlace, "generated", "marketplace");
-    const routed = resolvedPlace(home) === homePlace && (missingPlainly(marketplace, homePlace) || !reachedThroughLink(marketplace, homePlace));
-    if (routed) writeProfilePlugins(home, [], inventory, kept);
+    const plainPlace = (place: string) => missingPlainly(place, homePlace) || !reachedThroughLink(place, homePlace);
+    const plugins = path.join(homePlace, "generated", "marketplace", "plugins");
+    // The plugins folder and each plugin and staging folder the writer would make or replace, not only the marketplace above.
+    const routed = resolvedPlace(home) === homePlace && loadProfiles(home).every((profile) => [path.join(plugins, pluginSlug(profile.name)), `${path.join(plugins, pluginSlug(profile.name))}.next`].every(plainPlace));
+    if (routed) writeProfilePlugins(homePlace, [], inventory, kept);
     else unrouted.push("Packdeck's generated plugins are reached through a link, or Packdeck's home has moved, so Packdeck did not rewrite them; every yes was taken back, but they may still hold hooks or tool servers");
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
-      throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, while every yes was taken back and Packdeck's generated plugins hold no hooks or tool servers");
+      throw new PackdeckError(`Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, while every yes was taken back${unrouted.length > 0 ? `; ${unrouted.join("; ")}` : " and Packdeck's generated plugins hold no hooks or tool servers"}`);
     }
     // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind
     // a link that leads nowhere, is named by restore.
@@ -254,7 +256,8 @@ export function restore(home: string, options: ApplyOptions): string[] {
     return [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, verified)];
   } catch (error) {
     const left = stillActive(home, options.homes, [], new Map(), undefined, verified);
-    if (left.length > 0 && error instanceof Error) error.message += `; ${left.join("; ")}`;
+    const said = error instanceof Error ? unrouted.filter((line) => !error.message.includes(line)) : [];
+    if (said.length + left.length > 0 && error instanceof Error) error.message += `; ${[...said, ...left].join("; ")}`;
     throw error;
   }
 }
@@ -374,9 +377,16 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     // The copy and the plugin are each still the very folder that was stamped, and the plugin's route is looked at once more:
     // by lstat alone, so no plugin read follows the last stamp.
     if (rootIdentity(copy) !== rootOfStamp(last)) {
-      notices.push(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
+      const now = route();
+      if (now === "absent") continue;
+      notices.push(now === "unchecked"
+        ? `Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`
+        : `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
     }
+    // The place the install is recorded under is the one checked here, with the identity just compared, never looked up later.
+    const key = copyKey(copy);
+    const pinnedSource = sourceRoot;
     problem ??= publicationLink() ?? (sourceRoot !== null && rootIdentity(publication) === sourceRoot ? null : `Packdeck's plugin ${slug} was replaced after it was read`);
     if (problem) {
       notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}, and was not replaced: ${problem}`);
@@ -387,7 +397,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     // the install that replaced it): anything else withdraws the advice.
     let seen: string | null = last;
     const native = options.agyOpensCheckedHome !== false;
-    const entry: Verified = { copy, native, ok: () => seen !== null && sourceProblem() === null && !unchecked() && copyStamp(copy) === seen && !unchecked() };
+    const entry: Verified = { copy, native, ok: () => seen !== null && sourceProblem() === null && !unchecked() && copyStamp(copy) === seen && pinnedSource !== null && rootIdentity(publication) === pinnedSource && !unchecked() };
     verified.push(entry);
     if (!options.registerWithCli || !options.runner) {
       // Said after the audit, when the plugin and the home are checked once more. agy changes the Antigravity home under the
@@ -395,12 +405,10 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       if (!native) notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; agy would change the Antigravity home under your home folder, not ${gemini}, which Packdeck checked, so Packdeck gives no install command for it`);
       else entry.advice = `Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${target} to replace it`;
     } else {
-      // The place the install is recorded under is the one checked before it, never looked up again after.
-      const key = copyKey(copy);
-      const result = runAgentCommand(options.runner, "agy", ["plugin", "install", target]);
       // Only a copy this install is recorded as Packdeck's, below, is one the advice may name; any other the install
-      // left, or a copy that appeared, is only reported, and so is every exit before the record.
+      // left, a copy that appeared, an install that threw, and every exit before the record, is only reported.
       seen = null;
+      const result = runAgentCommand(options.runner, "agy", ["plugin", "install", target]);
       // The copy counts as cleaned only when what it now holds carries no hook, tool server or part file, read on the
       // route checked before the install, still free of links.
       if (plainCopy(options.homes.gemini, gemini, slug) === null) {
@@ -413,16 +421,16 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       const left = holding(copy, slug);
       const now = antigravityCopy(copy);
       const second = copyStamp(copy);
-      if (first === null || first !== second || plainCopy(options.homes.gemini, gemini, slug) === null) {
+      if (first === null || first !== second || rootIdentity(copy) !== rootOfStamp(second) || plainCopy(options.homes.gemini, gemini, slug) === null) {
         notices.push(`Antigravity's copy at ${copy} changed or could not be listed whole while it was checked after its install, so Packdeck does not count it as its own; it may still run hooks or tool servers`);
         continue;
       }
       if (result.code !== 0 || left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: ${result.code !== 0 ? (result.stderr || result.stdout).trim() || `exit ${result.code}` : `it still holds ${left.map((item) => item.file).join(", ")}`}`);
       // Saved at once: the copy is replaced whatever happens to the settings after, and a retry must know it as Packdeck's.
       if (result.code === 0 && now) {
-        seen = second;
         state.antigravityCopies = { ...state.antigravityCopies, [key]: now };
         saveState(home, state);
+        seen = second;
       }
     }
   }
