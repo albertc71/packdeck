@@ -2959,14 +2959,19 @@ test("restore sends Antigravity no install when either side changes at any look 
     installs.length = 0;
   };
 
-  // The looks restore takes: every lstat of the published plugin or the copy, in order, until the install.
-  const looks: ("source" | "copy")[] = [];
+  // The looks restore takes: every lstat of the published plugin or the copy, in order, until the install, each named
+  // by the kind of look its caller makes: a stamp, a check of the route, or a read of what is there.
+  const kindOf = () => {
+    const stack = new Error().stack ?? "";
+    return stack.includes("copyStamp") ? "stamp" : /publicationLink|plainCopy/.test(stack) ? "route" : "read";
+  };
+  const looks: string[] = [];
   prepare();
   fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
     const where = path.resolve(String(file));
     if (installs.length === 0) {
-      if (inside(where, published)) looks.push("source");
-      else if (inside(where, copy)) looks.push("copy");
+      if (inside(where, published)) looks.push(`source:${kindOf()}`);
+      else if (inside(where, copy)) looks.push(`copy:${kindOf()}`);
     }
     return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
   }) as typeof fs.lstatSync;
@@ -2976,70 +2981,74 @@ test("restore sends Antigravity no install when either side changes at any look 
     fs.lstatSync = lstat;
   }
   assert.equal(installs.length, 1, "an unchanged pair is installed");
-  // Runs of looks at one side, in the order restore takes them.
-  const runs: { side: "source" | "copy"; first: number; last: number }[] = [];
-  looks.forEach((side, index) => {
-    const run = runs[runs.length - 1];
-    if (run?.side === side) run.last = index;
-    else runs.push({ side, first: index, last: index });
+  const groups: { label: string; first: number; last: number }[] = [];
+  looks.forEach((label, index) => {
+    const group = groups[groups.length - 1];
+    if (group?.label === label) group.last = index;
+    else groups.push({ label, first: index, last: index });
   });
-  type Pass = { side: "copy" | "source"; kind: "stamp" | "read" | "ownership" | "route" };
-  const model: Pass[] = [
-    { side: "copy", kind: "stamp" },
-    { side: "source", kind: "read" },
-    { side: "copy", kind: "ownership" },
-    { side: "source", kind: "read" },
-    { side: "copy", kind: "stamp" },
-    { side: "source", kind: "stamp" },
-    { side: "copy", kind: "route" },
+  // The order restore is meant to follow, written out before it is compared with what restore does: each pass, by side
+  // and kind, and what that pass can tell about the plugin, the copy or the home. A change is seen when a pass that
+  // observes it begins at or after the change; one that comes in the middle of a pass, or that a route check could only
+  // see after the folders above the copy were looked at, is seen only by a later pass.
+  type Pass = { label: string; sees: ("plugin" | "copy" | "home")[] };
+  const spec: Pass[] = [
+    { label: "copy:route", sees: ["home"] },
+    { label: "copy:read", sees: [] },
+    { label: "copy:stamp", sees: [] },
+    { label: "source:route", sees: [] },
+    { label: "source:stamp", sees: [] },
+    { label: "source:read", sees: ["plugin"] },
+    { label: "source:stamp", sees: ["plugin"] },
+    { label: "source:route", sees: [] },
+    { label: "copy:read", sees: ["copy", "home"] },
+    { label: "source:route", sees: [] },
+    { label: "source:stamp", sees: [] },
+    { label: "source:read", sees: ["plugin"] },
+    { label: "source:stamp", sees: ["plugin"] },
+    { label: "source:route", sees: [] },
+    { label: "copy:route", sees: ["home"] },
+    { label: "copy:stamp", sees: ["copy"] },
+    { label: "copy:route", sees: ["home"] },
   ];
-  assert.deepEqual(runs.map((run) => run.side), model.map((pass) => pass.side), "the real looks follow the model's order");
-  // What each kind of change is last seen by, and the look after which it can no longer be seen under an order.
-  const observer = { "the copy's contents": { side: "copy", kind: "stamp" }, "the plugin": { side: "source", kind: "stamp" }, "the home route": { side: "copy", kind: "route" } } as const;
-  // A route check looks at the folders above the copy before the copy itself, which is the first look the trace sees of
-  // it, so a change to the home must come before that pass begins; a stamp or a walk sees the copy or plugin folder first.
-  const lead = { "the copy's contents": 0, "the plugin": 0, "the home route": -1 } as const;
-  const cutoff = (order: Pass[], seenBy: keyof typeof observer) => {
-    const index = order.map((pass) => `${pass.side}:${pass.kind}`).lastIndexOf(`${observer[seenBy].side}:${observer[seenBy].kind}`);
-    return index < 0 ? -1 : runs[model.indexOf(order[index])].first + lead[seenBy];
-  };
-  // A feasible order sees every change to the last look of its own pass; an order that drops the last copy stamp stops
-  // seeing a change to the copy's contents earlier, so the model tells a sound order from an unsound one.
-  const withoutLastCopyStamp = model.filter((pass, index) => index !== 4);
-  assert.ok(cutoff(model, "the copy's contents") > cutoff(withoutLastCopyStamp, "the copy's contents"));
-  assert.equal(cutoff(withoutLastCopyStamp, "the copy's contents"), runs[0].first);
-  // The first, a middle and the last look of every run after the first.
-  const points = [...new Set(runs.slice(1).flatMap((run) => [run.first, Math.floor((run.first + run.last) / 2), run.last]))];
+  const seen = (order: Pass[], what: "plugin" | "copy" | "home", pass: number, atStart: boolean): boolean =>
+    order.some((later, index) => later.sees.includes(what) && (index > pass || (index === pass && atStart && what !== "home")));
+  assert.deepEqual(groups.map((group) => group.label), spec.map((pass) => pass.label), "restore takes its looks in the written order");
+  // A feasible order sees a change to the copy up to the last stamp; the same order without that stamp stops seeing it at
+  // the ownership check, so the model tells a sound order from an unsound one.
+  const without = spec.filter((pass) => !(pass.label === "copy:stamp" && pass.sees.includes("copy")));
+  assert.ok(seen(spec, "copy", 14, true) && !seen(without, "copy", 14, true));
+  assert.ok(seen(spec, "copy", 14, false) && !seen(without, "copy", 14, false));
 
-  const changes: Record<string, { seenBy: keyof typeof observer; change: (target: string) => void }> = {
-    "a manifest is gone": { seenBy: "the plugin", change: (target) => fs.rmSync(path.join(target, "plugin.json")) },
+  const changes: Record<string, { sees: "plugin" | "copy" | "home"; change: (target: string) => void }> = {
+    "a manifest is gone": { sees: "plugin", change: (target) => fs.rmSync(path.join(target, "plugin.json")) },
     "a reference is missing": {
-      seenBy: "the plugin",
+      sees: "plugin",
       change: (target) => {
         const file = path.join(target, "agents", "release-manager.md");
         fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/mcpServers: .*\n/, ""));
       },
     },
-    "a command is gone": { seenBy: "the plugin", change: (target) => fs.rmSync(path.join(target, "commands"), { recursive: true, force: true }) },
-    "a skill's own file is changed": { seenBy: "the plugin", change: (target) => fs.writeFileSync(path.join(target, "skills", "review-pr", "checklist.md"), "- nothing\n") },
-    "a file Packdeck did not write appears": { seenBy: "the plugin", change: (target) => fs.writeFileSync(path.join(target, "extra.txt"), "x\n") },
-    "the copy is gone": { seenBy: "the copy's contents", change: () => fs.rmSync(copy, { recursive: true, force: true }) },
+    "a command is gone": { sees: "plugin", change: (target) => fs.rmSync(path.join(target, "commands"), { recursive: true, force: true }) },
+    "a skill's own file is changed": { sees: "plugin", change: (target) => fs.writeFileSync(path.join(target, "skills", "review-pr", "checklist.md"), "- nothing\n") },
+    "a file Packdeck did not write appears": { sees: "plugin", change: (target) => fs.writeFileSync(path.join(target, "extra.txt"), "x\n") },
+    "the copy is gone": { sees: "copy", change: () => fs.rmSync(copy, { recursive: true, force: true }) },
     "a file in the copy is edited in place": {
-      seenBy: "the copy's contents",
+      sees: "copy",
       change: () => {
         const file = path.join(copy, "agents", "release-manager.md");
         fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace('"other"', '"after"'));
       },
     },
     "the home leads elsewhere": {
-      seenBy: "the home route",
+      sees: "home",
       change: () => {
         fs.renameSync(homes.gemini, `${homes.gemini}-moved`);
         fs.symlinkSync(`${homes.gemini}-moved`, homes.gemini, "junction");
       },
     },
     "the copy is replaced": {
-      seenBy: "the copy's contents",
+      sees: "copy",
       change: () => {
         fs.rmSync(copy, { recursive: true, force: true });
         fs.mkdirSync(path.join(copy, "agents"), { recursive: true });
@@ -3047,10 +3056,16 @@ test("restore sends Antigravity no install when either side changes at any look 
       },
     },
   };
+  // Each change is made at the first look of every pass, and in the middle of each pass that observes it, and restore
+  // must send no install wherever the written order says it is seen.
   const failures: string[] = [];
-  for (const [name, { seenBy, change }] of Object.entries(changes)) {
-    for (const point of points) {
-      if (point > cutoff(model, seenBy)) continue;
+  for (const [name, { sees, change }] of Object.entries(changes)) {
+    const points = groups.flatMap((group, pass) => {
+      const middle = Math.floor((group.first + group.last) / 2);
+      return [{ pass, point: group.first, atStart: true }, ...(spec[pass].sees.includes(sees) && middle > group.first ? [{ pass, point: middle, atStart: false }] : [])];
+    });
+    for (const { pass, point, atStart } of points) {
+      if (!seen(spec, sees, pass, atStart)) continue;
       prepare();
       let count = -1;
       let fired = false;
@@ -3074,10 +3089,86 @@ test("restore sends Antigravity no install when either side changes at any look 
           fs.renameSync(`${homes.gemini}-moved`, homes.gemini);
         }
       }
-      if (!fired || installs.length > 0) failures.push(`${name} at look ${point}: ${fired ? "installed anyway" : "never fired"}`);
+      if (!fired || installs.length > 0) failures.push(`${name} at look ${point} (pass ${pass}, ${spec[pass].label}): ${fired ? "installed anyway" : "never fired"}`);
     }
   }
   assert.deepEqual(failures, []);
+});
+
+// The plugin agy would install from is read only on the route the writer wrote it by: with a folder above it made a
+// link to another place, restore reads nothing through it and sends agy no install.
+test("restore sends Antigravity no install from a plugin reached through a link", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const kit = path.join(root, "kit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
+  const homes = defaultHomes(root);
+  const installs: string[] = [];
+  let tamper = false;
+  const runner: CommandRunner = {
+    run: (agent, args) => {
+      if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
+        installs.push(args[2]);
+        const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+        fs.rmSync(copy, { recursive: true, force: true });
+        fs.cpSync(args[2], copy, { recursive: true });
+        const agentFile = path.join(copy, "agents", "release-manager.md");
+        if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
+      }
+      return success;
+    },
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+  const pack = engine.add(kit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  tamper = true;
+  engine.on("Work");
+  tamper = false;
+  installs.length = 0;
+  const marketplace = path.join(homes.packdeck, "generated", "marketplace");
+  fs.renameSync(marketplace, `${marketplace}-real`);
+  fs.symlinkSync(`${marketplace}-real`, marketplace, "junction");
+  const lines = engine.restore();
+  assert.deepEqual(installs, []);
+  assert.ok(lines.some((line) => line.includes("is reached through a link or its folder has moved, so it was not read")), lines.join("\n"));
+  assert.ok(!lines.some((line) => line.includes("reinstall the plugin there")), lines.join("\n"));
+});
+
+// A copy whose install failed is not one Packdeck has recorded as replaced, so restore names it without telling anyone
+// to reinstall the plugin over it.
+test("restore only names a copy that its own install failed to replace", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const kit = path.join(root, "kit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
+  const homes = defaultHomes(root);
+  let failing = false;
+  const runner: CommandRunner = {
+    run: (agent, args) => {
+      if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
+        if (failing) return { code: 1, stdout: "", stderr: "no" };
+        const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+        fs.rmSync(copy, { recursive: true, force: true });
+        fs.cpSync(args[2], copy, { recursive: true });
+        const agentFile = path.join(copy, "agents", "release-manager.md");
+        fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
+      }
+      return success;
+    },
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+  const pack = engine.add(kit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  failing = true;
+  const lines = engine.restore();
+  assert.ok(lines.some((line) => line.includes("Antigravity did not replace its copy")), lines.join("\n"));
+  assert.ok(lines.some((line) => line.includes("release-manager.md")), lines.join("\n"));
+  assert.ok(!lines.some((line) => line.includes("reinstall the plugin there")), lines.join("\n"));
 });
 
 // Without the agent command, restore tells you to install the plugin itself, and says so only after its last check of
@@ -3184,6 +3275,7 @@ test("restore advises installing the plugin only while the plugin is still the c
     }
     assert.ok(fired, "the change came at the audit's last listing");
     assert.ok(!advised(lines), lines.join("\n"));
+    assert.ok(!lines.some((line) => line.includes("reinstall the plugin there")), lines.join("\n"));
   }
 
   // A copy holding a part Packdeck can read beside one it cannot is not told to be reinstalled: the unreadable one may
@@ -3197,6 +3289,7 @@ test("restore advises installing the plugin only while the plugin is still the c
   lines = engine.restore();
   assert.ok(!advised(lines), lines.join("\n"));
   assert.ok(lines.some((line) => line.includes("could not be checked, so Packdeck does not know what it holds")), lines.join("\n"));
+  assert.ok(!lines.some((line) => line.includes("reinstall the plugin there")), lines.join("\n"));
 });
 
 // Restore says only that a location it could not check was not checked, and gives removal advice for a plugin copy only.
