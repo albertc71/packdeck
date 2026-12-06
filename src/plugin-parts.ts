@@ -34,7 +34,7 @@ function canonicalRoot(token: string): string {
 
 const MANIFESTS = [".claude-plugin/plugin.json", "plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"];
 // Every hook and tool server of one plugin root together brings at most this much from the pack.
-const SUPPORT_LIMITS = { files: 1000, bytes: 20 * 1024 * 1024 };
+export const SUPPORT_LIMITS = { files: 1000, bytes: 20 * 1024 * 1024 };
 // A copy of a generated plugin is read up to this much: a pack's own files are imported under the same limits.
 export const SOURCE_LIMITS = { files: 10000, bytes: 100 * 1024 * 1024 };
 // Front matter keys with which Claude Code runs programs for a command, a subagent or a skill.
@@ -125,9 +125,7 @@ export interface PluginParts {
   skills: TextFile[];
   hooks: ExecPart[];
   servers: ExecPart[];
-  // Files Packdeck keeps for these parts, relative to the plugin root.
-  files: string[];
-  // Of those, the manifests, configs, commands and subagents that declare parts, without the files the hooks and tool
+  // The manifests, configs, commands and subagents that declare parts, without the files the hooks and tool
   // servers run, so a caller keeping only some declarations can keep only their support.
   declarations: string[];
 }
@@ -409,6 +407,9 @@ interface RootContext {
   listings: Map<string, string[] | string>;
   digests: Map<string, string>;
   sets: Map<string, { files: Map<string, Buffer>; units: string[] } | string>;
+  // Whether a part declared in this file, relative to the root, is kept; a part that is not brings no files and
+  // spends none of the root's limit, so a part left out cannot leave a kept one without its files.
+  charges: (config: string) => boolean;
 }
 
 // Judges a program word: a file inside the plugin root, an installed program, or neither.
@@ -582,7 +583,7 @@ function hashOf(context: RootContext, part: { kind: string; config: string; key:
 }
 
 function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program" | "runWith">, declared: unknown, judged: Judged): ExecPart {
-  const support = judged.refused ? null : supportFiles(judged.named, context);
+  const support = judged.refused ? null : context.charges(part.config) ? supportFiles(judged.named, context) : { files: new Map<string, Buffer>(), units: [] };
   const refused = typeof support === "string" ? support : judged.refused;
   const kept = support && typeof support !== "string" ? support : null;
   const settled: Judged = refused ? { ...judged, refused, entryPoints: [], program: null, interpreter: null, runWith: null } : judged;
@@ -770,10 +771,11 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
 }
 
 // skillFiles are the SKILL.md files of the pack's skills under this root, relative to it; skillsOnly reads only them,
-// for skills under no plugin manifest, whose own folder stands as their root.
-export function readPluginParts(packId: string, root: string, filesRoot: string, reader = new PackReader(filesRoot), skillFiles: string[] = [], skillsOnly = false): PluginParts {
+// for skills under no plugin manifest, whose own folder stands as their root. charges is RootContext's: a caller
+// keeping only some declarations passes which, and reads the support of those alone.
+export function readPluginParts(packId: string, root: string, filesRoot: string, reader = new PackReader(filesRoot), skillFiles: string[] = [], skillsOnly = false, charges: (config: string) => boolean = () => true): PluginParts {
   const rootName = posix(path.relative(reader.filesRoot, path.resolve(root))) || ".";
-  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map() };
+  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), charges };
   const readConfig = (relative: string | null): { bytes: Buffer; record: Record<string, unknown> } | null => {
     if (!relative) return null;
     const bytes = reader.read(path.join(root, relative));
@@ -786,10 +788,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     const bytes = reader.read(path.join(root, file));
     return bytes ? [textFile(context, file, bytes, inText)] : [];
   });
-  if (skillsOnly) {
-    const support = [...new Set(inText.flatMap((part) => [...part.support.keys()]))].sort();
-    return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), files: support, declarations: [] };
-  }
+  if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [] };
   const manifestFile = MANIFESTS.find((file) => readConfig(file) !== null) ?? null;
   const record = manifestFile ? readConfig(manifestFile)!.record : {};
   const configs = new Set<string>(MANIFESTS.filter((file) => reader.read(path.join(root, file))));
@@ -837,8 +836,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     }
   }
   const declarations = [...new Set([...configs, ...commands.map((part) => part.file), ...agents.map((part) => part.file)])].sort();
-  const files = [...new Set([...declarations, ...[...hooks, ...servers].flatMap((part) => [...part.support.keys()])])].sort();
-  return { root, commands, agents, skills, hooks, servers, files, declarations };
+  return { root, commands, agents, skills, hooks, servers, declarations };
 }
 
 // The plugin roots of the manifests in a pack's files, for a plugin that brings parts and no skills. A manifest in a
