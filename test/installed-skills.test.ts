@@ -149,8 +149,21 @@ test("safe quarantine refuses .system, nested parents, and active symlink target
   // Refuses .system
   assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:cursor-system", relativePath: "builtin", harness: "cursor", enabled: false }), /read-only|system/i);
 
-  // Refuses parent containing nested skill
+  // Refuses parent containing nested skill (both via toggleInstalledSkill and no-harness skillSwitch)
+  writeSkill(path.join(cursorRoot, "cur-parent"), "cur-parent");
+  writeSkill(path.join(cursorRoot, "cur-parent", "cur-child"), "cur-child");
+  engine.scan();
   assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "parent-skill", harness: "grok", enabled: false }), /nested|read-only/i);
+  assert.throws(() => engine.skillSwitch("cur-parent", false, "installed:cursor"), /nested|read-only/i);
+
+  // No-harness skillSwitch on a Codex .system skill still toggles Codex config (matching main)
+  const codexRoot = homes.skillRoots.find((r) => r.id === "codex")!.path;
+  writeSkill(path.join(codexRoot, ".system", "sys-skill"), "sys-skill");
+  engine.scan();
+  engine.skillSwitch("sys-skill", false, "installed:codex");
+  assert.match(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /sys-skill.*enabled = false|enabled = false/s);
+  engine.skillSwitch("sys-skill", true, "installed:codex");
+  assert.doesNotMatch(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /sys-skill/);
 
   // Refuses to quarantine agents/shared-target because cursor/linked-copy links to it
   assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "shared-target", harness: "grok", enabled: false }), /Targeted by linked skill|links to it|read-only/i);
@@ -251,12 +264,14 @@ test("panel requests auto-scan, support custom roots with overlap/quarantine gua
   const requests = createPanelRequests(engine);
   assert.equal(requests["packdeck.snapshot"]().installed.length, 0);
 
-  // Overlapping custom root is refused (including drive root and case-variant on Windows)
+  // Overlapping custom root is refused (including drive root and case-variant on case-insensitive disks)
   assert.throws(() => requests["packdeck.customRoot.add"]({ path: root }), /overlaps/i);
   assert.throws(() => requests["packdeck.customRoot.add"]({ path: path.parse(root).root }), /overlaps/i);
   const claudeRoot = homes.skillRoots.find((r) => r.id === "claude")!.path;
   fs.mkdirSync(claudeRoot, { recursive: true });
-  assert.throws(() => requests["packdeck.customRoot.add"]({ path: claudeRoot.toUpperCase() }), /overlaps/i);
+  if (fs.existsSync(claudeRoot.toUpperCase())) {
+    assert.throws(() => requests["packdeck.customRoot.add"]({ path: claudeRoot.toUpperCase() }), /overlaps/i);
+  }
 
   // Library pack named "codex" or "pi" is NOT treated as an installed root
   const libPackDir = path.join(root, "pi");

@@ -303,39 +303,29 @@ export function openEngine(options: EngineOptions) {
       }
       const installedTargets = skills.filter((skill) => skill.packId.startsWith("installed:"));
       const libraryTargets = skills.filter((skill) => !skill.packId.startsWith("installed:"));
-      if (installedTargets.length > 0 && libraryTargets.length === 0) {
-        return engine.toggleInstalledMany({
-          items: installedTargets.map((skill) => ({
-            packId: skill.packId,
-            relativePath: skill.relativePath ?? path.basename(skill.directory),
-          })),
-          enabled,
-        });
-      }
-      if (installedTargets.length > 0 && libraryTargets.length > 0) {
-        const report = engine.toggleInstalledMany({
-          items: installedTargets.map((skill) => ({
-            packId: skill.packId,
-            relativePath: skill.relativePath ?? path.basename(skill.directory),
-          })),
-          enabled,
-        });
-        const remaining = loadSwitches(options.home).filter((item) => item.name !== name || !libraryTargets.some((s) => s.packId === item.packId));
-        const pending = [...remaining, ...libraryTargets.map((s) => ({ name, packId: s.packId, enabled }))];
-        const libReport = apply(options.home, options, { switches: pending });
-        saveSwitches(options.home, enabled ? remaining : pending);
-        return {
-          clashes: libReport.clashes,
-          effects: [...new Set([...report.effects, ...libReport.effects])],
-          commands: [...report.commands, ...libReport.commands],
-        };
-      }
-      const remaining = loadSwitches(options.home).filter((item) => item.name !== name || !chosen.has(item.packId));
+      const installedReport = installedTargets.length > 0
+        ? engine.toggleInstalledMany({
+            items: installedTargets.map((skill) => ({
+              packId: skill.packId,
+              relativePath: skill.relativePath ?? path.basename(skill.directory),
+              harness: "all",
+            })),
+            enabled,
+          })
+        : null;
+      if (libraryTargets.length === 0 && installedReport) return installedReport;
+      const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
+      const remaining = loadSwitches(options.home).filter((item) => item.name !== name || !libraryPackIds.has(item.packId));
       const pending = [...remaining];
-      for (const id of chosen) pending.push({ name, packId: id, enabled });
+      for (const id of libraryPackIds) pending.push({ name, packId: id, enabled });
       const report = apply(options.home, options, { switches: pending });
       saveSwitches(options.home, enabled ? remaining : pending);
-      return report;
+      if (!installedReport) return report;
+      return {
+        clashes: report.clashes,
+        effects: [...new Set([...installedReport.effects, ...report.effects])],
+        commands: [...installedReport.commands, ...report.commands],
+      };
     },
     skillSwitchMany(targets: Array<{ packId: string; relativePath?: string; name: string; harness?: HarnessId; enabled: boolean }>): ApplyReport {
       const allSkills = scanInstalled(options.homes, options.home);
@@ -511,7 +501,13 @@ export function openEngine(options: EngineOptions) {
           ops.push({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled });
         }
       }
-      if (ops.length === 0) return { clashes: clashes(options.home), effects: [], commands: [] };
+      if (ops.length === 0) {
+        if (input.items.length === 1 && input.items[0].harness === "all") {
+          const single = inventory.find((entry) => entry.packId === input.items[0].packId && entry.relativePath === input.items[0].relativePath);
+          if (single) throw new PackdeckError(single.states[0]?.detail ?? `${single.name} is read-only`);
+        }
+        return { clashes: clashes(options.home), effects: [], commands: [] };
+      }
       return engine.skillSwitchMany(ops);
     },
     addCustomSkillRoot(folderPath: string) {
