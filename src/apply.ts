@@ -245,7 +245,8 @@ export function restore(home: string, options: ApplyOptions): string[] {
     const plainPlace = (place: string) => missingPlainly(place, homePlace) || !reachedThroughLink(place, homePlace);
     const plugins = path.join(homePlace, "generated", "marketplace", "plugins");
     // Each plugin and staging folder the writer makes or replaces, checked where the writer uses it.
-    const allows = (slug: string, place?: string) => resolvedPlace(home) === homePlace && [path.join(plugins, slug), `${path.join(plugins, slug)}.next`, ...(place === undefined ? [] : [place])].every(plainPlace);
+    // null when the route is plain; otherwise the cause restore names: a moved home, or a link or an unreadable route.
+    const allows = (slug: string, place?: string): RouteCause | null => resolvedPlace(home) !== homePlace ? "moved" : [path.join(plugins, slug), `${path.join(plugins, slug)}.next`, ...(place === undefined ? [] : [place])].every(plainPlace) ? null : "link";
     const absent = (slug: string) => resolvedPlace(home) === homePlace && missingPlainly(path.join(plugins, slug), homePlace);
     const skipped: string[] = [];
     try {
@@ -367,22 +368,23 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       if (plainCopy(options.homes.gemini, gemini, slug) !== null) return "plain";
       return resolvedPlace(options.homes.gemini) === gemini && missingPlainly(copy, path.join(gemini, "plugins")) ? "absent" : "unchecked";
     };
-    // One observation: the route, then the leaf identity and the key the install is recorded under, then the route again,
-    // so what dispatch, the ownership record and the advice rest on is one plain route seen on both sides of it.
-    const observe = (): { state: "plain"; identity: string; key: string } | { state: "absent" | "unchecked" | "changed" } => {
+    // One observation: the route, then the parent as it resolves and the leaf identity, then the route again, so what
+    // dispatch, the ownership record and the advice rest on is one plain route seen on both sides of it. The key is built
+    // from the parent that was resolved, never from a lexical fallback, and the parent must resolve to the same place after.
+    const observe = (): { state: "plain"; identity: string; key: string } | { state: "absent" | "unchecked" | "unreadable" | "changed" } => {
       const first = route();
       if (first !== "plain") return { state: first };
+      const parent = resolvedPlace(path.dirname(copy));
       const identity = rootIdentity(copy);
-      const place = copyKey(copy);
       const second = route();
       if (second !== "plain") return { state: second };
       // The leaf is read again after the last route look, so a different plain folder that arrived under the same key
       // between them is not taken for the one first seen.
       const later = rootIdentity(copy);
-      // Plain needs a folder actually read both times and a parent that resolved, never a null read or a lexical key.
-      if (identity === null || resolvedPlace(path.dirname(copy)) === null) return { state: "unchecked" };
-      if (later === null) return { state: route() === "absent" ? "absent" : "unchecked" };
-      return later === identity && copyKey(copy) === place ? { state: "plain", identity: later, key: place } : { state: "changed" };
+      const parentLater = resolvedPlace(path.dirname(copy));
+      if (parent === null || identity === null) return { state: "unreadable" };
+      if (later === null) return { state: route() === "absent" ? "absent" : "unreadable" };
+      return later === identity && parentLater === parent ? { state: "plain", identity: later, key: path.join(parent, path.basename(copy)) } : { state: "changed" };
     };
     const before = route();
     const last = before === "plain" ? copyStamp(copy) : null;
@@ -404,7 +406,9 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     if (look.state !== "plain" || look.identity !== rootOfStamp(last)) {
       notices.push(look.state === "unchecked"
         ? `Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`
-        : `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
+        : look.state === "unreadable"
+          ? `Antigravity's copy at ${copy} could not be read, so Packdeck left it as it is; it may still run hooks or tool servers`
+          : `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
     }
     const key = look.key;
@@ -691,7 +695,7 @@ const CODEX_SERVERS = "codex-mcp.json";
 // and turns commands/ into skills when it installs the plugin. Returns notices for parts left out.
 // With dry given, nothing is written to disk: the files that declare hooks and tool servers, and the part files, are put
 // in dry by their place in the plugin instead, which is what a copy of this plugin may hold.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, route?: (place?: string) => boolean): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, route?: (place?: string) => RouteCause | null): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
@@ -701,14 +705,18 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   // The place itself is checked too, so a nested folder turned into a link is caught where it is written, and the staging
   // folder must still be the very directory this call made: a plain replacement is not written into or removed.
   let made: string | null = null;
-  const same = () => {
+  const stagingState = (): "same" | "replaced" | "gone" => {
     const now = fs.lstatSync(staging, { bigint: true, throwIfNoEntry: false });
-    return now !== undefined && `${now.dev}:${now.ino}` === made;
+    return now === undefined ? "gone" : `${now.dev}:${now.ino}` === made ? "same" : "replaced";
   };
   const routed = (place?: string) => {
     if (!route) return;
-    if (!route(place)) throw new RouteChanged(name);
-    if (made !== null && !same()) throw new RouteChanged(name, true);
+    const cause = route(place);
+    if (cause !== null) throw new RouteChanged(name, cause);
+    if (made !== null) {
+      const state = stagingState();
+      if (state !== "same") throw new RouteChanged(name, state);
+    }
   };
   if (!dry) {
     routed(staging);
@@ -931,7 +939,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     routed(directory);
     fs.renameSync(staging, directory);
   } catch (error) {
-    if (!dry && (!route || (route() && (made === null || same())))) removeTree(staging, true);
+    if (!dry && (!route || (route() === null && (made === null || stagingState() === "same")))) removeTree(staging, true);
     if (error instanceof RouteChanged) throw error;
     const message = error instanceof Error ? error.message : String(error);
     throw new PackdeckError(`${name} was not written: ${message}`);
@@ -940,13 +948,20 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
 }
 
 // A generated plugin whose way from Packdeck's home turned out to be a link, or whose home moved, while it was being written.
+type RouteCause = "link" | "moved" | "replaced" | "gone";
+const ROUTE_CAUSES: Record<RouteCause, string> = {
+  link: "reached through a link or its route could not be checked",
+  moved: "Packdeck's home has moved",
+  replaced: "its staging folder was replaced while it was written",
+  gone: "its staging folder disappeared while it was written",
+};
 class RouteChanged extends PackdeckError {
   readonly slug: string;
-  readonly replaced: boolean;
-  constructor(slug: string, replaced = false) {
-    super(replaced ? `${slug}'s staging folder was replaced while it was written, so it was not written` : `${slug} is reached through a link, its route could not be checked, or its home has moved, so it was not written`);
+  readonly cause: RouteCause;
+  constructor(slug: string, cause: RouteCause = "link") {
+    super(`${slug} was not written: ${ROUTE_CAUSES[cause]}`);
     this.slug = slug;
-    this.replaced = replaced;
+    this.cause = cause;
   }
 }
 
@@ -954,7 +969,7 @@ class RouteChanged extends PackdeckError {
 // kept, which only restore asks for, receives per plugin name every file the plugin was written with: the text of its
 // manifests, commands, subagents and skill instructions, and the digest of every other file.
 // With route given, a plugin whose route is not plain is skipped and its name put in skipped; the others are still written.
-export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string) => boolean; absent: (slug: string) => boolean; skipped: string[] }): string[] {
+export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[] }): string[] {
   const packs = loadPacks(home);
   // Under a route, only a plugin confirmed absent on a plain route is left out: a dangling link, an unreadable path or
   // a missing leaf below a link is checked, and skipped by name when it is not plain, never taken for a plugin that was
@@ -963,8 +978,9 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
     .filter((profile) => route ? !route.absent(pluginSlug(profile.name)) : fs.existsSync(path.join(home, "generated", "marketplace", "plugins", pluginSlug(profile.name))))
     .flatMap((profile) => {
       const slug = pluginSlug(profile.name);
-      if (route && !route.allows(slug)) {
-        route.skipped.push(`${slug} (reached through a link, not checkable, or Packdeck's home has moved)`);
+      const refused = route?.allows(slug) ?? null;
+      if (route && refused !== null) {
+        route.skipped.push(`${slug} (${ROUTE_CAUSES[refused]})`);
         return [];
       }
       const files = kept ? new Map<string, Buffer | string>() : undefined;
@@ -974,7 +990,7 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
       } catch (error) {
         if (!(route && error instanceof RouteChanged)) throw error;
         kept?.delete(slug);
-        route.skipped.push(error.replaced ? `${slug} (its staging folder was replaced while it was written)` : `${slug} (reached through a link, not checkable, or Packdeck's home has moved)`);
+        route.skipped.push(`${slug} (${ROUTE_CAUSES[error.cause]})`);
         return [];
       }
     });
@@ -1099,13 +1115,38 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   return found;
 }
 
+// The version of a staged plugin: every file by its relative name and bytes, listed and read under the route check. A link,
+// an entry that is neither plain file nor folder, a listing that fails or a read that does not find the very file listed
+// is refused, never skipped, so the version cannot name a plugin that holds something it did not hash.
 function contentHash(directory: string, check?: (place: string) => void): string {
   const hash = createHash("sha256");
-  check?.(directory);
-  for (const file of listSkillFiles(directory)) {
-    check?.(path.join(directory, file));
-    const bytes = fs.readFileSync(path.join(directory, file));
-    hash.update(`${file}\0${bytes.length}\0`).update(bytes);
+  const files: string[] = [];
+  const list = (folder: string, relative: string) => {
+    check?.(folder);
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      if (entry.name === ".git" || entry.name === "node_modules") continue;
+      const place = path.join(folder, entry.name);
+      check?.(place);
+      const stat = fs.lstatSync(place);
+      const name = relative === "" ? entry.name : `${relative}/${entry.name}`;
+      if (stat.isDirectory()) list(place, name);
+      else if (stat.isFile()) files.push(name);
+      else throw new PackdeckError(`${place} is a link or not a plain file, so the plugin's version was not read`);
+    }
+  };
+  list(directory, "");
+  for (const name of files.sort()) {
+    const place = path.join(directory, ...name.split("/"));
+    check?.(place);
+    const fd = fs.openSync(place, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      if (!fs.fstatSync(fd).isFile()) throw new PackdeckError(`${place} is not a plain file, so the plugin's version was not read`);
+      const bytes = fs.readFileSync(fd);
+      check?.(place);
+      hash.update(`${name}\0${bytes.length}\0`).update(bytes);
+    } finally {
+      fs.closeSync(fd);
+    }
   }
   return hash.digest("hex");
 }
