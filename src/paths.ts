@@ -47,13 +47,21 @@ export function skillRootMeta(skill: { packId: string; rootId?: string; harnesse
 }
 
 export function pathsOverlap(a: string, b: string): boolean {
+  const fold = process.platform === "win32" || process.platform === "darwin";
   const norm = (value: string) => {
     const resolved = path.resolve(value);
-    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    return fold ? resolved.toLowerCase() : resolved;
   };
   const left = norm(a);
   const right = norm(b);
-  return insideSource(left, right) || insideSource(right, left);
+  if (insideSource(left, right) || insideSource(right, left)) return true;
+  try {
+    const realLeft = norm(fs.realpathSync(a));
+    const realRight = norm(fs.realpathSync(b));
+    return insideSource(realLeft, realRight) || insideSource(realRight, realLeft);
+  } catch {
+    return false;
+  }
 }
 
 export function defaultHomes(home = os.homedir()): Homes {
