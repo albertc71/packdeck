@@ -4171,14 +4171,18 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
     const skipped: string[] = [];
     let checks = 0;
     // A stand-in for restore's route check that answers as told and, like it, reports the staging folder as it saw it.
-    const allows = (slug: string, place?: string, seen?: { looks: (fs.BigIntStats | "absent")[] }) => {
+    const allows = (slug: string, place?: string, seen?: { looks: (fs.BigIntStats | "absent")[]; places?: Map<string, (fs.BigIntStats | "absent")[]> }) => {
       const stage = `${path.join(plugins, slug)}.next`;
       if (seen) {
-        try {
-          seen.looks.push(lstat(stage, { bigint: true }));
-        } catch {
-          seen.looks.push("absent");
-        }
+        const sight = (where: string): fs.BigIntStats | "absent" => {
+          try {
+            return lstat(where, { bigint: true });
+          } catch {
+            return "absent";
+          }
+        };
+        seen.looks.push(sight(stage));
+        for (const where of [path.join(plugins, slug), stage, ...(place === undefined ? [] : [path.resolve(place)])]) seen.places?.set(where, [...(seen.places.get(where) ?? []), sight(where)]);
       }
       checks += 1;
       const plain = !refused(checks);
@@ -4263,6 +4267,153 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
   }
   assert.ok(cleaned > 0, "a refusal followed by an accepted check cleaned the staging folder");
   assert.equal(movedAside, 1, "the lasting refusal before publication left the plugin aside, whole");
+});
+
+// Source: review of restore's publication backup. Restore drives the writer with a stand-in route check that answers
+// plainly and reports each place as it is, like restore's own; act runs once at the named moment of the publication.
+// What a folder holds, or null when it is gone, so a removed folder fails as an outcome rather than a lookup error.
+const listing = (folder: string): string[] | null => (fs.existsSync(folder) ? fs.readdirSync(folder) : null);
+
+function backupRun(t: test.TestContext, moment: "aside" | "published", act: (paths: { plugin: string; previous: string }) => void, refuseAfterAside = false) {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
+  const plugin = path.join(plugins, "pd-work");
+  const previous = `${plugin}.previous`;
+  const snapshot = path.join(path.dirname(homes.packdeck), "plugin-before");
+  fs.cpSync(plugin, snapshot, { recursive: true });
+  const lstat = fs.lstatSync;
+  let asideDone = false;
+  let refused = false;
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    const moved = path.resolve(String(from)) === plugin && path.resolve(String(to)) === previous;
+    const published = path.resolve(String(to)) === plugin && path.resolve(String(from)) === `${plugin}.next`;
+    if ((moment === "aside" && moved) || (moment === "published" && published)) act({ plugin, previous });
+    if (moved) asideDone = true;
+  });
+  const allows = (slug: string, place?: string, seen?: { looks: (fs.BigIntStats | "absent")[]; places?: Map<string, (fs.BigIntStats | "absent")[]> }) => {
+    const stage = `${path.join(plugins, slug)}.next`;
+    if (seen) {
+      const sight = (where: string): fs.BigIntStats | "absent" => {
+        try {
+          return lstat(where, { bigint: true });
+        } catch {
+          return "absent";
+        }
+      };
+      seen.looks.push(sight(stage));
+      for (const where of [path.join(plugins, slug), stage, ...(place === undefined ? [] : [path.resolve(place)])]) seen.places?.set(where, [...(seen.places.get(where) ?? []), sight(where)]);
+    }
+    // The first check after the move aside is refused, as a link that came and went.
+    if (refuseAfterAside && asideDone && !refused) {
+      refused = true;
+      return "link" as const;
+    }
+    return null;
+  };
+  const skipped: string[] = [];
+  const left: string[] = [];
+  writeProfilePlugins(homes.packdeck, [], new Map(), new Map(), { allows, absent: () => false, skipped, left } as Parameters<typeof writeProfilePlugins>[4]);
+  mock.mock.restore();
+  const tree = (root: string): string[] => fs.existsSync(root) ? (fs.readdirSync(root, { recursive: true }) as string[]).sort().map((name) => {
+    const place = path.join(root, name);
+    return fs.statSync(place).isDirectory() ? `${name}/` : `${name}=${fs.readFileSync(place).toString("base64")}`;
+  }) : [];
+  return { plugin, previous, snapshot, skipped, left, tree, homes, engine };
+}
+
+test("restore puts back only the very folder it moved aside, and only into a free plugin name", (t) => {
+  // Another folder put at the aside name after the move: it is neither put back nor removed, and the plugin moved is kept.
+  {
+    const run = backupRun(t, "aside", ({ previous }) => {
+      fs.renameSync(previous, `${previous}-moved`);
+      fs.mkdirSync(previous);
+      fs.writeFileSync(path.join(previous, "keep.txt"), "not Packdeck's");
+    }, true);
+    assert.deepEqual(listing(run.previous), ["keep.txt"], "the other folder was not put back or removed");
+    assert.equal(fs.existsSync(run.plugin), false, "nothing was put in the plugin's place");
+    assert.deepEqual(run.tree(`${run.previous}-moved`), run.tree(run.snapshot), "the plugin moved aside is whole");
+    assert.ok(run.skipped.some((line) => line.includes("the folder there now is not the one moved, so nothing was put back or removed")), run.skipped.join(" | "));
+  }
+  // Another folder at the plugin's name: the plugin moved aside stays whole there, and the other folder is left.
+  {
+    const run = backupRun(t, "aside", ({ plugin }) => {
+      fs.mkdirSync(plugin);
+      fs.writeFileSync(path.join(plugin, "keep.txt"), "not Packdeck's");
+    });
+    assert.deepEqual(listing(run.plugin), ["keep.txt"], "the folder at the plugin's name was not replaced");
+    assert.deepEqual(run.tree(run.previous), run.tree(run.snapshot), "the plugin moved aside is whole");
+    assert.ok(run.skipped.some((line) => line.includes("left there whole, since another folder now holds the plugin's name")), run.skipped.join(" | "));
+  }
+});
+
+test("restore removes the plugin it replaced only when the aside folder is still the one moved there", (t) => {
+  const run = backupRun(t, "published", ({ previous }) => {
+    fs.rmSync(previous, { recursive: true, force: true });
+    fs.mkdirSync(previous);
+    fs.writeFileSync(path.join(previous, "keep.txt"), "not Packdeck's");
+  });
+  assert.equal(fs.existsSync(path.join(run.plugin, "codex-mcp.json")), false, "the new plugin was published");
+  assert.deepEqual(listing(run.previous), ["keep.txt"], "the other folder was not removed");
+  assert.deepEqual(run.skipped, []);
+  assert.ok(run.left.some((line) => line.includes("pd-work") && line.includes("is no longer the one moved there, so it was not removed")), run.left.join(" | "));
+});
+
+test("restore and allow leave a folder already at the aside name alone", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const previous = `${plugin}.previous`;
+  fs.mkdirSync(previous);
+  fs.writeFileSync(path.join(previous, "keep.txt"), "not Packdeck's");
+  engine.allowPart(part.id, part.hash);
+  assert.deepEqual(listing(previous), ["keep.txt"], "allow did not remove it");
+  assert.ok(fs.existsSync(path.join(plugin, "codex-mcp.json")), "allow wrote the plugin");
+  const lines = engine.restore();
+  assert.deepEqual(listing(previous), ["keep.txt"], "restore did not take or remove it");
+  assert.ok(fs.existsSync(path.join(plugin, "codex-mcp.json")), "the plugin restore could not swap stays as it was");
+  assert.ok(lines.some((line) => line.includes("pd-work (a name it is published under or its earlier plugin is moved aside to is held")), lines.join(String.fromCharCode(10)));
+});
+
+test("restore names a plugin left only under the aside name, without putting it back or removing it", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const previous = `${plugin}.previous`;
+  fs.renameSync(plugin, previous);
+  const before = fs.readdirSync(previous, { recursive: true }).sort();
+  const lines = engine.restore();
+  assert.equal(fs.existsSync(plugin), false, "it was not put back");
+  assert.deepEqual(fs.readdirSync(previous, { recursive: true }).sort(), before, "it was not changed or removed");
+  assert.ok(lines.some((line) => line.includes("pd-work is not in its place, and something is at pd-work.previous")), lines.join(String.fromCharCode(10)));
+});
+
+test("restore reports a replaced plugin it left aside, after it finishes and when a later step fails", (t) => {
+  for (const failing of [false, true]) {
+    const { homes, engine, notes } = withRunner(t, () => {});
+    const part = notes();
+    engine.allowPart(part.id, part.hash);
+    const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+    const previous = `${plugin}.previous`;
+    const rename = fs.renameSync;
+    const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (failing && String(to).endsWith("state.json")) throw new Error("the state file could not be saved");
+      rename(from, to);
+      if (path.resolve(String(to)) === plugin && path.resolve(String(from)) === `${plugin}.next`) {
+        fs.rmSync(previous, { recursive: true, force: true });
+        fs.mkdirSync(previous);
+      }
+    });
+    const said = "Packdeck's generated plugin pd-work: the folder at pd-work.previous, where its earlier plugin was moved aside, is no longer the one moved there";
+    if (failing) assert.throws(() => engine.restore(), (error: Error) => error.message.includes("the state file could not be saved") && error.message.includes(said));
+    else assert.ok(engine.restore().some((line) => line.includes(said)));
+    assert.ok(fs.existsSync(previous), "the other folder was not removed");
+    mock.mock.restore();
+  }
 });
 
 // A link that appears at the staging folder after the first file is written takes the rest of the writes: none of them
