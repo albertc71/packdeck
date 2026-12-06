@@ -286,14 +286,25 @@ function listed(value: unknown): string[] {
 export function gateFrontMatter(bytes: Buffer, checkpoint?: () => void): { bytes: Buffer; removed: string[]; values: Map<string, unknown> } | null {
   const text = bytes.toString("utf8");
   const lines = text.split(/(?<=\n)/);
-  const plain = (line: string) => line.replace(/\r?\n$/, "");
+  // Every pass over the lines checks for a stop every 1024 lines, so a long front matter cannot carry the scan past one.
+  let scanned = 0;
+  const tick = () => {
+    if (checkpoint && ++scanned % 1024 === 0) checkpoint();
+  };
+  const plain = (line: string) => {
+    tick();
+    return line.replace(/\r?\n$/, "");
+  };
   if (plain(lines[0]?.replace(/^﻿/, "") ?? "").trim() !== "---") {
     // Front matter must open the file; one opened after blank lines is refused rather than guessed about.
     return lines.find((line) => plain(line).trim() !== "")?.replace(/^﻿/, "").trim() === "---" ? null : { bytes, removed: [], values: new Map() };
   }
   const end = lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)\s*$/.test(plain(line)));
   if (end < 0) return null;
-  const continues = (line: string) => /^[ \t]/.test(line) || /^-(?:[ \t]|$)/.test(plain(line)) || plain(line).trim() === "";
+  const continues = (line: string) => {
+    tick();
+    return /^[ \t]/.test(line) || /^-(?:[ \t]|$)/.test(plain(line)) || plain(line).trim() === "";
+  };
   const kept: string[] = [lines[0]];
   const removed = new Set<string>();
   // Each removed key's value as readBlockValue reads it; undefined when it is in a form Packdeck does not read.
@@ -616,6 +627,9 @@ const refusedAs = (refused: string): Judged => ({ refused, named: [], entryPoint
 // since walking it for the hash could run out of stack.
 const NESTED = "nested too deep or too wide";
 const nestedTooDeep = refusedAs(`it nests lists or maps more than ${DEEPEST} deep or holds more than ${WIDEST} values in one, more than Packdeck reads`);
+// The longest matcher Packdeck reads. One it writes names a few tools; a longer one is refused, in listing and in the copy
+// audit alike, so a matcher repeated for every hook of its group cannot multiply into work or memory.
+const MATCHER_MAX = 512;
 // The fields Packdeck reads and writes for a hook; another, such as Codex's commandWindows or a shell choice, could
 // change what runs, so a hook setting one is refused rather than written without it.
 const HOOK_FIELDS = new Set(["type", "command", "timeout"]);
@@ -740,6 +754,7 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         if (nested) judged = nestedTooDeep;
         else if (!EVENT_NAME.test(event)) judged = refusedAs("its event is not a plain event name");
         else if (oddMatcher) judged = refusedAs("its matcher is not text, so Packdeck cannot tell which tools it runs for");
+        else if (matcher !== undefined && matcher.length > MATCHER_MAX) judged = refusedAs(`its matcher is longer than ${MATCHER_MAX} characters, longer than Packdeck reads`);
         else if (entry.type !== "command" || typeof entry.command !== "string" || !entry.command.trim()) judged = refusedAs(`it is a ${typeof entry.type === "string" ? literal(entry.type) : "untyped"} hook; Packdeck switches on only command hooks`);
         else if (entry.timeout !== undefined && !(typeof entry.timeout === "number" && entry.timeout > 0)) judged = refusedAs("its timeout is not a number of seconds");
         else if (Object.keys(entry).some((field) => !HOOK_FIELDS.has(field))) judged = refusedAs(`it sets ${Object.keys(entry).filter((field) => !HOOK_FIELDS.has(field)).map(literal).join(", ")}, which Packdeck does not write, so the hook would not run as shown`);
@@ -1096,12 +1111,15 @@ const ROUTE_KEYS = ["hooks", "mcpServers", "commands", "agents", "skills"];
 type Declaration = { kind: ExecPart["kind"]; name: string; text: string; unverified?: string };
 
 const TOO_BIG = "nested too deep or too wide for Packdeck to read";
+// A tool server Packdeck writes for a script of the pack starts through the script's interpreter and at most one option
+// before the server's own arguments, so a copy's list may hold that many more than the source limit allows.
+const audited = (value: unknown) => beyondLimits(value, () => {}, DEEPEST, WIDEST + 2);
 const unverifiedAs = (kind: ExecPart["kind"], what: string): Declaration => ({ kind, name: "", text: "", unverified: what });
 // A matcher is classified once for its group, not once for each hook in it.
 const hookDeclaration = (form: Target, event: string, matcher: unknown, entry: unknown): Declaration =>
-  beyondLimits(entry) ? { kind: "hook", name: `hook on ${event}`, text: "", unverified: `a hook on ${event} ${TOO_BIG}` } : { kind: "hook", name: `hook on ${event}`, text: canonical({ form, kind: "hook", event, matcher: matcher ?? null, entry }) };
+  audited(entry) ? { kind: "hook", name: `hook on ${event}`, text: "", unverified: `a hook on ${event} ${TOO_BIG}` } : { kind: "hook", name: `hook on ${event}`, text: canonical({ form, kind: "hook", event, matcher: matcher ?? null, entry }) };
 const serverDeclaration = (form: Target, name: string, entry: unknown): Declaration =>
-  beyondLimits(entry) ? { kind: "server", name: `tool server ${name}`, text: "", unverified: `a tool server ${name} ${TOO_BIG}` } : { kind: "server", name: `tool server ${name}`, text: canonical({ form, kind: "server", name, entry }) };
+  audited(entry) ? { kind: "server", name: `tool server ${name}`, text: "", unverified: `a tool server ${name} ${TOO_BIG}` } : { kind: "server", name: `tool server ${name}`, text: canonical({ form, kind: "server", name, entry }) };
 
 // Each hook and tool server a declaration value holds, or null when the whole value is not in a shape Packdeck writes,
 // so where one declaration ends and the next begins cannot be told. An item or event whose own shape is not one
@@ -1113,7 +1131,11 @@ function readDeclarations(form: Target, kind: ExecPart["kind"], value: unknown, 
     const servers = inText ? value : isMap(value) ? value.mcpServers : null;
     if (Array.isArray(servers) && inText) {
       for (const item of servers) {
-        if (typeof item === "string") continue;
+        // A named reference to a server declared elsewhere decides which server runs here, so it is compared by its name.
+        if (typeof item === "string") {
+          out.push({ kind: "server", name: `tool server reference ${item}`, text: canonical({ form, kind: "server", reference: item }) });
+          continue;
+        }
         if (!isMap(item) || Object.keys(item).length !== 1) {
           out.push(unverifiedAs("server", "a tool server list item Packdeck cannot read"));
           continue;
@@ -1138,7 +1160,7 @@ function readDeclarations(form: Target, kind: ExecPart["kind"], value: unknown, 
         if (isMap(item) && Array.isArray(item.hooks)) {
           // Packdeck writes a matcher as text or not at all; one in another shape, checked once here, leaves the group's
           // hooks uncompared and is reported once.
-          if (item.matcher !== undefined && item.matcher !== null && typeof item.matcher !== "string") out.push(unverifiedAs("hook", `a group of hooks on ${event} with a matcher that is not text`));
+          if (item.matcher !== undefined && (typeof item.matcher !== "string" || item.matcher.length > MATCHER_MAX)) out.push(unverifiedAs("hook", `a group of hooks on ${event} with a matcher that is not text or is longer than Packdeck reads`));
           else for (const entry of item.hooks) out.push(hookDeclaration(form, event, item.matcher, entry));
         } else if (!grouped && isMap(item)) out.push(hookDeclaration(form, event, null, item));
         else out.push(unverifiedAs("hook", `a group of hooks on ${event} Packdeck cannot read`));
@@ -1359,8 +1381,8 @@ export function readPayload(source: PayloadSource): Payload {
       if (value === undefined) return;
       const items = Array.isArray(value) ? value : [value];
       // A route past what Packdeck reads is already named; the places in it that are plain text are still followed, so
-      // the files they name are audited, unless the list is too long to look through.
-      if (deep.has(key) && (!Array.isArray(value) || items.length > WIDEST)) return;
+      // the files they name are audited, each under the same limit on places as any other route.
+      if (deep.has(key) && !Array.isArray(value)) return;
       for (const item of items) {
         const relative = typeof item === "string" ? underRoot(item) : null;
         if (relative === null && deep.has(key)) continue;
