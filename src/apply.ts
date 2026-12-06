@@ -152,14 +152,22 @@ export function apply(
 // Notices naming each agent copy that still holds a hook or tool server without a current yes.
 // A switch, removal or deny has already taken effect when this runs, so an audit that fails is named beside that
 // result rather than hiding it.
-export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], verified?: string[]): string[] {
+export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], verified?: Verified[]): string[] {
   try {
-    // Restore passes the copies it verified a plugin for; only those are told to be reinstalled.
-    return activeCopies(home, homes, approvals, inventory, profiles).map((item) => (verified === undefined || verified.some((folder) => path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep)) ? activeLine(item) : bareLine(item)));
+    // Restore passes the copies it verified a plugin for, which it checks again here; only those are told to be
+    // reinstalled, a location it could not check is only said to be unchecked, and any other copy is only said to be left.
+    const folders = verified?.filter((item) => item.ok()).map((item) => item.copy);
+    return activeCopies(home, homes, approvals, inventory, profiles).map((item) => {
+      if (folders === undefined || folders.some((folder) => path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep))) return activeLine(item);
+      return item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : bareLine(item);
+    });
   } catch (error) {
     return [`the agents' copies could not be checked: ${errorMessage(error)}`];
   }
 }
+
+// A copy restore verified a plugin for, and whether that plugin is still the clean one Packdeck wrote.
+type Verified = { copy: string; ok: () => boolean };
 
 // A copy restore verified no plugin to replace it with is not told to be reinstalled.
 const bareLine = ({ id, where }: { id: string; where: string }) => `${id} is still in ${where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
@@ -176,7 +184,7 @@ export function restore(home: string, options: ApplyOptions): string[] {
   saveApprovals(home, []);
   const inventory: Inventory = new Map();
   const kept = new Map<string, Map<string, Buffer>>();
-  const verified: string[] = [];
+  const verified: Verified[] = [];
   try {
     writeProfilePlugins(home, [], inventory, kept);
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
@@ -193,7 +201,7 @@ export function restore(home: string, options: ApplyOptions): string[] {
   }
 }
 
-function cleanAll(home: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer>>, verified: string[]): string[] {
+function cleanAll(home: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer>>, verified: Verified[]): string[] {
   const notices: string[] = [];
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
   // wrote and not from the disk after; a copy holding exactly that is clean, and a copy holding anything else, a
@@ -223,21 +231,33 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     const copy = plainCopy(options.homes.gemini, gemini, slug);
     const present = copy === null ? [] : holding(copy, slug);
     if (copy !== null && present.length === 0) continue;
-    // The plugin agy would install from is read as it is now and held to what the writer wrote, manifests included. It is
-    // read before the ownership check, which stays the last check before agy is sent, since the read can outlast it.
-    let problem = copy === null ? null : keptFor(slug).problem;
-    if (copy !== null && problem === null) {
-      const found = unexpectedPayload(readPayload(folderSource(path.join(home, "generated", "marketplace", "plugins", slug))), keptFor(slug).source);
-      if (found.length > 0) problem = `Packdeck's plugin ${slug} is not the clean plugin Packdeck wrote where agy would install it from: ${found.map((item) => `${item.what} in ${item.file}`).join(", ")}`;
-    }
+    // The plugin agy would install from is read as it is now and held to what the writer wrote: every manifest and
+    // retained reference byte for byte, and nothing else that runs. It is read before the ownership check, which comes
+    // next because that scan can outlast the read, and once more after it, so agy is sent only a plugin read just now.
+    const published = path.join(home, "generated", "marketplace", "plugins", slug);
+    const sourceProblem = (): string | null => {
+      const kept = keptFor(slug);
+      if (kept.problem) return kept.problem;
+      const source = folderSource(published);
+      const found = unexpectedPayload(readPayload(source), kept.source).map((item) => `${item.what} in ${item.file}`);
+      for (const [file, bytes] of written.get(slug) ?? []) {
+        const now = source.read(file);
+        if (!Buffer.isBuffer(now) || !now.equals(bytes)) found.push(`${file} is not as Packdeck wrote it`);
+      }
+      return found.length > 0 ? `Packdeck's plugin ${slug} is not the clean plugin Packdeck wrote where agy would install it from: ${found.join(", ")}` : null;
+    };
+    let problem = copy === null ? null : sourceProblem();
     const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
     if (refusal) notices.push(refusal);
     if (copy === null || refusal) continue;
+    // A copy that has gone since it was read has nothing to replace.
+    if (!fs.existsSync(copy) && missingPlainly(copy, path.join(gemini, "plugins"))) continue;
+    problem ??= sourceProblem();
     if (problem) {
       notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}, and was not replaced: ${problem}`);
       continue;
     }
-    verified.push(copy);
+    verified.push({ copy, ok: () => sourceProblem() === null });
     if (!options.registerWithCli || !options.runner) {
       notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${path.join(home, "generated", "marketplace", "plugins", slug)} to replace it`);
     } else {
