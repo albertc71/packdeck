@@ -315,7 +315,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     const publication = path.join(homePlace, "generated", "marketplace", "plugins", slug);
     const published = publication;
     const publicationLink = (): string | null =>
-      resolvedPlace(home) === homePlace && !reachedThroughLink(publication, homePlace) ? null : `Packdeck's plugin ${slug} is reached through a link or its folder has moved, so it was not read`;
+      resolvedPlace(home) === homePlace && !reachedThroughLink(publication, homePlace) ? null : `Packdeck's plugin ${slug} was not read: ${resolvedPlace(home) === null ? "its home could not be resolved" : "it is reached through a link or its folder has moved"}`;
     let sourceRoot: string | null = null;
     const sourceProblem = (): string | null => {
       const kept = keptFor(slug);
@@ -400,7 +400,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     }
     // Seen absent on a route that is plain after the copy was looked at: finished cleanup.
     if (after === "absent") continue;
-    if (stamped === null || last !== stamped) {
+    if (stamped === null || last === null) {
+      notices.push(`Antigravity's copy at ${copy} could not be read to confirm it is the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
+      continue;
+    }
+    if (last !== stamped) {
       notices.push(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
     }
@@ -953,7 +957,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     routed(directory);
     fs.renameSync(staging, directory);
   } catch (error) {
-    if (!dry && (!route || (route() === null && (made === null || stagingState() === "same")))) removeTree(staging, true);
+    try {
+      if (!dry && (!route || (route() === null && (made === null || stagingState() === "same")))) removeTree(staging, true);
+    } catch (cleanup) {
+      // The refusal stays the reason the plugin was skipped; the folder that could not be cleaned is named beside it.
+      if (error instanceof RouteChanged) {
+        error.cleanup = errorMessage(cleanup);
+        throw error;
+      }
+      throw cleanup;
+    }
     if (error instanceof RouteChanged) throw error;
     const message = error instanceof Error ? error.message : String(error);
     throw new PackdeckError(`${name} was not written: ${message}`);
@@ -974,6 +987,7 @@ const ROUTE_CAUSES: Record<RouteCause, string> = {
 class RouteChanged extends PackdeckError {
   readonly slug: string;
   readonly cause: RouteCause;
+  cleanup?: string;
   constructor(slug: string, cause: RouteCause = "link") {
     super(`${slug} was not written: ${ROUTE_CAUSES[cause]}`);
     this.slug = slug;
@@ -1006,7 +1020,7 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
       } catch (error) {
         if (!(route && error instanceof RouteChanged)) throw error;
         kept?.delete(slug);
-        route.skipped.push(`${slug} (${ROUTE_CAUSES[error.cause]})`);
+        route.skipped.push(`${slug} (${ROUTE_CAUSES[error.cause]}${error.cleanup === undefined ? "" : `; its staging folder could not be cleaned: ${error.cleanup}`})`);
         return [];
       }
     });
@@ -1136,34 +1150,35 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
 // is refused, never skipped, so the version cannot name a plugin that holds something it did not hash.
 function contentHash(directory: string, check?: (place: string) => void): string {
   const hash = createHash("sha256");
-  const files: string[] = [];
+  const files: { name: string; identity: string }[] = [];
   const list = (folder: string, relative: string) => {
     check?.(folder);
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
       if (entry.name === ".git" || entry.name === "node_modules") continue;
       const place = path.join(folder, entry.name);
       check?.(place);
-      const stat = fs.lstatSync(place);
+      const stat = fs.lstatSync(place, { bigint: true });
       const name = relative === "" ? entry.name : `${relative}/${entry.name}`;
       if (stat.isDirectory()) list(place, name);
-      else if (stat.isFile()) files.push(name);
+      else if (stat.isFile()) files.push({ name, identity: `${stat.dev}:${stat.ino}` });
       else throw new PackdeckError(`${place} is a link or not a plain file, so the plugin's version was not read`);
     }
   };
   list(directory, "");
-  for (const name of files.sort()) {
+  for (const { name, identity } of files.sort((one, other) => (one.name < other.name ? -1 : one.name > other.name ? 1 : 0))) {
     const place = path.join(directory, ...name.split("/"));
     check?.(place);
-    const listed = fs.lstatSync(place, { bigint: true });
-    if (!listed.isFile()) throw new PackdeckError(`${place} is not a plain file, so the plugin's version was not read`);
+    // The identity is the one seen when the file was listed, so a different plain file put in its place is refused.
+    const same = (stat: fs.BigIntStats) => stat.isFile() && `${stat.dev}:${stat.ino}` === identity;
     // Nonblocking and no-follow where supported, so a pipe or link put in the file's place is refused at the open.
     const fd = fs.openSync(place, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
     try {
       const opened = fs.fstatSync(fd, { bigint: true });
-      if (!opened.isFile() || opened.dev !== listed.dev || opened.ino !== listed.ino) throw new PackdeckError(`${place} is not the file that was listed, so the plugin's version was not read`);
+      if (!same(opened)) throw new PackdeckError(`${place} is not the file that was listed, so the plugin's version was not read`);
       check?.(place);
       const bytes = fs.readFileSync(fd);
       check?.(place);
+      if (!same(fs.lstatSync(place, { bigint: true }))) throw new PackdeckError(`${place} changed while it was read, so the plugin's version was not read`);
       hash.update(`${name}\0${bytes.length}\0`).update(bytes);
     } finally {
       fs.closeSync(fd);
@@ -1804,6 +1819,7 @@ function foreignAntigravityCopy(configured: string, home: string, state: StateFi
   // plugin's too, so a takeover or release never switches a plugin in another home; only the ownership rule below is
   // for names a profile plugin can have.
   const copy = path.join(home, "plugins", slug);
+  if (resolvedPlace(configured) === null) return `Antigravity's copy at ${copy} could not be checked, since the way to the Antigravity home could not be resolved, so Packdeck left it as it is; it may still run hooks or tool servers`;
   if (resolvedPlace(configured) !== home) return `Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere, a folder on the way to it is a link, or the way to it could not be resolved, so Packdeck left it as it is; it may still run hooks or tool servers`;
   if (!isPluginSlug(slug)) return null;
   try {
@@ -1824,7 +1840,8 @@ function foreignAntigravityCopy(configured: string, home: string, state: StateFi
 function rootIdentity(target: string): string | null {
   try {
     const entry = fs.lstatSync(target, { bigint: true });
-    return entry.isDirectory() ? `${entry.dev}:${entry.ino}:${entry.birthtimeNs}` : null;
+    // No inode or birth time gives no identity to compare, as the ownership read holds too.
+    return entry.isDirectory() && entry.ino !== 0n && entry.birthtimeNs !== 0n ? `${entry.dev}:${entry.ino}:${entry.birthtimeNs}` : null;
   } catch {
     return null;
   }
