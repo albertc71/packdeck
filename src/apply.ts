@@ -192,21 +192,21 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
   const notices: string[] = [];
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
   // wrote and not from the disk after; a copy holding exactly that is clean, and a copy holding anything else, a
-  // changed or moved reference included, is not. A baseline that cannot be read excuses nothing and is named once
-  // apart from the copy, which it does not make dirty.
-  const baseline = new Map<string, Payload>();
-  const keptFor = (slug: string): Payload => {
-    let payload = baseline.get(slug);
-    if (!payload) {
-      const files = written.get(slug) ?? new Map<string, Buffer>();
-      const read = readPayload(filesSource(files));
-      payload = { declarations: read.unreadable.length > 0 ? [] : read.declarations.filter((item) => item.reference), files: new Map(), unreadable: read.unreadable };
-      baseline.set(slug, payload);
+  // changed or moved reference included, is not. No entry from the writer, or one that cannot be read, is no verified
+  // source: it excuses nothing, the copy is still checked, and Antigravity is not sent to install from it.
+  const baseline = new Map<string, { expected: Payload; problem: string | null }>();
+  const keptFor = (slug: string) => {
+    let kept = baseline.get(slug);
+    if (!kept) {
+      const files = written.get(slug);
+      const read = files ? readPayload(filesSource(files)) : null;
+      const problem = !read ? `Packdeck wrote no plugin ${slug} to replace it with` : read.unreadable.length > 0 ? `Packdeck could not read ${read.unreadable.map((item) => item.file).join(", ")} as it wrote ${slug}` : null;
+      kept = { expected: { declarations: read && !problem ? read.declarations.filter((item) => item.reference) : [], files: new Map(), unreadable: [] }, problem };
+      baseline.set(slug, kept);
     }
-    return payload;
+    return kept;
   };
-  const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug), true);
-  const unverified = (slug: string) => keptFor(slug).unreadable.map((item) => `Packdeck could not read ${item.file} as it wrote it, so Antigravity's copy of ${slug} was checked without excusing any reference: ${item.what}`);
+  const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug).expected, true);
   // Each copy is looked at, replaced and recorded under the one place the Antigravity home has as restore starts.
   const gemini = placeKey(options.homes.gemini);
   for (const profile of loadProfiles(home)) {
@@ -214,11 +214,16 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     // A copy is read only on a route checked to hold no link; one that cannot be checked is named unread. The guard
     // comes after that read, just before agy installs into the home it opens.
     const copy = plainCopy(options.homes.gemini, gemini, slug);
-    notices.push(...unverified(slug));
-    if (copy !== null && holding(copy, slug).length === 0) continue;
+    const present = copy === null ? [] : holding(copy, slug);
+    if (copy !== null && present.length === 0) continue;
     const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
     if (refusal) notices.push(refusal);
     if (copy === null || refusal) continue;
+    const problem = keptFor(slug).problem;
+    if (problem) {
+      notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}, and was not replaced: ${problem}`);
+      continue;
+    }
     if (!options.registerWithCli || !options.runner) {
       notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${path.join(home, "generated", "marketplace", "plugins", slug)} to replace it`);
     } else {
@@ -477,9 +482,11 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   const notices: string[] = [];
   try {
     const wrote = new Set<string>();
+    // The files written with a named tool server reference, the one thing a restore keeps in them on purpose.
+    const referring = new WeakSet<Buffer>();
     const write = (relative: string, bytes: Buffer | string, mode = 0o644) => {
       wrote.add(relative);
-      if (relative.endsWith(".md")) kept?.set(relative, Buffer.from(bytes));
+      if (Buffer.isBuffer(bytes) && referring.has(bytes)) kept?.set(relative, bytes);
       if (dry) {
         dry.set(relative, Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes));
         return;
@@ -588,6 +595,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         declarations.mcpServers = [...checked.references, ...[...(held?.servers ?? new Map<string, unknown>())].map(([key, entry]) => ({ [key]: entry }))];
       } else if (held && held.servers.size > 0) declarations.mcpServers = Object.fromEntries(held.servers);
       const result = declareIn(checked.written, declarations);
+      if (result && checked.references.length > 0) referring.add(result);
       if (!result) {
         notices.push(`${profile.name}: left out the hooks and tool servers ${what} from ${from} declares; Packdeck could not write them back so it reads them the same way`);
         return checked.written;
@@ -611,7 +619,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         if (text) dry.set(`skills/${folder}/SKILL.md`, text);
         continue;
       }
-      if (text) kept?.set(`skills/${folder}/SKILL.md`, text);
+      if (text && referring.has(text)) kept?.set(`skills/${folder}/SKILL.md`, text);
       for (const file of listSkillFiles(skill.directory)) {
         const target = path.join(staging, "skills", folder, file);
         fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -678,7 +686,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
 }
 
 // Rewrites each generated plugin already written with these yeses, without touching agent settings.
-// kept receives, per plugin name, the text files each plugin was written with.
+// kept receives, per plugin name, the files each plugin was written with a named tool server reference in.
 export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept: Map<string, Map<string, Buffer>> = new Map()): string[] {
   const packs = loadPacks(home);
   return loadProfiles(home)
