@@ -3172,7 +3172,7 @@ for (const above of [[], ["plugins"]]) test(`restore sends Antigravity no instal
   assert.deepEqual(treeOf(`${marketplace}-real`), before);
   assert.deepEqual(treeOf(path.join(homes.gemini, "plugins", "pd-work")), copyBefore);
   assert.deepEqual(installs, []);
-  assert.ok(lines.some((line) => line.includes("reached through a link, were replaced while being written, or Packdeck's home has moved, so Packdeck did not rewrite them")), lines.join("\n"));
+  assert.ok(lines.some((line) => line.includes("pd-work (reached through a link") && line.includes("Packdeck did not rewrite them")), lines.join("\n"));
   assert.ok(!lines.some((line) => line.includes("reinstall the plugin there")), lines.join("\n"));
 });
 
@@ -4194,6 +4194,34 @@ test("restore writes no companion file through a folder that becomes a link whil
   assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
 });
 
+// The version hash reads staging after the files are written: a folder in it that becomes a link before those reads is
+// refused, not hashed and published.
+test("restore does not hash and publish a staging folder that becomes a link while its version is read", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const staging = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work.next");
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const behind = path.join(path.dirname(homes.packdeck), "behind-skills");
+  fs.mkdirSync(behind, { recursive: true });
+  fs.writeFileSync(path.join(behind, "SKILL.md"), "other\n");
+  const before = fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8");
+  let swapped = false;
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (!swapped && typeof file === "string" && file.includes("pd-work.next") && !file.includes("skills-moved") && new Error().stack?.includes("contentHash")) {
+      swapped = true;
+      fs.renameSync(path.join(staging, "skills"), path.join(staging, "skills-moved"));
+      fs.symlinkSync(behind, path.join(staging, "skills"), "junction");
+    }
+    return (read as (...args: unknown[]) => unknown)(file, ...rest);
+  });
+  const lines = engine.restore();
+  assert.ok(swapped);
+  assert.equal(fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"), before, "the plugin was not republished");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
+});
+
 // A plain folder put in the staging folder's place after it was made is neither written into nor removed.
 test("restore leaves a plain folder that replaced its staging folder alone", (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
@@ -4215,7 +4243,7 @@ test("restore leaves a plain folder that replaced its staging folder alone", (t)
   const lines = engine.restore();
   assert.ok(swapped);
   assert.deepEqual(fs.readdirSync(staging), ["keep.txt"], "the replacement folder was not written into or removed");
-  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
+  assert.ok(lines.some((line) => line.includes("pd-work (its staging folder was replaced while it was written)") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
 });
 
 // A missing leaf below a link is not a plugin that was never written: restore names it as not rewritten.
