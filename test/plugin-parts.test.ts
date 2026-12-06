@@ -14,7 +14,7 @@ import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts
 import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes, missingPlainly } from "../src/paths.ts";
 import { declareIn, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS } from "../src/plugin-parts.ts";
-import { readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
+import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -563,7 +563,7 @@ test("the copy audit names a hook group, event or list item it cannot read and s
   } }) });
   assert.deepEqual(hooks.declarations.map((item) => `${item.name}:${JSON.parse(item.text).entry.command}`).sort(), ["hook on Post:e", "hook on Stop:a"]);
   assert.deepEqual(hooks.unreadable.map((item) => item.what).sort(), [
-    "a group of hooks on Post with a matcher that is not text",
+    "a group of hooks on Post with a matcher that is not text or is longer than Packdeck reads",
     "a group of hooks on Stop Packdeck cannot read",
     "the hooks on Pre are not a list Packdeck can read",
   ]);
@@ -643,6 +643,11 @@ test("a plugin manifest with deep metadata or one deep route still follows its o
   const mixed = kit((text) => text.replace('"commands": ["./extra/ship.md"]', `"commands": ["./extra/ship.md", ${deep}]`));
   assert.deepEqual(mixed.payload.unreadable, [{ what: "a plugin manifest's commands nested too deep or too wide for Packdeck to read", file: ".claude-plugin/plugin.json" }]);
   assert.deepEqual(ping(mixed.payload), ["tool server ping"]);
+  // A list of more places than a list may hold is still followed for the places Packdeck can read.
+  const places = Array.from({ length: 1100 }, (_, index) => `"./nope/${index}.md"`).join(",");
+  const long = kit((text) => text.replace('"commands": ["./extra/ship.md"]', `"commands": ["./extra/ship.md", ${places}]`));
+  assert.deepEqual(ping(long.payload), ["tool server ping"]);
+  assert.ok(long.payload.unreadable.some((item) => item.what === "a plugin manifest's commands nested too deep or too wide for Packdeck to read"));
   const routed = (payload: typeof plain.payload) => JSON.parse(payload.routes!.get(".claude-plugin/plugin.json") ?? "null") as { commands: unknown; agents: unknown } | null;
   assert.deepEqual(routed(route.payload)?.commands, ["./extra/ship.md"]);
   assert.notDeepEqual(routed(route.payload)?.agents, routed(plain.payload)?.agents);
@@ -669,14 +674,84 @@ test("block front matter is read by how deep it nests, not by how many indents i
 });
 
 // Passing over a block too deep to read looks at every one of its lines, so a stop asked for while it does so reaches
-// the caller from the reader itself, after 1024 lines, not only before and after.
+// the caller from the reader itself, not only before and after. The body is 8070 lines: reading them into lines takes
+// seven checks, the reader's own walk down the 70 levels stays short of the eighth, so only the passed-over block's
+// 8000 lines can bring it.
 test("block front matter checks for a stop while it passes over a block nested too deep", () => {
-  const body = [" deep:", ...Array.from({ length: 69 }, (_, index) => `${" ".repeat(index + 2)}k:`), ...Array.from({ length: 5000 }, () => `${" ".repeat(71)}x: 1`)];
+  const body = [" deep:", ...Array.from({ length: 69 }, (_, index) => `${" ".repeat(index + 2)}k:`), ...Array.from({ length: 8000 }, () => `${" ".repeat(71)}x: 1`)];
   let calls = 0;
   assert.throws(() => readBlockValue("", body, () => {
-    if (++calls === 2) throw new Error("stopped");
+    if (++calls === 8) throw new Error("stopped");
   }), /stopped/);
-  assert.equal(calls, 2);
+  assert.equal(calls, 8);
+});
+
+// The front matter gate scans every line, those of a key it does not read included, so a stop asked for during a long
+// front matter reaches the caller from the gate itself.
+test("the front matter gate checks for a stop while it scans a long front matter", () => {
+  const text = `---\ndescription: x\n${"  more\n".repeat(3000)}---\nbody\n`;
+  let calls = 0;
+  assert.throws(() => gateFrontMatter(Buffer.from(text), () => {
+    if (++calls === 1) throw new Error("stopped");
+  }), /stopped/);
+});
+
+// A matcher longer than Packdeck reads is refused with its hook, so it is not repeated at length for every hook of a group.
+test("a hook whose matcher is longer than Packdeck reads is refused", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const kit = path.join(root, "toolkit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  const hooks = path.join(kit, "hooks", "hooks.json");
+  const long = (length: number) => fs.writeFileSync(hooks, fs.readFileSync(hooks, "utf8").replace('"PreToolUse": [', `"PreToolUse": [{ "matcher": "${"x".repeat(length)}", "hooks": [{ "type": "command", "command": "node" }] },`));
+  long(513);
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  engine.add(kit);
+  const refused = (engine.parts() as Part[]).filter((part) => /longer than 512 characters/.test(part.refused ?? ""));
+  assert.equal(refused.length, 1);
+  assert.equal(refused[0].kind, "hook");
+});
+
+// A list or map holds at most WIDEST values; finding one wider ends the walk with a check for a stop, since listing a
+// wide map's keys is one step the walk cannot interrupt, and no child is walked.
+test("a list or map wider than the limit is refused after a check for a stop", () => {
+  const wide = Object.fromEntries(Array.from({ length: 1025 }, (_, index) => [`k${index}`, index]));
+  let calls = 0;
+  assert.equal(beyondLimits(wide, () => { calls++; }), true);
+  assert.equal(calls, 1);
+  assert.equal(beyondLimits(Array.from({ length: 1025 }, () => 0)), true);
+  assert.equal(beyondLimits(Array.from({ length: 1024 }, () => 0)), false);
+  assert.equal(beyondLimits(Array.from({ length: 1026 }, () => 0), () => {}, 64, 1026), false);
+});
+
+// The audit reads what a copy holds as Packdeck writes it: a named server reference is compared by its name, an explicit
+// null or over-long matcher is unverified rather than taken as no matcher, and a server whose arguments Packdeck
+// extended with the interpreter of a script it runs is still compared.
+test("the copy audit compares a named server reference, a null matcher and a launch with its interpreter words", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const folder = (files: Record<string, string>) => {
+    const dir = fs.mkdtempSync(path.join(root, "pack-"));
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      fs.writeFileSync(path.join(dir, file), text);
+    }
+    return readPayload(folderSource(dir));
+  };
+  const reference = (name: string) => folder({ "commands/x.md": `---\nmcpServers:\n  - ${name}\n---\nx\n` });
+  const tracker = reference("tracker");
+  assert.deepEqual(tracker.declarations.map((item) => item.name), ["tool server reference tracker"]);
+  assert.notEqual(tracker.declarations[0].text, reference("other").declarations[0].text);
+  const command = { type: "command", command: "a" };
+  const matcher = (value: unknown) => folder({ "hooks/hooks.json": JSON.stringify({ hooks: { Stop: [{ matcher: value, hooks: [command] }] } }) });
+  assert.deepEqual(matcher(null).declarations, []);
+  assert.deepEqual(matcher(null).unreadable.map((item) => item.what), ["a group of hooks on Stop with a matcher that is not text or is longer than Packdeck reads"]);
+  assert.deepEqual(matcher("x".repeat(513)).declarations, []);
+  assert.equal(matcher("x".repeat(512)).declarations.length, 1);
+  const args = (count: number) => folder({ ".mcp.json": JSON.stringify({ mcpServers: { many: { command: "node", args: Array.from({ length: count }, (_, index) => `a${index}`) } } }) });
+  assert.equal(args(1026).declarations.length, 1);
+  assert.deepEqual(args(1027).unreadable.map((item) => item.what), ["a tool server many nested too deep or too wide for Packdeck to read"]);
 });
 
 // Fail closed without stopping: a tool server whose type is an object that has no text form is refused like any other
