@@ -4,7 +4,7 @@ import path from "node:path";
 import { commandLine, hookWords, launchOf, LIMITS, programKind, setsStartupEnv } from "./checks.ts";
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
 import { missingPlainly, reachedThroughLink } from "./paths.ts";
-import { deeperThan, readBlockValue } from "./yaml-block.ts";
+import { DEEPEST, deeperThan, readBlockValue } from "./yaml-block.ts";
 import type { PackRecord } from "./types.ts";
 
 // A plugin's commands, subagents, hooks and tool servers, read from Packdeck's own copy of a pack. Nothing here runs
@@ -260,7 +260,7 @@ export function pluginRoots(filesRoot: string, starts: string[], reader = new Pa
 function parseObject(bytes: Buffer): Record<string, unknown> | null {
   try {
     const value = JSON.parse(bytes.toString("utf8")) as unknown;
-    return value && typeof value === "object" && !Array.isArray(value) && !deeperThan(value) ? (value as Record<string, unknown>) : null;
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
   } catch {
     return null;
   }
@@ -602,7 +602,12 @@ function hashOf(context: RootContext, part: { kind: string; config: string; key:
   return hash.digest("hex");
 }
 
-function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program" | "runWith">, declared: unknown, judged: Judged): ExecPart {
+// A declaration nested deeper than Packdeck reads is refused on its own, its neighbours in the same file untouched, and
+// its hash takes a fixed word in its place, since walking it for the hash could run out of stack.
+function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program" | "runWith">, declared: unknown, given: Judged): ExecPart {
+  const nested = deeperThan(declared, () => context.reader.checkpoint());
+  const judged = nested ? refusedAs(`it nests lists or maps more than ${DEEPEST} deep, deeper than Packdeck reads`) : given;
+  if (nested) declared = "nested too deep";
   const support = judged.refused ? null : context.keeps.declares(part.config) ? supportFiles(judged.named, context) : { files: new Map<string, Buffer>(), units: [] };
   const refused = typeof support === "string" ? support : judged.refused;
   const kept = support && typeof support !== "string" ? support : null;
@@ -702,7 +707,8 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         context.reader.checkpoint();
         if (!hook || typeof hook !== "object" || Array.isArray(hook)) return;
         const entry = hook as Record<string, unknown>;
-        const declaration = `${event}/${sha256(canonical({ matcher: matcher ?? null, entry })).slice(0, 16)}`;
+        // A hook nested too deep to read is known by its event and order alone; finish refuses it.
+        const declaration = deeperThan(entry, () => context.reader.checkpoint()) ? `${event}/nested` : `${event}/${sha256(canonical({ matcher: matcher ?? null, entry })).slice(0, 16)}`;
         const seen = occurrences.get(declaration) ?? 0;
         occurrences.set(declaration, seen + 1);
         const key = `${declaration}/${seen}`;
@@ -1072,6 +1078,7 @@ const serverDeclaration = (form: Target, name: string, entry: unknown): Declarat
 // Each hook and tool server a declaration value holds, or null when its shape is not one Packdeck writes, so it cannot
 // be told apart from one that runs something.
 function readDeclarations(form: Target, kind: ExecPart["kind"], value: unknown, inText: boolean): Declaration[] | null {
+  if (deeperThan(value)) return null;
   const isMap = (item: unknown): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item);
   const out: Declaration[] = [];
   if (kind === "server") {
@@ -1293,7 +1300,12 @@ export function readPayload(source: PayloadSource): Payload {
       continue;
     }
     const form: Target = manifest.startsWith(".codex-plugin/") ? "codex" : "claude";
-    payload.routes!.set(manifest, canonical(Object.fromEntries(ROUTE_KEYS.map((key) => [key, record[key] ?? null]))));
+    const routes = Object.fromEntries(ROUTE_KEYS.map((key) => [key, record[key] ?? null]));
+    if (deeperThan(routes)) {
+      payload.unreadable.push({ what: "a plugin manifest Packdeck cannot read", file: manifest });
+      continue;
+    }
+    payload.routes!.set(manifest, canonical(routes));
     const places = (key: string, found: (relative: string) => void) => {
       const value = record[key];
       if (value === undefined) return;
