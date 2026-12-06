@@ -733,8 +733,12 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
       context.reader.checkpoint();
       if (!group || typeof group !== "object" || Array.isArray(group)) return;
       const record = group as Record<string, unknown>;
-      const matcher = typeof record.matcher === "string" ? record.matcher : undefined;
-      const oddMatcher = record.matcher !== undefined && matcher === undefined;
+      const oddMatcher = record.matcher !== undefined && typeof record.matcher !== "string";
+      // A matcher longer than Packdeck reads is classified here, once for its group, before any hook of the group is
+      // hashed, labelled or serialized, so a long matcher repeated across many hooks costs no work per hook; such hooks
+      // are known by event and order, and none carries the matcher.
+      const longMatcher = typeof record.matcher === "string" && record.matcher.length > MATCHER_MAX;
+      const matcher = typeof record.matcher === "string" && !longMatcher ? record.matcher : undefined;
       if (!Array.isArray(record.hooks)) return;
       record.hooks.forEach((hook) => {
         context.reader.checkpoint();
@@ -742,7 +746,7 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         const entry = hook as Record<string, unknown>;
         // A hook nested too deep to read is known by its event and order alone.
         const nested = beyondLimits(entry, () => context.reader.checkpoint());
-        const declaration = nested ? `${event}/nested` : `${event}/${sha256(canonical({ matcher: matcher ?? null, entry })).slice(0, 16)}`;
+        const declaration = nested ? `${event}/nested` : longMatcher ? `${event}/long-matcher` : `${event}/${sha256(canonical({ matcher: matcher ?? null, entry })).slice(0, 16)}`;
         const seen = occurrences.get(declaration) ?? 0;
         occurrences.set(declaration, seen + 1);
         const key = `${declaration}/${seen}`;
@@ -754,7 +758,7 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         if (nested) judged = nestedTooDeep;
         else if (!EVENT_NAME.test(event)) judged = refusedAs("its event is not a plain event name");
         else if (oddMatcher) judged = refusedAs("its matcher is not text, so Packdeck cannot tell which tools it runs for");
-        else if (matcher !== undefined && matcher.length > MATCHER_MAX) judged = refusedAs(`its matcher is longer than ${MATCHER_MAX} characters, longer than Packdeck reads`);
+        else if (longMatcher) judged = refusedAs(`its matcher is longer than ${MATCHER_MAX} characters, longer than Packdeck reads`);
         else if (entry.type !== "command" || typeof entry.command !== "string" || !entry.command.trim()) judged = refusedAs(`it is a ${typeof entry.type === "string" ? literal(entry.type) : "untyped"} hook; Packdeck switches on only command hooks`);
         else if (entry.timeout !== undefined && !(typeof entry.timeout === "number" && entry.timeout > 0)) judged = refusedAs("its timeout is not a number of seconds");
         else if (Object.keys(entry).some((field) => !HOOK_FIELDS.has(field))) judged = refusedAs(`it sets ${Object.keys(entry).filter((field) => !HOOK_FIELDS.has(field)).map(literal).join(", ")}, which Packdeck does not write, so the hook would not run as shown`);
@@ -1357,6 +1361,10 @@ export function readPayload(source: PayloadSource): Payload {
   const named = new Set<string>();
   const routed = new Set<string>();
   const textPlaces: { key: string; place: string }[] = [];
+  // Every place a route names counts against the limit a copy's files are read under, before it is normalized, spelled
+  // or queued, so a route listing more places than Packdeck reads costs no work past that count; the places before the
+  // limit are followed, and the route is named once for the rest.
+  let placed = SOURCE_LIMITS.files;
   for (const manifest of MANIFESTS) {
     const bytes = source.read(manifest);
     if (bytes === null) continue;
@@ -1384,6 +1392,11 @@ export function readPayload(source: PayloadSource): Payload {
       // the files they name are audited, each under the same limit on places as any other route.
       if (deep.has(key) && !Array.isArray(value)) return;
       for (const item of items) {
+        if (placed <= 0) {
+          payload.unreadable.push({ what: `the ${key} route names more places than Packdeck reads`, file: manifest });
+          break;
+        }
+        placed -= 1;
         const relative = typeof item === "string" ? underRoot(item) : null;
         if (relative === null && deep.has(key)) continue;
         if (relative === null || relative === ".") payload.unreadable.push({ what: `a ${key} place Packdeck cannot follow`, file: manifest });
@@ -1485,7 +1498,10 @@ export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere
   for (const item of copy.declarations) {
     const count = left.get(place(item)) ?? 0;
     if (count > 0) left.set(place(item), count - 1);
-    else found.push({ what: `${item.name} ${known.has(item.text) ? "beyond what Packdeck writes there" : "without a current yes"}`, file: item.file });
+    else {
+      const reference = item.name.startsWith("tool server reference ");
+      found.push({ what: `${item.name} ${known.has(item.text) ? "beyond what Packdeck writes there" : reference ? "that Packdeck does not write there" : "without a current yes"}`, file: item.file });
+    }
   }
   for (const [file, digest] of copy.files) if (expected.files.get(file) !== digest) found.push({ what: "a file no part with a current yes brings", file });
   return found;

@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes, missingPlainly } from "../src/paths.ts";
-import { declareIn, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS } from "../src/plugin-parts.ts";
+import { declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
 
@@ -653,6 +653,26 @@ test("a plugin manifest with deep metadata or one deep route still follows its o
   assert.notDeepEqual(routed(route.payload)?.agents, routed(plain.payload)?.agents);
 });
 
+// A route that lists more places than a copy's files are read under costs no work past that count: each place is
+// counted before it is spelled or queued, the readable ones before the limit are still followed, and the route is
+// named once for the rest.
+test("a manifest route naming more places than Packdeck reads is followed up to the limit and named once", () => {
+  const over = SOURCE_LIMITS.files + 500;
+  const names = Array.from({ length: over }, (_, index) => `./nope/${index}.md`);
+  const source = filesSource(new Map([
+    ["extra/ship.md", Buffer.from(["---", "description: Ship", "mcpServers:", "  - ping:", "      url: https://example.com/mcp", "---", "Ship.", ""].join(String.fromCharCode(10)))],
+    [".claude-plugin/plugin.json", Buffer.from(JSON.stringify({ name: "pack", commands: ["./extra/ship.md", ...names], agents: ["./extra/none.md", ...names] }))],
+  ]));
+  let spelled = 0;
+  const payload = readPayload({ ...source, spell: (relative) => (spelled += 1, path.posix.normalize(relative)) });
+  assert.deepEqual(payload.declarations.filter((item) => item.file === "extra/ship.md").map((item) => item.name), ["tool server ping"]);
+  assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")), [
+    { what: "the commands route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" },
+    { what: "the agents route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" },
+  ]);
+  assert.ok(spelled <= SOURCE_LIMITS.files + 100, `${spelled} places spelled`);
+});
+
 // The block reader bounds how deep it goes, not how many indents a value uses: siblings at many different indents read
 // as usual; lists and maps read 65 deep, and one past that is passed over in place, the value after it still read.
 test("block front matter is read by how deep it nests, not by how many indents it uses", () => {
@@ -686,31 +706,70 @@ test("block front matter checks for a stop while it passes over a block nested t
   assert.equal(calls, 8);
 });
 
-// The front matter gate scans every line, those of a key it does not read included, so a stop asked for during a long
-// front matter reaches the caller from the gate itself.
-test("the front matter gate checks for a stop while it scans a long front matter", () => {
-  const text = `---\ndescription: x\n${"  more\n".repeat(3000)}---\nbody\n`;
+// Passing over a list nested too deep is its own loop, apart from the map's. Reading 8065 lines into lines takes seven
+// checks and the 65 lists above the leaves a few lines, so the eighth can come only from the 8000 leaf lines the
+// reader passes over.
+test("block front matter checks for a stop while it passes over a list nested too deep", () => {
+  const lists = [...Array.from({ length: 65 }, (_, index) => `${" ".repeat(index + 1)}-`), ...Array.from({ length: 8000 }, () => `${" ".repeat(66)}- 1`)];
+  let calls = 0;
+  assert.throws(() => readBlockValue("", lists, () => {
+    if (++calls === 8) throw new Error("stopped");
+  }), /stopped/);
+  assert.equal(calls, 8);
+});
+
+// The gate passes over the lines twice: once to find the closing fence, and once to walk the lines it keeps. A front
+// matter that opens with an indented line is refused before the walk reads another, so only the fence scan can ask for
+// a stop here.
+test("the front matter gate checks for a stop while it looks for the closing fence", () => {
+  const text = `---\n  x\n${"  more\n".repeat(3000)}---\nbody\n`;
   let calls = 0;
   assert.throws(() => gateFrontMatter(Buffer.from(text), () => {
     if (++calls === 1) throw new Error("stopped");
   }), /stopped/);
 });
 
-// A matcher longer than Packdeck reads is refused with its hook, so it is not repeated at length for every hook of a group.
-test("a hook whose matcher is longer than Packdeck reads is refused", (t) => {
+// The walk's own checks: the fence scan of 3003 lines takes two of them, and each of the 3000 comment lines kept
+// by the walk takes two ticks more, one counting it as blank and one as continuing, so the eighth check comes from the
+// walk alone; without the tick on continuing lines the walk reaches only the fifth.
+test("the front matter gate checks for a stop while it walks the lines it keeps", () => {
+  const text = `---\ndescription: x\n${"  # c\n".repeat(3000)}---\nbody\n`;
+  let calls = 0;
+  assert.throws(() => gateFrontMatter(Buffer.from(text), () => {
+    if (++calls === 8) throw new Error("stopped");
+  }), /stopped/);
+  assert.equal(calls, 8);
+});
+
+// A matcher longer than Packdeck reads is classified once for its group, before any hook of the group is hashed or
+// labelled: every hook of the group is refused and shown without the matcher, under an id that does not depend on it,
+// while a matcher of exactly the limit still names its hooks as before.
+test("a group whose matcher is longer than Packdeck reads refuses its hooks without carrying the matcher", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const kit = path.join(root, "toolkit");
-  fs.cpSync(toolkit, kit, { recursive: true });
-  const hooks = path.join(kit, "hooks", "hooks.json");
-  const long = (length: number) => fs.writeFileSync(hooks, fs.readFileSync(hooks, "utf8").replace('"PreToolUse": [', `"PreToolUse": [{ "matcher": "${"x".repeat(length)}", "hooks": [{ "type": "command", "command": "node" }] },`));
-  long(513);
-  const homes = defaultHomes(root);
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
-  engine.add(kit);
-  const refused = (engine.parts() as Part[]).filter((part) => /longer than 512 characters/.test(part.refused ?? ""));
-  assert.equal(refused.length, 1);
-  assert.equal(refused[0].kind, "hook");
+  const group = (length: number) => `{ "matcher": "${"x".repeat(length)}", "hooks": [{ "type": "command", "command": "node" }, { "type": "command", "command": "node", "timeout": 5 }] }`;
+  const listed = (length: number, other = length) => {
+    const kit = fs.mkdtempSync(path.join(root, "toolkit-"));
+    fs.cpSync(toolkit, kit, { recursive: true });
+    const hooks = path.join(kit, "hooks", "hooks.json");
+    fs.writeFileSync(hooks, fs.readFileSync(hooks, "utf8").replace('"PreToolUse": [', `"PreToolUse": [${group(length)}, ${group(other)},`));
+    const homes = defaultHomes(fs.mkdtempSync(path.join(root, "homes-")));
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+    engine.add(kit);
+    return (engine.parts() as Part[]).filter((part) => part.kind === "hook");
+  };
+  const long = listed(513, 5000);
+  const refused = long.filter((part) => /longer than 512 characters/.test(part.refused ?? ""));
+  assert.equal(refused.length, 4);
+  for (const part of refused) {
+    assert.equal(part.label, "hook on PreToolUse");
+    assert.equal(part.status, "refused");
+  }
+  // The two long matchers of different lengths are one kind of refusal, told apart only by their order.
+  assert.equal(new Set(refused.map((part) => (part as Part & { id: string }).id)).size, 4);
+  const exact = listed(512);
+  assert.equal(exact.filter((part) => /longer than 512/.test(part.refused ?? "")).length, 0);
+  assert.equal(exact.filter((part) => part.label === `hook on PreToolUse matching ${"x".repeat(512)}`).length, 4);
 });
 
 // A list or map holds at most WIDEST values; finding one wider ends the walk with a check for a stop, since listing a
@@ -2514,6 +2573,98 @@ test("restore replaces only the Antigravity copy Packdeck installed and checks w
   stale = fs.readFileSync(path.join(copy, "mcp_config.json"));
   assert.ok(engine.restore().includes(`Antigravity did not replace its copy at ${copy}: it still holds mcp_config.json`));
 });
+// A named reference to a tool server declared elsewhere stays in a generated plugin after restore, since it names a
+// server and holds no program of its own. An Antigravity copy holding exactly that is already clean, so restore does not
+// install over it; a copy whose reference names another server is not clean and is named.
+test("restore leaves an Antigravity copy that holds only the reference Packdeck keeps, and names one that holds another", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const kit = path.join(root, "kit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
+  const homes = defaultHomes(root);
+  const installs: string[] = [];
+  let tamper = false;
+  const runner: CommandRunner = {
+    run: (agent, args) => {
+      if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
+        installs.push(args[2]);
+        const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+        fs.rmSync(copy, { recursive: true, force: true });
+        fs.cpSync(args[2], copy, { recursive: true });
+        const agent = path.join(copy, "agents", "release-manager.md");
+        if (tamper) fs.writeFileSync(agent, fs.readFileSync(agent, "utf8").replace('"github"', '"other"'));
+      }
+      return success;
+    },
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+  const pack = engine.add(kit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const held = () => readPayload(folderSource(copy)).declarations.map((item) => item.name);
+  assert.deepEqual(held(), ["tool server reference github"]);
+  installs.length = 0;
+  assert.deepEqual(engine.restore(), []);
+  assert.deepEqual(installs, []);
+
+  // An installer that leaves the reference naming another server leaves a copy that is not the one Packdeck keeps.
+  tamper = true;
+  engine.on("Work");
+  assert.deepEqual(held(), ["tool server reference other"]);
+  installs.length = 0;
+  const notices = engine.restore();
+  assert.equal(installs.length, 1);
+  assert.ok(notices.includes(`Antigravity did not replace its copy at ${copy}: it still holds agents/release-manager.md`));
+  assert.ok(notices.some((line) => line.startsWith("tool server reference other that Packdeck does not write there")));
+});
+
+// A tool server that runs a script of the pack directly is written with the script's interpreter before the script, so
+// its written arguments are longer than its source's. The most the source may list is still written, read back from the
+// plugin and found whole by the audit, while one more argument in the source is refused.
+test("an approved direct-script tool server with the most arguments the source allows is written whole and read back by the audit", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // The interpreter the first line names by its own path: a Windows program on Windows, which reads no first line, and
+  // the account's sh elsewhere.
+  const shell = process.platform === "win32" ? path.join(root, "sh.exe") : spawnSync("sh", ["-c", "command -v sh"], { encoding: "utf8" }).stdout.trim();
+  if (process.platform === "win32") fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\Windows", "System32", "whoami.exe"), shell);
+  const open = (count: number) => {
+    const source = path.join(root, `toolkit-${count}`);
+    fs.cpSync(toolkit, source, { recursive: true });
+    fs.writeFileSync(path.join(source, "servers", "inert.sh"), `#!${shell.replaceAll("\\", "/")} -e\nexit 0\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(source, ".mcp.json"), JSON.stringify({ mcpServers: { inert: { command: "${CLAUDE_PLUGIN_ROOT}/servers/inert.sh", args: Array.from({ length: count }, (_, index) => `a${index}`) } } }));
+    const homes = defaultHomes(path.join(root, `homes-${count}`));
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+    const pack = engine.add(source);
+    engine.createProfile("Work");
+    engine.addToProfile("Work", pack.id);
+    const inert = () => (engine.parts() as (Part & { id: string; hash: string; runWith?: string[] })[]).find((part) => part.label === "tool server inert")!;
+    return { homes, engine, inert };
+  };
+  assert.match(open(1025).inert().refused ?? "", /more than Packdeck reads/);
+
+  const { homes, engine, inert } = open(1024);
+  engine.on("Work");
+  assert.equal(inert().refused, undefined);
+  const [interpreter, ...options] = inert().runWith!;
+  assert.deepEqual(options, ["-e"]);
+  engine.allowPart(inert().id, inert().hash);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const written = JSON.parse(fs.readFileSync(path.join(plugin, ".mcp.json"), "utf8")).mcpServers.inert as { command: string; args: string[] };
+  // The written command is the interpreter; its list is the option, the script, then the source's own arguments.
+  assert.equal(written.args.length, 1026);
+  assert.equal(written.args[0], "-e");
+  assert.equal(written.command, interpreter);
+  assert.match(written.args[1], /inert\.sh$/);
+  assert.deepEqual(written.args.slice(2), Array.from({ length: 1024 }, (_, index) => `a${index}`));
+  const copy = readPayload(folderSource(plugin));
+  assert.deepEqual(copy.unreadable, []);
+  assert.deepEqual(copy.declarations.filter((item) => item.name === "tool server inert").map((item) => item.file).sort(), [".mcp.json", "codex-mcp.json", "mcp_config.json"]);
+});
+
 // A removal has already happened when the agents' copies are checked, so a check that fails is named beside it
 // rather than reported as a removal that failed.
 test("a pack is removed and its yes forgotten even when the agents' copies cannot be checked", (t) => {
