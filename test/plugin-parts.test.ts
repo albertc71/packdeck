@@ -2828,6 +2828,17 @@ test("restore sends Antigravity nothing when the plugin it would install is not 
         fs.writeFileSync(path.join(target, "parts", "run.sh"), "echo hi\n");
       },
       (target: string) => fs.writeFileSync(path.join(target, "hooks.json"), JSON.stringify({ PreToolUse: [{ matcher: "", hooks: [{ type: "command", command: "echo hi" }] }] })),
+      // A manifest with the routes Packdeck wrote and other words is not the manifest Packdeck wrote.
+      (target: string) => {
+        const file = path.join(target, "plugin.json");
+        const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+        fs.writeFileSync(file, JSON.stringify({ ...manifest, description: `${manifest.description} changed` }));
+      },
+      // The reference Packdeck keeps is missing from the plugin, which excess-only comparison does not see.
+      (target: string) => {
+        const file = path.join(target, "agents", "release-manager.md");
+        fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/mcpServers: .*\n/, ""));
+      },
     ]) {
       tamper = true;
       engine.on("Work");
@@ -2870,6 +2881,61 @@ test("restore sends Antigravity nothing when the plugin it would install is not 
   assert.deepEqual(installs, []);
   assert.equal(fs.readFileSync(note, "utf8"), "mine\n");
   assert.ok(notices.some((line) => line.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is`)), notices.join("\n"));
+
+  // What follows the ownership check changes nothing sent: the source is read again after it, and a copy that has gone
+  // since it was read is not installed over.
+  for (const phase of ["source", "gone"] as const) {
+    fs.rmSync(copy, { recursive: true, force: true });
+    tamper = true;
+    engine.on("Work");
+    tamper = false;
+    let read = false;
+    let fired = false;
+    fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+      const where = path.resolve(String(file));
+      if (where.startsWith(path.resolve(published) + path.sep)) read = true;
+      if (read && !fired && (where === path.resolve(copy) || where.startsWith(path.resolve(copy) + path.sep))) {
+        fired = true;
+        if (phase === "source") fs.rmSync(path.join(published, "plugin.json"));
+        else fs.rmSync(copy, { recursive: true, force: true });
+      }
+      return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+    }) as typeof fs.lstatSync;
+    installs.length = 0;
+    let result: string[];
+    try {
+      result = engine.restore();
+    } finally {
+      fs.lstatSync = lstat;
+    }
+    assert.ok(fired, phase);
+    assert.deepEqual(installs, [], phase);
+    if (phase === "source") assert.ok(result.some((line) => line.includes("is not the clean plugin Packdeck wrote")), result.join("\n"));
+    assert.ok(!result.some((line) => line.includes("reinstall the plugin there")), result.join("\n"));
+  }
+});
+
+// Restore says only that a location it could not check was not checked, and gives removal advice for a plugin copy only.
+test("restore names a location it could not check without telling you to remove it", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const kit = path.join(root, "kit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const pack = engine.add(kit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  const elsewhere = path.join(root, "elsewhere");
+  fs.mkdirSync(elsewhere, { recursive: true });
+  fs.mkdirSync(homes.gemini, { recursive: true });
+  fs.symlinkSync(elsewhere, path.join(homes.gemini, "plugins"), "junction");
+  const lines = engine.restore();
+  const where = path.join(homes.gemini, "plugins");
+  const named = lines.filter((item) => item.includes(where));
+  const all = lines.join(String.fromCharCode(10));
+  assert.ok(named.some((item) => item.endsWith("could not be checked, so Packdeck does not know what it holds")), all);
+  assert.ok(!lines.some((item) => item.includes("remove it to take it out") || item.includes("remove that copy")), all);
 });
 
 // A runnable tool server whose name begins with "reference " is still told apart from a named reference: it is reported
