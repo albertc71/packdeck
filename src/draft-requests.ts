@@ -339,7 +339,7 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
     const fence = /^([ \t]*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(rest);
     // A backtick fence's info string cannot hold a backtick, as CommonMark reads it, so ```a``` is inline code and opens
     // nothing that could take in a later settings fence.
-    if (!fence || textOnly || (fence[2][0] === "`" && rest.slice(fence[1].length + fence[2].length).includes("`"))) {
+    if (!fence || textOnly || (inHtml && htmlClose!.test(rest)) || (fence[2][0] === "`" && rest.slice(fence[1].length + fence[2].length).includes("`"))) {
       const blank = rest.trim() === "";
       let ended = blank;
       // The closing line of a comment, instruction, CDATA section, declaration or raw element opened on an earlier line
@@ -710,6 +710,15 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
   block = 0;
   let htmlAt = 0;
   let preAt = 0;
+  // Where each raw-text element's closing tag starts, found once, and how many of them the scan has passed.
+  const rawEnds = new Map<string, number[]>();
+  for (const close of text.matchAll(/<\/(script|style|textarea)>/gi)) {
+    const name = close[1].toLowerCase();
+    const list = rawEnds.get(name);
+    if (list) list.push(close.index);
+    else rawEnds.set(name, [close.index]);
+  }
+  const rawSeen = new Map<string, number>();
   let commentEnd = text.indexOf("-->");
   for (let at = 0; at < text.length;) {
     while (block < code.length && code[block][1] <= at) block++;
@@ -723,9 +732,11 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       if (!mark) break;
     }
     if (mark.index >= blockStart) { at = blockStart; continue; }
-    // Inside a pre element only its tags count: backticks, brackets, escapes and comment openers there are its text.
+    // Inside a pre element HTML rules hold: its comments are comments and its tags are tags, while backticks, brackets,
+    // escapes and Markdown links there are its text.
     while (preAt < pre.length && pre[preAt][1] <= mark.index) preAt++;
-    if (preAt < pre.length && pre[preAt][0] <= mark.index && mark[0] !== "<") { at = mark.index + 1; continue; }
+    const inPre = preAt < pre.length && pre[preAt][0] <= mark.index;
+    if (inPre && mark[0] !== "<" && mark[0] !== "<!--") { at = mark.index + 1; continue; }
     at = mark.index;
     if (mark[0] === "<!--") {
       // An inline comment ends within its own block, as a block's text does not run into the next.
@@ -733,7 +744,8 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       // The next close is found once for the comments before it, so a run of unfinished openers is not searched again each.
       if (commentEnd !== -1 && commentEnd < at + 4) commentEnd = text.indexOf("-->", at + 4);
       const end = commentEnd;
-      at = end !== -1 && end < Math.min(nextBreak < breaks.length ? breaks[nextBreak] : text.length, blockStart) ? end + 3 : at + 4;
+      const bound = inPre ? pre[preAt][1] : nextBreak < breaks.length ? breaks[nextBreak] : text.length;
+      at = end !== -1 && end < Math.min(bound, blockStart) ? end + 3 : at + 4;
     } else if (mark[0] === "\\") {
       at += 2;
     } else if (mark[0] === "[") {
@@ -757,10 +769,21 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       while (nextBreak < breaks.length && breaks[nextBreak] <= at) nextBreak++;
       const limit = Math.min(nextBreak < breaks.length ? breaks[nextBreak] : text.length, blockStart);
       at = (next < starts.length && starts[next] < limit ? starts[next] : at) + length;
+    } else if (RAW_OPEN.test(text.slice(at, at + 11))) {
+      // A script, style or textarea element opened anywhere in a block is raw text to its closing tag, which must close
+      // within the same block; what is inside is no markup, and an unclosed one is read as ordinary text.
+      const name = RAW_OPEN.exec(text.slice(at, at + 11))![1].toLowerCase();
+      const ends = rawEnds.get(name) ?? [];
+      let n = rawSeen.get(name) ?? 0;
+      while (n < ends.length && ends[n] < at) n++;
+      rawSeen.set(name, n);
+      nextBreakAfter(at);
+      const limit = Math.min(nextBreak < breaks.length ? breaks[nextBreak] : text.length, blockStart);
+      at = n < ends.length && ends[n] < limit ? ends[n] + name.length + 3 : at + 1;
     } else {
       NAMESPACED_TAG.lastIndex = at;
       const tag = NAMESPACED_TAG.exec(text);
-      if (!tag || at + tag[0].length > blockStart || opensLink(text, at)) { at++; continue; }
+      if (!tag || at + tag[0].length > blockStart || (!inPre && opensLink(text, at))) { at++; continue; }
       const { closing, name, rest } = tag.groups!;
       if (!closing) {
         if (!SELF_CLOSING.test(rest)) open.set(name, (open.get(name) ?? 0) + 1);
@@ -806,6 +829,7 @@ function keptClosers(text: string): { text: string; restore: (cleaned: string) =
 // tags, opening or closing, in any letter case) - whose punctuation could otherwise close the link. A raw element's
 // closing tag, such as </pre>, starts no block, so a title may continue onto it.
 const RAW_HTML = "script|pre|style|textarea";
+const RAW_OPEN = /^<(script|style|textarea)(?:[\s>]|$)/i;
 const HTML_BLOCK = "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul";
 // The lines that end a paragraph, shared by the link reading below and by the blocks inline spans stay within.
 const THEMATIC = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
