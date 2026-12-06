@@ -11,7 +11,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
-import { copyDigest, writeProfilePlugins } from "../src/apply.ts";
+import { activeCopies, activeLine, copyDigest, writeProfilePlugins } from "../src/apply.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes, missingPlainly } from "../src/paths.ts";
 import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
@@ -4449,10 +4449,20 @@ test("aside names in the generated plugins are kept rows in Deny and Parts, neve
   const asideId = "the name a write moves the generated plugin it replaces aside to";
   const stagingId = "the name a write builds a generated plugin under before putting it in place";
   const kept = (where: string, id: string) => `${where} is ${id}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`;
+  // Every place Parts lists or opens is recorded, to show the aside and staging names are never read as copies.
+  const touched: string[] = [];
+  for (const name of ["opendirSync", "readdirSync", "openSync", "readFileSync"] as const) {
+    const original = fs[name] as (...args: unknown[]) => unknown;
+    t.mock.method(fs, name, (...args: unknown[]) => (typeof args[0] === "number" || touched.push(path.resolve(String(args[0]))), original(...args)));
+  }
+  const under = (place: string, folder: string) => place === folder || place.startsWith(folder + path.sep);
+  const views = [engine.parts(), engine.parts("Work")];
+  assert.deepEqual(touched.filter((place) => [previous, staging, elsewhere].some((folder) => under(place, folder))), []);
+  assert.ok(touched.some((place) => under(place, cached)), touched.join(String.fromCharCode(10)));
   assert.ok(effects.includes(kept(previous, asideId)), effects.join(String.fromCharCode(10)));
   assert.deepEqual(effects.filter((line) => line.includes(previous) && line !== kept(previous, asideId)), []);
   assert.ok(effects.some((line) => line.includes(cached) && line.includes("remove that copy")), effects.join(String.fromCharCode(10)));
-  for (const rows of [engine.parts(), engine.parts("Work")]) {
+  for (const rows of views) {
     const listed = rows as { id: string; kind: string; status?: string; activeIn?: string[]; keptIn?: string[] }[];
     assert.deepEqual(listed.filter((row) => row.kind === "kept").map(({ id, status, keptIn }) => ({ id, status, keptIn })).sort((a, b) => a.keptIn![0].localeCompare(b.keptIn![0])), [
       { id: stagingId, status: "kept", keptIn: [staging] },
@@ -4461,6 +4471,33 @@ test("aside names in the generated plugins are kept rows in Deny and Parts, neve
     const activeIn = listed.flatMap((row) => (row.status === "still-active" ? row.activeIn ?? [] : []));
     assert.deepEqual(activeIn.filter((where) => where.startsWith(previous) || where.startsWith(staging) || where.startsWith(elsewhere)), []);
     assert.ok(activeIn.some((where) => where.startsWith(cached)), activeIn.join(String.fromCharCode(10)));
+  }
+});
+
+// Source: README, Parts and Restore: a name Packdeck cannot compare with the aside name it writes is named as kept and
+// unchecked, never audited as a copy or given removal advice.
+test("an aside-form name Packdeck cannot compare with its own spelling is kept as unchecked", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
+  const spelled = path.join(plugins, "PD-Work.Previous");
+  fs.cpSync(path.join(plugins, "pd-work"), spelled, { recursive: true });
+  engine.denyPart(part.id);
+  // The look at the lowercase spelling the writer uses fails, so the two spellings cannot be compared.
+  const written = path.join(plugins, "pd-work.previous");
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (file: fs.PathLike, ...rest: []) => {
+    if (path.resolve(String(file)) === written) throw Object.assign(new Error(`EACCES: permission denied, lstat '${written}'`), { code: "EACCES" });
+    return lstat(file, ...rest);
+  });
+  const id = "the name a write moves the generated plugin it replaces aside to";
+  const lines = activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)).filter((item) => item.where.toLowerCase().startsWith(spelled.toLowerCase())).map(activeLine);
+  assert.deepEqual(lines, [`${spelled} may be ${id}, which Packdeck could not check; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`]);
+  for (const rows of [engine.parts(), engine.parts("Work")]) {
+    const listed = rows as { id: string; kind: string; status?: string; activeIn?: string[]; keptIn?: string[]; unchecked?: boolean }[];
+    assert.deepEqual(listed.filter((row) => row.kind === "kept"), [{ id, kind: "kept", status: "kept", keptIn: [spelled], unchecked: true }]);
+    assert.deepEqual(listed.flatMap((row) => (row.status === "still-active" ? row.activeIn ?? [] : [])).filter((where) => where.toLowerCase().startsWith(spelled.toLowerCase())), []);
   }
 });
 
