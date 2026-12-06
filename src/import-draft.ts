@@ -8,7 +8,7 @@ import { describePack, loadPacks, PackdeckError } from "./store.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive, withSend } from "./draft-lifecycle.ts";
-import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport, type EmbeddedDeclarations } from "./checks.ts";
+import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport, type EmbeddedDeclaration } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
 import { shareFiles } from "./draft-requests.ts";
@@ -68,10 +68,14 @@ export interface ImportDraft {
 // cancel and time limit check, run before each path is spelled as the disk spells it.
 // What Save keeps of a draft's plugin parts: the files, the part kinds, and the hooks and tool servers the front
 // matter of a kept command, subagent or skill declares, by that file's path relative to the staged files.
+// standalone and inText name the kinds kept parts have from a manifest or config and from front matter, so a kind
+// may be in both.
 interface Retained {
   files: string[];
   kinds: string[];
-  embedded: EmbeddedDeclarations[];
+  standalone: string[];
+  inText: string[];
+  embedded: EmbeddedDeclaration[];
 }
 
 function retainedParts(files: string, draft: ImportDraft, selection: string[], step: () => void = () => {}): Retained {
@@ -113,8 +117,9 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
           return path.basename(parent).startsWith(".") ? path.dirname(parent) : parent;
         }))].sort().map((root) => ({ root, skillsOnly: false }));
   const kept: string[] = [];
-  const kinds = new Set<string>();
-  const embedded = new Map<string, EmbeddedDeclarations>();
+  const standalone = new Set<string>();
+  const inText = new Set<string>();
+  const embedded: EmbeddedDeclaration[] = [];
   for (const { root, skillsOnly } of roots) {
     // The chosen skills whose nearest root this is are read too, so the files their own front matter's hooks and tool
     // servers run are kept with them.
@@ -131,23 +136,26 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
     const visited = new Set<Map<string, Buffer>>();
     for (const part of [...parts.hooks, ...parts.servers]) {
       if (!declares(part.config)) continue;
-      kinds.add(part.kind === "hook" ? "hooks" : "mcpServers");
+      (part.inText ? inText : standalone).add(part.kind === "hook" ? "hooks" : "mcpServers");
       if (part.inText) {
         const file = relative(part.config);
-        const item = embedded.get(file) ?? { file };
-        if (part.kind === "server") item.mcpServers = { ...item.mcpServers, [part.key]: part.entry };
-        else item.hooks = { ...item.hooks, [part.event!]: [...(item.hooks?.[part.event!] ?? []), { ...(part.matcher !== undefined ? { matcher: part.matcher } : {}), hooks: [part.entry] }] };
-        embedded.set(file, item);
+        embedded.push(part.kind === "server" ? { file, kind: "server", name: part.key, entry: part.entry } : { file, kind: "hook", event: part.event!, ...(part.matcher !== undefined ? { matcher: part.matcher } : {}), entry: part.entry });
       }
       if (visited.has(part.support)) continue;
       visited.add(part.support);
       for (const item of part.support.keys()) keep.add(relative(item));
     }
     kept.push(...keep);
-    if (parts.commands.some((part) => keep.has(relative(part.file)))) kinds.add("commands");
-    if (parts.agents.some((part) => keep.has(relative(part.file)))) kinds.add("agents");
+    if (parts.commands.some((part) => keep.has(relative(part.file)))) standalone.add("commands");
+    if (parts.agents.some((part) => keep.has(relative(part.file)))) standalone.add("agents");
   }
-  return { files: [...new Set(kept)].sort(), kinds: SAVED_PARTS.filter((kind) => kinds.has(kind)), embedded: [...embedded.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)) };
+  return {
+    files: [...new Set(kept)].sort(),
+    kinds: SAVED_PARTS.filter((kind) => standalone.has(kind) || inText.has(kind)),
+    standalone: SAVED_PARTS.filter((kind) => standalone.has(kind)),
+    inText: SAVED_PARTS.filter((kind) => inText.has(kind)),
+    embedded: embedded.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)),
+  };
 }
 
 // Sets what Save keeps of the draft's plugin parts and what it only lists, worked out from its files and current
@@ -192,7 +200,9 @@ export function runChecks(home: string, draft: ImportDraft, retained?: Retained,
     selection: draft.selection,
     allSkills: draft.choices.map((choice) => choice.code),
     kept,
-    compatibility: compatibilityFor([...(draft.choices.length > 0 ? ["skills"] : []), ...scan.parts], scan.inText),
+    // The kinds Save keeps come from the parts it keeps, so a config in a skill left out counts for none; language
+    // servers, which it only lists, come from the scan.
+    compatibility: compatibilityFor([...(draft.choices.length > 0 ? ["skills"] : []), ...retained.standalone, ...scan.parts.filter((kind) => !SAVED_PARTS.includes(kind))], retained.inText),
     prompts: draft.prompts ?? {},
     previous: draft.checks,
   });
