@@ -158,8 +158,9 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
     // reinstalled, a location it could not check is only said to be unchecked, and any other copy is only said to be left.
     const folders = verified?.filter((item) => item.ok()).map((item) => item.copy);
     return activeCopies(home, homes, approvals, inventory, profiles).map((item) => {
-      if (folders === undefined || folders.some((folder) => path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep))) return activeLine(item);
-      return item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : bareLine(item);
+      if (folders === undefined) return activeLine(item);
+      if (item.unverified) return `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds`;
+      return folders.some((folder) => path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep)) ? activeLine(item) : bareLine(item);
     });
   } catch (error) {
     return [`the agents' copies could not be checked: ${errorMessage(error)}`];
@@ -167,7 +168,7 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
 }
 
 // A copy restore verified a plugin for, and whether that plugin is still the clean one Packdeck wrote.
-type Verified = { copy: string; ok: () => boolean };
+type Verified = { copy: string; ok: () => boolean; advice?: string };
 
 // A copy restore verified no plugin to replace it with is not told to be reinstalled.
 const bareLine = ({ id, where }: { id: string; where: string }) => `${id} is still in ${where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
@@ -241,7 +242,8 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
       const source = folderSource(published);
       const found = unexpectedPayload(readPayload(source), kept.source).map((item) => `${item.what} in ${item.file}`);
       for (const [file, bytes] of written.get(slug) ?? []) {
-        const now = source.read(file);
+        // Read afresh, so a file changed after the payload scan read it is seen.
+        const now = folderSource(published).read(file);
         if (!Buffer.isBuffer(now) || !now.equals(bytes)) found.push(`${file} is not as Packdeck wrote it`);
       }
       return found.length > 0 ? `Packdeck's plugin ${slug} is not the clean plugin Packdeck wrote where agy would install it from: ${found.join(", ")}` : null;
@@ -253,13 +255,26 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     // A copy that has gone since it was read has nothing to replace.
     if (!fs.existsSync(copy) && missingPlainly(copy, path.join(gemini, "plugins"))) continue;
     problem ??= sourceProblem();
+    // The last observation of each side comes just before the handoff, the copy's after the source read it follows and by
+    // one look at the folder, not a scan that would leave the source read stale: a copy gone by then is finished cleanup,
+    // and a folder that is not the one installed is left as it is. What happens between this look and the native install
+    // command cannot be observed from here.
+    const still = copyStill(copy, state.antigravityCopies?.[copy]);
+    if (still === "gone" && missingPlainly(copy, path.join(gemini, "plugins"))) continue;
+    if (still !== "same") {
+      notices.push(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
+      continue;
+    }
     if (problem) {
       notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}, and was not replaced: ${problem}`);
       continue;
     }
-    verified.push({ copy, ok: () => sourceProblem() === null });
+    const target = path.join(home, "generated", "marketplace", "plugins", slug);
+    const entry: Verified = { copy, ok: () => sourceProblem() === null && resolvedPlace(options.homes.gemini) === gemini };
+    verified.push(entry);
     if (!options.registerWithCli || !options.runner) {
-      notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${path.join(home, "generated", "marketplace", "plugins", slug)} to replace it`);
+      // Said after the audit, when the plugin and the home are checked once more.
+      entry.advice = `Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${target} to replace it`;
     } else {
       const result = runAgentCommand(options.runner, "agy", ["plugin", "install", path.join(home, "generated", "marketplace", "plugins", slug)]);
       // The copy counts as cleaned only when what it now holds carries no hook, tool server or part file, read on the
@@ -339,7 +354,9 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     saveState(home, state);
   });
   // A copy named above also appears among the still active ones; each line is said once.
-  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, undefined, verified)])];
+  const left = stillActive(home, options.homes, [], inventory, undefined, verified);
+  const advice = verified.filter((item) => item.advice !== undefined && item.ok()).map((item) => item.advice!);
+  return [...new Set([...notices, ...advice, ...left])];
 }
 
 // Why restore writes nothing at the place Packdeck recorded for a settings file, or null when it can write there. A
@@ -516,13 +533,11 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   const notices: string[] = [];
   try {
     const wrote = new Set<string>();
-    // The files written with a named tool server reference, the one thing a restore keeps in them on purpose.
-    const referring = new WeakSet<Buffer>();
     const write = (relative: string, bytes: Buffer | string, mode = 0o644) => {
       wrote.add(relative);
-      // The manifests are kept to say where an agent is sent, the references to say what the clean files hold on purpose.
-      if (MANIFESTS.includes(relative)) kept?.set(relative, Buffer.from(bytes));
-      else if (Buffer.isBuffer(bytes) && referring.has(bytes)) kept?.set(relative, bytes);
+      // What restore holds a replacement to: the manifests, which say where an agent is sent, and the commands, subagents
+      // and skills, which a restore keeps with the references in them and which a replacement must still carry.
+      if (MANIFESTS.includes(relative) || /^(?:commands|agents|command-skills)\//.test(relative)) kept?.set(relative, Buffer.from(bytes));
       if (dry) {
         dry.set(relative, Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes));
         return;
@@ -631,7 +646,6 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         declarations.mcpServers = [...checked.references, ...[...(held?.servers ?? new Map<string, unknown>())].map(([key, entry]) => ({ [key]: entry }))];
       } else if (held && held.servers.size > 0) declarations.mcpServers = Object.fromEntries(held.servers);
       const result = declareIn(checked.written, declarations);
-      if (result && checked.references.length > 0) referring.add(result);
       if (!result) {
         notices.push(`${profile.name}: left out the hooks and tool servers ${what} from ${from} declares; Packdeck could not write them back so it reads them the same way`);
         return checked.written;
@@ -655,7 +669,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         if (text) dry.set(`skills/${folder}/SKILL.md`, text);
         continue;
       }
-      if (text && referring.has(text)) kept?.set(`skills/${folder}/SKILL.md`, text);
+      if (text) kept?.set(`skills/${folder}/SKILL.md`, text);
       for (const file of listSkillFiles(skill.directory)) {
         const target = path.join(staging, "skills", folder, file);
         fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -1510,6 +1524,17 @@ function foreignAntigravityCopy(configured: string, home: string, state: StateFi
 
 // The copy of slug under place, the Antigravity home's place found as the step began, while geminiHome still leads
 // there and nothing from place down to the copy is a link; null otherwise, and when the copy is not there.
+// One look at a copy by the identity the install recorded for it.
+function copyStill(copy: string, recorded: unknown): "gone" | "same" | "other" {
+  try {
+    const stat = fs.lstatSync(copy, { bigint: true });
+    const { identity } = (recorded ?? {}) as { identity?: unknown };
+    return identity === `${stat.dev}/${stat.ino}/${stat.birthtimeNs}` ? "same" : "other";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "gone" : "other";
+  }
+}
+
 function plainCopy(geminiHome: string, place: string, slug: string): string | null {
   const copy = path.join(place, "plugins", slug);
   return resolvedPlace(geminiHome) === place && !reachedThroughLink(copy, place) ? copy : null;
