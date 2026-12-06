@@ -54,7 +54,10 @@ test("scanner skips .trash/.staging, tags .system and symlinks, prunes empty roo
   const inv = engine.installed();
   assert.equal(inv.some((s) => s.relativePath.includes(".trash") || s.relativePath.includes(".staging")), false);
   const alpha = inv.find((s) => s.packId === "installed:claude" && s.relativePath === "alpha")!;
+  assert.deepEqual(alpha.harnesses, ["claude", "grok"]);
   assert.equal(alpha.states[0].status, "off-external");
+  assert.equal(alpha.states[1].harness, "grok");
+  assert.equal(alpha.states[1].mode, "quarantine");
 
   const linked = inv.find((s) => s.packId === "installed:claude" && s.relativePath === "linked-skill")!;
   assert.equal(linked.isSymlink, true);
@@ -65,6 +68,10 @@ test("scanner skips .trash/.staging, tags .system and symlinks, prunes empty roo
 
   const curSys = inv.find((s) => s.packId === "installed:cursor-system" && s.relativePath === "cur-sys")!;
   assert.equal(curSys.system, true);
+  assert.deepEqual(curSys.harnesses, ["cursor"]);
+
+  const curSkill = inv.find((s) => s.packId === "installed:cursor" && s.relativePath === "cur-link")!;
+  assert.deepEqual(curSkill.harnesses, ["cursor", "grok"]);
 
   const grokSkill = inv.find((s) => s.packId === "installed:grok" && s.relativePath === "grok-skill")!;
   assert.equal(grokSkill.states[0].status, "off-external");
