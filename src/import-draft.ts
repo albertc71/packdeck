@@ -16,7 +16,7 @@ import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS
 import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
 import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
-import { PackReader, pluginRoots, readPluginParts } from "./plugin-parts.ts";
+import { PackReader, pluginRootOf, readPluginParts } from "./plugin-parts.ts";
 
 export interface ImportDraft {
   kind: "import";
@@ -78,16 +78,22 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
     ...draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => ({ folder: spell(choice.folder), saved: true })),
     ...leftOut(draft, selection).map((folder) => ({ folder: spell(folder), saved: false })),
   ];
+  const judgedPaths = new Map<string, boolean>();
   const leftBehind = (relative: string) => {
+    const known = judgedPaths.get(relative);
+    if (known !== undefined) return known;
     const spelled = spell(relative);
-    if (links.some((link) => within(spelled, link))) return true;
     const holder = folders.filter((skill) => within(spelled, skill.folder)).sort((a, b) => b.folder.length - a.folder.length)[0];
-    return holder !== undefined && !holder.saved;
+    const result = links.some((link) => within(spelled, link)) || (holder !== undefined && !holder.saved);
+    judgedPaths.set(relative, result);
+    return result;
   };
   const chosen = draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => path.join(files, choice.folder));
+  // Each chosen skill is read with its nearest plugin root alone, as a profile's plugin reads it.
+  const nearest = new Map(chosen.map((folder) => [folder, pluginRootOf(files, folder, reader)]));
   const roots =
     draft.choices.length > 0
-      ? pluginRoots(files, chosen, reader)
+      ? [...new Set([...nearest.values()].filter((root): root is string => root !== null))].sort()
       : [...new Set(draft.manifests.map((manifest) => {
           const parent = path.dirname(path.join(files, manifest));
           return path.basename(parent).startsWith(".") ? path.dirname(parent) : parent;
@@ -95,29 +101,28 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
   const kept: string[] = [];
   const kinds = new Set<string>();
   for (const root of roots) {
-    // The chosen skills under this root are read too, so the files their own front matter's hooks and tool servers run
-    // are kept with them.
+    // The chosen skills whose nearest root this is are read too, so the files their own front matter's hooks and tool
+    // servers run are kept with them.
     const skillFiles = chosen
-      .filter((folder) => !path.relative(root, folder).startsWith(".."))
+      .filter((folder) => nearest.get(folder) === root)
       .map((folder) => path.relative(root, path.join(folder, "SKILL.md")).split(path.sep).join("/"));
-    const parts = readPluginParts(draft.packId, root, files, reader, skillFiles);
     const relative = (file: string) => path.relative(files, path.join(root, file)).split(path.sep).join("/");
-    const keep = new Set(parts.declarations.map(relative).filter((item) => !leftBehind(item)));
-    const declaredHere = new Set([...keep, ...skillFiles.map(relative)]);
-    const judged = new Set(keep);
+    // A part is kept when the file declaring it is: a chosen skill, or a manifest, config, command or subagent Save keeps.
+    const declares = (config: string) => skillFiles.includes(config) || !leftBehind(relative(config));
+    const parts = readPluginParts(draft.packId, root, files, reader, skillFiles, false, declares);
+    const keep = new Set(parts.declarations.filter(declares).map(relative));
+    // Parts naming the same files share one map of them, which is visited once.
+    const visited = new Set<Map<string, Buffer>>();
     for (const part of [...parts.hooks, ...parts.servers]) {
-      if (!declaredHere.has(relative(part.config))) continue;
-      for (const item of [...part.support.keys()].map(relative)) {
-        if (judged.has(item)) continue;
-        judged.add(item);
-        if (!leftBehind(item)) keep.add(item);
-      }
+      if (!declares(part.config)) continue;
+      kinds.add(part.kind === "hook" ? "hooks" : "mcpServers");
+      if (visited.has(part.support)) continue;
+      visited.add(part.support);
+      for (const item of [...part.support.keys()].map(relative)) if (!leftBehind(item)) keep.add(item);
     }
     kept.push(...keep);
     if (parts.commands.some((part) => keep.has(relative(part.file)))) kinds.add("commands");
     if (parts.agents.some((part) => keep.has(relative(part.file)))) kinds.add("agents");
-    if (parts.hooks.some((part) => keep.has(relative(part.config)))) kinds.add("hooks");
-    if (parts.servers.some((part) => keep.has(relative(part.config)))) kinds.add("mcpServers");
   }
   return { files: [...new Set(kept)].sort(), kinds: SAVED_PARTS.filter((kind) => kinds.has(kind)) };
 }
