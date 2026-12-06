@@ -642,7 +642,8 @@ function serverPart(context: RootContext, config: string, name: string, server: 
     : server.headers !== undefined && server.http_headers !== undefined ? "it names its headers twice"
     : server.command !== undefined && headers !== undefined ? "it gives headers but starts a program"
     : server.command === undefined && (server.args !== undefined || server.env !== undefined) ? "it gives a program's args or environment but names no program"
-    : type !== undefined && (typeof type !== "string" || !TRANSPORTS.has(type)) ? `its type ${literal(String(type))} is not one Packdeck writes`
+    : type !== undefined && typeof type !== "string" ? "its type is not text"
+    : type !== undefined && !TRANSPORTS.has(type) ? `its type ${literal(type)} is not one Packdeck writes`
     : server.command !== undefined && urls.length > 0 ? "it names both a program and an address"
     : urls.length > 1 ? "it names its address in more than one field"
     : server.command !== undefined && type !== undefined && type !== "stdio" ? `its type is ${type} but it names a program`
@@ -685,17 +686,21 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
   // A hook is known by its event, matcher and entry rather than its place, so adding or removing another hook keeps
   // its yes; identical hooks are told apart by their order among themselves, so each still needs its own yes.
   const occurrences = new Map<string, number>();
+  // Each entry, read or passed over as unreadable, checks for a stop first, so a run of entries it cannot read cannot
+  // carry the walk past a stop.
   for (const [event, groups] of Object.entries(value as Record<string, unknown>)) {
+    context.reader.checkpoint();
     if (!Array.isArray(groups)) continue;
     groups.forEach((group) => {
+      context.reader.checkpoint();
       if (!group || typeof group !== "object" || Array.isArray(group)) return;
       const record = group as Record<string, unknown>;
       const matcher = typeof record.matcher === "string" ? record.matcher : undefined;
       const oddMatcher = record.matcher !== undefined && matcher === undefined;
       if (!Array.isArray(record.hooks)) return;
       record.hooks.forEach((hook) => {
-        if (!hook || typeof hook !== "object" || Array.isArray(hook)) return;
         context.reader.checkpoint();
+        if (!hook || typeof hook !== "object" || Array.isArray(hook)) return;
         const entry = hook as Record<string, unknown>;
         const declaration = `${event}/${sha256(canonical({ matcher: matcher ?? null, entry })).slice(0, 16)}`;
         const seen = occurrences.get(declaration) ?? 0;
@@ -736,13 +741,14 @@ function textFile(context: RootContext, file: string, bytes: Buffer, found: Exec
     if (gated.values.has("mcpServers")) {
       const value = gated.values.get("mcpServers");
       const add = (name: string, server: unknown, occurrence?: number) => {
+        context.reader.checkpoint();
         if (server && typeof server === "object" && !Array.isArray(server)) found.push(mark(serverPart(context, file, name, server as Record<string, unknown>, occurrence)));
         else unreadable.push("mcpServers");
       };
       if (Array.isArray(value)) {
         serverList = true;
         // Each item is read once, with a check for a stop before it; the servers are then judged knowing how many share
-        // each name, and judging each checks for a stop first.
+        // each name, and taking each, readable or not, checks for a stop first.
         const servers: { name: string; server: unknown; at: number }[] = [];
         const named = new Map<string, number>();
         for (const item of value) {
@@ -857,6 +863,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
   const serversIn = (config: string, value: unknown) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     for (const [name, server] of Object.entries(value as Record<string, unknown>)) {
+      context.reader.checkpoint();
       if (server && typeof server === "object" && !Array.isArray(server)) servers.push(serverPart(context, config, name, server as Record<string, unknown>));
     }
   };
