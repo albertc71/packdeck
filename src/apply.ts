@@ -266,18 +266,24 @@ export function restore(home: string, options: ApplyOptions): string[] {
       if (now !== homePlace) return "moved";
       const stage = `${path.join(plugins, slug)}.next`;
       const watch: RouteWatch | undefined = seen && ((where, stat) => {
-        if (where === stage) seen.looks.push(stat ?? "absent");
+        const one = stat ?? "absent";
+        if (where === stage) seen.looks.push(one);
+        const list = seen.places?.get(where);
+        if (list) list.push(one);
+        else seen.places?.set(where, [one]);
       });
       const plain = (target: string) => missingPlainly(target, homePlace, watch) || routeLeaf(target, homePlace, watch) !== null;
       return [path.join(plugins, slug), stage, ...(place === undefined ? [] : [place])].every(plain) ? null : "link";
     };
     const absent = (slug: string) => resolvedPlace(home) === homePlace && missingPlainly(path.join(plugins, slug), homePlace);
     const skipped: string[] = [];
+    const left: string[] = [];
     try {
-      writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped });
+      writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped, left });
     } finally {
       // Kept through a failing rewrite too, so no exit says the generated plugins are clean after a skipped one.
       if (skipped.length > 0) unrouted.push(`Packdeck's generated plugins ${skipped.join(", ")} were left as they are: Packdeck did not rewrite them; every yes was taken back, but they may still hold hooks or tool servers`);
+      unrouted.push(...left);
     }
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
       throw new PackdeckError(`Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, while every yes was taken back${unrouted.length > 0 ? `; ${unrouted.join("; ")}` : " and Packdeck's generated plugins hold no hooks or tool servers"}`);
@@ -757,15 +763,17 @@ const CODEX_SERVERS = "codex-mcp.json";
 // and turns commands/ into skills when it installs the plugin. Returns notices for parts left out.
 // With dry given, nothing is written to disk: the files that declare hooks and tool servers, and the part files, are put
 // in dry by their place in the plugin instead, which is what a copy of this plugin may hold.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, route?: (place?: string, seen?: StagingSeen) => RouteCause | null): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, route?: (place?: string, seen?: StagingSeen) => RouteCause | null, left?: string[]): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
-  // leaves the earlier plugin as it was.
+  // leaves the earlier plugin as it was; under a route, a refusal at the swap itself leaves it whole beside its name
+  // when it cannot be put back, and says so.
   const staging = `${directory}.next`;
-  // Where the plugin agents load is moved while the staged one takes its name, and removed from only once that is done.
+  // Under a route, where the plugin agents load is moved while the staged one takes its name, and removed from once that
+  // is done. aside is the moved folder's identity as the accepted look before the move saw it.
   const previous = `${directory}.previous`;
-  let aside = false;
+  let aside: string | null = null;
   let published = false;
   // With a route given, the way to the plugin and its staging folder is checked again before each thing written or removed.
   // The place itself is checked too, so a nested folder turned into a link is caught where it is written, and the staging
@@ -774,12 +782,14 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   // Set once this call's own mkdir of the staging folder succeeded, whether or not its identity could then be taken.
   let created = false;
   // The staging folder as seen by the very route look that was accepted, so no separate lookup can see another folder.
-  const look = (place?: string): StagingSeen["looks"] => {
-    const seen: StagingSeen = { looks: [] };
+  const look = (place?: string): StagingSeen => {
+    const seen: StagingSeen = { looks: [], places: new Map() };
     const cause = route!(place, seen);
     if (cause !== null) throw new RouteChanged(name, cause);
-    return seen.looks;
+    return seen;
   };
+  // A place as the same accepted look saw it: absent, one usable folder's identity, or null.
+  const at = (seen: StagingSeen, place: string) => stagingOf(seen.places?.get(place) ?? []);
   // Gone only when every walk of the check found the name missing; one walk seeing a folder there and another finding none
   // is its own outcome, since a folder was observed at the name and is left as it is.
   const stateOf = (looks: StagingSeen["looks"]): "same" | "replaced" | "gone" | "mixed" => {
@@ -788,19 +798,20 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (looks.includes("absent")) return "mixed";
     return now === made ? "same" : "replaced";
   };
-  const routed = (place?: string) => {
+  const routed = (place?: string): StagingSeen | undefined => {
     if (!route) return;
     const seen = look(place);
     if (made !== null) {
-      const state = stateOf(seen);
+      const state = stateOf(seen.looks);
       if (state !== "same") throw new RouteChanged(name, state);
     }
+    return seen;
   };
   // The new staging folder is this call's when two accepted route looks see the same usable folder and one bounded look
   // between them finds it empty, as a folder just made is. A failed look inside it is classified by the second route look:
   // gone, or not confirmed; either refuses this profile alone and leaves the folder as it is.
   const confirmStaging = (): string => {
-    const first = stagingOf(look(staging));
+    const first = stagingOf(look(staging).looks);
     if (first === "absent") throw new RouteChanged(name, "gone");
     const identity = first;
     if (identity === null) throw new RouteChanged(name, "unconfirmed");
@@ -815,7 +826,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     } catch {
       empty = false;
     }
-    const second = stagingOf(look(staging));
+    const second = stagingOf(look(staging).looks);
     if (second === "absent") throw new RouteChanged(name, "gone");
     if (!empty || second !== identity) throw new RouteChanged(name, "unconfirmed");
     return identity;
@@ -1072,31 +1083,37 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // What is published is what the writer wrote: the staged tree, with the manifest written last, is checked against that
     // under the same route checks, bounded by it, before the plugin agents load is discarded. Not a lock.
     if (route) versionOf(false);
-    // The plugin agents load is moved aside, not removed, before the staged one takes its name, so a check refused between
-    // the two leaves it whole: put back after a later accepted check, or left beside its name and said. Under a route, a
-    // folder already at the aside name is never taken or removed, as nothing shows who made it.
-    routed(directory);
-    routed(previous);
-    if (!route) removeTree(previous, true);
-    else if (present(previous)) throw new RouteChanged(name, "held");
-    try {
-      fs.renameSync(directory, previous);
-      aside = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (!route) {
+      removeTree(directory, true);
+      fs.renameSync(staging, directory);
+    } else {
+      // The plugin agents load is moved aside, not removed, before the staged one takes its name, so a check refused
+      // between the two leaves it whole. Each name is taken only when the accepted look before it saw it free, and the
+      // folder moved is the one that look saw, so a folder nothing shows this write made is never taken or removed.
+      const original = at(routed(directory)!, path.resolve(directory));
+      if (original === null) throw new RouteChanged(name, "held");
+      if (original !== "absent") {
+        if (at(routed(previous)!, path.resolve(previous)) !== "absent") throw new RouteChanged(name, "held");
+        fs.renameSync(directory, previous);
+        aside = original;
+      }
+      if (at(routed(directory)!, path.resolve(directory)) !== "absent") throw new RouteChanged(name, "held");
+      fs.renameSync(staging, directory);
     }
-    routed(directory);
-    fs.renameSync(staging, directory);
     published = true;
   } catch (error) {
-    // The earlier plugin goes back first, on a checked route, as it is what agents load.
+    // The earlier plugin goes back first, as it is what agents load: only when an accepted look sees the very folder moved
+    // at the aside name and the plugin's name free.
     let back: string | undefined;
-    if (aside && !published) {
+    if (aside !== null && !published) {
+      const moved = `its earlier plugin was moved aside to ${path.basename(previous)}`;
       try {
-        if (route) look(previous);
-        fs.renameSync(previous, directory);
+        const seen = look(previous);
+        if (at(seen, path.resolve(previous)) !== aside) back = `${moved}, and the folder there now is not the one moved, so nothing was put back or removed`;
+        else if (at(seen, path.resolve(directory)) !== "absent") back = `${moved} and left there whole, since another folder now holds the plugin's name`;
+        else fs.renameSync(previous, directory);
       } catch (failed) {
-        back = `its earlier plugin was moved aside to ${path.basename(previous)} and left there whole, since ${failed instanceof RouteChanged ? ROUTE_CAUSES[failed.cause] : errorMessage(failed)}`;
+        back = `${moved} and left there whole, since ${failed instanceof RouteChanged ? ROUTE_CAUSES[failed.cause] : errorMessage(failed)}`;
       }
     }
     // What became of the staging folder, kept beside the primary error, which stays the reason whatever the cleanup does.
@@ -1133,14 +1150,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const message = error instanceof Error ? error.message : String(error);
     throw new PackdeckError(`${name} was not written: ${message}${outcome === undefined ? "" : `; ${outcome}`}`);
   }
-  if (aside) {
-    // Published: the earlier plugin moved aside is removed on a checked route, and otherwise left and said.
+  if (aside !== null) {
+    // Published: the earlier plugin moved aside is removed only when an accepted look sees the very folder moved, and is
+    // otherwise left and said, beside restore's other results when the caller keeps them.
+    const said = (line: string) => (left ?? notices).push(`Packdeck's generated plugin ${name}: ${line}`);
     try {
-      if (route) look(previous);
-      removeTree(previous, true);
+      if (at(look(previous), path.resolve(previous)) === aside) removeTree(previous, true);
+      else said(`the folder at ${path.basename(previous)}, where its earlier plugin was moved aside, is no longer the one moved there, so it was not removed`);
     } catch (error) {
       if (!(error instanceof RouteChanged)) throw new PackdeckError(`${name} was written, but its earlier plugin, moved aside to ${path.basename(previous)}, could not be removed: ${errorMessage(error)}`);
-      notices.push(`${profile.name}: its earlier plugin, moved aside to ${path.basename(previous)}, was left there, since ${ROUTE_CAUSES[error.cause]}; it may still hold hooks or tool servers`);
+      said(`its earlier plugin, moved aside to ${path.basename(previous)}, was left there, since ${ROUTE_CAUSES[error.cause]}; it may still hold hooks or tool servers`);
     }
   }
   return notices;
@@ -1148,18 +1167,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
 
 const LEFT = "its staging folder was left as it is";
 
-// Whether anything, or anything unreadable, is at the name.
-function present(place: string): boolean {
-  try {
-    fs.lstatSync(place);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ENOENT";
-  }
-}
-
-// The staging folder as each walk of one accepted route check saw it, or absent where a walk found it missing.
-type StagingSeen = { looks: (fs.BigIntStats | "absent")[] };
+// The staging folder as each walk of one accepted route check saw it, or absent where a walk found it missing; places,
+// when asked for, holds the same for every place those walks looked at.
+type StagingSeen = { looks: (fs.BigIntStats | "absent")[]; places?: Map<string, (fs.BigIntStats | "absent")[]> };
 
 // What one route check saw at the staging name: absent when every walk found it missing, the identity when every walk saw
 // the same usable folder, and null otherwise, so a walk that saw another folder is never outweighed by one that did not.
@@ -1177,7 +1187,7 @@ const ROUTE_CAUSES: Record<RouteCause, string> = {
   unchecked: "Packdeck's home could not be resolved",
   unverified: "its staging output could not be listed and read as checked files",
   occupied: "its staging name is held by a folder this write did not make",
-  held: "the name its earlier plugin is moved aside to is held by a folder this write did not make",
+  held: "a name it is published under or its earlier plugin is moved aside to is held by something this write cannot confirm as that plugin",
   unconfirmed: "its new staging folder could not be confirmed as empty and made by this write",
   replaced: "its staging folder was replaced while it was written",
   gone: "its staging folder disappeared while it was written",
@@ -1198,13 +1208,21 @@ class RouteChanged extends PackdeckError {
 // kept, which only restore asks for, receives per plugin name every file the plugin was written with: the text of its
 // manifests, commands, subagents and skill instructions, and the digest of every other file.
 // With route given, a plugin whose route is not plain is skipped and its name put in skipped; the others are still written.
-export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: StagingSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[] }): string[] {
+export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: StagingSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; left?: string[] }): string[] {
   const packs = loadPacks(home);
   // Under a route, only a plugin confirmed absent on a plain route is left out: a dangling link, an unreadable path or
   // a missing leaf below a link is checked, and skipped by name when it is not plain, never taken for a plugin that was
   // never written.
+  // A plugin absent from its place while something is under the name an earlier write moves it aside to is named, never
+  // put back or removed, since nothing shows what that folder holds now.
   return loadProfiles(home)
-    .filter((profile) => route ? !route.absent(pluginSlug(profile.name)) : fs.existsSync(path.join(home, "generated", "marketplace", "plugins", pluginSlug(profile.name))))
+    .filter((profile) => {
+      const slug = pluginSlug(profile.name);
+      if (!route) return fs.existsSync(path.join(home, "generated", "marketplace", "plugins", slug));
+      if (!route.absent(slug)) return true;
+      if (!route.absent(`${slug}.previous`)) (route.left ?? route.skipped).push(`Packdeck's generated plugin ${slug} is not in its place, and something is at ${slug}.previous, where a write that did not finish leaves the plugin it was replacing; Packdeck neither put it back nor removed it, and it may hold hooks or tool servers`);
+      return false;
+    })
     .flatMap((profile) => {
       const slug = pluginSlug(profile.name);
       const refused = route?.allows(slug) ?? null;
@@ -1215,7 +1233,7 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
       const files = kept ? new Map<string, Buffer | string>() : undefined;
       if (files) kept?.set(slug, files);
       try {
-        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, route && ((place, seen) => route.allows(slug, place, seen)));
+        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, route && ((place, seen) => route.allows(slug, place, seen)), route?.left);
       } catch (error) {
         if (!(route && error instanceof RouteChanged)) throw error;
         kept?.delete(slug);
