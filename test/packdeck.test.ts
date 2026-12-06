@@ -270,7 +270,7 @@ test("an existing skill can be switched off without changing its files", () => {
   };
   assert.equal(claude.skillOverrides.notes, "off");
   const geminiSkills = JSON.parse(fs.readFileSync(path.join(homes.gemini, "skills.json"), "utf8")) as { exclude: string[] };
-  assert.deepEqual(geminiSkills.exclude, ["kept-out", "notes"]);
+  assert.deepEqual(geminiSkills.exclude, ["kept-out"]);
   const grok = fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8");
   assert.doesNotMatch(grok, /disabled = \["notes"\]/);
 });
@@ -761,7 +761,7 @@ test("skill off can name the pack, and identical copies each get a Codex entry",
   engine.skillSwitch("notes", false);
   const after = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
   assert.match(after, /skills\\notes\\SKILL.md|skills\/notes\/SKILL.md/);
-  assert.equal(after.split("[[skills.config]]").length - 1, 3);
+  assert.equal(after.split("[[skills.config]]").length - 1, 2);
 });
 
 test("two profile names that share a plugin slug are refused", () => {

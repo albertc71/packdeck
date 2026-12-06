@@ -181,8 +181,8 @@ export function Installed() {
                     targetProfile={target}
                     takenInTarget={Boolean(target && !inProfile(target, item.packId, item.name) && memberSkills(target).some((s) => s.name === item.name))}
                     alreadyInTarget={inProfile(target, item.packId, item.name)}
-                    onOpenReader={() => actions.openReader(item.packId, item.name)}
-                    onAddMember={() => actions.addMember(item.packId, item.name)}
+                    onOpenReader={() => actions.openReader(item.packId, item.name, item.relativePath)}
+                    onAddMember={() => actions.addMember(item.packId, item.name, item.relativePath)}
                     onToggleMaster={(nextEnabled) => actions.toggleInstalled(item.packId, item.relativePath, nextEnabled)}
                     onToggleHarness={(harness, nextEnabled) => actions.toggleInstalled(item.packId, item.relativePath, nextEnabled, harness)}
                   />
@@ -300,8 +300,9 @@ function HarnessChip({
   onToggle: () => void
 }) {
   const name = HARNESS_LABELS[state.harness] ?? state.harness
+  const sharedMove = state.mode === "quarantine" && Boolean(state.detail?.startsWith("Moves shared folder"))
   const text =
-    state.status === "on" ? `${name} on`
+    state.status === "on" ? (sharedMove ? `${name} (moves shared)` : `${name} on`)
     : state.status === "off-packdeck" ? `${name} off`
     : state.status === "quarantined" ? `${name} quarantined`
     : state.status === "off-external" ? `${name} external off`
