@@ -135,6 +135,12 @@ export function packFilesRoot(home: string, packId: string): string {
 // True when target is a link, sits outside within, or is reached from within (itself included) through a link.
 // It uses lstat only, so it never reads what a link points to.
 export function reachedThroughLink(target: string, within: string): boolean {
+  return routeLeaf(target, within) === null;
+}
+
+// The lstat of target's own leaf, taken by the same walk that finds no link on the way to it and in it: null when the
+// route holds a link or could not be checked. What is returned is the very observation that accepted the route.
+export function routeLeaf(target: string, within: string): fs.BigIntStats | null {
   const base = path.resolve(within);
   const full = path.resolve(target);
   // path.relative folds case on Windows even in a folder that tells case apart, and keeps it on a macOS volume
@@ -143,19 +149,21 @@ export function reachedThroughLink(target: string, within: string): boolean {
   // folder on disk, never one beside it.
   const start = full.slice(0, base.length);
   const rest = full.slice(base.length);
-  if (rest && !rest.startsWith(path.sep) && !base.endsWith(path.sep)) return true;
-  if (start !== base && !sameFolderSpelledPlainly(start, base)) return true;
+  if (rest && !rest.startsWith(path.sep) && !base.endsWith(path.sep)) return null;
+  if (start !== base && !sameFolderSpelledPlainly(start, base)) return null;
   const steps = rest.split(path.sep).filter(Boolean);
   let current = start;
+  let leaf: fs.BigIntStats | null = null;
   for (const step of ["", ...steps]) {
     current = step ? path.join(current, step) : current;
     try {
-      if (fs.lstatSync(current).isSymbolicLink()) return true;
+      leaf = fs.lstatSync(current, { bigint: true });
+      if (leaf.isSymbolicLink()) return null;
     } catch {
-      return true;
+      return null;
     }
   }
-  return false;
+  return leaf;
 }
 
 // True only when nothing is at target as seen from within: lstat finds no entry there, and the nearest folder on the

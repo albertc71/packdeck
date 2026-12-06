@@ -2965,7 +2965,7 @@ test("restore sends Antigravity no install when either side changes at any look 
   // by the kind of look its caller makes: a stamp, a check of the route, or a read of what is there.
   const kindOf = () => {
     const stack = new Error().stack ?? "";
-    return stack.includes("copyStamp") ? "stamp" : /publicationLink|plainCopy|checkedCopy|rootIdentity/.test(stack) ? "route" : "read";
+    return stack.includes("copyStamp") ? "stamp" : /publicationLook|publicationLink|plainCopy|checkedCopy|rootIdentity/.test(stack) ? "route" : "read";
   };
   const looks: string[] = [];
   prepare();
@@ -4354,6 +4354,137 @@ test("a staging folder that already holds the name is left, refused for its prof
   assert.equal(fs.readFileSync(path.join(staging, "theirs.txt"), "utf8"), "not Packdeck's", "the folder that was already there was left");
   assert.ok(!fs.existsSync(path.join(sibling, "codex-mcp.json")), "restore took the server out of the later plugin");
   assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging name is held by a folder this write did not make")), lines.join(String.fromCharCode(10)));
+});
+
+// Source: the captain's choice on restore's final source check: the identity compared at the last look of the plugin's
+// route is the one that same look observed, so a different plain folder already there at that look is refused.
+test("restore sends Antigravity nothing when the plugin's closing route look finds a different plain folder than the one read", (t) => {
+  const run = (swapAt: number | null) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const kit = path.join(root, "kit");
+    fs.cpSync(toolkit, kit, { recursive: true });
+    fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), releaseAgent);
+    const homes = defaultHomes(root);
+    const installs: string[] = [];
+    let tamper = false;
+    const runner: CommandRunner = {
+      run: (agent, args) => {
+        if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
+          installs.push(args[2]);
+          const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+          fs.rmSync(copy, { recursive: true, force: true });
+          fs.cpSync(args[2], copy, { recursive: true });
+          const agentFile = path.join(copy, "agents", "release-manager.md");
+          if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
+        }
+        return success;
+      },
+    };
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+    const pack = engine.add(kit);
+    engine.createProfile("Work");
+    engine.addToProfile("Work", pack.id);
+    tamper = true;
+    engine.on("Work");
+    tamper = false;
+    installs.length = 0;
+    const published = path.resolve(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work"));
+    const lstat = fs.lstatSync;
+    let calls = 0;
+    fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+      if (path.resolve(String(file)) === published && (new Error().stack ?? "").includes("sourceIdentityProblem")) {
+        calls += 1;
+        if (calls === swapAt) {
+          // The same files in a folder of its own: only its identity differs.
+          fs.renameSync(published, `${published}-old`);
+          fs.cpSync(`${published}-old`, published, { recursive: true });
+        }
+      }
+      return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+    }) as typeof fs.lstatSync;
+    let lines: string[] = [];
+    try {
+      lines = engine.restore();
+    } finally {
+      fs.lstatSync = lstat;
+    }
+    return { installs, calls, lines };
+  };
+  const plain = run(null);
+  assert.equal(plain.installs.length, 1, "an unchanged plugin is installed");
+  assert.ok(plain.calls >= 1, "the closing look of the plugin's leaf was observed");
+  const swapped = run(plain.calls);
+  assert.equal(swapped.installs.length, 0, swapped.lines.join(String.fromCharCode(10)));
+  assert.ok(swapped.lines.some((line) => line.includes("was replaced after it was read")), swapped.lines.join(String.fromCharCode(10)));
+});
+
+// Source: review of restore's staging ownership. A folder left at the staging name by an earlier refusal is not removed by
+// a later attempt, since nothing shows who made it.
+test("a staging folder left at the name before restore starts is never removed or written into", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const staging = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work.next");
+  fs.mkdirSync(staging);
+  fs.writeFileSync(path.join(staging, "theirs.txt"), "not Packdeck's");
+  const lines = engine.restore();
+  assert.deepEqual(fs.readdirSync(staging), ["theirs.txt"], "the folder already there was left whole and nothing was written into it");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging name is held by a folder this write did not make")), lines.join(String.fromCharCode(10)));
+});
+
+// Source: the same review. A folder that already holds files when the write's own creation returns is not one it made, and the
+// cleanup says it made the folder but could not confirm it, rather than that none was made.
+test("a staging folder that holds files right after it was made is left and reported as unconfirmed", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const staging = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work.next");
+  const make = fs.mkdirSync;
+  t.mock.method(fs, "mkdirSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    const answer = (make as (...args: unknown[]) => unknown)(file, ...rest);
+    if (String(file) === staging) fs.writeFileSync(path.join(staging, "theirs.txt"), "not Packdeck's");
+    return answer;
+  });
+  const lines = engine.restore();
+  assert.deepEqual(fs.readdirSync(staging), ["theirs.txt"], "the folder was left whole");
+  const text = lines.join(String.fromCharCode(10));
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging name is held by a folder this write did not make") && line.includes("was made but could not be confirmed as the one made")), text);
+  assert.ok(!text.includes("was not made"), text);
+});
+
+// Source: the same review, Restore's reinstall: an install that failed is said beside a copy found missing after it.
+test("restore reports a failed install beside the copy it finds missing afterwards", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const kit = path.join(root, "kit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), releaseAgent);
+  const homes = defaultHomes(root);
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  let restoring = false;
+  const runner: CommandRunner = {
+    run: (agent, args) => {
+      if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
+        fs.rmSync(copy, { recursive: true, force: true });
+        if (restoring) return { code: 1, stdout: "", stderr: "agy could not install" };
+        fs.cpSync(args[2], copy, { recursive: true });
+        const agentFile = path.join(copy, "agents", "release-manager.md");
+        fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
+      }
+      return success;
+    },
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+  const pack = engine.add(kit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  restoring = true;
+  const lines = engine.restore();
+  const text = lines.join(String.fromCharCode(10));
+  assert.ok(lines.some((line) => line.includes("did not replace its copy") && line.includes("agy could not install")), text);
+  assert.ok(lines.some((line) => line.includes("is not there after its install")), text);
 });
 
 // A folder the writer did not make is as unexpected as a file it did not write: the staged tree is checked against the
