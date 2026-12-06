@@ -4419,6 +4419,70 @@ test("restore sends Antigravity nothing when the plugin's closing route look fin
   assert.ok(swapped.lines.some((line) => line.includes("was replaced after it was read")), swapped.lines.join(String.fromCharCode(10)));
 });
 
+// Source: review of restore's checks after its Antigravity install. A copy whose first closing look already refuses it has
+// nothing read from it: neither its parts nor its digest.
+test("restore reads nothing from an installed copy its first closing look refuses", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const kit = path.join(root, "kit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), releaseAgent);
+  const homes = defaultHomes(root);
+  let tamper = false;
+  const installs: string[] = [];
+  const runner: CommandRunner = {
+    run: (agent, args) => {
+      if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
+        installs.push(args[2]);
+        const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+        fs.rmSync(copy, { recursive: true, force: true });
+        fs.cpSync(args[2], copy, { recursive: true });
+        const agentFile = path.join(copy, "agents", "release-manager.md");
+        if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
+      }
+      return success;
+    },
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+  const pack = engine.add(kit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  tamper = true;
+  engine.on("Work");
+  tamper = false;
+  installs.length = 0;
+  const limit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 200;
+  t.after(() => {
+    Error.stackTraceLimit = limit;
+  });
+  const reads: string[] = [];
+  const watch = (name: "readFileSync" | "openSync" | "opendirSync" | "readdirSync") => {
+    const real = fs[name] as (...args: unknown[]) => unknown;
+    t.mock.method(fs, name, (...args: unknown[]) => {
+      const stack = new Error().stack ?? "";
+      // Later audits look at the copy through foreignAntigravityCopy; only the reads that follow the closing look count.
+      if (installs.length > 0 && /\b(holding|antigravityCopy)\b/.test(stack) && !stack.includes("foreignAntigravityCopy")) reads.push(`${name} ${String(args[0])}`);
+      return real(...args);
+    });
+  };
+  for (const name of ["readFileSync", "openSync", "opendirSync", "readdirSync"] as const) watch(name);
+  const lstat = fs.lstatSync;
+  let refused = false;
+  t.mock.method(fs, "lstatSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    if (!refused && installs.length > 0 && /\bclosing\b/.test(new Error().stack ?? "")) {
+      refused = true;
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    }
+    return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+  });
+  const lines = engine.restore();
+  assert.equal(installs.length, 1, lines.join(String.fromCharCode(10)));
+  assert.ok(refused, "the first closing look was refused");
+  assert.deepEqual(reads, [], "nothing was read from the refused copy");
+  assert.ok(lines.some((line) => line.includes("changed or could not be listed whole while it was checked after its install")), lines.join(String.fromCharCode(10)));
+});
+
 // Source: review of restore's staging ownership. A folder left at the staging name by an earlier refusal is not removed by
 // a later attempt, since nothing shows who made it.
 test("a staging folder left at the name before restore starts is never removed or written into", (t) => {
@@ -4429,7 +4493,7 @@ test("a staging folder left at the name before restore starts is never removed o
   fs.mkdirSync(staging);
   fs.writeFileSync(path.join(staging, "theirs.txt"), "not Packdeck's");
   const lines = engine.restore();
-  assert.deepEqual(fs.readdirSync(staging), ["theirs.txt"], "the folder already there was left whole and nothing was written into it");
+  assert.deepEqual(fs.existsSync(staging) ? fs.readdirSync(staging) : [], ["theirs.txt"], "the folder already there was left whole and nothing was written into it");
   assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging name is held by a folder this write did not make")), lines.join(String.fromCharCode(10)));
 });
 
@@ -4447,7 +4511,7 @@ test("a staging folder that holds files right after it was made is left and repo
     return answer;
   });
   const lines = engine.restore();
-  assert.deepEqual(fs.readdirSync(staging), ["theirs.txt"], "the folder was left whole");
+  assert.deepEqual(fs.existsSync(staging) ? fs.readdirSync(staging) : [], ["theirs.txt"], "the folder was left whole");
   const text = lines.join(String.fromCharCode(10));
   assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its new staging folder could not be confirmed as empty and made by this write") && line.includes("was made but could not be confirmed as the one made")), text);
   assert.ok(!text.includes("held by a folder this write did not make"), text);
@@ -4503,12 +4567,10 @@ test("restore keeps a failed install notice beside a later error", (t) => {
       if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
         fs.rmSync(copy, { recursive: true, force: true });
         if (restoring) return { code: 1, stdout: "", stderr: "agy could not install" };
-
         fs.cpSync(args[2], copy, { recursive: true });
         const agentFile = path.join(copy, "agents", "release-manager.md");
         fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
       }
-      if (restoring && agent !== "agy") throw new Error("later command failed");
       return success;
     },
   };
@@ -4520,7 +4582,7 @@ test("restore keeps a failed install notice beside a later error", (t) => {
   restoring = true;
   const rename = fs.renameSync;
   t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-    if (restoring && String(to).endsWith("state.json")) throw new Error("later command failed");
+    if (restoring && String(to).endsWith("state.json")) throw new Error("the state file could not be saved");
     return rename(from, to);
   });
   let message = "";
@@ -4529,8 +4591,10 @@ test("restore keeps a failed install notice beside a later error", (t) => {
   } catch (error) {
     message = error instanceof Error ? error.message : String(error);
   }
-  assert.ok(message.includes("later command failed"), message);
-  assert.ok(message.includes("agy could not install"), message);
+  const primary = message.indexOf("the state file could not be saved");
+  assert.ok(primary >= 0, message);
+  assert.ok(message.indexOf("agy could not install") > primary, message);
+  assert.ok(message.indexOf("is not there after its install") > primary, message);
 });
 
 // A folder the writer did not make is as unexpected as a file it did not write: the staged tree is checked against the
@@ -4539,7 +4603,7 @@ test("restore does not publish a plugin whose staging holds a folder the writer 
   const { engine, notes, plugin } = withRunner(t, () => {});
   const part = notes();
   engine.allowPart(part.id, part.hash);
-  const before = fs.readFileSync(path.join(plugin, "plugin.json"), "utf8");
+  const servers = fs.readFileSync(path.join(plugin, "codex-mcp.json"), "utf8");
   const write = fs.writeFileSync;
   t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
     const result = (write as (...args: unknown[]) => unknown)(file, ...rest);
@@ -4547,7 +4611,10 @@ test("restore does not publish a plugin whose staging holds a folder the writer 
     return result;
   });
   const lines = engine.restore();
-  assert.equal(fs.readFileSync(path.join(plugin, "plugin.json"), "utf8"), before, "the plugin agents load was not replaced");
+  // The revoked server is still in the published plugin, which the clean rewrite would have dropped.
+  const published = path.join(plugin, "codex-mcp.json");
+  assert.equal(fs.existsSync(published) ? fs.readFileSync(published, "utf8") : null, servers, "the plugin agents load was not replaced");
+  assert.ok(!fs.existsSync(path.join(plugin, "extra")), "the extra folder was not published");
   assert.ok(!fs.existsSync(`${plugin}.next`), "its staging folder was cleaned");
   assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files")), lines.join(String.fromCharCode(10)));
 });
@@ -4593,7 +4660,7 @@ test("restore does not publish a plugin whose staging lost an empty folder the w
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   const part = (engine.parts() as Part[]).find((item) => item.label === "tool server notes")! as Part & { id: string; hash: string };
   engine.allowPart(part.id, part.hash);
-  const before = fs.readFileSync(path.join(plugin, "plugin.json"), "utf8");
+  const servers = fs.readFileSync(path.join(plugin, "codex-mcp.json"), "utf8");
   const write = fs.writeFileSync;
   t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
     const result = (write as (...args: unknown[]) => unknown)(file, ...rest);
@@ -4601,9 +4668,66 @@ test("restore does not publish a plugin whose staging lost an empty folder the w
     return result;
   });
   const lines = engine.restore();
-  assert.equal(fs.readFileSync(path.join(plugin, "plugin.json"), "utf8"), before, "the plugin agents load was not replaced");
+  // The revoked server is still in the published plugin, which the clean rewrite would have dropped, and so is its skills folder.
+  const published = path.join(plugin, "codex-mcp.json");
+  assert.equal(fs.existsSync(published) ? fs.readFileSync(published, "utf8") : null, servers, "the plugin agents load was not replaced");
+  assert.ok(fs.statSync(path.join(plugin, "skills")).isDirectory(), "the published plugin keeps its skills folder");
   assert.ok(!fs.existsSync(`${plugin}.next`), "its staging folder was cleaned");
   assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files")), lines.join(String.fromCharCode(10)));
+});
+
+// Source: review of restore's staging setup. A look inside the new staging folder that fails is a refusal for its profile:
+// the folder is left as it is and a sibling is still cleaned.
+test("a staging folder whose emptiness cannot be read refuses its profile alone", (t) => {
+  const { homes, engine, notes, pack } = withRunner(t, () => {});
+  engine.createProfile("Home");
+  engine.addToProfile("Home", pack.id);
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
+  const staging = path.join(plugins, "pd-work.next");
+  const sibling = path.join(plugins, "pd-home");
+  assert.ok(fs.existsSync(path.join(sibling, "codex-mcp.json")), "the sibling holds the allowed server before restore");
+  const open = fs.opendirSync;
+  t.mock.method(fs, "opendirSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    if (String(file) === staging) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    return (open as (...args: unknown[]) => unknown)(file, ...rest);
+  });
+  let lines: string[] = [];
+  try {
+    lines = engine.restore();
+  } catch (error) {
+    lines = [String(error)];
+  }
+  const text = lines.join(String.fromCharCode(10));
+  assert.ok(!fs.existsSync(path.join(sibling, "codex-mcp.json")), "restore took the server out of the later plugin");
+  assert.ok(fs.statSync(staging).isDirectory(), "the unconfirmed staging folder was left as it is");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its new staging folder could not be confirmed as empty and made by this write")), text);
+});
+
+// Source: the same review. The folder's identity is the one the accepted route looks observed on both sides of the look
+// inside it, so a different empty folder put at the name during that look is not taken for the one made.
+test("a staging folder replaced while its emptiness is looked at is left and not written into", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const staging = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work.next");
+  const open = fs.opendirSync;
+  let swapped = false;
+  t.mock.method(fs, "opendirSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    const listing = (open as (...args: unknown[]) => unknown)(file, ...rest);
+    if (!swapped && String(file) === staging) {
+      swapped = true;
+      fs.renameSync(staging, `${staging}-made`);
+      fs.mkdirSync(staging);
+      fs.writeFileSync(path.join(staging, "theirs.txt"), "not Packdeck's");
+    }
+    return listing;
+  });
+  const lines = engine.restore();
+  assert.ok(swapped);
+  assert.deepEqual(fs.readdirSync(staging), ["theirs.txt"], "the folder at the name was left whole and nothing was written into it");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its new staging folder could not be confirmed as empty and made by this write")), lines.join(String.fromCharCode(10)));
 });
 
 // A setup failure after this write made its staging folder is cleaned like any other write failure, and says so only when it cannot be.
