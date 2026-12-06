@@ -1559,6 +1559,13 @@ test("a rejected opener is read as ordinary text and a quoted pre opener only th
   // Only the owner reads the attribute whole: on source the first continuation marker would end the tag and pair the closer inside the value.
   const inValue = build("> <pre>\n> <svg:q2\n> b=\"</svg:q2>\">z\n> </pre>");
   assert.ok(!inValue.includes("</svg:q2>") && inValue.includes("<<local path>>"), inValue.slice(-400));
+  // A closer whose next line holds only a quote marker before more text is incomplete, so the later real closer pairs;
+  // one whose bracket follows the marker is complete.
+  const continued = build("> <pre>\n> <svg:k1>y</svg:k1\n> foo then </svg:k1>.\n> </pre>\n\n> <pre>\n> <svg:k2>y</svg:k2\n> >z\n> </pre>");
+  assert.ok(continued.includes("> foo then </svg:k1>.") && continued.includes("> <svg:k2>y</svg:k2\n> >z"), continued.slice(-400));
+  // A closer whose only bracket lies past its block is incomplete there.
+  const pastBlock = build("L <svg:L>y</svg:L\n\n> a </svg:L>.");
+  assert.ok(pastBlock.includes("> a </svg:L>."), pastBlock.slice(-400));
 });
 test("the packdeck command refuses nested credentials and punctuated paths, keeps a marked file handed back, and reports cleanup and lock trouble beside a saved step", (t) => {
   const { dir, env } = workspace(t);

@@ -605,12 +605,10 @@ const cleanAngle = (destination: string) => localDestination(destination, BOUNDE
 // writes <local path>, whose brackets would otherwise hide the tag that holds it and so its closing tag.
 const ANGLE_PATH = new RegExp(String.raw`(?<=<)(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])+(?=>)`, "g");
 const CLOSING_TAG = /^\/[A-Za-z][A-Za-z0-9-]*[ \t]*$/;
-const XML_SPACE = String.raw`[ \t\r\n]`;
 const NAMESPACED_TAG = new RegExp(String.raw`<(?<closing>\/?)(?<name>[A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)(?=[ \t\r\n/>])(?<rest>[^<>]*)>`, "y");
 // A start tag read whole, quoted attribute values included, so tag-shaped text inside a value is no markup. Attribute
 // names cannot hold `<`, which also bounds each attempt at the next `<`.
 const START_TAG = new RegExp(String.raw`<(?<name>[A-Za-z_][\w.-]*(?::[A-Za-z_][\w.-]*)?)(?:[ \t\r\n]+[^\s"'<>/=]+(?:[ \t\r\n]*=[ \t\r\n]*(?:"[^"]*"|'[^']*'|[^\s"'=<>\`]+))?)*[ \t\r\n]*\/?>`, "y");
-const ONLY_SPACE = new RegExp(String.raw`^${XML_SPACE}*$`);
 // Whether the bracket at at opens a link destination, as AT_LINK reads it, walked back by hand so a long run of
 // spaces before it is read once.
 function opensLink(text: string, at: number): boolean {
@@ -911,16 +909,18 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       }
       NAMESPACED_TAG.lastIndex = at;
       const tag = NAMESPACED_TAG.exec(text);
-      if (!tag || at + tag[0].length > blockStart || (!inPre && opensLink(text, at))) { at++; continue; }
-      const { closing, name, rest } = tag.groups!;
-      // An opening tag the owner-aware reader rejected is unverified text and never counts toward pairing.
-      const grammar = closing && ONLY_SPACE.test(rest);
-      if (grammar && (open.get(name) ?? 0) > 0) {
+      if (!tag || !tag.groups!.closing || (!inPre && opensLink(text, at))) { at++; continue; }
+      const name = tag.groups!.name;
+      // A closer's bracket is read on its owner's content within the tag's limit, so a continuation line's quote marker
+      // or a bracket past the owner never completes it. A rejected opener or closer is ordinary text, read on, so
+      // delimiters inside it still count; an opener counts toward pairing only when the owner-aware reader verified it.
+      const end = closerEnd(text, at + 2 + name.length, quotesFor(at, inPre ? pre[preAt][2] : -1), tagLimit);
+      if (end === -1) { at++; continue; }
+      if ((open.get(name) ?? 0) > 0) {
         open.set(name, open.get(name)! - 1);
-        closers.push({ index: at, tag: tag[0] });
+        closers.push({ index: at, tag: text.slice(at, end) });
       }
-      // Only a candidate that meets the closer grammar is skipped whole; any other is ordinary text, so delimiters inside it still count.
-      at += grammar ? tag[0].length : 1;
+      at = end;
     }
   }
   return closers;
