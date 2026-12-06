@@ -367,9 +367,11 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
         ended = /^ {0,3}(?:<!--[^]*-->|<\?[^]*\?>|<!\[CDATA\[[^]*\]\]>|<![A-Za-z][^>]*>|<(script|pre|style|textarea)[\s>][^]*<\/\1[\t\n\f\r ]*>)/i.test(rest);
         const kind = HTML_CLOSE.findIndex(([opener]) => opener.test(rest));
         if (kind === PRE) {
-          preStart = PRE_TEXT;
-          const afterOpen = rest.slice(HTML_CLOSE[PRE][0].exec(rest)![0].length - 1);
-          const scanned = preScan(afterOpen[0] === ">" ? afterOpen.slice(1) : afterOpen, afterOpen[0] === ">" ? PRE_TEXT : { mode: "tag", name: "pre", quote: "" });
+          // The opener's last character is `>` when its tag ends there, else white space inside the tag, whose
+          // attributes the scan then reads as a tag's.
+          const opener = HTML_CLOSE[PRE][0].exec(rest)![0];
+          preStart = opener.endsWith(">") ? PRE_TEXT : { mode: "tag", name: "pre", quote: "" };
+          const scanned = preScan(rest.slice(opener.length), preStart);
           ended = scanned.index !== -1;
           preNext = scanned.state;
         }
@@ -590,6 +592,9 @@ const ANGLE_PATH = new RegExp(String.raw`(?<=<)(?:\\${ESCAPABLE}|\\(?!${ESCAPABL
 const CLOSING_TAG = /^\/[A-Za-z][A-Za-z0-9-]*[ \t]*$/;
 const XML_SPACE = String.raw`[ \t\r\n]`;
 const NAMESPACED_TAG = new RegExp(String.raw`<(?<closing>\/?)(?<name>[A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)(?=[ \t\r\n/>])(?<rest>[^<>]*)>`, "y");
+// A start tag read whole, quoted attribute values included, so tag-shaped text inside a value is no markup. Attribute
+// names cannot hold `<`, which also bounds each attempt at the next `<`.
+const START_TAG = new RegExp(String.raw`<(?<name>[A-Za-z_][\w.-]*(?::[A-Za-z_][\w.-]*)?)(?:[ \t\r\n]+[^\s"'<>/=]+(?:[ \t\r\n]*=[ \t\r\n]*(?:"[^"]*"|'[^']*'|[^\s"'=<>\`]+))?)*[ \t\r\n]*\/?>`, "y");
 const SELF_CLOSING = new RegExp(String.raw`\/${XML_SPACE}*$`);
 const ONLY_SPACE = new RegExp(String.raw`^${XML_SPACE}*$`);
 // Whether the bracket at at opens a link destination, as AT_LINK reads it, walked back by hand so a long run of
@@ -738,6 +743,19 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
     else rawEnds.set(name, [{ at: close.index, length: close[0].length }]);
   }
   const rawSeen = new Map<string, number>();
+  // A raw-text block that began a line ends at its first closing tag, which may span lines, as the inline pass finds
+  // it; the block scan ends only at a closer within one line, so what follows an earlier one is read as text again.
+  const cutSeen = new Map<string, number>();
+  for (const range of html) {
+    const opener = /^ {0,3}<(script|style|textarea)(?=[\s>]|$)/i.exec(text.slice(range[0], range[0] + 16));
+    if (!opener) continue;
+    const name = opener[1].toLowerCase();
+    const ends = rawEnds.get(name) ?? [];
+    let n = cutSeen.get(name) ?? 0;
+    while (n < ends.length && ends[n].at < range[0] + opener[0].length) n++;
+    cutSeen.set(name, n);
+    if (n < ends.length && ends[n].at + ends[n].length < range[1]) range[1] = ends[n].at + ends[n].length;
+  }
   let commentEnd = text.indexOf("-->");
   for (let at = 0; at < text.length;) {
     while (block < code.length && code[block][1] <= at) block++;
@@ -801,6 +819,15 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       const limit = Math.min(inPre ? pre[preAt][1] : nextBreak < breaks.length ? breaks[nextBreak] : text.length, blockStart);
       at = n < ends.length && ends[n].at < limit ? ends[n].at + ends[n].length : at + 1;
     } else {
+      START_TAG.lastIndex = at;
+      const start = inPre || !opensLink(text, at) ? START_TAG.exec(text) : null;
+      nextBreakAfter(at);
+      if (start && at + start[0].length <= blockStart && !(nextBreak < breaks.length && breaks[nextBreak] < at + start[0].length)) {
+        const name = start.groups!.name;
+        if (name.includes(":") && !/\/>$/.test(start[0])) open.set(name, (open.get(name) ?? 0) + 1);
+        at += start[0].length;
+        continue;
+      }
       NAMESPACED_TAG.lastIndex = at;
       const tag = NAMESPACED_TAG.exec(text);
       if (!tag || at + tag[0].length > blockStart || (!inPre && opensLink(text, at))) { at++; continue; }
@@ -860,11 +887,11 @@ const PRE = 5;
 type Closer = { test(text: string): boolean; exec(text: string): { index: number; 0: string } | null };
 // Where a pre element is as a line starts: in its text, in a comment, inside a tag (and a quoted attribute value of it),
 // or in the body of a nested script, style or textarea element. None of the last three can end the element.
-type PreState = { mode: "text" | "comment" | "tag" | "raw"; name: string; quote: string };
+type PreState = { mode: "text" | "comment" | "tag" | "raw" | "rawend"; name: string; quote: string };
 const PRE_TEXT: PreState = { mode: "text", name: "", quote: "" };
 const RAW_NAMES = new Set(["script", "style", "textarea"]);
-const RAW_CLOSE = Object.fromEntries([...RAW_NAMES].map((name) => [name, new RegExp(String.raw`</${name}[\t\n\f\r ]*>`, "gi")]));
-const PRE_CLOSE = /<\/pre[\t\n\f\r ]*>/y;
+const RAW_CLOSE = Object.fromEntries([...RAW_NAMES].map((name) => [name, new RegExp(String.raw`</${name}[\t\n\f\r ]*(?:>|$)`, "gi")]));
+const PRE_CLOSE = /<\/pre[\t\n\f\r ]*>/iy;
 const TAG_OPEN = /<([A-Za-z][^\s/>]*)/y;
 // Where the first closing pre tag lies in a line that starts in the given state, and the state the line ends in. Each
 // character is read once.
@@ -880,8 +907,14 @@ function preScan(line: string, from: PreState): { index: number; length: number;
       const close = RAW_CLOSE[name];
       close.lastIndex = at;
       const found = close.exec(line);
-      mode = found ? "text" : mode;
+      // A closing tag may put its `>` on a later line, so one that ends the line waits for it.
+      mode = found ? (found[0].endsWith(">") ? "text" : "rawend") : mode;
       at = found ? found.index + found[0].length : line.length;
+    } else if (mode === "rawend") {
+      const space = /^[\t\n\f\r ]*/.exec(line.slice(at))![0].length;
+      at += space;
+      if (at >= line.length) break;
+      if (line[at] === ">") { at++; mode = "text"; } else mode = "raw";
     } else if (mode === "tag") {
       for (; at < line.length; at++) {
         const char = line[at];
