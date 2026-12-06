@@ -31,7 +31,7 @@ export const TOO_DEEP: object = Object.freeze({});
 // holds one list or map and how far through it the walk is, so no more than DEEPEST frames ever wait and a list's items
 // are looked at in place. checkpoint runs every 1024 values, and once more when a list or map is found too wide, since
 // listing the keys of one is a single step it cannot interrupt.
-export function beyondLimits(value: unknown, checkpoint: () => void = () => {}, limit = DEEPEST): boolean {
+export function beyondLimits(value: unknown, checkpoint: () => void = () => {}, limit = DEEPEST, width = WIDEST): boolean {
   if (value === TOO_DEEP) return true;
   if (!value || typeof value !== "object") return false;
   const open = (container: object) => ({ container, keys: Array.isArray(container) ? null : Object.keys(container), at: 0 });
@@ -40,7 +40,7 @@ export function beyondLimits(value: unknown, checkpoint: () => void = () => {}, 
   while (frames.length > 0) {
     const frame = frames[frames.length - 1];
     const size = frame.keys ? frame.keys.length : (frame.container as unknown[]).length;
-    if (size > WIDEST) {
+    if (size > width) {
       checkpoint();
       return true;
     }
