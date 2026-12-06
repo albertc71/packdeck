@@ -2971,7 +2971,7 @@ test("restore sends Antigravity no install when either side changes at any look 
   fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
     const where = path.resolve(String(file));
     // The writer's own route check comes before it rewrites the plugin, so a change made there is overwritten and is no look.
-    if (installs.length === 0 && !/\b(?:plainPlace|present)\b/.test(new Error().stack ?? "")) {
+    if (installs.length === 0 && !/\b(?:plainPlace|absent|allows)\b/.test(new Error().stack ?? "")) {
       if (inside(where, published)) looks.push(`source:${kindOf()}`);
       else if (inside(where, copy)) looks.push(`copy:${kindOf()}`);
     }
@@ -3050,7 +3050,7 @@ test("restore sends Antigravity no install when either side changes at any look 
     let fired = false;
     fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
       const where = path.resolve(String(file));
-      if (!fired && installs.length === 0 && !/\b(?:plainPlace|present)\b/.test(new Error().stack ?? "") && (inside(where, published) || inside(where, copy))) {
+      if (!fired && installs.length === 0 && !/\b(?:plainPlace|absent|allows)\b/.test(new Error().stack ?? "") && (inside(where, published) || inside(where, copy))) {
         count += 1;
         if (count === point) {
           fired = true;
@@ -4052,11 +4052,12 @@ test("restore still cleans the generated plugins of other profiles when one prof
 // The rule for every write under a plugin's staging folder, stated apart from the code that keeps it: each change made
 // there follows a look at the route of that folder made after the change before it, and a plugin whose route is no
 // longer plain gets no more changes. A trace is the changes and looks, in order, each naming its place.
-type RouteEvent = { op: "look" | "change"; place: string };
+// A look that found a link refuses; only a look that found a plain folder lets a change follow.
+type RouteEvent = { op: "look" | "change"; place: string; plain?: boolean };
 function everyChangeIsLookedAt(trace: RouteEvent[], staging: string): boolean {
   let looked = false;
   for (const event of trace) {
-    if (event.op === "look" && event.place === staging) looked = true;
+    if (event.op === "look" && event.place === staging) looked = event.plain !== false;
     else if (event.op === "change" && (event.place === staging || event.place.startsWith(staging + path.sep))) {
       if (!looked) return false;
       looked = false;
@@ -4068,8 +4069,9 @@ function everyChangeIsLookedAt(trace: RouteEvent[], staging: string): boolean {
 test("the staging order rule accepts a looked-at write order and rejects an unchecked one", () => {
   const staging = path.join("plugins", "pd-work.next");
   const file = path.join(staging, "a.md");
-  assert.equal(everyChangeIsLookedAt([{ op: "look", place: staging }, { op: "change", place: file }, { op: "look", place: staging }, { op: "change", place: file }], staging), true);
-  assert.equal(everyChangeIsLookedAt([{ op: "look", place: staging }, { op: "change", place: file }, { op: "change", place: file }], staging), false);
+  assert.equal(everyChangeIsLookedAt([{ op: "look", place: staging, plain: true }, { op: "change", place: file }, { op: "look", place: staging, plain: true }, { op: "change", place: file }], staging), true);
+  assert.equal(everyChangeIsLookedAt([{ op: "look", place: staging, plain: true }, { op: "change", place: file }, { op: "change", place: file }], staging), false);
+  assert.equal(everyChangeIsLookedAt([{ op: "look", place: staging, plain: false }, { op: "change", place: file }], staging), false, "a look that found a link is a refusal");
 });
 
 // A link that appears at the staging folder after the first file is written takes the rest of the writes: none of them
@@ -4107,8 +4109,20 @@ test("restore writes nothing through a staging folder that becomes a link while 
     });
   }
   t.mock.method(fs, "lstatSync", (file: fs.PathLike, ...rest: []) => {
-    record("look", file);
-    return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+    const inside = String(file) === staging || String(file).startsWith(staging + path.sep);
+    try {
+      const answer = (lstat as (...args: unknown[]) => fs.Stats | undefined)(file, ...rest);
+      if (inside) trace.push({ op: "look", place: String(file), plain: answer === undefined || !answer.isSymbolicLink() });
+      return answer;
+    } catch (error) {
+      if (inside) trace.push({ op: "look", place: String(file), plain: true });
+      throw error;
+    }
+  });
+  const open = fs.openSync;
+  t.mock.method(fs, "openSync", (file: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
+    if (typeof flags === "number" && (flags & fs.constants.O_WRONLY) !== 0) record("change", file);
+    return (open as (...args: unknown[]) => number)(file, flags, ...rest);
   });
   const lines = engine.restore();
   assert.ok(swapped);
@@ -4116,6 +4130,70 @@ test("restore writes nothing through a staging folder that becomes a link while 
   assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
   assert.ok(trace.some((event) => event.op === "change"), "the trace saw the writer's changes");
   assert.equal(everyChangeIsLookedAt(trace, staging), true, JSON.stringify(trace));
+});
+
+// A folder inside staging that becomes a link takes the writes into it: none follows it, what is behind it stays, and the
+// plugin is named as skipped.
+test("restore writes nothing through a folder inside staging that becomes a link", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const staging = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work.next");
+  const behind = path.join(path.dirname(homes.packdeck), "behind-skills");
+  fs.mkdirSync(behind, { recursive: true });
+  fs.writeFileSync(path.join(behind, "keep.txt"), "kept\n");
+  let swapped = false;
+  const write = fs.writeFileSync;
+  t.mock.method(fs, "writeFileSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    const answer = (write as (...args: unknown[]) => unknown)(file, ...rest);
+    if (!swapped && String(file).startsWith(path.join(staging, "skills") + path.sep)) {
+      swapped = true;
+      // The notes pack has a command written after its skill: its folder is made a link before the writer reaches it.
+      fs.symlinkSync(behind, path.join(staging, "commands"), "junction");
+    }
+    return answer;
+  });
+  const lines = engine.restore();
+  assert.ok(swapped);
+  assert.deepEqual(fs.readdirSync(behind), ["keep.txt"], "nothing was written or removed behind the nested link");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
+});
+
+// A plain folder put in the staging folder's place after it was made is neither written into nor removed.
+test("restore leaves a plain folder that replaced its staging folder alone", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const staging = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work.next");
+  let swapped = false;
+  const chmod = fs.chmodSync;
+  t.mock.method(fs, "chmodSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    const answer = (chmod as (...args: unknown[]) => unknown)(file, ...rest);
+    if (!swapped) {
+      swapped = true;
+      fs.renameSync(staging, `${staging}-moved`);
+      fs.mkdirSync(staging);
+      fs.writeFileSync(path.join(staging, "keep.txt"), "kept\n");
+    }
+    return answer;
+  });
+  const lines = engine.restore();
+  assert.ok(swapped);
+  assert.deepEqual(fs.readdirSync(staging), ["keep.txt"], "the replacement folder was not written into or removed");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
+});
+
+// A missing leaf below a link is not a plugin that was never written: restore names it as not rewritten.
+test("restore names a generated plugin whose folder above is a link instead of calling its missing leaf absent", (t) => {
+  const { homes, engine } = withRunner(t, () => {});
+  const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
+  const elsewhere = path.join(path.dirname(homes.packdeck), "elsewhere-plugins");
+  fs.renameSync(plugins, elsewhere);
+  fs.mkdirSync(path.join(elsewhere, "pd-work"), { recursive: true });
+  fs.symlinkSync(elsewhere, plugins, "junction");
+  fs.rmSync(path.join(elsewhere, "pd-work"), { recursive: true, force: true });
+  const lines = engine.restore();
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
 });
 
 // A generated plugin path that is a dangling link is not a plugin that was never written: restore names it as not rewritten.

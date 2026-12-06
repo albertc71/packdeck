@@ -198,7 +198,7 @@ export function copyDigest(from: string, to: string, budget: { bytes: number }):
   try {
     const opened = fs.fstatSync(input, { bigint: true });
     if (!opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) throw new PackdeckError(`${from} changed while it was opened, so Packdeck did not copy it`);
-    const output = fs.openSync(to, "w");
+    const output = fs.openSync(to, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0), 0o666);
     try {
       fs.fchmodSync(output, fs.fstatSync(input).mode & 0o7777);
       for (let n = fs.readSync(input, chunk, 0, chunk.length, null); n > 0; n = fs.readSync(input, chunk, 0, chunk.length, null)) {
@@ -244,10 +244,11 @@ export function restore(home: string, options: ApplyOptions): string[] {
     const plainPlace = (place: string) => missingPlainly(place, homePlace) || !reachedThroughLink(place, homePlace);
     const plugins = path.join(homePlace, "generated", "marketplace", "plugins");
     // Each plugin and staging folder the writer makes or replaces, checked where the writer uses it.
-    const allows = (slug: string) => resolvedPlace(home) === homePlace && [path.join(plugins, slug), `${path.join(plugins, slug)}.next`].every(plainPlace);
+    const allows = (slug: string, place?: string) => resolvedPlace(home) === homePlace && [path.join(plugins, slug), `${path.join(plugins, slug)}.next`, ...(place === undefined ? [] : [place])].every(plainPlace);
+    const absent = (slug: string) => resolvedPlace(home) === homePlace && missingPlainly(path.join(plugins, slug), homePlace);
     const skipped: string[] = [];
     try {
-      writeProfilePlugins(homePlace, [], inventory, kept, { allows, skipped });
+      writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped });
     } finally {
       // Kept through a failing rewrite too, so no exit says the generated plugins are clean after a skipped one.
       if (skipped.length > 0) unrouted.push(`Packdeck's generated plugins ${skipped.join(", ")} are reached through a link, or Packdeck's home has moved, so Packdeck did not rewrite them; every yes was taken back, but they may still hold hooks or tool servers`);
@@ -365,6 +366,16 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       if (plainCopy(options.homes.gemini, gemini, slug) !== null) return "plain";
       return resolvedPlace(options.homes.gemini) === gemini && missingPlainly(copy, path.join(gemini, "plugins")) ? "absent" : "unchecked";
     };
+    // One observation: the route, then the leaf identity and the key the install is recorded under, then the route again,
+    // so what dispatch, the ownership record and the advice rest on is one plain route seen on both sides of it.
+    const observe = (): { state: "plain"; identity: string | null; key: string } | { state: "absent" | "unchecked" } => {
+      const first = route();
+      if (first !== "plain") return { state: first };
+      const identity = rootIdentity(copy);
+      const place = copyKey(copy);
+      const second = route();
+      return second === "plain" ? { state: "plain", identity, key: place } : { state: second };
+    };
     const before = route();
     const last = before === "plain" ? copyStamp(copy) : null;
     const after = route();
@@ -380,14 +391,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     }
     // The copy and the plugin are each still the very folder that was stamped, and the plugin's route is looked at once more:
     // by lstat alone, so no plugin read follows the last stamp.
-    // The folder identity and the key it is recorded under come before the last route look, so a different plain folder
-    // under the same key cannot slip between them and the route.
-    const identity = rootIdentity(copy);
-    const key = copyKey(copy);
-    const now = route();
-    if (now === "absent") continue;
-    if (now === "unchecked" || identity !== rootOfStamp(last)) {
-      notices.push(now === "unchecked"
+    const look = observe();
+    if (look.state === "absent") continue;
+    const key = look.key;
+    if (look.state === "unchecked" || look.identity !== rootOfStamp(last)) {
+      notices.push(look.state === "unchecked"
         ? `Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`
         : `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
@@ -404,11 +412,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     // The stamp of the copy with the route before and after it and the folder identity and key it was recorded under: null
     // unless every one of them held, so advice and the ownership record rest on the same observation.
     const closing = (): string | null => {
-      if (route() !== "plain") return null;
+      const opening = observe();
+      if (opening.state !== "plain") return null;
       const stamp = copyStamp(copy);
-      const identity = rootIdentity(copy);
-      const place = copyKey(copy);
-      return route() === "plain" && stamp !== null && identity === rootOfStamp(stamp) && place === key ? stamp : null;
+      const ending = observe();
+      return ending.state === "plain" && stamp !== null && opening.identity === rootOfStamp(stamp) && ending.identity === opening.identity && opening.key === key && ending.key === key ? stamp : null;
     };
     let seen: string | null = last;
     const native = options.agyOpensCheckedHome !== false;
@@ -675,21 +683,32 @@ const CODEX_SERVERS = "codex-mcp.json";
 // and turns commands/ into skills when it installs the plugin. Returns notices for parts left out.
 // With dry given, nothing is written to disk: the files that declare hooks and tool servers, and the part files, are put
 // in dry by their place in the plugin instead, which is what a copy of this plugin may hold.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, route?: () => boolean): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, route?: (place?: string) => boolean): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
   // leaves the earlier plugin as it was.
   const staging = `${directory}.next`;
   // With a route given, the way to the plugin and its staging folder is checked again before each thing written or removed.
-  const routed = () => {
-    if (route && !route()) throw new RouteChanged(name);
+  // The place itself is checked too, so a nested folder turned into a link is caught where it is written, and the staging
+  // folder must still be the very directory this call made: a plain replacement is not written into or removed.
+  let made: string | null = null;
+  const same = () => {
+    const now = fs.lstatSync(staging, { bigint: true, throwIfNoEntry: false });
+    return now !== undefined && `${now.dev}:${now.ino}` === made;
+  };
+  const routed = (place?: string) => {
+    if (route && (!route(place) || (made !== null && !same()))) throw new RouteChanged(name);
   };
   if (!dry) {
-    routed();
+    routed(staging);
     removeTree(staging, true);
-    routed();
+    routed(path.join(staging, "skills"));
     fs.mkdirSync(path.join(staging, "skills"), { recursive: true });
+    if (route) {
+      const stat = fs.lstatSync(staging, { bigint: true });
+      made = `${stat.dev}:${stat.ino}`;
+    }
   }
   const notices: string[] = [];
   try {
@@ -705,11 +724,11 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         return;
       }
       const target = path.join(staging, ...relative.split("/"));
-      routed();
+      routed(path.dirname(target));
       fs.mkdirSync(path.dirname(target), { recursive: true });
-      routed();
+      routed(target);
       fs.writeFileSync(target, bytes, { mode });
-      routed();
+      routed(target);
       fs.chmodSync(target, mode);
     };
     const taken = { command: new Map<string, string>(), agent: new Map<string, string>(), commandSkill: new Map<string, string>(), server: new Map<string, string>() };
@@ -838,9 +857,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       if (text) kept?.set(`skills/${folder}/SKILL.md`, text);
       for (const file of listSkillFiles(skill.directory)) {
         const target = path.join(staging, "skills", folder, file);
-        routed();
+        routed(path.dirname(target));
         fs.mkdirSync(path.dirname(target), { recursive: true });
-        routed();
+        routed(target);
         if (file === "SKILL.md" && text) fs.writeFileSync(target, text);
         else {
           if (kept) kept.set(`skills/${folder}/${file.split(path.sep).join("/")}`, copyDigest(path.join(skill.directory, file), target, captured));
@@ -896,12 +915,12 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: codexSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
     write(".codex-plugin/plugin.json", JSON.stringify(codexManifest, null, 2) + "\n");
     if (dry) return notices;
-    routed();
+    routed(directory);
     removeTree(directory, true);
-    routed();
+    routed(directory);
     fs.renameSync(staging, directory);
   } catch (error) {
-    if (!dry && (!route || route())) removeTree(staging, true);
+    if (!dry && (!route || (route() && (made === null || same())))) removeTree(staging, true);
     if (error instanceof RouteChanged) throw error;
     const message = error instanceof Error ? error.message : String(error);
     throw new PackdeckError(`${name} was not written: ${message}`);
@@ -922,20 +941,13 @@ class RouteChanged extends PackdeckError {
 // kept, which only restore asks for, receives per plugin name every file the plugin was written with: the text of its
 // manifests, commands, subagents and skill instructions, and the digest of every other file.
 // With route given, a plugin whose route is not plain is skipped and its name put in skipped; the others are still written.
-export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string) => boolean; skipped: string[] }): string[] {
+export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string) => boolean; absent: (slug: string) => boolean; skipped: string[] }): string[] {
   const packs = loadPacks(home);
-  // Under a route, only a path confirmed absent is left out: a dangling link or one that cannot be read is checked, and
-  // skipped by name when it is not plain, never taken for a plugin that was never written.
-  const present = (place: string) => {
-    if (!route) return fs.existsSync(place);
-    try {
-      return fs.lstatSync(place, { throwIfNoEntry: false }) !== undefined;
-    } catch {
-      return true;
-    }
-  };
+  // Under a route, only a plugin confirmed absent on a plain route is left out: a dangling link, an unreadable path or
+  // a missing leaf below a link is checked, and skipped by name when it is not plain, never taken for a plugin that was
+  // never written.
   return loadProfiles(home)
-    .filter((profile) => present(path.join(home, "generated", "marketplace", "plugins", pluginSlug(profile.name))))
+    .filter((profile) => route ? !route.absent(pluginSlug(profile.name)) : fs.existsSync(path.join(home, "generated", "marketplace", "plugins", pluginSlug(profile.name))))
     .flatMap((profile) => {
       const slug = pluginSlug(profile.name);
       if (route && !route.allows(slug)) {
@@ -945,7 +957,7 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
       const files = kept ? new Map<string, Buffer | string>() : undefined;
       if (files) kept?.set(slug, files);
       try {
-        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, route && (() => route.allows(slug)));
+        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, route && ((place) => route.allows(slug, place)));
       } catch (error) {
         if (!(route && error instanceof RouteChanged)) throw error;
         kept?.delete(slug);
