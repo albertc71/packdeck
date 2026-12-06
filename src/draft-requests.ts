@@ -436,37 +436,46 @@ const cleanAngle = (destination: string) => localDestination(destination, BOUNDE
 // whole even when it names a single folder. A closing tag stays: a tag name alone, such as </b>, or a namespaced
 // one, such as </svg:path>, that closes an opening tag still open before it; a colon is otherwise a mark a folder
 // name may hold. A self-closing tag such as <svg:path/>, or one that never reaches its bracket, opens nothing.
-// A tag may run over lines and end with any XML white space before its bracket, as in <svg:rect\n x="1"> and
-// </svg:rect >. Tag-shaped text inside an HTML comment is not markup, so it opens and closes nothing; a comment
-// that never closes runs to the end of the text.
+// A tag may run over lines and end with XML white space - a space, tab or line break, never another kind of space -
+// before its bracket, as in <svg:rect\n x="1"> and </svg:rect >. Tag-shaped text that Markdown shows as text is not
+// markup, so it opens and closes nothing: inside an HTML comment, a code span or backtick fence, a tilde fence or an
+// indented code block after a blank line, or escaped as \<svg:path>. A comment or fence that never closes runs to the
+// end of the text; a backtick run with no closing run is plain text, so a tag after it is markup.
+// Markup is classified on the text as written, before any path in it is cleaned: cleaning a path in an attribute
+// writes <local path>, whose brackets would otherwise hide the tag that holds it and so its closing tag.
 const ANGLE_PATH = new RegExp(String.raw`(?<=<)(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])+(?=>)`, "g");
 const CLOSING_TAG = /^\/[A-Za-z][A-Za-z0-9-]*[ \t]*$/;
-const NAMESPACED_TAG = /<!--[\s\S]*?(?:-->|$)|<(\/?)([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)(?=[\s/>])([^<>]*)>/g;
-// The namespaced closing tags of a text, by where each starts and ends, found in one pass from the start.
-function namespacedClosers(text: string): [number, number][] {
+const XML_SPACE = String.raw`[ \t\r\n]`;
+const INDENT = String.raw`(?: {4}| {0,3}\t)`;
+const NAMESPACED_TAG = new RegExp([
+  String.raw`<!--[\s\S]*?(?:-->|$)`,
+  String.raw`(?<code>\x60+)[\s\S]*?(?<!\x60)\k<code>(?!\x60)`,
+  String.raw`(?:(?<![\s\S])|\n) {0,3}(?<fence>~{3,})[^\n]*(?:\n[\s\S]*?(?:\n {0,3}\k<fence>~*[ \t]*\r?(?=\n|$)|$)|$)`,
+  String.raw`(?:(?<![\s\S])|\n[ \t]*\r?\n)(?:[ \t]*\r?\n)*${INDENT}[^\n]*(?:\n(?:${INDENT}[^\n]*|[ \t]*\r?(?=\n)))*`,
+  String.raw`\\[\s\S]`,
+  String.raw`<(?<closing>\/?)(?<name>[A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)(?=[ \t\r\n/>])(?<rest>[^<>]*)>`,
+].join("|"), "g");
+const SELF_CLOSING = new RegExp(String.raw`\/${XML_SPACE}*$`);
+const ONLY_SPACE = new RegExp(String.raw`^${XML_SPACE}*$`);
+// The text as written, cut at each namespaced closing tag that closes a tag still open before it, found in one pass
+// from the start; each piece is followed by the closer that ends it, so the path patterns never read one as a path
+// and a path does not run through one.
+function markupParts(text: string): { part: string; closer: string }[] {
   const open = new Map<string, number>();
-  const closers: [number, number][] = [];
+  const parts: { part: string; closer: string }[] = [];
+  let at = 0;
   for (const tag of text.matchAll(NAMESPACED_TAG)) {
-    const [whole, closing, name, rest] = tag;
+    const { closing, name, rest } = tag.groups!;
     if (name === undefined) continue;
     if (!closing) {
-      if (!/\/\s*$/.test(rest)) open.set(name, (open.get(name) ?? 0) + 1);
-    } else if (rest.trim() === "" && (open.get(name) ?? 0) > 0) {
+      if (!SELF_CLOSING.test(rest)) open.set(name, (open.get(name) ?? 0) + 1);
+    } else if (ONLY_SPACE.test(rest) && (open.get(name) ?? 0) > 0) {
       open.set(name, open.get(name)! - 1);
-      closers.push([tag.index, tag.index + whole.length]);
+      parts.push({ part: text.slice(at, tag.index), closer: tag[0] });
+      at = tag.index + tag[0].length;
     }
   }
-  return closers;
-}
-// The text between closing tags, so the path patterns never read one as a path; a path does not run through one.
-function betweenClosers(text: string): { at: number; part: string }[] {
-  const parts: { at: number; part: string }[] = [];
-  let at = 0;
-  for (const [start, end] of namespacedClosers(text)) {
-    parts.push({ at, part: text.slice(at, start) });
-    at = end;
-  }
-  parts.push({ at, part: text.slice(at) });
+  parts.push({ part: text.slice(at), closer: "" });
   return parts;
 }
 // A destination written without angle brackets, as in [notes](/Plans.md) or [notes]: \Plans.md, holds no space and
@@ -565,8 +574,7 @@ function plainLinks(text: string, links: Links): string {
 }
 function angleLinks(text: string, links: Links = { open: false }): string {
   const linked = text.replace(ANGLE_LINK, cleanAngle);
-  const closers = new Set(namespacedClosers(linked).map(([start]) => start + 1));
-  return plainLinks(linked.replace(ANGLE_PATH, (destination: string, at: number) => CLOSING_TAG.test(destination) || closers.has(at) ? destination : cleanAngle(destination)), links);
+  return plainLinks(linked.replace(ANGLE_PATH, (destination: string) => CLOSING_TAG.test(destination) ? destination : cleanAngle(destination)), links);
 }
 // A quoted path keeps its opening quote, so a link title holding one still reads as a title.
 const quotedPaths = (text: string) => text.replace(LOCAL_PATHS[QUOTED], (...args) => `${(args.at(-1) as { q: string }).q}<local path>`);
@@ -605,13 +613,19 @@ const LOCAL_PATHS = [
 // dot, and a quoted path, cleaned whole, are not ambiguous. A Unix name may also hold a colon, a question mark,
 // a bar, a star, a quote or an angle bracket, which end the match, so a path running straight on into more text
 // after one, as in /home/ann/notes:secret, has an unknown end as well; such marks closing a sentence do not.
-const AFTER_PATH = /^(?:[,;]*[ \t]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s"'<>|*?\\/:,;.!?)\]}])|[.,;:!?)\]}"'`>\\/]*[^\s.,;:!?)\]}"'`>\\/])/;
+const AFTER_PATH = /^(?:[,;]*[^\S\r\n]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s"'<>|*?\\/:,;.!?)\]}])|[.,;:!?)\]}"'`>\\/]*[^\s.,;:!?)\]}"'`>\\/])/;
 
 export function ambiguousPathIn(text: string): boolean {
   const links = { open: false };
-  const rest = angleLinks(quotedPaths(text), links);
+  let rest = "";
+  const parts: { at: number; part: string }[] = [];
+  for (const { part, closer } of markupParts(text)) {
+    const cleaned = angleLinks(quotedPaths(part), links);
+    parts.push({ at: rest.length, part: cleaned });
+    rest += cleaned + closer;
+  }
   // A path is found between closing tags, but what follows it is read in the whole text.
-  return links.open || openAngleLink(rest) || betweenClosers(rest).some(({ at: from, part }) =>
+  return links.open || openAngleLink(rest) || parts.some(({ at: from, part }) =>
     UNQUOTED.some((at) => [...part.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(rest.slice(from + match.index + match[0].length)))));
 }
 
@@ -627,22 +641,19 @@ export function withoutLocalPaths(text: string, home: string, others: string[] =
   const folders = [...new Set([path.resolve(home), os.homedir(), os.tmpdir(), ...others.map((folder) => path.resolve(folder))].flatMap((folder) => [folder, real(folder)]))]
     .filter((folder) => folder.length > 3)
     .sort((left, right) => right.length - left.length);
-  let result = angleLinks(quotedPaths(text)).replace(LOCAL_PATHS[FILE_URL], "<local path>");
-  for (const folder of folders) {
+  const known = folders.map((folder) => {
     const parts = folder.split(/[\\/]+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
     // Any run of backslashes or one slash between the folder's parts: a file may already escape a Windows path,
     // and writing it as JSON doubles every backslash again. Only the whole folder name is replaced, so
     // C:\Users\Ann leaves C:\Users\Anna and C:\Users\Ann.old alone, while a sentence may end after it.
     const pattern = `${parts.join("(?:\\\\+|/)")}(?![\\w-]|\\.[\\w-])(?:${SEP}(?:${INNER}${SEP})*(?:${LAST})?)?`;
-    result = result.replace(new RegExp(pattern, process.platform === "win32" ? "gi" : "g"), "~");
-  }
-  let cleaned = "";
-  let done = 0;
-  for (const { at, part } of betweenClosers(result)) {
-    cleaned += result.slice(done, at) + LOCAL_PATHS.slice(FILE_URL + 1).reduce((text, pattern) => text.replace(pattern, "<local path>"), part);
-    done = at + part.length;
-  }
-  return cleaned;
+    return new RegExp(pattern, process.platform === "win32" ? "gi" : "g");
+  });
+  return markupParts(text).map(({ part, closer }) => {
+    let result = angleLinks(quotedPaths(part)).replace(LOCAL_PATHS[FILE_URL], "<local path>");
+    for (const folder of known) result = result.replace(folder, "~");
+    return LOCAL_PATHS.slice(FILE_URL + 1).reduce((cleaned, pattern) => cleaned.replace(pattern, "<local path>"), result) + closer;
+  }).join("");
 }
 
 // A fix request shows a skill file with its local paths cleaned, as finishRequest cleans the whole text, and the

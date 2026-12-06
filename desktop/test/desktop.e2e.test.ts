@@ -513,7 +513,11 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   const roots = JSON.stringify({
     name: "roots",
     description: "Keeps roots.",
-    files: [{ path: "roots/SKILL.md", text: "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](/PlainRoot.md) and [site](https://example.com/public), then run /review.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </ Wide Standalone>.\nKeep \"/ Quoted Lead.md\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\nKeep \"/ NbspLead\".\nKeep <!-- <svg:path> --> then </svg:path>.\nKeep <svg:rect\n  x=\"1\"></svg:rect > beside /usr/bin/env.\nKeep [raw](/RawClose.md \"Wrapped\n</pre> ok\").\n" }],
+    files: [{ path: "roots/SKILL.md", text: "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](/PlainRoot.md) and [site](https://example.com/public), then run /review.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </ Wide Standalone>.\nKeep \"/ Quoted Lead.md\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\nKeep \"/ NbspLead\".\nKeep <!-- <svg:path> --> then </svg:path>.\nKeep <svg:rect\n  x=\"1\"></svg:rect > beside /usr/bin/env.\nKeep [raw](/RawClose.md \"Wrapped\n</pre> ok\").\nKeep `<svg:path>` then </svg:path>.\nKeep <svg:path d=\"/My Attr/x.md\"></svg:path>.\n" },
+      // Padding after an unclosed angle-bracket root does not hide it, and a non-breaking space after a path is a
+      // space like any other, so neither file's end is known and Review leaves both out.
+      { path: "roots/padded-open.md", text: "Notes: [notes](</                    Secret Padded.md) for later.\n" },
+      { path: "roots/wide-run.md", text: "Notes are in /home/morgan/Wide\u00a0Secret for later.\n" }],
   });
   // A link into a nested skill's folder is reported naming that skill by kind, never by its folder.
   const nested = JSON.stringify({
@@ -621,7 +625,8 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
     const crossedHtmlBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](/CrossedHtml.md \"Secret\n<!-- plans\")", agents: ["claude"], kind: "skill" }));
     // Padding after an unclosed angle destination's root does not hide the root.
     const paddedOpenBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](</                    Unfinished Padded.md for later.", agents: ["claude"], kind: "skill" }));
-    const plainLinkDraft = await request("packdeck.draft.build", { text: "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(2026(draft)).md \"Notes\"), [wrapped](/PlainWrapped.md\n\"Wrapped notes\"\n), [titled](/PlainTitled.md\n\"/Title Path.md\"\n) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md\nKeep \"/usr Private/SystemQuoted.md\" apart from /usr/bin/env.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </ Wide Standalone>.\nKeep \"/ Quoted Lead.md\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\nKeep [escaped](/EscapedWrap.md \"Wrapped\\\nnotes\").\nKeep [bang](/BangTitle.md \"Wrapped\n<! wow\").\nKeep \"/ NbspLead\".\nKeep <!-- <svg:path> --> then </svg:path>.\nKeep <svg:rect\n  x=\"1\"></svg:rect > beside /usr/bin/env.\nKeep [raw](/RawClose.md \"Wrapped\n</pre> ok\").", agents: ["claude"], kind: "skill" });
+    const wideRunBuild = await refuse(request("packdeck.draft.build", { text: "Keep /home/morgan/Unfinished\u00a0Secret for later.", agents: ["claude"], kind: "skill" }));
+    const plainLinkDraft = await request("packdeck.draft.build", { text: "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(2026(draft)).md \"Notes\"), [wrapped](/PlainWrapped.md\n\"Wrapped notes\"\n), [titled](/PlainTitled.md\n\"/Title Path.md\"\n) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md\nKeep \"/usr Private/SystemQuoted.md\" apart from /usr/bin/env.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </ Wide Standalone>.\nKeep \"/ Quoted Lead.md\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\nKeep [escaped](/EscapedWrap.md \"Wrapped\\\nnotes\").\nKeep [bang](/BangTitle.md \"Wrapped\n<! wow\").\nKeep \"/ NbspLead\".\nKeep <!-- <svg:path> --> then </svg:path>.\nKeep <svg:rect\n  x=\"1\"></svg:rect > beside /usr/bin/env.\nKeep [raw](/RawClose.md \"Wrapped\n</pre> ok\").\nKeep `<svg:path>` then </svg:path>.\nKeep <svg:path d=\"/My Attr/x.md\"></svg:path>.", agents: ["claude"], kind: "skill" });
     const plainLinkBuild = (await request("packdeck.draft.request", { id: plainLinkDraft.id })).prompt.text as string;
     const rootsDraft = await request("packdeck.draft.build", { text: "Keep roots", agents: ["claude"], kind: "skill" });
     await request("packdeck.draft.validate", { id: rootsDraft.id, reply: roots });
@@ -684,9 +689,12 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       crossedEscapeBuild,
       crossedHtmlBuild,
       paddedOpenBuild,
+      wideRunBuild,
       plainLinkBuild,
       rootsFile,
       rootsFindings,
+      rootsOmitted: rootsReview.omitted.map((item: { path: string; reason: string }) => `${item.path}: ${item.reason}`),
+      rootsText: rootsReview.prompt.text,
       angledBuild,
       echoId: echoDraft.id,
       echoShown: echoShown.find((file) => file.path === "echo-notes/reference/drafts.md")?.text,
@@ -766,15 +774,17 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.equal(result.unclosedDriveBuild.includes(`the request ${ambiguous}`), true, result.unclosedDriveBuild);
   assert.match(result.alignedBuild, /the request looks like it holds a credential/);
   assert.match(result.commentedBuild, /the request looks like it holds a credential/);
-  for (const text of [result.unfinishedBuild, result.escapedUnfinishedBuild, result.crossedBuild, result.crossedEscapeBuild, result.crossedHtmlBuild, result.paddedOpenBuild]) {
+  for (const text of [result.unfinishedBuild, result.escapedUnfinishedBuild, result.crossedBuild, result.crossedEscapeBuild, result.crossedHtmlBuild, result.paddedOpenBuild, result.wideRunBuild]) {
     assert.match(text, /names a local path without quotes whose end cannot be told apart/);
     assert.doesNotMatch(text, /Unfinished|CrossedBlock|CrossedEscape|CrossedHtml|Secret/);
   }
-  assert.match(result.plainLinkBuild, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\), \[nested\]\(<local path> "Notes"\), \[wrapped\]\(<local path>\n"Wrapped notes"\n\), \[titled\]\(<local path>\n"<local path>"\n\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>\nKeep "<local path>" apart from \/usr\/bin\/env\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep "<local path>"\.\nKeep <\/usr>, <\/b> and <svg:g><svg:path d="M0"><\/svg:path><\/svg:g> beside \/usr\/bin\/env\.\nKeep \[escaped\]\(<local path> "Wrapped\\\nnotes"\)\.\nKeep \[bang\]\(<local path> "Wrapped\n<! wow"\)\.\nKeep "<local path>"\.\nKeep <!-- <svg:path> --> then <<local path>>\.\nKeep <svg:rect\n  x="1"><\/svg:rect > beside \/usr\/bin\/env\.\nKeep \[raw\]\(<local path> "Wrapped\n<\/pre> ok"\)\./);
-  assert.doesNotMatch(result.plainLinkBuild, /PlainRoot|PlainDrive|PlainRef|PlainNested|PlainWrapped|PlainTitled|Title Path|SystemQuoted|Private|Standalone|EscapedWrap|Quoted Lead|BangTitle|NbspLead|RawClose|2026|draft\)/);
-  assert.equal(result.rootsFile, "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](<local path>) and [site](https://example.com/public), then run /review.\nKeep <<local path>>.\nKeep <<local path>>.\nKeep <<local path>>.\nKeep \"<local path>\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\nKeep \"<local path>\".\nKeep <!-- <svg:path> --> then <<local path>>.\nKeep <svg:rect\n  x=\"1\"></svg:rect > beside /usr/bin/env.\nKeep [raw](<local path> \"Wrapped\n</pre> ok\").\n");
+  assert.match(result.plainLinkBuild, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\), \[nested\]\(<local path> "Notes"\), \[wrapped\]\(<local path>\n"Wrapped notes"\n\), \[titled\]\(<local path>\n"<local path>"\n\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>\nKeep "<local path>" apart from \/usr\/bin\/env\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep "<local path>"\.\nKeep <\/usr>, <\/b> and <svg:g><svg:path d="M0"><\/svg:path><\/svg:g> beside \/usr\/bin\/env\.\nKeep \[escaped\]\(<local path> "Wrapped\\\nnotes"\)\.\nKeep \[bang\]\(<local path> "Wrapped\n<! wow"\)\.\nKeep "<local path>"\.\nKeep <!-- <svg:path> --> then <<local path>>\.\nKeep <svg:rect\n  x="1"><\/svg:rect > beside \/usr\/bin\/env\.\nKeep \[raw\]\(<local path> "Wrapped\n<\/pre> ok"\)\.\nKeep `<svg:path>` then <<local path>>\.\nKeep <svg:path d="<local path>"><\/svg:path>\./);
+  assert.doesNotMatch(result.plainLinkBuild, /PlainRoot|PlainDrive|PlainRef|PlainNested|PlainWrapped|PlainTitled|Title Path|SystemQuoted|Private|Standalone|EscapedWrap|Quoted Lead|BangTitle|NbspLead|RawClose|My Attr|2026|draft\)/);
+  assert.equal(result.rootsFile, "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](<local path>) and [site](https://example.com/public), then run /review.\nKeep <<local path>>.\nKeep <<local path>>.\nKeep <<local path>>.\nKeep \"<local path>\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\nKeep \"<local path>\".\nKeep <!-- <svg:path> --> then <<local path>>.\nKeep <svg:rect\n  x=\"1\"></svg:rect > beside /usr/bin/env.\nKeep [raw](<local path> \"Wrapped\n</pre> ok\").\nKeep `<svg:path>` then <<local path>>.\nKeep <svg:path d=\"<local path>\"></svg:path>.\n");
   assert.match(result.rootsFindings, /Line \d+ refers to <local path>, which is outside the skill and is not saved with it\./);
-  assert.doesNotMatch(result.rootsFindings, /PlainRoot|Standalone|Quoted Lead|NbspLead|RawClose/);
+  assert.doesNotMatch(result.rootsFindings, /PlainRoot|Standalone|Quoted Lead|NbspLead|RawClose|My Attr/);
+  assert.deepEqual(result.rootsOmitted.sort(), ["roots/padded-open.md", "roots/wide-run.md"].map((name) => `${name}: it names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it`));
+  assert.doesNotMatch(result.rootsText, /Secret|Padded|Wide/);
   assert.match(result.angledBuild, /Keep notes like \[notes\]\(<<local path>>\), \[budget\]\(<<local path>>\) and \[plan\]\( <<local path>>\),\n> \[quoted\]\(\n> <<local path>>\), \[escaped\]\(<<local path>>\) and \[root\]\(<<local path>>\),\n> \[drive\]\(<<local path>>\) and \[site\]\(<https:\/\/example\.com\/Public Page>\), in <b>bold<\/b>\./);
   assert.doesNotMatch(result.angledBuild, /acme|angle ledger|Angle Budget|Padded Budget|Quoted Budget|Escaped Budget|Escaped Root|Drive Root/);
   assert.equal(result.firstColonBuild.includes(`the request ${ambiguous}`), true, result.firstColonBuild);
