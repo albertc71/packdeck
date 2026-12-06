@@ -3363,8 +3363,11 @@ test("a companion file is copied whole with the digest of what was written, and 
     fs.writeFileSync(from, bytes);
   }
   const full = { bytes: SOURCE_LIMITS.bytes - 3 };
-  assert.equal(copyDigest(from, path.join(root, "two.md"), full), "over the verification limit");
+  const exact = { sum: "", len: 0 };
+  assert.equal(copyDigest(from, path.join(root, "two.md"), full, undefined, exact), "over the verification limit");
   assert.ok(fs.readFileSync(path.join(root, "two.md")).equals(bytes));
+  // The staging record is the file's real digest and length even past the audit's limit, so a valid large companion set is verifiable.
+  assert.deepEqual(exact, { sum: createHash("sha256").update(bytes).digest("hex"), len: bytes.length });
 });
 
 // A copy with a row restore could not read is named factually, so its readable rows are not told to be removed on
@@ -4225,10 +4228,10 @@ for (const moment of ["listing", "opening a file"] as const) {
       fs.symlinkSync(behind, path.join(staging, "skills"), "junction");
     };
     const inHash = (file: unknown) => !swapped && typeof file === "string" && file.includes("pd-work.next") && !file.includes("skills-moved") && new Error().stack?.includes("contentHash");
-    const list = fs.readdirSync;
+    const list = fs.opendirSync;
     const open = fs.openSync;
     if (moment === "listing") {
-      t.mock.method(fs, "readdirSync", (file: fs.PathLike, ...rest: unknown[]) => {
+      t.mock.method(fs, "opendirSync", (file: fs.PathLike, ...rest: unknown[]) => {
         if (inHash(file) && String(file) === staging) swap();
         return (list as (...args: unknown[]) => unknown)(file, ...rest);
       });
@@ -4253,9 +4256,9 @@ test("restore names a plugin whose version could not be read and still finishes"
   engine.allowPart(part.id, part.hash);
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   const before = fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8");
-  const list = fs.readdirSync;
+  const list = fs.opendirSync;
   let failed = false;
-  t.mock.method(fs, "readdirSync", (file: fs.PathLike, ...rest: unknown[]) => {
+  t.mock.method(fs, "opendirSync", (file: fs.PathLike, ...rest: unknown[]) => {
     if (!failed && String(file).includes("pd-work.next") && new Error().stack?.includes("contentHash")) {
       failed = true;
       throw Object.assign(new Error("denied"), { code: "EACCES" });
@@ -4278,10 +4281,10 @@ test("restore still takes the tool server out of a sibling plugin after one plug
   engine.allowPart(part.id, part.hash);
   const sibling = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-home");
   assert.ok(fs.existsSync(path.join(sibling, "codex-mcp.json")), "the sibling holds the allowed server before restore");
-  const list = fs.readdirSync;
+  const list = fs.opendirSync;
   const remove = fs.rmSync;
   let failed = false;
-  t.mock.method(fs, "readdirSync", (file: fs.PathLike, ...rest: unknown[]) => {
+  t.mock.method(fs, "opendirSync", (file: fs.PathLike, ...rest: unknown[]) => {
     if (!failed && String(file).includes("pd-work.next") && new Error().stack?.includes("contentHash")) {
       failed = true;
       throw Object.assign(new Error("denied"), { code: "EACCES" });
@@ -4311,20 +4314,69 @@ for (const [when, after] of [["before the version was read", path.join("pd-work.
     const write = fs.writeFileSync;
     t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
       const result = (write as (...args: unknown[]) => unknown)(file, ...rest);
-      if (String(file).endsWith(after)) write(path.join(String(file).slice(0, String(file).indexOf("pd-work.next") + "pd-work.next".length), "plugin.json"), "changed after it was written");
+      if (String(file).endsWith(after)) {
+        // The same length as what was written, so only its digest tells it apart.
+        const target = path.join(String(file).slice(0, String(file).indexOf("pd-work.next") + "pd-work.next".length), "plugin.json");
+        write(target, "x".repeat(fs.statSync(target).size));
+      }
       return result;
     });
     const lines = engine.restore();
-    assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files")), lines.join(String.fromCharCode(10)));
+    // The plugin agents load comes first: it is what a missed check would have replaced.
     assert.equal(fs.readFileSync(path.join(plugin, "plugin.json"), "utf8"), before, "the plugin agents load was not replaced");
+    assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files")), lines.join(String.fromCharCode(10)));
     assert.ok(!fs.existsSync(`${plugin}.next`), "its staging folder was cleaned");
   });
 }
 
 // A setup failure, such as the staging folder's skills folder not being made, is reported with the staging it leaves:
 // a folder this call never confirmed as its own is left as it is, and the note says so beside the error.
-test("a failed staging setup under restore names the staging it leaves", (t) => {
-  const { engine, notes } = withRunner(t, () => {});
+test("a staging folder that already holds the name is not taken as this write's own", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const staging = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work.next");
+  // Another folder holds the name when this write makes its own, as it would had it been created just after the old one was removed.
+  const make = fs.mkdirSync;
+  t.mock.method(fs, "mkdirSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    if (String(file) === staging) {
+      (make as (...args: unknown[]) => unknown)(file, ...rest);
+      fs.writeFileSync(path.join(staging, "theirs.txt"), "not Packdeck's");
+    }
+    return (make as (...args: unknown[]) => unknown)(file, ...rest);
+  });
+  let message = "";
+  try {
+    engine.restore();
+  } catch (error) {
+    message = (error as Error).message;
+  }
+  assert.ok(message.includes("left as it is, since it was not confirmed to be the one this write made"), message);
+  assert.equal(fs.readFileSync(path.join(staging, "theirs.txt"), "utf8"), "not Packdeck's", "the folder that was already there was left");
+});
+
+// A folder the writer did not make is as unexpected as a file it did not write: the staged tree is checked against the
+// folders it made too, so extra empty folders are neither walked into nor published.
+test("restore does not publish a plugin whose staging holds a folder the writer did not make", (t) => {
+  const { engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const before = fs.readFileSync(path.join(plugin, "plugin.json"), "utf8");
+  const write = fs.writeFileSync;
+  t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    const result = (write as (...args: unknown[]) => unknown)(file, ...rest);
+    if (String(file).endsWith(path.join("pd-work.next", "plugin.json"))) fs.mkdirSync(path.join(path.dirname(String(file)), "extra", "deeper"), { recursive: true });
+    return result;
+  });
+  const lines = engine.restore();
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files")), lines.join(String.fromCharCode(10)));
+  assert.equal(fs.readFileSync(path.join(plugin, "plugin.json"), "utf8"), before, "the plugin agents load was not replaced");
+  assert.ok(!fs.existsSync(`${plugin}.next`), "its staging folder was cleaned");
+});
+
+// A setup failure after this write made its staging folder is cleaned like any other write failure, and says so only when it cannot be.
+test("a failed staging setup under restore removes the staging it made", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
   const part = notes();
   engine.allowPart(part.id, part.hash);
   const make = fs.mkdirSync;
@@ -4338,7 +4390,9 @@ test("a failed staging setup under restore names the staging it leaves", (t) => 
   } catch (error) {
     message = (error as Error).message;
   }
-  assert.ok(message.includes("no space") && message.includes("left as it is, since it was not confirmed to be the one this write made"), message);
+  assert.ok(message.includes("no space"), message);
+  assert.ok(!message.includes("left as it is"), message);
+  assert.ok(!fs.existsSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work.next")), "the staging folder it made was removed");
 });
 
 // A write failure keeps its own message when the staging cleanup fails too, with the cleanup result beside it.
@@ -4595,7 +4649,7 @@ test("agy is sent nothing once the Antigravity home leads to another folder than
   assert.deepEqual(sent.filter((args) => args.includes("pd-work") || args.some((arg) => arg.endsWith("pd-work"))), []);
   assert.ok(!fs.existsSync(path.join(second, "plugins", "pd-work")));
   const copy = path.join(fs.realpathSync.native(first), "plugins", "pd-work");
-  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
 });
 
 // Codex's settings are written only where no copy of a profile's plugin is one this library cannot verify it
@@ -4692,7 +4746,7 @@ test("agy does not switch a taken-over native plugin once the Antigravity home l
   assert.deepEqual(sent.filter((args) => args.includes("toolbelt")), []);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(second, "config.json"), "utf8")).plugins.toolbelt, { enabled: false });
   const copy = path.join(fs.realpathSync.native(first), "plugins", "toolbelt");
-  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
 });
 
 // A version folder of Codex's cache that is a link is a copy Packdeck cannot check: never absent, so a switch with
