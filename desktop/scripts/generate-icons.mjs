@@ -102,6 +102,7 @@ const svgDataUrl = ${JSON.stringify(svgDataUrl)};
 const htmlPath = ${JSON.stringify(htmlPath)};
 const outPath = ${JSON.stringify(outPath)};
 
+app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
 
 app.whenReady().then(async () => {

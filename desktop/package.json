@@ -16,7 +16,8 @@
     "dist": "node build.mjs && electron-builder --publish never",
     "test:e2e": "node build.mjs && node --test test/desktop.e2e.test.ts",
     "gallery": "node build.mjs --gallery && electron dist-gallery/gallery-main.mjs",
-    "test:ui": "node build.mjs --gallery && node --test test/design-system.e2e.test.ts"
+    "test:ui": "node build.mjs --gallery && node --test test/design-system.e2e.test.ts",
+    "test:icons": "node --test test/icons.test.ts"
   },
   "devDependencies": {
     "@base-ui/react": "^1.9.0",
