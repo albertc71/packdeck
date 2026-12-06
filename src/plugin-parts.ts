@@ -616,9 +616,11 @@ const TRANSPORTS = new Set(["stdio", "http", "sse"]);
 // headers, and Packdeck would not write it, so the server would not run as it was shown.
 const SERVER_FIELDS = new Set(["type", "command", "args", "env", "cwd", ...URL_FIELDS, "headers", "http_headers"]);
 
-function serverPart(context: RootContext, config: string, name: string, server: Record<string, unknown>): ExecPart {
+// occurrence is set when one file lists several tool servers of this name: an agent knows a tool server by its name and
+// runs only one of them, so none is offered, and each has its own address for its record and any yes.
+function serverPart(context: RootContext, config: string, name: string, server: Record<string, unknown>, occurrence?: number): ExecPart {
   context.reader.checkpoint();
-  const key = name;
+  const key = occurrence === undefined ? name : `${name}/${occurrence}`;
   const base = { id: partId(context.packId, context.rootName, "server", config, key), packId: context.packId, kind: "server" as const, root: context.rootName, alias: context.alias, config, key, label: `tool server ${name}`, entry: server };
   const declared = { name, server };
   const urls = URL_FIELDS.filter((field) => server[field] !== undefined);
@@ -626,6 +628,10 @@ function serverPart(context: RootContext, config: string, name: string, server: 
   const type = server.type;
   const others = Object.keys(server).filter((field) => !SERVER_FIELDS.has(field));
   const headers = server.headers ?? server.http_headers;
+  if (occurrence !== undefined) {
+    const shown = typeof server.command === "string" ? commandLine(server.command, Array.isArray(server.args) ? server.args.filter((arg): arg is string => typeof arg === "string") : []) : url ?? "";
+    return finish(context, { ...base, command: shown, launch: null, host: null }, declared, refusedAs(`another tool server in ${config} is also named ${name}, and an agent runs only one tool server of a name`));
+  }
   // One way to reach the server, which Packdeck writes in each agent's own fields; a declaration that names two, or
   // a transport Packdeck does not write, is refused rather than written in a form an agent could read either way.
   const transport =
@@ -725,15 +731,24 @@ function textFile(context: RootContext, file: string, bytes: Buffer, found: Exec
     }
     if (gated.values.has("mcpServers")) {
       const value = gated.values.get("mcpServers");
-      const add = (name: string, server: unknown) => {
-        if (server && typeof server === "object" && !Array.isArray(server)) found.push(mark(serverPart(context, file, name, server as Record<string, unknown>)));
+      const add = (name: string, server: unknown, occurrence?: number) => {
+        if (server && typeof server === "object" && !Array.isArray(server)) found.push(mark(serverPart(context, file, name, server as Record<string, unknown>, occurrence)));
         else unreadable.push("mcpServers");
       };
       if (Array.isArray(value)) {
         serverList = true;
+        const single = (item: unknown): item is Record<string, unknown> => Boolean(item) && typeof item === "object" && !Array.isArray(item) && Object.keys(item as object).length === 1;
+        const named = new Map<string, number>();
+        for (const item of value) if (single(item)) named.set(Object.keys(item)[0], (named.get(Object.keys(item)[0]) ?? 0) + 1);
+        const seen = new Map<string, number>();
         for (const item of value) {
           if (typeof item === "string") references.push(item);
-          else if (item && typeof item === "object" && !Array.isArray(item) && Object.keys(item).length === 1) add(Object.keys(item)[0], Object.values(item)[0]);
+          else if (single(item)) {
+            const name = Object.keys(item)[0];
+            const at = (seen.get(name) ?? 0) + 1;
+            seen.set(name, at);
+            add(name, item[name], named.get(name)! > 1 ? at : undefined);
+          }
           else unreadable.push("mcpServers");
         }
       } else if (value && typeof value === "object") for (const [name, server] of Object.entries(value)) add(name, server);
