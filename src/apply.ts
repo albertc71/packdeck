@@ -188,7 +188,7 @@ const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).di
 // Copies a file in chunks and takes its digest from those bytes as they are written, so nothing is read a second time.
 // What a plugin's copied files add up to is charged to budget, and past the verification limit the file is still copied
 // but is given a digest no real file has, so Restore refuses a plugin it could not verify under its own limit.
-export function copyDigest(from: string, to: string, budget: { bytes: number }): string {
+export function copyDigest(from: string, to: string, budget: { bytes: number }, beforeOpen?: () => void): string {
   const hash = createHash("sha256");
   const chunk = Buffer.alloc(1 << 16);
   let over = false;
@@ -198,6 +198,7 @@ export function copyDigest(from: string, to: string, budget: { bytes: number }):
   try {
     const opened = fs.fstatSync(input, { bigint: true });
     if (!opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) throw new PackdeckError(`${from} changed while it was opened, so Packdeck did not copy it`);
+    beforeOpen?.();
     const output = fs.openSync(to, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0), 0o666);
     try {
       fs.fchmodSync(output, fs.fstatSync(input).mode & 0o7777);
@@ -251,7 +252,7 @@ export function restore(home: string, options: ApplyOptions): string[] {
       writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped });
     } finally {
       // Kept through a failing rewrite too, so no exit says the generated plugins are clean after a skipped one.
-      if (skipped.length > 0) unrouted.push(`Packdeck's generated plugins ${skipped.join(", ")} are reached through a link, or Packdeck's home has moved, so Packdeck did not rewrite them; every yes was taken back, but they may still hold hooks or tool servers`);
+      if (skipped.length > 0) unrouted.push(`Packdeck's generated plugins ${skipped.join(", ")} are reached through a link, were replaced while being written, or Packdeck's home has moved, so Packdeck did not rewrite them; every yes was taken back, but they may still hold hooks or tool servers`);
     }
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
       throw new PackdeckError(`Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, while every yes was taken back${unrouted.length > 0 ? `; ${unrouted.join("; ")}` : " and Packdeck's generated plugins hold no hooks or tool servers"}`);
@@ -374,7 +375,12 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       const identity = rootIdentity(copy);
       const place = copyKey(copy);
       const second = route();
-      return second === "plain" ? { state: "plain", identity, key: place } : { state: second };
+      if (second !== "plain") return { state: second };
+      // The leaf is read again after the last route look, so a different plain folder that arrived under the same key
+      // between them is not taken for the one first seen.
+      const later = rootIdentity(copy);
+      if (later === identity && copyKey(copy) === place) return { state: "plain", identity: later, key: place };
+      return { state: later === null && route() === "absent" ? "absent" : "unchecked" };
     };
     const before = route();
     const last = before === "plain" ? copyStamp(copy) : null;
@@ -862,7 +868,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         routed(target);
         if (file === "SKILL.md" && text) fs.writeFileSync(target, text);
         else {
-          if (kept) kept.set(`skills/${folder}/${file.split(path.sep).join("/")}`, copyDigest(path.join(skill.directory, file), target, captured));
+          if (kept) kept.set(`skills/${folder}/${file.split(path.sep).join("/")}`, copyDigest(path.join(skill.directory, file), target, captured, () => routed(target)));
           else fs.copyFileSync(path.join(skill.directory, file), target);
         }
       }
@@ -911,7 +917,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     write("plugin.json", text);
     // Codex keeps its own copy of a plugin and replaces it only for a new version, so the version follows the content.
     const codexSkills = taken.commandSkill.size > 0 ? ["./skills/", "./command-skills/"] : "./skills/";
-    // A dry render compares routes, not versions, so it needs no content hash.
+    // A dry render compares routes, not versions, so it needs no content hash; the hash walks staging, so staging is checked first.
+    if (!dry) routed(staging);
     const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: codexSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
     write(".codex-plugin/plugin.json", JSON.stringify(codexManifest, null, 2) + "\n");
     if (dry) return notices;
@@ -932,7 +939,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
 class RouteChanged extends PackdeckError {
   readonly slug: string;
   constructor(slug: string) {
-    super(`${slug} is reached through a link or its home has moved, so it was not written`);
+    super(`${slug} is reached through a link, was replaced while it was written, or its home has moved, so it was not written`);
     this.slug = slug;
   }
 }
