@@ -67,9 +67,16 @@ const CREDENTIAL_TEXT = [
 // A credential field written with its value, in any common notation: password = hunter-secret, DB_PASSWORD=...,
 // "Authorization": "Bearer ...", apiKey: '...'. A name may carry a prefix such as db_ or client-. The field may
 // also sit inside JSON text, where its quotes are written \" and a line break \n ends an unquoted value. Prose names a
-// value with a verb instead, as in the passphrase is correct horse battery staple, which is read the same way.
+// value with a verb instead, as in the passphrase is correct horse battery staple, which is read the same way, also
+// when the sentence wraps onto the next line of its paragraph.
 const FIELD_NAMES = "password|passwd|passphrase|pwd|secret|token|authorization|api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token";
-const CREDENTIAL_FIELD = new RegExp(String.raw`(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*(?:${FIELD_NAMES})\\?["']?(?:[ \t]*[:=][ \t]*|[ \t]+(?:is|was|are)[ \t]+)(?:\\"([^"\\\r\n]*)\\"|"([^"\r\n]*)"|'([^'\r\n]*)'|((?:(?:Bearer|Basic|Token)[ \t]+)?(?:<[^<>\r\n]*>|\$?\{\{[^{}\r\n]*\}\}|\$\{[^{}\r\n]*\})|(?:Bearer|Basic|Token)[ \t]+[^\s,;}\])\\"]+|[^\s,;}\])\\"]+))`, "gi");
+const FIELD_VALUE = String.raw`(?:\\"([^"\\\r\n]*)\\"|"([^"\r\n]*)"|'([^'\r\n]*)'|((?:(?:Bearer|Basic|Token)[ \t]+)?(?:<[^<>\r\n]*>|\$?\{\{[^{}\r\n]*\}\}|\$\{[^{}\r\n]*\})|(?:Bearer|Basic|Token)[ \t]+[^\s,;}\])\\"]+|[^\s,;}\])\\"]+))`;
+const FIELD_NAME = String.raw`(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*(?:${FIELD_NAMES})\\?["']?`;
+const CREDENTIAL_FIELD = new RegExp(String.raw`${FIELD_NAME}(?:[ \t]*[:=][ \t]*|[ \t]+(?:is|was|are)[ \t]+)${FIELD_VALUE}`, "gi");
+// The verb form alone, read on a paragraph whose wrapped lines are joined: a line break inside a paragraph, with any
+// quote markers that open the next line, reads as a space; a blank line still ends the paragraph.
+const PROSE_FIELD = new RegExp(String.raw`${FIELD_NAME}[ \t]+(?:is|was|are)[ \t]+${FIELD_VALUE}`, "gi");
+const LINE_WRAP = /\r?\n[ \t]*(?:>[ \t]*)*(?=\S)/g;
 
 // A field's value is a credential unless the whole value is one of these forms; a value that only contains one,
 // such as p@ss<word>, is still a credential, and so is a short one. Placeholders: <your key>, ${KEY}, ${{ secrets.KEY }},
@@ -119,7 +126,11 @@ function realValue(raw: string, quoted: boolean, field: string, after: string, l
 }
 
 function credentialField(text: string, literal: boolean): boolean {
-  for (const match of text.matchAll(CREDENTIAL_FIELD)) {
+  return fieldIn(text, CREDENTIAL_FIELD, literal) || (text.includes("\n") && fieldIn(text.replace(LINE_WRAP, " "), PROSE_FIELD, literal));
+}
+
+function fieldIn(text: string, pattern: RegExp, literal: boolean): boolean {
+  for (const match of text.matchAll(pattern)) {
     const quoted = match[1] ?? match[2] ?? match[3];
     const field = /^[A-Za-z0-9_-]+/.exec(match[0])![0];
     if (realValue(quoted ?? match[4], quoted !== undefined, field, text.slice(match.index + match[0].length), literal)) return true;
