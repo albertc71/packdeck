@@ -290,16 +290,20 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
     const from = next;
     next += piece.length + 1;
     const line = columns(piece.endsWith("\r") ? piece.slice(0, -1) : piece);
-    if (htmlClose === preCloser) { preStart = preNext; preNext = preScan(line, preStart, scanTarget).state; }
+    // The HTML block's closer is looked for, and the split-closer state advanced, on the same content: what is left of
+    // the line after the containers the block belongs to, whatever inner containers a fence has opened inside it.
+    const owner = htmlClose === null ? null : enter(line, containers.slice(0, htmlDepth), quoteAt.filter((index) => index < htmlDepth));
+    if (htmlClose === preCloser && owner!.kept >= htmlDepth) { preStart = preNext; preNext = preScan(owner!.rest, preStart, scanTarget).state; }
     if (open) {
       const { kept, rest } = enter(line, open.marks, open.quotes);
       const body = kept === open.marks.length ? rest.slice(Math.min(open.pad, /^ */.exec(rest)![0].length)) : null;
-      const closeAt = open.html && htmlClose !== null ? htmlClose.exec(rest) : null;
+      const closeAt = open.html && htmlClose !== null ? htmlClose.exec(owner!.rest) : null;
+      const closeIndex = closeAt === null ? 0 : Math.max(0, closeAt.index - (owner!.rest.length - rest.length));
       const blockEnds = closeAt !== null;
       if (body !== null && !blockEnds && !open.close.test(rest)) { open.lines.push(body); continue; }
       // What the closing line holds before the delimiter is still the excerpt's text, so it is screened with it.
       if (body !== null && closeAt !== null) {
-        const before = rest.slice(0, closeAt.index);
+        const before = rest.slice(0, closeIndex);
         open.lines.push(before.slice(Math.min(open.pad, /^ */.exec(before)![0].length)));
       }
       found.push({ format: open.format, body: open.lines.join("\n") });
@@ -352,12 +356,12 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
     const fence = /^([ \t]*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(rest);
     // A backtick fence's info string cannot hold a backtick, as CommonMark reads it, so ```a``` is inline code and opens
     // nothing that could take in a later settings fence.
-    if (!fence || textOnly || (inHtml && htmlClose!.test(rest)) || (fence[2][0] === "`" && rest.slice(fence[1].length + fence[2].length).includes("`"))) {
+    if (!fence || textOnly || (inHtml && htmlClose!.test(owner!.rest)) || (fence[2][0] === "`" && rest.slice(fence[1].length + fence[2].length).includes("`"))) {
       const blank = rest.trim() === "";
       let ended = blank;
       // The closing line of a comment, instruction, CDATA section, declaration or raw element opened on an earlier line
       // ends that block as a same-line close does.
-      if (inHtml && htmlClose!.test(rest)) { ended = true; breaks.push(from); endHtml(after(from, piece, line, rest, htmlClose!)); htmlClose = null; }
+      if (inHtml && htmlClose!.test(owner!.rest)) { ended = true; breaks.push(from); endHtml(after(from, piece, line, owner!.rest, htmlClose!)); htmlClose = null; }
       if (blank) breaks.push(from);
       else if (inHtml) { /* text of the open block */ }
       else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest) || THEMATIC.test(rest) || /^ {0,3}=+[ \t]*$/.test(rest)) { breaks.push(from, next); ended = true; }
@@ -810,7 +814,9 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       let n = rawSeen.get(name) ?? 0;
       while (n < ends.length && ends[n].at < Math.max(at, bodyAt)) n++;
       rawSeen.set(name, n);
-      at = bodyAt !== -1 && n < ends.length && ends[n].at < limit ? ends[n].at + ends[n].length : at + 1;
+      // A verified opening tag is one token whether or not a closer follows, so its attribute text is never read as markup;
+      // the closer must fit the owning block whole.
+      at = bodyAt === -1 ? at + 1 : n < ends.length && ends[n].at + ends[n].length <= limit ? ends[n].at + ends[n].length : bodyAt;
     } else {
       START_TAG.lastIndex = at;
       const start = inPre || !opensLink(text, at) ? START_TAG.exec(text) : null;
