@@ -252,7 +252,7 @@ export function restore(home: string, options: ApplyOptions): string[] {
       writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped });
     } finally {
       // Kept through a failing rewrite too, so no exit says the generated plugins are clean after a skipped one.
-      if (skipped.length > 0) unrouted.push(`Packdeck's generated plugins ${skipped.join(", ")} are reached through a link, were replaced while being written, or Packdeck's home has moved, so Packdeck did not rewrite them; every yes was taken back, but they may still hold hooks or tool servers`);
+      if (skipped.length > 0) unrouted.push(`Packdeck's generated plugins ${skipped.join(", ")} were left as they are: Packdeck did not rewrite them; every yes was taken back, but they may still hold hooks or tool servers`);
     }
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
       throw new PackdeckError(`Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, while every yes was taken back${unrouted.length > 0 ? `; ${unrouted.join("; ")}` : " and Packdeck's generated plugins hold no hooks or tool servers"}`);
@@ -369,7 +369,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     };
     // One observation: the route, then the leaf identity and the key the install is recorded under, then the route again,
     // so what dispatch, the ownership record and the advice rest on is one plain route seen on both sides of it.
-    const observe = (): { state: "plain"; identity: string | null; key: string } | { state: "absent" | "unchecked" } => {
+    const observe = (): { state: "plain"; identity: string; key: string } | { state: "absent" | "unchecked" | "changed" } => {
       const first = route();
       if (first !== "plain") return { state: first };
       const identity = rootIdentity(copy);
@@ -379,8 +379,10 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       // The leaf is read again after the last route look, so a different plain folder that arrived under the same key
       // between them is not taken for the one first seen.
       const later = rootIdentity(copy);
-      if (later === identity && copyKey(copy) === place) return { state: "plain", identity: later, key: place };
-      return { state: later === null && route() === "absent" ? "absent" : "unchecked" };
+      // Plain needs a folder actually read both times and a parent that resolved, never a null read or a lexical key.
+      if (identity === null || resolvedPlace(path.dirname(copy)) === null) return { state: "unchecked" };
+      if (later === null) return { state: route() === "absent" ? "absent" : "unchecked" };
+      return later === identity && copyKey(copy) === place ? { state: "plain", identity: later, key: place } : { state: "changed" };
     };
     const before = route();
     const last = before === "plain" ? copyStamp(copy) : null;
@@ -399,13 +401,13 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     // by lstat alone, so no plugin read follows the last stamp.
     const look = observe();
     if (look.state === "absent") continue;
-    const key = look.key;
-    if (look.state === "unchecked" || look.identity !== rootOfStamp(last)) {
+    if (look.state !== "plain" || look.identity !== rootOfStamp(last)) {
       notices.push(look.state === "unchecked"
         ? `Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`
         : `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
     }
+    const key = look.key;
     const pinnedSource = sourceRoot;
     problem ??= publicationLink() ?? (sourceRoot !== null && rootIdentity(publication) === sourceRoot ? null : `Packdeck's plugin ${slug} was replaced after it was read`);
     if (problem) {
@@ -704,7 +706,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     return now !== undefined && `${now.dev}:${now.ino}` === made;
   };
   const routed = (place?: string) => {
-    if (route && (!route(place) || (made !== null && !same()))) throw new RouteChanged(name);
+    if (!route) return;
+    if (!route(place)) throw new RouteChanged(name);
+    if (made !== null && !same()) throw new RouteChanged(name, true);
   };
   if (!dry) {
     routed(staging);
@@ -919,7 +923,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const codexSkills = taken.commandSkill.size > 0 ? ["./skills/", "./command-skills/"] : "./skills/";
     // A dry render compares routes, not versions, so it needs no content hash; the hash walks staging, so staging is checked first.
     if (!dry) routed(staging);
-    const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: codexSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
+    const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${contentHash(staging, routed).slice(0, 12)}`, skills: codexSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
     write(".codex-plugin/plugin.json", JSON.stringify(codexManifest, null, 2) + "\n");
     if (dry) return notices;
     routed(directory);
@@ -938,9 +942,11 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
 // A generated plugin whose way from Packdeck's home turned out to be a link, or whose home moved, while it was being written.
 class RouteChanged extends PackdeckError {
   readonly slug: string;
-  constructor(slug: string) {
-    super(`${slug} is reached through a link, was replaced while it was written, or its home has moved, so it was not written`);
+  readonly replaced: boolean;
+  constructor(slug: string, replaced = false) {
+    super(replaced ? `${slug}'s staging folder was replaced while it was written, so it was not written` : `${slug} is reached through a link, its route could not be checked, or its home has moved, so it was not written`);
     this.slug = slug;
+    this.replaced = replaced;
   }
 }
 
@@ -958,7 +964,7 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
     .flatMap((profile) => {
       const slug = pluginSlug(profile.name);
       if (route && !route.allows(slug)) {
-        route.skipped.push(slug);
+        route.skipped.push(`${slug} (reached through a link, not checkable, or Packdeck's home has moved)`);
         return [];
       }
       const files = kept ? new Map<string, Buffer | string>() : undefined;
@@ -968,7 +974,7 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
       } catch (error) {
         if (!(route && error instanceof RouteChanged)) throw error;
         kept?.delete(slug);
-        route.skipped.push(slug);
+        route.skipped.push(error.replaced ? `${slug} (its staging folder was replaced while it was written)` : `${slug} (reached through a link, not checkable, or Packdeck's home has moved)`);
         return [];
       }
     });
@@ -1093,9 +1099,11 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   return found;
 }
 
-function contentHash(directory: string): string {
+function contentHash(directory: string, check?: (place: string) => void): string {
   const hash = createHash("sha256");
+  check?.(directory);
   for (const file of listSkillFiles(directory)) {
+    check?.(path.join(directory, file));
     const bytes = fs.readFileSync(path.join(directory, file));
     hash.update(`${file}\0${bytes.length}\0`).update(bytes);
   }
