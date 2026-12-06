@@ -11,24 +11,34 @@ class Unreadable extends Error {}
 // not recurse, and is left to the judging.
 export const DEEPEST = 64;
 
-// Whether value nests deeper than DEEPEST, found without recursion so a deep value cannot overflow the check itself.
-// Each frame holds one list's or map's values still to look at, so no more than DEEPEST frames ever wait; checkpoint
-// runs every 1024 values, so a stop asked for during a long walk ends it.
+// What the block reader puts in place of a list or map that sits deeper than DEEPEST: its lines are passed over unread,
+// so the declaration holding it is refused on its own while the declarations beside it are read as usual.
+export const TOO_DEEP: object = Object.freeze({});
+
+// Whether value nests deeper than DEEPEST, or holds what the block reader passed over as too deep, found without
+// recursion so a deep value cannot overflow the check itself. Each frame holds one list or map and how far through it
+// the walk is, so no more than DEEPEST frames ever wait and a list's items are looked at in place; checkpoint runs every
+// 1024 values, so a stop asked for during a long walk ends it.
 export function deeperThan(value: unknown, checkpoint: () => void = () => {}, limit = DEEPEST): boolean {
+  if (value === TOO_DEEP) return true;
   if (!value || typeof value !== "object") return false;
-  const frames: { values: unknown[]; at: number }[] = [{ values: Object.values(value), at: 0 }];
+  const open = (container: object) => ({ container, keys: Array.isArray(container) ? null : Object.keys(container), at: 0 });
+  const frames = [open(value)];
   let seen = 0;
   while (frames.length > 0) {
     const frame = frames[frames.length - 1];
-    if (frame.at === frame.values.length) {
+    const size = frame.keys ? frame.keys.length : (frame.container as unknown[]).length;
+    if (frame.at === size) {
       frames.pop();
       continue;
     }
-    const item = frame.values[frame.at++];
+    const at = frame.at++;
+    const item = frame.keys ? (frame.container as Record<string, unknown>)[frame.keys[at]] : (frame.container as unknown[])[at];
     if (++seen % 1024 === 0) checkpoint();
+    if (item === TOO_DEEP) return true;
     if (!item || typeof item !== "object") continue;
     if (frames.length >= limit) return true;
-    frames.push({ values: Object.values(item), at: 0 });
+    frames.push(open(item));
   }
   return false;
 }
@@ -74,7 +84,8 @@ function scalar(raw: string): unknown {
   return plain;
 }
 
-// depth counts the lists and maps the reader is inside; past DEEPEST the value is unreadable.
+// depth counts the lists and maps the reader is inside; a list or map past DEEPEST is passed over as TOO_DEEP, up to
+// the line where it would have ended.
 function parseBlock(lines: Line[], start: number, parentIndent: number, depth: number): { value: unknown; next: number } {
   if (start >= lines.length || lines[start].indent <= parentIndent) return { value: null, next: start };
   const indent = lines[start].indent;
@@ -83,7 +94,11 @@ function parseBlock(lines: Line[], start: number, parentIndent: number, depth: n
 }
 
 function parseMap(lines: Line[], start: number, indent: number, parentIndent: number, depth: number): { value: unknown; next: number } {
-  if (depth > DEEPEST) throw new Unreadable();
+  if (depth > DEEPEST) {
+    let end = start;
+    while (end < lines.length && lines[end].indent >= indent) end++;
+    return { value: TOO_DEEP, next: end };
+  }
   const map: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   let at = start;
   while (at < lines.length && lines[at].indent >= indent) {
@@ -115,7 +130,11 @@ function parseMap(lines: Line[], start: number, indent: number, parentIndent: nu
 }
 
 function parseList(lines: Line[], start: number, indent: number, depth: number): { value: unknown; next: number } {
-  if (depth > DEEPEST) throw new Unreadable();
+  if (depth > DEEPEST) {
+    let end = start;
+    while (end < lines.length && (lines[end].indent > indent || (lines[end].indent === indent && (lines[end].text === "-" || lines[end].text.startsWith("- "))))) end++;
+    return { value: TOO_DEEP, next: end };
+  }
   const list: unknown[] = [];
   let at = start;
   while (at < lines.length && lines[at].indent === indent && (lines[at].text === "-" || lines[at].text.startsWith("- "))) {
