@@ -233,8 +233,9 @@ export function copyDigest(from: string, to: string, budget: { bytes: number }, 
 type Verified = { copy: string; ok: () => boolean; native: boolean; advice?: string };
 
 // A copy restore verified no plugin to replace it with is not told to be reinstalled.
-// A folder a write sets a generated plugin aside or builds it under is no copy agents load, so no one is told to remove it.
-const keptLine = ({ id, where }: { id: string; where: string }) => `${where} holds ${id}; Packdeck kept it as it is and did not check it, so it may still hold hooks or tool servers`;
+// What is at a name a write sets a generated plugin aside or builds it under is no copy agents load, so no one is told to
+// remove it; it is named by that name alone, since Packdeck does not look at what it is.
+const keptLine = ({ id, where }: { id: string; where: string }) => `${where} is ${id}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`;
 
 const bareLine = (item: { id: string; where: string; kept?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
 
@@ -1266,8 +1267,8 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
 // every name Packdeck has used, not only the plugins written now, and a place that cannot be read is named.
 // Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
 // written holds the profiles a switch has just written when they are not saved yet.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true }[] {
-  const found: { id: string; where: string; unverified?: true; kept?: true }[] = [];
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; slug?: string }[] {
+  const found: { id: string; where: string; unverified?: true; kept?: true; slug?: string }[] = [];
   // A folder of copies reached through a link from its agent's home is not followed, as no copy in it is, and one
   // missing counts as holding none only when the folders on the way to it were seen plainly.
   const linked = (folder: string, within: string) => {
@@ -1276,12 +1277,29 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     found.push({ id: fs.existsSync(folder) ? "copies Packdeck does not follow, since they are reached through a link" : "copies Packdeck cannot check, since a folder on the way to them is a link or cannot be read", where: folder, unverified: true });
     return true;
   };
-  // A generated plugin's aside and staging names are named as kept folders, never audited as copies agents load.
+  // A generated plugin's aside and staging names are named as kept, never audited as copies agents load.
   const SET_ASIDE: Record<string, string> = {
-    ".previous": "an earlier generated plugin Packdeck moved aside while replacing it, or a folder put under that name since",
-    ".next": "a generated plugin Packdeck was building when its write did not finish, or a folder put under that name since",
+    ".previous": "the name a write moves the generated plugin it replaces aside to",
+    ".next": "the name a write builds a generated plugin under before putting it in place",
   };
-  const asideOf = (name: string) => Object.keys(SET_ASIDE).find((end) => name.endsWith(end) && isPluginSlug(name.slice(0, -end.length)));
+  const reserved = (spelling: string) => {
+    const suffix = Object.keys(SET_ASIDE).find((end) => spelling.endsWith(end) && isPluginSlug(spelling.slice(0, -end.length)));
+    return suffix === undefined ? undefined : { suffix, slug: spelling.slice(0, -suffix.length) };
+  };
+  // The writer reaches these names by their lowercase spelling, so an entry spelled otherwise is one of them when that
+  // spelling leads to the very same entry, as on a volume that treats letter case as the same name.
+  const asideOf = (folder: string, name: string) => {
+    const literal = reserved(name);
+    if (literal !== undefined || name.toLowerCase() === name) return literal;
+    const folded = reserved(name.toLowerCase());
+    if (folded === undefined) return undefined;
+    try {
+      const [entry, written] = [name, name.toLowerCase()].map((spelling) => fs.lstatSync(path.join(folder, spelling), { bigint: true }));
+      return entry.dev === written.dev && entry.ino === written.ino ? folded : undefined;
+    } catch {
+      return undefined;
+    }
+  };
   // keep, given for the generated folder only, takes those names out of the listing as kept rows.
   const children = (folder: string, within: string, keep = false) => {
     if (linked(folder, within)) return [];
@@ -1294,11 +1312,11 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       }
       entries.sort(byName);
       if (keep) {
-        for (const entry of entries) {
-          const suffix = asideOf(entry.name);
-          if (suffix !== undefined) found.push({ id: SET_ASIDE[suffix], where: path.join(folder, entry.name), kept: true });
+        const named = entries.map((entry) => ({ entry, aside: asideOf(folder, entry.name) }));
+        for (const { entry, aside } of named) {
+          if (aside !== undefined) found.push({ id: SET_ASIDE[aside.suffix], where: path.join(folder, entry.name), kept: true, slug: aside.slug });
         }
-        entries.splice(0, entries.length, ...entries.filter((entry) => asideOf(entry.name) === undefined));
+        entries.splice(0, entries.length, ...named.filter(({ aside }) => aside === undefined).map(({ entry }) => entry));
       }
       for (const entry of entries) if (!entry.isDirectory() && !entry.isFile()) found.push({ id: "a copy Packdeck does not follow, since it is a link", where: path.join(folder, entry.name), unverified: true });
       return entries.filter((entry) => entry.isDirectory()).map((entry) => path.join(folder, entry.name));
@@ -1364,7 +1382,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     }
     const expected = readPayload(filesSource(files));
     const folders: { folder: string; moved: boolean }[] = [];
-    if (asideOf(slug) === undefined && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), moved: false });
+    if (asideOf(generated, slug) === undefined && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), moved: false });
     for (const { codexHome, cache } of caches) for (const folder of children(path.join(cache, slug), codexHome)) folders.push({ folder, moved: false });
     // Antigravity's install turns commands into skills, so its copy's front matter is matched by text alone.
     for (const geminiHome of geminiHomes) if (there(path.join(geminiHome, "plugins", slug), geminiHome)) folders.push({ folder: path.join(geminiHome, "plugins", slug), moved: true });
