@@ -277,11 +277,12 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
   // A closing pre tag inside a comment of the element closes nothing, so the pre block's end is found with the comment
   // state each line starts in: preStart for the line being read, preNext for the line after it.
   let preStart = PRE_TEXT;
+  let scanTarget = "pre";
   let preNext = PRE_TEXT;
   const preCloser: Closer = {
-    test: (line) => preScan(line, preStart).index !== -1,
+    test: (line) => preScan(line, preStart, scanTarget).index !== -1,
     exec: (line) => {
-      const found = preScan(line, preStart);
+      const found = preScan(line, preStart, scanTarget);
       return found.index === -1 ? null : Object.assign([line.slice(found.index, found.index + found.length)], { index: found.index });
     },
   };
@@ -289,7 +290,7 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
     const from = next;
     next += piece.length + 1;
     const line = columns(piece.endsWith("\r") ? piece.slice(0, -1) : piece);
-    if (htmlClose === preCloser) { preStart = preNext; preNext = preScan(line, preStart).state; }
+    if (htmlClose === preCloser) { preStart = preNext; preNext = preScan(line, preStart, scanTarget).state; }
     if (open) {
       const { kept, rest } = enter(line, open.marks, open.quotes);
       const body = kept === open.marks.length ? rest.slice(Math.min(open.pad, /^ */.exec(rest)![0].length)) : null;
@@ -366,21 +367,22 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
         // there, so what follows can open a list; any other HTML block runs to the next blank line.
         ended = /^ {0,3}(?:<!--[^]*-->|<\?[^]*\?>|<!\[CDATA\[[^]*\]\]>|<![A-Za-z][^>]*>|<(script|pre|style|textarea)[\s>][^]*<\/\1[\t\n\f\r ]*>)/i.test(rest);
         const kind = HTML_CLOSE.findIndex(([opener]) => opener.test(rest));
-        if (kind === PRE) {
+        if (kind >= 4) {
+          scanTarget = RAW_BLOCKS[kind - 4];
           // The opener's last character is `>` when its tag ends there, else white space inside the tag, whose
           // attributes the scan then reads as a tag's.
-          const opener = HTML_CLOSE[PRE][0].exec(rest)![0];
-          preStart = opener.endsWith(">") ? PRE_TEXT : { mode: "tag", name: "pre", quote: "" };
-          const scanned = preScan(rest.slice(opener.length), preStart);
+          const opener = HTML_CLOSE[kind][0].exec(rest)![0];
+          preStart = !opener.endsWith(">") ? { mode: "tag", name: scanTarget, quote: "" } : RAW_NAMES.has(scanTarget) ? { mode: "raw", name: scanTarget, quote: "" } : PRE_TEXT;
+          const scanned = preScan(rest.slice(opener.length), preStart, scanTarget);
           ended = scanned.index !== -1;
           preNext = scanned.state;
         }
         if (!ended) {
-          htmlClose = kind === -1 ? null : kind === PRE ? preCloser : HTML_CLOSE[kind][1];
+          htmlClose = kind === -1 ? null : kind >= 4 ? preCloser : HTML_CLOSE[kind][1];
           htmlText = kind !== PRE;
           htmlFrom = from;
           htmlDepth = containers.length;
-        } else if (kind >= 4) (kind === PRE ? pre : html).push([from, after(from, piece, line, rest, kind === PRE ? preCloser : HTML_CLOSE[kind][1], HTML_CLOSE[kind][0].exec(rest)![0].length)]);
+        } else if (kind >= 4) (kind === PRE ? pre : html).push([from, after(from, piece, line, rest, preCloser, HTML_CLOSE[kind][0].exec(rest)![0].length)]);
       }
       if (!blank && /^ */.exec(rest)![0].length >= 4 && (codeMayStart || containers.length > depth) && !inHtml) {
         literal(from, next);
@@ -743,19 +745,6 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
     else rawEnds.set(name, [{ at: close.index, length: close[0].length }]);
   }
   const rawSeen = new Map<string, number>();
-  // A raw-text block that began a line ends at its first closing tag, which may span lines, as the inline pass finds
-  // it; the block scan ends only at a closer within one line, so what follows an earlier one is read as text again.
-  const cutSeen = new Map<string, number>();
-  for (const range of html) {
-    const opener = /^ {0,3}<(script|style|textarea)(?=[\s>]|$)/i.exec(text.slice(range[0], range[0] + 16));
-    if (!opener) continue;
-    const name = opener[1].toLowerCase();
-    const ends = rawEnds.get(name) ?? [];
-    let n = cutSeen.get(name) ?? 0;
-    while (n < ends.length && ends[n].at < range[0] + opener[0].length) n++;
-    cutSeen.set(name, n);
-    if (n < ends.length && ends[n].at + ends[n].length < range[1]) range[1] = ends[n].at + ends[n].length;
-  }
   let commentEnd = text.indexOf("-->");
   for (let at = 0; at < text.length;) {
     while (block < code.length && code[block][1] <= at) block++;
@@ -811,18 +800,24 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       // within the same block; what is inside is no markup, and an unclosed one is read as ordinary text.
       const name = RAW_OPEN.exec(text.slice(at, at + 11))![1].toLowerCase();
       const ends = rawEnds.get(name) ?? [];
-      let n = rawSeen.get(name) ?? 0;
-      while (n < ends.length && ends[n].at < at) n++;
-      rawSeen.set(name, n);
       nextBreakAfter(at);
       // A blank line inside a pre element ends no element there, so its own end bounds what it holds.
       const limit = Math.min(inPre ? pre[preAt][1] : nextBreak < breaks.length ? breaks[nextBreak] : text.length, blockStart);
-      at = n < ends.length && ends[n].at < limit ? ends[n].at + ends[n].length : at + 1;
+      // The closing tag is looked for only after the opening tag is complete, quoted attribute values included.
+      START_TAG.lastIndex = at;
+      const opener = START_TAG.exec(text);
+      const bodyAt = opener && at + opener[0].length <= limit ? at + opener[0].length : -1;
+      let n = rawSeen.get(name) ?? 0;
+      while (n < ends.length && ends[n].at < Math.max(at, bodyAt)) n++;
+      rawSeen.set(name, n);
+      at = bodyAt !== -1 && n < ends.length && ends[n].at < limit ? ends[n].at + ends[n].length : at + 1;
     } else {
       START_TAG.lastIndex = at;
       const start = inPre || !opensLink(text, at) ? START_TAG.exec(text) : null;
       nextBreakAfter(at);
-      if (start && at + start[0].length <= blockStart && !(nextBreak < breaks.length && breaks[nextBreak] < at + start[0].length)) {
+      // A blank line ends no element inside pre, so a tag there runs to the pre element's end, not the next break.
+      const tagLimit = inPre ? Math.min(pre[preAt][1], blockStart) : nextBreak < breaks.length ? Math.min(breaks[nextBreak], blockStart) : blockStart;
+      if (start && at + start[0].length <= tagLimit) {
         const name = start.groups!.name;
         if (name.includes(":") && !/\/>$/.test(start[0])) open.set(name, (open.get(name) ?? 0) + 1);
         at += start[0].length;
@@ -884,6 +879,7 @@ const HTML_START = new RegExp(String.raw`^ {0,3}<(?:!(?:--|\[CDATA\[|[A-Za-z])|\
 // What ends an HTML block that opens with one of these and runs past its own line; other HTML blocks end at a blank line.
 // Index of the pre element in HTML_CLOSE: its tags are markup, where the other blocks hold text.
 const PRE = 5;
+const RAW_BLOCKS = ["script", "pre", "style", "textarea"];
 type Closer = { test(text: string): boolean; exec(text: string): { index: number; 0: string } | null };
 // Where a pre element is as a line starts: in its text, in a comment, inside a tag (and a quoted attribute value of it),
 // or in the body of a nested script, style or textarea element. None of the last three can end the element.
@@ -893,9 +889,10 @@ const RAW_NAMES = new Set(["script", "style", "textarea"]);
 const RAW_CLOSE = Object.fromEntries([...RAW_NAMES].map((name) => [name, new RegExp(String.raw`</${name}[\t\n\f\r ]*(?:>|$)`, "gi")]));
 const PRE_CLOSE = /<\/pre[\t\n\f\r ]*>/iy;
 const TAG_OPEN = /<([A-Za-z][^\s/>]*)/y;
-// Where the first closing pre tag lies in a line that starts in the given state, and the state the line ends in. Each
-// character is read once.
-function preScan(line: string, from: PreState): { index: number; length: number; state: PreState } {
+// Where the closing tag of the block's own element (pre, or a raw-text element that began the block) lies in a line that
+// starts in the given state, and the state the line ends in; a closing tag whose `>` is on a later line ends there.
+// Each character is read once.
+function preScan(line: string, from: PreState, target = "pre"): { index: number; length: number; state: PreState } {
   let { mode, name, quote } = from;
   let at = 0;
   while (at < line.length) {
@@ -908,13 +905,17 @@ function preScan(line: string, from: PreState): { index: number; length: number;
       close.lastIndex = at;
       const found = close.exec(line);
       // A closing tag may put its `>` on a later line, so one that ends the line waits for it.
+      if (found && name === target && found[0].endsWith(">")) return { index: found.index, length: found[0].length, state: PRE_TEXT };
       mode = found ? (found[0].endsWith(">") ? "text" : "rawend") : mode;
       at = found ? found.index + found[0].length : line.length;
     } else if (mode === "rawend") {
       const space = /^[\t\n\f\r ]*/.exec(line.slice(at))![0].length;
       at += space;
       if (at >= line.length) break;
-      if (line[at] === ">") { at++; mode = "text"; } else mode = "raw";
+      if (line[at] === ">") {
+        if (name === target) return { index: at, length: 1, state: PRE_TEXT };
+        at++; mode = "text";
+      } else mode = "raw";
     } else if (mode === "tag") {
       for (; at < line.length; at++) {
         const char = line[at];
@@ -929,7 +930,7 @@ function preScan(line: string, from: PreState): { index: number; length: number;
       const close = PRE_CLOSE.exec(line);
       const tag = TAG_OPEN.exec(line);
       if (line.startsWith("<!--", open)) { mode = "comment"; at = open + 4; }
-      else if (close) return { index: open, length: close[0].length, state: PRE_TEXT };
+      else if (close && target === "pre") return { index: open, length: close[0].length, state: PRE_TEXT };
       else if (tag) { mode = "tag"; name = tag[1].toLowerCase(); quote = ""; at = open + tag[0].length; }
       else at = open + 1;
     }
