@@ -264,6 +264,7 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
       if (body !== null) continue;
     }
     const entered = enter(line, containers, quoteAt);
+    const closed = entered.kept < containers.length;
     containers.length = entered.kept;
     while (quoteAt.length > 0 && quoteAt[quoteAt.length - 1] >= entered.kept) quoteAt.pop();
     let rest = entered.rest;
@@ -287,7 +288,9 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
       else if (item) {
         used = item[1].length + (item[0].length === rest.length || item[2].length > 4 ? 1 : item[2].length);
         containers.push({ quote: false, width: used });
-        starts = /^ *(?:[-*+]|1[.)])$/.test(item[1]);
+        // An item that closes the previous item's container is that list's next item, whatever its number, so it
+        // starts a block; inside the same container a number other than 1 only continues the paragraph.
+        starts = /^ *(?:[-*+]|1[.)])$/.test(item[1]) || (closed && containers.length === entered.kept + 1);
       } else break;
       rest = rest.slice(used);
     }
@@ -528,21 +531,23 @@ function opensLink(text: string, at: number): boolean {
 // link's text, or a reference definition's label at the start of its line. The label, destination and title all stay
 // within the block holding the bracket, and a destination on a later line carries the label's quote markers or
 // none. Anything else stays text, so its tags count as before. The result is where the link ends, or -1.
-// A destination longer than a thousand characters is not verified, which bounds the work a failed candidate costs.
+// Plain destinations are read through plainDestinations, which reads each run of text without spaces once.
 const ANGLE_DESTINATION = new RegExp(String.raw`<(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])*>`, "y");
 const AT_LINK_START = new RegExp(AT_LINK, "y");
-const DESTINATION_LIMIT = 1000;
+const LABEL_LIMIT = 1000;
 type Label = { at: number; inner: boolean };
-function titledLinkEnd(text: string, at: number, quotesAt: (position: number) => number, ceiling: number, label: Label | undefined): number {
+function titledLinkEnd(text: string, at: number, quotesAt: (position: number) => number, plainAt: PlainAt, ceiling: number, label: Label | undefined): number {
   const reference = text[at + 1] === ":";
-  if (!label || (reference && (label.inner || at - label.at > DESTINATION_LIMIT || !startsLine(text, label.at)))) return -1;
+  if (!label || (reference && (label.inner || at - label.at > LABEL_LIMIT || !startsLine(text, label.at)))) return -1;
   AT_LINK_START.lastIndex = at;
   const start = AT_LINK_START.exec(text);
   if (!start) return -1;
   const from = at + start[0].length;
   if (from >= ceiling) return -1;
+  // The quote markers are read in source order, the label's line before the destination's.
+  const labelQuotes = quotesAt(at);
   const quotes = quotesAt(from);
-  if (quotes !== 0 && quotes !== quotesAt(at)) return -1;
+  if (quotes !== 0 && quotes !== labelQuotes) return -1;
   let destination: number;
   if (text[from] === "<") {
     ANGLE_DESTINATION.lastIndex = from;
@@ -550,7 +555,7 @@ function titledLinkEnd(text: string, at: number, quotesAt: (position: number) =>
     destination = ANGLE_DESTINATION.lastIndex;
   } else {
     if (/\s/.test(text[from])) return -1;
-    const plain = plainDestination(text, from, from + DESTINATION_LIMIT);
+    const plain = plainAt(from);
     if (plain.depth > 0 || plain.at === from) return -1;
     destination = plain.at;
   }
@@ -564,6 +569,49 @@ function startsLine(text: string, at: number): boolean {
   let k = at - 1;
   while (k >= 0 && (text[k] === " " || text[k] === "\t" || text[k] === ">")) k--;
   return k < 0 || text[k] === "\n";
+}
+// Where a destination without angle brackets ends from each place a link opens it, as plainDestination reads it, for
+// positions that only move forward. Every start inside one run of text without spaces reaches the same end of the run,
+// or a closing parenthesis that no parenthesis since the start opened, so the run is read once, from its end back: a
+// start that sits at depth d ends at the first later place the depth falls to d - 1.
+type PlainAt = (from: number) => { at: number; depth: number };
+function plainDestinations(text: string): PlainAt {
+  let first = 0;
+  let last = -1;
+  let ends: Int32Array = new Int32Array(0);
+  let depths: Int32Array = new Int32Array(0);
+  let finalDepth = 0;
+  const read = (from: number) => {
+    const marks: number[] = [];
+    let depth = 0;
+    let at = from;
+    for (; at < text.length; at++) {
+      const char = text[at];
+      if (char === "\\" && ESCAPED.test(text[at + 1] ?? "")) { marks.push(depth, depth); at++; continue; }
+      if (/[\s<>]/.test(char)) break;
+      if (char === "(") depth++;
+      else if (char === ")") depth--;
+      marks.push(depth);
+    }
+    first = from;
+    last = at;
+    finalDepth = depth;
+    depths = Int32Array.from(marks);
+    ends = new Int32Array(at - from + 1).fill(-1);
+    const firstAt = new Map<number, number>();
+    for (let i = at - from - 1; i >= 0; i--) {
+      const before = i === 0 ? 0 : depths[i - 1];
+      firstAt.set(depths[i], i);
+      ends[i] = firstAt.get(before - 1) ?? -1;
+    }
+  };
+  return (from) => {
+    if (from < first || from > last || last === -1) read(from);
+    const index = from - first;
+    const before = index === 0 ? 0 : depths[index - 1];
+    const closing = ends[index];
+    return closing === -1 ? { at: last, depth: finalDepth - before } : { at: first + closing, depth: 0 };
+  };
 }
 // The namespaced closing tags that close a tag still open before them, found in one pass from the start. Code blocks
 // are skipped whole, a code span closes within its own block as Markdown reads it, and a backtick run looks up the next run of its length in a list made once, so each part of the
@@ -586,6 +634,7 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
   let mark: RegExpExecArray | null = null;
   let nextBreak = 0;
   const quotesAt = lineQuotes(text);
+  const plainAt = plainDestinations(text);
   // The unmatched opening brackets of the block being read, innermost last, found in this one pass: a bracket in
   // a code span, a comment or an escape is skipped with them, so only real delimiters count.
   let labels: Label[] = [];
@@ -599,7 +648,7 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
   for (let at = 0; at < text.length;) {
     while (block < code.length && code[block][1] <= at) block++;
     const blockStart = block < code.length ? code[block][0] : text.length;
-    if (blockStart <= at && block < code.length) { at = code[block][1]; continue; }
+    if (blockStart <= at && block < code.length) { labels = []; at = code[block][1]; continue; }
     if (!mark || mark.index < at) {
       marks.lastIndex = at;
       mark = marks.exec(text);
@@ -621,7 +670,7 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       const label = labels.pop();
       if (label && labels.length > 0) labels[labels.length - 1].inner = true;
       const ceiling = Math.min(nextBreak < breaks.length ? breaks[nextBreak] : text.length, blockStart);
-      const end = titledLinkEnd(text, at, quotesAt, ceiling, label);
+      const end = titledLinkEnd(text, at, quotesAt, plainAt, ceiling, label);
       at = end === -1 ? at + 1 : end;
     } else if (mark[0] === "`") {
       let length = 1;
@@ -745,11 +794,10 @@ function lineQuotes(text: string): (position: number) => number {
 }
 // Where a destination written without angle brackets, starting at from, ends: at a space, an angle bracket or the
 // parenthesis that closes the link. depth is above zero when its parentheses stay open.
-function plainDestination(text: string, from: number, limit = text.length): { at: number; depth: number } {
+function plainDestination(text: string, from: number): { at: number; depth: number } {
   let depth = 0;
   let at = from;
   for (; at < text.length; at++) {
-    if (at >= limit) return { at, depth: 1 };
     const char = text[at];
     if (char === "\\" && ESCAPED.test(text[at + 1] ?? "")) at++;
     else if (char === "(") depth++;
