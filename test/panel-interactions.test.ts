@@ -443,3 +443,108 @@ for (const action of ['Scan', 'Add'] as const) {
     for (const text of shown) assert.equal(epochOf[Number(text.match(/^read-(\d+)$/)![1])], epoch, `${text} was read after ${action}`);
   });
 }
+
+// Intent: PACK-81 Part 1 — remove purple border/halo, show harness SVG icons beside clean names, search by harness/dot-folder/id,
+// master switches on Library rows/header/All off and Profiles All profiles off/per-pack switches, and unlock .grok quarantine.
+test('Library shows harness icons without purple stripe or Installed badge, matches dot-folders, and toggles packs and profiles', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-part1-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const skillRoots = [
+    { id: 'claude', path: path.join(dir, 'skills', 'claude'), harnesses: ['claude', 'grok'] as const, configHarnesses: ['claude'] as const },
+    { id: 'codex', path: path.join(dir, 'skills', 'codex'), harnesses: ['codex'] as const, configHarnesses: ['codex'] as const },
+    { id: 'gemini', path: path.join(dir, 'skills', 'gemini'), harnesses: ['antigravity'] as const, configHarnesses: ['antigravity'] as const },
+    { id: 'grok', path: path.join(dir, 'skills', 'grok'), harnesses: ['grok'] as const, configHarnesses: [] as const },
+    { id: 'agents', path: path.join(dir, 'skills', 'agents'), harnesses: ['codex', 'antigravity', 'grok'] as const, configHarnesses: ['codex'] as const },
+  ];
+  const homes = {
+    packdeck: path.join(dir, 'packdeck'),
+    claude: path.join(dir, 'claude'),
+    codex: path.join(dir, 'codex'),
+    gemini: path.join(dir, 'gemini'),
+    grok: path.join(dir, 'grok'),
+    skillRoots: skillRoots.map((r) => ({ ...r, harnesses: [...r.harnesses], configHarnesses: [...r.configHarnesses] })),
+  };
+  for (const [home, file, fixture] of [[homes.claude, 'settings.json', 'claude-settings.json'], [homes.codex, 'config.toml', 'codex-config.toml'], [homes.gemini, 'config.json', 'gemini-config.json'], [homes.gemini, 'skills.json', 'gemini-skills.json'], [homes.grok, 'config.toml', 'grok-config.toml']]) {
+    fs.mkdirSync(home, { recursive: true }); fs.copyFileSync(path.join(fixtures, 'settings', fixture), path.join(home, file));
+  }
+  for (const r of skillRoots) {
+    const sk = path.join(r.path, `${r.id}-skill`);
+    fs.mkdirSync(sk, { recursive: true });
+    fs.writeFileSync(path.join(sk, 'SKILL.md'), `---\nname: ${r.id}-skill\ndescription: Skill for ${r.id}\n---\n`);
+  }
+  fs.mkdirSync(path.join(dir, 'skills', 'codex', '.system', 'sys-keep'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'skills', 'codex', '.system', 'sys-keep', 'SKILL.md'), '---\nname: sys-keep\ndescription: System\n---\n');
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });
+  engine.scan();
+  engine.add(path.join(fixtures, 'matt'), []);
+  engine.createProfile('Daily');
+  engine.addToProfile('Daily', 'matt');
+  engine.on('Daily');
+  const requests = createPanelRequests(engine);
+
+  const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
+  t.after(() => dom.window.close());
+  dom.window.packdeckRequest = async (name: keyof typeof requests, input: never) => requests[name](input);
+  dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
+  const doc = dom.window.document;
+  for (let i = 0; !doc.querySelector('#app[aria-busy=false] #content button'); i++) {
+    assert.ok(i < 500, 'panel draws');
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+
+  const nav = (view: string) => doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${view}"]`)!.click();
+  const type = (input: HTMLInputElement, value: string) => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  };
+
+  // Profiles: All profiles off + per-pack switch on Whole pack card
+  assert.ok(doc.querySelector('[data-focus-key="profiles-all-off"]'));
+  assert.ok(doc.querySelector('[aria-label="Switch matt folder"]'));
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="profiles-all-off"]')!.click();
+  await tick();
+  assert.equal(engine.status().profiles[0].on, false);
+
+  // Library: no purple border/focus halo, harness icons, no Installed badge, no "already on this computer" prefix
+  nav('library');
+  const selectedItem = doc.querySelector('.list li.selected');
+  assert.ok(selectedItem);
+  assert.equal(selectedItem.className.includes('shadow-[inset_2px_0_0_var(--brand)]'), false);
+  const rowMain = selectedItem.querySelector('.row-main')!;
+  assert.equal(rowMain.className.includes('ring-ring'), false);
+
+  const rowTitles = [...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent);
+  for (const expected of ['Claude Code', 'Codex', 'Antigravity', 'Grok Build', 'Shared agents']) {
+    assert.ok(rowTitles.includes(expected), `Expected ${expected} in ${rowTitles.join(', ')}`);
+  }
+  const listText = doc.querySelector('.list')!.textContent!;
+  assert.equal(listText.includes('already on this computer'), false);
+  assert.equal([...doc.querySelectorAll('.list [data-slot="badge"]')].some(b => b.textContent === 'Installed'), false);
+  assert.ok(doc.querySelector('.list .row-main svg'), 'harness SVG icon rendered');
+
+  // Search by dot-folder (.codex) and harness name (Antigravity) and ID (installed:grok)
+  const search = doc.querySelector<HTMLInputElement>('#input-search')!;
+  type(search, '.codex');
+  assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent), ['Codex']);
+  type(search, 'Antigravity');
+  assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent), ['Antigravity']);
+  type(search, 'installed:grok');
+  assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent), ['Grok Build']);
+  type(search, '');
+
+  // Grok Build switch is unlocked in Library and toggles via quarantine
+  const grokRow = [...doc.querySelectorAll('.list .row-main')].find(n => n.querySelector('b')?.textContent === 'Grok Build') as HTMLButtonElement;
+  grokRow.click();
+  const grokSwitch = doc.querySelector<HTMLButtonElement>('.detail-head button[role="switch"]')!;
+  assert.equal(grokSwitch.disabled, false);
+  grokSwitch.click();
+  await tick();
+  assert.equal(fs.existsSync(path.join(dir, 'skills', 'grok', 'grok-skill')), false);
+
+  // Library All off turns off remaining non-system skills while protecting .system
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="library-all-off"]')!.click();
+  await tick();
+  assert.equal(engine.installed({ harness: 'codex' }).find(i => i.name === 'sys-keep')!.states[0].status, 'on');
+  assert.equal(engine.installed({ harness: 'codex' }).find(i => i.name === 'codex-skill')!.states[0].status, 'off-packdeck');
+});

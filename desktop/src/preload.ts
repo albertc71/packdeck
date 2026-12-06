@@ -8,3 +8,13 @@ contextBridge.exposeInMainWorld("packdeckRequest", async (name: string, input?: 
   if (!answer.ok) throw new Error(answer.message);
   return answer.value;
 });
+
+contextBridge.exposeInMainWorld("packdeckZoom", {
+  get: (): Promise<number> => ipcRenderer.invoke("packdeck:zoom-get"),
+  set: (action: "in" | "out" | "reset" | number): Promise<number> => ipcRenderer.invoke("packdeck:zoom-set", action),
+  onChange: (listener: (factor: number) => void): (() => void) => {
+    const handler = (_event: unknown, factor: number) => listener(factor);
+    ipcRenderer.on("packdeck:zoom-changed", handler);
+    return () => ipcRenderer.removeListener("packdeck:zoom-changed", handler);
+  },
+});

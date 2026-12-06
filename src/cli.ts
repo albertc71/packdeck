@@ -259,7 +259,11 @@ async function main(): Promise<void> {
     emit({ restored: true });
     return;
   }
-  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+  if (command === "pack" && (rest[0] === "on" || rest[0] === "off")) {
+    emit(engine.packSwitch(required(rest[1], `pack ${rest[0]} needs a pack`), rest[0] === "on"));
+    return;
+  }
+  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
 }
 
 // --json prints one JSON object per line as the sign-in moves, for the desktop app to follow.

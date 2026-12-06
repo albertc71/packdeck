@@ -238,7 +238,12 @@ test("desktop window drives every panel action through the shared engine", { tim
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   await click(page, "Scan installed agent skills");
   const library = await rows(page);
-  for (const pack of ["matt", "example/ponytail", "installed:claude"]) assert.ok(library.includes(pack), `${pack} is in the library: ${library}`);
+  for (const pack of ["matt", "example/ponytail", "Claude Code"]) assert.ok(library.includes(pack), `${pack} is in the library: ${library}`);
+  // Part 1: no purple left stripe on selected row, harness SVG icon present, no Installed badge, Ctrl zoom + Settings Display
+  const selectedBoxShadow = await page.locator(".list li.selected").evaluate((el) => getComputedStyle(el).boxShadow);
+  assert.equal(selectedBoxShadow, "none", "selected row has no purple inset border");
+  assert.equal(await page.locator('.list [data-focus-key="pack:installed:claude"] svg').count(), 1, "Claude Code row has harness SVG icon");
+  assert.equal(await page.locator('.list [data-slot="badge"]', { hasText: "Installed" }).count(), 0, "no redundant Installed badge");
   assert.equal(await page.locator('#nav [data-focus-key="nav:library"] .count').innerText(), "3");
   await tab(page, "Installed");
   assert.match(await page.locator("#content").innerText(), /ub-mode/);
@@ -610,4 +615,51 @@ test("the packaged app carries every configured fuse", { skip: (!packaged || pac
     const fuse = fuses.FuseV1Options[(name[0].toUpperCase() + name.slice(1)) as keyof typeof fuses.FuseV1Options];
     assert.equal(wire[fuse as keyof typeof wire], wanted ? fuseConstants.FuseState.ENABLE : fuseConstants.FuseState.DISABLE, name);
   }
+});
+
+// Intent: PACK-81 Part 1 — Ctrl + =/-/0 zoom via webContents.setZoomFactor, brief HUD pill, Settings Display controls, and persistence across restart.
+test("Ctrl zoom shortcuts and Settings Display controls clamp between 75% and 150% and persist across restart", { timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-zoom-"));
+  const env = scratch(root);
+  const app1 = await launch(t, root, env);
+  const { page } = app1;
+  const waitZoom = async (expected: number) => {
+    await page.waitForFunction(
+      async (target) => (await (window as any).packdeckZoom.get()) === target,
+      expected,
+      { timeout: 5000 },
+    );
+  };
+
+  assert.equal(await page.evaluate(() => (window as any).packdeckZoom.get()), 1);
+  await page.keyboard.press("Control+=");
+  await page.waitForSelector('[data-testid="zoom-hud"]');
+  assert.equal(await page.locator('[data-testid="zoom-hud"]').innerText(), "110%");
+  await waitZoom(1.1);
+
+  for (let i = 0; i < 6; i += 1) await page.keyboard.press("Control+=");
+  await waitZoom(1.5);
+
+  await tab(page, "Settings");
+  assert.equal(await page.getByRole("button", { name: "Reset zoom" }).innerText(), "150%");
+  await page.getByRole("button", { name: "Zoom out" }).click();
+  await waitZoom(1.4);
+  await page.getByRole("button", { name: "Reset zoom" }).click();
+  await waitZoom(1);
+  for (let i = 0; i < 4; i += 1) await page.keyboard.press("Control+-");
+  await waitZoom(0.75);
+
+  await page.keyboard.press("Control+=");
+  await page.keyboard.press("Control+=");
+  await waitZoom(1);
+  await page.keyboard.press("Control+=");
+  await waitZoom(1.1);
+
+  await quitWithin(app1, await mainPid(app1), 30_000);
+
+  const app2 = await launch(t, root, env);
+  assert.equal(await app2.page.evaluate(() => (window as any).packdeckZoom.get()), 1.1);
+  await app2.page.keyboard.press("Control+0");
+  await app2.page.waitForFunction(async () => (await (window as any).packdeckZoom.get()) === 1, { timeout: 5000 });
+  await quitWithin(app2, await mainPid(app2), 30_000);
 });

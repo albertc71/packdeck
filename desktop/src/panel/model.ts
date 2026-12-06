@@ -55,7 +55,14 @@ export const HARNESS_LABELS: Record<HarnessId, string> = {
 }
 
 declare global {
-  interface Window { packdeckRequest: (name: string, input?: unknown) => Promise<any> }
+  interface Window {
+    packdeckRequest: (name: string, input?: unknown) => Promise<any>
+    packdeckZoom?: {
+      get: () => Promise<number>
+      set: (action: "in" | "out" | "reset" | number) => Promise<number>
+      onChange: (listener: (factor: number) => void) => () => void
+    }
+  }
 }
 export const request = (name: string, input?: unknown) => window.packdeckRequest(name, input)
 
@@ -83,6 +90,45 @@ export function report(result: any): { reload: Reload[]; notice: string } {
 export const shortStep = (step: string) => step.replace(/^run /, "").replace(/^start a /, "")
 
 export const grokOnly = (pack?: Pack) => pack?.id === "installed:grok"
+
+const INSTALLED_PACK_META: Record<string, { title: string; dotFolder: string; aliases: string }> = {
+  "installed:claude": { title: "Claude Code", dotFolder: "~/.claude/skills", aliases: "claude .claude .claude/skills" },
+  "installed:codex": { title: "Codex", dotFolder: "~/.codex/skills", aliases: "codex .codex .codex/skills" },
+  "installed:gemini": { title: "Antigravity", dotFolder: "~/.gemini/config/skills", aliases: "antigravity gemini .gemini .gemini/config/skills" },
+  "installed:grok": { title: "Grok Build", dotFolder: "~/.grok/skills", aliases: "grok .grok .grok/skills" },
+  "installed:agents": { title: "Shared agents", dotFolder: "~/.agents/skills", aliases: "agents shared .agents .agents/skills" },
+  "installed:cursor": { title: "Cursor", dotFolder: "~/.cursor/skills", aliases: "cursor .cursor .cursor/skills" },
+  "installed:cursor-system": { title: "Cursor (system)", dotFolder: "~/.cursor/skills-cursor", aliases: "cursor system .cursor .cursor/skills-cursor" },
+  "installed:pi": { title: "Pi", dotFolder: "~/.pi/agent/skills", aliases: "pi .pi .pi/agent/skills" },
+}
+
+export function installedPackInfo(pack: Pick<Pack, "id" | "author" | "source">): { title: string; compactPath: string; searchText: string } | null {
+  if (!pack.id.startsWith("installed:")) return null
+  const known = INSTALLED_PACK_META[pack.id]
+  if (known) {
+    return {
+      title: known.title,
+      compactPath: known.dotFolder,
+      searchText: `${pack.id} ${known.title} ${known.dotFolder} ${known.aliases} ${pack.source}`.toLowerCase(),
+    }
+  }
+  const parts = pack.source.replace(/[\\/]+$/, "").split(/[\\/]/)
+  const basename = parts[parts.length - 1] || "Custom folder"
+  return {
+    title: basename,
+    compactPath: pack.source,
+    searchText: `${pack.id} ${basename} ${pack.source}`.toLowerCase(),
+  }
+}
+
+export function packTitle(pack: Pick<Pack, "id" | "author" | "source">): string {
+  return installedPackInfo(pack)?.title ?? pack.id
+}
+
+export function packSearchHaystack(pack: Pick<Pack, "id" | "author" | "source">): string {
+  const info = installedPackInfo(pack)
+  return info ? info.searchText : `${pack.id} ${pack.author} ${pack.source}`.toLowerCase()
+}
 export const inProfile = (profile: Profile | undefined, pack: string, skill: string) =>
   Boolean(profile?.members.some((m) => m.packId === pack && (!m.skillName || m.skillName === skill)))
 
