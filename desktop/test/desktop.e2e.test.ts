@@ -617,8 +617,8 @@ test("the packaged app carries every configured fuse", { skip: (!packaged || pac
   }
 });
 
-// Intent: PACK-81 Part 1 — Ctrl + =/-/0 zoom via webContents.setZoomFactor, brief HUD pill, Settings Display controls, and persistence across restart.
-test("Ctrl zoom shortcuts and Settings Display controls clamp between 75% and 150% and persist across restart", { timeout: 60_000 }, async (t) => {
+// Intent: PACK-81 Part 1 — Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, show HUD pill, and persist across restart.
+test("Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, and persist across restart", { timeout: 60_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-zoom-"));
   const env = scratch(root);
   const app1 = await launch(t, root, env);

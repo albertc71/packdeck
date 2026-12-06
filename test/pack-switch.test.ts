@@ -210,9 +210,9 @@ test("packSwitch rolls back quarantine and switches atomically when beforeWrite 
   // installed:agents has both quarantine (antigravity/grok) and config (codex); failing on config.toml must roll back quarantine
   assert.throws(() => failingEngine.packSwitch("installed:agents", false), /simulated concurrent edit/);
   assert.equal(fs.existsSync(path.join(dir, "skills", "agents", "shared-one", "SKILL.md")), true);
-  assert.equal(okEngine.installed({ harness: "antigravity" }).find((i) => i.name === "shared-one")!.states[0].status, "on");
+  assert.equal(okEngine.installed({ harness: "antigravity" }).find((i) => i.name === "shared-one")!.states.find((s) => s.harness === "antigravity")!.status, "on");
 
-  // Library pack switch failure must roll back switches cleanly
+  // Library pack switch failure must not save switches when apply fails
   assert.throws(() => failingEngine.packSwitch(libId, false), /simulated concurrent edit/);
   assert.equal(okEngine.status().switches.filter((s) => s.packId === libId).length, 0);
 });

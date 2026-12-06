@@ -141,11 +141,11 @@ export function packSwitchState(
         onCount,
         systemCount,
         checked: onCount > 0,
-        statusText: total === 0 ? (systemCount ? `${systemCount} system kept on` : "Read-only") : onCount === 0 ? "Off" : `${onCount}/${total} on`,
+        statusText: total === 0 ? "" : onCount === 0 ? "Off" : `${onCount}/${total} on`,
       }
     }
   }
-  if (p.libraryOnly) return { total: 0, onCount: 0, systemCount: 0, checked: false, statusText: "Library-only" }
+  if (p.libraryOnly) return { total: 0, onCount: 0, systemCount: 0, checked: false, statusText: "" }
   const toggleable = p.skills.filter((s) => !s.system)
   const onCount = toggleable.filter((s) => enabled(p.id, s.name)).length
   const total = toggleable.length
@@ -154,7 +154,7 @@ export function packSwitchState(
     onCount,
     systemCount: p.skills.length - total,
     checked: onCount > 0,
-    statusText: total === 0 ? "Empty" : onCount === 0 ? "Off" : `${onCount}/${total} on`,
+    statusText: total === 0 ? "" : onCount === 0 ? "Off" : `${onCount}/${total} on`,
   }
 }
 
