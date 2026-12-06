@@ -640,6 +640,7 @@ test("Settings Display zoom controls clamp between 75% and 150%, step on 10% gri
 
   for (let i = 0; i < 4; i += 1) await page.getByRole("button", { name: "Zoom in" }).click();
   await waitZoom(1.5);
+  await page.waitForFunction(() => document.querySelector('button[aria-label="Reset zoom"]')?.textContent === "150%", { timeout: 5000 });
   assert.equal(await page.getByRole("button", { name: "Reset zoom" }).innerText(), "150%");
   assert.equal(await page.getByRole("button", { name: "Zoom in" }).isDisabled(), true);
 
