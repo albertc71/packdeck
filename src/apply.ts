@@ -246,8 +246,12 @@ export function restore(home: string, options: ApplyOptions): string[] {
     // Each plugin and staging folder the writer makes or replaces, checked where the writer uses it.
     const allows = (slug: string) => resolvedPlace(home) === homePlace && [path.join(plugins, slug), `${path.join(plugins, slug)}.next`].every(plainPlace);
     const skipped: string[] = [];
-    writeProfilePlugins(homePlace, [], inventory, kept, { allows, skipped });
-    if (skipped.length > 0) unrouted.push(`Packdeck's generated plugins ${skipped.join(", ")} are reached through a link, or Packdeck's home has moved, so Packdeck did not rewrite them; every yes was taken back, but they may still hold hooks or tool servers`);
+    try {
+      writeProfilePlugins(homePlace, [], inventory, kept, { allows, skipped });
+    } finally {
+      // Kept through a failing rewrite too, so no exit says the generated plugins are clean after a skipped one.
+      if (skipped.length > 0) unrouted.push(`Packdeck's generated plugins ${skipped.join(", ")} are reached through a link, or Packdeck's home has moved, so Packdeck did not rewrite them; every yes was taken back, but they may still hold hooks or tool servers`);
+    }
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
       throw new PackdeckError(`Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, while every yes was taken back${unrouted.length > 0 ? `; ${unrouted.join("; ")}` : " and Packdeck's generated plugins hold no hooks or tool servers"}`);
     }
@@ -376,7 +380,10 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     }
     // The copy and the plugin are each still the very folder that was stamped, and the plugin's route is looked at once more:
     // by lstat alone, so no plugin read follows the last stamp.
+    // The folder identity and the key it is recorded under come before the last route look, so a different plain folder
+    // under the same key cannot slip between them and the route.
     const identity = rootIdentity(copy);
+    const key = copyKey(copy);
     const now = route();
     if (now === "absent") continue;
     if (now === "unchecked" || identity !== rootOfStamp(last)) {
@@ -385,8 +392,6 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         : `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
     }
-    // The place the install is recorded under is the one checked here, with the identity just compared, never looked up later.
-    const key = copyKey(copy);
     const pinnedSource = sourceRoot;
     problem ??= publicationLink() ?? (sourceRoot !== null && rootIdentity(publication) === sourceRoot ? null : `Packdeck's plugin ${slug} was replaced after it was read`);
     if (problem) {
@@ -402,7 +407,8 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       if (route() !== "plain") return null;
       const stamp = copyStamp(copy);
       const identity = rootIdentity(copy);
-      return route() === "plain" && stamp !== null && identity === rootOfStamp(stamp) && copyKey(copy) === key ? stamp : null;
+      const place = copyKey(copy);
+      return route() === "plain" && stamp !== null && identity === rootOfStamp(stamp) && place === key ? stamp : null;
     };
     let seen: string | null = last;
     const native = options.agyOpensCheckedHome !== false;
@@ -426,10 +432,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       }
       // What the copy holds, who it is recorded as, and the stamp the advice relies on are taken from one stable look:
       // stamped before and after them, and a copy that changed between is not counted as Packdeck's.
+      // Nothing is read from a copy whose first closing look already refuses it.
       const first = closing();
-      const left = holding(copy, slug);
-      const now = antigravityCopy(copy);
-      const second = closing();
+      const left = first === null ? [] : holding(copy, slug);
+      const now = first === null ? null : antigravityCopy(copy);
+      const second = first === null ? null : closing();
       if (first === null || first !== second) {
         notices.push(`Antigravity's copy at ${copy} changed or could not be listed whole while it was checked after its install, so Packdeck does not count it as its own; it may still run hooks or tool servers`);
         continue;
@@ -681,6 +688,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   if (!dry) {
     routed();
     removeTree(staging, true);
+    routed();
     fs.mkdirSync(path.join(staging, "skills"), { recursive: true });
   }
   const notices: string[] = [];
@@ -697,8 +705,11 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         return;
       }
       const target = path.join(staging, ...relative.split("/"));
+      routed();
       fs.mkdirSync(path.dirname(target), { recursive: true });
+      routed();
       fs.writeFileSync(target, bytes, { mode });
+      routed();
       fs.chmodSync(target, mode);
     };
     const taken = { command: new Map<string, string>(), agent: new Map<string, string>(), commandSkill: new Map<string, string>(), server: new Map<string, string>() };
@@ -827,7 +838,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       if (text) kept?.set(`skills/${folder}/SKILL.md`, text);
       for (const file of listSkillFiles(skill.directory)) {
         const target = path.join(staging, "skills", folder, file);
+        routed();
         fs.mkdirSync(path.dirname(target), { recursive: true });
+        routed();
         if (file === "SKILL.md" && text) fs.writeFileSync(target, text);
         else {
           if (kept) kept.set(`skills/${folder}/${file.split(path.sep).join("/")}`, copyDigest(path.join(skill.directory, file), target, captured));
@@ -911,8 +924,18 @@ class RouteChanged extends PackdeckError {
 // With route given, a plugin whose route is not plain is skipped and its name put in skipped; the others are still written.
 export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string) => boolean; skipped: string[] }): string[] {
   const packs = loadPacks(home);
+  // Under a route, only a path confirmed absent is left out: a dangling link or one that cannot be read is checked, and
+  // skipped by name when it is not plain, never taken for a plugin that was never written.
+  const present = (place: string) => {
+    if (!route) return fs.existsSync(place);
+    try {
+      return fs.lstatSync(place, { throwIfNoEntry: false }) !== undefined;
+    } catch {
+      return true;
+    }
+  };
   return loadProfiles(home)
-    .filter((profile) => fs.existsSync(path.join(home, "generated", "marketplace", "plugins", pluginSlug(profile.name))))
+    .filter((profile) => present(path.join(home, "generated", "marketplace", "plugins", pluginSlug(profile.name))))
     .flatMap((profile) => {
       const slug = pluginSlug(profile.name);
       if (route && !route.allows(slug)) {

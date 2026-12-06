@@ -1070,8 +1070,9 @@ for (const walk of declarationWalks) {
       const limit = Error.stackTraceLimit;
       Error.stackTraceLimit = 40;
       t.after(() => { Error.stackTraceLimit = limit; });
-      const original = fs.statSync;
-      t.mock.method(fs, "statSync", function (this: unknown, target: fs.PathLike, ...rest: unknown[]) {
+      // The first real lookup of a program is the one the platform makes: Windows stats the file, while macOS and Linux
+      // check execute access first and never reach a stat for a program that is not there.
+      const observe = (target: fs.PathLike) => {
         const program = /packdeck-absent-(\d+)/.exec(path.basename(String(target)))?.[1];
         if (program !== undefined && /\bat retainedParts \(/.test(new Error().stack ?? "") && !judged.has(program)) {
           judged.add(program);
@@ -1080,7 +1081,16 @@ for (const walk of declarationWalks) {
             t.mock.method(Date, "now", () => now() + stop.jump);
           }
         }
+      };
+      const original = fs.statSync;
+      t.mock.method(fs, "statSync", function (this: unknown, target: fs.PathLike, ...rest: unknown[]) {
+        if (process.platform === "win32") observe(target);
         return (original as (...args: unknown[]) => unknown).call(this, target, ...rest);
+      });
+      const access = fs.accessSync;
+      t.mock.method(fs, "accessSync", function (this: unknown, target: fs.PathLike, ...rest: unknown[]) {
+        if (process.platform !== "win32") observe(target);
+        return (access as (...args: unknown[]) => unknown).call(this, target, ...rest);
       });
       const outcome = await stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }).then(() => null, (error: Error) => error);
       // The count comes first, so a walk that runs on past its stop fails by how far it ran.
