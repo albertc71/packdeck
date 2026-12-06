@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { configHarnessesForRoot, harnessesForRoot, insideRoot } from "./paths.ts";
+import { skillRootMeta } from "./paths.ts";
 import { loadQuarantine, loadSwitches } from "./store.ts";
 import { assignmentValue, skillsConfigValue } from "./toml-edit.ts";
 import type {
@@ -52,20 +52,21 @@ export function activeLinkTargets(skills: SkillRecord[]): Map<string, string[]> 
 
 export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
   const parents = new Set<string>();
-  for (const parent of skills) {
-    const rel = parent.relativePath ?? path.basename(parent.directory);
-    if (rel === ".") {
-      parents.add(skillKey(parent.packId, rel));
+  const normalized = skills.map((skill) => ({
+    skill,
+    rel: skill.relativePath ?? path.basename(skill.directory),
+    dir: normalizePath(skill.directory),
+  }));
+  for (const parent of normalized) {
+    if (parent.rel === ".") {
+      parents.add(skillKey(parent.skill.packId, parent.rel));
       continue;
     }
-    if (parent.isSymlink) continue;
-    const hasChild = skills.some(
-      (child) =>
-        child !== parent &&
-        normalizePath(child.directory) !== normalizePath(parent.directory) &&
-        insideRoot(child.directory, [parent.directory]),
-    );
-    if (hasChild) parents.add(skillKey(parent.packId, rel));
+    if (parent.skill.isSymlink) continue;
+    const prefix = parent.dir.endsWith(path.sep) ? parent.dir : parent.dir + path.sep;
+    if (normalized.some((child) => child.dir !== parent.dir && child.dir.startsWith(prefix))) {
+      parents.add(skillKey(parent.skill.packId, parent.rel));
+    }
   }
   return parents;
 }
@@ -84,10 +85,10 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
 
   return skills.map((skill) => {
     const rel = skill.relativePath ?? path.basename(skill.directory);
-    const rootId = skill.rootId ?? (skill.packId.startsWith("installed:") ? skill.packId.slice("installed:".length) : "library");
-    const root = rootById.get(rootId);
-    const harnesses = skill.harnesses ?? root?.harnesses ?? harnessesForRoot(rootId);
-    const configHarnesses = root?.configHarnesses ?? configHarnessesForRoot(skill.packId);
+    const meta = skillRootMeta(skill);
+    const root = rootById.get(meta.rootId);
+    const harnesses = root?.harnesses ?? meta.harnesses;
+    const configHarnesses = root?.configHarnesses ?? meta.configHarnesses;
     const folderName = skill.folderName ?? path.basename(skill.directory);
     const key = skillKey(skill.packId, rel);
     const quarantinedEntry = quarantineByKey.get(key);
@@ -116,7 +117,7 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
     return {
       ...skill,
       key,
-      rootId,
+      rootId: meta.rootId,
       relativePath: rel,
       folderName,
       harnesses,
@@ -126,10 +127,6 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
       ...(hasNested ? { hasNested: true } : {}),
     };
   });
-}
-
-export function readHarnessSkillStates(homes: Homes, home: string, skills: SkillRecord[]): Map<string, HarnessSkillState[]> {
-  return new Map(buildInstalledInventory(homes, home, skills).map((item) => [item.key, item.states]));
 }
 
 function evaluateHarnessState(ctx: {
@@ -228,15 +225,6 @@ function evaluateHarnessState(ctx: {
         detail: hasPackdeckSwitch("antigravity") ? "Excluded in Antigravity skills.json" : "Excluded externally in Antigravity skills.json",
         canToggle: true,
         mode: "config",
-      };
-    }
-    const regexMatch = ctx.geminiExcludes.find((pattern) => matchesRegexExcludePattern(pattern, folderName));
-    if (regexMatch) {
-      return {
-        harness,
-        status: "off-external",
-        detail: `Matched by external exclude pattern: ${regexMatch}`,
-        canToggle: false,
       };
     }
     return { harness, status: "on", canToggle: true, mode: "config" };
@@ -343,15 +331,6 @@ function escapeRegex(value: string): string {
 
 export function isExactExcludeMatch(pattern: string, folderName: string): boolean {
   return pattern === folderName || pattern === `^${escapeRegex(folderName)}$`;
-}
-
-function matchesRegexExcludePattern(pattern: string, folderName: string): boolean {
-  if (isExactExcludeMatch(pattern, folderName)) return false;
-  try {
-    return new RegExp(`^(?:${pattern})$`).test(folderName) || new RegExp(pattern).test(folderName);
-  } catch {
-    return false;
-  }
 }
 
 function normalizePath(target: string): string {

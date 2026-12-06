@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { activeLinkTargets, nestedSkillParents, skillKey } from "./harness-state.ts";
-import { insideRoot } from "./paths.ts";
+import { activeLinkTargets } from "./harness-state.ts";
+import { insideRoot, skillRootMeta } from "./paths.ts";
 import { removeTree } from "./remove-tree.ts";
 import { listSkillFiles } from "./skills.ts";
 import { loadQuarantine, PackdeckError, saveQuarantine } from "./store.ts";
@@ -21,7 +21,7 @@ export function quarantineSkill(
   if (rel === ".") {
     throw new PackdeckError(`Cannot quarantine ${skill.name}: SKILL.md is at the root of the skill folder`);
   }
-  const rootId = skill.rootId ?? (skill.packId.startsWith("installed:") ? skill.packId.slice("installed:".length) : "library");
+  const { rootId } = skillRootMeta(skill);
   const manifest = loadQuarantine(home);
   const existing = manifest.find((entry) => entry.packId === skill.packId && entry.relativePath === rel);
   if (existing) return existing;
@@ -36,7 +36,12 @@ export function quarantineSkill(
     if (linkedBy?.length) {
       throw new PackdeckError(`Cannot quarantine ${skill.name} because ${linkedBy[0]} links to it`);
     }
-    if (nestedSkillParents(allSkills).has(skillKey(skill.packId, rel))) {
+    const prefix = norm.endsWith(path.sep) ? norm : norm + path.sep;
+    const hasNested = allSkills.some((other) => {
+      const otherNorm = process.platform === "win32" ? path.resolve(other.directory).toLowerCase() : path.resolve(other.directory);
+      return otherNorm !== norm && otherNorm.startsWith(prefix);
+    });
+    if (hasNested) {
       throw new PackdeckError(`Cannot quarantine ${skill.name} because it contains nested skills`);
     }
   }

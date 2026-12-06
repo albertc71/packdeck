@@ -72,10 +72,10 @@ test("scanner skips .trash/.staging, tags .system and symlinks, prunes empty roo
   assert.equal(ak.name, "ak:advise");
   assert.equal(ak.folderName, "ak-advise");
 
-  // Non-exact regex pattern in skills.json exclude is shown read-only instead of pretending to toggle
+  // Exact folder-name matching only: exclude ["tdd"] does not disable "tdd-helper"
   const tddHelper = inv.find((s) => s.packId === "installed:gemini" && s.relativePath === "tdd-helper")!;
-  assert.equal(tddHelper.states[0].status, "off-external");
-  assert.equal(tddHelper.states[0].canToggle, false);
+  assert.equal(tddHelper.states[0].status, "on");
+  assert.equal(tddHelper.states[0].canToggle, true);
 
   // Empty root pruning
   fs.rmSync(path.join(cursorRoot, "cur-link"), { recursive: true, force: true });
@@ -111,12 +111,21 @@ test("per-harness toggling isolates harnesses, preserves external off on restore
   assert.equal(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides["shared-skill"], "name-only");
   assert.equal(engine.status().switches.length, 0);
 
-  // Re-enable externally disabled skills -> removes them while active, then restore puts all 3 back
+  // Re-enable externally disabled skills -> removes them while active, then disable -> enable stays on (does not revert to external off), and restore puts all 3 back
   engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "ext-off", harness: "claude", enabled: true });
   engine.toggleInstalledSkill({ packId: "installed:gemini", relativePath: "ext-gem", harness: "antigravity", enabled: true });
   engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "ext-codex", harness: "codex", enabled: true });
   assert.equal(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides["ext-off"], undefined);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.gemini, "skills.json"), "utf8")).exclude, []);
+
+  // Second round-trip on externally-off skills (disable -> enable) must stay on!
+  engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "ext-off", harness: "claude", enabled: false });
+  engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "ext-off", harness: "claude", enabled: true });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides["ext-off"], undefined);
+
+  engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "ext-codex", harness: "codex", enabled: false });
+  engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "ext-codex", harness: "codex", enabled: true });
+  assert.doesNotMatch(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /ext-codex/);
 
   engine.restore();
   assert.equal(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides["ext-off"], "off");
@@ -176,6 +185,21 @@ test("quarantine routing restores quarantined shared skills on any harness chip 
   engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "shared-one", harness: "codex", enabled: true });
   assert.equal(fs.existsSync(path.join(agentsRoot, "shared-one")), true);
 
+  // Master switch off -> on on shared ~/.agents/skills restores folder AND clears Codex config switch
+  engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "shared-one", enabled: false });
+  assert.equal(fs.existsSync(path.join(agentsRoot, "shared-one")), false);
+  assert.match(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /enabled = false/);
+  engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "shared-one", enabled: true });
+  assert.equal(fs.existsSync(path.join(agentsRoot, "shared-one")), true);
+  assert.doesNotMatch(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /shared-one/);
+  assert.equal(engine.status().switches.length, 0);
+
+  // No-harness switch on installed:cursor quarantines and restores
+  engine.skillSwitch("cur-one", false, "installed:cursor");
+  assert.equal(fs.existsSync(path.join(cursorRoot, "cur-one")), false);
+  engine.skillSwitch("cur-one", true, "installed:cursor");
+  assert.equal(fs.existsSync(path.join(cursorRoot, "cur-one")), true);
+
   // Bulk toggle atomicity: if settings write fails (beforeWrite throws), quarantine move is rolled back
   const failingEngine = openEngine({
     home: homes.packdeck,
@@ -227,8 +251,21 @@ test("panel requests auto-scan, support custom roots with overlap/quarantine gua
   const requests = createPanelRequests(engine);
   assert.equal(requests["packdeck.snapshot"]().installed.length, 0);
 
-  // Overlapping custom root is refused
+  // Overlapping custom root is refused (including drive root and case-variant on Windows)
   assert.throws(() => requests["packdeck.customRoot.add"]({ path: root }), /overlaps/i);
+  assert.throws(() => requests["packdeck.customRoot.add"]({ path: path.parse(root).root }), /overlaps/i);
+  const claudeRoot = homes.skillRoots.find((r) => r.id === "claude")!.path;
+  fs.mkdirSync(claudeRoot, { recursive: true });
+  assert.throws(() => requests["packdeck.customRoot.add"]({ path: claudeRoot.toUpperCase() }), /overlaps/i);
+
+  // Library pack named "codex" or "pi" is NOT treated as an installed root
+  const libPackDir = path.join(root, "pi");
+  writeSkill(path.join(libPackDir, "skills", "pi-skill"), "pi-skill");
+  engine.add(libPackDir);
+  engine.skillSwitch("pi-skill", false, "pi");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides["pi-skill"], "off");
+  assert.equal(fs.existsSync(path.join(libPackDir, "skills", "pi-skill", "SKILL.md")), true);
+  engine.restore();
 
   requests["packdeck.customRoot.add"]({ path: customDir });
   const snap = requests["packdeck.snapshot"]();
@@ -305,12 +342,20 @@ test("property test: lossless file/link preservation, harness isolation/restore,
           engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "s1", harness: "claude", enabled });
           const gem = JSON.parse(fs.readFileSync(path.join(homes.gemini, "skills.json"), "utf8")) as { exclude: string[] };
           assert.equal(gem.exclude.includes("s1"), false);
+          const s1State = engine.installed().find((i) => i.key === "installed:claude:s1")!.states[0];
+          assert.equal(s1State.status === "on" || s1State.status === "custom-external", enabled);
         } else if (pick === 1) {
           engine.toggleInstalledSkill({ packId: "installed:gemini", relativePath: "folder-s2", harness: "antigravity", enabled });
+          const s2State = engine.installed().find((i) => i.key === "installed:gemini:folder-s2")!.states[0];
+          assert.equal(s2State.status === "on", enabled);
         } else if (pick === 2) {
           engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "s3", harness: "cursor", enabled });
+          const s3State = engine.installed().find((i) => i.key === "installed:cursor:s3")!.states[0];
+          assert.equal(s3State.status === "on", enabled);
         } else if (pick === 3) {
           engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "shared-s4", harness: "antigravity", enabled });
+          const s4View = engine.installed().find((i) => i.key === "installed:agents:shared-s4")!;
+          assert.equal(s4View.quarantined, !enabled);
         } else {
           // Mutate disk with .trash and check scan convergence
           const trashDir = path.join(claudeRoot, ".trash", `t-${step}`);
