@@ -140,7 +140,10 @@ export function reachedThroughLink(target: string, within: string): boolean {
 
 // The lstat of target's own leaf, taken by the same walk that finds no link on the way to it and in it: null when the
 // route holds a link or could not be checked. What is returned is the very observation that accepted the route.
-export function routeLeaf(target: string, within: string): fs.BigIntStats | null {
+// watch, when given, is shown each folder or file the walk looks at, as it saw it.
+export type RouteWatch = (place: string, stat: fs.BigIntStats | null) => void;
+
+export function routeLeaf(target: string, within: string, watch?: RouteWatch): fs.BigIntStats | null {
   const base = path.resolve(within);
   const full = path.resolve(target);
   // path.relative folds case on Windows even in a folder that tells case apart, and keeps it on a macOS volume
@@ -158,6 +161,7 @@ export function routeLeaf(target: string, within: string): fs.BigIntStats | null
     current = step ? path.join(current, step) : current;
     try {
       leaf = fs.lstatSync(current, { bigint: true });
+      watch?.(current, leaf);
       if (leaf.isSymbolicLink()) return null;
     } catch {
       return null;
@@ -170,16 +174,18 @@ export function routeLeaf(target: string, within: string): fs.BigIntStats | null
 // way that is there is reached from within without a link, or, when within is missing too, is a plain folder above it.
 // A link or any other error on the way leaves it unknown, since what is missing at the end of a link says nothing about
 // the place target names. lstat only, as above.
-export function missingPlainly(target: string, within: string): boolean {
+// watch is shown each place found missing on the way up (stat null) and each step of the walk to the nearest one there.
+export function missingPlainly(target: string, within: string, watch?: RouteWatch): boolean {
   const base = path.resolve(within);
   const full = path.resolve(target);
   if (full !== base && !full.startsWith(base.endsWith(path.sep) ? base : base + path.sep)) return false;
   for (let current = full; ; current = path.dirname(current)) {
     try {
       fs.lstatSync(current);
-      return current !== full && !reachedThroughLink(current, base);
+      return current !== full && routeLeaf(current, base, watch) !== null;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      watch?.(current, null);
     }
     if (current === base) break;
   }

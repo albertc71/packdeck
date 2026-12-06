@@ -4,7 +4,7 @@ import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
+import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf, type RouteWatch, skillLinkName } from "./paths.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
@@ -255,26 +255,20 @@ export function restore(home: string, options: ApplyOptions): string[] {
   const cleaned: string[] = [];
   try {
     // Nothing is written through a link or a home that moved: the generated plugins would be changed where they are not.
-    const plainPlace = (place: string) => missingPlainly(place, homePlace) || !reachedThroughLink(place, homePlace);
     const plugins = path.join(homePlace, "generated", "marketplace", "plugins");
     // Each plugin and staging folder the writer makes or replaces, checked where the writer uses it.
     // null when the route is plain; otherwise the cause restore names: a moved home, or a link or an unreadable route.
-    // seen receives the staging folder as the walk that accepted its route observed it, or absent when it is plainly missing.
+    // seen receives the staging folder each time a walk that accepted a route passed it: its own walk and that of a
+    // place inside it, found there or found missing.
     const allows = (slug: string, place?: string, seen?: StagingSeen): RouteCause | null => {
       const now = resolvedPlace(home);
       if (now === null) return "unchecked";
       if (now !== homePlace) return "moved";
       const stage = `${path.join(plugins, slug)}.next`;
-      const plain = (target: string) => {
-        if (target !== stage || seen === undefined) return plainPlace(target);
-        if (missingPlainly(target, homePlace)) {
-          seen.staging = "absent";
-          return true;
-        }
-        const leaf = routeLeaf(target, homePlace);
-        if (leaf !== null) seen.staging = leaf;
-        return leaf !== null;
-      };
+      const watch: RouteWatch | undefined = seen && ((where, stat) => {
+        if (where === stage) seen.looks.push(stat ?? "absent");
+      });
+      const plain = (target: string) => missingPlainly(target, homePlace, watch) || routeLeaf(target, homePlace, watch) !== null;
       return [path.join(plugins, slug), stage, ...(place === undefined ? [] : [place])].every(plain) ? null : "link";
     };
     const absent = (slug: string) => resolvedPlace(home) === homePlace && missingPlainly(path.join(plugins, slug), homePlace);
@@ -776,13 +770,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   // Set once this call's own mkdir of the staging folder succeeded, whether or not its identity could then be taken.
   let created = false;
   // The staging folder as seen by the very route look that was accepted, so no separate lookup can see another folder.
-  const look = (place?: string): StagingSeen["staging"] => {
-    const seen: StagingSeen = {};
+  const look = (place?: string): StagingSeen["looks"] => {
+    const seen: StagingSeen = { looks: [] };
     const cause = route!(place, seen);
     if (cause !== null) throw new RouteChanged(name, cause);
-    return seen.staging;
+    return seen.looks;
   };
-  const stateOf = (seen: StagingSeen["staging"]): "same" | "replaced" | "gone" => seen === "absent" ? "gone" : folderIdentity(seen) === made ? "same" : "replaced";
+  const stateOf = (looks: StagingSeen["looks"]): "same" | "replaced" | "gone" => {
+    const now = stagingOf(looks);
+    return now === "absent" || looks.includes("absent") ? "gone" : now === made ? "same" : "replaced";
+  };
   const routed = (place?: string) => {
     if (!route) return;
     const seen = look(place);
@@ -795,9 +792,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   // between them finds it empty, as a folder just made is. A failed look inside it is classified by the second route look:
   // gone, or not confirmed; either refuses this profile alone and leaves the folder as it is.
   const confirmStaging = (): string => {
-    const first = look(staging);
+    const first = stagingOf(look(staging));
     if (first === "absent") throw new RouteChanged(name, "gone");
-    const identity = folderIdentity(first);
+    const identity = first;
     if (identity === null) throw new RouteChanged(name, "unconfirmed");
     let empty = false;
     try {
@@ -810,9 +807,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     } catch {
       empty = false;
     }
-    const second = look(staging);
+    const second = stagingOf(look(staging));
     if (second === "absent") throw new RouteChanged(name, "gone");
-    if (!empty || folderIdentity(second) !== identity) throw new RouteChanged(name, "unconfirmed");
+    if (!empty || second !== identity) throw new RouteChanged(name, "unconfirmed");
     return identity;
   };
   // What the writer wrote under a route, to check the staged tree against before it is published.
@@ -1077,7 +1074,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     let now: RouteCause | null;
     try {
       if (!dry) {
-        const seen: StagingSeen = {};
+        const seen: StagingSeen = { looks: [] };
         if (!route) removeTree(staging, true);
         else if ((now = route(undefined, seen)) !== null) {
           // The same fact as the refusal, so it is said once; a different cause is a separate outcome and is named.
@@ -1085,11 +1082,11 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         } else if (made === null) {
           // A folder this write made but could not confirm stays, and is said; one under the name it did not make is someone
           // else's and stays; none there is only said.
-          if (seen.staging === "absent") cleanup = created ? "its staging folder was made but is no longer there" : "its staging folder was not made";
+          if (stagingOf(seen.looks) === "absent") cleanup = created ? "its staging folder was made but is no longer there" : "its staging folder was not made";
           else if (created) cleanup = "its staging folder was made but could not be confirmed as the one made, so it was left as it is";
           else if (!(error instanceof RouteChanged && error.cause === "occupied")) cleanup = "its staging folder was left as it is, since it was not confirmed to be the one this write made";
         } else {
-          const state = stateOf(seen.staging);
+          const state = stateOf(seen.looks);
           if (state === "same") removeTree(staging, true);
           else if (!(error instanceof RouteChanged && error.cause === state)) cleanup = state === "replaced" ? "its staging folder was left as it is, since it was replaced" : "its staging folder was already gone";
         }
@@ -1107,11 +1104,15 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   return notices;
 }
 
-// The staging folder as a route look saw it: its leaf from the walk that accepted the route, or absent when plainly missing.
-type StagingSeen = { staging?: fs.BigIntStats | "absent" };
+// The staging folder as each walk of one accepted route check saw it, or absent where a walk found it missing.
+type StagingSeen = { looks: (fs.BigIntStats | "absent")[] };
 
-function folderIdentity(seen: StagingSeen["staging"]): string | null {
-  return seen !== undefined && seen !== "absent" && seen.isDirectory() && seen.ino !== 0n ? `${seen.dev}:${seen.ino}` : null;
+// What one route check saw at the staging name: absent when every walk found it missing, the identity when every walk saw
+// the same usable folder, and null otherwise, so a walk that saw another folder is never outweighed by one that did not.
+function stagingOf(looks: StagingSeen["looks"]): "absent" | string | null {
+  if (looks.length > 0 && looks.every((one) => one === "absent")) return "absent";
+  const identities = looks.map((one) => (one !== "absent" && one.isDirectory() && one.ino !== 0n ? `${one.dev}:${one.ino}` : null));
+  return identities.length > 0 && identities.every((one) => one !== null && one === identities[0]) ? identities[0] : null;
 }
 
 // A generated plugin whose way from Packdeck's home turned out to be a link, or whose home moved, while it was being written.
