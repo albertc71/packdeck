@@ -11,7 +11,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
-import { copyDigest } from "../src/apply.ts";
+import { copyDigest, writeProfilePlugins } from "../src/apply.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes, missingPlainly } from "../src/paths.ts";
 import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
@@ -4053,36 +4053,153 @@ test("restore still cleans the generated plugins of other profiles when one prof
   assert.ok(lines.some((line) => line.includes("pd-play") && line.includes("did not rewrite them")) && !lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite")), lines.join(String.fromCharCode(10)));
 });
 
-// The rule for every write under a plugin's staging folder, stated apart from the code that keeps it: each change made
-// there follows a look at the route of that folder made after the change before it, and a plugin whose route is no
-// longer plain gets no more changes. A trace is the changes and looks, in order, each naming its place.
-// A look that found a link refuses; only a look that found a plain folder lets a change follow.
-type RouteEvent = { op: "look" | "change"; place: string; plain?: boolean };
-function everyChangeIsLookedAt(trace: RouteEvent[], staging: string): boolean {
-  // A change is allowed by a plain look at the very place it changes, taken since the previous change; a look at the staging
-  // root says nothing about a nested target.
-  const accepted = new Set<string>();
+// The rule for every effect on a plugin's folders, stated apart from the code that keeps it: each read, change, cleanup
+// or publication under the plugin folder or its staging folder follows an accepted route check of that very place, made
+// after the effect before it, and a refused check lets nothing follow until another check is accepted. A trace is the
+// route checks and effects, in order, each naming its places.
+type RouteEvent = { op: "look"; places: string[]; plain: boolean } | { op: "read" | "change" | "cleanup" | "publish"; places: string[] };
+function everyEffectIsLookedAt(trace: RouteEvent[], within: string[]): boolean {
+  const inside = (place: string) => within.some((root) => place === root || place.startsWith(root + path.sep));
+  let accepted = new Set<string>();
   for (const event of trace) {
     if (event.op === "look") {
-      if (event.plain === false) accepted.delete(event.place);
-      else accepted.add(event.place);
-    } else if (event.place === staging || event.place.startsWith(staging + path.sep)) {
-      if (!accepted.has(event.place)) return false;
-      accepted.clear();
+      accepted = event.plain ? new Set([...accepted, ...event.places]) : new Set();
+      continue;
     }
+    const guarded = event.places.filter(inside);
+    if (guarded.length === 0) continue;
+    if (!guarded.every((place) => accepted.has(place))) return false;
+    accepted = new Set();
   }
   return true;
 }
 
-test("the staging order rule accepts a looked-at write order and rejects an unchecked one", () => {
-  const staging = path.join("plugins", "pd-work.next");
+test("the route order rule accepts a checked order and rejects an unchecked one", () => {
+  const plugin = path.join("plugins", "pd-work");
+  const staging = `${plugin}.next`;
+  const within = [plugin, staging];
   const file = path.join(staging, "skills", "a.md");
-  const plain = (place: string): RouteEvent => ({ op: "look", place, plain: true });
-  const change = (place: string): RouteEvent => ({ op: "change", place });
-  assert.equal(everyChangeIsLookedAt([plain(file), change(file), plain(file), change(file)], staging), true);
-  assert.equal(everyChangeIsLookedAt([plain(file), change(file), change(file)], staging), false, "a second change needs its own look");
-  assert.equal(everyChangeIsLookedAt([{ op: "look", place: file, plain: false }, change(file)], staging), false, "a look that found a link is a refusal");
-  assert.equal(everyChangeIsLookedAt([plain(staging), change(file)], staging), false, "a look at the staging root does not cover a nested target");
+  const look = (...places: string[]): RouteEvent => ({ op: "look", places, plain: true });
+  const refused = (...places: string[]): RouteEvent => ({ op: "look", places, plain: false });
+  const effect = (op: "read" | "change" | "cleanup" | "publish", ...places: string[]): RouteEvent => ({ op, places });
+  assert.equal(everyEffectIsLookedAt([look(file), effect("read", file), look(file), effect("change", file)], within), true);
+  assert.equal(everyEffectIsLookedAt([look(file), effect("change", file), effect("read", file)], within), false, "a second effect needs its own check");
+  assert.equal(everyEffectIsLookedAt([refused(file), effect("change", file)], within), false, "a refused check lets nothing follow");
+  assert.equal(everyEffectIsLookedAt([look(staging), effect("read", file)], within), false, "a check of the staging root does not cover a nested place");
+  assert.equal(everyEffectIsLookedAt([look(plugin, staging), refused(plugin, staging), effect("publish", staging, plugin)], within), false, "a refusal withdraws an earlier acceptance");
+  assert.equal(everyEffectIsLookedAt([refused(plugin, staging), look(plugin, staging), effect("cleanup", staging)], within), true, "a later accepted check lets cleanup follow");
+  assert.equal(everyEffectIsLookedAt([look(staging), effect("publish", staging, plugin)], within), false, "publication needs both folders checked");
+});
+
+// Source: review of restore's route order. The writer restore uses is replayed against the route decisions it is given,
+// refusing each of its checks in turn: the healthy run publishes, every effect in every run follows an accepted check, and
+// a refused check stops the read, change, cleanup or publication that followed it in the healthy run.
+test("restore's writer reads, cleans and publishes only after an accepted route check, and each refusal stops the next effect", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
+  const plugin = path.join(plugins, "pd-work");
+  const staging = `${plugin}.next`;
+  const within = [plugin, staging];
+  const inside = (place: string) => within.some((root) => place === root || place.startsWith(root + path.sep));
+  const snapshot = path.join(path.dirname(homes.packdeck), "plugin-before");
+  fs.cpSync(plugin, snapshot, { recursive: true });
+  assert.ok(fs.existsSync(path.join(snapshot, "codex-mcp.json")), "the plugin starts with its tool server written");
+  let trace: RouteEvent[] | null = null;
+  // Only the writer's own call is an effect: Node's writeFileSync and readFileSync open the file through fs.openSync too.
+  let depth = 0;
+  const recorded = <T>(op: "read" | "change" | "cleanup" | "publish", files: unknown[], call: () => T): T => {
+    if (trace && depth === 0) {
+      const places = files.filter((file) => typeof file === "string" || file instanceof URL).map((file) => path.resolve(String(file)));
+      if (places.some(inside)) trace.push({ op, places });
+    }
+    depth += 1;
+    try {
+      return call();
+    } finally {
+      depth -= 1;
+    }
+  };
+  const kinds: Record<string, "read" | "change" | "cleanup"> = { readFileSync: "read", opendirSync: "read", readdirSync: "read", mkdirSync: "change", writeFileSync: "change", copyFileSync: "change", chmodSync: "change", rmSync: "cleanup", rmdirSync: "cleanup", unlinkSync: "cleanup" };
+  for (const [name, op] of Object.entries(kinds)) {
+    const original = (fs as unknown as Record<string, (...args: unknown[]) => unknown>)[name];
+    t.mock.method(fs, name as "readFileSync", (...args: unknown[]) => recorded(op, [name === "copyFileSync" ? args[1] : args[0]], () => original(...args)));
+  }
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => recorded("publish", [from, to], () => rename(from, to)));
+  const open = fs.openSync;
+  t.mock.method(fs, "openSync", (file: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
+    const writes = typeof flags === "number" ? (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT)) !== 0 : flags !== undefined && flags !== "r";
+    return recorded(writes ? "change" : "read", [file], () => (open as (...args: unknown[]) => number)(file, flags, ...rest));
+  });
+  const lstat = fs.lstatSync;
+  // refused(index) says whether the index-th route check of the run is refused.
+  // Each run starts from the plugin as it was, with no staging folder left by the run before.
+  let touched = false;
+  const runWith = (refused: (index: number) => boolean) => {
+    fs.rmSync(staging, { recursive: true, force: true });
+    if (touched) {
+      fs.rmSync(plugin, { recursive: true, force: true });
+      fs.cpSync(snapshot, plugin, { recursive: true });
+    }
+    const events: RouteEvent[] = [];
+    const skipped: string[] = [];
+    let checks = 0;
+    // A stand-in for restore's route check that answers as told and, like it, reports the staging folder as it saw it.
+    const allows = (slug: string, place?: string, seen?: { looks: (fs.BigIntStats | "absent")[] }) => {
+      const stage = `${path.join(plugins, slug)}.next`;
+      if (seen) {
+        try {
+          seen.looks.push(lstat(stage, { bigint: true }));
+        } catch {
+          seen.looks.push("absent");
+        }
+      }
+      checks += 1;
+      const plain = !refused(checks);
+      events.push({ op: "look", places: [path.join(plugins, slug), stage, ...(place === undefined ? [] : [path.resolve(place)])], plain });
+      return plain ? null : "link";
+    };
+    trace = events;
+    try {
+      writeProfilePlugins(homes.packdeck, [], new Map(), new Map(), { allows, absent: () => false, skipped } as Parameters<typeof writeProfilePlugins>[4]);
+    } finally {
+      trace = null;
+    }
+    touched = events.some((event) => event.op !== "look" && event.op !== "read" && event.places.some((place) => place === plugin || place.startsWith(plugin + path.sep)));
+    return { events, skipped, checks };
+  };
+  const healthy = runWith(() => false);
+  assert.equal(everyEffectIsLookedAt(healthy.events, within), true, JSON.stringify(healthy.events));
+  assert.deepEqual(healthy.skipped, []);
+  assert.ok(healthy.events.some((event) => event.op === "publish"), "the healthy run published the plugin");
+  assert.equal(fs.existsSync(path.join(plugin, "codex-mcp.json")), false, "the healthy run took the tool server out");
+  // For each check of the healthy run, the effect it let through next; refusing it must stop that effect.
+  const next: Array<RouteEvent["op"] | undefined> = [];
+  healthy.events.forEach((event, at) => {
+    if (event.op === "look") next.push(healthy.events.slice(at + 1).find((later) => later.op !== "look")?.op);
+  });
+  assert.equal(next.length, healthy.checks);
+  assert.deepEqual([...new Set(next.filter((op) => op !== undefined))].sort(), ["change", "cleanup", "publish", "read"], "checks come before each kind of effect");
+  // A refusal of the check before the first effect of each kind that lasts for the rest of the run, as a link that stays.
+  const lasting = new Set(["change", "read", "cleanup", "publish"].map((op) => next.indexOf(op as RouteEvent["op"]) + 1));
+  let cleaned = 0;
+  for (let index = 1; index <= healthy.checks; index += 1) {
+    for (const lasts of lasting.has(index) ? [false, true] : [false]) {
+      const run = runWith((at) => (lasts ? at >= index : at === index));
+      const where = `check ${index}${lasts ? " and after" : " alone"}, before ${next[index - 1]}: ${JSON.stringify(run.events)}`;
+      const refusal = run.events.findIndex((event) => event.op === "look" && !event.plain);
+      assert.ok(refusal >= 0, where);
+      assert.equal(everyEffectIsLookedAt(run.events, within), true, where);
+      assert.ok(!run.events.some((event) => event.op === "publish"), where);
+      assert.ok(run.skipped.some((line) => line.startsWith("pd-work")), where);
+      if (!touched) assert.ok(fs.existsSync(path.join(plugin, "codex-mcp.json")), `the plugin agents load is as it was; ${where}`);
+      if (run.events.slice(refusal).some((event) => event.op === "cleanup" && event.places.includes(staging))) cleaned += 1;
+      if (lasts) assert.ok(!run.events.slice(refusal).some((event) => event.op !== "look"), `nothing follows a lasting refusal; ${where}`);
+    }
+  }
+  assert.ok(cleaned > 0, "a refusal followed by an accepted check cleaned the staging folder");
 });
 
 // A link that appears at the staging folder after the first file is written takes the rest of the writes: none of them
@@ -4095,15 +4212,9 @@ test("restore writes nothing through a staging folder that becomes a link while 
   const staging = path.join(plugins, "pd-work.next");
   const behind = path.join(path.dirname(homes.packdeck), "behind-staging");
   fs.mkdirSync(behind, { recursive: true });
-  const trace: RouteEvent[] = [];
-  const lstat = fs.lstatSync;
-  const record = (op: RouteEvent["op"], place: fs.PathLike) => {
-    if (String(place) === staging || String(place).startsWith(staging + path.sep)) trace.push({ op, place: String(place) });
-  };
   let swapped = false;
   const chmod = fs.chmodSync;
   t.mock.method(fs, "chmodSync", (file: fs.PathLike, ...rest: unknown[]) => {
-    record("change", file);
     const answer = (chmod as (...args: unknown[]) => unknown)(file, ...rest);
     if (!swapped) {
       swapped = true;
@@ -4112,35 +4223,10 @@ test("restore writes nothing through a staging folder that becomes a link while 
     }
     return answer;
   });
-  for (const name of ["mkdirSync", "writeFileSync", "copyFileSync"] as const) {
-    const original = fs[name] as (...args: unknown[]) => unknown;
-    t.mock.method(fs, name, (file: fs.PathLike, ...rest: unknown[]) => {
-      record("change", file);
-      return original(file, ...rest);
-    });
-  }
-  t.mock.method(fs, "lstatSync", (file: fs.PathLike, ...rest: []) => {
-    const inside = String(file) === staging || String(file).startsWith(staging + path.sep);
-    try {
-      const answer = (lstat as (...args: unknown[]) => fs.Stats | undefined)(file, ...rest);
-      if (inside) trace.push({ op: "look", place: String(file), plain: answer === undefined || !answer.isSymbolicLink() });
-      return answer;
-    } catch (error) {
-      if (inside) trace.push({ op: "look", place: String(file), plain: (error as NodeJS.ErrnoException).code === "ENOENT" });
-      throw error;
-    }
-  });
-  const open = fs.openSync;
-  t.mock.method(fs, "openSync", (file: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
-    if (typeof flags === "number" && (flags & fs.constants.O_WRONLY) !== 0) record("change", file);
-    return (open as (...args: unknown[]) => number)(file, flags, ...rest);
-  });
   const lines = engine.restore();
   assert.ok(swapped);
   assert.deepEqual(fs.readdirSync(behind), [], "nothing was written behind the link");
   assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
-  assert.ok(trace.some((event) => event.op === "change"), "the trace saw the writer's changes");
-  assert.equal(everyChangeIsLookedAt(trace, staging), true, JSON.stringify(trace));
 });
 
 // A folder inside staging that becomes a link takes the writes into it: none follows it, what is behind it stays, and the
@@ -4950,6 +5036,53 @@ test("restore names a staging folder that disappeared as gone, not replaced", (t
   assert.ok(removed);
   assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging folder disappeared while it was written")), lines.join(String.fromCharCode(10)));
   assert.ok(!lines.some((line) => line.includes("pd-work") && line.includes("was replaced")), lines.join(String.fromCharCode(10)));
+});
+
+// Source: review of restore's staging reports. When one walk of a route check finds the staging name missing while
+// another walk of the same check sees a folder there, the folder was observed: it is reported as seen and missing, not
+// as gone, and is left as it is.
+test("restore reports a staging folder seen by one walk and missing to another as left, not gone", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
+  const plugin = path.join(plugins, "pd-work");
+  const staging = `${plugin}.next`;
+  const before = fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8");
+  const write = fs.writeFileSync;
+  let armed = false;
+  t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    const result = (write as (...args: unknown[]) => unknown)(file, ...rest);
+    if (String(file).endsWith(path.join("pd-work.next", "plugin.json"))) armed = true;
+    return result;
+  });
+  const lstat = fs.lstatSync;
+  let missed = 0;
+  let upWalk = false;
+  t.mock.method(fs, "lstatSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    const where = path.resolve(String(file));
+    const bigint = (rest[0] as { bigint?: boolean } | undefined)?.bigint === true;
+    // The absence check's plain lstat of the staging folder finds nothing, and the walk it then makes to the plugins
+    // folder cannot read it, so the check falls back to the route walk, which sees the folder still there.
+    if (armed && !bigint && where === staging) {
+      missed += 1;
+      upWalk = true;
+      throw Object.assign(new Error("no such file or directory"), { code: "ENOENT" });
+    }
+    if (upWalk && bigint && where === plugins) {
+      upWalk = false;
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    }
+    return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+  });
+  const lines = engine.restore();
+  const text = lines.join(String.fromCharCode(10));
+  assert.ok(missed >= 1);
+  assert.ok(fs.existsSync(staging), "the staging folder was left as it is");
+  assert.equal(fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"), before, "the plugin was not republished");
+  assert.ok(fs.existsSync(path.join(plugin, "codex-mcp.json")), "the published server inventory is still there");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging folder was seen at one look and found missing at another")), text);
+  assert.ok(!lines.some((line) => line.includes("pd-work") && line.includes("disappeared")), text);
 });
 
 // A plain folder put in the staging folder's place after it was made is neither written into nor removed.
