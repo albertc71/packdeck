@@ -427,6 +427,24 @@ test("hooks and tool servers declared in front matter each wait for their own ye
   assert.equal(read("commands/deploy.md"), deployBare);
 });
 
+// Each part has its own yes. An agent knows a tool server by its name and runs only one of a name, so two that share a
+// name in one front matter list each keep an id of their own and are refused rather than one standing in for the other.
+test("tool servers sharing a name in one front matter list each have their own id and are refused", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "embedded");
+  fs.cpSync(embedded, source, { recursive: true });
+  const agent = path.join(source, "agents", "release-manager.md");
+  fs.writeFileSync(agent, fs.readFileSync(agent, "utf8").replace(/( {2}- tracker:\r?\n(?: {6}.*\r?\n)+)/, "$1$1"));
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  engine.add(source);
+  const trackers = (engine.parts() as Part[]).filter((part) => part.label === "tool server tracker in agents/release-manager.md") as (Part & { id: string })[];
+  assert.equal(trackers.length, 2);
+  assert.equal(new Set(trackers.map((part) => part.id)).size, 2);
+  for (const part of trackers) assert.equal(part.refused, "another tool server in agents/release-manager.md is also named tracker, and an agent runs only one tool server of a name");
+});
+
 // Fail closed: a front matter block Packdeck's reader cannot read as YAML reads it gives no file at all, and a value it
 // cannot read is still taken out of the file, so an agent never runs a declaration Packdeck could not show.
 test("front matter Packdeck cannot read is left out rather than written in part", () => {
