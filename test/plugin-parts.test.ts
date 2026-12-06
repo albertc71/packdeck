@@ -2925,6 +2925,7 @@ test("restore sends Antigravity no install when either side changes at any look 
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
   fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
+  fs.writeFileSync(path.join(kit, "skills", "review-pr", "checklist.md"), "- tests pass\n");
   const homes = defaultHomes(root);
   const installs: string[] = [];
   let tamper = false;
@@ -2983,8 +2984,11 @@ test("restore sends Antigravity no install when either side changes at any look 
     else runs.push({ side, first: index, last: index });
   });
   assert.deepEqual(runs.map((run) => run.side), ["copy", "source", "copy", "source", "copy"]);
-  const lastCopy = runs[4].last;
-  const lastSource = runs[3].last;
+  // The order spec this replays, as a model: a change must send no install while it falls before the observation that
+  // follows it. The plugin is walked once in a pass, so a change to a file the pass has already read is part of the one
+  // snapshot it takes, and the pass that counts is the second, which begins after the ownership check; the copy is last
+  // seen by the final stamp, whose first look ends what can be seen. After that the handoff cannot be observed.
+  const caughtThrough = { source: runs[3].first, copy: runs[4].first };
   // The first, a middle and the last look of every run after the first.
   const points = [...new Set(runs.slice(1).flatMap((run) => [run.first, Math.floor((run.first + run.last) / 2), run.last]))];
 
@@ -2995,7 +2999,14 @@ test("restore sends Antigravity no install when either side changes at any look 
       fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/mcpServers: .*\n/, ""));
     },
     "a command is gone": (target) => fs.rmSync(path.join(target, "commands"), { recursive: true, force: true }),
+    "a skill's own file is changed": (target) => fs.writeFileSync(path.join(target, "skills", "review-pr", "checklist.md"), "- nothing\n"),
+    "a file Packdeck did not write appears": (target) => fs.writeFileSync(path.join(target, "extra.txt"), "x\n"),
     "the copy is gone": () => fs.rmSync(copy, { recursive: true, force: true }),
+    "the copy is edited in place": () => fs.writeFileSync(path.join(copy, "note.txt"), "mine\n"),
+    "the home leads elsewhere": () => {
+      fs.renameSync(homes.gemini, `${homes.gemini}-moved`);
+      fs.symlinkSync(`${homes.gemini}-moved`, homes.gemini, "junction");
+    },
     "the copy is replaced": () => {
       fs.rmSync(copy, { recursive: true, force: true });
       fs.mkdirSync(path.join(copy, "agents"), { recursive: true });
@@ -3005,10 +3016,8 @@ test("restore sends Antigravity no install when either side changes at any look 
   const failures: string[] = [];
   for (const [name, change] of Object.entries(changes)) {
     for (const point of points) {
-      // A change after the last look at a side, which comes just before the file it changes is read or the install is sent,
-      // falls past what the order observes.
-      const side = name.startsWith("the copy") ? "copy" : "source";
-      if (point > (side === "copy" ? lastCopy : lastSource - 1)) continue;
+      const side = name.startsWith("the ") ? "copy" : "source";
+      if (point > caughtThrough[side]) continue;
       prepare();
       let count = -1;
       let fired = false;
@@ -3027,6 +3036,10 @@ test("restore sends Antigravity no install when either side changes at any look 
         engine.restore();
       } finally {
         fs.lstatSync = lstat;
+        if (fs.lstatSync(homes.gemini).isSymbolicLink()) {
+          fs.rmSync(homes.gemini, { recursive: false, force: true });
+          fs.renameSync(`${homes.gemini}-moved`, homes.gemini);
+        }
       }
       if (!fired || installs.length > 0) failures.push(`${name} at look ${point}: ${fired ? "installed anyway" : "never fired"}`);
     }
@@ -3067,53 +3080,68 @@ test("restore advises installing the plugin only while the plugin is still the c
   const published = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   const advised = (lines: string[]) => lines.some((line) => line.includes(`run agy plugin install ${published} to replace it`));
   const inside = (file: string, folder: string) => file === path.resolve(folder) || file.startsWith(path.resolve(folder) + path.sep);
-  const lstat = fs.lstatSync;
-
-  const looks: ("source" | "copy")[] = [];
-  fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
-    const where = path.resolve(String(file));
-    if (inside(where, published)) looks.push("source");
-    else if (inside(where, copy)) looks.push("copy");
-    return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
-  }) as typeof fs.lstatSync;
-  let lines: string[];
-  try {
-    lines = engine.restore();
-  } finally {
-    fs.lstatSync = lstat;
-  }
-  assert.ok(advised(lines), lines.join("\n"));
-
-  // The same restore with the Antigravity home made a link on the first look after the last look at the copy, which is
-  // the audit's: the advice is withdrawn, since the home it was given for is no longer the one checked.
-  tamper = true;
-  installer.on("Work");
-  tamper = false;
-  const runs = looks.reduce<string[]>((all, side) => (all[all.length - 1] === side ? all : [...all, side]), []);
-  const final = looks.length - 1 - [...looks].reverse().findIndex((side) => side === "copy");
-  const audit = looks.findIndex((side, index) => index > final && side === "source");
-  assert.ok(audit > 0, `${runs.join(",")}`);
-  let count = -1;
+  const opendir = fs.opendirSync;
+  // The audit lists the copy last of all, so the last listing of the copy is the one that comes after it.
+  let listings = 0;
+  let swapAt = -1;
   let fired = false;
-  fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
-    const where = path.resolve(String(file));
-    if (inside(where, published) || inside(where, copy)) {
-      count += 1;
-      if (count === audit && !fired) {
+  fs.opendirSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+    if (inside(path.resolve(String(file)), copy)) {
+      if (listings === swapAt && !fired) {
         fired = true;
         fs.renameSync(homes.gemini, `${homes.gemini}-moved`);
         fs.symlinkSync(`${homes.gemini}-moved`, homes.gemini, "junction");
       }
+      listings += 1;
     }
-    return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
-  }) as typeof fs.lstatSync;
+    return (opendir as (...args: unknown[]) => fs.Dir)(file, ...rest);
+  }) as typeof fs.opendirSync;
+  let lines: string[];
   try {
     lines = engine.restore();
   } finally {
-    fs.lstatSync = lstat;
+    fs.opendirSync = opendir;
   }
-  assert.ok(fired);
-  assert.ok(!advised(lines), lines.join("\n"));
+  assert.ok(advised(lines), lines.join("\n"));
+  assert.ok(listings > 2, `${listings}`);
+
+  // The same restore with something changed at that last listing, which follows everything the audit read: with the home
+  // made a link, the advice is withdrawn, since the home is no longer the one checked after the audit.
+  const last = listings - 1;
+  for (const change of [
+    () => {
+      fs.renameSync(homes.gemini, `${homes.gemini}-moved`);
+      fs.symlinkSync(`${homes.gemini}-moved`, homes.gemini, "junction");
+    },
+  ]) {
+    tamper = true;
+    installer.on("Work");
+    tamper = false;
+    listings = 0;
+    fired = false;
+    swapAt = last;
+    fs.opendirSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+      if (inside(path.resolve(String(file)), copy)) {
+        if (listings === swapAt && !fired) {
+          fired = true;
+          change();
+        }
+        listings += 1;
+      }
+      return (opendir as (...args: unknown[]) => fs.Dir)(file, ...rest);
+    }) as typeof fs.opendirSync;
+    try {
+      lines = engine.restore();
+    } finally {
+      fs.opendirSync = opendir;
+      if (fs.lstatSync(homes.gemini).isSymbolicLink()) {
+        fs.rmSync(homes.gemini, { recursive: false, force: true });
+        fs.renameSync(`${homes.gemini}-moved`, homes.gemini);
+      }
+    }
+    assert.ok(fired, "the change came at the audit's last listing");
+    assert.ok(!advised(lines), lines.join("\n"));
+  }
 });
 
 // Restore says only that a location it could not check was not checked, and gives removal advice for a plugin copy only.
