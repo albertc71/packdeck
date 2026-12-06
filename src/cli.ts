@@ -184,10 +184,43 @@ async function main(): Promise<void> {
     printReport(report);
     return;
   }
+  if (command === "installed") {
+    emit(engine.installed({ harness: flag(rest, "--harness"), status: flag(rest, "--status") }));
+    return;
+  }
   if (command === "skill") {
     const which = rest[0];
     if (which !== "on" && which !== "off") throw new PackdeckError("skill needs on or off");
-    const report = engine.skillSwitch(required(rest[1], "skill needs a name"), which === "on", flag(rest, "--pack"));
+    const pack = flag(rest, "--pack");
+    const harness = flag(rest, "--harness") as import("./types.ts").HarnessId | "all" | undefined;
+    const relPath = flag(rest, "--path");
+    const names = positionalArgs(rest.slice(1));
+    const first = required(names[0], "skill needs a name");
+    if (names.length === 1 && harness !== "all") {
+      const report = engine.skillSwitch(first, which === "on", pack, {
+        ...(harness ? { harness } : {}),
+        ...(relPath ? { path: relPath } : {}),
+      });
+      emit(report);
+      printReport(report);
+      return;
+    }
+    const inventory = engine.installed();
+    const matched = inventory.filter(
+      (item) =>
+        names.includes(item.name) &&
+        (!pack || item.packId === pack) &&
+        (!relPath || item.relativePath === relPath),
+    );
+    if (matched.length === 0) throw new PackdeckError(pack ? `no matching skill in ${pack}` : `no matching skill ${names.join(", ")}`);
+    const report = engine.toggleInstalledMany({
+      items: matched.map((item) => ({
+        packId: item.packId,
+        relativePath: item.relativePath,
+        ...(harness ? { harness } : {}),
+      })),
+      enabled: which === "on",
+    });
     emit(report);
     printReport(report);
     return;
@@ -256,6 +289,18 @@ function printReport(report: { effects: string[]; clashes: { name: string; profi
   for (const command of report.commands.filter((item) => item.code !== 0)) {
     console.error(`${command.command} failed: ${command.stderr || command.stdout}`);
   }
+}
+
+function positionalArgs(argv: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i].startsWith("--")) {
+      i += 1;
+      continue;
+    }
+    out.push(argv[i]);
+  }
+  return out;
 }
 
 function flag(argv: string[], name: string): string | undefined {

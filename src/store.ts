@@ -2,12 +2,12 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
-import { libraryRoot, packDir, reachedThroughLink, skillLinkName } from "./paths.ts";
+import { harnessesForRoot, libraryRoot, packDir, reachedThroughLink, skillLinkName } from "./paths.ts";
 import { discoverSkills } from "./skills.ts";
 import { atomicWrite } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 export { removeTree } from "./remove-tree.ts";
-import type { Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import type { Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export class PackdeckError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -81,17 +81,47 @@ export function saveState(home: string, state: StateFile): void {
   atomicWrite(path.join(home, "state.json"), JSON.stringify(state, null, 2) + "\n");
 }
 
+export interface CustomSkillRoot {
+  id: string;
+  path: string;
+}
+
 export interface PackdeckSettings {
   singleSkillSwitch: "off" | "on";
+  customSkillRoots?: CustomSkillRoot[];
 }
 
 export function loadSettings(home: string): PackdeckSettings {
   const saved = readJson<Partial<PackdeckSettings>>(path.join(home, "settings.json"));
-  return { singleSkillSwitch: saved?.singleSkillSwitch === "on" ? "on" : "off" };
+  const customSkillRoots = Array.isArray(saved?.customSkillRoots)
+    ? saved.customSkillRoots.filter((item): item is CustomSkillRoot => Boolean(item && typeof item.id === "string" && typeof item.path === "string"))
+    : undefined;
+  return {
+    singleSkillSwitch: saved?.singleSkillSwitch === "on" ? "on" : "off",
+    ...(customSkillRoots?.length ? { customSkillRoots } : {}),
+  };
 }
 
 export function saveSettings(home: string, settings: PackdeckSettings): void {
-  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(settings, null, 2) + "\n");
+  const next: PackdeckSettings = {
+    singleSkillSwitch: settings.singleSkillSwitch === "on" ? "on" : "off",
+    ...(settings.customSkillRoots?.length ? { customSkillRoots: settings.customSkillRoots } : {}),
+  };
+  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n");
+}
+
+export function loadQuarantine(home: string): QuarantineEntry[] {
+  return readJson<QuarantineEntry[]>(path.join(home, "disabled", "manifest.json")) ?? [];
+}
+
+export function saveQuarantine(home: string, entries: QuarantineEntry[]): void {
+  const dir = path.join(home, "disabled");
+  if (entries.length === 0) {
+    fs.rmSync(path.join(dir, "manifest.json"), { force: true });
+    return;
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  atomicWrite(path.join(dir, "manifest.json"), JSON.stringify(entries, null, 2) + "\n");
 }
 
 export function parseSource(source: string): {
@@ -474,12 +504,48 @@ export const INSTALLED_AUTHOR = "already on this computer";
 
 export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
   ensureHome(home);
+  const profiles = loadProfiles(home);
+  const referenced = new Set(profiles.flatMap((profile) => profile.members.map((member) => member.packId)));
+  const quarantine = loadQuarantine(home);
+  const activeRootIds = new Set(homes.skillRoots.map((root) => `installed:${root.id}`));
+  for (const existing of loadPacks(home)) {
+    if (existing.id.startsWith("installed:") && !activeRootIds.has(existing.id) && !referenced.has(existing.id)) {
+      removeTree(packDir(home, existing.id), true);
+    }
+  }
   const found: SkillRecord[] = [];
   for (const root of homes.skillRoots) {
     const packId = `installed:${root.id}`;
-    const skills = discoverSkills(root.path, packId, INSTALLED_AUTHOR, true);
+    const harnesses = root.harnesses ?? harnessesForRoot(root.id);
+    const onDisk = discoverSkills(root.path, packId, INSTALLED_AUTHOR, true, undefined, {
+      rootId: root.id,
+      systemRoot: root.system,
+      harnesses,
+    });
+    const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
+    const quarantinedForRoot: SkillRecord[] = quarantine
+      .filter((entry) => entry.rootId === root.id && !seenRel.has(entry.relativePath))
+      .map((entry) => ({
+        packId,
+        name: entry.name,
+        author: INSTALLED_AUTHOR,
+        directory: entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : entry.quarantinePath,
+        rootId: entry.rootId,
+        relativePath: entry.relativePath,
+        folderName: path.basename(entry.relativePath),
+        isSymlink: entry.isSymlink,
+        ...(entry.symlinkTarget ? { symlinkTarget: entry.symlinkTarget } : {}),
+        harnesses,
+      }));
+    const skills = [...onDisk, ...quarantinedForRoot].sort(
+      (left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory),
+    );
     found.push(...skills);
-    if (skills.length === 0) continue;
+    if (skills.length === 0 && !referenced.has(packId)) {
+      const dir = packDir(home, packId);
+      if (fs.existsSync(dir)) removeTree(dir, true);
+      continue;
+    }
     const pack: PackRecord = {
       id: packId,
       source: root.path,

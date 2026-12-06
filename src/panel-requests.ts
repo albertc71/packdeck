@@ -2,6 +2,7 @@ import { engineFromEnv } from "./engine.ts";
 import { EFFECTS } from "./apply.ts";
 import { PackdeckError } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
+import type { HarnessId } from "./types.ts";
 
 type Engine = ReturnType<typeof engineFromEnv>;
 
@@ -62,9 +63,18 @@ export function createPanelRequests(engine = engineFromEnv()) {
   const signIns = signInSessions(engine);
   const sends = new Map<AbortController, Promise<unknown>>();
   return {
-    "packdeck.snapshot": () => ({ packs: engine.list().packs, ...engine.status() }),
+    "packdeck.snapshot": () => {
+      const installed = engine.installed();
+      return { packs: engine.list().packs, installed, ...engine.status() };
+    },
     "packdeck.add": ({ source, folders }: { source: string; folders: string[] }) => engine.add(source, folders),
     "packdeck.scan": () => engine.scan(),
+    "packdeck.installed.toggle": ({ pack, path, harness, enabled }: { pack: string; path: string; harness?: HarnessId | "all"; enabled: boolean }) =>
+      engine.toggleInstalledSkill({ packId: pack, relativePath: path, harness, enabled }),
+    "packdeck.installed.toggleMany": ({ items, enabled }: { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean }) =>
+      engine.toggleInstalledMany({ items, enabled }),
+    "packdeck.customRoot.add": ({ path }: { path: string }) => engine.addCustomSkillRoot(path),
+    "packdeck.customRoot.remove": ({ id }: { id: string }) => engine.removeCustomSkillRoot(id),
     "packdeck.profile.create": ({ name }: { name: string }) => engine.createProfile(name),
     "packdeck.profile.add": ({ name, pack, skill }: { name: string; pack: string; skill?: string }) => engine.addToProfile(name, pack, skill),
     "packdeck.profile.remove": ({ name, pack, skill }: { name: string; pack: string; skill?: string }) => engine.removeFromProfile(name, pack, skill),

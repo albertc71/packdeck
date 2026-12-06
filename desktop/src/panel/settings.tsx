@@ -4,6 +4,7 @@ import * as React from "react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { request } from "./model"
@@ -28,6 +29,7 @@ export function Settings() {
   const { state, set, run } = usePanel()
   const busy = state.busy
   const takeover = state.data?.singleSkillSwitch === "on"
+  const customRoots = state.data?.customSkillRoots ?? []
   return (
     <div key="settings" className="settings min-h-0 flex-1 overflow-auto px-[18px] pt-1 pb-5">
       <div className="flex max-w-[720px] flex-col gap-[18px] pt-3.5">
@@ -37,6 +39,48 @@ export function Settings() {
             <Setting title="Single-skill plugin takeover" detail="Switch an installed plugin off when a profile holds one of its skills on its own.">
               <PanelSwitch checked={takeover} label="Single-skill plugin takeover" disabled={busy} onChange={() => void run(() => request("packdeck.setting", { enabled: !takeover }))} />
             </Setting>
+          </Card>
+        </section>
+        <section className="flex flex-col gap-2">
+          <Cap>Custom skill folders</Cap>
+          <Card size="sm" className="gap-0 py-0">
+            <form
+              className="flex flex-wrap items-center gap-2 px-3.5 py-3"
+              onSubmit={(e) => {
+                e.preventDefault()
+                const folder = state.customRootInput.trim()
+                if (!folder) return
+                void run(async () => {
+                  await request("packdeck.customRoot.add", { path: folder })
+                  set({ customRootInput: "" })
+                })
+              }}
+            >
+              <Input
+                id="input-custom-root"
+                className="flex-[1_1_240px]"
+                placeholder="Path to extra skill folder"
+                aria-label="Path to extra skill folder"
+                value={state.customRootInput}
+                onChange={(e) => set({ customRootInput: e.target.value })}
+              />
+              <Button type="submit" variant="outline" size="sm" disabled={busy || !state.customRootInput.trim()}>
+                Add folder
+              </Button>
+            </form>
+            {customRoots.map((root) => (
+              <div key={root.id} className="flex items-center gap-3 border-t px-3.5 py-2.5 text-xs">
+                <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground" title={root.path}>{root.path}</span>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={busy}
+                  onClick={() => void run(() => request("packdeck.customRoot.remove", { id: root.id }))}
+                >
+                  Remove
+                </Button>
+              </div>
+            ))}
           </Card>
         </section>
         <section className="flex flex-col gap-2">

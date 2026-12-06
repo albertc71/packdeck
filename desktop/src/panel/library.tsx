@@ -129,7 +129,7 @@ function PackDetail({ pack: p, skills }: { pack: Pack; skills: Skill[] }) {
                 const inside = inProfile(target, p.id, s.name)
                 const taken = !inside && target && memberSkills(target).some((x) => x.name === s.name)
                 return (
-                  <TableRow key={s.name} className="hover:bg-transparent">
+                  <TableRow key={`${s.packId}:${s.relativePath ?? s.name}`} className="hover:bg-transparent">
                     <TableCell className="px-3 whitespace-normal">
                       <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} disabled={busy} onClick={() => actions.openReader(p.id, s.name)}>{s.name}</Button>
                       {enabled(p.id, s.name) ? null : <Badge variant="secondary" className="ml-1.5">off</Badge>}
