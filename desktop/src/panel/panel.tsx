@@ -40,25 +40,7 @@ function ZoomHud() {
       timer.current = setTimeout(() => setZoom(null), 1500)
     })
   }, [])
-  React.useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.altKey || !(e.ctrlKey || e.metaKey)) return
-      const bridge = window.packdeckZoom
-      if (!bridge) return
-      if (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") {
-        e.preventDefault()
-        void bridge.set("in")
-      } else if (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract") {
-        e.preventDefault()
-        void bridge.set("out")
-      } else if (e.key === "0" || e.code === "Numpad0") {
-        e.preventDefault()
-        void bridge.set("reset")
-      }
-    }
-    window.addEventListener("keydown", onKeyDown)
-    return () => window.removeEventListener("keydown", onKeyDown)
-  }, [])
+  React.useEffect(() => () => { if (timer.current) clearTimeout(timer.current) }, [])
   if (zoom === null) return null
   return (
     <div

@@ -9,26 +9,13 @@ import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
-import { count, installedPackInfo, packTitle, request, type Member, type Pack, type Profile } from "./model"
+import { count, installedPackInfo, packSwitchState, packTitle, request, type Member, type Profile } from "./model"
 import { useKeepShown, usePanel } from "./panel-state"
 import { Cap, EmptyView, IconButton, ListPane, Note, PackBadge, PanelSwitch, Row, Rows } from "./parts"
 
 export function Profiles() {
   const { state, set, run, profiles, installed, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
   const busy = state.busy
-  const packChecked = (pack: Pack | undefined) => {
-    if (!pack || pack.libraryOnly) return { total: 0, checked: false }
-    if (pack.id.startsWith("installed:")) {
-      const items = installed.filter((item) => item.packId === pack.id)
-      if (items.length > 0) {
-        const toggleable = items.filter((item) => !item.system && item.states.some((s) => s.canToggle))
-        const onCount = toggleable.filter((item) => item.states.some((s) => s.status === "on" || s.status === "custom-external")).length
-        return { total: toggleable.length, checked: onCount > 0 }
-      }
-    }
-    const toggleable = pack.skills.filter((s) => !s.system)
-    return { total: toggleable.length, checked: toggleable.some((s) => enabled(pack.id, s.name)) }
-  }
   const summary = (p: Profile) => `${count(memberSkills(p).length, "skill")} · ${count(p.members.filter((m) => !m.skillName).length, "whole pack")}`
   const clashIn = (profile: string, skill: string) => clashes.some((c) => c.name === skill && c.profiles.includes(profile))
   const toggle = (p: Profile) => void run(() => request("packdeck.profile.switch", { name: p.name, enabled: !p.on }))
@@ -95,7 +82,7 @@ export function Profiles() {
               const pack = packFor(m.packId)
               const info = pack ? installedPackInfo(pack) : null
               const title = pack ? packTitle(pack) : m.packId
-              const sw = packChecked(pack)
+              const sw = pack ? packSwitchState(pack, installed, enabled) : { total: 0, checked: false }
               return (
                 <Card key={m.packId} size="sm" className="gap-0 py-0">
                   <div className="flex flex-wrap items-center gap-2 px-3 py-2">
@@ -141,7 +128,7 @@ export function Profiles() {
                       <TableCell className="px-3 whitespace-normal">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`profile-reader:${p.name}:${m.packId}:${m.skillName}`} disabled={busy} onClick={() => actions.openReader(m.packId, m.skillName!)}>{m.skillName}</Button>
-                          <Badge variant="secondary" className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{m.packId}</Badge>
+                          <Badge variant="secondary" className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}</Badge>
                           {clashIn(p.name, m.skillName!) ? <Badge variant="warning">clash</Badge> : null}
                         </div>
                       </TableCell>
