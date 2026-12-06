@@ -30,6 +30,8 @@ export interface ApplyOptions {
   beforeWrite?: (file: string) => void;
   registerWithCli?: boolean;
   runner?: CommandRunner;
+  // False when agy would change an Antigravity home other than the one Packdeck checks; unset means it does not.
+  agyOpensCheckedHome?: boolean;
 }
 
 export function clashes(home: string, profiles = loadProfiles(home)): Clash[] {
@@ -163,12 +165,16 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
     // A copy is told to be reinstalled, by the command or in general, only when its plugin and home still check out and
     // every row the audit found for it was read; for any other the rows are only named.
     const ready = verified.filter((entry) => entry.ok());
-    const whole = ready.filter((entry) => items.filter((item) => inside(item, entry.copy)).every((item) => !item.unverified));
+    const whole = ready.filter((entry) => entry.native).filter((entry) => items.filter((item) => inside(item, entry.copy)).every((item) => !item.unverified));
     const advice = whole.flatMap((entry) => (entry.advice !== undefined && items.some((item) => inside(item, entry.copy)) ? [entry.advice] : []));
+    // A copy with a row that could not be read is not told to be removed on the strength of its readable rows.
+    const groupOf = (where: string) => /^(.*[\\/]plugins[\\/][^\\/]+)/.exec(where)?.[1] ?? where;
+    const unreadable = new Set(items.filter((item) => item.unverified).map((item) => groupOf(item.where)));
     const lines = items.map((item) => {
       if (item.unverified) return `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds`;
       if (whole.some((entry) => inside(item, entry.copy))) return activeLine(item);
-      return verified.some((entry) => inside(item, entry.copy)) ? `${item.id} is still in ${item.where}` : bareLine(item);
+      if (verified.some((entry) => inside(item, entry.copy))) return `${item.id} is still in ${item.where}`;
+      return unreadable.has(groupOf(item.where)) ? `${item.id} is still in ${item.where}` : bareLine(item);
     });
     return [...advice, ...lines];
   } catch (error) {
@@ -181,7 +187,7 @@ const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).di
 // Copies a file in chunks and takes its digest from those bytes as they are written, so nothing is read a second time.
 // What a plugin's copied files add up to is charged to budget, and past the verification limit the file is still copied
 // but is given a digest no real file has, so Restore refuses a plugin it could not verify under its own limit.
-function copyDigest(from: string, to: string, budget: { bytes: number }): string {
+export function copyDigest(from: string, to: string, budget: { bytes: number }): string {
   const hash = createHash("sha256");
   const chunk = Buffer.alloc(1 << 16);
   let over = false;
@@ -189,6 +195,7 @@ function copyDigest(from: string, to: string, budget: { bytes: number }): string
   try {
     const output = fs.openSync(to, "w");
     try {
+      fs.fchmodSync(output, fs.fstatSync(input).mode & 0o7777);
       for (let n = fs.readSync(input, chunk, 0, chunk.length, null); n > 0; n = fs.readSync(input, chunk, 0, chunk.length, null)) {
         for (let done = 0; done < n; ) done += fs.writeSync(output, chunk, done, n - done);
         budget.bytes += n;
@@ -201,12 +208,11 @@ function copyDigest(from: string, to: string, budget: { bytes: number }): string
   } finally {
     fs.closeSync(input);
   }
-  fs.chmodSync(to, fs.statSync(from).mode & 0o7777);
   return over ? "over the verification limit" : hash.digest("hex");
 }
 
 // A copy restore verified a plugin for, and whether that plugin is still the clean one Packdeck wrote.
-type Verified = { copy: string; ok: () => boolean; advice?: string };
+type Verified = { copy: string; ok: () => boolean; native: boolean; advice?: string };
 
 // A copy restore verified no plugin to replace it with is not told to be reinstalled.
 const bareLine = ({ id, where }: { id: string; where: string }) => `${id} is still in ${where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
@@ -217,6 +223,9 @@ export const activeLine = ({ id, where }: { id: string; where: string }) => `${i
 export function restore(home: string, options: ApplyOptions): string[] {
   assertCommandsStopped(home);
   const state = loadState(home);
+  // Packdeck's home as it resolves before the writer publishes anything: the plugin is written, read and handed to agy by
+  // this route, and a home that leads elsewhere by then is no source.
+  const homePlace = placeKey(home);
   // Every yes is withdrawn on record first, so a failure on the way can never bring a part back with a later switch;
   // Claude Code loads Packdeck's plugins where they are, so every hook and tool server leaves them next. Both touch
   // only Packdeck's own home, so they come before the Grok refusals, which stop only the agents' settings and copies.
@@ -232,7 +241,7 @@ export function restore(home: string, options: ApplyOptions): string[] {
     // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind
     // a link that leads nowhere, is named by restore.
     assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
-    return cleanAll(home, options, state, inventory, kept, verified);
+    return cleanAll(home, homePlace, options, state, inventory, kept, verified);
   } catch (error) {
     const left = stillActive(home, options.homes, [], new Map(), undefined, verified);
     if (left.length > 0 && error instanceof Error) error.message += `; ${left.join("; ")}`;
@@ -240,7 +249,7 @@ export function restore(home: string, options: ApplyOptions): string[] {
   }
 }
 
-function cleanAll(home: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, verified: Verified[]): string[] {
+function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, verified: Verified[]): string[] {
   const notices: string[] = [];
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
   // wrote and not from the disk after; a copy holding exactly that is clean, and a copy holding anything else, a
@@ -262,7 +271,6 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
   const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug).expected, true);
   // Each copy is looked at, replaced and recorded under the one place the Antigravity home has as restore starts.
   const gemini = placeKey(options.homes.gemini);
-  const homePlace = placeKey(home);
   for (const profile of loadProfiles(home)) {
     const slug = pluginSlug(profile.name);
     // A copy is read only on a route checked to hold no link; one that cannot be checked is named unread. The guard
@@ -332,20 +340,27 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     // finished cleanup, one changed since it was checked is left as it is, and so is one whose home no longer leads
     // where it was checked. What happens between this look and the native install command cannot be observed from here.
     // The route is checked before the copy is listed, so nothing is listed through a redirected ancestor, and again after.
-    const unchecked = () => plainCopy(options.homes.gemini, gemini, slug) === null;
-    const routed = !unchecked();
-    const last = routed ? copyStamp(copy) : null;
-    const gone = routed && last === null && !fs.existsSync(copy) && missingPlainly(copy, path.join(gemini, "plugins"));
-    // Absence counts as finished cleanup only on a route that is still plain after it was seen.
-    if (!routed || unchecked()) {
+    // A copy that is not there is told apart from one whose route cannot be checked: only the second is left unchecked.
+    const route = (): "plain" | "absent" | "unchecked" => {
+      if (plainCopy(options.homes.gemini, gemini, slug) !== null) return "plain";
+      return resolvedPlace(options.homes.gemini) === gemini && missingPlainly(copy, path.join(gemini, "plugins")) ? "absent" : "unchecked";
+    };
+    const unchecked = () => route() === "unchecked";
+    const before = route();
+    const last = before === "plain" ? copyStamp(copy) : null;
+    const after = route();
+    if (before === "unchecked" || after === "unchecked") {
       notices.push(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
     }
-    if (gone) continue;
+    // Seen absent on a route that is plain after the copy was looked at: finished cleanup.
+    if (after === "absent") continue;
     if (stamped === null || last !== stamped) {
       notices.push(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
     }
+    // The plugin's route is looked at once more after the last look at the copy, by lstat alone: no plugin read follows it.
+    problem ??= publicationLink();
     if (problem) {
       notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}, and was not replaced: ${problem}`);
       continue;
@@ -354,11 +369,14 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     // Still the clean plugin, still where it was checked, and the copy still the one stamped at the handoff (or after
     // the install that replaced it): anything else withdraws the advice.
     let seen: string | null = last;
-    const entry: Verified = { copy, ok: () => seen !== null && sourceProblem() === null && !unchecked() && copyStamp(copy) === seen };
+    const native = options.agyOpensCheckedHome !== false;
+    const entry: Verified = { copy, native, ok: () => seen !== null && sourceProblem() === null && !unchecked() && copyStamp(copy) === seen };
     verified.push(entry);
     if (!options.registerWithCli || !options.runner) {
-      // Said after the audit, when the plugin and the home are checked once more.
-      entry.advice = `Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${target} to replace it`;
+      // Said after the audit, when the plugin and the home are checked once more. agy changes the Antigravity home under the
+      // account's home folder; when Packdeck looks at another, it names the copy and gives no command.
+      if (!native) notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; agy would change the Antigravity home under your home folder, not ${gemini}, which Packdeck checked, so Packdeck gives no install command for it`);
+      else entry.advice = `Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${target} to replace it`;
     } else {
       const result = runAgentCommand(options.runner, "agy", ["plugin", "install", path.join(home, "generated", "marketplace", "plugins", slug)]);
       // The copy counts as cleaned only when what it now holds carries no hook, tool server or part file, read on the
@@ -367,15 +385,23 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
         notices.push(uncheckedAfterInstall(copy));
         continue;
       }
-      const left = holding(copy, slug);
       // Only a copy this install is recorded as Packdeck's, below, is one the advice may name; any other the install
       // left, or a copy that appeared, is only reported.
       seen = null;
-      if (result.code !== 0 || left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: ${result.code !== 0 ? (result.stderr || result.stdout).trim() || `exit ${result.code}` : `it still holds ${left.map((item) => item.file).join(", ")}`}`);
+      // What the copy holds, who it is recorded as, and the stamp the advice relies on are taken from one stable look:
+      // stamped before and after them, and a copy that changed between is not counted as Packdeck's.
+      const first = copyStamp(copy);
+      const left = holding(copy, slug);
       const now = antigravityCopy(copy);
+      const second = copyStamp(copy);
+      if (first === null || first !== second) {
+        notices.push(`Antigravity's copy at ${copy} changed or could not be listed whole while it was checked after its install, so Packdeck does not count it as its own; it may still run hooks or tool servers`);
+        continue;
+      }
+      if (result.code !== 0 || left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: ${result.code !== 0 ? (result.stderr || result.stdout).trim() || `exit ${result.code}` : `it still holds ${left.map((item) => item.file).join(", ")}`}`);
       // Saved at once: the copy is replaced whatever happens to the settings after, and a retry must know it as Packdeck's.
       if (result.code === 0 && now) {
-        seen = copyStamp(copy);
+        seen = second;
         state.antigravityCopies = { ...state.antigravityCopies, [copyKey(copy)]: now };
         saveState(home, state);
       }
