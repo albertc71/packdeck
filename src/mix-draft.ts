@@ -98,7 +98,7 @@ function runChecks(home: string, roots: Roots, draft: MixDraft): CheckReport {
   const keysFor = (codes: string[]) => [...new Set(codes.flatMap((code) => covered.get(code) ?? []))];
   const scanned = [...keys.values()];
   return buildReport({
-    scan: { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts], inText: [...out.inText] },
+    scan: { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts] },
     extra: [...unusable, ...clashFindings(scanned.map((item) => ({ code: item.key, name: item.name })), [])],
     selection: draft.selection ? keysFor(draft.selection) : null,
     allSkills: keysFor(draft.choices.map((choice) => choice.code)),
