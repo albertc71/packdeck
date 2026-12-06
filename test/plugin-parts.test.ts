@@ -4274,7 +4274,8 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
 // What a folder holds, or null when it is gone, so a removed folder fails as an outcome rather than a lookup error.
 const listing = (folder: string): string[] | null => (fs.existsSync(folder) ? fs.readdirSync(folder) : null);
 
-function backupRun(t: test.TestContext, moment: "aside" | "published", act: (paths: { plugin: string; previous: string }) => void, refuseAfterAside = false) {
+// beforeAsideLook runs once, just before the check that accepts the aside name sees anything.
+function backupRun(t: test.TestContext, moment: "aside" | "published", act: (paths: { plugin: string; previous: string }) => void, refuseAfterAside = false, beforeAsideLook?: (paths: { plugin: string; previous: string }) => void) {
   const { homes, engine, notes } = withRunner(t, () => {});
   const part = notes();
   engine.allowPart(part.id, part.hash);
@@ -4286,8 +4287,11 @@ function backupRun(t: test.TestContext, moment: "aside" | "published", act: (pat
   const lstat = fs.lstatSync;
   let asideDone = false;
   let refused = false;
+  let putBacks = 0;
   const rename = fs.renameSync;
   const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    // Counted before the rename, which an occupied name can refuse.
+    if (path.resolve(String(from)) === previous && path.resolve(String(to)) === plugin) putBacks += 1;
     rename(from, to);
     const moved = path.resolve(String(from)) === plugin && path.resolve(String(to)) === previous;
     const published = path.resolve(String(to)) === plugin && path.resolve(String(from)) === `${plugin}.next`;
@@ -4296,6 +4300,10 @@ function backupRun(t: test.TestContext, moment: "aside" | "published", act: (pat
   });
   const allows = (slug: string, place?: string, seen?: { looks: (fs.BigIntStats | "absent")[]; places?: Map<string, (fs.BigIntStats | "absent")[]> }) => {
     const stage = `${path.join(plugins, slug)}.next`;
+    if (beforeAsideLook && !asideDone && place !== undefined && path.resolve(place) === previous) {
+      beforeAsideLook({ plugin, previous });
+      beforeAsideLook = undefined;
+    }
     if (seen) {
       const sight = (where: string): fs.BigIntStats | "absent" => {
         try {
@@ -4322,7 +4330,7 @@ function backupRun(t: test.TestContext, moment: "aside" | "published", act: (pat
     const place = path.join(root, name);
     return fs.statSync(place).isDirectory() ? `${name}/` : `${name}=${fs.readFileSync(place).toString("base64")}`;
   }) : [];
-  return { plugin, previous, snapshot, skipped, left, tree, homes, engine };
+  return { plugin, previous, snapshot, skipped, left, tree, homes, engine, putBacks };
 }
 
 test("restore puts back only the very folder it moved aside, and only into a free plugin name", (t) => {
@@ -4344,10 +4352,25 @@ test("restore puts back only the very folder it moved aside, and only into a fre
       fs.mkdirSync(plugin);
       fs.writeFileSync(path.join(plugin, "keep.txt"), "not Packdeck's");
     });
+    assert.equal(run.putBacks, 0, "no put-back into the occupied name was tried");
     assert.deepEqual(listing(run.plugin), ["keep.txt"], "the folder at the plugin's name was not replaced");
     assert.deepEqual(run.tree(run.previous), run.tree(run.snapshot), "the plugin moved aside is whole");
     assert.ok(run.skipped.some((line) => line.includes("left there whole, since another folder now holds the plugin's name")), run.skipped.join(" | "));
   }
+});
+
+// Source: review of restore's publication backup. The plugin's name now holds another folder by the look that accepts
+// the aside name, so nothing is moved aside: that folder stays at the name and the plugin moved earlier is not lost.
+test("restore moves aside only the folder the look accepting the aside name still sees at the plugin's name", (t) => {
+  const run = backupRun(t, "aside", () => {}, false, ({ plugin }) => {
+    fs.renameSync(plugin, `${plugin}-moved`);
+    fs.mkdirSync(plugin);
+    fs.writeFileSync(path.join(plugin, "keep.txt"), "not Packdeck's");
+  });
+  assert.deepEqual(listing(run.plugin), ["keep.txt"], "the folder now at the plugin's name was not moved or replaced");
+  assert.equal(fs.existsSync(run.previous), false, "nothing was moved aside");
+  assert.deepEqual(run.tree(`${run.plugin}-moved`), run.tree(run.snapshot), "the plugin moved away by someone else is whole");
+  assert.ok(run.skipped.some((line) => line.startsWith("pd-work (a name it is published under or its earlier plugin is moved aside to is held")), run.skipped.join(" | "));
 });
 
 test("restore removes the plugin it replaced only when the aside folder is still the one moved there", (t) => {
@@ -4390,6 +4413,37 @@ test("restore names a plugin left only under the aside name, without putting it 
   assert.equal(fs.existsSync(plugin), false, "it was not put back");
   assert.deepEqual(fs.readdirSync(previous, { recursive: true }).sort(), before, "it was not changed or removed");
   assert.ok(lines.some((line) => line.includes("pd-work is not in its place, and something is at pd-work.previous")), lines.join(String.fromCharCode(10)));
+  // The audit names the folder as kept, never as an agent's copy anyone is told to remove.
+  assert.ok(lines.includes(`${previous} holds an earlier generated plugin Packdeck moved aside while replacing it, or a folder put under that name since; Packdeck kept it as it is and did not check it, so it may still hold hooks or tool servers`), lines.join(String.fromCharCode(10)));
+  assert.deepEqual(lines.filter((line) => line.includes(previous) && line.includes("remove")), []);
+});
+
+// Source: review of restore's publication backup. A name Packdeck could not check is said to be unchecked, not seen.
+test("restore says it could not check the aside name when that name is a link", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const previous = `${plugin}.previous`;
+  fs.renameSync(plugin, path.join(path.dirname(homes.packdeck), "pd-work-elsewhere"));
+  fs.symlinkSync(path.join(path.dirname(homes.packdeck), "pd-work-elsewhere"), previous, "junction");
+  const lines = engine.restore();
+  assert.equal(fs.existsSync(plugin), false, "nothing was put back");
+  assert.ok(lines.some((line) => line.includes("pd-work is not in its place, and Packdeck could not check pd-work.previous (")), lines.join(String.fromCharCode(10)));
+  assert.equal(lines.some((line) => line.includes("something is at pd-work.previous")), false);
+});
+
+// Source: review of restore's publication backup. A failure after the generated plugins are rewritten, here an unreadable
+// quarantine journal, keeps restore's notices beside its own error for the CLI and the desktop.
+test("restore keeps its notices beside a failure after the plugins are rewritten", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  fs.renameSync(plugin, `${plugin}.previous`);
+  fs.mkdirSync(path.join(homes.packdeck, "disabled"), { recursive: true });
+  fs.writeFileSync(path.join(homes.packdeck, "disabled", "manifest.json"), "{ not json");
+  assert.throws(() => engine.restore(), (error: Error) => error instanceof SyntaxError && error.message.includes("pd-work is not in its place, and something is at pd-work.previous"));
 });
 
 test("restore reports a replaced plugin it left aside, after it finishes and when a later step fails", (t) => {

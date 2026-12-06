@@ -175,6 +175,7 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
     const unreadable = new Set(items.filter((item) => item.unverified).map(groupOf));
     const lines = items.map((item) => {
       if (item.unverified) return `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds`;
+      if (item.kept) return keptLine(item);
       if (whole.some((entry) => inside(item, entry.copy))) return activeLine(item);
       if (verified.some((entry) => inside(item, entry.copy))) return `${item.id} is still in ${item.where}`;
       return unreadable.has(groupOf(item)) ? `${item.id} is still in ${item.where}` : bareLine(item);
@@ -232,9 +233,12 @@ export function copyDigest(from: string, to: string, budget: { bytes: number }, 
 type Verified = { copy: string; ok: () => boolean; native: boolean; advice?: string };
 
 // A copy restore verified no plugin to replace it with is not told to be reinstalled.
-const bareLine = ({ id, where }: { id: string; where: string }) => `${id} is still in ${where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
+// A folder a write sets a generated plugin aside or builds it under is no copy agents load, so no one is told to remove it.
+const keptLine = ({ id, where }: { id: string; where: string }) => `${where} holds ${id}; Packdeck kept it as it is and did not check it, so it may still hold hooks or tool servers`;
 
-export const activeLine = ({ id, where }: { id: string; where: string }) => `${id} is still in ${where}; remove that copy or reinstall the plugin there to take it out`;
+const bareLine = (item: { id: string; where: string; kept?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
+
+export const activeLine = (item: { id: string; where: string; kept?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
 
 // Returns notices for agent copies that still hold a hook or tool server.
 export function restore(home: string, options: ApplyOptions): string[] {
@@ -1093,7 +1097,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const original = at(routed(directory)!, path.resolve(directory));
       if (original === null) throw new RouteChanged(name, "held");
       if (original !== "absent") {
-        if (at(routed(previous)!, path.resolve(previous)) !== "absent") throw new RouteChanged(name, "held");
+        // The look that accepts the aside name sees the plugin's name too: the folder moved is the one both looks saw.
+        const before = routed(previous)!;
+        if (at(before, path.resolve(directory)) !== original || at(before, path.resolve(previous)) !== "absent") throw new RouteChanged(name, "held");
         fs.renameSync(directory, previous);
         aside = original;
       }
@@ -1220,7 +1226,12 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
       const slug = pluginSlug(profile.name);
       if (!route) return fs.existsSync(path.join(home, "generated", "marketplace", "plugins", slug));
       if (!route.absent(slug)) return true;
-      if (!route.absent(`${slug}.previous`)) (route.left ?? route.skipped).push(`Packdeck's generated plugin ${slug} is not in its place, and something is at ${slug}.previous, where a write that did not finish leaves the plugin it was replacing; Packdeck neither put it back nor removed it, and it may hold hooks or tool servers`);
+      if (!route.absent(`${slug}.previous`)) {
+        // absent says no both for something seen there and for a name it could not check, so the route says which.
+        const cause = route.allows(slug, path.join(home, "generated", "marketplace", "plugins", `${slug}.previous`));
+        const there = cause === null ? `something is at ${slug}.previous` : `Packdeck could not check ${slug}.previous (${ROUTE_CAUSES[cause]})`;
+        (route.left ?? route.skipped).push(`Packdeck's generated plugin ${slug} is not in its place, and ${there}, where a write that did not finish leaves the plugin it was replacing; Packdeck neither put it back nor removed it, and it may hold hooks or tool servers`);
+      }
       return false;
     })
     .flatMap((profile) => {
@@ -1250,8 +1261,8 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
 // every name Packdeck has used, not only the plugins written now, and a place that cannot be read is named.
 // Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
 // written holds the profiles a switch has just written when they are not saved yet.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true }[] {
-  const found: { id: string; where: string; unverified?: true }[] = [];
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true }[] {
+  const found: { id: string; where: string; unverified?: true; kept?: true }[] = [];
   // A folder of copies reached through a link from its agent's home is not followed, as no copy in it is, and one
   // missing counts as holding none only when the folders on the way to it were seen plainly.
   const linked = (folder: string, within: string) => {
@@ -1309,8 +1320,19 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const codexHomes = known(homes.codex, state.agentHomes?.codex);
   const geminiHomes = known(homes.gemini, state.agentHomes?.gemini);
   const caches = codexHomes.map((codexHome) => ({ codexHome, cache: path.join(codexHome, "plugins", "cache", "packdeck") }));
+  // A generated plugin's aside and staging names are named as kept folders, never audited as copies agents load.
+  const SET_ASIDE: Record<string, string> = {
+    ".previous": "an earlier generated plugin Packdeck moved aside while replacing it, or a folder put under that name since",
+    ".next": "a generated plugin Packdeck was building when its write did not finish, or a folder put under that name since",
+  };
+  const setAside = (folder: string) => {
+    const name = path.basename(folder);
+    const suffix = Object.keys(SET_ASIDE).find((end) => name.endsWith(end) && isPluginSlug(name.slice(0, -end.length)));
+    if (suffix !== undefined) found.push({ id: SET_ASIDE[suffix], where: folder, kept: true });
+    return suffix !== undefined;
+  };
   const slugs = new Set([
-    ...children(generated, home).map((folder) => path.basename(folder)),
+    ...children(generated, home).filter((folder) => !setAside(folder)).map((folder) => path.basename(folder)),
     ...profiles.map((profile) => pluginSlug(profile.name)),
     ...Object.keys(state.antigravityCopies ?? {}).map((copy) => path.basename(copy)),
     ...caches.flatMap(({ codexHome, cache }) => children(cache, codexHome).map((folder) => path.basename(folder))),
