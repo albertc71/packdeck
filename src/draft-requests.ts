@@ -200,9 +200,10 @@ function settingsCredential(text: string, relative: string, continuedOnly = fals
 // start of the text or of a new container, or after another code line or a fence, and is indented four columns past
 // its containers. A line that only looks like code inside a paragraph is taken as code too: code hides markup, and
 // taking too much for code only means a closing tag is cleaned like any other path.
-function markdownBlocks(text: string): { excerpts: { format: string; body: string }[]; code: [number, number][] } {
+function markdownBlocks(text: string): { excerpts: { format: string; body: string }[]; code: [number, number][]; breaks: number[] } {
   const found: { format: string; body: string }[] = [];
   const code: [number, number][] = [];
+  const breaks: number[] = [];
   const literal = (from: number, to: number) => {
     const last = code.at(-1);
     if (last && last[1] >= from) last[1] = Math.max(last[1], Math.min(to, text.length));
@@ -212,28 +213,37 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
   // Markdown makes it so: up to three spaces before a quote marker and one after it, and up to the opener's own
   // indent before each line of the block.
   type Mark = { quote: true } | { quote: false; width: number };
-  let open: { close: RegExp; marks: Mark[]; pad: number; format: string; lines: string[]; from: number } | null = null;
-  // How many of the marks, outermost first, the line carries, and the line after them.
-  const enter = (line: string, marks: Mark[]): { kept: number; rest: string } => {
-    let rest = line;
+  let open: { close: RegExp; marks: Mark[]; pad: number; format: string; lines: string[]; from: number; quotes: number[] } | null = null;
+  // How many of the marks, outermost first, the line carries, and the line after them. The line's indentation is
+  // counted once and consumed by offset, and a line with nothing left to read jumps to the next quote mark, whose
+  // position quotes lists, so a deep nesting costs a line no more than its own length.
+  const enter = (line: string, marks: Mark[], quotes: number[]): { kept: number; rest: string } => {
+    let last = line.length;
+    while (last > 0 && /\s/.test(line[last - 1])) last--;
+    const QUOTE = / {0,3}>[ \t]?/y;
+    let at = 0;
+    let run = -1;
+    let seen = 0;
     for (const [kept, mark] of marks.entries()) {
+      if (at >= last) return { kept: quotes[seen] ?? marks.length, rest: "" };
       if (mark.quote) {
-        const quoted = /^ {0,3}>[ \t]?/.exec(rest);
-        if (!quoted) return { kept, rest };
-        rest = rest.slice(quoted[0].length);
-      } else if (rest.trim() === "") {
-        rest = "";
+        QUOTE.lastIndex = at;
+        if (!QUOTE.test(line)) return { kept, rest: line.slice(at) };
+        at = QUOTE.lastIndex;
+        seen++;
       } else {
-        if (/^[ \t]*/.exec(rest)![0].length < mark.width) return { kept, rest };
-        rest = rest.slice(mark.width);
+        if (run < at) for (run = at; line[run] === " ";) run++;
+        if (run - at < mark.width) return { kept, rest: line.slice(at) };
+        at += mark.width;
       }
     }
-    return { kept: marks.length, rest };
+    return { kept: marks.length, rest: line.slice(at) };
   };
   // The containers a line outside a fence sits in, outermost first, quotes and list items in the order they nest. A
   // fence belongs to all of them, its opener's own included, so it ends where any of them does, whichever way a
   // list and a quote nest and whether the fence opens on an item's line or a continuation line.
   const containers: Mark[] = [];
+  const quoteAt: number[] = [];
   // Markdown measures indents in columns, a tab reaching the next multiple of four, so each tab is written out as the
   // spaces it stands for before any mark is read: a tab-indented continuation then keeps its list item.
   const columns = (line: string) => [...line].reduce((written, char) => written + (char === "\t" ? " ".repeat(4 - (written.length % 4)) : char), "");
@@ -244,7 +254,7 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
     next += piece.length + 1;
     const line = columns(piece.endsWith("\r") ? piece.slice(0, -1) : piece);
     if (open) {
-      const { kept, rest } = enter(line, open.marks);
+      const { kept, rest } = enter(line, open.marks, open.quotes);
       const body = kept === open.marks.length ? rest.slice(Math.min(open.pad, /^ */.exec(rest)![0].length)) : null;
       if (body !== null && !open.close.test(rest)) { open.lines.push(body); continue; }
       found.push({ format: open.format, body: open.lines.join("\n") });
@@ -253,23 +263,32 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
       codeMayStart = true;
       if (body !== null) continue;
     }
-    const entered = enter(line, containers);
+    const entered = enter(line, containers, quoteAt);
     containers.length = entered.kept;
+    while (quoteAt.length > 0 && quoteAt[quoteAt.length - 1] >= entered.kept) quoteAt.pop();
     let rest = entered.rest;
     const depth = containers.length;
+    // A line starts a new block, ending the paragraph before it, with a quote marker, a bullet or a first ordered
+    // item that has content; any other number cannot interrupt a paragraph. An item marker is indented at most three
+    // columns past its container, so a line indented four or more is indented code or a paragraph's continuation
+    // and starts no item, whatever follows its indent.
+    let starts = false;
     for (;;) {
       const quote = /^ {0,3}>[ \t]?/.exec(rest);
-      const item = quote ? null : /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+/.exec(rest);
-      if (quote) containers.push({ quote: true });
-      else if (item) containers.push({ quote: false, width: item[0].length });
+      const item = quote ? null : /^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+/.exec(rest);
+      if (quote) { quoteAt.push(containers.length); containers.push({ quote: true }); starts = true; }
+      else if (item) { containers.push({ quote: false, width: item[0].length }); starts = /^ *(?:[-*+]|1[.)])[ \t]+$/.test(item[0]); }
       else break;
       rest = rest.slice((quote ?? item)![0].length);
     }
+    if (starts && (containers.at(-1)!.quote || rest.trim() !== "")) breaks.push(from);
     const fence = /^([ \t]*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(rest);
     // A backtick fence's info string cannot hold a backtick, as CommonMark reads it, so ```a``` is inline code and opens
     // nothing that could take in a later settings fence.
     if (!fence || (fence[2][0] === "`" && rest.slice(fence[1].length + fence[2].length).includes("`"))) {
       const blank = rest.trim() === "";
+      if (blank) breaks.push(from);
+      else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest)) breaks.push(from, next);
       if (!blank && /^ */.exec(rest)![0].length >= 4 && (codeMayStart || containers.length > depth)) {
         literal(from, next);
         codeMayStart = true;
@@ -282,13 +301,13 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
     // fence after it is read on its own. A closing marker, like an opener, is indented at most three columns within
     // its containers, whatever the opener's own indent, so a marker indented further is a line of the block.
     const code = fence[1].length >= 4;
-    open = { close: new RegExp(String.raw`^ {0,3}${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks: code ? [...containers, { quote: false, width: 4 }] : [...containers], pad: code ? fence[1].length - 4 : fence[1].length, format, lines: [], from };
+    open = { close: new RegExp(String.raw`^ {0,3}${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks: code ? [...containers, { quote: false, width: 4 }] : [...containers], quotes: [...quoteAt], pad: code ? fence[1].length - 4 : fence[1].length, format, lines: [], from };
   }
   if (open) {
     found.push({ format: open.format, body: open.lines.join("\n") });
     literal(open.from, text.length);
   }
-  return { excerpts: found.filter((excerpt) => excerpt.format !== "" && LITERAL_FORMATS.test(`.${excerpt.format}`)), code };
+  return { excerpts: found.filter((excerpt) => excerpt.format !== "" && LITERAL_FORMATS.test(`.${excerpt.format}`)), code, breaks };
 }
 
 // relative names the file the text comes from, when there is one, so its format decides how a value reads.
@@ -431,7 +450,8 @@ const INNER = String.raw`[^"'<>|*?\\/:\r\n\t]*[^\s"'<>|*?\\/:]`;
 const FIRST = String.raw`[^\s"'<>|*?\\/:]+`;
 // A Mac or Linux folder name may hold any mark but a slash, such as a colon, quote or question mark; the first
 // folder of an unquoted Unix path is read that way, so the path is found whole rather than missed.
-const POSIX_FIRST = String.raw`[^\\/\r\n\t]*[^\s\\/]`;
+// It stops at the stand-in that keeps a genuine closing tag, which is markup beside the path, not part of its name.
+const POSIX_FIRST = String.raw`(?:(?!<\uE000)[^\\/\r\n\t])*[^\s\\/]`;
 // A system folder's name ends at a separator or the end of the path: a first folder may hold spaces, so a name such
 // as /usr Private/plan.md is a private folder that only starts with a system word.
 const SYSTEM = "(?:usr|bin|sbin|etc|dev|proc|sys|lib|lib64)(?=/|$)";
@@ -489,11 +509,59 @@ function opensLink(text: string, at: number): boolean {
   } else if (text.slice(i + 1, at).includes(">")) return false;
   return (text[i] === "(" || text[i] === ":") && text[i - 1] === "]";
 }
+// A link title is data of its link, not markup: the text of a complete link's title, whose tags pair with nothing
+// outside it. The title follows the destination after whitespace, opens with a quote or parenthesis, closes at the
+// same kind unescaped within the block, and then the inline link's parenthesis or the end of a reference
+// definition's line follows. Only such a title is skipped; one that never closes stays text, so its tags count as
+// before. Each failed search for a closing quote is remembered, so many openers in a block read it once.
+const LINK_DESTINATION = String.raw`(?:<(?:\\.|[^<>\\\n])*>|(?:\\.|[^\s()\\]|\((?:\\.|[^\s()\\]|\((?:\\.|[^\s()\\])*\))*\))+)?(?:[ \t]+\n?[ \t]*|\n[ \t]*)(?<open>["'(])`;
+const INLINE_TITLE = new RegExp(String.raw`\]\([ \t]*\n?[ \t]*${LINK_DESTINATION}`, "y");
+const REFERENCE_TITLE = new RegExp(String.raw`\]:[ \t]*\n?[ \t]*${LINK_DESTINATION}`, "y");
+const INLINE_END = /[ \t]*\n?[ \t]*\)/y;
+const REFERENCE_END = /[ \t]*(?:\r?\n|$)/y;
+function linkTitleEnd(text: string, at: number, limit: number, failed: Map<string, { from: number; limit: number }>, startsWithLabel: () => boolean): number {
+  const reference = text[at + 1] === ":";
+  const pattern = reference ? REFERENCE_TITLE : INLINE_TITLE;
+  pattern.lastIndex = at;
+  const found = pattern.exec(text);
+  if (!found || (reference && !startsWithLabel())) return -1;
+  const opener = found.groups!.open;
+  const start = found.index + found[0].length - 1;
+  const close = opener === "(" ? ")" : opener;
+  const earlier = failed.get(opener);
+  if (earlier && start >= earlier.from && limit === earlier.limit) return -1;
+  let end = -1;
+  const escaped = (at: number) => {
+    let k = at - 1;
+    while (k > start && text[k] === "\\") k--;
+    return (at - 1 - k) % 2 === 1;
+  };
+  for (let j = start + 1; j < limit;) {
+    if (opener === "(") {
+      if (text[j] !== "(" && text[j] !== ")") { j++; continue; }
+    } else {
+      j = text.indexOf(close, j);
+      if (j === -1 || j >= limit) break;
+    }
+    if (!escaped(j)) {
+      if (text[j] === close) end = j;
+      break;
+    }
+    j++;
+  }
+  if (end === -1) {
+    if (opener !== "(") failed.set(opener, { from: start, limit });
+    return -1;
+  }
+  const after = reference ? REFERENCE_END : INLINE_END;
+  after.lastIndex = end + 1;
+  return after.test(text) ? after.lastIndex : -1;
+}
 // The namespaced closing tags that close a tag still open before them, found in one pass from the start. Code blocks
-// are skipped whole, and a backtick run looks up the next run of its length in a list made once, so each part of the
+// are skipped whole, a code span closes within its own block as Markdown reads it, and a backtick run looks up the next run of its length in a list made once, so each part of the
 // text is read a fixed number of times however many unmatched runs it holds.
 function namespacedClosers(text: string): { index: number; tag: string }[] {
-  const { code } = markdownBlocks(text);
+  const { code, breaks } = markdownBlocks(text);
   const runs = new Map<number, number[]>();
   let block = 0;
   for (const run of text.matchAll(/`+/g)) {
@@ -506,8 +574,20 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
   const seen = new Map<number, number>();
   const open = new Map<string, number>();
   const closers: { index: number; tag: string }[] = [];
-  const marks = /<!--|[<\\`]/g;
+  const marks = /<!--|[<\\`\]]/g;
   let mark: RegExpExecArray | null = null;
+  let nextBreak = 0;
+  const failed = new Map<string, { from: number; limit: number }>();
+  // Whether the line holding at starts with a reference label, found once per line.
+  let label = { from: -1, to: -1, is: false };
+  const startsWithLabel = (position: number) => () => {
+    if (position < label.from || position >= label.to) {
+      const from = text.lastIndexOf("\n", position - 1) + 1;
+      const to = text.indexOf("\n", position);
+      label = { from, to: to === -1 ? text.length + 1 : to, is: /[ \t>]*\[/y.test(text.slice(from, Math.min(text.length, from + 16))) };
+    }
+    return label.is;
+  };
   block = 0;
   for (let at = 0; at < text.length;) {
     while (block < code.length && code[block][1] <= at) block++;
@@ -525,6 +605,11 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       at = end === -1 ? text.length : end + 3;
     } else if (mark[0] === "\\") {
       at += 2;
+    } else if (mark[0] === "]") {
+      while (nextBreak < breaks.length && breaks[nextBreak] <= at) nextBreak++;
+      const limit = Math.min(nextBreak < breaks.length ? breaks[nextBreak] : text.length, blockStart);
+      const end = linkTitleEnd(text, at, limit, failed, startsWithLabel(at));
+      at = end === -1 ? at + 1 : end;
     } else if (mark[0] === "`") {
       let length = 1;
       while (text[at + length] === "`") length++;
@@ -532,7 +617,9 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       let next = seen.get(length) ?? 0;
       while (next < starts.length && starts[next] < at + length) next++;
       seen.set(length, next);
-      at = (next < starts.length ? starts[next] : at) + length;
+      while (nextBreak < breaks.length && breaks[nextBreak] <= at) nextBreak++;
+      const limit = Math.min(nextBreak < breaks.length ? breaks[nextBreak] : text.length, blockStart);
+      at = (next < starts.length && starts[next] < limit ? starts[next] : at) + length;
     } else {
       NAMESPACED_TAG.lastIndex = at;
       const tag = NAMESPACED_TAG.exec(text);
@@ -552,20 +639,21 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
 // Each closer is held out of path cleaning by a stand-in in its place, an angle-bracketed mark no path pattern reads
 // as a path and none runs through, with the closer's own line breaks so cleaning still never crosses a line. The text
 // around it stays whole, so a link holding a closer in its title is still read as complete. A stand-in that cleaning
-// took into a cleaned path goes with it. Text already holding the stand-in mark keeps no closer, which is then
-// cleaned like any other path.
-const KEPT = "";
-const KEPT_CLOSER = /<(\d+)(?:\r?\n)*>/g;
+// took into a cleaned path goes with it. The mark may already be in the text, so each such character is written as a
+// token of its own, which no closer's stand-in can be mistaken for, and put back after cleaning.
+const KEPT = "\uE000";
+const KEPT_TOKEN = /<\uE000(\d+)\uE000(?:\r?\n)*>|\uE000(\d+)\uE001/g;
 function keptClosers(text: string): { text: string; restore: (cleaned: string) => string } {
-  const closers = text.includes(KEPT) ? [] : namespacedClosers(text);
+  const closers = namespacedClosers(text);
   if (closers.length === 0) return { text, restore: (cleaned) => cleaned };
+  const parts = [...closers.map(({ index, tag }) => ({ index, tag, mark: true })), ...[...text.matchAll(/\uE000/g)].map((found) => ({ index: found.index, tag: KEPT, mark: false }))].sort((left, right) => left.index - right.index);
   let kept = "";
   let at = 0;
-  closers.forEach(({ index, tag }, n) => {
-    kept += `${text.slice(at, index)}<${KEPT}${n}${KEPT}${(tag.match(/\r?\n/g) ?? []).join("")}>`;
+  parts.forEach(({ index, tag, mark }, n) => {
+    kept += text.slice(at, index) + (mark ? `<${KEPT}${n}${KEPT}${(tag.match(/\r?\n/g) ?? []).join("")}>` : `${KEPT}${n}\uE001`);
     at = index + tag.length;
   });
-  return { text: kept + text.slice(at), restore: (cleaned) => cleaned.replace(KEPT_CLOSER, (_, n: string) => closers[Number(n)].tag) };
+  return { text: kept + text.slice(at), restore: (cleaned) => cleaned.replace(KEPT_TOKEN, (_, closer: string | undefined, literal: string | undefined) => parts[Number(closer ?? literal)].tag) };
 }
 // A destination written without angle brackets, as in [notes](/Plans.md) or [notes]: \Plans.md, holds no space and
 // may hold parentheses that balance, nested as deep as they go, as in [notes](/Plans(2026(draft)).md). It is read
