@@ -11,6 +11,7 @@
   "main": "dist/main.mjs",
   "scripts": {
     "build": "node build.mjs",
+    "icons": "node scripts/generate-icons.mjs",
     "start": "node build.mjs && electron .",
     "dist": "node build.mjs && electron-builder --publish never",
     "test:e2e": "node build.mjs && node --test test/desktop.e2e.test.ts",
@@ -59,6 +60,7 @@
     },
     "win": {
       "target": "nsis",
+      "icon": "assets/icon.ico",
       "signExecutable": false
     },
     "nsis": {
@@ -67,6 +69,7 @@
     },
     "mac": {
       "target": "dmg",
+      "icon": "assets/icon.icns",
       "category": "public.app-category.developer-tools",
       "identity": null,
       "notarize": false
@@ -76,6 +79,7 @@
         "AppImage",
         "deb"
       ],
+      "icon": "assets/icon.png",
       "category": "Development",
       "maintainer": "Packdeck"
     }

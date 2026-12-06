@@ -6,6 +6,7 @@ import { createRequests, type EngineProcess } from "./requests.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
 const panelUrl = pathToFileURL(path.join(panelDir, "panel.html")).href;
+const windowIcon = path.join(import.meta.dirname, process.platform === "win32" ? "icon.ico" : "icon.png");
 
 let window: BrowserWindow | null = null;
 
@@ -49,6 +50,7 @@ function createWindow(): void {
     minHeight: 560,
     // The panel's own window colour, so the window shows no other colour before the page paints.
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#111113" : "#ffffff",
+    icon: windowIcon,
     title: "Packdeck",
     autoHideMenuBar: true,
     webPreferences: {

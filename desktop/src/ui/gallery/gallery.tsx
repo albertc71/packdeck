@@ -18,7 +18,7 @@ import {
   TriangleAlertIcon,
 } from "lucide-react"
 
-import { PackdeckBrand } from "@/components/packdeck-brand"
+import { PackdeckBrand, PackdeckLogo } from "@/components/packdeck-brand"
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -108,6 +108,15 @@ function Showcase() {
   const id = React.useId()
   return (
     <div className="flex flex-col gap-6">
+      <Section title="Brand">
+        <Row>
+          <PackdeckLogo className="size-12" />
+          <PackdeckLogo className="size-7" />
+          <PackdeckLogo />
+          <PackdeckBrand active={2} className="ml-2" />
+        </Row>
+      </Section>
+
       <Section title="Button">
         <Row>
           <Button>Turn on</Button>
