@@ -188,11 +188,14 @@ test('restore shows the reload guidance', async t => {
   assert.ok(!doc.querySelector('#messages .info'), 'no reload notice');
 });
 
-// Restore also forgets every yes given to hooks and tool servers, so Settings says so before it is pressed.
-test('restore says it takes hooks and tool servers out and forgets their yeses', async t => {
+// Restore also forgets every yes given to hooks and tool servers, so Settings says so before it is pressed, beside its
+// promise to put quarantined skill folders back.
+test('restore says it takes hooks and tool servers out, forgets their yeses and restores quarantined folders', async t => {
   const { doc, nav } = await setup(t);
   nav('settings');
-  assert.ok(doc.body.textContent?.includes('Turns profiles off, releases skill switches, takes hooks and tool servers out of generated plugins, forgets every yes given to them and puts back the settings Packdeck changed. Your library stays.'));
+  const text = doc.body.textContent ?? '';
+  assert.ok(text.includes('restores quarantined folders'), text);
+  assert.ok(text.includes('takes hooks and tool servers out of generated plugins, forgets every yes given to them'), text);
 });
 
 // Removing a pack names each agent copy that still holds a hook or tool server, and the panel shows those lines as its

@@ -914,12 +914,18 @@ export function openEngine(options: EngineOptions) {
       return reapply(options, found.packId, approvals.filter((approval) => approval.id !== id));
     },
     // Returns notices for agent copies that still hold a hook or tool server. Quarantined skill folders go back after
-    // the settings and plugins, and any that cannot are named with those notices.
+    // the settings and plugins; a failure in any step after the settings and plugins keeps their notices beside it.
     restore(): string[] {
       const notices = restore(options.home, options);
-      saveProfiles(options.home, loadProfiles(options.home).map((profile) => ({ ...profile, on: false })));
-      saveSwitches(options.home, []);
-      const failed = restoreAllQuarantined(options.home, options.allowRoots).failed;
+      let failed: ReturnType<typeof restoreAllQuarantined>["failed"];
+      try {
+        saveProfiles(options.home, loadProfiles(options.home).map((profile) => ({ ...profile, on: false })));
+        saveSwitches(options.home, []);
+        failed = restoreAllQuarantined(options.home, options.allowRoots).failed;
+      } catch (error) {
+        if (notices.length > 0 && error instanceof Error) error.message += `; ${notices.join("; ")}`;
+        throw error;
+      }
       if (failed.length > 0) {
         throw new PackdeckError(`Restored settings, but ${failed.length} quarantined folder(s) stayed in disabled: ${failed.map((f) => `${f.entry.name} (${f.error})`).join("; ")}${notices.length > 0 ? `; ${notices.join("; ")}` : ""}`);
       }
