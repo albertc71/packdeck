@@ -75,29 +75,16 @@ const FIELD_NAME = String.raw`(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*(?:${FIELD_NA
 const CREDENTIAL_FIELD = new RegExp(String.raw`${FIELD_NAME}(?:[ \t]*[:=][ \t]*|[ \t]+(?:is|was|are)[ \t]+)${FIELD_VALUE}`, "gi");
 // The verb form alone, read on a paragraph whose wrapped lines are joined (see paragraphs).
 const PROSE_FIELD = new RegExp(String.raw`${FIELD_NAME}[ \t]+(?:is|was|are)[ \t]+${FIELD_VALUE}`, "gi");
-// A line that starts a new Markdown block, so it never continues the paragraph above it: a heading, a list item, a
-// fence, a thematic break or setext underline, or an HTML block that may interrupt a paragraph.
-const BLOCK_START = /^(?:#{1,6}(?:[ \t]|$)|[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|`{3}|~{3}|(?:[-*_][ \t]*){3,}$|=+[ \t]*$|<(?:!--|\/?(?:pre|script|style|textarea|div|p|table|ul|ol|li|h[1-6]|blockquote|details|section|hr)(?:[ \t/>]|$)))/i;
-const ONE_LINE_BLOCK = /^(?:#{1,6}(?:[ \t]|$)|`{3}|~{3}|(?:[-*_][ \t]*){3,}$|=+[ \t]*$)/;
-
-// Joins each paragraph's wrapped lines with a space, after the quote markers that open each line. A line joins the one
-// above when both hold text, it sits in no deeper quote (a shallower one is a lazy continuation) and it starts no new
-// block; a blank or marker-only line ends the paragraph. One pass over the lines.
+// Joins each paragraph's wrapped lines with a space. Paragraphs end where the Markdown reader that finds settings
+// excerpts ends an inline block - a blank or marker-only line, a heading or break, a new quote, item or HTML block -
+// and at each code block's edges, so a sentence never runs on into another block. Inside one, a line break and the
+// quote markers or indent that open the next line read as one space.
 function paragraphs(text: string): string {
-  let out = "";
-  let depth = -1;
-  for (const line of text.split(/\r?\n/)) {
-    const [, markers, content] = /^[ \t]*((?:>[ \t]*)*)(.*)$/.exec(line)!;
-    const level = markers.split(">").length - 1;
-    const body = content.trim();
-    if (body === "") { out += "\n"; depth = -1; continue; }
-    const joins = depth >= 0 && level <= depth && !BLOCK_START.test(body);
-    out += (joins ? " " : "\n") + body;
-    if (!joins) depth = level;
-    // A heading, a fence line or a break is a block of one line, so the next line starts afresh.
-    if (ONE_LINE_BLOCK.test(body)) depth = -1;
-  }
-  return out;
+  const { code, breaks } = markdownBlocks(text);
+  const cuts = [...new Set([0, ...breaks, ...code.flat(), text.length])].filter((at) => at >= 0 && at <= text.length).sort((x, y) => x - y);
+  const parts: string[] = [];
+  for (let index = 1; index < cuts.length; index++) parts.push(text.slice(cuts[index - 1], cuts[index]).replace(/\r?\n[ \t]*(?:>[ \t]*)*/g, " "));
+  return parts.join("\n");
 }
 
 // A field's value is a credential unless the whole value is one of these forms; a value that only contains one,
