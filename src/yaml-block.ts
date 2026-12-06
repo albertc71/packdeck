@@ -5,6 +5,22 @@
 
 class Unreadable extends Error {}
 
+// How deep a declaration's lists and maps may nest. Declarations Packdeck writes nest a few levels; a value nested
+// deeper is unreadable, so reading, hashing and comparing it, all of which walk it, never run out of stack.
+export const DEEPEST = 64;
+
+// Whether value nests deeper than DEEPEST, found without recursion so a deep value cannot overflow the check itself.
+export function deeperThan(value: unknown, limit = DEEPEST): boolean {
+  const pending: { value: unknown; depth: number }[] = [{ value, depth: 0 }];
+  while (pending.length > 0) {
+    const { value: item, depth } = pending.pop()!;
+    if (!item || typeof item !== "object") continue;
+    if (depth >= limit) return true;
+    for (const child of Object.values(item)) pending.push({ value: child, depth: depth + 1 });
+  }
+  return false;
+}
+
 interface Line {
   indent: number;
   text: string;
@@ -116,6 +132,11 @@ function parseList(lines: Line[], start: number, indent: number): { value: unkno
   return { value: list, next: at };
 }
 
+function shallow(value: unknown): unknown {
+  if (deeperThan(value)) throw new Unreadable();
+  return value;
+}
+
 // inline is what follows the key's colon on its own line; body is each line after it that belongs to the key.
 export function readBlockValue(inline: string, body: string[]): unknown | undefined {
   try {
@@ -127,14 +148,16 @@ export function readBlockValue(inline: string, body: string[]): unknown | undefi
       if (/^[ ]*\t/.test(text)) throw new Unreadable();
       lines.push({ indent: leading, text: text.slice(leading).replace(/[ \t]+$/, "") });
     }
+    // Each level the block reader goes into sits at an indent of its own, so few indents keep its recursion shallow.
+    if (new Set(lines.map((line) => line.indent)).size > DEEPEST) throw new Unreadable();
     const first = inline.replace(/^[ \t]+/, "").replace(/^#.*$/, "").trimEnd();
     if (first !== "") {
       if (lines.length > 0) throw new Unreadable();
-      return scalar(first);
+      return shallow(scalar(first));
     }
     const parsed = parseBlock(lines, 0, -1);
     if (parsed.next !== lines.length) throw new Unreadable();
-    return parsed.value;
+    return shallow(parsed.value);
   } catch (error) {
     if (error instanceof Unreadable) return undefined;
     throw error;
