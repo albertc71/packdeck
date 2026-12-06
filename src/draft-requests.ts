@@ -918,7 +918,8 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
         open.set(name, open.get(name)! - 1);
         closers.push({ index: at, tag: tag[0] });
       }
-      at += tag[0].length;
+      // A rejected opener is read as ordinary text, so delimiters inside it still count.
+      at += closing ? tag[0].length : 1;
     }
   }
   return closers;
