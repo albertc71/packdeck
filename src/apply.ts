@@ -152,13 +152,16 @@ export function apply(
 // Notices naming each agent copy that still holds a hook or tool server without a current yes.
 // A switch, removal or deny has already taken effect when this runs, so an audit that fails is named beside that
 // result rather than hiding it.
-export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[]): string[] {
+export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], bare: string[] = []): string[] {
   try {
-    return activeCopies(home, homes, approvals, inventory, profiles).map(activeLine);
+    return activeCopies(home, homes, approvals, inventory, profiles).map((item) => (bare.some((folder) => path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep)) ? bareLine(item) : activeLine(item)));
   } catch (error) {
     return [`the agents' copies could not be checked: ${errorMessage(error)}`];
   }
 }
+
+// A copy restore had no verified plugin to replace is not told to be reinstalled.
+const bareLine = ({ id, where }: { id: string; where: string }) => `${id} is still in ${where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
 
 export const activeLine = ({ id, where }: { id: string; where: string }) => `${id} is still in ${where}; remove that copy or reinstall the plugin there to take it out`;
 
@@ -172,6 +175,7 @@ export function restore(home: string, options: ApplyOptions): string[] {
   saveApprovals(home, []);
   const inventory: Inventory = new Map();
   const kept = new Map<string, Map<string, Buffer>>();
+  const bare: string[] = [];
   try {
     writeProfilePlugins(home, [], inventory, kept);
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
@@ -180,15 +184,15 @@ export function restore(home: string, options: ApplyOptions): string[] {
     // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind
     // a link that leads nowhere, is named by restore.
     assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
-    return cleanAll(home, options, state, inventory, kept);
+    return cleanAll(home, options, state, inventory, kept, bare);
   } catch (error) {
-    const left = stillActive(home, options.homes, []);
+    const left = stillActive(home, options.homes, [], new Map(), undefined, bare);
     if (left.length > 0 && error instanceof Error) error.message += `; ${left.join("; ")}`;
     throw error;
   }
 }
 
-function cleanAll(home: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer>>): string[] {
+function cleanAll(home: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer>>, bare: string[]): string[] {
   const notices: string[] = [];
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
   // wrote and not from the disk after; a copy holding exactly that is clean, and a copy holding anything else, a
@@ -219,8 +223,11 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
     if (refusal) notices.push(refusal);
     if (copy === null || refusal) continue;
-    const problem = keptFor(slug).problem;
+    // The plugin agy would install from is read as it is now, not only as the writer produced it.
+    const published = readPayload(folderSource(path.join(home, "generated", "marketplace", "plugins", slug)));
+    const problem = keptFor(slug).problem ?? (published.unreadable.length > 0 || published.routes!.size === 0 ? `Packdeck's plugin ${slug} cannot be read where agy would install it from` : null);
     if (problem) {
+      bare.push(copy);
       notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}, and was not replaced: ${problem}`);
       continue;
     }
@@ -305,7 +312,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     saveState(home, state);
   });
   // A copy named above also appears among the still active ones; each line is said once.
-  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory)])];
+  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, undefined, bare)])];
 }
 
 // Why restore writes nothing at the place Packdeck recorded for a settings file, or null when it can write there. A
