@@ -4,7 +4,7 @@ import path from "node:path";
 import { commandLine, hookWords, launchOf, LIMITS, programKind, setsStartupEnv } from "./checks.ts";
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
 import { missingPlainly, reachedThroughLink } from "./paths.ts";
-import { DEEPEST, deeperThan, readBlockValue } from "./yaml-block.ts";
+import { DEEPEST, WIDEST, beyondLimits, readBlockValue } from "./yaml-block.ts";
 import type { PackRecord } from "./types.ts";
 
 // A plugin's commands, subagents, hooks and tool servers, read from Packdeck's own copy of a pack. Nothing here runs
@@ -283,7 +283,7 @@ function listed(value: unknown): string[] {
 // form an agent's YAML reader could turn into such a key where Packdeck sees none - a flow mapping, a merge key, an
 // escaped or explicit key - makes it null, and the file is written for no agent. A key runs to the next line that
 // starts at column 0 with anything but a list dash, and the result is read again so nothing it still finds is written.
-export function gateFrontMatter(bytes: Buffer): { bytes: Buffer; removed: string[]; values: Map<string, unknown> } | null {
+export function gateFrontMatter(bytes: Buffer, checkpoint?: () => void): { bytes: Buffer; removed: string[]; values: Map<string, unknown> } | null {
   const text = bytes.toString("utf8");
   const lines = text.split(/(?<=\n)/);
   const plain = (line: string) => line.replace(/\r?\n$/, "");
@@ -320,7 +320,7 @@ export function gateFrontMatter(bytes: Buffer): { bytes: Buffer; removed: string
     removed.add(key);
     const body: string[] = [];
     while (index + 1 < end && continues(lines[index + 1])) body.push(lines[++index]);
-    values.set(key, readBlockValue(plain(lines[index - body.length]).slice(match[0].length), body));
+    values.set(key, readBlockValue(plain(lines[index - body.length]).slice(match[0].length), body, checkpoint));
   }
   const result = Buffer.from([...kept, ...lines.slice(end)].join(""), "utf8");
   const fields = readFrontMatter(result.toString("utf8")).fields;
@@ -611,11 +611,11 @@ function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoi
 }
 
 const refusedAs = (refused: string): Judged => ({ refused, named: [], entryPoints: [], program: null });
-// A hook or tool server nested deeper than Packdeck reads is found before anything else looks into it, and refused on
-// its own, its neighbours in the same file untouched; its hash takes this word in place of its declaration, since
-// walking it for the hash could run out of stack.
-const NESTED = "nested too deep";
-const nestedTooDeep = refusedAs(`it nests lists or maps more than ${DEEPEST} deep, deeper than Packdeck reads`);
+// A hook or tool server nested deeper or wider than Packdeck reads is found before anything else looks into it, and
+// refused on its own, its neighbours in the same file untouched; its hash takes this word in place of its declaration,
+// since walking it for the hash could run out of stack.
+const NESTED = "nested too deep or too wide";
+const nestedTooDeep = refusedAs(`it nests lists or maps more than ${DEEPEST} deep or holds more than ${WIDEST} values in one, more than Packdeck reads`);
 // The fields Packdeck reads and writes for a hook; another, such as Codex's commandWindows or a shell choice, could
 // change what runs, so a hook setting one is refused rather than written without it.
 const HOOK_FIELDS = new Set(["type", "command", "timeout"]);
@@ -632,12 +632,30 @@ function serverPart(context: RootContext, config: string, name: string, server: 
   context.reader.checkpoint();
   const key = name;
   const base = { id: partId(context.packId, context.rootName, "server", config, key, occurrence), packId: context.packId, kind: "server" as const, root: context.rootName, alias: context.alias, config, key, label: `tool server ${name}`, entry: server, ...(occurrence !== undefined ? { occurrence } : {}) };
-  if (deeperThan(server, () => context.reader.checkpoint())) return finish(context, { ...base, command: "", launch: null, host: null }, { name, server: NESTED }, nestedTooDeep);
-  const declared = { name, server };
+  const nested = beyondLimits(server, () => context.reader.checkpoint());
+  const declared = { name, server: nested ? NESTED : server };
   const conflict = occurrence === undefined ? null : refusedAs(`another tool server in ${config} is also named ${name}, and an agent runs only one tool server of a name`);
   const done = (part: Parameters<typeof finish>[1], judged: Judged) => finish(context, part, declared, conflict ?? judged);
   const urls = URL_FIELDS.filter((field) => server[field] !== undefined);
   const url = urls.length > 0 && typeof server[urls[0]] === "string" ? (server[urls[0]] as string) : null;
+  if (nested) {
+    // What sits at the top of the declaration is still shown as read, but nothing inside it is judged or looked up, so
+    // the refusal is all it can bring.
+    const program = typeof server.command === "string" && server.command.trim() ? server.command : null;
+    const args = Array.isArray(server.args) && server.args.length <= WIDEST && server.args.every((arg) => typeof arg === "string") ? (server.args as string[]) : null;
+    const words = program ? [program, ...(args ?? [])].map((token) => canonicalRoot(token.replaceAll(ROOT_WORD, ROOT_MARK))) : null;
+    let host: string | null = null;
+    if (!program && url) {
+      try {
+        host = new URL(url).host;
+      } catch {
+        host = null;
+      }
+    }
+    const shown = program ? { command: args ? commandLine(program, args) : program, launch: args && words ? words.map((token) => token.replaceAll(ROOT_MARK, ROOT_WORD)) : null } : { command: url ?? "", launch: null };
+    return done({ ...base, ...shown, host }, nestedTooDeep);
+  }
+  context.reader.checkpoint();
   const type = server.type;
   const others = Object.keys(server).filter((field) => !SERVER_FIELDS.has(field));
   const headers = server.headers ?? server.http_headers;
@@ -709,7 +727,7 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         if (!hook || typeof hook !== "object" || Array.isArray(hook)) return;
         const entry = hook as Record<string, unknown>;
         // A hook nested too deep to read is known by its event and order alone.
-        const nested = deeperThan(entry, () => context.reader.checkpoint());
+        const nested = beyondLimits(entry, () => context.reader.checkpoint());
         const declaration = nested ? `${event}/nested` : `${event}/${sha256(canonical({ matcher: matcher ?? null, entry })).slice(0, 16)}`;
         const seen = occurrences.get(declaration) ?? 0;
         occurrences.set(declaration, seen + 1);
@@ -736,7 +754,7 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
 
 // The hooks and tool servers a file's front matter declares, as parts of their own, and what is written back as is.
 function textFile(context: RootContext, file: string, bytes: Buffer, found: ExecPart[]): TextFile {
-  const gated = gateFrontMatter(bytes);
+  const gated = gateFrontMatter(bytes, () => context.reader.checkpoint());
   const unreadable: string[] = [];
   const references: string[] = [];
   let serverList = false;
@@ -1073,16 +1091,21 @@ export const DECLARATION_FILES: { file: string; form: Target; kind: ExecPart["ki
 const TEXT_FOLDERS = ["commands", "agents", "skills", "command-skills"];
 const ROUTE_KEYS = ["hooks", "mcpServers", "commands", "agents", "skills"];
 
-// nested marks a hook or tool server too deep to read, which the audit names as one it could not check.
-type Declaration = { kind: ExecPart["kind"]; name: string; text: string; nested?: true };
+// unverified is what the audit says of a declaration, or of a place where one would be, that it could not read, such as
+// a hook or tool server too deep to read; the declarations beside it are still compared.
+type Declaration = { kind: ExecPart["kind"]; name: string; text: string; unverified?: string };
 
+const TOO_BIG = "nested too deep or too wide for Packdeck to read";
+const unverifiedAs = (kind: ExecPart["kind"], what: string): Declaration => ({ kind, name: "", text: "", unverified: what });
+// A matcher is classified once for its group, not once for each hook in it.
 const hookDeclaration = (form: Target, event: string, matcher: unknown, entry: unknown): Declaration =>
-  deeperThan(matcher) || deeperThan(entry) ? { kind: "hook", name: `hook on ${event}`, text: "", nested: true } : { kind: "hook", name: `hook on ${event}`, text: canonical({ form, kind: "hook", event, matcher: matcher ?? null, entry }) };
+  beyondLimits(entry) ? { kind: "hook", name: `hook on ${event}`, text: "", unverified: `a hook on ${event} ${TOO_BIG}` } : { kind: "hook", name: `hook on ${event}`, text: canonical({ form, kind: "hook", event, matcher: matcher ?? null, entry }) };
 const serverDeclaration = (form: Target, name: string, entry: unknown): Declaration =>
-  deeperThan(entry) ? { kind: "server", name: `tool server ${name}`, text: "", nested: true } : { kind: "server", name: `tool server ${name}`, text: canonical({ form, kind: "server", name, entry }) };
+  beyondLimits(entry) ? { kind: "server", name: `tool server ${name}`, text: "", unverified: `a tool server ${name} ${TOO_BIG}` } : { kind: "server", name: `tool server ${name}`, text: canonical({ form, kind: "server", name, entry }) };
 
-// Each hook and tool server a declaration value holds, or null when its shape is not one Packdeck writes, so it cannot
-// be told apart from one that runs something.
+// Each hook and tool server a declaration value holds, or null when the whole value is not in a shape Packdeck writes,
+// so where one declaration ends and the next begins cannot be told. An item or event whose own shape is not one
+// Packdeck writes is reported as unverified in its place, and those beside it are still read.
 function readDeclarations(form: Target, kind: ExecPart["kind"], value: unknown, inText: boolean): Declaration[] | null {
   const isMap = (item: unknown): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item);
   const out: Declaration[] = [];
@@ -1091,7 +1114,10 @@ function readDeclarations(form: Target, kind: ExecPart["kind"], value: unknown, 
     if (Array.isArray(servers) && inText) {
       for (const item of servers) {
         if (typeof item === "string") continue;
-        if (!isMap(item) || Object.keys(item).length !== 1) return null;
+        if (!isMap(item) || Object.keys(item).length !== 1) {
+          out.push(unverifiedAs("server", "a tool server list item Packdeck cannot read"));
+          continue;
+        }
         const [name, entry] = Object.entries(item)[0];
         out.push(serverDeclaration(form, name, entry));
       }
@@ -1104,11 +1130,18 @@ function readDeclarations(form: Target, kind: ExecPart["kind"], value: unknown, 
   const groupsOf = (events: unknown, grouped: boolean): boolean => {
     if (!isMap(events)) return false;
     for (const [event, list] of Object.entries(events)) {
-      if (!Array.isArray(list)) return false;
+      if (!Array.isArray(list)) {
+        out.push(unverifiedAs("hook", `the hooks on ${event} are not a list Packdeck can read`));
+        continue;
+      }
       for (const item of list) {
-        if (isMap(item) && Array.isArray(item.hooks)) for (const entry of item.hooks) out.push(hookDeclaration(form, event, item.matcher, entry));
-        else if (!grouped && isMap(item)) out.push(hookDeclaration(form, event, null, item));
-        else return false;
+        if (isMap(item) && Array.isArray(item.hooks)) {
+          // Packdeck writes a matcher as text or not at all; one in another shape, checked once here, leaves the group's
+          // hooks uncompared and is reported once.
+          if (item.matcher !== undefined && item.matcher !== null && typeof item.matcher !== "string") out.push(unverifiedAs("hook", `a group of hooks on ${event} with a matcher that is not text`));
+          else for (const entry of item.hooks) out.push(hookDeclaration(form, event, item.matcher, entry));
+        } else if (!grouped && isMap(item)) out.push(hookDeclaration(form, event, null, item));
+        else out.push(unverifiedAs("hook", `a group of hooks on ${event} Packdeck cannot read`));
       }
     }
     return true;
@@ -1116,7 +1149,8 @@ function readDeclarations(form: Target, kind: ExecPart["kind"], value: unknown, 
   if (form === "antigravity") {
     // Antigravity's file holds one map of events under each of its own keys; an event outside a group has no matcher.
     if (!isMap(value)) return null;
-    return Object.values(value).every((events) => groupsOf(events, false)) ? out : null;
+    for (const [section, events] of Object.entries(value)) if (!groupsOf(events, false)) out.push(unverifiedAs("hook", `the hooks under ${section} are not a map of events Packdeck can read`));
+    return out;
   }
   const events = inText ? value : isMap(value) ? value.hooks : null;
   return groupsOf(events, true) ? out : null;
@@ -1284,8 +1318,8 @@ export function readPayload(source: PayloadSource): Payload {
   const add = (declarations: Declaration[] | null, file: string, inText: boolean) => {
     if (declarations === null) payload.unreadable.push({ what: "hooks or tool servers Packdeck cannot read", file });
     else {
-      for (const { name, text, nested } of declarations) {
-        if (nested) payload.unreadable.push({ what: `a ${name} nested too deep for Packdeck to read`, file });
+      for (const { name, text, unverified } of declarations) {
+        if (unverified) payload.unreadable.push({ what: unverified, file });
         else payload.declarations.push({ name, file, text, inText });
       }
     }
@@ -1314,18 +1348,22 @@ export function readPayload(source: PayloadSource): Payload {
     // manifest's other routes are compared as usual.
     const deep = new Set<string>();
     const routes = Object.fromEntries(ROUTE_KEYS.map((key) => {
-      if (!deeperThan(record[key])) return [key, record[key] ?? null];
+      if (!beyondLimits(record[key])) return [key, record[key] ?? null];
       deep.add(key);
-      payload.unreadable.push({ what: `a plugin manifest's ${key} nested too deep for Packdeck to read`, file: manifest });
+      payload.unreadable.push({ what: `a plugin manifest's ${key} ${TOO_BIG}`, file: manifest });
       return [key, NESTED];
     }));
     payload.routes!.set(manifest, canonical(routes));
     const places = (key: string, found: (relative: string) => void) => {
       const value = record[key];
-      if (value === undefined || deep.has(key)) return;
+      if (value === undefined) return;
       const items = Array.isArray(value) ? value : [value];
+      // A route past what Packdeck reads is already named; the places in it that are plain text are still followed, so
+      // the files they name are audited, unless the list is too long to look through.
+      if (deep.has(key) && (!Array.isArray(value) || items.length > WIDEST)) return;
       for (const item of items) {
         const relative = typeof item === "string" ? underRoot(item) : null;
+        if (relative === null && deep.has(key)) continue;
         if (relative === null || relative === ".") payload.unreadable.push({ what: `a ${key} place Packdeck cannot follow`, file: manifest });
         else if (!named.has(`${key}\0${samePath(relative)}`)) {
           named.add(`${key}\0${samePath(relative)}`);
