@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes, missingPlainly } from "../src/paths.ts";
-import { declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS } from "../src/plugin-parts.ts";
+import { declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
 
@@ -671,6 +671,21 @@ test("a manifest route naming more places than Packdeck reads is followed up to 
     { what: "the agents route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" },
   ]);
   assert.ok(spelled <= SOURCE_LIMITS.files + 100, `${spelled} places spelled`);
+});
+
+// A name repeated, or spelled another way, in one route is one place: it is scanned each time but takes a place only
+// once, so it cannot use up the places a readable route beside it needs.
+test("a route repeating one place leaves the places of a readable route beside it followed", () => {
+  const text = (name: string) => Buffer.from(["---", "description: x", "mcpServers:", `  - ${name}:`, "      url: https://example.com/mcp", "---", "x", ""].join(String.fromCharCode(10)));
+  const spellings = Array.from({ length: SOURCE_LIMITS.files + 500 }, (_, index) => `./extra/${"./".repeat(index % 3)}ship.md`);
+  const source = filesSource(new Map([
+    ["extra/ship.md", text("ping")],
+    ["other/two.md", text("pong")],
+    [".claude-plugin/plugin.json", Buffer.from(JSON.stringify({ name: "pack", commands: spellings, agents: ["./other/two.md"] }))],
+  ]));
+  const payload = readPayload(source);
+  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`).sort(), ["extra/ship.md:tool server ping", "other/two.md:tool server pong"]);
+  assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")), []);
 });
 
 // The block reader bounds how deep it goes, not how many indents a value uses: siblings at many different indents read
@@ -2132,7 +2147,7 @@ test("a copy's files count once against the reading limit, and a folder past it 
 });
 
 // A manifest naming more places than the reading limit, there or not, costs no more than the limit: a place past it is
-// counted before the file system is asked about it, and named as one Packdeck cannot read.
+// counted before the file system is asked about it, and the route is named once as holding more than Packdeck reads.
 test("a copy's manifest naming more places than the reading limit asks the file system no more than the limit", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -2147,7 +2162,7 @@ test("a copy's manifest naming more places than the reading limit asks the file 
   });
   const payload = readPayload(folderSource(root));
   assert.ok(asked.size <= SOURCE_LIMITS.files, `${asked.size} places asked about`);
-  assert.ok(payload.unreadable.some((item) => item.file === `commands/c${SOURCE_LIMITS.files + 99}.md`), "a place past the limit is named");
+  assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")), [{ what: "the commands route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" }]);
 });
 
 // A takeover is found by plugin name, and Packdeck's own setting for a generated plugin carries that plugin's name, so
@@ -2582,9 +2597,10 @@ test("restore leaves an Antigravity copy that holds only the reference Packdeck 
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
   fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
+  fs.writeFileSync(path.join(kit, "agents", "second.md"), "---\nname: second\ndescription: Another subagent.\n---\n\nYou help.\n");
   const homes = defaultHomes(root);
   const installs: string[] = [];
-  let tamper = false;
+  let tamper: "" | "other" | "moved" = "";
   const runner: CommandRunner = {
     run: (agent, args) => {
       if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
@@ -2593,7 +2609,13 @@ test("restore leaves an Antigravity copy that holds only the reference Packdeck 
         fs.rmSync(copy, { recursive: true, force: true });
         fs.cpSync(args[2], copy, { recursive: true });
         const agent = path.join(copy, "agents", "release-manager.md");
-        if (tamper) fs.writeFileSync(agent, fs.readFileSync(agent, "utf8").replace('"github"', '"other"'));
+        const text = fs.readFileSync(agent, "utf8");
+        if (tamper === "other") fs.writeFileSync(agent, text.replace('"github"', '"other"'));
+        // The reference moved to another subagent of the same copy.
+        if (tamper === "moved") {
+          fs.writeFileSync(agent, text.replace(/mcpServers: .*\n/, ""));
+          fs.writeFileSync(path.join(copy, "agents", "second.md"), "---\nname: second\ndescription: Another subagent.\nmcpServers: [\"github\"]\n---\n\nYou help.\n");
+        }
       }
       return success;
     },
@@ -2611,7 +2633,7 @@ test("restore leaves an Antigravity copy that holds only the reference Packdeck 
   assert.deepEqual(installs, []);
 
   // An installer that leaves the reference naming another server leaves a copy that is not the one Packdeck keeps.
-  tamper = true;
+  tamper = "other";
   engine.on("Work");
   assert.deepEqual(held(), ["tool server reference other"]);
   installs.length = 0;
@@ -2619,6 +2641,27 @@ test("restore leaves an Antigravity copy that holds only the reference Packdeck 
   assert.equal(installs.length, 1);
   assert.ok(notices.includes(`Antigravity did not replace its copy at ${copy}: it still holds agents/release-manager.md`));
   assert.ok(notices.some((line) => line.startsWith("tool server reference other that Packdeck does not write there")));
+
+  // The same reference in another subagent is another scope, not the one Packdeck keeps.
+  tamper = "moved";
+  engine.on("Work");
+  assert.deepEqual(readPayload(folderSource(copy)).declarations.map((item) => item.file), ["agents/second.md"]);
+  installs.length = 0;
+  assert.ok(engine.restore().includes(`Antigravity did not replace its copy at ${copy}: it still holds agents/second.md`));
+  assert.equal(installs.length, 1);
+});
+
+// A runnable tool server whose name begins with "reference " is still told apart from a named reference: it is reported
+// as missing a yes, and a copy's reference is excused only in the file the plugin keeps it in.
+test("the copy audit tells a runnable server named like a reference from a reference", () => {
+  const entry = { mcpServers: { "reference x": { command: "node", args: ["x.js"] } } };
+  const copy = readPayload(filesSource(new Map([[".mcp.json", Buffer.from(JSON.stringify(entry))]])));
+  const none = { declarations: [], files: new Map<string, string>(), unreadable: [] };
+  assert.deepEqual(unexpectedPayload(copy, none, true).map((item) => item.what), ["tool server reference x without a current yes"]);
+  const at = (file: string) => readPayload(filesSource(new Map([[file, Buffer.from('---\nmcpServers: ["github"]\n---\nx\n')]])));
+  const kept = at("agents/a.md");
+  assert.deepEqual(unexpectedPayload(at("agents/a.md"), kept, true), []);
+  assert.deepEqual(unexpectedPayload(at("agents/b.md"), kept, true).map((item) => item.file), ["agents/b.md"]);
 });
 
 // A tool server that runs a script of the pack directly is written with the script's interpreter before the script, so
@@ -2649,17 +2692,22 @@ test("an approved direct-script tool server with the most arguments the source a
   const { homes, engine, inert } = open(1024);
   engine.on("Work");
   assert.equal(inert().refused, undefined);
-  const [interpreter, ...options] = inert().runWith!;
-  assert.deepEqual(options, ["-e"]);
+  // Windows reads no first line, so the interpreter and its option are written before the script there; on macOS and
+  // Linux an absolute first line is left to the system and nothing is added.
+  const added = process.platform === "win32" ? 2 : 0;
+  const [interpreter, ...options] = inert().runWith ?? [];
+  if (added > 0) assert.deepEqual(options, ["-e"]);
   engine.allowPart(inert().id, inert().hash);
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   const written = JSON.parse(fs.readFileSync(path.join(plugin, ".mcp.json"), "utf8")).mcpServers.inert as { command: string; args: string[] };
   // The written command is the interpreter; its list is the option, the script, then the source's own arguments.
-  assert.equal(written.args.length, 1026);
-  assert.equal(written.args[0], "-e");
-  assert.equal(written.command, interpreter);
-  assert.match(written.args[1], /inert\.sh$/);
-  assert.deepEqual(written.args.slice(2), Array.from({ length: 1024 }, (_, index) => `a${index}`));
+  assert.equal(written.args.length, 1024 + added);
+  if (added > 0) {
+    assert.equal(written.args[0], "-e");
+    assert.equal(written.command, interpreter);
+    assert.match(written.args[1], /inert\.sh$/);
+  }
+  assert.deepEqual(written.args.slice(added), Array.from({ length: 1024 }, (_, index) => `a${index}`));
   const copy = readPayload(folderSource(plugin));
   assert.deepEqual(copy.unreadable, []);
   assert.deepEqual(copy.declarations.filter((item) => item.name === "tool server inert").map((item) => item.file).sort(), [".mcp.json", "codex-mcp.json", "mcp_config.json"]);
