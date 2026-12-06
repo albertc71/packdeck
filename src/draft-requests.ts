@@ -200,9 +200,10 @@ function settingsCredential(text: string, relative: string, continuedOnly = fals
 // start of the text or of a new container, or after another code line or a fence, and is indented four columns past
 // its containers. A line that only looks like code inside a paragraph is taken as code too: code hides markup, and
 // taking too much for code only means a closing tag is cleaned like any other path.
-// html says whether HTML blocks are tracked: the markup reader needs their bounds, while the credential reader must keep
-// reading quotes, items and fences inside them, so settings there are screened whatever the markup reading is.
-function markdownBlocks(text: string, trackHtml = false): { excerpts: { format: string; body: string }[]; code: [number, number][]; html: [number, number][]; breaks: number[] } {
+// Both readers follow where an HTML block ends. The markup reader takes the lines inside one as its text, while the
+// credential reader keeps reading quotes, items and fences inside, so settings there are screened; a fence opened
+// inside a block ends with it, so it cannot take in a settings excerpt that follows.
+function markdownBlocks(text: string, markup = false): { excerpts: { format: string; body: string }[]; code: [number, number][]; html: [number, number][]; breaks: number[] } {
   const found: { format: string; body: string }[] = [];
   const code: [number, number][] = [];
   // HTML blocks opened on one line and closed on a later one, from the opening line to the end of the closing line, or to
@@ -222,7 +223,7 @@ function markdownBlocks(text: string, trackHtml = false): { excerpts: { format: 
   // Markdown makes it so: up to three spaces before a quote marker and one after it, and up to the opener's own
   // indent before each line of the block.
   type Mark = { quote: true } | { quote: false; width: number };
-  let open: { close: RegExp; marks: Mark[]; pad: number; format: string; lines: string[]; from: number; quotes: number[] } | null = null;
+  let open: { close: RegExp; marks: Mark[]; pad: number; format: string; lines: string[]; from: number; quotes: number[]; html: boolean } | null = null;
   // How many of the marks, outermost first, the line carries, and the line after them. The line's indentation is
   // counted once and consumed by offset, and a line with nothing left to read jumps to the next quote mark, whose
   // position quotes lists, so a deep nesting costs a line no more than its own length.
@@ -266,12 +267,13 @@ function markdownBlocks(text: string, trackHtml = false): { excerpts: { format: 
     if (open) {
       const { kept, rest } = enter(line, open.marks, open.quotes);
       const body = kept === open.marks.length ? rest.slice(Math.min(open.pad, /^ */.exec(rest)![0].length)) : null;
-      if (body !== null && !open.close.test(rest)) { open.lines.push(body); continue; }
+      const blockEnds = open.html && htmlClose !== null && htmlClose.test(rest);
+      if (body !== null && !blockEnds && !open.close.test(rest)) { open.lines.push(body); continue; }
       found.push({ format: open.format, body: open.lines.join("\n") });
-      literal(open.from, body !== null ? next : from);
+      literal(open.from, body !== null && !blockEnds ? next : from);
       open = null;
       codeMayStart = true;
-      if (body !== null) continue;
+      if (body !== null && !blockEnds) continue;
     }
     const entered = enter(line, containers, quoteAt);
     const closed = entered.kept < containers.length;
@@ -280,6 +282,7 @@ function markdownBlocks(text: string, trackHtml = false): { excerpts: { format: 
     // Inside an open HTML block a line is the block's text: a marker on it opens no quote or item, and no line there
     // starts another HTML block.
     const inHtml = htmlClose !== null;
+    const textOnly = inHtml && markup;
     containers.length = entered.kept;
     while (quoteAt.length > 0 && quoteAt[quoteAt.length - 1] >= entered.kept) quoteAt.pop();
     let rest = entered.rest;
@@ -292,7 +295,7 @@ function markdownBlocks(text: string, trackHtml = false): { excerpts: { format: 
     // Read once for the line as it stands: a rule never reads as items, and testing every rest left after a long run of
     // item markers would read the line again for each.
     const rule = THEMATIC.test(rest);
-    for (; !inHtml;) {
+    for (; !textOnly;) {
       const quote = /^ {0,3}>[ \t]?/.exec(rest);
       // Padding after a marker joins the item's indent when it is one to four columns
       // and something follows; five or more, or nothing after it, leave one column, so what follows is indented code
@@ -316,7 +319,7 @@ function markdownBlocks(text: string, trackHtml = false): { excerpts: { format: 
     const fence = /^([ \t]*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(rest);
     // A backtick fence's info string cannot hold a backtick, as CommonMark reads it, so ```a``` is inline code and opens
     // nothing that could take in a later settings fence.
-    if (!fence || inHtml || (fence[2][0] === "`" && rest.slice(fence[1].length + fence[2].length).includes("`"))) {
+    if (!fence || textOnly || (fence[2][0] === "`" && rest.slice(fence[1].length + fence[2].length).includes("`"))) {
       const blank = rest.trim() === "";
       let ended = blank;
       // The closing line of a comment, instruction, CDATA section, declaration or raw element opened on an earlier line
@@ -330,14 +333,14 @@ function markdownBlocks(text: string, trackHtml = false): { excerpts: { format: 
         // A comment, instruction, CDATA section, declaration or raw element that closes on its own line ends its block
         // there, so what follows can open a list; any other HTML block runs to the next blank line.
         ended = /^ {0,3}(?:<!--[^]*-->|<\?[^]*\?>|<!\[CDATA\[[^]*\]\]>|<![A-Za-z][^>]*>|<(script|pre|style|textarea)[\s>][^]*<\/\1>)/i.test(rest);
-        if (!ended && trackHtml) {
-          const kind = HTML_CLOSE.findIndex(([opener]) => opener.test(rest));
+        const kind = HTML_CLOSE.findIndex(([opener]) => opener.test(rest));
+        if (!ended) {
           htmlClose = kind === -1 ? null : HTML_CLOSE[kind][1];
-          htmlText = kind < 4;
+          htmlText = kind !== PRE;
           htmlFrom = from;
-        }
+        } else if (kind >= 4 && kind !== PRE) html.push([from, next]);
       }
-      if (!blank && /^ */.exec(rest)![0].length >= 4 && (codeMayStart || containers.length > depth)) {
+      if (!blank && /^ */.exec(rest)![0].length >= 4 && (codeMayStart || containers.length > depth) && !inHtml) {
         literal(from, next);
         codeMayStart = true;
       } else codeMayStart = ended;
@@ -349,7 +352,7 @@ function markdownBlocks(text: string, trackHtml = false): { excerpts: { format: 
     // fence after it is read on its own. A closing marker, like an opener, is indented at most three columns within
     // its containers, whatever the opener's own indent, so a marker indented further is a line of the block.
     const code = fence[1].length >= 4;
-    open = { close: new RegExp(String.raw`^ {0,3}${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks: code ? [...containers, { quote: false, width: 4 }] : [...containers], quotes: [...quoteAt], pad: code ? fence[1].length - 4 : fence[1].length, format, lines: [], from };
+    open = { close: new RegExp(String.raw`^ {0,3}${fence[2][0] === "`" ? "`" : "~"}{${fence[2].length},}[ \t]*$`), marks: code ? [...containers, { quote: false, width: 4 }] : [...containers], quotes: [...quoteAt], pad: code ? fence[1].length - 4 : fence[1].length, format, lines: [], from, html: htmlClose !== null };
   }
   if (open) {
     found.push({ format: open.format, body: open.lines.join("\n") });
@@ -780,6 +783,8 @@ const HTML_BLOCK = "address|article|aside|base|basefont|blockquote|body|caption|
 const THEMATIC = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 const HTML_START = new RegExp(String.raw`^ {0,3}<(?:!(?:--|\[CDATA\[|[A-Za-z])|\?|(?:${RAW_HTML})(?=[\s>]|$)|\/?(?:${HTML_BLOCK})(?=[\s/>]|$))`, "i");
 // What ends an HTML block that opens with one of these and runs past its own line; other HTML blocks end at a blank line.
+// Index of the pre element in HTML_CLOSE: its tags are markup, where the other blocks hold text.
+const PRE = 5;
 const HTML_CLOSE: [RegExp, RegExp][] = [[/^ {0,3}<!--/, /-->/], [/^ {0,3}<\?/, /\?>/], [/^ {0,3}<!\[CDATA\[/, /\]\]>/], [/^ {0,3}<![A-Za-z]/, />/], [/^ {0,3}<script[\s>]/i, /<\/script>/i], [/^ {0,3}<pre[\s>]/i, /<\/pre>/i], [/^ {0,3}<style[\s>]/i, /<\/style>/i], [/^ {0,3}<textarea[\s>]/i, /<\/textarea>/i]];
 const PLAIN_START =new RegExp(String.raw`${AT_LINK}(?![<\s])`, "g");
 const ESCAPED = new RegExp(String.raw`^${ESCAPABLE}$`);
