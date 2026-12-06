@@ -273,13 +273,23 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
     // columns past its container, so a line indented four or more is indented code or a paragraph's continuation
     // and starts no item, whatever follows its indent.
     let starts = false;
+    // Read once for the line as it stands: a rule never reads as items, and testing every rest left after a long run of
+    // item markers would read the line again for each.
+    const rule = THEMATIC.test(rest);
     for (;;) {
       const quote = /^ {0,3}>[ \t]?/.exec(rest);
-      const item = quote ? null : /^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+/.exec(rest);
-      if (quote) { quoteAt.push(containers.length); containers.push({ quote: true }); starts = true; }
-      else if (item) { containers.push({ quote: false, width: item[0].length }); starts = /^ *(?:[-*+]|1[.)])[ \t]+$/.test(item[0]); }
-      else break;
-      rest = rest.slice((quote ?? item)![0].length);
+      // Padding after a marker joins the item's indent when it is one to four columns
+      // and something follows; five or more, or nothing after it, leave one column, so what follows is indented code
+      // inside the item.
+      const item = quote || rule ? null : /^( {0,3}(?:[-*+]|\d{1,9}[.)]))([ \t]+)/.exec(rest);
+      let used = 0;
+      if (quote) { used = quote[0].length; quoteAt.push(containers.length); containers.push({ quote: true }); starts = true; }
+      else if (item) {
+        used = item[1].length + (item[0].length === rest.length || item[2].length > 4 ? 1 : item[2].length);
+        containers.push({ quote: false, width: used });
+        starts = /^ *(?:[-*+]|1[.)])$/.test(item[1]);
+      } else break;
+      rest = rest.slice(used);
     }
     if (starts && (containers.at(-1)!.quote || rest.trim() !== "")) breaks.push(from);
     const fence = /^([ \t]*)(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+-]*)/.exec(rest);
@@ -288,7 +298,8 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
     if (!fence || (fence[2][0] === "`" && rest.slice(fence[1].length + fence[2].length).includes("`"))) {
       const blank = rest.trim() === "";
       if (blank) breaks.push(from);
-      else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest)) breaks.push(from, next);
+      else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest) || THEMATIC.test(rest) || /^ {0,3}=+[ \t]*$/.test(rest)) breaks.push(from, next);
+      else if (HTML_START.test(rest)) breaks.push(from);
       if (!blank && /^ */.exec(rest)![0].length >= 4 && (codeMayStart || containers.length > depth)) {
         literal(from, next);
         codeMayStart = true;
@@ -450,8 +461,10 @@ const INNER = String.raw`[^"'<>|*?\\/:\r\n\t]*[^\s"'<>|*?\\/:]`;
 const FIRST = String.raw`[^\s"'<>|*?\\/:]+`;
 // A Mac or Linux folder name may hold any mark but a slash, such as a colon, quote or question mark; the first
 // folder of an unquoted Unix path is read that way, so the path is found whole rather than missed.
-// It stops at the stand-in that keeps a genuine closing tag, which is markup beside the path, not part of its name.
-const POSIX_FIRST = String.raw`(?:(?!<\uE000)[^\\/\r\n\t])*[^\s\\/]`;
+// It stops at the stand-in that keeps a genuine closing tag, which is markup beside the path, not part of its name:
+// only a whole stand-in, as keptClosers writes it, never the same characters in the text, which it has tokenized.
+const STAND_IN = String.raw`<\uE000\d+\uE000(?:\r?\n)*>`;
+const POSIX_FIRST = String.raw`(?:(?!${STAND_IN})[^\\/\r\n\t])*[^\s\\/]`;
 // A system folder's name ends at a separator or the end of the path: a first folder may hold spaces, so a name such
 // as /usr Private/plan.md is a private folder that only starts with a system word.
 const SYSTEM = "(?:usr|bin|sbin|etc|dev|proc|sys|lib|lib64)(?=/|$)";
@@ -509,53 +522,58 @@ function opensLink(text: string, at: number): boolean {
   } else if (text.slice(i + 1, at).includes(">")) return false;
   return (text[i] === "(" || text[i] === ":") && text[i - 1] === "]";
 }
-// A link title is data of its link, not markup: the text of a complete link's title, whose tags pair with nothing
-// outside it. The title follows the destination after whitespace, opens with a quote or parenthesis, closes at the
-// same kind unescaped within the block, and then the inline link's parenthesis or the end of a reference
-// definition's line follows. Only such a title is skipped; one that never closes stays text, so its tags count as
-// before. Each failed search for a closing quote is remembered, so many openers in a block read it once.
-const LINK_DESTINATION = String.raw`(?:<(?:\\.|[^<>\\\n])*>|(?:\\.|[^\s()\\]|\((?:\\.|[^\s()\\]|\((?:\\.|[^\s()\\])*\))*\))+)?(?:[ \t]+\n?[ \t]*|\n[ \t]*)(?<open>["'(])`;
-const INLINE_TITLE = new RegExp(String.raw`\]\([ \t]*\n?[ \t]*${LINK_DESTINATION}`, "y");
-const REFERENCE_TITLE = new RegExp(String.raw`\]:[ \t]*\n?[ \t]*${LINK_DESTINATION}`, "y");
-const INLINE_END = /[ \t]*\n?[ \t]*\)/y;
-const REFERENCE_END = /[ \t]*(?:\r?\n|$)/y;
-function linkTitleEnd(text: string, at: number, limit: number, failed: Map<string, { from: number; limit: number }>, startsWithLabel: () => boolean): number {
+// A link title is data of its link, not markup: its tags pair with nothing outside it. A title counts only where
+// the cleaner below finds the link complete, with the one reading of a destination and of the title and end after
+// it, quote markers and block boundaries included, and only where a label stands before the bracket: an inline
+// link's text, or a reference definition's label at the start of its line. Anything else stays text, so its tags
+// count as before. The result is where the link ends, or -1.
+const ANGLE_DESTINATION = new RegExp(String.raw`<(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])*>`, "y");
+const AT_LINK_START = new RegExp(AT_LINK, "y");
+function titledLinkEnd(text: string, at: number, quotesAt: (position: number) => number, floor: number): number {
+  AT_LINK_START.lastIndex = at;
+  const start = AT_LINK_START.exec(text);
+  if (!start) return -1;
+  const from = at + start[0].length;
+  let destination: number;
+  if (text[from] === "<") {
+    ANGLE_DESTINATION.lastIndex = from;
+    if (!ANGLE_DESTINATION.test(text)) return -1;
+    destination = ANGLE_DESTINATION.lastIndex;
+  } else {
+    if (from >= text.length || /\s/.test(text[from])) return -1;
+    const plain = plainDestination(text, from);
+    if (plain.depth > 0 || plain.at === from) return -1;
+    destination = plain.at;
+  }
   const reference = text[at + 1] === ":";
-  const pattern = reference ? REFERENCE_TITLE : INLINE_TITLE;
-  pattern.lastIndex = at;
-  const found = pattern.exec(text);
-  if (!found || (reference && !startsWithLabel())) return -1;
-  const opener = found.groups!.open;
-  const start = found.index + found[0].length - 1;
-  const close = opener === "(" ? ")" : opener;
-  const earlier = failed.get(opener);
-  if (earlier && start >= earlier.from && limit === earlier.limit) return -1;
-  let end = -1;
-  const escaped = (at: number) => {
-    let k = at - 1;
-    while (k > start && text[k] === "\\") k--;
-    return (at - 1 - k) % 2 === 1;
-  };
-  for (let j = start + 1; j < limit;) {
-    if (opener === "(") {
-      if (text[j] !== "(" && text[j] !== ")") { j++; continue; }
-    } else {
-      j = text.indexOf(close, j);
-      if (j === -1 || j >= limit) break;
+  const end = linkEnd(reference, quotesAt(from));
+  end.lastIndex = destination;
+  const found = end.exec(text);
+  if (!found?.indices?.groups?.title || !labelBefore(text, at, floor, reference)) return -1;
+  return end.lastIndex;
+}
+// Whether a label opens before the bracket at close, within the block and a thousand characters: brackets nest in
+// an inline link's text and are escaped in a reference label, which also starts its line.
+function labelBefore(text: string, close: number, floor: number, reference: boolean): boolean {
+  let depth = 0;
+  for (let i = close - 1; i >= floor && close - i <= 1000; i--) {
+    if (text[i] !== "[" && text[i] !== "]") continue;
+    let slashes = 0;
+    while (i - 1 - slashes >= floor && text[i - 1 - slashes] === "\\") slashes++;
+    if (slashes % 2 === 1) continue;
+    if (text[i] === "]") {
+      if (reference) return false;
+      depth++;
+    } else if (depth > 0) depth--;
+    else {
+      if (i === close - 1) return false;
+      if (!reference) return true;
+      let k = i - 1;
+      while (k >= 0 && (text[k] === " " || text[k] === "\t" || text[k] === ">")) k--;
+      return k < 0 || text[k] === "\n";
     }
-    if (!escaped(j)) {
-      if (text[j] === close) end = j;
-      break;
-    }
-    j++;
   }
-  if (end === -1) {
-    if (opener !== "(") failed.set(opener, { from: start, limit });
-    return -1;
-  }
-  const after = reference ? REFERENCE_END : INLINE_END;
-  after.lastIndex = end + 1;
-  return after.test(text) ? after.lastIndex : -1;
+  return false;
 }
 // The namespaced closing tags that close a tag still open before them, found in one pass from the start. Code blocks
 // are skipped whole, a code span closes within its own block as Markdown reads it, and a backtick run looks up the next run of its length in a list made once, so each part of the
@@ -577,17 +595,7 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
   const marks = /<!--|[<\\`\]]/g;
   let mark: RegExpExecArray | null = null;
   let nextBreak = 0;
-  const failed = new Map<string, { from: number; limit: number }>();
-  // Whether the line holding at starts with a reference label, found once per line.
-  let label = { from: -1, to: -1, is: false };
-  const startsWithLabel = (position: number) => () => {
-    if (position < label.from || position >= label.to) {
-      const from = text.lastIndexOf("\n", position - 1) + 1;
-      const to = text.indexOf("\n", position);
-      label = { from, to: to === -1 ? text.length + 1 : to, is: /[ \t>]*\[/y.test(text.slice(from, Math.min(text.length, from + 16))) };
-    }
-    return label.is;
-  };
+  const quotesAt = lineQuotes(text);
   block = 0;
   for (let at = 0; at < text.length;) {
     while (block < code.length && code[block][1] <= at) block++;
@@ -607,8 +615,8 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       at += 2;
     } else if (mark[0] === "]") {
       while (nextBreak < breaks.length && breaks[nextBreak] <= at) nextBreak++;
-      const limit = Math.min(nextBreak < breaks.length ? breaks[nextBreak] : text.length, blockStart);
-      const end = linkTitleEnd(text, at, limit, failed, startsWithLabel(at));
+      const floor = nextBreak > 0 ? breaks[nextBreak - 1] : 0;
+      const end = titledLinkEnd(text, at, quotesAt, floor);
       at = end === -1 ? at + 1 : end;
     } else if (mark[0] === "`") {
       let length = 1;
@@ -645,7 +653,7 @@ const KEPT = "\uE000";
 const KEPT_TOKEN = /<\uE000(\d+)\uE000(?:\r?\n)*>|\uE000(\d+)\uE001/g;
 function keptClosers(text: string): { text: string; restore: (cleaned: string) => string } {
   const closers = namespacedClosers(text);
-  if (closers.length === 0) return { text, restore: (cleaned) => cleaned };
+  if (closers.length === 0 && !text.includes(KEPT)) return { text, restore: (cleaned) => cleaned };
   const parts = [...closers.map(({ index, tag }) => ({ index, tag, mark: true })), ...[...text.matchAll(/\uE000/g)].map((found) => ({ index: found.index, tag: KEPT, mark: false }))].sort((left, right) => left.index - right.index);
   let kept = "";
   let at = 0;
@@ -670,6 +678,9 @@ function keptClosers(text: string): { text: string; restore: (cleaned: string) =
 // closing tag, such as </pre>, starts no block, so a title may continue onto it.
 const RAW_HTML = "script|pre|style|textarea";
 const HTML_BLOCK = "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul";
+// The lines that end a paragraph, shared by the link reading below and by the blocks inline spans stay within.
+const THEMATIC = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const HTML_START = new RegExp(String.raw`^ {0,3}<(?:!(?:--|\[CDATA\[|[A-Za-z])|\?|(?:${RAW_HTML})(?=[\s>]|$)|\/?(?:${HTML_BLOCK})(?=[\s/>]|$))`, "i");
 const PLAIN_START = new RegExp(String.raw`${AT_LINK}(?![<\s])`, "g");
 const ESCAPED = new RegExp(String.raw`^${ESCAPABLE}$`);
 const ENDS = new Map<string, RegExp>();
@@ -681,7 +692,7 @@ function linkEnd(reference: boolean, depth: number): RegExp {
   const space = String.raw`[ \t]*(?:${line}[ \t]*)?`;
   // A backslash escapes a mark but not a line break, which passes the block check like any other.
   const title = String.raw`(?:"(?:\\[^\r\n]|\\(?=\r?\n)|[^"\\\r\n]|${line})*"|'(?:\\[^\r\n]|\\(?=\r?\n)|[^'\\\r\n]|${line})*'|\((?:\\[^\r\n]|\\(?=\r?\n)|[^()\\\r\n]|${line})*\))`;
-  const end = new RegExp(String.raw`(?:(?=\s)${space}${title})?${reference ? String.raw`[ \t]*(?:\r?\n|$)` : String.raw`${space}\)`}`, "iy");
+  const end = new RegExp(String.raw`(?:(?=\s)${space}(?<title>${title}))?${reference ? String.raw`[ \t]*(?:\r?\n|$)` : String.raw`${space}\)`}`, "iyd");
   ENDS.set(key, end);
   return end;
 }
@@ -708,6 +719,37 @@ function quoteDepth(text: string, at: number): number {
 // An angle-bracket link that starts with a local root and was not cleaned, as one that closes is, has no known end.
 const AT_ANGLE_OPEN = new RegExp(String.raw`${AT_LINK}<`, "g");
 const openAngleLink = (text: string) => [...text.matchAll(AT_ANGLE_OPEN)].some((match) => localStart(text, match.index + match[0].length, BOUNDED_START));
+// The quote markers on the line holding a position, counted once per line however many links it holds, for
+// positions that only move forward.
+function lineQuotes(text: string): (position: number) => number {
+  let lineStart = 0;
+  let lineEnd = text.indexOf("\n");
+  let quotes = -1;
+  return (position) => {
+    if (position < lineStart) { lineStart = 0; lineEnd = text.indexOf("\n"); quotes = -1; }
+    while (lineEnd !== -1 && lineEnd < position) {
+      lineStart = lineEnd + 1;
+      lineEnd = text.indexOf("\n", lineStart);
+      quotes = -1;
+    }
+    if (quotes === -1) quotes = quoteDepth(text, lineStart);
+    return quotes;
+  };
+}
+// Where a destination written without angle brackets, starting at from, ends: at a space, an angle bracket or the
+// parenthesis that closes the link. depth is above zero when its parentheses stay open.
+function plainDestination(text: string, from: number): { at: number; depth: number } {
+  let depth = 0;
+  let at = from;
+  for (; at < text.length; at++) {
+    const char = text[at];
+    if (char === "\\" && ESCAPED.test(text[at + 1] ?? "")) at++;
+    else if (char === "(") depth++;
+    else if (char === ")" && depth-- === 0) break;
+    else if (/[\s<>]/.test(char)) break;
+  }
+  return { at, depth };
+}
 // A destination without angle brackets that starts with a local root is cleaned when its link is complete, and
 // otherwise marks the text as holding a link with no known end.
 function plainLinks(text: string, links: Links): string {
@@ -715,28 +757,12 @@ function plainLinks(text: string, links: Links): string {
   let done = 0;
   // A link start inside a local destination already read is part of that destination, so the text is read once.
   let read = -1;
-  let lineStart = 0;
-  let lineEnd = text.indexOf("\n");
-  let quotes = -1;
+  const quotesAt = lineQuotes(text);
   for (const start of text.matchAll(PLAIN_START)) {
     const from = start.index + start[0].length;
     if (from <= read || !localStart(text, from)) continue;
-    while (lineEnd !== -1 && lineEnd < from) {
-      lineStart = lineEnd + 1;
-      lineEnd = text.indexOf("\n", lineStart);
-      quotes = -1;
-    }
-    // A line's quote markers are counted once, however many links it holds.
-    if (quotes === -1) quotes = quoteDepth(text, lineStart);
-    let depth = 0;
-    let at = from;
-    for (; at < text.length; at++) {
-      const char = text[at];
-      if (char === "\\" && ESCAPED.test(text[at + 1] ?? "")) at++;
-      else if (char === "(") depth++;
-      else if (char === ")" && depth-- === 0) break;
-      else if (/[\s<>]/.test(char)) break;
-    }
+    const quotes = quotesAt(from);
+    const { at, depth } = plainDestination(text, from);
     read = at;
     const destination = text.slice(from, at);
     const end = linkEnd(start[0][1] !== "(", quotes);
@@ -792,11 +818,17 @@ const LOCAL_PATHS = [
 // after one, as in /home/ann/notes:secret, has an unknown end as well; such marks closing a sentence do not.
 const AFTER_PATH = /^(?:[,;]*[^\S\r\n]+(?:[^\s"'<>|*?\\/:,;.!?)\]}]|[.,;!?)\]}]+[^\s"'<>|*?\\/:,;.!?)\]}])|[.,;:!?)\]}"'`>\\/]*[^\s.,;:!?)\]}"'`>\\/])/;
 
+// A genuine closing tag right after a path is markup that ends it, not more of its name.
+const STAND_IN_AT = new RegExp(`^${STAND_IN}`);
+
 export function ambiguousPathIn(text: string): boolean {
   const links = { open: false };
   const cleaned = angleLinks(quotedPaths(keptClosers(text).text), links);
   return links.open || openAngleLink(cleaned) ||
-    UNQUOTED.some((at) => [...cleaned.matchAll(LOCAL_PATHS[at])].some((match) => AFTER_PATH.test(cleaned.slice(match.index + match[0].length))));
+    UNQUOTED.some((at) => [...cleaned.matchAll(LOCAL_PATHS[at])].some((match) => {
+      const after = cleaned.slice(match.index + match[0].length);
+      return !STAND_IN_AT.test(after) && AFTER_PATH.test(after);
+    }));
 }
 
 export const AMBIGUOUS_PATH = "names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it";
