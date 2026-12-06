@@ -1541,6 +1541,21 @@ test("a namespaced opener whose quoted attribute never closes is unverified, so 
   assert.ok(request.stdout.includes("foo <<local path>> then"), request.stdout.slice(-400));
   assert.ok(request.stdout.includes("bar </svg:v1> end."), request.stdout.slice(-400));
 });
+test("a rejected opener is read as ordinary text and a quoted pre opener only the owner can read is verified", (t) => {
+  const { env } = workspace(t);
+  const build = (text: string) => {
+    const built = run(env, "stage", "build", "--text", text, "--json");
+    assert.equal(built.status, 0, built.stderr);
+    return run(env, "request", JSON.parse(built.stdout).id).stdout;
+  };
+  const rejected = build("Rejected <svg:w1 a=\"`x> q <svg:p1> y </svg:p1> `z` end.");
+  assert.ok(!rejected.includes("</svg:p1>"), rejected.slice(-400));
+  const owned = build("> <pre>\n> <svg:q1\n> a=\"x\">y</svg:q1>\n> </pre>");
+  assert.ok(owned.includes("y</svg:q1>"), owned.slice(-400));
+  // Only the owner reads the attribute whole: on source the first continuation marker would end the tag and pair the closer inside the value.
+  const inValue = build("> <pre>\n> <svg:q2\n> b=\"</svg:q2>\">z\n> </pre>");
+  assert.ok(!inValue.includes("</svg:q2>"), inValue.slice(-400));
+});
 test("the packdeck command refuses nested credentials and punctuated paths, keeps a marked file handed back, and reports cleanup and lock trouble beside a saved step", (t) => {
   const { dir, env } = workspace(t);
   const nested = run(env, "stage", "build", "--text", "Use these settings:\n> ```properties\n> db.password   cli-hunter2\n> ```", "--json");
