@@ -1243,7 +1243,6 @@ export function folderSource(folder: string): PayloadSource {
   // Looking up a spelling has a limit of its own, apart from the files counted, so a name spelled another way and the
   // file it names cost one place against the reading limit, not two.
   const spellings = new Map<string, string>();
-  const unasked = new Set<string>();
   let probes = SOURCE_LIMITS.files;
   let base: string | null = null;
   const spell = (relative: string): string => {
@@ -1251,10 +1250,11 @@ export function folderSource(folder: string): PayloadSource {
     const known = spellings.get(plain);
     if (known !== undefined) return known;
     let spelled = plain;
-    // A path past the lookup limit keeps its own spelling unasked and is marked, so a reader does not take it for a place
-    // of its own.
-    if (probes <= 0) unasked.add(plain);
-    const stats = probes > 0 ? (probes -= 1, look(plain)) : null;
+    // A path past the lookup limit keeps its own spelling unasked and is not remembered, so a reader that asks
+    // `unchecked` does not take it for a place of its own and the names it skips cost no state.
+    if (probes <= 0) return plain;
+    probes -= 1;
+    const stats = look(plain);
     if (stats !== null && stats !== "unreadable") {
       try {
         base ??= fs.realpathSync.native(folder);
@@ -1278,7 +1278,7 @@ export function folderSource(folder: string): PayloadSource {
   };
   return {
     spell,
-    unchecked: (relative: string) => unasked.has(samePath(relative)),
+    unchecked: (relative: string) => probes <= 0 && !spellings.has(samePath(relative)),
     // A path counts against the limit before the file system is asked about it, so a manifest naming more places than
     // the limit, there or not, costs no more than the limit in reads, as in spelling lookups.
     read: (relative) => once(reads, relative, () => {
