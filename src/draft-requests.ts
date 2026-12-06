@@ -436,18 +436,22 @@ const cleanAngle = (destination: string) => localDestination(destination, BOUNDE
 // whole even when it names a single folder. A closing tag stays: a tag name alone, such as </b>, or a namespaced
 // one, such as </svg:path>, that closes an opening tag still open before it; a colon is otherwise a mark a folder
 // name may hold. A self-closing tag such as <svg:path/>, or one that never reaches its bracket, opens nothing.
+// A tag may run over lines and end with any XML white space before its bracket, as in <svg:rect\n x="1"> and
+// </svg:rect >. Tag-shaped text inside an HTML comment is not markup, so it opens and closes nothing; a comment
+// that never closes runs to the end of the text.
 const ANGLE_PATH = new RegExp(String.raw`(?<=<)(?:\\${ESCAPABLE}|\\(?!${ESCAPABLE})|[^<>\\\r\n])+(?=>)`, "g");
 const CLOSING_TAG = /^\/[A-Za-z][A-Za-z0-9-]*[ \t]*$/;
-const NAMESPACED_TAG = /<(\/?)([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)([ \t]+[^<>\r\n]*?)?([ \t]*\/)?[ \t]*>/g;
+const NAMESPACED_TAG = /<!--[\s\S]*?(?:-->|$)|<(\/?)([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)(?=[\s/>])([^<>]*)>/g;
 // The namespaced closing tags of a text, by where each starts and ends, found in one pass from the start.
 function namespacedClosers(text: string): [number, number][] {
   const open = new Map<string, number>();
   const closers: [number, number][] = [];
   for (const tag of text.matchAll(NAMESPACED_TAG)) {
-    const [whole, closing, name, attributes, selfClosing] = tag;
+    const [whole, closing, name, rest] = tag;
+    if (name === undefined) continue;
     if (!closing) {
-      if (!selfClosing) open.set(name, (open.get(name) ?? 0) + 1);
-    } else if (!attributes && !selfClosing && (open.get(name) ?? 0) > 0) {
+      if (!/\/\s*$/.test(rest)) open.set(name, (open.get(name) ?? 0) + 1);
+    } else if (rest.trim() === "" && (open.get(name) ?? 0) > 0) {
       open.set(name, open.get(name)! - 1);
       closers.push([tag.index, tag.index + whole.length]);
     }
@@ -475,9 +479,11 @@ function betweenClosers(text: string): { at: number; part: string }[] {
 // so a link wrapped that way is complete. Each such line must stay in the link's block: it carries the same quote
 // markers as the destination's line, or none as a lazy continuation, and starts no new block - a blank line, a
 // deeper quote, a heading, a fence, a list item, a rule or an HTML block that may break into a paragraph (a comment,
-// a processing instruction, a declaration, or one of Markdown's block tags, opening or closing, in any letter case)
-// - whose punctuation could otherwise close the link.
-const HTML_BLOCK = "script|pre|style|textarea|address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul";
+// a processing instruction, a declaration, a raw element's opening tag such as <pre>, or one of Markdown's block
+// tags, opening or closing, in any letter case) - whose punctuation could otherwise close the link. A raw element's
+// closing tag, such as </pre>, starts no block, so a title may continue onto it.
+const RAW_HTML = "script|pre|style|textarea";
+const HTML_BLOCK = "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul";
 const PLAIN_START = new RegExp(String.raw`${AT_LINK}(?![<\s])`, "g");
 const ESCAPED = new RegExp(String.raw`^${ESCAPABLE}$`);
 const ENDS = new Map<string, RegExp>();
@@ -485,7 +491,7 @@ function linkEnd(reference: boolean, depth: number): RegExp {
   const key = `${reference}:${depth}`;
   const cached = ENDS.get(key);
   if (cached) return cached;
-  const line = String.raw`\r?\n(?:(?:[ \t]*>){${depth}}|(?![ \t]*>))(?![ \t]*(?:\r?\n|$|>|#{1,6}(?:[ \t]|$)|\x60{3}|~{3}|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|[-=]+[ \t]*(?:\r?\n|$)|(?:[*_][ \t]*){3,}(?:\r?\n|$)|<(?:!(?:--|\[CDATA\[|[A-Za-z])|\?|\/?(?:${HTML_BLOCK})(?=[\s/>]|$))))`;
+  const line = String.raw`\r?\n(?:(?:[ \t]*>){${depth}}|(?![ \t]*>))(?![ \t]*(?:\r?\n|$|>|#{1,6}(?:[ \t]|$)|\x60{3}|~{3}|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|[-=]+[ \t]*(?:\r?\n|$)|(?:[*_][ \t]*){3,}(?:\r?\n|$)|<(?:!(?:--|\[CDATA\[|[A-Za-z])|\?|(?:${RAW_HTML})(?=[\s>]|$)|\/?(?:${HTML_BLOCK})(?=[\s/>]|$))))`;
   const space = String.raw`[ \t]*(?:${line}[ \t]*)?`;
   // A backslash escapes a mark but not a line break, which passes the block check like any other.
   const title = String.raw`(?:"(?:\\[^\r\n]|\\(?=\r?\n)|[^"\\\r\n]|${line})*"|'(?:\\[^\r\n]|\\(?=\r?\n)|[^'\\\r\n]|${line})*'|\((?:\\[^\r\n]|\\(?=\r?\n)|[^()\\\r\n]|${line})*\))`;
@@ -497,7 +503,9 @@ function linkEnd(reference: boolean, depth: number): RegExp {
 // separator and system folder. Judging only that much keeps each judgement short however long the line is, and an
 // escaped root such as C\:\Plans.md is judged with its escapes read, as a complete destination is.
 // Spaces stay in it, as a first folder may hold them, so /usr Private.md is not taken for the system folder /usr.
-const LINK_PREFIX = /[A-Za-z0-9_.~$\\-]*[^<>)\r\n]{0,16}/y;
+// A run of spaces on the line counts as one character, so padding such as </        Private.md cannot use up the
+// prefix before the name that shows the root is local.
+const LINK_PREFIX = /[A-Za-z0-9_.~$\\-]*(?:[^<>)\s]|[^\S\r\n]+(?![^\S\r\n])){0,16}/y;
 function localStart(text: string, from: number, start = LOCAL_START): boolean {
   LINK_PREFIX.lastIndex = from;
   return localDestination(LINK_PREFIX.exec(text)?.[0] ?? "", start);
@@ -567,10 +575,10 @@ const FILE_URL = 1;
 // drive-root.
 const UNQUOTED = [FILE_URL, 2, 3, 4, 5, 6];
 // A quoted name straight under the root, as in "/Secret Plans.md" or "\Plans.md", is a path too when it reads as a
-// file or folder name, holding a dot or a space and none of the marks a Windows name cannot hold, its first one
+// file or folder name, holding a dot or any kind of space and none of the marks a Windows name cannot hold, its first one
 // starting with a space or not, as in "/ Secret Plans.md"; a quoted slash
 // command such as `/review` or a pattern such as "\s.*" stays as written.
-const QUOTED_FILE = String.raw`(?=[^"'\x60<>|*?\\/\r\n]*[ .])[^"'\x60<>|*?\\/\r\n]+\k<q>`;
+const QUOTED_FILE = String.raw`(?=[^"'\x60<>|*?\\/\r\n]*(?:\.|[^\S\r\n]))[^"'\x60<>|*?\\/\r\n]+\k<q>`;
 const LOCAL_PATHS = [
   new RegExp(String.raw`(?<q>\\*["'\x60])(?=[A-Za-z]:${SEP}|(?:\\{2,}|//)${FIRST}|/(?!${SYSTEM})(?=${SPACES}(?!\k<q>)\S)(?:(?:(?!\k<q>)[^\\/\r\n])+/|${QUOTED_FILE})|/root(?![\w-])|${HOME}${SEP}|\\(?!\\)(?:${SPACES}[A-Za-z0-9_$][A-Za-z0-9_$.-]+\\|(?=${SPACES}[A-Za-z0-9_$])${QUOTED_FILE})|file:)(?:(?!\k<q>)[^\r\n])*?(?=\k<q>)`, "g"),
   new RegExp(String.raw`\bfile:(?://[^\s/"'<>]*)?/[^\s"'<>]*?(?=[.,;:!?)\]]*(?:[\s"'<>]|$))`, "gi"),
