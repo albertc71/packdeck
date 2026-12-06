@@ -63,7 +63,7 @@ export const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : 
 
 // The engine reports each agent's reload step as "Agent: run …" or "Agent: start a …", and the three agents Packdeck
 // switches get a chip each. Other lines it starts with an agent's name, such as a Codex plugin it cannot manage,
-// are long warnings that go to the plain notice, where they wrap. The sidebar always shows Grok as scan only,
+// are long warnings that go to the plain notice, where they wrap. The sidebar always shows Grok as Installed-only,
 // so the engine's fixed Grok line is not repeated.
 export const RELOAD_AGENTS = ["Claude Code", "Codex", "Antigravity"]
 export function report(result: any): { reload: Reload[]; notice: string } {
@@ -73,7 +73,7 @@ export function report(result: any): { reload: Reload[]; notice: string } {
     const agent = RELOAD_AGENTS.find((name) => effect.startsWith(`${name}: `))
     const step = agent && effect.slice(agent.length + 2)
     if (agent && step && /^(?:run |start a )/.test(step)) reload.push({ agent, step })
-    else if (!effect.startsWith("Grok Build: profile and skill switches are unavailable")) lines.push(effect)
+    else if (!effect.startsWith("Grok Build: profiles and settings stay untouched")) lines.push(effect)
   }
   for (const item of (value?.commands ?? []) as Array<{ code: number; command: string; stderr?: string; stdout?: string }>) {
     if (item.code !== 0) lines.push(`${item.command}: ${item.stderr || item.stdout}`)

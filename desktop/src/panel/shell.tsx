@@ -72,7 +72,7 @@ export function PanelSidebar() {
       <SidebarFooter className="gap-1.5 border-t border-sidebar-border">
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Agents</Cap>
         {RELOAD_AGENTS.map((name) => { const h = hint(name); return agent(name, false, h && shortStep(h.step), h?.step) })}
-        {agent("Grok Build", true, "scan only", undefined, "Grok Build: scan only")}
+        {agent("Grok Build", true, "Installed", undefined, "Grok Build: profiles and settings stay untouched; toggle skills in Installed")}
       </SidebarFooter>
     </Sidebar>
   )
