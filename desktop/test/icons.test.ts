@@ -1,5 +1,4 @@
-// Tests for the Packdeck Stacked Deck icon assets, deterministic generator, and build/manifest wiring
-// from the PACK-81 Concept A plan.
+// Checks deterministic Stacked Deck icon asset generation, invalid SVG rejection, and build/manifest wiring.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";

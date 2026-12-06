@@ -14,6 +14,8 @@ npm start          # build and open the app
 npm run test:e2e   # drive the panel in the app with scratch settings
 npm run gallery    # open the design system gallery
 npm run test:ui    # check the design system in the gallery
+npm run icons      # regenerate PNG, ICO, and ICNS assets from assets/icon.svg
+npm run test:icons # check deterministic icon generation and build/manifest wiring
 npm run dist       # build installers for this system
 ```
 
@@ -42,7 +44,7 @@ From this folder, run `npx shadcn add <component>`, for example `npx shadcn add 
 
 ### Use the colours
 
-Write the colour names as Tailwind classes, such as `bg-background`, `text-muted-foreground`, `border-border`, `bg-brand-soft` or `text-warning-foreground`. Never write a colour value in a component. The window follows the system's light or dark theme. Each name has a light and a dark value in `globals.css`. `data-theme="light"` or `data-theme="dark"` on an element sets one theme for that element and everything inside it.
+Write the colour names as Tailwind classes, such as `bg-background`, `text-muted-foreground`, `border-border`, `bg-brand-soft` or `text-warning-foreground`. Never write a colour value in a component, except for `PackdeckLogo` in `src/ui/components/packdeck-brand.tsx`, which keeps the fixed Stacked Deck brand colours to match `assets/icon.svg`. The window follows the system's light or dark theme. Each name has a light and a dark value in `globals.css`. `data-theme="light"` or `data-theme="dark"` on an element sets one theme for that element and everything inside it.
 
 | Names | Use |
 | --- | --- |
@@ -60,4 +62,4 @@ Body text is 13 px. Text is set in Geist (Latin and Latin Extended, about 46 KB,
 
 ### Build
 
-`build.mjs` has a `buildUi(entry, outdir)` step for a design system page. It bundles the TSX entry with esbuild into `<entry>.js` and builds `globals.css` with the Tailwind CLI into `ui.css`, which reads class names only from `src/ui` and `src/panel`. It also copies the Geist files into `fonts`. `npm run build` runs it for the panel, so `dist/panel` holds `panel.html`, `panel.js`, `ui.css` and `fonts`. The panel tests in the repository's `test` folder build the same page into a scratch folder with `node build.mjs --panel <folder>`, leaving `dist` alone, and load that `panel.js`. They need `npm install` both in the repository's top folder and in this one.
+`build.mjs` has a `buildUi(entry, outdir)` step for a design system page. It bundles the TSX entry with esbuild into `<entry>.js` and builds `globals.css` with the Tailwind CLI into `ui.css`, which reads class names only from `src/ui` and `src/panel`. It also copies the Geist files into `fonts`. `npm run build` runs it for the panel, so `dist/panel` holds `panel.html`, `panel.js`, `ui.css` and `fonts`, and copies `assets/icon.png` and `assets/icon.ico` into `dist` (and `dist-gallery` for `--gallery`). `assets/icon.svg` is the master source for the app icons; keep it in step with `PackdeckLogo` and run `npm run icons` to regenerate `icon.png`, `icon-256.png`, `icon.ico`, and `icon.icns`. The panel tests in the repository's `test` folder build the same page into a scratch folder with `node build.mjs --panel <folder>`, leaving `dist` alone, and load that `panel.js`. They need `npm install` both in the repository's top folder and in this one.
