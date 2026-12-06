@@ -1546,15 +1546,19 @@ test("a rejected opener is read as ordinary text and a quoted pre opener only th
   const build = (text: string) => {
     const built = run(env, "stage", "build", "--text", text, "--json");
     assert.equal(built.status, 0, built.stderr);
-    return run(env, "request", JSON.parse(built.stdout).id).stdout;
+    const request = run(env, "request", JSON.parse(built.stdout).id);
+    assert.equal(request.status, 0, request.stderr);
+    return request.stdout;
   };
   const rejected = build("Rejected <svg:w1 a=\"`x> q <svg:p1> y </svg:p1> `z` end.");
-  assert.ok(!rejected.includes("</svg:p1>"), rejected.slice(-400));
+  assert.ok(!rejected.includes("</svg:p1>") && rejected.includes("y <<local path>> `z` end."), rejected.slice(-400));
+  const rejectedCloser = build("Rejected <svg:c1> a </svg:c1 `x> then <svg:p2> y </svg:p2> `z` end.");
+  assert.ok(!rejectedCloser.includes("</svg:p2>") && rejectedCloser.includes("y <<local path>> `z` end."), rejectedCloser.slice(-400));
   const owned = build("> <pre>\n> <svg:q1\n> a=\"x\">y</svg:q1>\n> </pre>");
   assert.ok(owned.includes("y</svg:q1>"), owned.slice(-400));
   // Only the owner reads the attribute whole: on source the first continuation marker would end the tag and pair the closer inside the value.
   const inValue = build("> <pre>\n> <svg:q2\n> b=\"</svg:q2>\">z\n> </pre>");
-  assert.ok(!inValue.includes("</svg:q2>"), inValue.slice(-400));
+  assert.ok(!inValue.includes("</svg:q2>") && inValue.includes("<<local path>>"), inValue.slice(-400));
 });
 test("the packdeck command refuses nested credentials and punctuated paths, keeps a marked file handed back, and reports cleanup and lock trouble beside a saved step", (t) => {
   const { dir, env } = workspace(t);
