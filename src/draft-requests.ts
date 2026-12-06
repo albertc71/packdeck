@@ -803,17 +803,16 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
     }
     return pieces[low];
   };
-  // A start tag at at that ends before limit, read as its owner reads it: where the owner strips quote markers, a tag over
-  // several lines is read on the owner's content, so a continuation line's marker is never taken for the tag's own
-  // bracket and a tag inside pre may run to the owner's end.
+  // A start tag at at that ends before limit, read as its owner reads it: where the owner strips quote markers, the tag
+  // is read on the owner's content whether or not the source holds a match, so a continuation line's marker is never
+  // taken for the tag's own bracket and a tag inside pre may run to the owner's end.
   const tagAt = (at: number, limit: number, owned: number): { length: number; name: string } | null => {
-    START_TAG.lastIndex = at;
-    const found = START_TAG.exec(text);
-    if (owned <= 0 && (!found || !found[0].includes("\n"))) {
+    const quotes = owned !== -1 ? owned : quotesFor(at, -1);
+    if (quotes <= 0) {
+      START_TAG.lastIndex = at;
+      const found = START_TAG.exec(text);
       return found && at + found[0].length <= limit ? { length: found[0].length, name: found.groups!.name } : null;
     }
-    const quotes = owned > 0 ? owned : quotesFor(at, owned);
-    if (quotes <= 0) return found && at + found[0].length <= limit ? { length: found[0].length, name: found.groups!.name } : null;
     const { content, pieces } = ownerView(at, limit, quotes);
     const first = pieceAt(pieces, at, 1);
     START_TAG.lastIndex = first[0] + (at - first[1]);
