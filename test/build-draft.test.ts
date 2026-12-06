@@ -689,6 +689,8 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/notes/team.md", "Use secret: example-7Qz2k for the team account.\n");
   // Words after a field name may be the value, as a passphrase is, and a value holding a field name is still a value.
   write("skills/deploy/notes/passphrase.md", "Unlock the vault with passphrase: correct horse battery staple\n");
+  // Prose names a value with a verb as well as a colon.
+  write("skills/deploy/notes/prose-passphrase.md", "The passphrase is correct horse prose staple\n");
   write("skills/deploy/settings/db.yaml", "database:\n  password: dbpassword2026\n");
   // A settings file is read as its format reads it: a value is the whole rest of its line, a JSON value may sit on
   // the next line, and a value that goes on below its line cannot be read safely.
@@ -769,6 +771,7 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/overindented-close.md", "looks like it holds a credential"],
     ["skills/deploy/notes/padded-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/passphrase.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/prose-passphrase.md", "looks like it holds a credential"],
     ["skills/deploy/notes/punctuated.md", "looks like it holds a credential"],
     ["skills/deploy/notes/quoted-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/quoted-list-excerpt.md", "looks like it holds a credential"],
@@ -793,8 +796,8 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/settings/spaced.properties", "looks like it holds a credential"],
     ["skills/deploy/settings/split.yaml", "looks like it holds a credential"],
   ]);
-  assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|correct horse|dbpassword2026|hunter2|p@ss|7Qz2k/);
-  for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in", "Open it with passphrase: correct horse battery staple", "Set password: dbpassword2026", "Set secret: required hunter2 first",
+  assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|correct horse|prose staple|dbpassword2026|hunter2|p@ss|7Qz2k/);
+  for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in", "Open it with passphrase: correct horse battery staple", "The passphrase is correct horse battery staple", "Set password: dbpassword2026", "Set secret: required hunter2 first",
     // Settings pasted into the request hold a value below its key, or continued past its line, as a file does.
     "Use these settings:\ndatabase:\n  password:\n    pasted-hunter2", "Use these settings:\n\"spring.datasource.password\":\n{\"value\": \"pasted-hunter2\"}", "Use db.password=\\\n  pasted-hunter2", "Use these settings:\n```properties\ndb.password   pasted-hunter2\n```",
     "Use these settings:\n> ```properties\n> db.password   pasted-hunter2\n> ```", "Use these settings:\n- ```properties\n  db.password   pasted-hunter2\n  ```",
