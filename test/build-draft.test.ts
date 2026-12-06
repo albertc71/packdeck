@@ -226,6 +226,28 @@ process.stdout.write(JSON.stringify({ bytes: Buffer.byteLength(text), same: with
   assert.deepEqual(JSON.parse(child.stdout), { bytes: 128 * 1024, same: true, ambiguous: false });
 });
 
+// Each line walks the containers an earlier line opened, and a blank line or one with indentation to spare used to
+// walk all of them again, so a long run of list markers followed by lines to the size cap took most of a minute.
+test("a file at the size cap holding thousands of nested containers is screened in bounded time, and markup after it still counts", () => {
+  const screen = `import { withoutLocalPaths, ambiguousPathIn } from ${JSON.stringify(new URL("../src/draft-requests.ts", import.meta.url).href)};
+const cap = 128 * 1024;
+const tail = "<svg:g>kept</svg:g> beside /usr/bin/env.\\n";
+const fit = (head, line) => head + line.repeat(Math.floor((cap - head.length - tail.length) / line.length)) + "x".repeat((cap - head.length - tail.length) % line.length) + tail;
+const shapes = {
+  blankLines: fit("- ".repeat(20000) + "x\\n", "\\n"),
+  indentedLines: fit("- ".repeat(8000) + "x\\n", " ".repeat(16000) + "y\\n"),
+  bareQuotes: fit("> ".repeat(20000) + "x\\n", ">\\n"),
+};
+const result = {};
+for (const [name, text] of Object.entries(shapes)) result[name] = { bytes: Buffer.byteLength(text), same: withoutLocalPaths(text, process.argv[1]) === text, ambiguous: ambiguousPathIn(text) };
+process.stdout.write(JSON.stringify(result));`;
+  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", screen, os.tmpdir()], { encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" });
+  assert.equal(child.error, undefined, "screening finished within 20 seconds");
+  assert.equal(child.status, 0, child.stderr);
+  const shape = { bytes: 128 * 1024, same: true, ambiguous: false };
+  assert.deepEqual(JSON.parse(child.stdout), { blankLines: shape, indentedLines: shape, bareQuotes: shape });
+});
+
 test("a saved reply is reported saved even when what an earlier validate left cannot be removed", (t) => {
   const { env, engine } = workspace(t);
   const draft = engine.stageBuild("Release notes", [], "skill") as Build;
@@ -858,6 +880,18 @@ test("a review request names no absolute path of any computer, and shares only t
     // destination is that destination.
     "Titled tag: [notes](/TitleTag.md \"<svg:path>t</svg:path>\").",
     "Destination closer: <svg:a>x [y](</svg:a>).",
+    // A list-looking line in indented code opens no markup; a backtick run in one block pairs with none in another;
+    // a stand-in character in the text is kept; a genuine closer beside a path is not part of the path.
+    "",
+    "    - <svg:h>",
+    "",
+    "List code tag: </svg:h>.",
+    "Span `x",
+    "",
+    "Across blocks: <svg:g>y</svg:g> and `z`.",
+    "Adjacent: <svg:g>See /x</svg:g>/Folder/Adjacent.md.",
+    "Mark: x\uE000 <svg:g>a</svg:g> beside /usr/bin/env.",
+    "Title opener: [notes](/TitleOpen.md \"<svg:q>\") then </svg:q>.",
   ];
   write("skills/notes/SKILL.md", skillText("notes", "Keeps notes.", lines.join("\n") + "\n"));
   // A path without quotes that runs on into more words cannot be cleaned without guessing where it ends, even after a
@@ -898,7 +932,7 @@ test("a review request names no absolute path of any computer, and shares only t
   }
   assert.doesNotMatch(security.prompt.text, /Secret|Plans live|Escaped Plans|Short Plans|Drive Plans/);
   assert.match(security.prompt.text, /Source: ~\./);
-  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget", "team:alpha", "it's mine", "angle ledger", "/srv", "Angle Budget", "Padded Budget", "Quoted Budget", "Escaped Budget", "Escaped Root", "Drive Root", "Quoted Root", "Quoted Drive", "PlainRoot", "PlainDrive", "PlainRef", "PlainNested", "PlainWrapped", "EscapedDrive", "SystemQuoted", "SystemAngle", "PlainTitled", "Title Path", "CrossedBlock", "Standalone", "EscapedWrap", "CrossedEscape", "CrossedHtml", "Quoted Lead", "Drive Lead", "BangTitle", "NbspLead", "RawClose", "Padded Plans", "Wide", "My Attr", "TitleTag", "</svg:a>"]) {
+  for (const local of [source, os.tmpdir(), "Secret Plans", "client-acme", "fileserver", "morgan", "Morgan", "/root", "Backup", "E:/share", "D:\\\\Projects", "client-ledger", "acme corp", "Acme Corp", "secret plan", "plan for 2027", "file server", "team docs", "board review", "board plans", "next year", "notes-cache", "Private Client", "ledger", "Archive", "budget", "team:alpha", "it's mine", "angle ledger", "/srv", "Angle Budget", "Padded Budget", "Quoted Budget", "Escaped Budget", "Escaped Root", "Drive Root", "Quoted Root", "Quoted Drive", "PlainRoot", "PlainDrive", "PlainRef", "PlainNested", "PlainWrapped", "EscapedDrive", "SystemQuoted", "SystemAngle", "PlainTitled", "Title Path", "CrossedBlock", "Standalone", "EscapedWrap", "CrossedEscape", "CrossedHtml", "Quoted Lead", "Drive Lead", "BangTitle", "NbspLead", "RawClose", "Padded Plans", "Wide", "My Attr", "TitleTag", "Folder/Adjacent", "</svg:h>", "TitleOpen", "</svg:q>", "</svg:a>"]) {
     assert.equal(security.prompt.text.includes(local), false, local);
   }
   // The checks name a link target only up to its first space, so a finding about </Angle Budget.md> would name /Angle.
@@ -908,7 +942,7 @@ test("a review request names no absolute path of any computer, and shares only t
   assert.match(security.prompt.text, /Home: <local path>\.\\nUser home: <local path>\.\\nDrive root: <local path>\./);
   assert.match(security.prompt.text, /Link: <local path>\.\\nHost link: <local path>\./);
   assert.match(security.prompt.text, /Quoted Unix: \\"<local path>\\" and '<local path>'\./);
-  assert.match(security.prompt.text, /Client: ~\.\\nLedger: ~\.\\nCode tag: `<svg:path>` then <<local path>>\.\\nEscaped tag: \\\\<svg:path> then <<local path>>\.\\nNbsp closer: <svg:circle><<local path>>\.\\n~~~\\n<svg:path>\\n~~~\\nFenced tag: <<local path>>\.\\n\\n    <svg:path>\\n\\nIndented tag: <<local path>>\.\\nAttribute: <svg:path d=\\"<local path>\\"><\/svg:path>\.\\n```\\n<svg:path>\\n````\\nLong fence tag: <<local path>>\.\\n> ~~~\\n> <svg:path>\\n\\nQuoted fence tag: <<local path>>\.\\n~~~\\n~~~\\nEmpty fence: <svg:g>kept<\/svg:g>\.\\nTitled tag: \[notes\]\(<local path> \\"<svg:path>t<\/svg:path>\\"\)\.\\nDestination closer: <svg:a>x \[y\]\(<<local path>>\)\./);
+  assert.match(security.prompt.text, /Client: ~\.\\nLedger: ~\.\\nCode tag: `<svg:path>` then <<local path>>\.\\nEscaped tag: \\\\<svg:path> then <<local path>>\.\\nNbsp closer: <svg:circle><<local path>>\.\\n~~~\\n<svg:path>\\n~~~\\nFenced tag: <<local path>>\.\\n\\n    <svg:path>\\n\\nIndented tag: <<local path>>\.\\nAttribute: <svg:path d=\\"<local path>\\"><\/svg:path>\.\\n```\\n<svg:path>\\n````\\nLong fence tag: <<local path>>\.\\n> ~~~\\n> <svg:path>\\n\\nQuoted fence tag: <<local path>>\.\\n~~~\\n~~~\\nEmpty fence: <svg:g>kept<\/svg:g>\.\\nTitled tag: \[notes\]\(<local path> \\"<svg:path>t<<local path>>\\"\)\.\\nDestination closer: <svg:a>x \[y\]\(<<local path>>\)\.\\n\\n    - <svg:h>\\n\\nList code tag: <<local path>>\.\\nSpan `x\\n\\nAcross blocks: <svg:g>y<\/svg:g> and `z`\.\\nAdjacent: <svg:g>See \/x<\/svg:g><local path>\.\\nMark: x\uE000 <svg:g>a<\/svg:g> beside \/usr\/bin\/env\.\\nTitle opener: \[notes\]\(<local path> \\"<svg:q>\\"\) then <<local path>>\./);
   assert.doesNotMatch(security.prompt.text, /MIT License|Write notes\.|Built in/);
   const compatibility = engine.draftRequest(staged.id, undefined, { review: "compatibility" }) as Request;
   assert.deepEqual(compatibility.shared.map((file) => file.path), ["skills/notes/SKILL.md"]);
@@ -1403,11 +1437,11 @@ test("the packdeck command refuses nested credentials and punctuated paths, keep
   assert.equal(commentedList.status, 1);
   assert.match(commentedList.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${commentedList.stdout}${commentedList.stderr}`, /hunter2/);
-  const plainLink = run(env, "stage", "build", "--text", "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(2026(draft)).md \"Notes\"), [wrapped](/PlainWrapped.md\n\"Wrapped notes\"\n), [titled](/PlainTitled.md\n\"/Title Path.md\"\n) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md\nKeep \"/usr Private/SystemQuoted.md\" apart from /usr/bin/env.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </ Wide Standalone>.\nKeep \"/ Quoted Lead.md\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\nKeep [escaped](/EscapedWrap.md \"Wrapped\\\nnotes\").\nKeep [bang](/BangTitle.md \"Wrapped\n<! wow\").\nKeep \"/ NbspLead\".\nKeep <!-- <svg:path> --> then </svg:path>.\nKeep <svg:rect\n  x=\"1\"></svg:rect > beside /usr/bin/env.\nKeep [raw](/RawClose.md \"Wrapped\n</pre> ok\").\nKeep `<svg:path>` then </svg:path>.\nKeep <svg:path d=\"/My Attr/x.md\"></svg:path>.\n```\n<svg:path>\n````\nKeep </svg:path> after a long fence.\nKeep [tagged](/TitleTag.md \"<svg:path>t</svg:path>\").\nKeep <svg:a>x [y](</svg:a>).", "--json");
+  const plainLink = run(env, "stage", "build", "--text", "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(2026(draft)).md \"Notes\"), [wrapped](/PlainWrapped.md\n\"Wrapped notes\"\n), [titled](/PlainTitled.md\n\"/Title Path.md\"\n) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md\nKeep \"/usr Private/SystemQuoted.md\" apart from /usr/bin/env.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </ Wide Standalone>.\nKeep \"/ Quoted Lead.md\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\nKeep [escaped](/EscapedWrap.md \"Wrapped\\\nnotes\").\nKeep [bang](/BangTitle.md \"Wrapped\n<! wow\").\nKeep \"/ NbspLead\".\nKeep <!-- <svg:path> --> then </svg:path>.\nKeep <svg:rect\n  x=\"1\"></svg:rect > beside /usr/bin/env.\nKeep [raw](/RawClose.md \"Wrapped\n</pre> ok\").\nKeep `<svg:path>` then </svg:path>.\nKeep <svg:path d=\"/My Attr/x.md\"></svg:path>.\n```\n<svg:path>\n````\nKeep </svg:path> after a long fence.\nKeep [tagged](/TitleTag.md \"<svg:path>t</svg:path>\").\nKeep <svg:a>x [y](</svg:a>).\nKeep a list-looking code line:\n\n    - <svg:h>\n\nThen </svg:h>.\nKeep a span `x\n\nacross blocks <svg:g>y</svg:g> and `z`.\nKeep <svg:g>See /x</svg:g>/Folder/AdjacentFile.md.\nKeep [opened](/TitleOpen.md \"<svg:q>\") then </svg:q>.", "--json");
   assert.equal(plainLink.status, 0, plainLink.stderr);
   const plainLinkRequest = run(env, "request", JSON.parse(plainLink.stdout).id);
-  assert.match(plainLinkRequest.stdout, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\), \[nested\]\(<local path> "Notes"\), \[wrapped\]\(<local path>\n"Wrapped notes"\n\), \[titled\]\(<local path>\n"<local path>"\n\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>\nKeep "<local path>" apart from \/usr\/bin\/env\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep "<local path>"\.\nKeep <\/usr>, <\/b> and <svg:g><svg:path d="M0"><\/svg:path><\/svg:g> beside \/usr\/bin\/env\.\nKeep \[escaped\]\(<local path> "Wrapped\\\nnotes"\)\.\nKeep \[bang\]\(<local path> "Wrapped\n<! wow"\)\.\nKeep "<local path>"\.\nKeep <!-- <svg:path> --> then <<local path>>\.\nKeep <svg:rect\n  x="1"><\/svg:rect > beside \/usr\/bin\/env\.\nKeep \[raw\]\(<local path> "Wrapped\n<\/pre> ok"\)\.\nKeep `<svg:path>` then <<local path>>\.\nKeep <svg:path d="<local path>"><\/svg:path>\.\n```\n<svg:path>\n````\nKeep <<local path>> after a long fence\.\nKeep \[tagged\]\(<local path> "<svg:path>t<\/svg:path>"\)\.\nKeep <svg:a>x \[y\]\(<<local path>>\)\./);
-  assert.doesNotMatch(`${plainLinkRequest.stdout}${plainLinkRequest.stderr}`, /PlainRoot|PlainDrive|PlainRef|PlainNested|PlainWrapped|PlainTitled|Title Path|SystemQuoted|Private|Standalone|EscapedWrap|Quoted Lead|BangTitle|NbspLead|RawClose|My Attr|TitleTag|<\/svg:a>|2026|draft\)/);
+  assert.match(plainLinkRequest.stdout, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\), \[nested\]\(<local path> "Notes"\), \[wrapped\]\(<local path>\n"Wrapped notes"\n\), \[titled\]\(<local path>\n"<local path>"\n\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>\nKeep "<local path>" apart from \/usr\/bin\/env\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep "<local path>"\.\nKeep <\/usr>, <\/b> and <svg:g><svg:path d="M0"><\/svg:path><\/svg:g> beside \/usr\/bin\/env\.\nKeep \[escaped\]\(<local path> "Wrapped\\\nnotes"\)\.\nKeep \[bang\]\(<local path> "Wrapped\n<! wow"\)\.\nKeep "<local path>"\.\nKeep <!-- <svg:path> --> then <<local path>>\.\nKeep <svg:rect\n  x="1"><\/svg:rect > beside \/usr\/bin\/env\.\nKeep \[raw\]\(<local path> "Wrapped\n<\/pre> ok"\)\.\nKeep `<svg:path>` then <<local path>>\.\nKeep <svg:path d="<local path>"><\/svg:path>\.\n```\n<svg:path>\n````\nKeep <<local path>> after a long fence\.\nKeep \[tagged\]\(<local path> "<svg:path>t<<local path>>"\)\.\nKeep <svg:a>x \[y\]\(<<local path>>\)\.\nKeep a list-looking code line:\n\n    - <svg:h>\n\nThen <<local path>>\.\nKeep a span `x\n\nacross blocks <svg:g>y<\/svg:g> and `z`\.\nKeep <svg:g>See \/x<\/svg:g><local path>\.\nKeep \[opened\]\(<local path> "<svg:q>"\) then <<local path>>\./);
+  assert.doesNotMatch(`${plainLinkRequest.stdout}${plainLinkRequest.stderr}`, /PlainRoot|PlainDrive|PlainRef|PlainNested|PlainWrapped|PlainTitled|Title Path|SystemQuoted|Private|Standalone|EscapedWrap|Quoted Lead|BangTitle|NbspLead|RawClose|My Attr|TitleTag|AdjacentFile|TitleOpen|<\/svg:q>|<\/svg:h>|<\/svg:a>|2026|draft\)/);
   // A title holding a closing tag that never closes leaves its link unfinished all the same.
   const tagOpen = run(env, "stage", "build", "--text", "Keep [x](/TagOpen.md \"<svg:path>t</svg:path> for later.", "--json");
   assert.equal(tagOpen.status, 1);
