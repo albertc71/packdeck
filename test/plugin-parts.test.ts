@@ -2615,7 +2615,9 @@ test("restore writes nothing to a settings file whose folder became a link after
 // Undoing a settings write passes the same copy check the write passed, so a copy replaced by another before the
 // rollback keeps its setting as Packdeck left it.
 test("a rollback leaves the setting of an Antigravity copy replaced since the write as it is", (t) => {
-  const { homes } = withRunner(t, agyInstall);
+  const { homes, engine, pack } = withRunner(t, agyInstall);
+  // A saved Antigravity skill switch makes the rewrite write skills.json after config.json, the later write stopped here.
+  engine.skillSwitch("review-pr", false, pack.id);
   const settings = path.join(homes.gemini, "config.json");
   const copy = path.join(homes.gemini, "plugins", "pd-work");
   assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"], { enabled: true });
@@ -3763,13 +3765,14 @@ test("a rollback writes nothing to a folder its settings home was pointed at aft
   fs.writeFileSync(settings, `${JSON.stringify({ theme: "light" }, null, 2)}\n`);
   const other = path.join(root, "other-gemini");
   let written = "";
+  let armed = false;
   const engine = openEngine({
     home: homes.packdeck,
     homes,
     allowRoots: [root],
     registerWithCli: false,
     beforeWrite: (file) => {
-      if (path.resolve(file) !== path.resolve(path.join(homes.gemini, "skills.json"))) return;
+      if (!armed || path.resolve(file) !== path.resolve(path.join(homes.gemini, "skills.json"))) return;
       written = fs.readFileSync(settings, "utf8");
       fs.mkdirSync(other);
       fs.writeFileSync(path.join(other, "config.json"), written);
@@ -3781,6 +3784,9 @@ test("a rollback writes nothing to a folder its settings home was pointed at aft
   const pack = engine.add(toolkit);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
+  // A saved Antigravity skill switch makes the rewrite write skills.json after config.json, the later write stopped here.
+  engine.skillSwitch("review-pr", false, pack.id);
+  armed = true;
   assert.throws(() => engine.on("Work"), /could not be fully rolled back.*config\.json is no longer at /s);
   assert.equal(fs.readFileSync(path.join(other, "config.json"), "utf8"), written);
 });
@@ -3887,6 +3893,8 @@ test("a rollback checks the Antigravity copy beside the settings file it undoes"
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
+  // A saved Antigravity skill switch makes the rewrite write skills.json after config.json, the later write stopped here.
+  engine.skillSwitch("review-pr", false, pack.id);
   const settings = path.join(first, "config.json");
   const on = fs.readFileSync(settings, "utf8");
   assert.deepEqual(JSON.parse(on).plugins["pd-work"], { enabled: true });
@@ -4414,13 +4422,13 @@ test("restore names a plugin left only under the aside name, without putting it 
   assert.deepEqual(fs.readdirSync(previous, { recursive: true }).sort(), before, "it was not changed or removed");
   assert.ok(lines.some((line) => line.includes("pd-work is not in its place, and something is at pd-work.previous")), lines.join(String.fromCharCode(10)));
   // The audit names the folder as kept, never as an agent's copy anyone is told to remove.
-  assert.ok(lines.includes(`${previous} holds an earlier generated plugin Packdeck moved aside while replacing it, or a folder put under that name since; Packdeck kept it as it is and did not check it, so it may still hold hooks or tool servers`), lines.join(String.fromCharCode(10)));
+  assert.ok(lines.includes(`${previous} is the name a write moves the generated plugin it replaces aside to; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`), lines.join(String.fromCharCode(10)));
   assert.deepEqual(lines.filter((line) => line.includes(previous) && line.includes("remove")), []);
 });
 
-// Source: review of restore's publication backup. A folder or link under a generated plugin's aside name is no copy
-// agents load: Deny's audit names it as kept without removal advice, and Parts lists it as kept, never still active, even
-// when an agent's cache holds a folder of that name too.
+// Source: README, Parts and Restore: whatever is at a generated plugin's aside or staging name is named as kept and
+// unchecked, never read as a copy agents load nor counted as one to remove, while an agent's own copy under a name of
+// that form is still read.
 test("aside names in the generated plugins are kept rows in Deny and Parts, never copies to remove", (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
   const part = notes();
@@ -4428,28 +4436,57 @@ test("aside names in the generated plugins are kept rows in Deny and Parts, neve
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   const previous = `${plugin}.previous`;
   const staging = `${plugin}.next`;
-  // The aside name is a link to a copy of the plugin; Deny's own write does not touch that name.
-  const elsewhere = path.join(path.dirname(homes.packdeck), "aside-elsewhere");
-  fs.cpSync(plugin, elsewhere, { recursive: true });
-  fs.symlinkSync(elsewhere, previous, "junction");
-  fs.mkdirSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work.previous", "1.0.0"), { recursive: true });
+  // The aside name holds a plain copy of the plugin with the tool server, so reading it would find that server active.
+  fs.cpSync(plugin, previous, { recursive: true });
+  // Codex's cache holds a copy of the same plugin under a folder of the aside name's form.
+  const cached = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work.previous", "1.0.0");
+  fs.cpSync(plugin, cached, { recursive: true });
   const effects = (engine.denyPart(part.id) as { effects: string[] }).effects;
-  // Deny's write replaces any staging folder, so the plain one Parts is shown is made after it.
-  fs.cpSync(plugin, staging, { recursive: true });
-  const kept = (where: string, id: string) => `${where} holds ${id}; Packdeck kept it as it is and did not check it, so it may still hold hooks or tool servers`;
-  const asideId = "an earlier generated plugin Packdeck moved aside while replacing it, or a folder put under that name since";
-  const stagingId = "a generated plugin Packdeck was building when its write did not finish, or a folder put under that name since";
+  // Deny's write replaces any staging folder, so the staging name is made a link after it.
+  const elsewhere = path.join(path.dirname(homes.packdeck), "staging-elsewhere");
+  fs.cpSync(plugin, elsewhere, { recursive: true });
+  fs.symlinkSync(elsewhere, staging, "junction");
+  const asideId = "the name a write moves the generated plugin it replaces aside to";
+  const stagingId = "the name a write builds a generated plugin under before putting it in place";
+  const kept = (where: string, id: string) => `${where} is ${id}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`;
   assert.ok(effects.includes(kept(previous, asideId)), effects.join(String.fromCharCode(10)));
-  assert.deepEqual(effects.filter((line) => line.includes(previous) && line.includes("remove")), []);
+  assert.deepEqual(effects.filter((line) => line.includes(previous) && line !== kept(previous, asideId)), []);
+  assert.ok(effects.some((line) => line.includes(cached) && line.includes("remove that copy")), effects.join(String.fromCharCode(10)));
   for (const rows of [engine.parts(), engine.parts("Work")]) {
-    const listed = rows as { kind: string; status?: string; activeIn?: string[]; keptIn?: string[] }[];
-    assert.deepEqual(listed.filter((row) => row.kind === "kept").map((row) => (row as { id: string }).id + " @ " + row.keptIn!.join()).sort(), [`${stagingId} @ ${staging}`, `${asideId} @ ${previous}`]);
-    assert.deepEqual(listed.filter((row) => row.status === "still-active" && (row.activeIn ?? []).some((where) => where.startsWith(previous) || where.startsWith(staging))), []);
+    const listed = rows as { id: string; kind: string; status?: string; activeIn?: string[]; keptIn?: string[] }[];
+    assert.deepEqual(listed.filter((row) => row.kind === "kept").map(({ id, status, keptIn }) => ({ id, status, keptIn })).sort((a, b) => a.keptIn![0].localeCompare(b.keptIn![0])), [
+      { id: stagingId, status: "kept", keptIn: [staging] },
+      { id: asideId, status: "kept", keptIn: [previous] },
+    ].sort((a, b) => a.keptIn[0].localeCompare(b.keptIn[0])));
+    const activeIn = listed.flatMap((row) => (row.status === "still-active" ? row.activeIn ?? [] : []));
+    assert.deepEqual(activeIn.filter((where) => where.startsWith(previous) || where.startsWith(staging) || where.startsWith(elsewhere)), []);
+    assert.ok(activeIn.some((where) => where.startsWith(cached)), activeIn.join(String.fromCharCode(10)));
   }
 });
 
-// Source: review of restore's publication backup. The notice for a plugin missing from its place reads the aside name's
-// own look: one that finds it gone says nothing, and one that never reached it says it could not check it.
+// Source: README, Parts: an aside name is kept in any spelling the volume treats as that name.
+test("an aside name spelled in other letter case is kept where the volume treats it as the same name", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
+  const spelled = path.join(plugins, "PD-Work.Previous");
+  fs.cpSync(path.join(plugins, "pd-work"), spelled, { recursive: true });
+  if (!fs.existsSync(path.join(plugins, "pd-work.previous"))) {
+    t.skip("this volume tells letter case apart, so the writer never reaches that spelling");
+    return;
+  }
+  const effects = (engine.denyPart(part.id) as { effects: string[] }).effects;
+  const line = `${spelled} is the name a write moves the generated plugin it replaces aside to; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`;
+  assert.deepEqual(effects.filter((item) => item.toLowerCase().includes(spelled.toLowerCase())), [line]);
+  for (const rows of [engine.parts(), engine.parts("Work")]) {
+    const listed = rows as { kind: string; status?: string; activeIn?: string[]; keptIn?: string[] }[];
+    assert.deepEqual(listed.filter((row) => row.kind === "kept").map((row) => row.keptIn), [[spelled]]);
+    assert.deepEqual(listed.flatMap((row) => (row.status === "still-active" ? row.activeIn ?? [] : [])).filter((where) => where.toLowerCase().startsWith(spelled.toLowerCase())), []);
+  }
+});
+
+// Source: README, Restore: the notice for a plugin missing from its place reads the aside name's own look: one that finds it gone says nothing, and one that never reached it says it could not check it.
 test("restore's stranded aside notice follows the aside name's own look", (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
   const part = notes();
