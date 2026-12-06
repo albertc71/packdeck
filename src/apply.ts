@@ -171,15 +171,16 @@ export function restore(home: string, options: ApplyOptions): string[] {
   // only Packdeck's own home, so they come before the Grok refusals, which stop only the agents' settings and copies.
   saveApprovals(home, []);
   const inventory: Inventory = new Map();
+  const kept = new Map<string, Map<string, Buffer>>();
   try {
-    writeProfilePlugins(home, [], inventory);
+    writeProfilePlugins(home, [], inventory, kept);
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
       throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, while every yes was taken back and Packdeck's generated plugins hold no hooks or tool servers");
     }
     // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind
     // a link that leads nowhere, is named by restore.
     assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
-    return cleanAll(home, options, state, inventory);
+    return cleanAll(home, options, state, inventory, kept);
   } catch (error) {
     const left = stillActive(home, options.homes, []);
     if (left.length > 0 && error instanceof Error) error.message += `; ${left.join("; ")}`;
@@ -187,17 +188,25 @@ export function restore(home: string, options: ApplyOptions): string[] {
   }
 }
 
-function cleanAll(home: string, options: ApplyOptions, state: StateFile, inventory: Inventory): string[] {
+function cleanAll(home: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer>>): string[] {
   const notices: string[] = [];
-  // Restore has already emptied Packdeck's generated plugins of every yes, so what they still declare is what the
-  // writer keeps on purpose, such as a named reference to a server declared elsewhere; a copy holding exactly that
-  // is clean, and a copy holding anything else, a changed or moved reference included, is not. Only a named reference
-  // is excused, in the file the writer keeps it in; a baseline that cannot be read is named and excuses nothing.
-  const holding = (copy: string, slug: string) => {
-    const kept = readPayload(folderSource(path.join(home, "generated", "marketplace", "plugins", slug)));
-    const expected: Payload = { declarations: kept.unreadable.length > 0 ? [] : kept.declarations.filter((item) => item.reference), files: new Map(), unreadable: [] };
-    return [...kept.unreadable, ...unexpectedPayload(readPayload(folderSource(copy)), expected, true)];
+  // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
+  // wrote and not from the disk after; a copy holding exactly that is clean, and a copy holding anything else, a
+  // changed or moved reference included, is not. A baseline that cannot be read excuses nothing and is named once
+  // apart from the copy, which it does not make dirty.
+  const baseline = new Map<string, Payload>();
+  const keptFor = (slug: string): Payload => {
+    let payload = baseline.get(slug);
+    if (!payload) {
+      const files = written.get(slug) ?? new Map<string, Buffer>();
+      const read = readPayload(filesSource(files));
+      payload = { declarations: read.unreadable.length > 0 ? [] : read.declarations.filter((item) => item.reference), files: new Map(), unreadable: read.unreadable };
+      baseline.set(slug, payload);
+    }
+    return payload;
   };
+  const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug), true);
+  const unverified = (slug: string) => keptFor(slug).unreadable.map((item) => `Packdeck could not read ${item.file} as it wrote it, so Antigravity's copy of ${slug} was checked without excusing any reference: ${item.what}`);
   // Each copy is looked at, replaced and recorded under the one place the Antigravity home has as restore starts.
   const gemini = placeKey(options.homes.gemini);
   for (const profile of loadProfiles(home)) {
@@ -205,6 +214,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     // A copy is read only on a route checked to hold no link; one that cannot be checked is named unread. The guard
     // comes after that read, just before agy installs into the home it opens.
     const copy = plainCopy(options.homes.gemini, gemini, slug);
+    notices.push(...unverified(slug));
     if (copy !== null && holding(copy, slug).length === 0) continue;
     const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
     if (refusal) notices.push(refusal);
@@ -454,7 +464,7 @@ const CODEX_SERVERS = "codex-mcp.json";
 // and turns commands/ into skills when it installs the plugin. Returns notices for parts left out.
 // With dry given, nothing is written to disk: the files that declare hooks and tool servers, and the part files, are put
 // in dry by their place in the plugin instead, which is what a copy of this plugin may hold.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer>): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
@@ -469,6 +479,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const wrote = new Set<string>();
     const write = (relative: string, bytes: Buffer | string, mode = 0o644) => {
       wrote.add(relative);
+      if (relative.endsWith(".md")) kept?.set(relative, Buffer.from(bytes));
       if (dry) {
         dry.set(relative, Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes));
         return;
@@ -600,6 +611,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         if (text) dry.set(`skills/${folder}/SKILL.md`, text);
         continue;
       }
+      if (text) kept?.set(`skills/${folder}/SKILL.md`, text);
       for (const file of listSkillFiles(skill.directory)) {
         const target = path.join(staging, "skills", folder, file);
         fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -666,11 +678,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
 }
 
 // Rewrites each generated plugin already written with these yeses, without touching agent settings.
-export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map()): string[] {
+// kept receives, per plugin name, the text files each plugin was written with.
+export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept: Map<string, Map<string, Buffer>> = new Map()): string[] {
   const packs = loadPacks(home);
   return loadProfiles(home)
     .filter((profile) => fs.existsSync(path.join(home, "generated", "marketplace", "plugins", pluginSlug(profile.name))))
-    .flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory));
+    .flatMap((profile) => {
+      const files = new Map<string, Buffer>();
+      kept.set(pluginSlug(profile.name), files);
+      return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files);
+    });
 }
 
 // Each copy of a generated plugin an agent may load that holds a hook or tool server beyond what Packdeck writes for
