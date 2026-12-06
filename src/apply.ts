@@ -160,14 +160,15 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
     // the audit found still holding a part, with its plugin still the clean one, is told to be reinstalled; a location
     // the audit could not check is only said to be unchecked, and any other copy is only said to be left.
     const inside = (item: { where: string }, folder: string) => path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep);
+    // A copy is told to be reinstalled, by the command or in general, only when its plugin and home still check out and
+    // every row the audit found for it was read; for any other the rows are only named.
     const ready = verified.filter((entry) => entry.ok());
-    const advice = ready.flatMap((entry) => {
-      const rows = items.filter((item) => inside(item, entry.copy));
-      return entry.advice !== undefined && rows.length > 0 && rows.every((item) => !item.unverified) ? [entry.advice] : [];
-    });
+    const whole = ready.filter((entry) => items.filter((item) => inside(item, entry.copy)).every((item) => !item.unverified));
+    const advice = whole.flatMap((entry) => (entry.advice !== undefined && items.some((item) => inside(item, entry.copy)) ? [entry.advice] : []));
     const lines = items.map((item) => {
       if (item.unverified) return `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds`;
-      return ready.some((entry) => inside(item, entry.copy)) ? activeLine(item) : bareLine(item);
+      if (whole.some((entry) => inside(item, entry.copy))) return activeLine(item);
+      return verified.some((entry) => inside(item, entry.copy)) ? `${item.id} is still in ${item.where}` : bareLine(item);
     });
     return [...advice, ...lines];
   } catch (error) {
@@ -177,17 +178,31 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
 
 const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 
-// A file's digest read in chunks, so a large companion file is never held whole in memory.
-function digestFile(file: string): string {
+// Copies a file in chunks and takes its digest from those bytes as they are written, so nothing is read a second time.
+// What a plugin's copied files add up to is charged to budget, and past the verification limit the file is still copied
+// but is given a digest no real file has, so Restore refuses a plugin it could not verify under its own limit.
+function copyDigest(from: string, to: string, budget: { bytes: number }): string {
   const hash = createHash("sha256");
   const chunk = Buffer.alloc(1 << 16);
-  const fd = fs.openSync(file, "r");
+  let over = false;
+  const input = fs.openSync(from, "r");
   try {
-    for (let n = fs.readSync(fd, chunk, 0, chunk.length, null); n > 0; n = fs.readSync(fd, chunk, 0, chunk.length, null)) hash.update(chunk.subarray(0, n));
+    const output = fs.openSync(to, "w");
+    try {
+      for (let n = fs.readSync(input, chunk, 0, chunk.length, null); n > 0; n = fs.readSync(input, chunk, 0, chunk.length, null)) {
+        for (let done = 0; done < n; ) done += fs.writeSync(output, chunk, done, n - done);
+        budget.bytes += n;
+        if (budget.bytes > SOURCE_LIMITS.bytes) over = true;
+        else hash.update(chunk.subarray(0, n));
+      }
+    } finally {
+      fs.closeSync(output);
+    }
   } finally {
-    fs.closeSync(fd);
+    fs.closeSync(input);
   }
-  return hash.digest("hex");
+  fs.chmodSync(to, fs.statSync(from).mode & 0o7777);
+  return over ? "over the verification limit" : hash.digest("hex");
 }
 
 // A copy restore verified a plugin for, and whether that plugin is still the clean one Packdeck wrote.
@@ -247,6 +262,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
   const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug).expected, true);
   // Each copy is looked at, replaced and recorded under the one place the Antigravity home has as restore starts.
   const gemini = placeKey(options.homes.gemini);
+  const homePlace = placeKey(home);
   for (const profile of loadProfiles(home)) {
     const slug = pluginSlug(profile.name);
     // A copy is read only on a route checked to hold no link; one that cannot be checked is named unread. The guard
@@ -260,16 +276,21 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     // plugin read just now. The copy is stamped before the first read and after the last, so a copy edited in place
     // while the plugin is read is not installed over either.
     const published = path.join(home, "generated", "marketplace", "plugins", slug);
-    // The plugin folder is stamped before and after each walk, so a file changed while it was read is no clean source;
-    // lastSource is the stamp the walk saw, which the look just before the handoff takes again.
-    let lastSource: string | null = null;
+    // The plugin is read only on the route the writer wrote it by: Packdeck's home still where it was when restore began
+    // and nothing from there down to the plugin a link. The folder is stamped before and after each walk, so a file
+    // changed while it was read is no clean source, and the route is checked again after the last stamp.
+    const publication = path.join(homePlace, "generated", "marketplace", "plugins", slug);
+    const publicationLink = (): string | null =>
+      resolvedPlace(home) === homePlace && !reachedThroughLink(publication, homePlace) ? null : `Packdeck's plugin ${slug} is reached through a link or its folder has moved, so it was not read`;
     const sourceProblem = (): string | null => {
       const kept = keptFor(slug);
       if (kept.problem) return kept.problem;
+      const linked = publicationLink();
+      if (linked) return linked;
       const before = copyStamp(published);
       const found = sourceFindings();
-      lastSource = before !== null && before === copyStamp(published) ? before : null;
-      return found ?? (lastSource === null ? `Packdeck's plugin ${slug} changed or could not be listed whole while it was read` : null);
+      const after = copyStamp(published);
+      return found ?? publicationLink() ?? (before !== null && before === after ? null : `Packdeck's plugin ${slug} changed or could not be listed whole while it was read`);
     };
     const sourceFindings = (): string | null => {
       const want = written.get(slug)!;
@@ -314,14 +335,13 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     const unchecked = () => plainCopy(options.homes.gemini, gemini, slug) === null;
     const routed = !unchecked();
     const last = routed ? copyStamp(copy) : null;
-    if (routed && last === null && !fs.existsSync(copy) && missingPlainly(copy, path.join(gemini, "plugins"))) continue;
-    // The plugin is stamped again last of all, so what the source was seen to be is compared with what it is as the
-    // handoff comes.
-    if (lastSource !== null && copyStamp(published) !== lastSource) problem ??= `Packdeck's plugin ${slug} changed after it was read`;
+    const gone = routed && last === null && !fs.existsSync(copy) && missingPlainly(copy, path.join(gemini, "plugins"));
+    // Absence counts as finished cleanup only on a route that is still plain after it was seen.
     if (!routed || unchecked()) {
       notices.push(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
     }
+    if (gone) continue;
     if (stamped === null || last !== stamped) {
       notices.push(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
@@ -333,8 +353,8 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     const target = path.join(home, "generated", "marketplace", "plugins", slug);
     // Still the clean plugin, still where it was checked, and the copy still the one stamped at the handoff (or after
     // the install that replaced it): anything else withdraws the advice.
-    let seen = last;
-    const entry: Verified = { copy, ok: () => sourceProblem() === null && !unchecked() && copyStamp(copy) === seen };
+    let seen: string | null = last;
+    const entry: Verified = { copy, ok: () => seen !== null && sourceProblem() === null && !unchecked() && copyStamp(copy) === seen };
     verified.push(entry);
     if (!options.registerWithCli || !options.runner) {
       // Said after the audit, when the plugin and the home are checked once more.
@@ -348,11 +368,14 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
         continue;
       }
       const left = holding(copy, slug);
-      seen = copyStamp(copy);
+      // Only a copy this install is recorded as Packdeck's, below, is one the advice may name; any other the install
+      // left, or a copy that appeared, is only reported.
+      seen = null;
       if (result.code !== 0 || left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: ${result.code !== 0 ? (result.stderr || result.stdout).trim() || `exit ${result.code}` : `it still holds ${left.map((item) => item.file).join(", ")}`}`);
       const now = antigravityCopy(copy);
       // Saved at once: the copy is replaced whatever happens to the settings after, and a retry must know it as Packdeck's.
       if (result.code === 0 && now) {
+        seen = copyStamp(copy);
         state.antigravityCopies = { ...state.antigravityCopies, [copyKey(copy)]: now };
         saveState(home, state);
       }
@@ -727,6 +750,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       return text ? [{ skill, text }] : [];
     });
     // Agent installers and skill discovery can skip junctions, even when the source directory is readable.
+    const captured = { bytes: 0 };
     for (const { skill, text } of skills) {
       const folder = skillLinkName(skill.name);
       if (dry) {
@@ -739,8 +763,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         fs.mkdirSync(path.dirname(target), { recursive: true });
         if (file === "SKILL.md" && text) fs.writeFileSync(target, text);
         else {
-          fs.copyFileSync(path.join(skill.directory, file), target);
-          kept?.set(`skills/${folder}/${file.split(path.sep).join("/")}`, digestFile(target));
+          if (kept) kept.set(`skills/${folder}/${file.split(path.sep).join("/")}`, copyDigest(path.join(skill.directory, file), target, captured));
+          else fs.copyFileSync(path.join(skill.directory, file), target);
         }
       }
     }
