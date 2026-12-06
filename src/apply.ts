@@ -243,10 +243,11 @@ export function restore(home: string, options: ApplyOptions): string[] {
     // Nothing is written through a link or a home that moved: the generated plugins would be changed where they are not.
     const plainPlace = (place: string) => missingPlainly(place, homePlace) || !reachedThroughLink(place, homePlace);
     const plugins = path.join(homePlace, "generated", "marketplace", "plugins");
-    // The plugins folder and each plugin and staging folder the writer would make or replace, not only the marketplace above.
-    const routed = resolvedPlace(home) === homePlace && loadProfiles(home).every((profile) => [path.join(plugins, pluginSlug(profile.name)), `${path.join(plugins, pluginSlug(profile.name))}.next`].every(plainPlace));
-    if (routed) writeProfilePlugins(homePlace, [], inventory, kept);
-    else unrouted.push("Packdeck's generated plugins are reached through a link, or Packdeck's home has moved, so Packdeck did not rewrite them; every yes was taken back, but they may still hold hooks or tool servers");
+    // Each plugin and staging folder the writer makes or replaces, checked where the writer uses it.
+    const allows = (slug: string) => resolvedPlace(home) === homePlace && [path.join(plugins, slug), `${path.join(plugins, slug)}.next`].every(plainPlace);
+    const skipped: string[] = [];
+    writeProfilePlugins(homePlace, [], inventory, kept, { allows, skipped });
+    if (skipped.length > 0) unrouted.push(`Packdeck's generated plugins ${skipped.join(", ")} are reached through a link, or Packdeck's home has moved, so Packdeck did not rewrite them; every yes was taken back, but they may still hold hooks or tool servers`);
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
       throw new PackdeckError(`Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, while every yes was taken back${unrouted.length > 0 ? `; ${unrouted.join("; ")}` : " and Packdeck's generated plugins hold no hooks or tool servers"}`);
     }
@@ -360,7 +361,6 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       if (plainCopy(options.homes.gemini, gemini, slug) !== null) return "plain";
       return resolvedPlace(options.homes.gemini) === gemini && missingPlainly(copy, path.join(gemini, "plugins")) ? "absent" : "unchecked";
     };
-    const unchecked = () => route() === "unchecked";
     const before = route();
     const last = before === "plain" ? copyStamp(copy) : null;
     const after = route();
@@ -376,9 +376,10 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     }
     // The copy and the plugin are each still the very folder that was stamped, and the plugin's route is looked at once more:
     // by lstat alone, so no plugin read follows the last stamp.
-    if (rootIdentity(copy) !== rootOfStamp(last)) {
-      const now = route();
-      if (now === "absent") continue;
+    const identity = rootIdentity(copy);
+    const now = route();
+    if (now === "absent") continue;
+    if (now === "unchecked" || identity !== rootOfStamp(last)) {
       notices.push(now === "unchecked"
         ? `Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`
         : `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
@@ -395,9 +396,17 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     const target = publication;
     // Still the clean plugin, still where it was checked, and the copy still the one stamped at the handoff (or after
     // the install that replaced it): anything else withdraws the advice.
+    // The stamp of the copy with the route before and after it and the folder identity and key it was recorded under: null
+    // unless every one of them held, so advice and the ownership record rest on the same observation.
+    const closing = (): string | null => {
+      if (route() !== "plain") return null;
+      const stamp = copyStamp(copy);
+      const identity = rootIdentity(copy);
+      return route() === "plain" && stamp !== null && identity === rootOfStamp(stamp) && copyKey(copy) === key ? stamp : null;
+    };
     let seen: string | null = last;
     const native = options.agyOpensCheckedHome !== false;
-    const entry: Verified = { copy, native, ok: () => seen !== null && sourceProblem() === null && !unchecked() && copyStamp(copy) === seen && pinnedSource !== null && rootIdentity(publication) === pinnedSource && !unchecked() };
+    const entry: Verified = { copy, native, ok: () => seen !== null && sourceProblem() === null && closing() === seen && publicationLink() === null && pinnedSource !== null && rootIdentity(publication) === pinnedSource };
     verified.push(entry);
     if (!options.registerWithCli || !options.runner) {
       // Said after the audit, when the plugin and the home are checked once more. agy changes the Antigravity home under the
@@ -417,11 +426,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       }
       // What the copy holds, who it is recorded as, and the stamp the advice relies on are taken from one stable look:
       // stamped before and after them, and a copy that changed between is not counted as Packdeck's.
-      const first = copyStamp(copy);
+      const first = closing();
       const left = holding(copy, slug);
       const now = antigravityCopy(copy);
-      const second = copyStamp(copy);
-      if (first === null || first !== second || rootIdentity(copy) !== rootOfStamp(second) || plainCopy(options.homes.gemini, gemini, slug) === null) {
+      const second = closing();
+      if (first === null || first !== second) {
         notices.push(`Antigravity's copy at ${copy} changed or could not be listed whole while it was checked after its install, so Packdeck does not count it as its own; it may still run hooks or tool servers`);
         continue;
       }
@@ -659,13 +668,18 @@ const CODEX_SERVERS = "codex-mcp.json";
 // and turns commands/ into skills when it installs the plugin. Returns notices for parts left out.
 // With dry given, nothing is written to disk: the files that declare hooks and tool servers, and the part files, are put
 // in dry by their place in the plugin instead, which is what a copy of this plugin may hold.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, route?: () => boolean): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
   // leaves the earlier plugin as it was.
   const staging = `${directory}.next`;
+  // With a route given, the way to the plugin and its staging folder is checked again before each thing written or removed.
+  const routed = () => {
+    if (route && !route()) throw new RouteChanged(name);
+  };
   if (!dry) {
+    routed();
     removeTree(staging, true);
     fs.mkdirSync(path.join(staging, "skills"), { recursive: true });
   }
@@ -869,27 +883,52 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: codexSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
     write(".codex-plugin/plugin.json", JSON.stringify(codexManifest, null, 2) + "\n");
     if (dry) return notices;
+    routed();
     removeTree(directory, true);
+    routed();
     fs.renameSync(staging, directory);
   } catch (error) {
-    if (!dry) removeTree(staging, true);
+    if (!dry && (!route || route())) removeTree(staging, true);
+    if (error instanceof RouteChanged) throw error;
     const message = error instanceof Error ? error.message : String(error);
     throw new PackdeckError(`${name} was not written: ${message}`);
   }
   return notices;
 }
 
+// A generated plugin whose way from Packdeck's home turned out to be a link, or whose home moved, while it was being written.
+class RouteChanged extends PackdeckError {
+  readonly slug: string;
+  constructor(slug: string) {
+    super(`${slug} is reached through a link or its home has moved, so it was not written`);
+    this.slug = slug;
+  }
+}
+
 // Rewrites each generated plugin already written with these yeses, without touching agent settings.
 // kept, which only restore asks for, receives per plugin name every file the plugin was written with: the text of its
 // manifests, commands, subagents and skill instructions, and the digest of every other file.
-export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>): string[] {
+// With route given, a plugin whose route is not plain is skipped and its name put in skipped; the others are still written.
+export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string) => boolean; skipped: string[] }): string[] {
   const packs = loadPacks(home);
   return loadProfiles(home)
     .filter((profile) => fs.existsSync(path.join(home, "generated", "marketplace", "plugins", pluginSlug(profile.name))))
     .flatMap((profile) => {
+      const slug = pluginSlug(profile.name);
+      if (route && !route.allows(slug)) {
+        route.skipped.push(slug);
+        return [];
+      }
       const files = kept ? new Map<string, Buffer | string>() : undefined;
-      if (files) kept?.set(pluginSlug(profile.name), files);
-      return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files);
+      if (files) kept?.set(slug, files);
+      try {
+        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, route && (() => route.allows(slug)));
+      } catch (error) {
+        if (!(route && error instanceof RouteChanged)) throw error;
+        kept?.delete(slug);
+        route.skipped.push(slug);
+        return [];
+      }
     });
 }
 
@@ -1663,7 +1702,7 @@ function foreignAntigravityCopy(configured: string, home: string, state: StateFi
     return `Antigravity's copy at ${copy} could not be checked (${errorMessage(error)}), so Packdeck left it as it is; it may still run hooks or tool servers`;
   }
   if (reachedThroughLink(copy, home)) return `Antigravity's copy at ${copy} could not be checked, since a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`;
-  if (ownsAntigravityCopy(state.antigravityCopies?.[copy], copy)) return null;
+  if (ownsAntigravityCopy(state.antigravityCopies?.[copyKey(copy)], copy)) return null;
   return `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
 }
 
