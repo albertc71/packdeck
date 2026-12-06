@@ -285,6 +285,9 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
       const item = quote || rule ? null : /^( {0,3}(?:[-*+]|\d{1,9}[.)]))([ \t]+)/.exec(rest);
       let used = 0;
       if (quote) { used = quote[0].length; quoteAt.push(containers.length); containers.push({ quote: true }); starts = true; }
+      // A number other than 1 inside a paragraph is its text, not an item, so it opens no container that a later
+      // continuation could appear to close.
+      else if (item && !/^ *(?:[-*+]|1[.)])$/.test(item[1]) && containers.length === entered.kept && !closed && !codeMayStart) break;
       else if (item) {
         used = item[1].length + (item[0].length === rest.length || item[2].length > 4 ? 1 : item[2].length);
         containers.push({ quote: false, width: used });
@@ -300,13 +303,14 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
     // nothing that could take in a later settings fence.
     if (!fence || (fence[2][0] === "`" && rest.slice(fence[1].length + fence[2].length).includes("`"))) {
       const blank = rest.trim() === "";
+      let ended = blank;
       if (blank) breaks.push(from);
-      else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest) || THEMATIC.test(rest) || /^ {0,3}=+[ \t]*$/.test(rest)) breaks.push(from, next);
+      else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest) || THEMATIC.test(rest) || /^ {0,3}=+[ \t]*$/.test(rest)) { breaks.push(from, next); ended = true; }
       else if (HTML_START.test(rest)) breaks.push(from);
       if (!blank && /^ */.exec(rest)![0].length >= 4 && (codeMayStart || containers.length > depth)) {
         literal(from, next);
         codeMayStart = true;
-      } else codeMayStart = blank;
+      } else codeMayStart = ended;
       continue;
     }
     const format = fence[3].toLowerCase() === "dotenv" ? "env" : fence[3].toLowerCase();
