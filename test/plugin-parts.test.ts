@@ -14,7 +14,7 @@ import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts
 import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes, missingPlainly } from "../src/paths.ts";
 import { declareIn, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS } from "../src/plugin-parts.ts";
-import { readBlockValue } from "../src/yaml-block.ts";
+import { readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -467,77 +467,129 @@ test("tool servers sharing a name in one front matter list each have their own i
 
 // Fail closed without stopping: a declaration nested far deeper than any Packdeck writes, in front matter or in a
 // config file, is refused on its own, so listing a pack's parts and auditing a copy both finish rather than running out
-// of stack while reading or hashing it, and the hooks and tool servers beside it are offered as before.
+// of stack while reading or hashing it. The hooks and tool servers beside it keep the ids and hashes their yes is
+// recorded against, and the audit still compares them while naming the deep one as unchecked.
 test("a declaration nested too deep to read is refused on its own, and listing and the copy audit still finish", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const deep = `${"[".repeat(20000)}${"]".repeat(20000)}`;
-  const source = path.join(root, "embedded");
-  fs.cpSync(embedded, source, { recursive: true });
-  const agent = path.join(source, "agents", "release-manager.md");
-  fs.writeFileSync(agent, fs.readFileSync(agent, "utf8").replace(/( {2}- tracker:\r?\n)/, (line) => `  - {"deep": {"command": "node", "env": {"A": ${deep}}}}${line.endsWith("\r\n") ? "\r\n" : "\n"}${line}`));
-  const kit = path.join(root, "toolkit");
-  fs.cpSync(toolkit, kit, { recursive: true });
-  const config = path.join(kit, ".mcp.json");
-  fs.writeFileSync(config, fs.readFileSync(config, "utf8").replace('"mcpServers": {', `"mcpServers": {"deep": {"command": "node", "env": {"A": ${deep}}},`));
-  const hooks = path.join(kit, "hooks", "hooks.json");
-  fs.writeFileSync(hooks, fs.readFileSync(hooks, "utf8").replace('"PreToolUse": [', `"PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "node", "args": ${deep} }] },`));
-  const homes = defaultHomes(root);
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
-  engine.add(source);
-  engine.add(kit);
-  const parts = engine.parts() as Part[];
+  const packs = (edit: boolean) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const source = path.join(root, "embedded");
+    fs.cpSync(embedded, source, { recursive: true });
+    const kit = path.join(root, "toolkit");
+    fs.cpSync(toolkit, kit, { recursive: true });
+    if (edit) {
+      const agent = path.join(source, "agents", "release-manager.md");
+      fs.writeFileSync(agent, fs.readFileSync(agent, "utf8").replace(/( {2}- tracker:\r?\n)/, (line) => `  - {"deep": {"command": "node", "env": {"A": ${deep}}}}${line.endsWith("\r\n") ? "\r\n" : "\n"}${line}`));
+      const config = path.join(kit, ".mcp.json");
+      fs.writeFileSync(config, fs.readFileSync(config, "utf8").replace('"mcpServers": {', `"mcpServers": {"deep": {"command": "node", "env": {"A": ${deep}}},`));
+      const deploy = path.join(source, "commands", "deploy.md");
+      fs.writeFileSync(deploy, fs.readFileSync(deploy, "utf8").replace(/( {10}timeout: 30\r?\n)/, (line) => `${line}        - {"type": "command", "command": "node", "args": ${deep}}${line.endsWith("\r\n") ? "\r\n" : "\n"}`));
+    }
+    const homes = defaultHomes(root);
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+    engine.add(source);
+    engine.add(kit);
+    const audit = [...readPayload(folderSource(source)).declarations, ...readPayload(folderSource(kit)).declarations];
+    return { parts: engine.parts() as Part[], source, kit, audit };
+  };
+  const plain = packs(false);
+  const edited = packs(true);
   const nests = "it nests lists or maps more than 64 deep, deeper than Packdeck reads";
-  const servers = parts.filter((part) => part.kind === "server");
-  assert.deepEqual(servers.filter((part) => part.refused === nests).map((part) => part.label).sort(), ["tool server deep", "tool server deep in agents/release-manager.md"]);
-  assert.deepEqual(servers.filter((part) => part.refused !== nests).map((part) => part.label).sort(), ["tool server docs", "tool server github", "tool server linter", "tool server notes", "tool server tracker in agents/release-manager.md"]);
-  const hooksListed = parts.filter((part) => part.kind === "hook");
-  assert.equal(hooksListed.filter((part) => part.refused === nests).length, 1);
-  assert.deepEqual(hooksListed.filter((part) => part.refused !== nests).map((part) => part.command).sort(), ["${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh", "./scripts/run-tests.sh", "node ${CLAUDE_PLUGIN_ROOT}/hooks/format.js", "node ${CLAUDE_PLUGIN_ROOT}/scripts/notify.js", "npx -y toolkit-guard"]);
-  assert.deepEqual(readPayload(folderSource(source)).unreadable, [{ what: "hooks or tool servers Packdeck cannot read", file: "agents/release-manager.md" }]);
-  assert.deepEqual(readPayload(folderSource(kit)).unreadable.sort((a, b) => a.file.localeCompare(b.file)), [
-    { what: "hooks or tool servers Packdeck cannot read", file: ".mcp.json" },
-    { what: "hooks or tool servers Packdeck cannot read", file: "hooks/hooks.json" },
+  const refused = edited.parts.filter((part) => part.refused === nests);
+  assert.deepEqual(refused.map((part) => part.label).sort(), ["hook on Stop in commands/deploy.md", "tool server deep", "tool server deep in agents/release-manager.md"]);
+  const kept = ({ id, hash, label, declaredIn, refused, command }: Part) => ({ id, hash, label, declaredIn, refused, command });
+  assert.deepEqual(edited.parts.filter((part) => part.refused !== nests).map(kept), plain.parts.map(kept));
+  assert.deepEqual(readPayload(folderSource(edited.source)).unreadable.sort((a, b) => a.file.localeCompare(b.file)), [
+    { what: "a tool server deep nested too deep for Packdeck to read", file: "agents/release-manager.md" },
+    { what: "a hook on Stop nested too deep for Packdeck to read", file: "commands/deploy.md" },
   ]);
+  assert.deepEqual(readPayload(folderSource(edited.kit)).unreadable, [{ what: "a tool server deep nested too deep for Packdeck to read", file: ".mcp.json" }]);
+  assert.deepEqual(edited.audit, plain.audit);
 });
 
-// Fail closed without stopping: metadata nested deeper than Packdeck reads in a plugin manifest, beside the places
-// that name its commands, leaves those places read and the commands offered, since they are not nested at all.
-test("a plugin manifest with deep metadata still names its commands, and its routes are audited", (t) => {
+// The block form of front matter refuses a tool server nested too deep on its own too, so a yes for the server beside
+// it stands and that server is still written back where it was declared.
+test("a tool server nested too deep in block front matter leaves the yes for the one beside it standing", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const kit = path.join(root, "toolkit");
-  fs.cpSync(toolkit, kit, { recursive: true });
   const homes = defaultHomes(root);
-  const plain = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
-  plain.add(kit);
-  const commands = (plain.parts() as Part[]).filter((part) => part.kind === "command").map((part) => part.label).sort();
-  assert.ok(commands.length > 0);
-  const deepRoot = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
-  t.after(() => fs.rmSync(deepRoot, { recursive: true, force: true }));
-  const deepKit = path.join(deepRoot, "toolkit");
-  fs.cpSync(toolkit, deepKit, { recursive: true });
-  const manifest = path.join(deepKit, ".claude-plugin", "plugin.json");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const pack = engine.add(embedded);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const read = () => fs.readFileSync(path.join(plugin, "agents", "release-manager.md"), "utf8").replaceAll("\r\n", "\n");
+  const part = (label: string) => (engine.parts() as Part[]).find((item) => item.label === label)! as Part & { id: string; hash: string };
+  const tracker = part("tool server tracker in agents/release-manager.md");
+  engine.allowPart(tracker.id, tracker.hash);
+  const written = read();
+  assert.match(written, /"tracker":/);
+
+  const library = path.join(homes.packdeck, "library", pack.id, "files", "agents", "release-manager.md");
+  const levels = Array.from({ length: 70 }, (_, index) => `${" ".repeat(10 + 2 * index)}k:\n`).join("");
+  const server = `  - deep:\n      command: node\n      env:\n        A:\n${levels}${" ".repeat(150)}v: "1"\n`;
+  fs.writeFileSync(library, fs.readFileSync(library, "utf8").replace(/( {2}- tracker:\r?\n)/, (line) => `${server}${line}`));
+  engine.on("Work");
+  assert.equal(part("tool server deep in agents/release-manager.md").refused, "it nests lists or maps more than 64 deep, deeper than Packdeck reads");
+  const after = part("tool server tracker in agents/release-manager.md");
+  assert.deepEqual([after.id, after.hash, after.status], [tracker.id, tracker.hash, "allowed"]);
+  assert.equal(read(), written);
+});
+
+// Fail closed without stopping: metadata or a route nested deeper than Packdeck reads in a plugin manifest leaves the
+// manifest's other routes followed - here a command it names outside the usual folder - and audited as before.
+test("a plugin manifest with deep metadata or one deep route still follows its other routes, and its routes are audited", (t) => {
   const deep = `${"[".repeat(20000)}${"]".repeat(20000)}`;
-  fs.writeFileSync(manifest, fs.readFileSync(manifest, "utf8").replace('"name": "toolkit",', `"name": "toolkit", "keywords": ${deep},`));
-  const deepHomes = defaultHomes(deepRoot);
-  const engine = openEngine({ home: deepHomes.packdeck, homes: deepHomes, allowRoots: [deepRoot] });
-  engine.add(deepKit);
-  assert.deepEqual((engine.parts() as Part[]).filter((part) => part.kind === "command").map((part) => part.label).sort(), commands);
-  const payload = readPayload(folderSource(deepKit));
-  assert.deepEqual(payload.unreadable, []);
-  assert.ok(payload.routes!.has(".claude-plugin/plugin.json"));
+  const kit = (manifest: (text: string) => string) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const folder = path.join(root, "toolkit");
+    fs.cpSync(toolkit, folder, { recursive: true });
+    fs.mkdirSync(path.join(folder, "extra"));
+    fs.writeFileSync(path.join(folder, "extra", "ship.md"), "---\ndescription: Ship the current branch\n---\n\nShip the branch.\n");
+    const file = path.join(folder, ".claude-plugin", "plugin.json");
+    fs.writeFileSync(file, manifest(fs.readFileSync(file, "utf8").replace('"name": "toolkit",', '"name": "toolkit", "commands": ["./extra/ship.md"],')));
+    const homes = defaultHomes(root);
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+    engine.add(folder);
+    const payload = readPayload(folderSource(folder));
+    return { commands: (engine.parts() as Part[]).filter((part) => part.kind === "command").map((part) => part.name!).sort(), payload };
+  };
+  const plain = kit((text) => text);
+  assert.ok(plain.commands.includes("ship.md"), plain.commands.join(", "));
+  const metadata = kit((text) => text.replace('"name": "toolkit",', `"name": "toolkit", "keywords": ${deep},`));
+  assert.deepEqual(metadata.commands, plain.commands);
+  assert.deepEqual(metadata.payload.unreadable, []);
+  assert.deepEqual(metadata.payload.routes, plain.payload.routes);
+  const route = kit((text) => text.replace('"name": "toolkit",', `"name": "toolkit", "agents": ${deep},`));
+  assert.deepEqual(route.commands, plain.commands);
+  assert.deepEqual(route.payload.unreadable, [{ what: "a plugin manifest's agents nested too deep for Packdeck to read", file: ".claude-plugin/plugin.json" }]);
+  assert.deepEqual(route.payload.declarations, plain.payload.declarations);
+  const routed = (payload: typeof plain.payload) => JSON.parse(payload.routes!.get(".claude-plugin/plugin.json") ?? "null") as { commands: unknown; agents: unknown } | null;
+  assert.deepEqual(routed(route.payload)?.commands, ["./extra/ship.md"]);
+  assert.notDeepEqual(routed(route.payload)?.agents, routed(plain.payload)?.agents);
 });
 
 // The block reader bounds how deep it goes, not how many indents a value uses: siblings at many different indents read
-// as usual, while lists and maps nested far deeper than Packdeck reads are unreadable rather than running out of stack.
+// as usual; lists and maps read 65 deep, and one past that is passed over in place, the value after it still read.
 test("block front matter is read by how deep it nests, not by how many indents it uses", () => {
   const siblings = Array.from({ length: 100 }, (_, index) => [`  k${index}:`, `  ${" ".repeat(index + 1)}v: ${index}`]).flat();
   assert.deepEqual(readBlockValue("", siblings), Object.fromEntries(Array.from({ length: 100 }, (_, index) => [`k${index}`, { v: index }])));
-  const maps = Array.from({ length: 20000 }, (_, index) => `${" ".repeat(index + 2)}k:`);
-  assert.equal(readBlockValue("", [...maps, `${" ".repeat(20002)}v: 1`]), undefined);
-  const lists = Array.from({ length: 20000 }, (_, index) => `${" ".repeat(index + 2)}-`);
-  assert.equal(readBlockValue("", [...lists, `${" ".repeat(20002)}- 1`]), undefined);
+  const leaf = (levels: number, wrap: (inner: unknown) => unknown, last: unknown) => {
+    let value = last;
+    for (let level = 0; level < levels; level++) value = wrap(value);
+    return value;
+  };
+  // count maps: "deep" opens the second, each "k" one more, and the last holds v.
+  const maps = (count: number) => [" deep:", ...Array.from({ length: count - 2 }, (_, index) => `${" ".repeat(index + 2)}k:`), `${" ".repeat(count)}v: 1`, " after: 2"];
+  assert.deepEqual(readBlockValue("", maps(65)), { deep: leaf(63, (inner) => ({ k: inner }), { v: 1 }), after: 2 });
+  assert.deepEqual(readBlockValue("", maps(66)), { deep: leaf(63, (inner) => ({ k: inner }), { k: TOO_DEEP }), after: 2 });
+  // count lists: each dash opens one, the last holds 1, and the top list's second item follows.
+  const lists = (count: number) => [...Array.from({ length: count - 1 }, (_, index) => `${" ".repeat(index + 1)}-`), `${" ".repeat(count)}- 1`, " - 2"];
+  assert.deepEqual(readBlockValue("", lists(65)), [leaf(63, (inner) => [inner], [1]), 2]);
+  assert.deepEqual(readBlockValue("", lists(66)), [leaf(63, (inner) => [inner], [TOO_DEEP]), 2]);
 });
 
 // Fail closed without stopping: a tool server whose type is an object that has no text form is refused like any other
