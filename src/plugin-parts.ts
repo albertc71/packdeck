@@ -238,13 +238,14 @@ export class PackReader {
 }
 
 // The folder of the nearest plugin manifest at or above a skill, inside the pack's files; a manifest in a dot folder
-// such as .claude-plugin belongs to the folder above it.
-export function pluginRootOf(filesRoot: string, start: string, reader = new PackReader(filesRoot)): string | null {
+// such as .claude-plugin belongs to the folder above it. counts says whether a manifest, by its full path, is one the
+// pack will hold, so a caller saving only part of the files finds the root the saved pack has.
+export function pluginRootOf(filesRoot: string, start: string, reader = new PackReader(filesRoot), counts: (manifest: string) => boolean = () => true): string | null {
   const base = reader.filesRoot;
   let current = path.resolve(start);
   if (current !== base && !current.startsWith(base + path.sep)) return null;
   while (true) {
-    if (MANIFESTS.some((manifest) => reader.read(path.join(current, manifest)) !== null)) return current;
+    if (MANIFESTS.some((manifest) => reader.read(path.join(current, manifest)) !== null && counts(path.join(current, manifest)))) return current;
     if (current === base) return null;
     current = path.dirname(current);
   }
@@ -416,8 +417,8 @@ interface RootContext {
 }
 
 // What a caller keeps of a root, by paths relative to it: a part whose declaring file it does not keep brings no files,
-// and a file it does not keep is neither read nor counted, so a part or folder left out cannot spend the root's limit
-// and leave a kept part without its files.
+// and a file it does not keep is neither read nor counted, and a part that names one to run is refused, so a part or
+// folder left out cannot spend the root's limit and leave a kept part without its files.
 export interface Keeps {
   declares: (config: string) => boolean;
   takes: (file: string) => boolean;
@@ -428,7 +429,7 @@ const KEEP_ALL: Keeps = { declares: () => true, takes: () => true };
 function locate(word: string, context: RootContext): { inside: string } | { installed: string } | null {
   if (word.startsWith(ROOT_MARK)) {
     const relative = underRoot(word.slice(ROOT_MARK.length).replace(/^[\\/]+/, ""));
-    return relative && relative !== "." && context.reader.read(path.join(context.root, relative)) ? { inside: relative } : null;
+    return relative && relative !== "." && context.keeps.takes(relative) && context.reader.read(path.join(context.root, relative)) ? { inside: relative } : null;
   }
   const found = installedAt(word);
   return found ? { installed: found } : null;
@@ -475,7 +476,8 @@ function judgeLaunch(tokens: string[], context: RootContext): Judged {
   const unresolved = references.find((token) => {
     if (!rootReference(token)) return true;
     const relative = underRoot(token.slice(token.indexOf(ROOT_MARK) + ROOT_MARK.length).replace(/^[\\/]+/, ""));
-    if (relative === null || relative === ".") return true;
+    // A file or folder the caller does not keep is not there once the pack is saved.
+    if (relative === null || relative === "." || !context.keeps.takes(relative)) return true;
     const file = path.join(context.root, relative);
     return !context.reader.read(file) && !context.reader.folder(file);
   });
