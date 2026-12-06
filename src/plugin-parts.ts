@@ -4,7 +4,7 @@ import path from "node:path";
 import { commandLine, hookWords, launchOf, LIMITS, programKind, setsStartupEnv } from "./checks.ts";
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
 import { missingPlainly, reachedThroughLink } from "./paths.ts";
-import { readBlockValue } from "./yaml-block.ts";
+import { deeperThan, readBlockValue } from "./yaml-block.ts";
 import type { PackRecord } from "./types.ts";
 
 // A plugin's commands, subagents, hooks and tool servers, read from Packdeck's own copy of a pack. Nothing here runs
@@ -260,7 +260,7 @@ export function pluginRoots(filesRoot: string, starts: string[], reader = new Pa
 function parseObject(bytes: Buffer): Record<string, unknown> | null {
   try {
     const value = JSON.parse(bytes.toString("utf8")) as unknown;
-    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+    return value && typeof value === "object" && !Array.isArray(value) && !deeperThan(value) ? (value as Record<string, unknown>) : null;
   } catch {
     return null;
   }
