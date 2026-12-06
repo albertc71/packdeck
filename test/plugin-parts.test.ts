@@ -2915,10 +2915,11 @@ test("restore sends Antigravity nothing when the plugin it would install is not 
   }
 });
 
-// The order restore must follow before it hands agy a plugin to install, written as the spec this replays: the plugin
-// is read, the copy is shown to be Packdeck's, the plugin is read again, and the copy is looked at last. A change to
-// either side at any of those looks, up to the last, sends no install. What happens after the last look, between it
-// and the native command, cannot be observed from here; the test stops there.
+// The order restore must follow before it hands agy a plugin to install, written as the model this replays: the copy is
+// stamped, the plugin read, the copy shown to be Packdeck's, the plugin read again, the copy stamped last, the plugin
+// stamped last and the copy's route checked last. A change that comes no later than the first look of the last pass
+// that observes it sends no install; the test replays changes up to that look and no further, since a stamp or a walk
+// sees an entry only once and what happens between the last look and the native command cannot be observed from here.
 test("restore sends Antigravity no install when either side changes at any look it takes before the handoff", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -2975,49 +2976,81 @@ test("restore sends Antigravity no install when either side changes at any look 
     fs.lstatSync = lstat;
   }
   assert.equal(installs.length, 1, "an unchanged pair is installed");
-  // Runs of looks at one side, in the order restore takes them: the copy is listed, the plugin read, the copy shown to be
-  // Packdeck's, the plugin read again, the copy looked at last.
+  // Runs of looks at one side, in the order restore takes them.
   const runs: { side: "source" | "copy"; first: number; last: number }[] = [];
   looks.forEach((side, index) => {
     const run = runs[runs.length - 1];
     if (run?.side === side) run.last = index;
     else runs.push({ side, first: index, last: index });
   });
-  assert.deepEqual(runs.map((run) => run.side), ["copy", "source", "copy", "source", "copy"]);
-  // The order spec this replays, as a model: a change must send no install while it falls before the observation that
-  // follows it. The plugin is walked once in a pass, so a change to a file the pass has already read is part of the one
-  // snapshot it takes, and the pass that counts is the second, which begins after the ownership check; the copy is last
-  // seen by the final stamp, whose first look ends what can be seen. After that the handoff cannot be observed.
-  const caughtThrough = { source: runs[3].first, copy: runs[4].first };
+  type Pass = { side: "copy" | "source"; kind: "stamp" | "read" | "ownership" | "route" };
+  const model: Pass[] = [
+    { side: "copy", kind: "stamp" },
+    { side: "source", kind: "read" },
+    { side: "copy", kind: "ownership" },
+    { side: "source", kind: "read" },
+    { side: "copy", kind: "stamp" },
+    { side: "source", kind: "stamp" },
+    { side: "copy", kind: "route" },
+  ];
+  assert.deepEqual(runs.map((run) => run.side), model.map((pass) => pass.side), "the real looks follow the model's order");
+  // What each kind of change is last seen by, and the look after which it can no longer be seen under an order.
+  const observer = { "the copy's contents": { side: "copy", kind: "stamp" }, "the plugin": { side: "source", kind: "stamp" }, "the home route": { side: "copy", kind: "route" } } as const;
+  // A route check looks at the folders above the copy before the copy itself, which is the first look the trace sees of
+  // it, so a change to the home must come before that pass begins; a stamp or a walk sees the copy or plugin folder first.
+  const lead = { "the copy's contents": 0, "the plugin": 0, "the home route": -1 } as const;
+  const cutoff = (order: Pass[], seenBy: keyof typeof observer) => {
+    const index = order.map((pass) => `${pass.side}:${pass.kind}`).lastIndexOf(`${observer[seenBy].side}:${observer[seenBy].kind}`);
+    return index < 0 ? -1 : runs[model.indexOf(order[index])].first + lead[seenBy];
+  };
+  // A feasible order sees every change to the last look of its own pass; an order that drops the last copy stamp stops
+  // seeing a change to the copy's contents earlier, so the model tells a sound order from an unsound one.
+  const withoutLastCopyStamp = model.filter((pass, index) => index !== 4);
+  assert.ok(cutoff(model, "the copy's contents") > cutoff(withoutLastCopyStamp, "the copy's contents"));
+  assert.equal(cutoff(withoutLastCopyStamp, "the copy's contents"), runs[0].first);
   // The first, a middle and the last look of every run after the first.
   const points = [...new Set(runs.slice(1).flatMap((run) => [run.first, Math.floor((run.first + run.last) / 2), run.last]))];
 
-  const changes: Record<string, (target: string) => void> = {
-    "a manifest is gone": (target) => fs.rmSync(path.join(target, "plugin.json")),
-    "a reference is missing": (target) => {
-      const file = path.join(target, "agents", "release-manager.md");
-      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/mcpServers: .*\n/, ""));
+  const changes: Record<string, { seenBy: keyof typeof observer; change: (target: string) => void }> = {
+    "a manifest is gone": { seenBy: "the plugin", change: (target) => fs.rmSync(path.join(target, "plugin.json")) },
+    "a reference is missing": {
+      seenBy: "the plugin",
+      change: (target) => {
+        const file = path.join(target, "agents", "release-manager.md");
+        fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/mcpServers: .*\n/, ""));
+      },
     },
-    "a command is gone": (target) => fs.rmSync(path.join(target, "commands"), { recursive: true, force: true }),
-    "a skill's own file is changed": (target) => fs.writeFileSync(path.join(target, "skills", "review-pr", "checklist.md"), "- nothing\n"),
-    "a file Packdeck did not write appears": (target) => fs.writeFileSync(path.join(target, "extra.txt"), "x\n"),
-    "the copy is gone": () => fs.rmSync(copy, { recursive: true, force: true }),
-    "the copy is edited in place": () => fs.writeFileSync(path.join(copy, "note.txt"), "mine\n"),
-    "the home leads elsewhere": () => {
-      fs.renameSync(homes.gemini, `${homes.gemini}-moved`);
-      fs.symlinkSync(`${homes.gemini}-moved`, homes.gemini, "junction");
+    "a command is gone": { seenBy: "the plugin", change: (target) => fs.rmSync(path.join(target, "commands"), { recursive: true, force: true }) },
+    "a skill's own file is changed": { seenBy: "the plugin", change: (target) => fs.writeFileSync(path.join(target, "skills", "review-pr", "checklist.md"), "- nothing\n") },
+    "a file Packdeck did not write appears": { seenBy: "the plugin", change: (target) => fs.writeFileSync(path.join(target, "extra.txt"), "x\n") },
+    "the copy is gone": { seenBy: "the copy's contents", change: () => fs.rmSync(copy, { recursive: true, force: true }) },
+    "a file in the copy is edited in place": {
+      seenBy: "the copy's contents",
+      change: () => {
+        const file = path.join(copy, "agents", "release-manager.md");
+        fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace('"other"', '"after"'));
+      },
     },
-    "the copy is replaced": () => {
-      fs.rmSync(copy, { recursive: true, force: true });
-      fs.mkdirSync(path.join(copy, "agents"), { recursive: true });
-      fs.writeFileSync(path.join(copy, "agents", "release-manager.md"), "mine\n");
+    "the home leads elsewhere": {
+      seenBy: "the home route",
+      change: () => {
+        fs.renameSync(homes.gemini, `${homes.gemini}-moved`);
+        fs.symlinkSync(`${homes.gemini}-moved`, homes.gemini, "junction");
+      },
+    },
+    "the copy is replaced": {
+      seenBy: "the copy's contents",
+      change: () => {
+        fs.rmSync(copy, { recursive: true, force: true });
+        fs.mkdirSync(path.join(copy, "agents"), { recursive: true });
+        fs.writeFileSync(path.join(copy, "agents", "release-manager.md"), "mine\n");
+      },
     },
   };
   const failures: string[] = [];
-  for (const [name, change] of Object.entries(changes)) {
+  for (const [name, { seenBy, change }] of Object.entries(changes)) {
     for (const point of points) {
-      const side = name.startsWith("the ") ? "copy" : "source";
-      if (point > caughtThrough[side]) continue;
+      if (point > cutoff(model, seenBy)) continue;
       prepare();
       let count = -1;
       let fired = false;
@@ -3057,6 +3090,7 @@ test("restore advises installing the plugin only while the plugin is still the c
   fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
   const homes = defaultHomes(root);
   let tamper = true;
+  let unreadable = false;
   const runner: CommandRunner = {
     run: (agent, args) => {
       if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
@@ -3065,6 +3099,7 @@ test("restore advises installing the plugin only while the plugin is still the c
         fs.cpSync(args[2], copy, { recursive: true });
         const agentFile = path.join(copy, "agents", "release-manager.md");
         if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
+        if (unreadable) fs.writeFileSync(path.join(copy, "hooks.json"), "{ not json");
       }
       return success;
     },
@@ -3081,12 +3116,14 @@ test("restore advises installing the plugin only while the plugin is still the c
   const advised = (lines: string[]) => lines.some((line) => line.includes(`run agy plugin install ${published} to replace it`));
   const inside = (file: string, folder: string) => file === path.resolve(folder) || file.startsWith(path.resolve(folder) + path.sep);
   const opendir = fs.opendirSync;
-  // The audit lists the copy last of all, so the last listing of the copy is the one that comes after it.
+  // The audit's listings of the copy are counted apart from the stamps restore takes of it, so a change can be placed
+  // after the last thing the audit read and before the stamp that decides the advice.
+  const stamping = () => (new Error().stack ?? "").includes("copyStamp");
   let listings = 0;
   let swapAt = -1;
   let fired = false;
   fs.opendirSync = ((file: fs.PathLike, ...rest: unknown[]) => {
-    if (inside(path.resolve(String(file)), copy)) {
+    if (inside(path.resolve(String(file)), copy) && !stamping()) {
       if (listings === swapAt && !fired) {
         fired = true;
         fs.renameSync(homes.gemini, `${homes.gemini}-moved`);
@@ -3106,12 +3143,18 @@ test("restore advises installing the plugin only while the plugin is still the c
   assert.ok(listings > 2, `${listings}`);
 
   // The same restore with something changed at that last listing, which follows everything the audit read: with the home
-  // made a link, the advice is withdrawn, since the home is no longer the one checked after the audit.
+  // made a link, the copy gone, or a file in it edited with the home unchanged, the advice is withdrawn, since the copy
+  // is no longer the one checked and the audit found no part to replace in it.
   const last = listings - 1;
   for (const change of [
     () => {
       fs.renameSync(homes.gemini, `${homes.gemini}-moved`);
       fs.symlinkSync(`${homes.gemini}-moved`, homes.gemini, "junction");
+    },
+    () => fs.rmSync(copy, { recursive: true, force: true }),
+    () => {
+      const file = path.join(copy, "agents", "release-manager.md");
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace('"other"', '"after"'));
     },
   ]) {
     tamper = true;
@@ -3121,7 +3164,7 @@ test("restore advises installing the plugin only while the plugin is still the c
     fired = false;
     swapAt = last;
     fs.opendirSync = ((file: fs.PathLike, ...rest: unknown[]) => {
-      if (inside(path.resolve(String(file)), copy)) {
+      if (inside(path.resolve(String(file)), copy) && !stamping()) {
         if (listings === swapAt && !fired) {
           fired = true;
           change();
@@ -3142,6 +3185,18 @@ test("restore advises installing the plugin only while the plugin is still the c
     assert.ok(fired, "the change came at the audit's last listing");
     assert.ok(!advised(lines), lines.join("\n"));
   }
+
+  // A copy holding a part Packdeck can read beside one it cannot is not told to be reinstalled: the unreadable one may
+  // be anything, so the advice is for no copy that holds a row the audit could not check.
+  tamper = true;
+  unreadable = true;
+  fs.rmSync(copy, { recursive: true, force: true });
+  installer.on("Work");
+  tamper = false;
+  unreadable = false;
+  lines = engine.restore();
+  assert.ok(!advised(lines), lines.join("\n"));
+  assert.ok(lines.some((line) => line.includes("could not be checked, so Packdeck does not know what it holds")), lines.join("\n"));
 });
 
 // Restore says only that a location it could not check was not checked, and gives removal advice for a plugin copy only.
