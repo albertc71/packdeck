@@ -3172,7 +3172,7 @@ for (const above of [[], ["plugins"]]) test(`restore sends Antigravity no instal
   assert.deepEqual(treeOf(`${marketplace}-real`), before);
   assert.deepEqual(treeOf(path.join(homes.gemini, "plugins", "pd-work")), copyBefore);
   assert.deepEqual(installs, []);
-  assert.ok(lines.some((line) => line.includes("reached through a link, or Packdeck's home has moved, so Packdeck did not rewrite them")), lines.join("\n"));
+  assert.ok(lines.some((line) => line.includes("reached through a link, were replaced while being written, or Packdeck's home has moved, so Packdeck did not rewrite them")), lines.join("\n"));
   assert.ok(!lines.some((line) => line.includes("reinstall the plugin there")), lines.join("\n"));
 });
 
@@ -4115,7 +4115,7 @@ test("restore writes nothing through a staging folder that becomes a link while 
       if (inside) trace.push({ op: "look", place: String(file), plain: answer === undefined || !answer.isSymbolicLink() });
       return answer;
     } catch (error) {
-      if (inside) trace.push({ op: "look", place: String(file), plain: true });
+      if (inside) trace.push({ op: "look", place: String(file), plain: (error as NodeJS.ErrnoException).code === "ENOENT" });
       throw error;
     }
   });
@@ -4156,6 +4156,41 @@ test("restore writes nothing through a folder inside staging that becomes a link
   const lines = engine.restore();
   assert.ok(swapped);
   assert.deepEqual(fs.readdirSync(behind), ["keep.txt"], "nothing was written or removed behind the nested link");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
+});
+
+// A skill's companion file is copied after its source is opened: a folder above its output that becomes a link by then
+// takes no write, since the output's route is checked once more right before it is opened.
+test("restore writes no companion file through a folder that becomes a link while its source is opened", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const kit = path.join(root, "kit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "review-pr", "checklist.md"), "- tests pass\n");
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: { run: () => success } });
+  const pack = engine.add(kit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const staging = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work.next");
+  const behind = path.join(root, "behind-review");
+  fs.mkdirSync(behind, { recursive: true });
+  fs.writeFileSync(path.join(behind, "keep.txt"), "kept\n");
+  let swapped = false;
+  const open = fs.openSync;
+  t.mock.method(fs, "openSync", (file: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
+    const answer = (open as (...args: unknown[]) => number)(file, flags, ...rest);
+    if (!swapped && !String(file).startsWith(staging) && String(file).endsWith("checklist.md")) {
+      swapped = true;
+      fs.renameSync(path.join(staging, "skills", "review-pr"), path.join(staging, "skills", "review-pr-moved"));
+      fs.symlinkSync(behind, path.join(staging, "skills", "review-pr"), "junction");
+    }
+    return answer;
+  });
+  const lines = engine.restore();
+  assert.ok(swapped);
+  assert.deepEqual(fs.readdirSync(behind), ["keep.txt"], "no companion file was written behind the link");
   assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
 });
 
