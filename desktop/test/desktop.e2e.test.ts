@@ -631,35 +631,41 @@ test("Ctrl zoom shortcuts and Settings Display controls clamp between 75% and 15
     );
   };
 
+  await tab(page, "Settings");
   assert.equal(await page.evaluate(() => (window as any).packdeckZoom.get()), 1);
-  await page.keyboard.press("Control+=");
+  await page.getByRole("button", { name: "Zoom in" }).click();
   await page.waitForSelector('[data-testid="zoom-hud"]');
   assert.equal(await page.locator('[data-testid="zoom-hud"]').innerText(), "110%");
   await waitZoom(1.1);
 
-  for (let i = 0; i < 6; i += 1) await page.keyboard.press("Control+=");
+  for (let i = 0; i < 4; i += 1) await page.getByRole("button", { name: "Zoom in" }).click();
   await waitZoom(1.5);
-
-  await tab(page, "Settings");
   assert.equal(await page.getByRole("button", { name: "Reset zoom" }).innerText(), "150%");
+  assert.equal(await page.getByRole("button", { name: "Zoom in" }).isDisabled(), true);
+
   await page.getByRole("button", { name: "Zoom out" }).click();
   await waitZoom(1.4);
   await page.getByRole("button", { name: "Reset zoom" }).click();
   await waitZoom(1);
-  for (let i = 0; i < 4; i += 1) await page.keyboard.press("Control+-");
+  for (let i = 0; i < 3; i += 1) await page.getByRole("button", { name: "Zoom out" }).click();
   await waitZoom(0.75);
+  assert.equal(await page.getByRole("button", { name: "Zoom out" }).isDisabled(), true);
 
-  await page.keyboard.press("Control+=");
-  await page.keyboard.press("Control+=");
+  await page.getByRole("button", { name: "Zoom in" }).click();
+  await waitZoom(0.8);
+  await page.getByRole("button", { name: "Zoom in" }).click();
+  await waitZoom(0.9);
+  await page.getByRole("button", { name: "Zoom in" }).click();
   await waitZoom(1);
-  await page.keyboard.press("Control+=");
+  await page.getByRole("button", { name: "Zoom in" }).click();
   await waitZoom(1.1);
 
   await quitWithin(app1, await mainPid(app1), 30_000);
 
   const app2 = await launch(t, root, env);
   assert.equal(await app2.page.evaluate(() => (window as any).packdeckZoom.get()), 1.1);
-  await app2.page.keyboard.press("Control+0");
+  await tab(app2.page, "Settings");
+  await app2.page.getByRole("button", { name: "Reset zoom" }).click();
   await app2.page.waitForFunction(async () => (await (window as any).packdeckZoom.get()) === 1, { timeout: 5000 });
   await quitWithin(app2, await mainPid(app2), 30_000);
 });

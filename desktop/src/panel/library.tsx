@@ -11,7 +11,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 import { Toggle } from "@/components/ui/toggle"
 
-import { count, grokOnly, inProfile, installedPackInfo, packSearchHaystack, packTitle, request, type Pack, type Skill } from "./model"
+import { count, grokOnly, inProfile, installedPackInfo, packSearchHaystack, packSwitchState, packTitle, request, type Pack, type Skill } from "./model"
 import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
 import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows } from "./parts"
 
@@ -19,36 +19,7 @@ const FILTERS: Array<[Filter, string]> = [["all", "All"], ["github", "GitHub"], 
 
 export function Library() {
   const { state, set, packs, installed, packFor, enabled, actions } = usePanel()
-  const packSwitchInfo = (p: Pack) => {
-    if (p.id.startsWith("installed:")) {
-      const items = installed.filter((item) => item.packId === p.id)
-      if (items.length > 0) {
-        const toggleable = items.filter((item) => !item.system && item.states.some((s) => s.canToggle))
-        const onCount = toggleable.filter((item) => item.states.some((s) => s.status === "on" || s.status === "custom-external")).length
-        const systemCount = items.filter((item) => item.system).length
-        const total = toggleable.length
-        return {
-          total,
-          onCount,
-          systemCount,
-          checked: onCount > 0,
-          statusText: total === 0 ? (systemCount ? `${systemCount} system kept on` : "Read-only") : onCount === 0 ? "Off" : `${onCount}/${total} on`,
-        }
-      }
-    }
-    if (p.libraryOnly) return { total: 0, onCount: 0, systemCount: 0, checked: false, statusText: "Library-only" }
-    const toggleable = p.skills.filter((s) => !s.system)
-    const onCount = toggleable.filter((s) => enabled(p.id, s.name)).length
-    const total = toggleable.length
-    return {
-      total,
-      onCount,
-      systemCount: p.skills.length - total,
-      checked: onCount > 0,
-      statusText: total === 0 ? "Empty" : onCount === 0 ? "Off" : `${onCount}/${total} on`,
-    }
-  }
-  const anyPackOn = packs.some((p) => packSwitchInfo(p).onCount > 0)
+  const anyPackOn = packs.some((p) => packSwitchState(p, installed, enabled).onCount > 0)
   const query = state.search.toLowerCase().trim()
   const shown: Array<{ pack: Pack; skills: Skill[] }> = []
   for (const p of packs) {
@@ -87,7 +58,7 @@ export function Library() {
           <Rows label="Packs" shows={`library\n${shown.map((x) => `${x.pack.id}:${x.skills.length}`).join(" ")}`}>
             {shown.map(({ pack: q }) => {
               const info = installedPackInfo(q)
-              const sw = packSwitchInfo(q)
+              const sw = packSwitchState(q, installed, enabled)
               const title = packTitle(q)
               return (
                 <Row
@@ -113,7 +84,7 @@ export function Library() {
         )}
       </ListPane>
       <div key={`library\n${selected?.pack.id ?? ""}`} className="detail flex min-w-0 flex-1 flex-col gap-4 overflow-auto px-5 pt-4 pb-5 *:shrink-0">
-        {selected ? <PackDetail pack={selected.pack} skills={selected.skills} switchInfo={packSwitchInfo(selected.pack)} /> : null}
+        {selected ? <PackDetail pack={selected.pack} skills={selected.skills} switchInfo={packSwitchState(selected.pack, installed, enabled)} /> : null}
       </div>
     </>
   )
@@ -176,7 +147,9 @@ function PackDetail({ pack: p, skills, switchInfo }: {
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-2">
           <PackBadge pack={p} />
-          <Badge variant={switchInfo.checked ? "success" : "secondary"}>{switchInfo.statusText}</Badge>
+          {switchInfo.total > 0 || switchInfo.systemCount > 0 ? (
+            <Badge variant={switchInfo.checked ? "success" : "secondary"}>{switchInfo.statusText}</Badge>
+          ) : null}
           {switchInfo.total > 0 ? (
             <PanelSwitch checked={switchInfo.checked} label={`Switch ${title}`} disabled={busy} onChange={() => actions.togglePack(p.id, !switchInfo.checked)} />
           ) : null}
@@ -221,7 +194,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
       ) : null}
       {state.confirmPack === p.id ? (
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="min-w-0 flex-1 text-destructive-foreground [overflow-wrap:anywhere]">{`Remove ${p.id} from the library? Its source files stay.`}</span>
+          <span className="min-w-0 flex-1 text-destructive-foreground [overflow-wrap:anywhere]">{`Remove ${title} from the library? Its source files stay.`}</span>
           <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { await request("packdeck.pack.remove", { pack: p.id }); set({ confirmPack: "", pack: "" }) })}>Confirm remove</Button>
           <Button variant="outline" size="sm" disabled={busy} onClick={() => set({ confirmPack: "" })}>Cancel</Button>
         </div>

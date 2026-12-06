@@ -11,7 +11,7 @@ contextBridge.exposeInMainWorld("packdeckRequest", async (name: string, input?: 
 
 contextBridge.exposeInMainWorld("packdeckZoom", {
   get: (): Promise<number> => ipcRenderer.invoke("packdeck:zoom-get"),
-  set: (action: "in" | "out" | "reset" | number): Promise<number> => ipcRenderer.invoke("packdeck:zoom-set", action),
+  set: (action: "in" | "out" | "reset"): Promise<number> => ipcRenderer.invoke("packdeck:zoom-set", action),
   onChange: (listener: (factor: number) => void): (() => void) => {
     const handler = (_event: unknown, factor: number) => listener(factor);
     ipcRenderer.on("packdeck:zoom-changed", handler);

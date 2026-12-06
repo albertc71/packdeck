@@ -104,8 +104,14 @@ test("packSwitch toggles installed:grok via lossless quarantine, protects .syste
     PACKDECK_CODEX_HOME: homes.codex,
     PACKDECK_GEMINI_HOME: homes.gemini,
     PACKDECK_GROK_HOME: homes.grok,
+    PACKDECK_CLAUDE_SKILLS: path.join(dir, "skills", "claude"),
+    PACKDECK_AGENTS_SKILLS: path.join(dir, "skills", "agents"),
     PACKDECK_GROK_SKILLS: path.join(dir, "skills", "grok"),
     PACKDECK_CODEX_SKILLS: path.join(dir, "skills", "codex"),
+    PACKDECK_GEMINI_SKILLS: path.join(dir, "skills", "gemini"),
+    PACKDECK_CURSOR_SKILLS: path.join(dir, "skills", "cursor"),
+    PACKDECK_CURSOR_SYSTEM_SKILLS: path.join(dir, "skills", "cursor-system"),
+    PACKDECK_PI_SKILLS: path.join(dir, "skills", "pi"),
   };
   execFileSync(process.execPath, ["--experimental-strip-types", cli, "pack", "off", "installed:grok", "--json"], { env, encoding: "utf8" });
   assert.equal(fs.existsSync(path.join(dir, "skills", "grok", "g-two")), false);
@@ -177,6 +183,38 @@ test("property: packSwitch toggles non-system skills atomically and protects .sy
       }
     }
   }
+});
+
+test("packSwitch rolls back quarantine and switches atomically when beforeWrite fails", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-rollback-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const homes = setupEnv(dir);
+  makeSkill(path.join(dir, "skills", "agents", "shared-one"), "shared-one");
+  const packSrc = path.join(dir, "local-pack");
+  makeSkill(path.join(packSrc, "skills", "lib-one"), "lib-one");
+
+  const okEngine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });
+  okEngine.scan();
+  const libId = okEngine.add(packSrc, []).id;
+
+  const failingEngine = openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: [dir],
+    registerWithCli: false,
+    beforeWrite: (file) => {
+      if (file.endsWith("config.toml")) throw new Error("simulated concurrent edit");
+    },
+  });
+
+  // installed:agents has both quarantine (antigravity/grok) and config (codex); failing on config.toml must roll back quarantine
+  assert.throws(() => failingEngine.packSwitch("installed:agents", false), /simulated concurrent edit/);
+  assert.equal(fs.existsSync(path.join(dir, "skills", "agents", "shared-one", "SKILL.md")), true);
+  assert.equal(okEngine.installed({ harness: "antigravity" }).find((i) => i.name === "shared-one")!.states[0].status, "on");
+
+  // Library pack switch failure must roll back switches cleanly
+  assert.throws(() => failingEngine.packSwitch(libId, false), /simulated concurrent edit/);
+  assert.equal(okEngine.status().switches.filter((s) => s.packId === libId).length, 0);
 });
 
 test("allProfilesOff turns off all active profiles in one call", (t) => {

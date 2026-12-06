@@ -18,7 +18,9 @@ function clampZoom(value: number): number {
 }
 
 function stepZoom(current: number, delta: number): number {
-  const next = Math.round((current + delta) * 10) / 10;
+  const next = delta > 0
+    ? Math.ceil((current + 1e-9) * 10) / 10
+    : Math.floor((current - 1e-9) * 10) / 10;
   return clampZoom(next);
 }
 
@@ -76,6 +78,11 @@ const requests = createRequests({
   fork: (env) => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), [], { serviceName: "Packdeck engine", env }) as EngineProcess,
   quit: () => app.quit(),
 });
+
+function isFromPanel(event: Electron.IpcMainInvokeEvent): boolean {
+  const frame = event.senderFrame;
+  return event.sender === window?.webContents && frame !== null && frame.parent === null && frame.url === panelUrl;
+}
 
 function isPanelFile(url: string): boolean {
   if (!url.startsWith("file:")) return false;
@@ -145,24 +152,15 @@ else {
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !isPanelFile(details.url) }));
     // The reader's Copy button is the panel's only use of a permission.
     session.defaultSession.setPermissionRequestHandler((_contents, permission, callback) => callback(permission === "clipboard-sanitized-write"));
-    ipcMain.handle("packdeck:request", (event, name: unknown, input: unknown) => {
-      const frame = event.senderFrame;
-      const fromPanel = event.sender === window?.webContents && frame !== null && frame.parent === null && frame.url === panelUrl;
-      return fromPanel ? requests.request(name, input) : { ok: false, message: "Unknown sender" };
-    });
-    ipcMain.handle("packdeck:zoom-get", (event) => {
-      const frame = event.senderFrame;
-      const fromPanel = event.sender === window?.webContents && frame !== null && frame.parent === null && frame.url === panelUrl;
-      return fromPanel ? currentZoom : 1;
-    });
+    ipcMain.handle("packdeck:request", (event, name: unknown, input: unknown) =>
+      isFromPanel(event) ? requests.request(name, input) : { ok: false, message: "Unknown sender" },
+    );
+    ipcMain.handle("packdeck:zoom-get", (event) => (isFromPanel(event) ? currentZoom : 1));
     ipcMain.handle("packdeck:zoom-set", (event, action: unknown) => {
-      const frame = event.senderFrame;
-      const fromPanel = event.sender === window?.webContents && frame !== null && frame.parent === null && frame.url === panelUrl;
-      if (!fromPanel) return currentZoom;
+      if (!isFromPanel(event)) return currentZoom;
       if (action === "in") return applyZoom(stepZoom(currentZoom, ZOOM_STEP));
       if (action === "out") return applyZoom(stepZoom(currentZoom, -ZOOM_STEP));
       if (action === "reset") return applyZoom(1);
-      if (typeof action === "number") return applyZoom(action);
       return currentZoom;
     });
     createWindow();

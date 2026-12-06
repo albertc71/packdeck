@@ -19,7 +19,7 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
 
-import { count, RELOAD_AGENTS, request, shortStep } from "./model"
+import { count, packTitle, RELOAD_AGENTS, request, shortStep } from "./model"
 import { usePanel, type View } from "./panel-state"
 import { Cap, IconButton } from "./parts"
 
@@ -83,7 +83,7 @@ export function PanelSidebar() {
 }
 
 export function TopBar() {
-  const { state, set, packs, installed, actions } = usePanel()
+  const { state, set, packs, packFor, installed, actions } = usePanel()
   const busy = state.busy
   const tools = (
     <>
@@ -106,7 +106,7 @@ export function TopBar() {
         <Button variant="ghost" size="sm" aria-label={`Back to ${back}`} disabled={busy} onClick={() => set({ reader: null })}>
           <ChevronLeftIcon data-icon="inline-start" />{back}
         </Button>
-        {sub(`/ ${state.reader.pack} /`)}
+        {sub(`/ ${packFor(state.reader.pack) ? packTitle(packFor(state.reader.pack)!) : state.reader.pack} /`)}
         {title(state.reader.skill)}
       </>
     )

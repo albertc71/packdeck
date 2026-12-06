@@ -260,7 +260,9 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "pack" && (rest[0] === "on" || rest[0] === "off")) {
-    emit(engine.packSwitch(required(rest[1], `pack ${rest[0]} needs a pack`), rest[0] === "on"));
+    const report = engine.packSwitch(required(rest[1], `pack ${rest[0]} needs a pack`), rest[0] === "on");
+    emit(report);
+    printReport(report);
     return;
   }
   throw new PackdeckError("commands: add, remove, stage import, stage folder, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");

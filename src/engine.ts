@@ -574,7 +574,7 @@ export function openEngine(options: EngineOptions) {
       for (const req of input.items) {
         const item = inventory.find((entry) => entry.packId === req.packId && entry.relativePath === req.relativePath);
         if (!item) continue;
-        if (!input.enabled && item.system && (!req.harness || req.harness === "all")) continue;
+        if (!input.enabled && item.system && !req.harness) continue;
         const states = req.harness && req.harness !== "all"
           ? item.states.filter((s) => s.harness === req.harness && s.canToggle)
           : item.states.filter((s) => s.canToggle);
