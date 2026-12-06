@@ -126,11 +126,12 @@ export function apply(
             mayChange,
             // One Packdeck has just installed is recorded as its own, and saved at once, whatever the commands after do.
             installed: (slug) => {
-              const copy = plainCopy(options.homes.gemini, gemini, slug);
-              if (copy === null) {
-                foreignNotices.push(uncheckedAfterInstall(path.join(gemini, "plugins", slug), options.homes.gemini, gemini));
+              const checked = checkedCopy(options.homes.gemini, gemini, slug);
+              if ("fault" in checked) {
+                foreignNotices.push(uncheckedAfterInstall(path.join(gemini, "plugins", slug), checked.fault));
                 return;
               }
+              const copy = checked.copy;
               const left = antigravityCopy(copy);
               if (left) {
                 state.antigravityCopies = { ...state.antigravityCopies, [copyKey(copy)]: left };
@@ -372,9 +373,14 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     // where it was checked. What happens between this look and the native install command cannot be observed from here.
     // The route is checked before the copy is listed, so nothing is listed through a redirected ancestor, and again after.
     // A copy that is not there is told apart from one whose route cannot be checked: only the second is left unchecked.
+    // What the last unchecked look observed, for the notice that names it.
+    let fault = "";
     const route = (): "plain" | "absent" | "unchecked" => {
-      if (plainCopy(options.homes.gemini, gemini, slug) !== null) return "plain";
-      return resolvedPlace(options.homes.gemini) === gemini && missingPlainly(copy, path.join(gemini, "plugins")) ? "absent" : "unchecked";
+      const checked = checkedCopy(options.homes.gemini, gemini, slug);
+      if ("copy" in checked) return "plain";
+      if (resolvedPlace(options.homes.gemini) === gemini && missingPlainly(copy, path.join(gemini, "plugins"))) return "absent";
+      fault = checked.fault;
+      return "unchecked";
     };
     // One observation: the route, then the parent as it resolves and the leaf identity, then the route again, so what
     // dispatch, the ownership record and the advice rest on is one plain route seen on both sides of it. The key is built
@@ -398,7 +404,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     const last = before === "plain" ? copyStamp(copy) : null;
     const after = route();
     if (before === "unchecked" || after === "unchecked") {
-      notices.push(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere, a folder on the way to it is a link, or the way to it could not be resolved, so Packdeck left it as it is; it may still run hooks or tool servers`);
+      notices.push(`Antigravity's copy at ${copy} could not be checked, since ${fault}, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
     }
     // Seen absent on a route that is plain after the copy was looked at: finished cleanup.
@@ -417,7 +423,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     if (look.state === "absent") continue;
     if (look.state !== "plain" || look.identity !== rootOfStamp(last)) {
       notices.push(look.state === "unchecked"
-        ? `Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere, a folder on the way to it is a link, or the way to it could not be resolved, so Packdeck left it as it is; it may still run hooks or tool servers`
+        ? `Antigravity's copy at ${copy} could not be checked, since ${fault}, so Packdeck left it as it is; it may still run hooks or tool servers`
         : look.state === "unreadable"
           ? `Antigravity's copy at ${copy} could not be read, so Packdeck left it as it is; it may still run hooks or tool servers`
           : `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
@@ -425,8 +431,18 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     }
     const key = look.key;
     const pinnedSource = sourceRoot;
-    const nowRoot = rootIdentity(publication);
-    problem ??= publicationLink() ?? (nowRoot !== null && sourceRoot !== null && nowRoot === sourceRoot ? null : nowRoot === null || sourceRoot === null ? `Packdeck's plugin ${slug} could not be read to confirm it is the one that was read` : `Packdeck's plugin ${slug} was replaced after it was read`);
+    // Read only when nothing refused the source before, after one look at its route and before another, so the identity is
+    // the one of a plain route seen on both sides.
+    const sourceIdentityProblem = (): string | null => {
+      const linked = publicationLink();
+      if (linked) return linked;
+      const nowRoot = rootIdentity(publication);
+      const stillLinked = publicationLink();
+      if (stillLinked) return stillLinked;
+      if (nowRoot === null || sourceRoot === null) return `Packdeck's plugin ${slug} could not be read to confirm it is the one that was read`;
+      return nowRoot === sourceRoot ? null : `Packdeck's plugin ${slug} was replaced after it was read`;
+    };
+    problem ??= sourceIdentityProblem();
     if (problem) {
       notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}, and was not replaced: ${problem}`);
       continue;
@@ -445,7 +461,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     };
     let seen: string | null = last;
     const native = options.agyOpensCheckedHome !== false;
-    const entry: Verified = { copy, native, ok: () => seen !== null && sourceProblem() === null && closing() === seen && publicationLink() === null && pinnedSource !== null && rootIdentity(publication) === pinnedSource };
+    const entry: Verified = { copy, native, ok: () => seen !== null && sourceProblem() === null && closing() === seen && publicationLink() === null && pinnedSource !== null && rootIdentity(publication) === pinnedSource && publicationLink() === null };
     verified.push(entry);
     if (!options.registerWithCli || !options.runner) {
       // Said after the audit, when the plugin and the home are checked once more. agy changes the Antigravity home under the
@@ -459,8 +475,9 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       const result = runAgentCommand(options.runner, "agy", ["plugin", "install", target]);
       // The copy counts as cleaned only when what it now holds carries no hook, tool server or part file, read on the
       // route checked before the install, still free of links.
-      if (plainCopy(options.homes.gemini, gemini, slug) === null) {
-        notices.push(uncheckedAfterInstall(copy, options.homes.gemini, gemini));
+      const afterInstall = checkedCopy(options.homes.gemini, gemini, slug);
+      if ("fault" in afterInstall) {
+        notices.push(uncheckedAfterInstall(copy, afterInstall.fault));
         continue;
       }
       // What the copy holds, who it is recorded as, and the stamp the advice relies on are taken from one stable look:
@@ -731,21 +748,25 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       if (state !== "same") throw new RouteChanged(name, state);
     }
   };
-  if (!dry) {
-    routed(staging);
-    removeTree(staging, true);
-    routed(path.join(staging, "skills"));
-    fs.mkdirSync(path.join(staging, "skills"), { recursive: true });
-    if (route) {
-      const stat = fs.lstatSync(staging, { bigint: true });
-      made = `${stat.dev}:${stat.ino}`;
-    }
-  }
+  // What the writer wrote under a route, to check the staged tree against before it is published.
+  const staged: Staged = new Map();
   const notices: string[] = [];
   try {
+    // Setup is under the same reporting as the writes: a failure here leaves staging as this call can vouch for it, and says so.
+    if (!dry) {
+      routed(staging);
+      removeTree(staging, true);
+      routed(path.join(staging, "skills"));
+      fs.mkdirSync(path.join(staging, "skills"), { recursive: true });
+      if (route) {
+        const stat = fs.lstatSync(staging, { bigint: true });
+        made = `${stat.dev}:${stat.ino}`;
+      }
+    }
     const wrote = new Set<string>();
     const write = (relative: string, bytes: Buffer | string, mode = 0o644) => {
       wrote.add(relative);
+      if (route && !dry) staged.set(relative, { sum: digest(bytes), len: Buffer.byteLength(bytes) });
       // What restore holds a replacement to: the manifests, which say where an agent is sent, and the commands, subagents
       // and skills, which a restore keeps with the references in them, by their text; any other file by its digest.
       if (MANIFESTS.includes(relative) || /^(?:commands|agents|command-skills)\//.test(relative)) kept?.set(relative, Buffer.from(bytes));
@@ -891,11 +912,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         routed(path.dirname(target));
         fs.mkdirSync(path.dirname(target), { recursive: true });
         routed(target);
-        if (file === "SKILL.md" && text) fs.writeFileSync(target, text);
-        else {
-          if (kept) kept.set(`skills/${folder}/${file.split(path.sep).join("/")}`, copyDigest(path.join(skill.directory, file), target, captured, () => routed(target)));
-          else fs.copyFileSync(path.join(skill.directory, file), target);
-        }
+        const relativeName = `skills/${folder}/${file.split(path.sep).join("/")}`;
+        if (file === "SKILL.md" && text) {
+          fs.writeFileSync(target, text);
+          if (route) staged.set(relativeName, { sum: digest(text), len: Buffer.byteLength(text) });
+        } else if (kept || route) {
+          const before = captured.bytes;
+          const sum = copyDigest(path.join(skill.directory, file), target, captured, () => routed(target));
+          kept?.set(relativeName, sum);
+          if (route) staged.set(relativeName, { sum, len: captured.bytes - before });
+        } else fs.copyFileSync(path.join(skill.directory, file), target);
       }
     }
     const skillNames = new Set(skills.map(({ skill }) => skillLinkName(skill.name).toLowerCase()));
@@ -945,27 +971,21 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // A dry render compares routes, not versions, so it needs no content hash; the hash walks staging, so staging is checked first.
     if (!dry) routed(staging);
     // Under a route, a version that cannot be read from checked output skips this plugin alone, like any other refused route.
-    const hashed = new Map<string, string>();
-    const versionOf = (seen?: Map<string, string>) => {
+    const versionOf = (version = true) => {
       try {
-        return contentHash(staging, routed, seen);
+        return contentHash(staging, routed, route ? staged : undefined, version);
       } catch (error) {
         if (!route || error instanceof RouteChanged) throw error;
         throw new RouteChanged(name, "unverified");
       }
     };
-    const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${versionOf(route ? hashed : undefined).slice(0, 12)}`, skills: codexSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
+    const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${versionOf().slice(0, 12)}`, skills: codexSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
     const codexText = JSON.stringify(codexManifest, null, 2) + "\n";
     write(".codex-plugin/plugin.json", codexText);
     if (dry) return notices;
-    if (route) {
-      // What is published is what was hashed, plus the manifest written after: the staged tree is read again under the
-      // same checks and refused if any file differs, before the plugin agents load is discarded. Not a lock.
-      hashed.set(".codex-plugin/plugin.json", digest(codexText));
-      const again = new Map<string, string>();
-      versionOf(again);
-      if (again.size !== hashed.size || [...hashed].some(([file, sum]) => again.get(file) !== sum)) throw new RouteChanged(name, "changed");
-    }
+    // What is published is what the writer wrote: the staged tree, with the manifest written last, is checked against that
+    // under the same route checks, bounded by it, before the plugin agents load is discarded. Not a lock.
+    if (route) versionOf(false);
     routed(directory);
     removeTree(directory, true);
     routed(directory);
@@ -976,9 +996,11 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     try {
       if (!dry) {
         if (!route) removeTree(staging, true);
-        else if (route() !== null) cleanup = "its staging folder was left as it is, since its route could not be confirmed";
-        else if (made === null) removeTree(staging, true);
-        else {
+        else if (route() !== null) {
+          if (!(error instanceof RouteChanged)) cleanup = "its staging folder was left as it is, since its route could not be confirmed";
+        } else if (made === null) {
+          if (!(error instanceof RouteChanged)) cleanup = "its staging folder was left as it is, since it was not confirmed to be the one this write made";
+        } else {
           const state = stagingState();
           if (state === "same") removeTree(staging, true);
           else if (!(error instanceof RouteChanged && error.cause === state)) cleanup = state === "replaced" ? "its staging folder was left as it is, since it was replaced" : "its staging folder was already gone";
@@ -998,7 +1020,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
 }
 
 // A generated plugin whose way from Packdeck's home turned out to be a link, or whose home moved, while it was being written.
-type RouteCause = "link" | "moved" | "unchecked" | "replaced" | "gone" | "unverified" | "changed";
+type RouteCause = "link" | "moved" | "unchecked" | "replaced" | "gone" | "unverified";
 const ROUTE_CAUSES: Record<RouteCause, string> = {
   link: "reached through a link or its route could not be checked",
   moved: "Packdeck's home has moved",
@@ -1006,7 +1028,6 @@ const ROUTE_CAUSES: Record<RouteCause, string> = {
   unverified: "its staging output could not be listed and read as checked files",
   replaced: "its staging folder was replaced while it was written",
   gone: "its staging folder disappeared while it was written",
-  changed: "its staging output differed from the files checked when it was read again before publishing",
 };
 class RouteChanged extends PackdeckError {
   readonly slug: string;
@@ -1169,26 +1190,35 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   return found;
 }
 
+// What the writer put in a staged plugin, file by file: the digest and length of the bytes it wrote.
+type Staged = Map<string, { sum: string; len: number }>;
+
 // The version of a staged plugin: every file by its relative name and bytes, listed and read under the route check. A link,
 // an entry that is neither plain file nor folder, a listing that fails or a read that does not find the very file listed
 // is refused, never skipped, so the version cannot name a plugin that holds something it did not hash.
-function contentHash(directory: string, check?: (place: string) => void, seen?: Map<string, string>): string {
+// Given what the writer wrote, the walk also refuses a file the writer did not write, a missing one, and one whose length or
+// digest differs, and reads no more of a file than the writer wrote, so the traversal and the bytes are bounded by that.
+// version false only verifies, and hashes nothing.
+function contentHash(directory: string, check?: (place: string) => void, staged?: Staged, version = true): string {
   const hash = createHash("sha256");
   const files: { name: string; identity: string }[] = [];
   const list = (folder: string, relative: string) => {
     check?.(folder);
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
-      if (entry.name === ".git" || entry.name === "node_modules") continue;
+      if (!staged && (entry.name === ".git" || entry.name === "node_modules")) continue;
       const place = path.join(folder, entry.name);
       check?.(place);
       const stat = fs.lstatSync(place, { bigint: true });
       const name = relative === "" ? entry.name : `${relative}/${entry.name}`;
       if (stat.isDirectory()) list(place, name);
-      else if (stat.isFile()) files.push({ name, identity: `${stat.dev}:${stat.ino}` });
-      else throw new PackdeckError(`${place} is a link or not a plain file, so the plugin's version was not read`);
+      else if (stat.isFile()) {
+        if (staged && (!staged.has(name) || files.length >= staged.size)) throw new PackdeckError(`${place} is not a file Packdeck wrote there, so the plugin's version was not read`);
+        files.push({ name, identity: `${stat.dev}:${stat.ino}` });
+      } else throw new PackdeckError(`${place} is a link or not a plain file, so the plugin's version was not read`);
     }
   };
   list(directory, "");
+  if (staged && files.length !== staged.size) throw new PackdeckError(`${directory} lacks a file Packdeck wrote there, so the plugin's version was not read`);
   for (const { name, identity } of files.sort((one, other) => (one.name < other.name ? -1 : one.name > other.name ? 1 : 0))) {
     const place = path.join(directory, ...name.split("/"));
     check?.(place);
@@ -1199,12 +1229,23 @@ function contentHash(directory: string, check?: (place: string) => void, seen?: 
     try {
       const opened = fs.fstatSync(fd, { bigint: true });
       if (!same(opened)) throw new PackdeckError(`${place} is not the file that was listed, so the plugin's version was not read`);
+      const wrote = staged?.get(name);
+      if (wrote && opened.size !== BigInt(wrote.len)) throw new PackdeckError(`${place} is not the length Packdeck wrote, so the plugin's version was not read`);
       check?.(place);
-      const bytes = fs.readFileSync(fd);
+      let bytes: Buffer;
+      if (wrote) {
+        const buffer = Buffer.alloc(wrote.len + 1);
+        let got = 0;
+        for (;;) {
+          const more = fs.readSync(fd, buffer, got, buffer.length - got, got);
+          if (more === 0 || (got += more) >= buffer.length) break;
+        }
+        bytes = buffer.subarray(0, got);
+        if (bytes.length !== wrote.len || digest(bytes) !== wrote.sum) throw new PackdeckError(`${place} differs from what Packdeck wrote, so the plugin's version was not read`);
+      } else bytes = fs.readFileSync(fd);
       check?.(place);
       if (!same(fs.lstatSync(place, { bigint: true }))) throw new PackdeckError(`${place} changed while it was read, so the plugin's version was not read`);
-      hash.update(`${name}\0${bytes.length}\0`).update(bytes);
-      seen?.set(name, digest(bytes));
+      if (version && !/(?:^|\/)(?:\.git|node_modules)\//.test(name)) hash.update(`${name}\0${bytes.length}\0`).update(bytes);
     } finally {
       fs.closeSync(fd);
     }
@@ -1855,8 +1896,14 @@ function foreignAntigravityCopy(configured: string, home: string, state: StateFi
     if ((error as NodeJS.ErrnoException).code === "ENOENT" && missingPlainly(copy, path.join(home, "plugins"))) return null;
     return `Antigravity's copy at ${copy} could not be checked (${errorMessage(error)}), so Packdeck left it as it is; it may still run hooks or tool servers`;
   }
-  if (reachedThroughLink(copy, home)) return `Antigravity's copy at ${copy} could not be checked, since a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`;
-  if (ownsAntigravityCopy(state.antigravityCopies?.[copyKey(copy)], copy)) return null;
+  if (reachedThroughLink(copy, home)) return `Antigravity's copy at ${copy} could not be checked, since a folder on the way to it is a link or could not be checked, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  const recorded = state.antigravityCopies?.[copyKey(copy)];
+  if (recorded && typeof recorded === "object") {
+    const now = antigravityCopy(copy);
+    if (now === null) return `Antigravity's copy at ${copy} could not be read to confirm it is the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
+    const { identity, hash } = recorded as { identity?: unknown; hash?: unknown };
+    if (now.identity === identity && now.hash === hash) return null;
+  }
   return `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
 }
 
@@ -1907,15 +1954,21 @@ function copyStamp(copy: string): string | null {
 // The copy of slug under place, the Antigravity home's place found as the step began, while geminiHome still leads
 // there and nothing from place down to the copy is a link; null otherwise, and when the copy is not there.
 function plainCopy(geminiHome: string, place: string, slug: string): string | null {
-  const copy = path.join(place, "plugins", slug);
-  return resolvedPlace(geminiHome) === place && !reachedThroughLink(copy, place) ? copy : null;
+  const checked = checkedCopy(geminiHome, place, slug);
+  return "copy" in checked ? checked.copy : null;
 }
 
-const uncheckedAfterInstall = (copy: string, configured: string, place: string) => {
-  const now = resolvedPlace(configured);
-  const why = now === null ? "the way to the Antigravity home could not be resolved" : now !== place ? "the Antigravity home now leads elsewhere" : "a folder on the way to it is a link or could not be checked";
-  return `Antigravity's copy at ${copy} could not be checked after its install, since ${why}, so Packdeck does not count it as its own; it may still run hooks or tool servers`;
-};
+// The same look as plainCopy, keeping what it observed when the copy cannot be taken as plain: the home could not be
+// resolved, it leads elsewhere, or a folder on the way is a link or could not be checked.
+function checkedCopy(geminiHome: string, place: string, slug: string): { copy: string } | { fault: string } {
+  const copy = path.join(place, "plugins", slug);
+  const now = resolvedPlace(geminiHome);
+  if (now === null) return { fault: "the way to the Antigravity home could not be resolved" };
+  if (now !== place) return { fault: "the Antigravity home now leads elsewhere" };
+  return reachedThroughLink(copy, place) ? { fault: "a folder on the way to it is a link or could not be checked" } : { copy };
+}
+
+const uncheckedAfterInstall = (copy: string, fault: string) => `Antigravity's copy at ${copy} could not be checked after its install, since ${fault}, so Packdeck does not count it as its own; it may still run hooks or tool servers`;
 
 // Checks each copy whose setting is about to be written once more, after the work since it was first checked, so a
 // copy replaced meanwhile keeps its setting as it is: nothing in the file is written. geminiHome is the settings

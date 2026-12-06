@@ -2135,7 +2135,8 @@ test("an Antigravity copy changed in place or holding a link is left as it is", 
   engine.denyPart(id);
   assert.deepEqual(installs, [plugin, plugin], "the copy as installed is Packdeck's again");
   fs.symlinkSync(path.join(toolkit, "servers"), path.join(copy, "linked"), "junction");
-  assert.ok(engine.allowPart(id, notes().hash).effects.includes(notice));
+  // A copy that holds a link cannot be read whole, so it is named as unread, not as a different copy.
+  assert.ok(engine.allowPart(id, notes().hash).effects.includes(`Antigravity's copy at ${copy} could not be read to confirm it is the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`));
   assert.deepEqual(installs, [plugin, plugin]);
 });
 
@@ -2964,7 +2965,7 @@ test("restore sends Antigravity no install when either side changes at any look 
   // by the kind of look its caller makes: a stamp, a check of the route, or a read of what is there.
   const kindOf = () => {
     const stack = new Error().stack ?? "";
-    return stack.includes("copyStamp") ? "stamp" : /publicationLink|plainCopy|rootIdentity/.test(stack) ? "route" : "read";
+    return stack.includes("copyStamp") ? "stamp" : /publicationLink|plainCopy|checkedCopy|rootIdentity/.test(stack) ? "route" : "read";
   };
   const looks: string[] = [];
   prepare();
@@ -3953,7 +3954,7 @@ test("a plugins folder linked to a copy Packdeck installed does not pass the Ant
   assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"], { enabled: true });
   assert.deepEqual(sent.filter((args) => args.includes("pd-work") || args.some((arg) => arg.endsWith("pd-work"))), []);
   const copy = path.join(fs.realpathSync.native(homes.gemini), "plugins", "pd-work");
-  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since a folder on the way to it is a link or could not be checked, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
 });
 
 // An agent home Packdeck wrote to before is read as the place it was: once a folder above it is a link, what is there
@@ -4298,24 +4299,46 @@ test("restore still takes the tool server out of a sibling plugin after one plug
   assert.ok(!fs.existsSync(path.join(sibling, "codex-mcp.json")), "restore took the server out of the later plugin");
 });
 
-// A staged file changed after the version was read, while the last manifest is written, is not published: the staged tree
-// is read again before the plugin agents load is discarded, and the earlier plugin stays.
-test("restore does not publish a plugin whose staged file changed after its version was read", (t) => {
-  const { homes, engine, notes, plugin } = withRunner(t, () => {});
+// A staged file that differs from what the writer wrote is not published, whether it changed before the version was read
+// (two reads of it would agree) or after, while the last manifest is written: the staged tree is checked against the
+// writer's own record, and the earlier plugin stays.
+for (const [when, after] of [["before the version was read", path.join("pd-work.next", "plugin.json")], ["after the version was read", path.join("pd-work.next", ".codex-plugin", "plugin.json")]] as const) {
+  test(`restore does not publish a plugin whose staged file changed ${when}`, (t) => {
+    const { engine, notes, plugin } = withRunner(t, () => {});
+    const part = notes();
+    engine.allowPart(part.id, part.hash);
+    const before = fs.readFileSync(path.join(plugin, "plugin.json"), "utf8");
+    const write = fs.writeFileSync;
+    t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      const result = (write as (...args: unknown[]) => unknown)(file, ...rest);
+      if (String(file).endsWith(after)) write(path.join(String(file).slice(0, String(file).indexOf("pd-work.next") + "pd-work.next".length), "plugin.json"), "changed after it was written");
+      return result;
+    });
+    const lines = engine.restore();
+    assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files")), lines.join(String.fromCharCode(10)));
+    assert.equal(fs.readFileSync(path.join(plugin, "plugin.json"), "utf8"), before, "the plugin agents load was not replaced");
+    assert.ok(!fs.existsSync(`${plugin}.next`), "its staging folder was cleaned");
+  });
+}
+
+// A setup failure, such as the staging folder's skills folder not being made, is reported with the staging it leaves:
+// a folder this call never confirmed as its own is left as it is, and the note says so beside the error.
+test("a failed staging setup under restore names the staging it leaves", (t) => {
+  const { engine, notes } = withRunner(t, () => {});
   const part = notes();
   engine.allowPart(part.id, part.hash);
-  const before = fs.readFileSync(path.join(plugin, "plugin.json"), "utf8");
-  const write = fs.writeFileSync;
-  t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-    const result = (write as (...args: unknown[]) => unknown)(file, ...rest);
-    if (String(file).endsWith(path.join("pd-work.next", ".codex-plugin", "plugin.json"))) write(path.join(path.dirname(path.dirname(String(file))), "plugin.json"), "changed after it was hashed");
-    return result;
+  const make = fs.mkdirSync;
+  t.mock.method(fs, "mkdirSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    if (String(file).endsWith(path.join("pd-work.next", "skills"))) throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+    return (make as (...args: unknown[]) => unknown)(file, ...rest);
   });
-  const lines = engine.restore();
-  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("differed from the files checked")), lines.join(String.fromCharCode(10)));
-  assert.equal(fs.readFileSync(path.join(plugin, "plugin.json"), "utf8"), before, "the plugin agents load was not replaced");
-  assert.ok(!fs.existsSync(`${plugin}.next`), "its staging folder was cleaned");
-  void homes;
+  let message = "";
+  try {
+    engine.restore();
+  } catch (error) {
+    message = (error as Error).message;
+  }
+  assert.ok(message.includes("no space") && message.includes("left as it is, since it was not confirmed to be the one this write made"), message);
 });
 
 // A write failure keeps its own message when the staging cleanup fails too, with the cleanup result beside it.
