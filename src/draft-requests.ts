@@ -750,6 +750,11 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
     else rawEnds.set(name, [close.index]);
   }
   const rawSeen = new Map<string, number>();
+  // The line holding the raw opener and its quote markers, read once per line however many openers it holds.
+  let lineFrom = 0;
+  let lineNext = text.indexOf("\n");
+  let quotesLine = -1;
+  let quotes = 0;
   let commentEnd = text.indexOf("-->");
   for (let at = 0; at < text.length;) {
     while (block < code.length && code[block][1] <= at) block++;
@@ -817,7 +822,9 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       // markers of the opener's line, and only candidates inside the owner are walked or passed.
       let close = -1;
       if (bodyAt !== -1) {
-        const quotes = markersBetween(text, text.lastIndexOf("\n", at) + 1, at);
+        if (at < lineFrom) { lineFrom = 0; lineNext = text.indexOf("\n"); }
+        while (lineNext !== -1 && lineNext < at) { lineFrom = lineNext + 1; lineNext = text.indexOf("\n", lineFrom); }
+        if (lineFrom !== quotesLine) { quotesLine = lineFrom; quotes = markersBetween(text, lineFrom, at); }
         while (n < ends.length && ends[n] < limit) {
           if (ends[n] >= bodyAt) {
             close = closerEnd(text, ends[n] + 2 + name.length, quotes, limit);
@@ -1007,9 +1014,9 @@ function markersBetween(text: string, from: number, to: number): number {
   return count;
 }
 // Where a raw-text closing tag whose name ends at from ends, or -1: whitespace, which may run over lines whose quote
-// markers are stripped (as many as the opener's line held), then the bracket, all before limit.
+// markers are stripped (as many as the opener's line held) with any list indentation, then the bracket, all before limit.
 function closerEnd(text: string, from: number, quotes: number, limit: number): number {
-  const QUOTE = / {0,3}>[ \t]?/y;
+  const QUOTE = /[ \t]*>[ \t]?/y;
   let at = from;
   while (at < limit) {
     const char = text[at];
