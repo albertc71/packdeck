@@ -8,7 +8,7 @@ import { describePack, loadPacks, PackdeckError } from "./store.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive, withSend } from "./draft-lifecycle.ts";
-import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport } from "./checks.ts";
+import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport, type EmbeddedDeclarations } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
 import { shareFiles } from "./draft-requests.ts";
@@ -66,7 +66,15 @@ export interface ImportDraft {
 // chosen skill inside that folder holds it, as the skills' own copy leaves it out. A file a hook or tool server runs
 // is kept only with a declaration that is kept, so a part left out brings none of its files. step is the import's
 // cancel and time limit check, run before each path is spelled as the disk spells it.
-function retainedParts(files: string, draft: ImportDraft, selection: string[], step: () => void = () => {}): { files: string[]; kinds: string[] } {
+// What Save keeps of a draft's plugin parts: the files, the part kinds, and the hooks and tool servers the front
+// matter of a kept command, subagent or skill declares, by that file's path relative to the staged files.
+interface Retained {
+  files: string[];
+  kinds: string[];
+  embedded: EmbeddedDeclarations[];
+}
+
+function retainedParts(files: string, draft: ImportDraft, selection: string[], step: () => void = () => {}): Retained {
   const reader = new PackReader(files, step);
   const within = (child: string, parent: string) => child === parent || child.startsWith(parent + path.sep);
   const spell = (relative: string) => {
@@ -89,8 +97,10 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
     return result;
   };
   const chosen = draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => path.join(files, choice.folder));
-  // Each chosen skill is read with its nearest plugin root alone, as a profile's plugin reads it.
-  const nearest = new Map(chosen.map((folder) => [folder, pluginRootOf(files, folder, reader)]));
+  // Each chosen skill is read with its nearest plugin root alone, as a profile's plugin reads it, counting only a
+  // manifest Save keeps, so the root is the one the saved pack has.
+  const saved = (manifest: string) => !leftBehind(path.relative(files, manifest).split(path.sep).join("/"));
+  const nearest = new Map(chosen.map((folder) => [folder, pluginRootOf(files, folder, reader, saved)]));
   // A chosen skill under no plugin manifest is read with its own folder as its root, as a profile's plugin reads it.
   const roots: { root: string; skillsOnly: boolean }[] =
     draft.choices.length > 0
@@ -104,6 +114,7 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
         }))].sort().map((root) => ({ root, skillsOnly: false }));
   const kept: string[] = [];
   const kinds = new Set<string>();
+  const embedded = new Map<string, EmbeddedDeclarations>();
   for (const { root, skillsOnly } of roots) {
     // The chosen skills whose nearest root this is are read too, so the files their own front matter's hooks and tool
     // servers run are kept with them.
@@ -121,6 +132,13 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
     for (const part of [...parts.hooks, ...parts.servers]) {
       if (!declares(part.config)) continue;
       kinds.add(part.kind === "hook" ? "hooks" : "mcpServers");
+      if (part.inText) {
+        const file = relative(part.config);
+        const item = embedded.get(file) ?? { file };
+        if (part.kind === "server") item.mcpServers = { ...item.mcpServers, [part.key]: part.entry };
+        else item.hooks = { ...item.hooks, [part.event!]: [...(item.hooks?.[part.event!] ?? []), { ...(part.matcher !== undefined ? { matcher: part.matcher } : {}), hooks: [part.entry] }] };
+        embedded.set(file, item);
+      }
       if (visited.has(part.support)) continue;
       visited.add(part.support);
       for (const item of part.support.keys()) keep.add(relative(item));
@@ -129,29 +147,29 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
     if (parts.commands.some((part) => keep.has(relative(part.file)))) kinds.add("commands");
     if (parts.agents.some((part) => keep.has(relative(part.file)))) kinds.add("agents");
   }
-  return { files: [...new Set(kept)].sort(), kinds: SAVED_PARTS.filter((kind) => kinds.has(kind)) };
+  return { files: [...new Set(kept)].sort(), kinds: SAVED_PARTS.filter((kind) => kinds.has(kind)), embedded: [...embedded.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)) };
 }
 
 // Sets what Save keeps of the draft's plugin parts and what it only lists, worked out from its files and current
-// selection, or every skill before one is made, so staging, validating and inspecting a draft all say the same. The
-// files it returns are the ones the checks and Save then use, so one walk serves each step.
-function withRetention(home: string, draft: ImportDraft, step?: () => void): string[] {
+// selection, or every skill before one is made, so staging, validating and inspecting a draft all say the same. What
+// it returns is what the checks and Save then use, so one walk serves each step.
+function withRetention(home: string, draft: ImportDraft, step?: () => void): Retained {
   const retained = retainedParts(path.join(directory(home, draft.id), "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code), step);
   draft.pluginParts = { kept: retained.kinds, listedOnly: draft.ignored.filter((kind) => !retained.kinds.includes(kind)) };
-  return retained.files;
+  return retained;
 }
 
 // The part kinds Save can keep; language servers are listed only.
 const SAVED_PARTS = ["commands", "agents", "hooks", "mcpServers"];
 
-function scanDraft(home: string, draft: ImportDraft, step?: () => void) {
+function scanDraft(home: string, draft: ImportDraft, step?: () => void, embedded?: EmbeddedDeclarations[]) {
   const files = path.join(directory(home, draft.id), draft.filesFolder ?? "files");
   // Skills a source@skill choice hid keep their own keys, never chosen: their findings stay theirs instead of
   // landing on a chosen skill whose folder holds them, and a reference into them still blocks as one into a skill left out.
   const skills = [...draft.choices.map((choice) => ({ key: choice.code, folder: choice.folder })), ...(draft.hidden ?? []).map((folder, index) => ({ key: `hidden-${index + 1}`, folder }))]
     .map((skill) => ({ ...skill, folderName: skill.folder ? path.posix.basename(skill.folder) : null }));
   const manifests = draft.manifests.map((manifest) => manifest.replaceAll("\\", "/"));
-  return { files, manifests, scan: scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests }, step }) };
+  return { files, manifests, scan: scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests, embedded }, step }) };
 }
 
 // The files the checks read as plugin parts, by the same rules, so a request can leave them out before reading any.
@@ -161,20 +179,20 @@ export function partFilesOf(home: string, draft: ImportDraft): Set<string> {
 
 // retained is what Save keeps of an import's plugin parts, from withRetention for the same selection; a build keeps
 // every file.
-export function runChecks(home: string, draft: ImportDraft, retained: string[] = [], step?: () => void): CheckReport {
-  const { files, manifests, scan } = scanDraft(home, draft, step);
+export function runChecks(home: string, draft: ImportDraft, retained?: Retained, step?: () => void): CheckReport {
+  const { files, manifests, scan } = scanDraft(home, draft, step, retained?.embedded);
   const library = loadPacks(home).flatMap((pack) => pack.skills.map((skill) => ({ name: skill.name, packId: pack.id })));
   // Confirm always copies the license, and copies the manifests when the source has no skills.
   const kept = draft.keepsAll
     ? new Set(listTree(files))
-    : new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? manifests : []), ...retained]);
+    : new Set([...(draft.license ? [draft.license] : []), ...(draft.choices.length === 0 ? manifests : []), ...(retained?.files ?? [])]);
   return buildReport({
     scan,
     extra: clashFindings(draft.choices, library),
     selection: draft.selection,
     allSkills: draft.choices.map((choice) => choice.code),
     kept,
-    compatibility: compatibilityFor([...(draft.choices.length > 0 ? ["skills"] : []), ...scan.parts]),
+    compatibility: compatibilityFor([...(draft.choices.length > 0 ? ["skills"] : []), ...scan.parts], scan.inText),
     prompts: draft.prompts ?? {},
     previous: draft.checks,
   });
@@ -1007,7 +1025,7 @@ function validated(home: string, id: string, value: unknown): { draft: ImportDra
   const retained = withRetention(home, draft);
   draft.checks = runChecks(home, draft, retained);
   save(home, draft);
-  return { draft, retained };
+  return { draft, retained: retained.files };
 }
 
 export function checkImport(home: string, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: unknown) {

@@ -496,6 +496,8 @@ export class Collector implements Sink {
   // Files that belong to a plugin's parts rather than to a skill: manifests, hook and tool server configs, and the
   // files in command, subagent and hook folders. Kept apart from findings, like parts.
   partFiles = new Set<string>();
+  // Kinds declared in a command's, subagent's or skill's front matter, which only Claude Code reads.
+  inText = new Set<PartKind>();
   private counts = new Map<string, number>();
 
   add(finding: Finding): Finding | null {
@@ -528,13 +530,23 @@ export interface ScanResult {
   switchOnBlocked: SwitchOnBlock[];
   parts: PartKind[];
   partFiles: string[];
+  inText: PartKind[];
+}
+
+// The hooks and tool servers one command's, subagent's or skill's front matter declares, by the file's path: hooks by
+// event as a hooks config gives them, and tool servers as a map of names.
+export interface EmbeddedDeclarations {
+  file: string;
+  hooks?: Record<string, unknown[]>;
+  mcpServers?: Record<string, unknown>;
 }
 
 export interface ScanOptions {
   // Paths Git recorded as links, which a checkout writes as plain files.
   links?: string[];
-  // Plugin manifests and configs are read from files under `under` and from the manifests in `also`.
-  parts?: { under: string; also: string[] };
+  // Plugin manifests and configs are read from files under `under` and from the manifests in `also`; embedded are
+  // the declarations already read from front matter.
+  parts?: { under: string; also: string[]; embedded?: EmbeddedDeclarations[] };
   // Shared by several scans that make one report, so they share one budget.
   out?: Collector;
   // Put before every file label when several roots make one report.
@@ -616,7 +628,7 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
     if (total > LIMITS.skillBytes) sink.add({ rule: "oversize", severity: "blocker", file: skills.find((item) => item.key === skill)!.folder || ".", line: null, message: `The skill holds ${total} bytes; the limit is ${LIMITS.skillBytes}.`, skill });
   }
   scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts, label, options.step);
-  return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts], partFiles: [...out.partFiles].sort() };
+  return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts], partFiles: [...out.partFiles].sort(), inText: [...out.inText] };
 }
 
 // Local files an instruction relies on: Markdown link and image targets, reference definitions ([id]: target),
@@ -850,7 +862,15 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
   // Each finding the display caps keep waits here, by config, for its line; once every config is walked, each
   // config's lines are found in one pass for only the fields those findings name.
   const placed = new Map<string, { kept: Finding; at: string[] }[]>();
+  // Set while a command's, subagent's or skill's front matter is read: its kinds are kept apart, its findings say
+  // where the part runs, and their lines are not looked for, since the file is not JSON.
+  let declaredIn: string | null = null;
+  let into = out.parts;
   const emit = (finding: Finding, at: string[]) => {
+    if (declaredIn !== null) {
+      sink.add({ ...finding, message: `In the front matter of ${declaredIn}, which only Claude Code reads and only while it is in use, ${finding.message[0].toLowerCase()}${finding.message.slice(1)}` });
+      return;
+    }
     const kept = sink.add(finding);
     if (!kept) return;
     const items = placed.get(finding.file!) ?? [];
@@ -963,10 +983,10 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const record = node as Record<string, unknown>;
         const label = [trail[0], typeof record.matcher === "string" && record.matcher ? `matching ${record.matcher}` : ""].filter(Boolean).join(" ");
         if (typeof record.command === "string" && record.command.trim()) {
-          out.parts.add("hooks");
+          into.add("hooks");
           emit({ rule: "hook", severity: "warning", file: relative, line: null, message: `A hook${label ? ` on ${label}` : ""} runs this command on its own: ${record.command}`, skill: skillOf(relative), command: record.command }, [...where, "command"]);
         } else if (typeof record.url === "string" && record.url.trim()) {
-          out.parts.add("hooks");
+          into.add("hooks");
           emit({ rule: "hook", severity: "warning", file: relative, line: null, message: `A hook${label ? ` on ${label}` : ""} sends data to ${record.url}`, skill: skillOf(relative), command: record.url }, [...where, "url"]);
         }
         for (const key in record) {
@@ -999,7 +1019,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const startup = setsStartupEnv(record.env);
         const launch = listed && !startup ? read : { runner: read.runner, unverified: true };
         const restricted = Boolean(launch.runner) || launch.unverified;
-        out.parts.add(kind);
+        into.add(kind);
         if (restricted) out.blockSwitchOn({ file: label(relative), kind, server: name });
         emit({
           rule: "tool-server",
@@ -1025,7 +1045,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const field = ["url", "serverUrl", "httpUrl"].find((key) => typeof record[key] === "string" && (record[key] as string).trim());
         if (!field) continue;
         const url = record[field] as string;
-        out.parts.add(kind);
+        into.add(kind);
         emit({ rule: "tool-server", severity: "warning", file: relative, line: null, message: `The ${what} ${name} connects to ${url}`, skill: skillOf(relative), command: url, server: name }, [...base, name, field]);
       }
     }
@@ -1045,6 +1065,15 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
       if (named) out.partFiles.add(label(file));
     }
   }
+  into = out.inText;
+  for (const item of scope?.embedded ?? []) {
+    step?.();
+    declaredIn = item.file;
+    if (item.hooks !== undefined) hooksIn(item.hooks, item.file, ["hooks"]);
+    if (item.mcpServers !== undefined) serversIn(item.mcpServers, item.file, "mcpServers", ["mcpServers"]);
+  }
+  declaredIn = null;
+  into = out.parts;
   for (const [file, items] of placed) {
     const lines = fieldLines(texts.get(file)!, items.map((item) => item.at), step);
     for (const { kept, at } of items) {
