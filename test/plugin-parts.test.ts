@@ -688,6 +688,30 @@ test("a route repeating one place leaves the places of a readable route beside i
   assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")), []);
 });
 
+// A place two routes name, in two spellings, is one place on disk and takes one of the places Packdeck reads, and the
+// scans one route spends on repeats are not taken from the route after it.
+test("a place named by two routes takes one place, and a repeating route leaves the next route its scans", () => {
+  const text = (name: string) => Buffer.from(["---", "description: x", "mcpServers:", `  - ${name}:`, "      url: https://example.com/mcp", "---", "x", ""].join(String.fromCharCode(10)));
+  const repeats = Array.from({ length: SOURCE_LIMITS.files * 10 + 5 }, () => "./extra/ship.md");
+  const source = filesSource(new Map([
+    ["extra/ship.md", text("ping")],
+    ["other/two.md", text("pong")],
+    [".claude-plugin/plugin.json", Buffer.from(JSON.stringify({ name: "pack", commands: repeats, agents: ["./other/two.md"] }))],
+  ]));
+  const payload = readPayload(source);
+  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`).sort(), ["extra/ship.md:tool server ping", "other/two.md:tool server pong"]);
+  assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")), [{ what: "the commands route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" }]);
+
+  // Two routes naming the same places take them once, so a place after them still fits.
+  const shared = Array.from({ length: SOURCE_LIMITS.files - 1 }, (_, index) => `./gone/f${index}.md`);
+  const both = readPayload(filesSource(new Map([
+    ["other/two.md", text("pong")],
+    [".claude-plugin/plugin.json", Buffer.from(JSON.stringify({ name: "pack", commands: shared, agents: [...shared, "./other/two.md"] }))],
+  ])));
+  assert.deepEqual(both.declarations.map((item) => item.file), ["other/two.md"]);
+  assert.deepEqual(both.unreadable.filter((item) => item.what.includes("more places")), []);
+});
+
 // The block reader bounds how deep it goes, not how many indents a value uses: siblings at many different indents read
 // as usual; lists and maps read 65 deep, and one past that is passed over in place, the value after it still read.
 test("block front matter is read by how deep it nests, not by how many indents it uses", () => {
@@ -2706,11 +2730,16 @@ test("an approved direct-script tool server with the most arguments the source a
     assert.equal(written.args[0], "-e");
     assert.equal(written.command, interpreter);
     assert.match(written.args[1], /inert\.sh$/);
+  } else {
+    // The script itself is the command, so the account's system reads its first line.
+    assert.match(written.command, /servers\/inert\.sh$/);
   }
   assert.deepEqual(written.args.slice(added), Array.from({ length: 1024 }, (_, index) => `a${index}`));
   const copy = readPayload(folderSource(plugin));
   assert.deepEqual(copy.unreadable, []);
-  assert.deepEqual(copy.declarations.filter((item) => item.name === "tool server inert").map((item) => item.file).sort(), [".mcp.json", "codex-mcp.json", "mcp_config.json"]);
+  // Codex gives a server no plugin root, so it is written there only when an interpreter, not the script, is the command.
+  const files = process.platform === "win32" ? [".mcp.json", "codex-mcp.json", "mcp_config.json"] : [".mcp.json", "mcp_config.json"];
+  assert.deepEqual(copy.declarations.filter((item) => item.name === "tool server inert").map((item) => item.file).sort(), files);
 });
 
 // A removal has already happened when the agents' copies are checked, so a check that fails is named beside it

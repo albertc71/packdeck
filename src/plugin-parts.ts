@@ -1362,13 +1362,13 @@ export function readPayload(source: PayloadSource): Payload {
   const named = new Set<string>();
   const routed = new Set<string>();
   const textPlaces: { key: string; place: string }[] = [];
-  // Every place a route names counts against the limit a copy's files are read under, before it is normalized, spelled
-  // or queued, so a route listing more places than Packdeck reads costs no work past that count; the places before the
-  // limit are followed, and the route is named once for the rest.
-  // Scanning costs less than a place, so it has a limit of its own: a name repeated or spelled another way in a list is
-  // scanned but takes a place only the first time it names one.
+  // A place counts against the limit a copy's files are read under once, by the spelling the disk holds, whichever route
+  // or kind names it, so a route listing more places than Packdeck reads costs no work past that count; the places
+  // before the limit are followed, and the route is named once for the rest.
+  // Scanning costs less than a place, so each route has a limit of its own: a name repeated or spelled another way in
+  // one list cannot use up what a route beside it is read with.
   let placed = SOURCE_LIMITS.files;
-  let scans = SOURCE_LIMITS.files * 10;
+  const charged = new Set<string>();
   for (const manifest of MANIFESTS) {
     const bytes = source.read(manifest);
     if (bytes === null) continue;
@@ -1396,19 +1396,27 @@ export function readPayload(source: PayloadSource): Payload {
       // the files they name are audited, each under the same limit on places as any other route.
       if (deep.has(key) && !Array.isArray(value)) return;
       const over = () => payload.unreadable.push({ what: `the ${key} route names more places than Packdeck reads`, file: manifest });
+      let scans = SOURCE_LIMITS.files * 10;
       for (const item of items) {
         if (scans <= 0) return over();
         scans -= 1;
         const relative = typeof item === "string" ? underRoot(item) : null;
         if (relative === null && deep.has(key)) continue;
         if (relative !== null && relative !== "." && named.has(`${key}\0${samePath(relative)}`)) continue;
-        if (placed <= 0) return over();
-        placed -= 1;
-        if (relative === null || relative === ".") payload.unreadable.push({ what: `a ${key} place Packdeck cannot follow`, file: manifest });
-        else {
-          named.add(`${key}\0${samePath(relative)}`);
-          found(spell(relative));
+        if (relative === null || relative === ".") {
+          if (placed <= 0) return over();
+          placed -= 1;
+          payload.unreadable.push({ what: `a ${key} place Packdeck cannot follow`, file: manifest });
+          continue;
         }
+        named.add(`${key}\0${samePath(relative)}`);
+        const at = spell(relative);
+        if (!charged.has(at)) {
+          if (placed <= 0) return over();
+          placed -= 1;
+          charged.add(at);
+        }
+        found(at);
       }
     };
     for (const [key, kind] of [["hooks", "hook"], ["mcpServers", "server"]] as const) {
