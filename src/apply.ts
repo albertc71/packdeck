@@ -251,6 +251,8 @@ export function restore(home: string, options: ApplyOptions): string[] {
   const kept = new Map<string, Map<string, Buffer | string>>();
   const verified: Verified[] = [];
   const unrouted: string[] = [];
+  // Filled by cleanAll as it goes, so a later failure still carries what it had already observed.
+  const cleaned: string[] = [];
   try {
     // Nothing is written through a link or a home that moved: the generated plugins would be changed where they are not.
     const plainPlace = (place: string) => missingPlainly(place, homePlace) || !reachedThroughLink(place, homePlace);
@@ -277,17 +279,16 @@ export function restore(home: string, options: ApplyOptions): string[] {
     // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind
     // a link that leads nowhere, is named by restore.
     assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
-    return [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, verified)];
+    return [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, verified, cleaned)];
   } catch (error) {
     const left = stillActive(home, options.homes, [], new Map(), undefined, verified);
-    const said = error instanceof Error ? unrouted.filter((line) => !error.message.includes(line)) : [];
+    const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
     if (said.length + left.length > 0 && error instanceof Error) error.message += `; ${[...said, ...left].join("; ")}`;
     throw error;
   }
 }
 
-function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, verified: Verified[]): string[] {
-  const notices: string[] = [];
+function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, verified: Verified[], notices: string[]): string[] {
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
   // wrote and not from the disk after; a copy holding exactly that is clean, and a copy holding anything else, a
   // changed or moved reference included, is not. No entry from the writer, or one that cannot be read, is no verified
@@ -448,8 +449,8 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     }
     const key = look.key;
     const pinnedSource = sourceRoot;
-    // Read only when nothing refused the source before, after one look at its route and before another, so the identity is
-    // the one of a plain route seen on both sides.
+    // Read only when nothing refused the source before: one look at its route that also gives the identity of the folder
+    // that look accepted, which is compared with the one stamped.
     const sourceIdentityProblem = (): string | null => {
       const look = publicationLook();
       if (look.why) return look.why;
@@ -801,10 +802,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       }
       if (route) {
         routed(staging);
-        const stat = fs.lstatSync(staging, { bigint: true });
-        // A folder just made is empty; one that already holds something was not made by this call.
-        if (!stat.isDirectory() || fs.readdirSync(staging).length > 0) throw new RouteChanged(name, "occupied");
-        made = `${stat.dev}:${stat.ino}`;
+        made = confirmedNewFolder(staging, name);
       }
       routed(path.join(staging, "skills"));
       fs.mkdirSync(path.join(staging, "skills"));
@@ -1073,14 +1071,41 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   return notices;
 }
 
+// The identity of a folder this write has just made, taken by the same lstat before and after one bounded look for a first
+// entry: a folder just made is empty, so one that holds anything, has no usable identity or is not the same folder at both
+// looks was not confirmed as the one this write made. One that has gone is gone.
+function confirmedNewFolder(folder: string, slug: string): string {
+  const identity = (): string | null => {
+    try {
+      const stat = fs.lstatSync(folder, { bigint: true });
+      return stat.isDirectory() && stat.ino !== 0n ? `${stat.dev}:${stat.ino}` : null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new RouteChanged(slug, "gone");
+      return null;
+    }
+  };
+  const first = identity();
+  if (first === null) throw new RouteChanged(slug, "unconfirmed");
+  const listing = fs.opendirSync(folder);
+  let entry: fs.Dirent | null;
+  try {
+    entry = listing.readSync();
+  } finally {
+    listing.closeSync();
+  }
+  if (entry !== null || identity() !== first) throw new RouteChanged(slug, "unconfirmed");
+  return first;
+}
+
 // A generated plugin whose way from Packdeck's home turned out to be a link, or whose home moved, while it was being written.
-type RouteCause = "link" | "moved" | "unchecked" | "replaced" | "gone" | "unverified" | "occupied";
+type RouteCause = "link" | "moved" | "unchecked" | "replaced" | "gone" | "unverified" | "occupied" | "unconfirmed";
 const ROUTE_CAUSES: Record<RouteCause, string> = {
   link: "reached through a link or its route could not be checked",
   moved: "Packdeck's home has moved",
   unchecked: "Packdeck's home could not be resolved",
   unverified: "its staging output could not be listed and read as checked files",
   occupied: "its staging name is held by a folder this write did not make",
+  unconfirmed: "its new staging folder could not be confirmed as empty and made by this write",
   replaced: "its staging folder was replaced while it was written",
   gone: "its staging folder disappeared while it was written",
 };
