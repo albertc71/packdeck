@@ -1190,6 +1190,8 @@ export type PayloadSource = {
   list(relative: string): { name: string; folder: boolean }[] | null | "unreadable";
   // The one spelling of a path the source holds, so two names for one file or folder are read and matched as one.
   spell?(relative: string): string;
+  // True for a path whose spelling was not looked up, so it may be another name for a place already counted.
+  unchecked?(relative: string): boolean;
 };
 
 // Visits a folder's entries one at a time, stopping when visit answers false, so a folder past a limit is never read
@@ -1241,6 +1243,7 @@ export function folderSource(folder: string): PayloadSource {
   // Looking up a spelling has a limit of its own, apart from the files counted, so a name spelled another way and the
   // file it names cost one place against the reading limit, not two.
   const spellings = new Map<string, string>();
+  const unasked = new Set<string>();
   let probes = SOURCE_LIMITS.files;
   let base: string | null = null;
   const spell = (relative: string): string => {
@@ -1248,7 +1251,9 @@ export function folderSource(folder: string): PayloadSource {
     const known = spellings.get(plain);
     if (known !== undefined) return known;
     let spelled = plain;
-    // A path past the lookup limit keeps its own spelling unasked; reading it then counts it as any other.
+    // A path past the lookup limit keeps its own spelling unasked and is marked, so a reader does not take it for a place
+    // of its own.
+    if (probes <= 0) unasked.add(plain);
     const stats = probes > 0 ? (probes -= 1, look(plain)) : null;
     if (stats !== null && stats !== "unreadable") {
       try {
@@ -1273,6 +1278,7 @@ export function folderSource(folder: string): PayloadSource {
   };
   return {
     spell,
+    unchecked: (relative: string) => unasked.has(samePath(relative)),
     // A path counts against the limit before the file system is asked about it, so a manifest naming more places than
     // the limit, there or not, costs no more than the limit in reads, as in spelling lookups.
     read: (relative) => once(reads, relative, () => {
@@ -1395,7 +1401,12 @@ export function readPayload(source: PayloadSource): Payload {
       // A route past what Packdeck reads is already named; the places in it that are plain text are still followed, so
       // the files they name are audited, each under the same limit on places as any other route.
       if (deep.has(key) && !Array.isArray(value)) return;
-      const over = () => payload.unreadable.push({ what: `the ${key} route names more places than Packdeck reads`, file: manifest });
+      // A route past its limits is named once, and the places in it already counted are still followed.
+      let named1 = false;
+      const over = () => {
+        if (!named1) payload.unreadable.push({ what: `the ${key} route names more places than Packdeck reads`, file: manifest });
+        named1 = true;
+      };
       let scans = SOURCE_LIMITS.files * 10;
       for (const item of items) {
         if (scans <= 0) return over();
@@ -1404,18 +1415,29 @@ export function readPayload(source: PayloadSource): Payload {
         if (relative === null && deep.has(key)) continue;
         if (relative !== null && relative !== "." && named.has(`${key}\0${samePath(relative)}`)) continue;
         if (relative === null || relative === ".") {
-          if (placed <= 0) return over();
+          if (placed <= 0) {
+            over();
+            continue;
+          }
           placed -= 1;
           payload.unreadable.push({ what: `a ${key} place Packdeck cannot follow`, file: manifest });
           continue;
         }
-        named.add(`${key}\0${samePath(relative)}`);
         const at = spell(relative);
+        // A spelling not looked up may name a place already counted, so it is neither counted nor followed.
+        if (source.unchecked?.(relative)) {
+          over();
+          continue;
+        }
         if (!charged.has(at)) {
-          if (placed <= 0) return over();
+          if (placed <= 0) {
+            over();
+            continue;
+          }
           placed -= 1;
           charged.add(at);
         }
+        named.add(`${key}\0${samePath(relative)}`);
         found(at);
       }
     };
