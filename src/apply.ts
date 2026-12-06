@@ -189,8 +189,14 @@ export function restore(home: string, options: ApplyOptions): string[] {
 
 function cleanAll(home: string, options: ApplyOptions, state: StateFile, inventory: Inventory): string[] {
   const notices: string[] = [];
-  const nothing: Payload = { declarations: [], files: new Map(), unreadable: [] };
-  const holding = (copy: string) => unexpectedPayload(readPayload(folderSource(copy)), nothing, true);
+  // Restore has already emptied Packdeck's generated plugins of every yes, so what they still declare is what the
+  // writer keeps on purpose, such as a named reference to a server declared elsewhere; a copy holding exactly that
+  // is clean, and a copy holding anything else, a changed reference included, is not.
+  const holding = (copy: string, slug: string) => {
+    const kept = readPayload(folderSource(path.join(home, "generated", "marketplace", "plugins", slug)));
+    const expected: Payload = { declarations: kept.declarations, files: new Map(), unreadable: [] };
+    return unexpectedPayload(readPayload(folderSource(copy)), expected, true);
+  };
   // Each copy is looked at, replaced and recorded under the one place the Antigravity home has as restore starts.
   const gemini = placeKey(options.homes.gemini);
   for (const profile of loadProfiles(home)) {
@@ -198,7 +204,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     // A copy is read only on a route checked to hold no link; one that cannot be checked is named unread. The guard
     // comes after that read, just before agy installs into the home it opens.
     const copy = plainCopy(options.homes.gemini, gemini, slug);
-    if (copy !== null && holding(copy).length === 0) continue;
+    if (copy !== null && holding(copy, slug).length === 0) continue;
     const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
     if (refusal) notices.push(refusal);
     if (copy === null || refusal) continue;
@@ -212,7 +218,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
         notices.push(uncheckedAfterInstall(copy));
         continue;
       }
-      const left = holding(copy);
+      const left = holding(copy, slug);
       if (result.code !== 0 || left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: ${result.code !== 0 ? (result.stderr || result.stdout).trim() || `exit ${result.code}` : `it still holds ${left.map((item) => item.file).join(", ")}`}`);
       const now = antigravityCopy(copy);
       // Saved at once: the copy is replaced whatever happens to the settings after, and a retry must know it as Packdeck's.
