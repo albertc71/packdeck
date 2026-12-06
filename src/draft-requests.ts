@@ -389,7 +389,7 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
       if (inHtml && htmlClose!.test(owner!.rest)) { ended = true; breaks.push(from); endHtml(after(from, piece, line, owner!.rest, htmlClose!)); htmlClose = null; }
       if (blank) breaks.push(from);
       else if (inHtml) { /* text of the open block */ }
-      else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest) || THEMATIC.test(rest) || /^ {0,3}=+[ \t]*$/.test(rest)) { breaks.push(from, next); ended = true; }
+      else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest) || THEMATIC.test(rest) || /^ {0,3}=+[ \t]*$/.test(rest) || (!codeMayStart && /^ {0,3}-+[ \t]*$/.test(rest))) { breaks.push(from, next); ended = true; }
       else if (HTML_START.test(rest)) {
         breaks.push(from);
         // A comment, instruction, CDATA section, declaration or raw element that closes on its own line ends its block
