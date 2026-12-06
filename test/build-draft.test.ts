@@ -691,6 +691,10 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/notes/passphrase.md", "Unlock the vault with passphrase: correct horse battery staple\n");
   // Prose names a value with a verb as well as a colon.
   write("skills/deploy/notes/prose-passphrase.md", "The passphrase is correct horse prose staple\n");
+  // A sentence wrapped onto the next line of its paragraph, in a quote too, is read as one line; a blank line ends it.
+  write("skills/deploy/notes/wrapped-passphrase.md", "Unlock the vault. The passphrase is\ncorrect horse wrapped staple.\n");
+  write("skills/deploy/notes/quoted-wrap.md", "> The vault passphrase\n> is correct horse quoted staple.\n");
+  write("skills/deploy/notes/paragraph-end.md", "Ask the team which passphrase is\n\ncurrent; it changes weekly.\n");
   write("skills/deploy/settings/db.yaml", "database:\n  password: dbpassword2026\n");
   // A settings file is read as its format reads it: a value is the whole rest of its line, a JSON value may sit on
   // the next line, and a value that goes on below its line cannot be read safely.
@@ -746,7 +750,7 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/settings/template.properties", "db.password <your password>\n# token rotation runs weekly\n");
   const staged = engine.stageFolder(source) as { id: string };
   const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
-  assert.deepEqual(security.shared.map((file) => file.path), ["skills/deploy/SKILL.md", "skills/deploy/notes/closed-excerpt.md", "skills/deploy/notes/fields.md", "skills/deploy/notes/template.md", "skills/deploy/settings/template.json", "skills/deploy/settings/template.properties", "skills/deploy/settings/template.yaml"]);
+  assert.deepEqual(security.shared.map((file) => file.path), ["skills/deploy/SKILL.md", "skills/deploy/notes/closed-excerpt.md", "skills/deploy/notes/fields.md", "skills/deploy/notes/paragraph-end.md", "skills/deploy/notes/template.md", "skills/deploy/settings/template.json", "skills/deploy/settings/template.properties", "skills/deploy/settings/template.yaml"]);
   assert.deepEqual(security.omitted.map((item) => [item.path, item.reason]), [
     ["skills/deploy/.aws/credentials", "a file that holds credentials by name"],
     ["skills/deploy/.docker/config.json", "a file that holds credentials by name"],
@@ -775,11 +779,13 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/punctuated.md", "looks like it holds a credential"],
     ["skills/deploy/notes/quoted-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/quoted-list-excerpt.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/quoted-wrap.md", "looks like it holds a credential"],
     ["skills/deploy/notes/registry.md", "looks like it holds a credential"],
     ["skills/deploy/notes/settings.yaml", "looks like it holds a credential"],
     ["skills/deploy/notes/short.md", "looks like it holds a credential"],
     ["skills/deploy/notes/tabbed-excerpt.md", "looks like it holds a credential"],
     ["skills/deploy/notes/team.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/wrapped-passphrase.md", "looks like it holds a credential"],
     ["skills/deploy/settings/aligned.yaml", "looks like it holds a credential"],
     ["skills/deploy/settings/app.properties", "looks like it holds a credential"],
     ["skills/deploy/settings/app.yaml", "looks like it holds a credential"],
@@ -796,8 +802,8 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/settings/spaced.properties", "looks like it holds a credential"],
     ["skills/deploy/settings/split.yaml", "looks like it holds a credential"],
   ]);
-  assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|correct horse|prose staple|dbpassword2026|hunter2|p@ss|7Qz2k/);
-  for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in", "Open it with passphrase: correct horse battery staple", "The passphrase is correct horse battery staple", "Set password: dbpassword2026", "Set secret: required hunter2 first",
+  assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|correct horse|prose staple|wrapped staple|quoted staple|dbpassword2026|hunter2|p@ss|7Qz2k/);
+  for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in", "Open it with passphrase: correct horse battery staple", "The passphrase is correct horse battery staple", "The passphrase is\ncorrect horse battery staple", "> The passphrase\n> is correct horse battery staple", "Set password: dbpassword2026", "Set secret: required hunter2 first",
     // Settings pasted into the request hold a value below its key, or continued past its line, as a file does.
     "Use these settings:\ndatabase:\n  password:\n    pasted-hunter2", "Use these settings:\n\"spring.datasource.password\":\n{\"value\": \"pasted-hunter2\"}", "Use db.password=\\\n  pasted-hunter2", "Use these settings:\n```properties\ndb.password   pasted-hunter2\n```",
     "Use these settings:\n> ```properties\n> db.password   pasted-hunter2\n> ```", "Use these settings:\n- ```properties\n  db.password   pasted-hunter2\n  ```",
