@@ -5,18 +5,30 @@
 
 class Unreadable extends Error {}
 
-// How deep a declaration's lists and maps may nest. Declarations Packdeck writes nest a few levels; a value nested
-// deeper is unreadable, so reading, hashing and comparing it, all of which walk it, never run out of stack.
+// How deep a declaration's lists and maps may nest. Declarations Packdeck writes nest a few levels; one nested deeper
+// is refused where it is judged, and the block reader below reads no deeper, so reading, hashing and comparing a
+// declaration, all of which walk it, never run out of stack. A JSON value on one line is read by JSON.parse, which does
+// not recurse, and is left to the judging.
 export const DEEPEST = 64;
 
 // Whether value nests deeper than DEEPEST, found without recursion so a deep value cannot overflow the check itself.
-export function deeperThan(value: unknown, limit = DEEPEST): boolean {
-  const pending: { value: unknown; depth: number }[] = [{ value, depth: 0 }];
-  while (pending.length > 0) {
-    const { value: item, depth } = pending.pop()!;
+// Each frame holds one list's or map's values still to look at, so no more than DEEPEST frames ever wait; checkpoint
+// runs every 1024 values, so a stop asked for during a long walk ends it.
+export function deeperThan(value: unknown, checkpoint: () => void = () => {}, limit = DEEPEST): boolean {
+  if (!value || typeof value !== "object") return false;
+  const frames: { values: unknown[]; at: number }[] = [{ values: Object.values(value), at: 0 }];
+  let seen = 0;
+  while (frames.length > 0) {
+    const frame = frames[frames.length - 1];
+    if (frame.at === frame.values.length) {
+      frames.pop();
+      continue;
+    }
+    const item = frame.values[frame.at++];
+    if (++seen % 1024 === 0) checkpoint();
     if (!item || typeof item !== "object") continue;
-    if (depth >= limit) return true;
-    for (const child of Object.values(item)) pending.push({ value: child, depth: depth + 1 });
+    if (frames.length >= limit) return true;
+    frames.push({ values: Object.values(item), at: 0 });
   }
   return false;
 }
@@ -62,14 +74,16 @@ function scalar(raw: string): unknown {
   return plain;
 }
 
-function parseBlock(lines: Line[], start: number, parentIndent: number): { value: unknown; next: number } {
+// depth counts the lists and maps the reader is inside; past DEEPEST the value is unreadable.
+function parseBlock(lines: Line[], start: number, parentIndent: number, depth: number): { value: unknown; next: number } {
   if (start >= lines.length || lines[start].indent <= parentIndent) return { value: null, next: start };
   const indent = lines[start].indent;
-  if (lines[start].text === "-" || lines[start].text.startsWith("- ")) return parseList(lines, start, indent);
-  return parseMap(lines, start, indent, parentIndent);
+  if (lines[start].text === "-" || lines[start].text.startsWith("- ")) return parseList(lines, start, indent, depth);
+  return parseMap(lines, start, indent, parentIndent, depth);
 }
 
-function parseMap(lines: Line[], start: number, indent: number, parentIndent: number): { value: unknown; next: number } {
+function parseMap(lines: Line[], start: number, indent: number, parentIndent: number, depth: number): { value: unknown; next: number } {
+  if (depth > DEEPEST) throw new Unreadable();
   const map: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   let at = start;
   while (at < lines.length && lines[at].indent >= indent) {
@@ -88,26 +102,27 @@ function parseMap(lines: Line[], start: number, indent: number, parentIndent: nu
     // A list may sit at the key's own indent, as YAML allows; anything else nested sits deeper.
     const next = lines[at + 1];
     if (next && next.indent === indent && (next.text === "-" || next.text.startsWith("- ")) && indent > parentIndent) {
-      const list = parseList(lines, at + 1, indent);
+      const list = parseList(lines, at + 1, indent, depth + 1);
       map[key] = list.value;
       at = list.next;
       continue;
     }
-    const child = parseBlock(lines, at + 1, indent);
+    const child = parseBlock(lines, at + 1, indent, depth + 1);
     map[key] = child.value;
     at = child.next;
   }
   return { value: { ...map }, next: at };
 }
 
-function parseList(lines: Line[], start: number, indent: number): { value: unknown; next: number } {
+function parseList(lines: Line[], start: number, indent: number, depth: number): { value: unknown; next: number } {
+  if (depth > DEEPEST) throw new Unreadable();
   const list: unknown[] = [];
   let at = start;
   while (at < lines.length && lines[at].indent === indent && (lines[at].text === "-" || lines[at].text.startsWith("- "))) {
     const rest = lines[at].text.slice(1);
     const content = rest.trimStart();
     if (content === "" || content.startsWith("#")) {
-      const child = parseBlock(lines, at + 1, indent);
+      const child = parseBlock(lines, at + 1, indent, depth + 1);
       list.push(child.value);
       at = child.next;
       continue;
@@ -118,7 +133,7 @@ function parseList(lines: Line[], start: number, indent: number): { value: unkno
       const inner: Line[] = [{ indent: column, text: content }];
       let end = at + 1;
       while (end < lines.length && lines[end].indent >= column) inner.push(lines[end++]);
-      const parsed = parseMap(inner, 0, column, indent);
+      const parsed = parseMap(inner, 0, column, indent, depth + 1);
       if (parsed.next !== inner.length) throw new Unreadable();
       list.push(parsed.value);
       at = end;
@@ -132,11 +147,6 @@ function parseList(lines: Line[], start: number, indent: number): { value: unkno
   return { value: list, next: at };
 }
 
-function shallow(value: unknown): unknown {
-  if (deeperThan(value)) throw new Unreadable();
-  return value;
-}
-
 // inline is what follows the key's colon on its own line; body is each line after it that belongs to the key.
 export function readBlockValue(inline: string, body: string[]): unknown | undefined {
   try {
@@ -148,16 +158,14 @@ export function readBlockValue(inline: string, body: string[]): unknown | undefi
       if (/^[ ]*\t/.test(text)) throw new Unreadable();
       lines.push({ indent: leading, text: text.slice(leading).replace(/[ \t]+$/, "") });
     }
-    // Each level the block reader goes into sits at an indent of its own, so few indents keep its recursion shallow.
-    if (new Set(lines.map((line) => line.indent)).size > DEEPEST) throw new Unreadable();
     const first = inline.replace(/^[ \t]+/, "").replace(/^#.*$/, "").trimEnd();
     if (first !== "") {
       if (lines.length > 0) throw new Unreadable();
-      return shallow(scalar(first));
+      return scalar(first);
     }
-    const parsed = parseBlock(lines, 0, -1);
+    const parsed = parseBlock(lines, 0, -1, 0);
     if (parsed.next !== lines.length) throw new Unreadable();
-    return shallow(parsed.value);
+    return parsed.value;
   } catch (error) {
     if (error instanceof Unreadable) return undefined;
     throw error;
