@@ -1112,7 +1112,8 @@ const ROUTE_KEYS = ["hooks", "mcpServers", "commands", "agents", "skills"];
 
 // unverified is what the audit says of a declaration, or of a place where one would be, that it could not read, such as
 // a hook or tool server too deep to read; the declarations beside it are still compared.
-type Declaration = { kind: ExecPart["kind"]; name: string; text: string; unverified?: string };
+// reference marks a named reference to a tool server declared elsewhere, which holds no program of its own.
+type Declaration = { kind: ExecPart["kind"]; name: string; text: string; unverified?: string; reference?: true };
 
 const TOO_BIG = "nested too deep or too wide for Packdeck to read";
 // A tool server Packdeck writes for a script of the pack starts through the script's interpreter and at most one option
@@ -1137,7 +1138,7 @@ function readDeclarations(form: Target, kind: ExecPart["kind"], value: unknown, 
       for (const item of servers) {
         // A named reference to a server declared elsewhere decides which server runs here, so it is compared by its name.
         if (typeof item === "string") {
-          out.push({ kind: "server", name: `tool server reference ${item}`, text: canonical({ form, kind: "server", reference: item }) });
+          out.push({ kind: "server", name: `tool server reference ${item}`, text: canonical({ form, kind: "server", reference: item }), reference: true });
           continue;
         }
         if (!isMap(item) || Object.keys(item).length !== 1) {
@@ -1331,7 +1332,7 @@ export function filesSource(files: Map<string, Buffer>): PayloadSource {
 // Each hook and tool server a plugin declares, by the file declaring it, and the digest of each part file, with what
 // cannot be read named instead.
 export type Payload = {
-  declarations: { name: string; file: string; text: string; inText: boolean }[];
+  declarations: { name: string; file: string; text: string; inText: boolean; reference?: true }[];
   files: Map<string, string>;
   unreadable: { what: string; file: string }[];
   // Where each manifest sends its agent for hooks, tool servers, commands, subagents and skills.
@@ -1344,9 +1345,9 @@ export function readPayload(source: PayloadSource): Payload {
   const add = (declarations: Declaration[] | null, file: string, inText: boolean) => {
     if (declarations === null) payload.unreadable.push({ what: "hooks or tool servers Packdeck cannot read", file });
     else {
-      for (const { name, text, unverified } of declarations) {
+      for (const { name, text, unverified, reference } of declarations) {
         if (unverified) payload.unreadable.push({ what: unverified, file });
-        else payload.declarations.push({ name, file, text, inText });
+        else payload.declarations.push({ name, file, text, inText, ...(reference ? { reference } : {}) });
       }
     }
   };
@@ -1364,7 +1365,10 @@ export function readPayload(source: PayloadSource): Payload {
   // Every place a route names counts against the limit a copy's files are read under, before it is normalized, spelled
   // or queued, so a route listing more places than Packdeck reads costs no work past that count; the places before the
   // limit are followed, and the route is named once for the rest.
+  // Scanning costs less than a place, so it has a limit of its own: a name repeated or spelled another way in a list is
+  // scanned but takes a place only the first time it names one.
   let placed = SOURCE_LIMITS.files;
+  let scans = SOURCE_LIMITS.files * 10;
   for (const manifest of MANIFESTS) {
     const bytes = source.read(manifest);
     if (bytes === null) continue;
@@ -1391,16 +1395,17 @@ export function readPayload(source: PayloadSource): Payload {
       // A route past what Packdeck reads is already named; the places in it that are plain text are still followed, so
       // the files they name are audited, each under the same limit on places as any other route.
       if (deep.has(key) && !Array.isArray(value)) return;
+      const over = () => payload.unreadable.push({ what: `the ${key} route names more places than Packdeck reads`, file: manifest });
       for (const item of items) {
-        if (placed <= 0) {
-          payload.unreadable.push({ what: `the ${key} route names more places than Packdeck reads`, file: manifest });
-          break;
-        }
-        placed -= 1;
+        if (scans <= 0) return over();
+        scans -= 1;
         const relative = typeof item === "string" ? underRoot(item) : null;
         if (relative === null && deep.has(key)) continue;
+        if (relative !== null && relative !== "." && named.has(`${key}\0${samePath(relative)}`)) continue;
+        if (placed <= 0) return over();
+        placed -= 1;
         if (relative === null || relative === ".") payload.unreadable.push({ what: `a ${key} place Packdeck cannot follow`, file: manifest });
-        else if (!named.has(`${key}\0${samePath(relative)}`)) {
+        else {
           named.add(`${key}\0${samePath(relative)}`);
           found(spell(relative));
         }
@@ -1491,7 +1496,9 @@ export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere
       } else if (expected.routes.get(manifest) !== route) found.push({ what: "a plugin manifest that points an agent elsewhere than Packdeck writes", file: manifest });
     }
   }
-  const place = (item: Payload["declarations"][number]) => (textAnywhere && item.inText ? item.text : `${item.file}\0${item.text}`);
+  // A reference decides which server a command or subagent starts, so it is matched in the file that declares it even
+  // where front matter declarations are otherwise matched by their text alone.
+  const place = (item: Payload["declarations"][number]) => (textAnywhere && item.inText && !item.reference ? item.text : `${item.file}\0${item.text}`);
   const left = new Map<string, number>();
   for (const item of expected.declarations) left.set(place(item), (left.get(place(item)) ?? 0) + 1);
   const known = new Set(expected.declarations.map((item) => item.text));
@@ -1499,8 +1506,7 @@ export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere
     const count = left.get(place(item)) ?? 0;
     if (count > 0) left.set(place(item), count - 1);
     else {
-      const reference = item.name.startsWith("tool server reference ");
-      found.push({ what: `${item.name} ${known.has(item.text) ? "beyond what Packdeck writes there" : reference ? "that Packdeck does not write there" : "without a current yes"}`, file: item.file });
+      found.push({ what: `${item.name} ${known.has(item.text) ? "beyond what Packdeck writes there" : item.reference ? "that Packdeck does not write there" : "without a current yes"}`, file: item.file });
     }
   }
   for (const [file, digest] of copy.files) if (expected.files.get(file) !== digest) found.push({ what: "a file no part with a current yes brings", file });

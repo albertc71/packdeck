@@ -191,11 +191,12 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
   const notices: string[] = [];
   // Restore has already emptied Packdeck's generated plugins of every yes, so what they still declare is what the
   // writer keeps on purpose, such as a named reference to a server declared elsewhere; a copy holding exactly that
-  // is clean, and a copy holding anything else, a changed reference included, is not.
+  // is clean, and a copy holding anything else, a changed or moved reference included, is not. Only a named reference
+  // is excused, in the file the writer keeps it in; a baseline that cannot be read is named and excuses nothing.
   const holding = (copy: string, slug: string) => {
     const kept = readPayload(folderSource(path.join(home, "generated", "marketplace", "plugins", slug)));
-    const expected: Payload = { declarations: kept.declarations, files: new Map(), unreadable: [] };
-    return unexpectedPayload(readPayload(folderSource(copy)), expected, true);
+    const expected: Payload = { declarations: kept.unreadable.length > 0 ? [] : kept.declarations.filter((item) => item.reference), files: new Map(), unreadable: [] };
+    return [...kept.unreadable, ...unexpectedPayload(readPayload(folderSource(copy)), expected, true)];
   };
   // Each copy is looked at, replaced and recorded under the one place the Antigravity home has as restore starts.
   const gemini = placeKey(options.homes.gemini);
