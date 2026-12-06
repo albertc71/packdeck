@@ -1066,6 +1066,17 @@ for (const walk of declarationWalks) {
       const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
       let id = "";
       const judged = new Set<string>();
+      // The programs the declarations name are absent from the one search folder the lookup is given, an empty absolute
+      // folder, whatever the machine running the test has installed.
+      const searchKey = Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+      const searchWas = process.env[searchKey];
+      const scratchBin = path.join(dir, "empty-bin");
+      fs.mkdirSync(scratchBin);
+      process.env[searchKey] = scratchBin;
+      t.after(() => {
+        if (searchWas === undefined) delete process.env[searchKey];
+        else process.env[searchKey] = searchWas;
+      });
       const now = Date.now;
       const limit = Error.stackTraceLimit;
       Error.stackTraceLimit = 40;
