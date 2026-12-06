@@ -32,7 +32,7 @@ function canonicalRoot(token: string): string {
   return relative === null || relative === "." ? token : `${token.slice(0, at)}${ROOT_MARK}/${relative}`;
 }
 
-const MANIFESTS = [".claude-plugin/plugin.json", "plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"];
+export const MANIFESTS = [".claude-plugin/plugin.json", "plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"];
 // Every hook and tool server of one plugin root together brings at most this much from the pack.
 export const SUPPORT_LIMITS = { files: 1000, bytes: 20 * 1024 * 1024 };
 // A copy of a generated plugin is read up to this much: a pack's own files are imported under the same limits.
@@ -1365,6 +1365,9 @@ export function readPayload(source: PayloadSource): Payload {
     if (!configs.has(`${item.kind}\0${item.file}`)) configs.set(`${item.kind}\0${item.file}`, item);
   };
   for (const item of DECLARATION_FILES) config({ ...item, file: spell(item.file) });
+  // The folders every plugin is read in are spelled before a manifest can use up the lookups, so a route naming one of
+  // them in another spelling cannot leave the usual walk of it to an unlooked spelling that reads it a second time.
+  const conventional = new Map([...TEXT_FOLDERS, "parts"].map((folder) => [folder, spell(folder)]));
   const named = new Set<string>();
   const routed = new Set<string>();
   const textPlaces: { key: string; place: string }[] = [];
@@ -1489,7 +1492,7 @@ export function readPayload(source: PayloadSource): Payload {
       if (gated.values.has("mcpServers")) add(readDeclarations("claude", "server", gated.values.get("mcpServers"), true), file, true);
   };
   const walkAs = (place: string, top: string) => walk(spell(place), top, readText(top));
-  for (const top of TEXT_FOLDERS) walkAs(top, top);
+  for (const top of TEXT_FOLDERS) walk(conventional.get(top)!, top, readText(top));
   // A place a manifest names is a folder of such files, or one file read whatever its name.
   for (const { key, place } of textPlaces) {
     // A place already walked as this kind of file, or a file already read, is not asked about again.
@@ -1497,7 +1500,7 @@ export function readPayload(source: PayloadSource): Payload {
     if (Array.isArray(source.list(place))) walkAs(place, key);
     else if (source.read(place) !== null) readText("file")(place);
   }
-  walk(spell("parts"), "parts", (file) => {
+  walk(conventional.get("parts")!, "parts", (file) => {
     const bytes = source.read(file);
     if (bytes === "unreadable") payload.unreadable.push({ what: "a part file Packdeck cannot read", file });
     else if (bytes !== null) payload.files.set(file, digestOf(bytes));
