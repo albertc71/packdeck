@@ -200,9 +200,13 @@ function settingsCredential(text: string, relative: string, continuedOnly = fals
 // start of the text or of a new container, or after another code line or a fence, and is indented four columns past
 // its containers. A line that only looks like code inside a paragraph is taken as code too: code hides markup, and
 // taking too much for code only means a closing tag is cleaned like any other path.
-function markdownBlocks(text: string): { excerpts: { format: string; body: string }[]; code: [number, number][]; breaks: number[] } {
+function markdownBlocks(text: string): { excerpts: { format: string; body: string }[]; code: [number, number][]; html: [number, number][]; breaks: number[] } {
   const found: { format: string; body: string }[] = [];
   const code: [number, number][] = [];
+  // HTML blocks opened on one line and closed on a later one, from the opening line to the end of the closing line, or to
+  // where the quote or item holding them ends.
+  const html: [number, number][] = [];
+  let htmlFrom = 0;
   const breaks: number[] = [];
   const literal = (from: number, to: number) => {
     const last = code.at(-1);
@@ -257,6 +261,8 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
     if (open) {
       const { kept, rest } = enter(line, open.marks, open.quotes);
       const body = kept === open.marks.length ? rest.slice(Math.min(open.pad, /^ */.exec(rest)![0].length)) : null;
+      // A fence opened inside an HTML block is read for credentials, but the block's own end still counts where it falls.
+      if (htmlClose !== null && (body === null || htmlClose.test(rest))) { html.push([htmlFrom, body === null ? from : next]); htmlClose = null; if (body !== null) breaks.push(from); }
       if (body !== null && !open.close.test(rest)) { open.lines.push(body); continue; }
       found.push({ format: open.format, body: open.lines.join("\n") });
       literal(open.from, body !== null ? next : from);
@@ -266,6 +272,11 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
     }
     const entered = enter(line, containers, quoteAt);
     const closed = entered.kept < containers.length;
+    // The quote or item holding an open HTML block ending ends the block.
+    if (closed && htmlClose !== null) { html.push([htmlFrom, from]); htmlClose = null; }
+    // Inside an open HTML block a line is the block's text: a marker on it opens no quote or item, and no line there
+    // starts another HTML block.
+    const inHtml = htmlClose !== null;
     containers.length = entered.kept;
     while (quoteAt.length > 0 && quoteAt[quoteAt.length - 1] >= entered.kept) quoteAt.pop();
     let rest = entered.rest;
@@ -278,7 +289,7 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
     // Read once for the line as it stands: a rule never reads as items, and testing every rest left after a long run of
     // item markers would read the line again for each.
     const rule = THEMATIC.test(rest);
-    for (;;) {
+    for (; !inHtml;) {
       const quote = /^ {0,3}>[ \t]?/.exec(rest);
       // Padding after a marker joins the item's indent when it is one to four columns
       // and something follows; five or more, or nothing after it, leave one column, so what follows is indented code
@@ -307,11 +318,7 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
       let ended = blank;
       // The closing line of a comment, instruction, CDATA section, declaration or raw element opened on an earlier line
       // ends that block as a same-line close does.
-      // A quote or item that ends, or a line that opens a new container, ends the block it held; inside an open block
-      // no line starts another, so a tag-shaped line there leaves the pending close alone.
-      if (closed || starts) htmlClose = null;
-      const inHtml = htmlClose !== null;
-      if (inHtml && htmlClose!.test(rest)) { ended = true; breaks.push(from); htmlClose = null; }
+      if (inHtml && htmlClose!.test(rest)) { ended = true; breaks.push(from); html.push([htmlFrom, next]); htmlClose = null; }
       if (blank) breaks.push(from);
       else if (inHtml) { /* text of the open block */ }
       else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest) || THEMATIC.test(rest) || /^ {0,3}=+[ \t]*$/.test(rest)) { breaks.push(from, next); ended = true; }
@@ -320,7 +327,7 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
         // A comment, instruction, CDATA section, declaration or raw element that closes on its own line ends its block
         // there, so what follows can open a list; any other HTML block runs to the next blank line.
         ended = /^ {0,3}(?:<!--[^]*-->|<\?[^]*\?>|<!\[CDATA\[[^]*\]\]>|<![A-Za-z][^>]*>|<(script|pre|style|textarea)[\s>][^]*<\/\1>)/i.test(rest);
-        if (!ended) htmlClose = HTML_CLOSE.find(([opener]) => opener.test(rest))?.[1] ?? null;
+        if (!ended) { htmlClose = HTML_CLOSE.find(([opener]) => opener.test(rest))?.[1] ?? null; htmlFrom = from; }
       }
       if (!blank && /^ */.exec(rest)![0].length >= 4 && (codeMayStart || containers.length > depth)) {
         literal(from, next);
@@ -340,7 +347,8 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
     found.push({ format: open.format, body: open.lines.join("\n") });
     literal(open.from, text.length);
   }
-  return { excerpts: found.filter((excerpt) => excerpt.format !== "" && LITERAL_FORMATS.test(`.${excerpt.format}`)), code, breaks };
+  if (htmlClose !== null) html.push([htmlFrom, text.length]);
+  return { excerpts: found.filter((excerpt) => excerpt.format !== "" && LITERAL_FORMATS.test(`.${excerpt.format}`)), code, html, breaks };
 }
 
 // relative names the file the text comes from, when there is one, so its format decides how a value reads.
@@ -636,7 +644,7 @@ function plainDestinations(text: string): PlainAt {
 // are skipped whole, a code span closes within its own block as Markdown reads it, and a backtick run looks up the next run of its length in a list made once, so each part of the
 // text is read a fixed number of times however many unmatched runs it holds.
 function namespacedClosers(text: string): { index: number; tag: string }[] {
-  const { code, breaks } = markdownBlocks(text);
+  const { code, html, breaks } = markdownBlocks(text);
   const runs = new Map<number, number[]>();
   let block = 0;
   for (const run of text.matchAll(/`+/g)) {
@@ -658,16 +666,21 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
   // a code span, a comment or an escape is skipped with them, so only real delimiters count.
   let labels: Label[] = [];
   let labelFloor = 0;
+  const nextBreakAfter = (position: number) => { while (nextBreak < breaks.length && breaks[nextBreak] <= position) nextBreak++; };
   const syncLabels = (position: number) => {
     while (nextBreak < breaks.length && breaks[nextBreak] <= position) nextBreak++;
     const floor = nextBreak > 0 ? breaks[nextBreak - 1] : 0;
     if (floor !== labelFloor) { labelFloor = floor; labels = labels.filter((label) => label.at >= floor); }
   };
   block = 0;
+  let htmlAt = 0;
+  let commentEnd = text.indexOf("-->");
   for (let at = 0; at < text.length;) {
     while (block < code.length && code[block][1] <= at) block++;
-    const blockStart = block < code.length ? code[block][0] : text.length;
-    if (blockStart <= at && block < code.length) { labels = []; at = code[block][1]; continue; }
+    while (htmlAt < html.length && html[htmlAt][1] <= at) htmlAt++;
+    const htmlStart = htmlAt < html.length ? html[htmlAt][0] : text.length;
+    const blockStart = Math.min(block < code.length ? code[block][0] : text.length, htmlStart);
+    if (blockStart <= at) { labels = []; at = htmlStart <= at ? html[htmlAt][1] : code[block][1]; continue; }
     if (!mark || mark.index < at) {
       marks.lastIndex = at;
       mark = marks.exec(text);
@@ -676,8 +689,12 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
     if (mark.index >= blockStart) { at = blockStart; continue; }
     at = mark.index;
     if (mark[0] === "<!--") {
-      const end = text.indexOf("-->", at + 4);
-      at = end === -1 ? text.length : end + 3;
+      // An inline comment ends within its own block, as a block's text does not run into the next.
+      nextBreakAfter(at);
+      // The next close is found once for the comments before it, so a run of unfinished openers is not searched again each.
+      if (commentEnd !== -1 && commentEnd < at + 4) commentEnd = text.indexOf("-->", at + 4);
+      const end = commentEnd;
+      at = end !== -1 && end < Math.min(nextBreak < breaks.length ? breaks[nextBreak] : text.length, blockStart) ? end + 3 : at + 4;
     } else if (mark[0] === "\\") {
       at += 2;
     } else if (mark[0] === "[") {
