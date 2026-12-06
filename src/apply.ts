@@ -972,6 +972,9 @@ function restoreClaudeOverride(state: StateFile, file: string, text: string, nam
   const entry = book?.entries.find((item) => item.pointer === pointer);
   let next = text;
   if (entry) {
+    if (entry.before === '"off"') {
+      return setJsonKey(next, ["skillOverrides"], name, undefined);
+    }
     if (entry.before === "absent") {
       next = undoAbsentJson(next, ["skillOverrides"], name, entry.wrote);
     } else {
@@ -996,6 +999,9 @@ function restoreCodexSkillConfig(state: StateFile, file: string, text: string, s
   const pointer = `skill:${skillMd}`;
   const entry = book?.entries.find((item) => item.pointer === pointer);
   if (entry) {
+    if (entry.before === "false") {
+      return upsertSkillsConfig(text, skillMd, null);
+    }
     const next = entry.before === "absent" ? upsertSkillsConfig(text, skillMd, null) : upsertSkillsConfig(text, skillMd, entry.before === "true");
     book!.entries = book!.entries.filter((item) => item !== entry);
     return next;

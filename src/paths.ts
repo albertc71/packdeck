@@ -29,12 +29,31 @@ export function harnessesForRoot(rootId: string): HarnessId[] {
   return SPEC_BY_ID.get(rootId)?.harnesses ?? ["custom"];
 }
 
-export function configHarnessesForRoot(packIdOrRootId: string): HarnessId[] {
-  if (!packIdOrRootId.startsWith("installed:") && !SPEC_BY_ID.has(packIdOrRootId) && !packIdOrRootId.startsWith("custom-")) {
-    return ["claude", "codex", "antigravity"];
-  }
-  const rootId = packIdOrRootId.startsWith("installed:") ? packIdOrRootId.slice("installed:".length) : packIdOrRootId;
+export function configHarnessesForRoot(packId: string): HarnessId[] {
+  if (!packId.startsWith("installed:")) return ["claude", "codex", "antigravity"];
+  const rootId = packId.slice("installed:".length);
   return SPEC_BY_ID.get(rootId)?.configHarnesses ?? [];
+}
+
+export function skillRootMeta(skill: { packId: string; rootId?: string; harnesses?: HarnessId[] }): {
+  rootId: string;
+  harnesses: HarnessId[];
+  configHarnesses: HarnessId[];
+} {
+  const rootId = skill.rootId ?? (skill.packId.startsWith("installed:") ? skill.packId.slice("installed:".length) : "library");
+  const harnesses = skill.harnesses ?? (skill.packId.startsWith("installed:") ? harnessesForRoot(rootId) : ["claude", "codex", "antigravity"]);
+  const configHarnesses = configHarnessesForRoot(skill.packId);
+  return { rootId, harnesses, configHarnesses };
+}
+
+export function pathsOverlap(a: string, b: string): boolean {
+  const norm = (value: string) => {
+    const resolved = path.resolve(value);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  const left = norm(a);
+  const right = norm(b);
+  return insideSource(left, right) || insideSource(right, left);
 }
 
 export function defaultHomes(home = os.homedir()): Homes {
