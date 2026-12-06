@@ -92,6 +92,8 @@ export const PACKDECK_WRITES: Record<"command" | "agent" | "hook" | "server", st
 export const PACKDECK_WRITES_IN_TEXT = ["Claude Code, while the command, subagent or skill that declares it is in use"];
 const IN_TEXT_NOTE = "Declared in a command's, subagent's or skill's front matter, so it runs only while that file is in use.";
 const IN_TEXT_ELSEWHERE = "reads no hooks or tool servers from a command's, subagent's or skill's front matter.";
+const ALSO_IN_TEXT_NOTE = "Some are declared in a command's, subagent's or skill's front matter, so they run only while that file is in use.";
+const ALSO_IN_TEXT_ELSEWHERE = "loads those a config declares, but";
 
 export interface AgentFit {
   agent: AgentId;
@@ -112,10 +114,11 @@ export interface Compatibility {
 }
 
 // inText names kinds a command's, subagent's or skill's front matter declares; a kind no config declares too is
-// shown as only Claude Code loads it.
+// shown as only Claude Code loads it, and a kind both declare keeps its config rule with a note on the front matter.
 export function compatibilityFor(present: Iterable<string>, inText: Iterable<string> = []): Compatibility {
   const configs = new Set(present);
-  const wanted = new Set([...configs, ...inText]);
+  const embedded = new Set(inText);
+  const wanted = new Set([...configs, ...embedded]);
   const parts = PART_KINDS.filter((part) => wanted.has(part));
   return {
     version: COMPATIBILITY_VERSION,
@@ -123,7 +126,10 @@ export function compatibilityFor(present: Iterable<string>, inText: Iterable<str
     packdeckSwitches: PACKDECK_SWITCHES.filter((part) => wanted.has(part)),
     agents: AGENTS.map(({ id, label, manifest }) => {
       const rows = parts.map((part) => {
-        const rule = configs.has(part) ? RULES[id][part] : id === "claude" ? { ...RULES.claude[part], note: IN_TEXT_NOTE } : { support: "no" as const, runsCode: true, note: `${label} ${IN_TEXT_ELSEWHERE}` };
+        const rule: Rule = !configs.has(part)
+          ? id === "claude" ? { ...RULES.claude[part], note: IN_TEXT_NOTE } : { support: "no", runsCode: true, note: `${label} ${IN_TEXT_ELSEWHERE}` }
+          : !embedded.has(part) ? RULES[id][part]
+          : { ...RULES[id][part], note: [RULES[id][part].note, id === "claude" ? ALSO_IN_TEXT_NOTE : `${label} ${ALSO_IN_TEXT_ELSEWHERE} ${IN_TEXT_ELSEWHERE}`].filter(Boolean).join(" ") };
         const loads = rule.support === "loads" || rule.support === "as-skill";
         return { part, support: rule.support, runsCode: Boolean(rule.runsCode), throughPackdeck: loads && PACKDECK_WRITES_FOR[id].includes(part), ...(rule.note ? { note: rule.note } : {}) };
       });
