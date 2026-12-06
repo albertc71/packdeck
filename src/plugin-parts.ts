@@ -602,12 +602,7 @@ function hashOf(context: RootContext, part: { kind: string; config: string; key:
   return hash.digest("hex");
 }
 
-// A declaration nested deeper than Packdeck reads is refused on its own, its neighbours in the same file untouched, and
-// its hash takes a fixed word in its place, since walking it for the hash could run out of stack.
-function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program" | "runWith">, declared: unknown, given: Judged): ExecPart {
-  const nested = deeperThan(declared, () => context.reader.checkpoint());
-  const judged = nested ? refusedAs(`it nests lists or maps more than ${DEEPEST} deep, deeper than Packdeck reads`) : given;
-  if (nested) declared = "nested too deep";
+function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program" | "runWith">, declared: unknown, judged: Judged): ExecPart {
   const support = judged.refused ? null : context.keeps.declares(part.config) ? supportFiles(judged.named, context) : { files: new Map<string, Buffer>(), units: [] };
   const refused = typeof support === "string" ? support : judged.refused;
   const kept = support && typeof support !== "string" ? support : null;
@@ -616,6 +611,11 @@ function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoi
 }
 
 const refusedAs = (refused: string): Judged => ({ refused, named: [], entryPoints: [], program: null });
+// A hook or tool server nested deeper than Packdeck reads is found before anything else looks into it, and refused on
+// its own, its neighbours in the same file untouched; its hash takes this word in place of its declaration, since
+// walking it for the hash could run out of stack.
+const NESTED = "nested too deep";
+const nestedTooDeep = refusedAs(`it nests lists or maps more than ${DEEPEST} deep, deeper than Packdeck reads`);
 // The fields Packdeck reads and writes for a hook; another, such as Codex's commandWindows or a shell choice, could
 // change what runs, so a hook setting one is refused rather than written without it.
 const HOOK_FIELDS = new Set(["type", "command", "timeout"]);
@@ -632,6 +632,7 @@ function serverPart(context: RootContext, config: string, name: string, server: 
   context.reader.checkpoint();
   const key = name;
   const base = { id: partId(context.packId, context.rootName, "server", config, key, occurrence), packId: context.packId, kind: "server" as const, root: context.rootName, alias: context.alias, config, key, label: `tool server ${name}`, entry: server, ...(occurrence !== undefined ? { occurrence } : {}) };
+  if (deeperThan(server, () => context.reader.checkpoint())) return finish(context, { ...base, command: "", launch: null, host: null }, { name, server: NESTED }, nestedTooDeep);
   const declared = { name, server };
   const conflict = occurrence === undefined ? null : refusedAs(`another tool server in ${config} is also named ${name}, and an agent runs only one tool server of a name`);
   const done = (part: Parameters<typeof finish>[1], judged: Judged) => finish(context, part, declared, conflict ?? judged);
@@ -707,8 +708,9 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         context.reader.checkpoint();
         if (!hook || typeof hook !== "object" || Array.isArray(hook)) return;
         const entry = hook as Record<string, unknown>;
-        // A hook nested too deep to read is known by its event and order alone; finish refuses it.
-        const declaration = deeperThan(entry, () => context.reader.checkpoint()) ? `${event}/nested` : `${event}/${sha256(canonical({ matcher: matcher ?? null, entry })).slice(0, 16)}`;
+        // A hook nested too deep to read is known by its event and order alone.
+        const nested = deeperThan(entry, () => context.reader.checkpoint());
+        const declaration = nested ? `${event}/nested` : `${event}/${sha256(canonical({ matcher: matcher ?? null, entry })).slice(0, 16)}`;
         const seen = occurrences.get(declaration) ?? 0;
         occurrences.set(declaration, seen + 1);
         const key = `${declaration}/${seen}`;
@@ -717,14 +719,15 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         const tokens = typeof entry.command === "string" ? hookWords(entry.command, ROOT_MARK)?.map(canonicalRoot) ?? null : null;
         const base = { id: partId(context.packId, context.rootName, "hook", config, key), packId: context.packId, kind: "hook" as const, root: context.rootName, alias: context.alias, config, key, label, entry, event, ...(matcher !== undefined ? { matcher } : {}), command, launch: tokens?.map((token) => token.replaceAll(ROOT_MARK, ROOT_WORD)) ?? null, host: null };
         let judged: Judged;
-        if (!EVENT_NAME.test(event)) judged = refusedAs("its event is not a plain event name");
+        if (nested) judged = nestedTooDeep;
+        else if (!EVENT_NAME.test(event)) judged = refusedAs("its event is not a plain event name");
         else if (oddMatcher) judged = refusedAs("its matcher is not text, so Packdeck cannot tell which tools it runs for");
         else if (entry.type !== "command" || typeof entry.command !== "string" || !entry.command.trim()) judged = refusedAs(`it is a ${typeof entry.type === "string" ? literal(entry.type) : "untyped"} hook; Packdeck switches on only command hooks`);
         else if (entry.timeout !== undefined && !(typeof entry.timeout === "number" && entry.timeout > 0)) judged = refusedAs("its timeout is not a number of seconds");
         else if (Object.keys(entry).some((field) => !HOOK_FIELDS.has(field))) judged = refusedAs(`it sets ${Object.keys(entry).filter((field) => !HOOK_FIELDS.has(field)).map(literal).join(", ")}, which Packdeck does not write, so the hook would not run as shown`);
         else if (!tokens) judged = refusedAs("its command uses shell syntax Packdeck does not follow, such as several commands, variables or redirections");
         else judged = judgeLaunch(tokens, context);
-        parts.push(finish(context, base, { event, ...(matcher !== undefined ? { matcher } : {}), entry }, judged));
+        parts.push(finish(context, base, { event, ...(matcher !== undefined ? { matcher } : {}), entry: nested ? NESTED : entry }, judged));
       });
     });
   }
@@ -1070,15 +1073,17 @@ export const DECLARATION_FILES: { file: string; form: Target; kind: ExecPart["ki
 const TEXT_FOLDERS = ["commands", "agents", "skills", "command-skills"];
 const ROUTE_KEYS = ["hooks", "mcpServers", "commands", "agents", "skills"];
 
-type Declaration = { kind: ExecPart["kind"]; name: string; text: string };
+// nested marks a hook or tool server too deep to read, which the audit names as one it could not check.
+type Declaration = { kind: ExecPart["kind"]; name: string; text: string; nested?: true };
 
-const hookDeclaration = (form: Target, event: string, matcher: unknown, entry: unknown): Declaration => ({ kind: "hook", name: `hook on ${event}`, text: canonical({ form, kind: "hook", event, matcher: matcher ?? null, entry }) });
-const serverDeclaration = (form: Target, name: string, entry: unknown): Declaration => ({ kind: "server", name: `tool server ${name}`, text: canonical({ form, kind: "server", name, entry }) });
+const hookDeclaration = (form: Target, event: string, matcher: unknown, entry: unknown): Declaration =>
+  deeperThan(matcher) || deeperThan(entry) ? { kind: "hook", name: `hook on ${event}`, text: "", nested: true } : { kind: "hook", name: `hook on ${event}`, text: canonical({ form, kind: "hook", event, matcher: matcher ?? null, entry }) };
+const serverDeclaration = (form: Target, name: string, entry: unknown): Declaration =>
+  deeperThan(entry) ? { kind: "server", name: `tool server ${name}`, text: "", nested: true } : { kind: "server", name: `tool server ${name}`, text: canonical({ form, kind: "server", name, entry }) };
 
 // Each hook and tool server a declaration value holds, or null when its shape is not one Packdeck writes, so it cannot
 // be told apart from one that runs something.
 function readDeclarations(form: Target, kind: ExecPart["kind"], value: unknown, inText: boolean): Declaration[] | null {
-  if (deeperThan(value)) return null;
   const isMap = (item: unknown): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item);
   const out: Declaration[] = [];
   if (kind === "server") {
@@ -1278,7 +1283,12 @@ export function readPayload(source: PayloadSource): Payload {
   const spell = (relative: string) => source.spell?.(relative) ?? samePath(relative);
   const add = (declarations: Declaration[] | null, file: string, inText: boolean) => {
     if (declarations === null) payload.unreadable.push({ what: "hooks or tool servers Packdeck cannot read", file });
-    else for (const { name, text } of declarations) payload.declarations.push({ name, file, text, inText });
+    else {
+      for (const { name, text, nested } of declarations) {
+        if (nested) payload.unreadable.push({ what: `a ${name} nested too deep for Packdeck to read`, file });
+        else payload.declarations.push({ name, file, text, inText });
+      }
+    }
   };
   // An agent reads hooks and tool servers where a plugin manifest points it, as well as at the usual places, so each
   // manifest is followed: a declaration it holds is read as its own, and a file or folder it names is read too.
@@ -1300,15 +1310,19 @@ export function readPayload(source: PayloadSource): Payload {
       continue;
     }
     const form: Target = manifest.startsWith(".codex-plugin/") ? "codex" : "claude";
-    const routes = Object.fromEntries(ROUTE_KEYS.map((key) => [key, record[key] ?? null]));
-    if (deeperThan(routes)) {
-      payload.unreadable.push({ what: "a plugin manifest Packdeck cannot read", file: manifest });
-      continue;
-    }
+    // A route nested too deep to read is compared by a fixed word and named as one the audit could not check; the
+    // manifest's other routes are compared as usual.
+    const deep = new Set<string>();
+    const routes = Object.fromEntries(ROUTE_KEYS.map((key) => {
+      if (!deeperThan(record[key])) return [key, record[key] ?? null];
+      deep.add(key);
+      payload.unreadable.push({ what: `a plugin manifest's ${key} nested too deep for Packdeck to read`, file: manifest });
+      return [key, NESTED];
+    }));
     payload.routes!.set(manifest, canonical(routes));
     const places = (key: string, found: (relative: string) => void) => {
       const value = record[key];
-      if (value === undefined) return;
+      if (value === undefined || deep.has(key)) return;
       const items = Array.isArray(value) ? value : [value];
       for (const item of items) {
         const relative = typeof item === "string" ? underRoot(item) : null;
