@@ -464,6 +464,30 @@ test("tool servers sharing a name in one front matter list each have their own i
   assert.equal(new Set(servers.map((part) => part.id)).size, servers.length);
 });
 
+// Fail closed without stopping: a tool server whose type is an object that has no text form is refused like any other
+// type Packdeck does not write, alone or sharing its name, and the listing still shows every part.
+test("a tool server whose type is not text is refused, and listing still finishes", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "embedded");
+  fs.cpSync(embedded, source, { recursive: true });
+  const agent = path.join(source, "agents", "release-manager.md");
+  fs.writeFileSync(agent, fs.readFileSync(agent, "utf8").replace(/( {2}- tracker:\r?\n(?: {6}.*\r?\n)+)/, (block) => {
+    const newline = block.includes("\r\n") ? "\r\n" : "\n";
+    const typed = (name: string) => [`  - ${name}:`, `      type: {"toString": 1}`, `      url: https://mcp.example.com/${name}`];
+    return `${block}${[...typed("odd"), ...typed("twin"), ...typed("twin")].join(newline)}${newline}`;
+  }));
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  engine.add(source);
+  const servers = (engine.parts() as Part[]).filter((part) => part.declaredIn === "agents/release-manager.md");
+  const refused = (label: string) => servers.filter((part) => part.label === label).map((part) => part.refused);
+  assert.deepEqual(refused("tool server odd in agents/release-manager.md"), ["its type is not text"]);
+  const twin = "another tool server in agents/release-manager.md is also named twin, and an agent runs only one tool server of a name";
+  assert.deepEqual(refused("tool server twin in agents/release-manager.md"), [twin, twin]);
+  assert.deepEqual(refused("tool server tracker in agents/release-manager.md"), [undefined]);
+});
+
 // Fail closed: a front matter block Packdeck's reader cannot read as YAML reads it gives no file at all, and a value it
 // cannot read is still taken out of the file, so an agent never runs a declaration Packdeck could not show.
 test("front matter Packdeck cannot read is left out rather than written in part", () => {
