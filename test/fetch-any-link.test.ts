@@ -1195,47 +1195,53 @@ for (const form of [
   }
 }
 
-// Telling whether a tool server nests too deep walks every value it holds, so a server holding a very long list checks
-// for a stop during that walk, not only before and after it. Each of the list's items is an empty map, which the walk
-// looks into, so how many it looked into shows how far it ran.
-for (const stop of [
-  { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
-  { name: "the two-minute limit", jump: 3 * 60 * 1000, expected: /took too long/, cancel: false },
+// Telling whether a tool server nests too deep walks every value it holds, before anything else looks into it, so a
+// server holding a very long list or a map of very many keys checks for a stop while that list or map is walked, not
+// only before and after it. Each item is an empty map, whose keys the walk lists, so how many it listed shows how far it
+// ran.
+for (const form of [
+  { name: "a long list", value: `[${Array.from({ length: 100000 }, () => "{}").join(",")}]` },
+  { name: "a map of many keys", value: `{${Array.from({ length: 100000 }, (_, index) => `"k${index}": {}`).join(",")}}` },
 ]) {
-  test(`${stop.name} arriving while a long tool server is checked for how deep it nests stops that check, and Save removes its scratch`, async (t) => {
-    const { dir, env } = workspace();
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    // The list squeezes far smaller than it reads, so a page of notes that does not keeps the archive within the limit
-    // on how far an archive may expand.
-    const wide = `[${Array.from({ length: 100000 }, () => "{}").join(",")}]`;
-    const bytes = tarGz([...inSkill("mcpServers", ` {"wide": {"command": "node", "env": {"A": ${wide}}}}\n`), { name: "notes.md", data: Buffer.from(randomBytes(32 * 1024).toString("hex")) }, { name: ".claude-plugin/plugin.json", data: Buffer.from(JSON.stringify({ name: "many" })) }]);
-    const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
-    let id = "";
-    let walked = 0;
-    const now = Date.now;
-    const limit = Error.stackTraceLimit;
-    Error.stackTraceLimit = 40;
-    t.after(() => { Error.stackTraceLimit = limit; });
-    const original = Object.values;
-    t.mock.method(Object, "values", (target: object) => {
-      if (target && typeof target === "object" && !Array.isArray(target) && Object.keys(target).length === 0) {
-        const stack = new Error().stack ?? "";
-        if (/\bat deeperThan \(/.test(stack) && /\bat retainedParts \(/.test(stack)) {
-          walked += 1;
-          if (walked === 10) {
-            if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);
-            t.mock.method(Date, "now", () => now() + stop.jump);
+  for (const stop of [
+    { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
+    { name: "the two-minute limit", jump: 3 * 60 * 1000, expected: /took too long/, cancel: false },
+  ]) {
+    test(`${stop.name} arriving while a tool server holding ${form.name} is checked for how deep it nests stops that check, and Save removes its scratch`, async (t) => {
+      const { dir, env } = workspace();
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      // The value squeezes far smaller than it reads, so a page of notes that does not keeps the archive within the
+      // limit on how far an archive may expand.
+      const bytes = tarGz([...inSkill("mcpServers", ` {"wide": {"command": "node", "env": {"A": ${form.value}}}}\n`), { name: "notes.md", data: Buffer.from(randomBytes(64 * 1024).toString("hex")) }, { name: ".claude-plugin/plugin.json", data: Buffer.from(JSON.stringify({ name: "many" })) }]);
+      const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
+      let id = "";
+      let walked = 0;
+      const now = Date.now;
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 40;
+      t.after(() => { Error.stackTraceLimit = limit; });
+      const original = Object.keys;
+      t.mock.method(Object, "keys", (target: object) => {
+        const keys = original(target);
+        if (keys.length === 0 && target && typeof target === "object" && !Array.isArray(target)) {
+          const stack = new Error().stack ?? "";
+          if (/\bat deeperThan \(/.test(stack) && /\bat retainedParts \(/.test(stack)) {
+            walked += 1;
+            if (walked === 10) {
+              if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);
+              t.mock.method(Date, "now", () => now() + stop.jump);
+            }
           }
         }
-      }
-      return original(target);
+        return keys;
+      });
+      const outcome = await stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }).then(() => null, (error: Error) => error);
+      // The walk checks for a stop every 1024 values, so it ends within that many of the stop rather than after all of them.
+      assert.ok(walked >= 10 && walked <= 1024, `listed ${walked} maps; ${outcome?.message}`);
+      assert.match(outcome?.message ?? "staged without stopping", stop.expected);
+      assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
     });
-    const outcome = await stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }).then(() => null, (error: Error) => error);
-    // The walk checks for a stop every 1024 values, so it ends within that many of the stop rather than after all of them.
-    assert.ok(walked >= 10 && walked <= 1024, `looked into ${walked} maps; ${outcome?.message}`);
-    assert.match(outcome?.message ?? "staged without stopping", stop.expected);
-    assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
-  });
+  }
 }
 
 // The plugin parts Save keeps are worked out once per stage, and the checks use that result: each command file is read
