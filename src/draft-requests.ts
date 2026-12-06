@@ -762,7 +762,32 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
   let lineFrom = 0;
   let lineNext = text.indexOf("\n");
   let quotesLine = -1;
-  let quotes = 0;
+  let quotesHeld = 0;
+  // The quote markers the owner of the line holding at strips from a line: the pre element's own count inside one, else
+  // the line's leading markers.
+  const quotesFor = (at: number, owned: number) => {
+    if (at < lineFrom) { lineFrom = 0; lineNext = text.indexOf("\n"); quotesLine = -1; }
+    while (lineNext !== -1 && lineNext < at) { lineFrom = lineNext + 1; lineNext = text.indexOf("\n", lineFrom); }
+    if (lineFrom !== quotesLine) { quotesLine = lineFrom; quotesHeld = owned !== -1 ? owned : markersBetween(text, lineFrom, at); }
+    return quotesHeld;
+  };
+  // A start tag at at that ends before limit, read as its owner reads it: a tag over several lines is read with each
+  // continuation line's quote markers stripped, so a marker is never taken for the tag's own bracket.
+  const tagAt = (at: number, limit: number, owned: number): { length: number; name: string } | null => {
+    START_TAG.lastIndex = at;
+    const found = START_TAG.exec(text);
+    if (!found) return null;
+    let length = found[0].length;
+    if (found[0].includes("\n")) {
+      const quotes = quotesFor(at, owned);
+      if (quotes > 0) {
+        const closed = ownerTagEnd(text, at, limit, quotes);
+        if (closed === -1) return null;
+        length = closed - at;
+      }
+    }
+    return at + length <= limit ? { length, name: found.groups!.name } : null;
+  };
   let commentEnd = text.indexOf("-->");
   for (let at = 0; at < text.length;) {
     while (block < code.length && code[block][1] <= at) block++;
@@ -822,17 +847,14 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       // A blank line inside a pre element ends no element there, so its own end bounds what it holds.
       const limit = Math.min(inPre ? pre[preAt][1] : nextBreak < breaks.length ? breaks[nextBreak] : text.length, blockStart);
       // The closing tag is looked for only after the opening tag is complete, quoted attribute values included.
-      START_TAG.lastIndex = at;
-      const opener = START_TAG.exec(text);
-      const bodyAt = opener && at + opener[0].length <= limit ? at + opener[0].length : -1;
+      const tag = tagAt(at, limit, inPre ? pre[preAt][2] : -1);
+      const bodyAt = tag ? at + tag.length : -1;
       let n = rawSeen.get(name) ?? 0;
       // A closing tag that runs over lines is read on the owner's content, each continuation line without the quote
       // markers of the opener's line, and only candidates inside the owner are walked or passed.
       let close = -1;
       if (bodyAt !== -1) {
-        if (at < lineFrom) { lineFrom = 0; lineNext = text.indexOf("\n"); }
-        while (lineNext !== -1 && lineNext < at) { lineFrom = lineNext + 1; lineNext = text.indexOf("\n", lineFrom); }
-        if (lineFrom !== quotesLine) { quotesLine = lineFrom; quotes = inPre ? pre[preAt][2] : markersBetween(text, lineFrom, at); }
+        const quotes = quotesFor(at, inPre ? pre[preAt][2] : -1);
         while (n < ends.length && ends[n] < limit) {
           if (ends[n] >= bodyAt) {
             close = closerEnd(text, ends[n] + 2 + name.length, quotes, limit);
@@ -846,15 +868,13 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       // the closer must fit the owning block whole.
       at = bodyAt === -1 ? at + 1 : close !== -1 ? close : bodyAt;
     } else {
-      START_TAG.lastIndex = at;
-      const start = inPre || !opensLink(text, at) ? START_TAG.exec(text) : null;
       nextBreakAfter(at);
       // A blank line ends no element inside pre, so a tag there runs to the pre element's end, not the next break.
       const tagLimit = inPre ? Math.min(pre[preAt][1], blockStart) : nextBreak < breaks.length ? Math.min(breaks[nextBreak], blockStart) : blockStart;
-      if (start && at + start[0].length <= tagLimit) {
-        const name = start.groups!.name;
-        if (name.includes(":") && !/\/>$/.test(start[0])) open.set(name, (open.get(name) ?? 0) + 1);
-        at += start[0].length;
+      const start = inPre || !opensLink(text, at) ? tagAt(at, tagLimit, inPre ? pre[preAt][2] : -1) : null;
+      if (start) {
+        if (start.name.includes(":") && text[at + start.length - 2] !== "/") open.set(start.name, (open.get(start.name) ?? 0) + 1);
+        at += start.length;
         continue;
       }
       NAMESPACED_TAG.lastIndex = at;
@@ -1020,6 +1040,34 @@ function markersBetween(text: string, from: number, to: number): number {
     else if (!/[ \t\-+*\d.)]/.test(text[i])) break;
   }
   return count;
+}
+// Where the start tag opening at from ends in the source, reading it on its owner's content, or -1: lines are
+// appended one at a time with their quote markers stripped, up to a bounded number, until the tag is complete.
+function ownerTagEnd(text: string, from: number, limit: number, quotes: number): number {
+  const QUOTE = /[ \t]*>[ \t]?/y;
+  const pieces: [number, number][] = [];
+  let content = "";
+  let at = from;
+  for (let lines = 0; lines < 100 && at < limit; lines++) {
+    const lineEnd = text.indexOf("\n", at);
+    const end = lineEnd === -1 || lineEnd + 1 > limit ? limit : lineEnd + 1;
+    pieces.push([content.length, at]);
+    content += text.slice(at, end);
+    START_TAG.lastIndex = 0;
+    const found = START_TAG.exec(content);
+    if (found && (found[0].length < content.length || end === limit)) {
+      const piece = pieces.findLast((entry) => entry[0] <= found[0].length - 1)!;
+      return piece[1] + (found[0].length - piece[0]);
+    }
+    if (end >= limit) return -1;
+    at = end;
+    for (let seen = 0; seen < quotes; seen++) {
+      QUOTE.lastIndex = at;
+      if (!QUOTE.test(text)) return -1;
+      at = QUOTE.lastIndex;
+    }
+  }
+  return -1;
 }
 // Where a raw-text closing tag whose name ends at from ends, or -1: whitespace, which may run over lines whose quote
 // markers are stripped (as many as the opener's line held) with any list indentation, then the bracket, all before limit.
