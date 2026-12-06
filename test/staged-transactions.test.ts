@@ -504,6 +504,31 @@ test("compatibility notes front matter hooks beside a config's hooks of the same
   assert.equal(row("codex").note, "Codex runs a plugin hook, in its app and its command line, only after you review and trust it in Codex as well. Codex loads those a config declares, but reads no hooks or tool servers from a command's, subagent's or skill's front matter.");
 });
 
+// An agent that loads a config's hooks but not those in front matter fits only partly, through Packdeck too.
+test("compatibility counts front matter hooks apart from a config's in each agent's fit", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "checker");
+  fs.mkdirSync(path.join(source, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "checker" }));
+  const hooks = { PreToolUse: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/tools/run.js" }] }] };
+  fs.mkdirSync(path.join(source, "hooks"));
+  fs.writeFileSync(path.join(source, "hooks", "hooks.json"), JSON.stringify({ hooks }));
+  fs.mkdirSync(path.join(source, "skills", "check"), { recursive: true });
+  fs.writeFileSync(path.join(source, "skills", "check", "SKILL.md"), `---\nname: check\ndescription: Check the open file.\nhooks: ${JSON.stringify(hooks)}\n---\nCheck the open file.\n`);
+  fs.mkdirSync(path.join(source, "tools"));
+  fs.writeFileSync(path.join(source, "tools", "run.js"), "console.log(\"checked\");\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const fit = (agent: string) => {
+    const row = staged.checks!.compatibility!.agents.find((item) => item.agent === agent)!;
+    return [row.works, row.worksThroughPackdeck];
+  };
+  assert.deepEqual(fit("claude"), ["yes", "yes"]);
+  assert.deepEqual(fit("codex"), ["partial", "partial"]);
+});
+
 // Compatibility describes what Save keeps: a tool server config in a skill left out is not saved, so a chosen skill's
 // front matter tool server is still shown as loaded by Claude Code alone.
 test("compatibility counts no config from a skill left out", (t) => {
