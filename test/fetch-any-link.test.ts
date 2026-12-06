@@ -1042,6 +1042,55 @@ for (const step of retentionSteps) {
   }
 }
 
+// Judging a hook or tool server looks for its program on each PATH folder, with no file of the pack to read, so a stop
+// arriving while one declaration of an already-read config is judged stops the walk before the next declaration. Each
+// declaration names a program of its own that is not installed, so the declarations judged are told apart by the
+// program each lookup probes.
+const declarationWalks = [
+  { name: "the hooks of one hooks file", file: "hooks/hooks.json", data: (count: number) => ({ hooks: { PreToolUse: Array.from({ length: count }, (_, index) => ({ matcher: "Bash", hooks: [{ type: "command", command: `packdeck-absent-${index}` }] })) } }) },
+  { name: "the servers of one tool-server config", file: ".mcp.json", data: (count: number) => ({ mcpServers: Object.fromEntries(Array.from({ length: count }, (_, index) => [`server${index}`, { command: `packdeck-absent-${index}` }])) }) },
+];
+for (const walk of declarationWalks) {
+  for (const stop of [
+    { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
+    { name: "the two-minute limit", jump: 3 * 60 * 1000, expected: /took too long/, cancel: false },
+  ]) {
+    test(`${stop.name} arriving while ${walk.name} are judged for the plugin parts Save keeps stops that walk before the next one, and removes its scratch`, async (t) => {
+      const { dir, env } = workspace();
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const bytes = tarGz([
+        { name: "SKILL.md", data: tddSkill },
+        { name: ".claude-plugin/plugin.json", data: Buffer.from(JSON.stringify({ name: "many" })) },
+        { name: walk.file, data: Buffer.from(JSON.stringify(walk.data(200))) },
+      ]);
+      const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
+      let id = "";
+      const judged = new Set<string>();
+      const now = Date.now;
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 40;
+      t.after(() => { Error.stackTraceLimit = limit; });
+      const original = fs.statSync;
+      t.mock.method(fs, "statSync", function (this: unknown, target: fs.PathLike, ...rest: unknown[]) {
+        const program = /packdeck-absent-(\d+)/.exec(path.basename(String(target)))?.[1];
+        if (program !== undefined && /\bat retainedParts \(/.test(new Error().stack ?? "") && !judged.has(program)) {
+          judged.add(program);
+          if (judged.size === 10) {
+            if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);
+            t.mock.method(Date, "now", () => now() + stop.jump);
+          }
+        }
+        return (original as (...args: unknown[]) => unknown).call(this, target, ...rest);
+      });
+      const outcome = await stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }).then(() => null, (error: Error) => error);
+      // The count comes first, so a walk that runs on past its stop fails by how far it ran.
+      assert.equal(judged.size, 10);
+      assert.match(outcome?.message ?? "staged without stopping", stop.expected);
+      assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+    });
+  }
+}
+
 // The plugin parts Save keeps are worked out once per stage, and the checks use that result: each command file is read
 // for it once.
 test("staging works out the plugin parts Save keeps in one walk", async (t) => {
