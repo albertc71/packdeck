@@ -670,7 +670,8 @@ test("a manifest route naming more places than Packdeck reads is followed up to 
     { what: "the commands route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" },
     { what: "the agents route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" },
   ]);
-  assert.ok(spelled <= SOURCE_LIMITS.files + 100, `${spelled} places spelled`);
+  // Each name is asked about once to know its place; what the file system is asked is bounded by the reader's own lookup limit.
+  assert.ok(spelled <= 2 * (over + 1) + 100, `${spelled} places spelled`);
 });
 
 // A name repeated, or spelled another way, in one route is one place: it is scanned each time but takes a place only
@@ -710,6 +711,43 @@ test("a place named by two routes takes one place, and a repeating route leaves 
   ])));
   assert.deepEqual(both.declarations.map((item) => item.file), ["other/two.md"]);
   assert.deepEqual(both.unreadable.filter((item) => item.what.includes("more places")), []);
+});
+
+// Names that are one place on disk take one place, however many spellings a route lists, and a spelling the source did
+// not look up is neither counted nor followed, and is named as the route passing the limit, but leaves the places already followed in the route as they are.
+test("aliases of one place take one place and a spelling not looked up is named once without hiding its neighbours", () => {
+  const text = (name: string) => Buffer.from(["---", "description: x", "mcpServers:", `  - ${name}:`, "      url: https://example.com/mcp", "---", "x", ""].join(String.fromCharCode(10)));
+  const files = new Map([
+    ["a.md", text("one")],
+    ["other/two.md", text("two")],
+    ["ok.md", text("three")],
+  ]);
+  const base = filesSource(files);
+  const aliases = Array.from({ length: SOURCE_LIMITS.files + 2000 }, (_, index) => `./A${index}.md`);
+  const aliased: typeof base = { ...base, spell: (relative) => (/^A\d+\.md$/.test(relative) ? "a.md" : path.posix.normalize(relative)) };
+  const manifest = (route: unknown) => ({ ...aliased, read: (relative: string) => (relative === ".claude-plugin/plugin.json" ? Buffer.from(JSON.stringify(route)) : aliased.read(relative)) });
+  const many = readPayload(manifest({ name: "pack", commands: aliases, agents: ["./other/two.md"] }));
+  assert.deepEqual(many.declarations.map((item) => `${item.file}:${item.name}`).sort(), ["a.md:tool server one", "other/two.md:tool server two"]);
+  assert.deepEqual(many.unreadable.filter((item) => item.what.includes("places")), []);
+
+  const unasked = { ...aliased, unchecked: (relative: string) => relative.startsWith("u") };
+  const some = readPayload({ ...unasked, read: (relative) => (relative === ".claude-plugin/plugin.json" ? Buffer.from(JSON.stringify({ name: "pack", commands: ["./u1.md", "./ok.md", "./u2.md"] })) : unasked.read(relative)) });
+  assert.deepEqual(some.declarations.map((item) => `${item.file}:${item.name}`), ["ok.md:tool server three"]);
+  assert.deepEqual(some.unreadable.filter((item) => item.what.includes("places")), [{ what: "the commands route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" }]);
+});
+
+// Places past the limit are named once and do not hide places the route already counted before or after them.
+test("a route past its places keeps following the places already counted", () => {
+  const text = (name: string) => Buffer.from(["---", "description: x", "mcpServers:", `  - ${name}:`, "      url: https://example.com/mcp", "---", "x", ""].join(String.fromCharCode(10)));
+  const gone = Array.from({ length: SOURCE_LIMITS.files - 1 }, (_, index) => `./gone/f${index}.md`);
+  const source = filesSource(new Map([
+    ["extra/ship.md", text("ping")],
+    ["other/two.md", text("pong")],
+    [".claude-plugin/plugin.json", Buffer.from(JSON.stringify({ name: "pack", commands: ["./extra/ship.md", ...gone, "./never/seen.md", "./extra/ship.md"], agents: ["./extra/ship.md", "./never/seen.md", "./other/two.md"] }))],
+  ]));
+  const payload = readPayload(source);
+  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`).sort(), ["extra/ship.md:tool server ping"]);
+  assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")).map((item) => item.what), ["the commands route names more places than Packdeck reads", "the agents route names more places than Packdeck reads"]);
 });
 
 // The block reader bounds how deep it goes, not how many indents a value uses: siblings at many different indents read
@@ -2673,6 +2711,14 @@ test("restore leaves an Antigravity copy that holds only the reference Packdeck 
   installs.length = 0;
   assert.ok(engine.restore().includes(`Antigravity did not replace its copy at ${copy}: it still holds agents/second.md`));
   assert.equal(installs.length, 1);
+
+  // With no plugin written to install from, the copy is still checked and named, and Antigravity is not sent to install.
+  tamper = "other";
+  engine.on("Work");
+  fs.rmSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work"), { recursive: true, force: true });
+  installs.length = 0;
+  assert.ok(engine.restore().includes(`Antigravity's copy at ${copy} still holds agents/release-manager.md, and was not replaced: Packdeck wrote no plugin pd-work to replace it with`));
+  assert.deepEqual(installs, []);
 });
 
 // A runnable tool server whose name begins with "reference " is still told apart from a named reference: it is reported
