@@ -1136,6 +1136,60 @@ for (const stop of [
   });
 }
 
+// A tool server entry Packdeck cannot read is passed over with a check for a stop, as a readable one is, whether it
+// sits in a front matter list or map or in a config file's map, so a run of such entries cannot carry the walk past a
+// stop. Each entry's value is a list, which passing it over looks at, and that tells the entries apart.
+for (const form of [
+  { name: "a front matter list", file: "SKILL.md", text: (index: number) => `  - {"server${index}": ["packdeck-malformed-${index}"]}\n` },
+  { name: "a front matter map", file: "SKILL.md", text: (index: number) => `  "server${index}": ["packdeck-malformed-${index}"]\n` },
+  { name: "a config file's map", file: ".mcp.json", text: (index: number) => `"server${index}": ["packdeck-malformed-${index}"]` },
+]) {
+  for (const stop of [
+    { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
+    { name: "the two-minute limit", jump: 3 * 60 * 1000, expected: /took too long/, cancel: false },
+  ]) {
+    test(`${stop.name} arriving while unreadable tool servers in ${form.name} are passed over for the plugin parts Save keeps stops before the next one, and removes its scratch`, async (t) => {
+      const { dir, env } = workspace();
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const entries = Array.from({ length: 300 }, (_, index) => form.text(index));
+      const files = form.file === ".mcp.json"
+        ? [
+          { name: "SKILL.md", data: Buffer.from("---\nname: many\ndescription: Serve many notes.\n---\nServe many notes.\n") },
+          { name: ".mcp.json", data: Buffer.from(`{"mcpServers": {${entries.join(", ")}}}`) },
+        ]
+        : [{ name: "SKILL.md", data: Buffer.from(`---\nname: many\ndescription: Serve many notes.\nmcpServers:\n${entries.join("")}---\nServe many notes.\n`) }];
+      const bytes = tarGz([...files, { name: ".claude-plugin/plugin.json", data: Buffer.from(JSON.stringify({ name: "many" })) }]);
+      const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
+      let id = "";
+      const passed = new Set<string>();
+      const now = Date.now;
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 40;
+      t.after(() => { Error.stackTraceLimit = limit; });
+      const original = Array.isArray;
+      t.mock.method(Array, "isArray", (target: unknown) => {
+        const entry = original(target) && typeof target[0] === "string" && /^packdeck-malformed-\d+$/.test(target[0]) ? target[0] : null;
+        if (entry !== null && !passed.has(entry)) {
+          const stack = new Error().stack ?? "";
+          if (/\bat retainedParts \(/.test(stack) && !/\bat gateFrontMatter \(/.test(stack)) {
+            passed.add(entry);
+            if (passed.size === 10) {
+              if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);
+              t.mock.method(Date, "now", () => now() + stop.jump);
+            }
+          }
+        }
+        return original(target);
+      });
+      const outcome = await stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }).then(() => null, (error: Error) => error);
+      // The count comes first, so a walk that runs on past its stop fails by how far it ran.
+      assert.equal(passed.size, 10);
+      assert.match(outcome?.message ?? "staged without stopping", stop.expected);
+      assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+    });
+  }
+}
+
 // The plugin parts Save keeps are worked out once per stage, and the checks use that result: each command file is read
 // for it once.
 test("staging works out the plugin parts Save keeps in one walk", async (t) => {
