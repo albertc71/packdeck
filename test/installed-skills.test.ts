@@ -6,6 +6,7 @@ import test from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { skillsConfigValue } from "../src/toml-edit.ts";
 
 function setup(t: import("node:test").TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-installed-"));
@@ -133,6 +134,33 @@ test("per-harness toggling isolates harnesses, preserves external off on restore
   assert.match(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /enabled = false/);
 });
 
+test("legacy switches.json entries without harness or relativePath are cleared on enable", (t) => {
+  const { homes, engine } = setup(t);
+  const claudeRoot = homes.skillRoots.find((r) => r.id === "claude")!.path;
+  const agentsRoot = homes.skillRoots.find((r) => r.id === "agents")!.path;
+  writeSkill(path.join(claudeRoot, "leg-claude"), "leg-claude");
+  writeSkill(path.join(agentsRoot, "leg-agents"), "leg-agents");
+  engine.scan();
+
+  const legCodexMd = path.join(agentsRoot, "leg-agents", "SKILL.md");
+  fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({ skillOverrides: { "leg-claude": "off" } }, null, 2));
+  fs.writeFileSync(path.join(homes.codex, "config.toml"), `[[skills.config]]\npath = '${legCodexMd}'\nenabled = false\n`);
+  fs.writeFileSync(
+    path.join(homes.packdeck, "switches.json"),
+    JSON.stringify([
+      { name: "leg-claude", packId: "installed:claude", enabled: false },
+      { name: "leg-agents", packId: "installed:agents", enabled: false },
+    ], null, 2),
+  );
+
+  engine.skillSwitch("leg-claude", true, "installed:claude");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides?.["leg-claude"], undefined);
+
+  engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "leg-agents", harness: "codex", enabled: true });
+  assert.equal(skillsConfigValue(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), legCodexMd), "absent");
+  assert.deepEqual(engine.status().switches, []);
+});
+
 test("safe quarantine refuses .system, nested parents, and active symlink targets, and restores cleanly", (t) => {
   const { homes, engine } = setup(t);
   const agentsRoot = homes.skillRoots.find((r) => r.id === "agents")!.path;
@@ -158,12 +186,13 @@ test("safe quarantine refuses .system, nested parents, and active symlink target
 
   // No-harness skillSwitch on a Codex .system skill still toggles Codex config (matching main)
   const codexRoot = homes.skillRoots.find((r) => r.id === "codex")!.path;
+  const sysSkillMd = path.join(codexRoot, ".system", "sys-skill", "SKILL.md");
   writeSkill(path.join(codexRoot, ".system", "sys-skill"), "sys-skill");
   engine.scan();
   engine.skillSwitch("sys-skill", false, "installed:codex");
-  assert.match(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /sys-skill.*enabled = false|enabled = false/s);
+  assert.equal(skillsConfigValue(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), sysSkillMd), "false");
   engine.skillSwitch("sys-skill", true, "installed:codex");
-  assert.doesNotMatch(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /sys-skill/);
+  assert.equal(skillsConfigValue(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), sysSkillMd), "absent");
 
   // Refuses to quarantine agents/shared-target because cursor/linked-copy links to it
   assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "shared-target", harness: "grok", enabled: false }), /Targeted by linked skill|links to it|read-only/i);
