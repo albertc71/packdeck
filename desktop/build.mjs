@@ -46,6 +46,8 @@ if (panelOnly !== -1) {
   await build({ ...shared, format: "esm", entryPoints: [path.join(root, "src/ui/gallery/gallery-main.ts")], outfile: path.join(out, "gallery-main.mjs") });
   await buildUi(path.join(root, "src/ui/gallery/gallery.tsx"), out);
   fs.copyFileSync(path.join(root, "src/ui/gallery/gallery.html"), path.join(out, "gallery.html"));
+  fs.copyFileSync(path.join(root, "assets", "icon.png"), path.join(out, "icon.png"));
+  fs.copyFileSync(path.join(root, "assets", "icon.ico"), path.join(out, "icon.ico"));
 } else {
   fs.rmSync(dist, { recursive: true, force: true });
   await build({ ...shared, format: "esm", entryPoints: [path.join(root, "src/main.ts")], outfile: path.join(dist, "main.mjs") });
@@ -54,4 +56,6 @@ if (panelOnly !== -1) {
   await build({ ...shared, format: "cjs", entryPoints: [path.join(root, "src/preload.ts")], outfile: path.join(dist, "preload.cjs") });
   await buildUi(path.join(root, "src/panel/panel.tsx"), path.join(dist, "panel"));
   fs.copyFileSync(path.join(root, "src/panel/panel.html"), path.join(dist, "panel", "panel.html"));
+  fs.copyFileSync(path.join(root, "assets", "icon.png"), path.join(dist, "icon.png"));
+  fs.copyFileSync(path.join(root, "assets", "icon.ico"), path.join(dist, "icon.ico"));
 }

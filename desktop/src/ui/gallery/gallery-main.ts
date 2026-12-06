@@ -16,6 +16,7 @@ app.whenReady().then(() => {
     minWidth: 760,
     minHeight: 560,
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#111113" : "#ffffff",
+    icon: path.join(here, process.platform === "win32" ? "icon.ico" : "icon.png"),
     title: "Packdeck design system",
     autoHideMenuBar: true,
     webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
