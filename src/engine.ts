@@ -897,9 +897,9 @@ export function openEngine(options: EngineOptions) {
         if (slug !== null && !where.split(/[\\/]/).includes(slug)) continue;
         unknown.set(id, [...(unknown.get(id) ?? []), where]);
       }
-      // A folder under a generated plugin's aside or staging name is no copy agents load: it is listed as kept, with the
-      // profile whose plugin name it carries.
-      const kept = audited.filter((item) => item.kept && (slug === null || [`${slug}.previous`, `${slug}.next`].includes(path.basename(item.where))));
+      // What is at a generated plugin's aside or staging name is no copy agents load: it is listed as kept, with the
+      // profile whose plugin that name is for.
+      const kept = audited.filter((item) => item.kept && (slug === null || item.slug === slug));
       return [...rows, ...[...unknown].map(([id, activeIn]) => ({ id, kind: "unknown" as const, status: "still-active" as const, activeIn })), ...kept.map(({ id, where }) => ({ id, kind: "kept" as const, status: "kept" as const, keptIn: [where] }))];
     },
     // Records a person's yes to one hook or tool server, for the exact hash they were shown.
