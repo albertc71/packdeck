@@ -133,9 +133,16 @@ export function compatibilityFor(present: Iterable<string>, inText: Iterable<str
         const loads = rule.support === "loads" || rule.support === "as-skill";
         return { part, support: rule.support, runsCode: Boolean(rule.runsCode), throughPackdeck: loads && PACKDECK_WRITES_FOR[id].includes(part), ...(rule.note ? { note: rule.note } : {}) };
       });
-      const fit = (count: number) => (rows.length === 0 || count === 0 ? "no" : count === rows.length ? "yes" : "partial");
-      const works = fit(rows.filter((row) => row.support === "loads" || row.support === "as-skill").length);
-      return { agent: id, label, manifest, parts: rows, works, worksThroughPackdeck: fit(rows.filter((row) => row.throughPackdeck).length) };
+      // A kind both scopes declare counts as two, the config's and the front matter's, so an agent that loads only one
+      // of them fits partly.
+      const scopes = rows.flatMap((row) => {
+        if (!configs.has(row.part) || !embedded.has(row.part)) return [row];
+        const support = id === "claude" ? RULES.claude[row.part].support : "no";
+        return [row, { support, throughPackdeck: support === "loads" && PACKDECK_WRITES_FOR[id].includes(row.part) }];
+      });
+      const fit = (count: number) => (scopes.length === 0 || count === 0 ? "no" : count === scopes.length ? "yes" : "partial");
+      const works = fit(scopes.filter((row) => row.support === "loads" || row.support === "as-skill").length);
+      return { agent: id, label, manifest, parts: rows, works, worksThroughPackdeck: fit(scopes.filter((row) => row.throughPackdeck).length) };
     }),
   };
 }
