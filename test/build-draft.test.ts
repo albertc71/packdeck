@@ -1532,6 +1532,15 @@ test("a quoted pre element's start tag that runs over more than a hundred lines 
   const request = run(env, "request", JSON.parse(built.stdout).id);
   assert.ok(request.stdout.includes("foo <<local path>>."), request.stdout.slice(-300));
 });
+test("a namespaced opener whose quoted attribute never closes is unverified, so its closer is cleaned as a path while a verified pair is kept", (t) => {
+  const { env } = workspace(t);
+  const text = "Unverified <svg:u1 a=\"x> foo </svg:u1> then verified <svg:v1 a=\"x\"> bar </svg:v1> end.";
+  const built = run(env, "stage", "build", "--text", text, "--json");
+  assert.equal(built.status, 0, built.stderr);
+  const request = run(env, "request", JSON.parse(built.stdout).id);
+  assert.ok(request.stdout.includes("foo <<local path>> then"), request.stdout.slice(-400));
+  assert.ok(request.stdout.includes("bar </svg:v1> end."), request.stdout.slice(-400));
+});
 test("the packdeck command refuses nested credentials and punctuated paths, keeps a marked file handed back, and reports cleanup and lock trouble beside a saved step", (t) => {
   const { dir, env } = workspace(t);
   const nested = run(env, "stage", "build", "--text", "Use these settings:\n> ```properties\n> db.password   cli-hunter2\n> ```", "--json");

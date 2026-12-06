@@ -610,7 +610,6 @@ const NAMESPACED_TAG = new RegExp(String.raw`<(?<closing>\/?)(?<name>[A-Za-z_][\
 // A start tag read whole, quoted attribute values included, so tag-shaped text inside a value is no markup. Attribute
 // names cannot hold `<`, which also bounds each attempt at the next `<`.
 const START_TAG = new RegExp(String.raw`<(?<name>[A-Za-z_][\w.-]*(?::[A-Za-z_][\w.-]*)?)(?:[ \t\r\n]+[^\s"'<>/=]+(?:[ \t\r\n]*=[ \t\r\n]*(?:"[^"]*"|'[^']*'|[^\s"'=<>\`]+))?)*[ \t\r\n]*\/?>`, "y");
-const SELF_CLOSING = new RegExp(String.raw`\/${XML_SPACE}*$`);
 const ONLY_SPACE = new RegExp(String.raw`^${XML_SPACE}*$`);
 // Whether the bracket at at opens a link destination, as AT_LINK reads it, walked back by hand so a long run of
 // spaces before it is read once.
@@ -914,9 +913,8 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       const tag = NAMESPACED_TAG.exec(text);
       if (!tag || at + tag[0].length > blockStart || (!inPre && opensLink(text, at))) { at++; continue; }
       const { closing, name, rest } = tag.groups!;
-      if (!closing) {
-        if (!SELF_CLOSING.test(rest)) open.set(name, (open.get(name) ?? 0) + 1);
-      } else if (ONLY_SPACE.test(rest) && (open.get(name) ?? 0) > 0) {
+      // An opening tag the owner-aware reader rejected is unverified text and never counts toward pairing.
+      if (closing && ONLY_SPACE.test(rest) && (open.get(name) ?? 0) > 0) {
         open.set(name, open.get(name)! - 1);
         closers.push({ index: at, tag: tag[0] });
       }
