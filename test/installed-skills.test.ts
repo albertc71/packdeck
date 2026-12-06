@@ -161,6 +161,44 @@ test("legacy switches.json entries without harness or relativePath are cleared o
   assert.deepEqual(engine.status().switches, []);
 });
 
+test("legacy library switch without harness splits into per-harness offs when enabling one agent", (t) => {
+  const { root, homes, engine } = setup(t);
+  const packDir = path.join(root, "lib-pack");
+  writeSkill(path.join(packDir, "skills", "tdd"), "tdd");
+  const pack = engine.add(packDir);
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", pack.id, "tdd");
+  engine.on("Daily mix");
+
+  // Seed legacy switch without harness, alongside disabled states in all three config harnesses.
+  fs.writeFileSync(
+    path.join(homes.packdeck, "switches.json"),
+    JSON.stringify([{ name: "tdd", packId: pack.id, enabled: false }], null, 2),
+  );
+  engine.on("Daily mix");
+
+  const claudeSettings = () => JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8"));
+  const codexSkillMd = path.join(pack.skills[0].directory, "SKILL.md");
+  const agSkillsJson = () => JSON.parse(fs.readFileSync(path.join(homes.gemini, "skills.json"), "utf8"));
+
+  assert.equal(claudeSettings().skillOverrides?.tdd, "off");
+  assert.equal(skillsConfigValue(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), codexSkillMd), "false");
+  assert.ok(agSkillsJson().exclude?.includes("tdd"));
+
+  engine.skillSwitch("tdd", true, pack.id, { harness: "claude" });
+
+  assert.equal(claudeSettings().skillOverrides?.tdd, undefined);
+  assert.equal(skillsConfigValue(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), codexSkillMd), "false");
+  assert.ok(agSkillsJson().exclude?.includes("tdd"));
+  assert.deepEqual(
+    engine.status().switches.map((s) => ({ name: s.name, packId: s.packId, enabled: s.enabled, harness: s.harness })),
+    [
+      { name: "tdd", packId: pack.id, enabled: false, harness: "codex" },
+      { name: "tdd", packId: pack.id, enabled: false, harness: "antigravity" },
+    ],
+  );
+});
+
 test("safe quarantine refuses .system, nested parents, and active symlink targets, and restores cleanly", (t) => {
   const { homes, engine } = setup(t);
   const agentsRoot = homes.skillRoots.find((r) => r.id === "agents")!.path;
