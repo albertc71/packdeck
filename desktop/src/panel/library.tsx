@@ -147,7 +147,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-2">
           <PackBadge pack={p} />
-          {switchInfo.total > 0 || switchInfo.systemCount > 0 ? (
+          {switchInfo.total > 0 ? (
             <Badge variant={switchInfo.checked ? "success" : "secondary"}>{switchInfo.statusText}</Badge>
           ) : null}
           {switchInfo.total > 0 ? (
