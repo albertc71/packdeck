@@ -793,8 +793,10 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
 export function readPluginParts(packId: string, root: string, filesRoot: string, reader = new PackReader(filesRoot), skillFiles: string[] = [], skillsOnly = false, keeps: Keeps = KEEP_ALL): PluginParts {
   const rootName = posix(path.relative(reader.filesRoot, path.resolve(root))) || ".";
   const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps };
+  // A manifest or config the caller does not keep is not there once the pack is saved, so it neither selects nor
+  // declares anything.
   const readConfig = (relative: string | null): { bytes: Buffer; record: Record<string, unknown> } | null => {
-    if (!relative) return null;
+    if (!relative || !keeps.takes(relative)) return null;
     const bytes = reader.read(path.join(root, relative));
     const parsed = bytes && parseObject(bytes);
     if (!bytes || !parsed) return null;
@@ -808,7 +810,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
   if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [] };
   const manifestFile = MANIFESTS.find((file) => readConfig(file) !== null) ?? null;
   const record = manifestFile ? readConfig(manifestFile)!.record : {};
-  const configs = new Set<string>(MANIFESTS.filter((file) => reader.read(path.join(root, file))));
+  const configs = new Set<string>(MANIFESTS.filter((file) => keeps.takes(file) && reader.read(path.join(root, file))));
   const commands = textParts("command", context, record.commands, inText);
   const agents = textParts("agent", context, record.agents, inText);
   const hooks: ExecPart[] = inText.filter((part) => part.kind === "hook");
