@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes, missingPlainly } from "../src/paths.ts";
-import { declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
+import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
 
@@ -748,6 +748,44 @@ test("a route past its places keeps following the places already counted", () =>
   const payload = readPayload(source);
   assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`).sort(), ["extra/ship.md:tool server ping"]);
   assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")).map((item) => item.what), ["the commands route names more places than Packdeck reads", "the agents route names more places than Packdeck reads"]);
+});
+
+// A folder first followed as skills reads only its SKILL.md; naming it again as commands after the route passed its
+// limit reads its other Markdown files, so a route that returned at the limit would lose them.
+test("a folder named as skills and again as commands after the limit is read as both", () => {
+  const text = (name: string) => Buffer.from(["---", "description: x", "mcpServers:", `  - ${name}:`, "      url: https://example.com/mcp", "---", "x", ""].join(String.fromCharCode(10)));
+  const gone = Array.from({ length: SOURCE_LIMITS.files - 1 }, (_, index) => `./gone/f${index}.md`);
+  const source = filesSource(new Map([
+    ["d/SKILL.md", Buffer.from("---\ndescription: x\n---\nx\n")],
+    ["d/run.md", text("run")],
+    [".claude-plugin/plugin.json", Buffer.from(JSON.stringify({ name: "pack", skills: ["./d"] }))],
+    [".codex-plugin/plugin.json", Buffer.from(JSON.stringify({ name: "pack", commands: [...gone, "./never/seen.md", "./d"] }))],
+  ]));
+  const payload = readPayload(source);
+  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`), ["d/run.md:tool server run"]);
+  assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")), [{ what: "the commands route names more places than Packdeck reads", file: ".codex-plugin/plugin.json" }]);
+});
+
+// Once the lookups the reader allows are used, a name it never looked up is not taken for a place of its own: a file on
+// disk is followed by the spelling the disk gave it, and not by one that was never asked about.
+test("a copy's place named after the lookup limit is named and not followed, and one named before it is", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "extra"));
+  fs.mkdirSync(path.join(root, ".claude-plugin"));
+  fs.writeFileSync(path.join(root, "extra", "ship.md"), ["---", "description: x", "mcpServers:", "  - ping:", "      url: https://example.com/mcp", "---", "x", ""].join("\n"));
+  const copy = (names: string[]) => {
+    fs.writeFileSync(path.join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pack", commands: names }));
+    return readPayload(folderSource(root));
+  };
+  const before = copy(["./extra/ship.md"]);
+  assert.deepEqual(before.declarations.map((item) => item.file), ["extra/ship.md"]);
+  assert.deepEqual(before.unreadable.filter((item) => item.what.includes("more places")), []);
+  // The six hook and tool server files are looked up first; the lookups left are used up by names that are not there.
+  const gone = Array.from({ length: SOURCE_LIMITS.files - DECLARATION_FILES.length }, (_, index) => `./gone/f${index}.md`);
+  const after = copy([...gone, "./extra/ship.md"]);
+  assert.deepEqual(after.declarations, []);
+  assert.deepEqual(after.unreadable.filter((item) => item.what.includes("more places")), [{ what: "the commands route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" }]);
 });
 
 // The block reader bounds how deep it goes, not how many indents a value uses: siblings at many different indents read
@@ -2719,6 +2757,9 @@ test("restore leaves an Antigravity copy that holds only the reference Packdeck 
   installs.length = 0;
   assert.ok(engine.restore().includes(`Antigravity's copy at ${copy} still holds agents/release-manager.md, and was not replaced: Packdeck wrote no plugin pd-work to replace it with`));
   assert.deepEqual(installs, []);
+  const final = engine.restore();
+  assert.ok(final.some((line) => line.includes(`${copy}`) && line.includes("Packdeck has no verified plugin to replace that copy with, so remove it to take it out")), final.join("\n"));
+  assert.ok(!final.some((line) => line.includes("reinstall the plugin there")), final.join("\n"));
 });
 
 // A runnable tool server whose name begins with "reference " is still told apart from a named reference: it is reported
