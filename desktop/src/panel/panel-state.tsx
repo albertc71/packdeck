@@ -157,7 +157,18 @@ function usePanelState() {
       if (!target) { set({ error: "Create a profile first to add skills." }); return }
       void run(() => request("packdeck.profile.add", { name: target.name, pack, ...(skill ? { skill } : {}), ...(relativePath ? { relativePath } : {}) }))
     },
-    toggleSkill: (pack: string, name: string) => void run(() => request("packdeck.skill.switch", { name, pack, enabled: !enabled(pack, name) })),
+    toggleSkill: (pack: string, name: string, relativePath?: string) => {
+      if (pack === "installed:grok") {
+        const match = installed.find((item) => item.packId === pack && item.name === name && (!relativePath || item.relativePath === relativePath))
+        const rel = relativePath ?? match?.relativePath ?? name
+        void run(() => request("packdeck.installed.toggle", { pack, path: rel, harness: "grok", enabled: !enabled(pack, name) }))
+        return
+      }
+      void run(() => request("packdeck.skill.switch", { name, pack, enabled: !enabled(pack, name) }))
+    },
+    togglePack: (pack: string, nextEnabled: boolean) => void run(() => request("packdeck.pack.switch", { pack, enabled: nextEnabled })),
+    allPacksOff: () => void run(() => request("packdeck.pack.allOff")),
+    allProfilesOff: () => void run(() => request("packdeck.profile.allOff")),
     toggleInstalled: (pack: string, path: string, enabled: boolean, harness?: HarnessId | "all") =>
       void run(() => request("packdeck.installed.toggle", { pack, path, enabled, ...(harness ? { harness } : {}) })),
     toggleInstalledMany: (items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>, enabled: boolean) =>

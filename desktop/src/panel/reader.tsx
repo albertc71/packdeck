@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Toggle } from "@/components/ui/toggle"
 
-import { frontMatter, grokOnly, inProfile } from "./model"
+import { frontMatter, grokOnly, inProfile, installedPackInfo, packTitle } from "./model"
 import { usePanel } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
 
@@ -95,12 +95,13 @@ export function Reader() {
       ? <Badge variant="warning" title={`${target.name} already holds a skill with this name`} className="h-auto max-w-full self-start whitespace-normal [overflow-wrap:anywhere]">{`Name taken in ${target.name}`}</Badge>
       : <Button variant="outline" size="sm" className="h-auto min-h-7 max-w-full self-start text-left whitespace-normal [overflow-wrap:anywhere]" disabled={busy} onClick={() => actions.addMember(r.pack, r.skill)}><PlusIcon data-icon="inline-start" />{`Add to ${target.name}`}</Button>
   }
+  const info = p ? installedPackInfo(p) : null
   return (
     <>
       <div key={view} className="meta flex w-[250px] shrink-0 flex-col gap-3.5 overflow-auto *:shrink-0 border-r bg-surface p-3.5 max-[900px]:w-[210px]">
         <div>
           <h2 className="text-base font-semibold [overflow-wrap:anywhere]">{r.skill}</h2>
-          <div className="sub text-xs text-muted-foreground [overflow-wrap:anywhere]">{`${r.pack} · ${p?.author || "Skill"}`}</div>
+          <div className="sub text-xs text-muted-foreground [overflow-wrap:anywhere]">{p ? `${packTitle(p)} · ${info ? info.compactPath : (p.author || "Skill")}` : `${r.pack} · Skill`}</div>
         </div>
         <section className="flex flex-col gap-2">
           <Cap>Files</Cap>
@@ -124,8 +125,8 @@ export function Reader() {
         <section className="flex flex-col gap-2">
           <Cap>Skill switch</Cap>
           <div className="line flex items-center gap-2">
-            <PanelSwitch checked={enabled(r.pack, r.skill)} label={grok ? `${r.skill} toggles in Installed; Grok settings stay untouched` : `Switch ${r.skill}`} disabled={busy || grok} onChange={() => actions.toggleSkill(r.pack, r.skill)} />
-            <span className="sub text-xs text-muted-foreground">{grok ? "Grok Build: toggle in Installed (profiles and settings stay untouched)" : override ? (override.enabled ? "Packdeck switched it on" : "Packdeck switched it off") : "No Packdeck switch: profiles decide"}</span>
+            <PanelSwitch checked={enabled(r.pack, r.skill)} label={`Switch ${r.skill}`} disabled={busy} onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)} />
+            <span className="sub text-xs text-muted-foreground">{grok ? "Grok Build: toggles via lossless quarantine (profiles and settings stay untouched)" : override ? (override.enabled ? "Packdeck switched it on" : "Packdeck switched it off") : "No Packdeck switch: profiles decide"}</span>
           </div>
         </section>
         <section className="flex flex-col gap-2">

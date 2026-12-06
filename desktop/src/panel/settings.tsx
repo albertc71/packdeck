@@ -30,9 +30,30 @@ export function Settings() {
   const busy = state.busy
   const takeover = state.data?.singleSkillSwitch === "on"
   const customRoots = state.data?.customSkillRoots ?? []
+  const [zoom, setZoom] = React.useState(1)
+  React.useEffect(() => {
+    const bridge = window.packdeckZoom
+    if (!bridge) return
+    void bridge.get().then((factor) => setZoom(factor)).catch(() => undefined)
+    return bridge.onChange((factor) => setZoom(factor))
+  }, [])
+  const changeZoom = (action: "in" | "out" | "reset") => {
+    void window.packdeckZoom?.set(action).then((factor) => setZoom(factor))
+  }
+  const zoomPct = Math.round(zoom * 100)
   return (
     <div key="settings" className="settings min-h-0 flex-1 overflow-auto px-[18px] pt-1 pb-5">
       <div className="flex max-w-[720px] flex-col gap-[18px] pt-3.5">
+        <section className="flex flex-col gap-2">
+          <Cap>Display</Cap>
+          <Card size="sm" className="gap-0 py-0">
+            <Setting title="Zoom" detail="Scale the interface between 75% and 150% (Ctrl + / - / 0).">
+              <Button variant="outline" size="sm" aria-label="Zoom out" disabled={busy || !window.packdeckZoom || zoomPct <= 75} onClick={() => changeZoom("out")}>-</Button>
+              <Button variant="outline" size="sm" aria-label="Reset zoom" disabled={busy || !window.packdeckZoom} onClick={() => changeZoom("reset")} className="min-w-[54px] font-mono text-xs">{`${zoomPct}%`}</Button>
+              <Button variant="outline" size="sm" aria-label="Zoom in" disabled={busy || !window.packdeckZoom || zoomPct >= 150} onClick={() => changeZoom("in")}>+</Button>
+            </Setting>
+          </Card>
+        </section>
         <section className="flex flex-col gap-2">
           <Cap>Switching</Cap>
           <Card size="sm" className="gap-0 py-0">
