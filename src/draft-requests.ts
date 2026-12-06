@@ -306,7 +306,12 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
       let ended = blank;
       if (blank) breaks.push(from);
       else if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest) || THEMATIC.test(rest) || /^ {0,3}=+[ \t]*$/.test(rest)) { breaks.push(from, next); ended = true; }
-      else if (HTML_START.test(rest)) breaks.push(from);
+      else if (HTML_START.test(rest)) {
+        breaks.push(from);
+        // A comment, instruction, CDATA section, declaration or raw element that closes on its own line ends its block
+        // there, so what follows can open a list; any other HTML block runs to the next blank line.
+        ended = /^ {0,3}(?:<!--[^]*-->|<\?[^]*\?>|<!\[CDATA\[[^]*\]\]>|<![A-Za-z][^>]*>|<(script|pre|style|textarea)[\s>][^]*<\/\1>)/i.test(rest);
+      }
       if (!blank && /^ */.exec(rest)![0].length >= 4 && (codeMayStart || containers.length > depth)) {
         literal(from, next);
         codeMayStart = true;
