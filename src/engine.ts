@@ -1030,6 +1030,7 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: Ne
     homes,
     allowRoots,
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
+    agyOpensCheckedHome: !agyElsewhere(env),
     runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes),
     ...(network ? { network } : {}),
   });
@@ -1445,6 +1446,10 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
   return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
 }
 
+function agyElsewhere(env: NodeJS.ProcessEnv): boolean {
+  return env.PACKDECK_GEMINI_HOME !== undefined && path.resolve(env.PACKDECK_GEMINI_HOME) !== path.resolve(defaultHomes(os.homedir()).gemini);
+}
+
 export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   const homeEnv = (override: string, native: string, home: string) =>
     env[override] ? { ...env, [native]: path.resolve(home) } : env;
@@ -1456,10 +1461,10 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   const agentHomes = new Map([["claude", homes.claude], ["codex", homes.codex]]);
   // agy reads no setting for its home and keeps the one under the account's home folder, so when Packdeck looks at
   // another Antigravity home, agy would change copies Packdeck neither checks nor records; it is not run then.
-  const agyElsewhere = env.PACKDECK_GEMINI_HOME !== undefined && path.resolve(env.PACKDECK_GEMINI_HOME) !== path.resolve(defaultHomes(os.homedir()).gemini);
+  const elsewhere = agyElsewhere(env);
   return {
     run(command: string, args: string[], home?: string): Result {
-      if (command === "agy" && agyElsewhere) {
+      if (command === "agy" && elsewhere) {
         return { code: 1, stdout: "", stderr: `Packdeck did not run agy ${args.join(" ")}: agy changes the Antigravity home under your home folder, while PACKDECK_GEMINI_HOME points Packdeck at ${path.resolve(env.PACKDECK_GEMINI_HOME!)}, so Packdeck could not check what it did` };
       }
       const run = process.platform === "win32" ? runInJob : runInGroup;
