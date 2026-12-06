@@ -1091,6 +1091,51 @@ for (const walk of declarationWalks) {
   }
 }
 
+// A front matter list of tool servers is read item by item before any is judged, so a stop arriving while one item is
+// read stops the walk before the next item is read. Reading an item takes its keys, which tells the items read apart.
+for (const stop of [
+  { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
+  { name: "the two-minute limit", jump: 3 * 60 * 1000, expected: /took too long/, cancel: false },
+]) {
+  test(`${stop.name} arriving while a front matter list of tool servers is read for the plugin parts Save keeps stops before the next item, and removes its scratch`, async (t) => {
+    const { dir, env } = workspace();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const items = Array.from({ length: 300 }, (_, index) => `  - {"server${index}": {"command": "packdeck-absent-${index}"}}\n`).join("");
+    const bytes = tarGz([
+      { name: "SKILL.md", data: Buffer.from(`---\nname: many\ndescription: Serve many notes.\nmcpServers:\n${items}---\nServe many notes.\n`) },
+      { name: ".claude-plugin/plugin.json", data: Buffer.from(JSON.stringify({ name: "many" })) },
+    ]);
+    const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
+    let id = "";
+    const read = new Set<string>();
+    const now = Date.now;
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 40;
+    t.after(() => { Error.stackTraceLimit = limit; });
+    const original = Object.keys;
+    t.mock.method(Object, "keys", function (this: unknown, target: object) {
+      const keys = original(target);
+      const item = keys.length === 1 && /^server\d+$/.test(keys[0]) ? keys[0] : null;
+      if (item !== null && !read.has(item)) {
+        const stack = new Error().stack ?? "";
+        if (/\bat textFile \(/.test(stack) && /\bat retainedParts \(/.test(stack) && !/\bat gateFrontMatter \(/.test(stack)) {
+          read.add(item);
+          if (read.size === 10) {
+            if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);
+            t.mock.method(Date, "now", () => now() + stop.jump);
+          }
+        }
+      }
+      return keys;
+    });
+    const outcome = await stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }).then(() => null, (error: Error) => error);
+    // The count comes first, so a walk that runs on past its stop fails by how far it ran.
+    assert.equal(read.size, 10);
+    assert.match(outcome?.message ?? "staged without stopping", stop.expected);
+    assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+  });
+}
+
 // The plugin parts Save keeps are worked out once per stage, and the checks use that result: each command file is read
 // for it once.
 test("staging works out the plugin parts Save keeps in one walk", async (t) => {
