@@ -1499,6 +1499,19 @@ test("the build prompt and request steps work from the packdeck command", (t) =>
   assert.equal(fs.readFileSync(path.join(env.PACKDECK_HOME, "library", "built--release-tools", "files", "commands", "notes.md"), "utf8"), plugin.files[2].text);
 });
 
+test("a plain link to a file outside the skill shows its path in the local finding and only <local path> in the review request", (t) => {
+  const { engine } = workspace(t);
+  const draft = engine.stageBuild("A skill that reads notes", [], "skill") as Build;
+  const body = "Read [notes](/PlainRoot.md), then:\n\n> <pre>\n> <script\n> title=\"</script>\">x <svg:f1>y</script> foo </svg:f1>.\n> </pre>\n";
+  const saved = engine.validateDraft(draft.id, JSON.stringify({ ...RELEASE_NOTES, files: [{ path: "release-notes/SKILL.md", text: skillText("release-notes", "Reads notes.", body) }] })) as Build;
+  const local = saved.preview!.checks.findings.filter((finding) => finding.rule === "outside-skill");
+  assert.equal(local.length > 0, true, JSON.stringify(saved.preview!.checks.findings));
+  assert.match(JSON.stringify(local), /PlainRoot\.md/);
+  const review = engine.draftRequest(draft.id, undefined, { review: "security" }) as Request;
+  assert.doesNotMatch(review.prompt.text, /PlainRoot/);
+  assert.match(review.prompt.text, /Line \d+ refers to <local path>, which is outside the skill/);
+  assert.match(review.prompt.text, /foo <<local path>>\./);
+});
 test("a quoted pre element's start tag that runs over more than a hundred lines is read whole, so its attribute text pairs nothing", (t) => {
   const { env } = workspace(t);
   const text = "> <pre>\n> <script\n" + "> a\n".repeat(120) + "> title=\"</script>\">x <svg:g1>y</script> foo </svg:g1>.\n> </pre>";
