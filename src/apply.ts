@@ -235,15 +235,16 @@ type Verified = { copy: string; ok: () => boolean; native: boolean; advice?: str
 // A copy restore verified no plugin to replace it with is not told to be reinstalled.
 // What is at a name a write sets a generated plugin aside or builds it under is no copy agents load, so no one is told to
 // remove it; it is named by that name alone, since Packdeck does not look at what it is. One Packdeck could not compare
-// with the writer's spelling may be such a name, and is said to be one it could not check.
-const keptLine = ({ id, where, unverified }: { id: string; where: string; unverified?: true }) =>
-  unverified
+// with the writer's spelling may be such a name, and is said to be one it could not check; that mark is apart from the
+// unverified one of a copy the audit could not read, so it never holds a yes back or changes Restore's advice.
+const keptLine = ({ id, where, unchecked }: { id: string; where: string; unchecked?: true }) =>
+  unchecked
     ? `${where} may be ${id}, which Packdeck could not check; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`
     : `${where} is ${id}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`;
 
-const bareLine = (item: { id: string; where: string; kept?: true; unverified?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
+const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
 
-export const activeLine = (item: { id: string; where: string; kept?: true; unverified?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
+export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
 
 // Returns notices for agent copies that still hold a hook or tool server.
 export function restore(home: string, options: ApplyOptions): string[] {
@@ -1271,8 +1272,8 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
 // every name Packdeck has used, not only the plugins written now, and a place that cannot be read is named.
 // Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
 // written holds the profiles a switch has just written when they are not saved yet.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; slug?: string }[] {
-  const found: { id: string; where: string; unverified?: true; kept?: true; slug?: string }[] = [];
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string }[] {
+  const found: { id: string; where: string; unverified?: true; kept?: true; unchecked?: true; slug?: string }[] = [];
   // A folder of copies reached through a link from its agent's home is not followed, as no copy in it is, and one
   // missing counts as holding none only when the folders on the way to it were seen plainly.
   const linked = (folder: string, within: string) => {
@@ -1293,7 +1294,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   // The writer reaches these names by their lowercase spelling, so an entry spelled otherwise is one of them when that
   // spelling leads to the very same entry, as on a volume that treats letter case as the same name; another entry, or
   // none, at the lowercase spelling means it is not. Only an entry the listing of a checked folder gave is compared, and
-  // a comparison that fails is answered as unchecked, so such a name is never audited as a copy.
+  // a comparison that fails, or one between looks that give no file identity (an inode of 0), is answered as unchecked,
+  // so such a name is never audited as a copy.
   const asideOf = (folder: string, name: string): { suffix: string; slug: string; unchecked?: true } | undefined => {
     const literal = reserved(name);
     if (literal !== undefined || name.toLowerCase() === name) return literal;
@@ -1302,7 +1304,9 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     try {
       const entry = fs.lstatSync(path.join(folder, name), { bigint: true });
       const written = fs.lstatSync(path.join(folder, name.toLowerCase()), { bigint: true, throwIfNoEntry: false });
-      return written !== undefined && entry.dev === written.dev && entry.ino === written.ino ? folded : undefined;
+      if (written === undefined) return undefined;
+      if (entry.ino === 0n || written.ino === 0n) return { ...folded, unchecked: true };
+      return entry.dev === written.dev && entry.ino === written.ino ? folded : undefined;
     } catch {
       return { ...folded, unchecked: true };
     }
@@ -1321,7 +1325,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       if (keep) {
         const named = entries.map((entry) => ({ entry, aside: asideOf(folder, entry.name) }));
         for (const { entry, aside } of named) {
-          if (aside !== undefined) found.push({ id: SET_ASIDE[aside.suffix], where: path.join(folder, entry.name), kept: true, slug: aside.slug, ...(aside.unchecked ? { unverified: true as const } : {}) });
+          if (aside !== undefined) found.push({ id: SET_ASIDE[aside.suffix], where: path.join(folder, entry.name), kept: true, slug: aside.slug, ...(aside.unchecked ? { unchecked: true as const } : {}) });
         }
         entries.splice(0, entries.length, ...named.filter(({ aside }) => aside === undefined).map(({ entry }) => entry));
       }
