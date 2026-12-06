@@ -73,10 +73,32 @@ const FIELD_NAMES = "password|passwd|passphrase|pwd|secret|token|authorization|a
 const FIELD_VALUE = String.raw`(?:\\"([^"\\\r\n]*)\\"|"([^"\r\n]*)"|'([^'\r\n]*)'|((?:(?:Bearer|Basic|Token)[ \t]+)?(?:<[^<>\r\n]*>|\$?\{\{[^{}\r\n]*\}\}|\$\{[^{}\r\n]*\})|(?:Bearer|Basic|Token)[ \t]+[^\s,;}\])\\"]+|[^\s,;}\])\\"]+))`;
 const FIELD_NAME = String.raw`(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*(?:${FIELD_NAMES})\\?["']?`;
 const CREDENTIAL_FIELD = new RegExp(String.raw`${FIELD_NAME}(?:[ \t]*[:=][ \t]*|[ \t]+(?:is|was|are)[ \t]+)${FIELD_VALUE}`, "gi");
-// The verb form alone, read on a paragraph whose wrapped lines are joined: a line break inside a paragraph, with any
-// quote markers that open the next line, reads as a space; a blank line still ends the paragraph.
+// The verb form alone, read on a paragraph whose wrapped lines are joined (see paragraphs).
 const PROSE_FIELD = new RegExp(String.raw`${FIELD_NAME}[ \t]+(?:is|was|are)[ \t]+${FIELD_VALUE}`, "gi");
-const LINE_WRAP = /\r?\n[ \t]*(?:>[ \t]*)*(?=\S)/g;
+// A line that starts a new Markdown block, so it never continues the paragraph above it: a heading, a list item, a
+// fence, a thematic break or setext underline, or an HTML block that may interrupt a paragraph.
+const BLOCK_START = /^(?:#{1,6}(?:[ \t]|$)|[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|`{3}|~{3}|(?:[-*_][ \t]*){3,}$|=+[ \t]*$|<(?:!--|\/?(?:pre|script|style|textarea|div|p|table|ul|ol|li|h[1-6]|blockquote|details|section|hr)(?:[ \t/>]|$)))/i;
+const ONE_LINE_BLOCK = /^(?:#{1,6}(?:[ \t]|$)|`{3}|~{3}|(?:[-*_][ \t]*){3,}$|=+[ \t]*$)/;
+
+// Joins each paragraph's wrapped lines with a space, after the quote markers that open each line. A line joins the one
+// above when both hold text, it sits in no deeper quote (a shallower one is a lazy continuation) and it starts no new
+// block; a blank or marker-only line ends the paragraph. One pass over the lines.
+function paragraphs(text: string): string {
+  let out = "";
+  let depth = -1;
+  for (const line of text.split(/\r?\n/)) {
+    const [, markers, content] = /^[ \t]*((?:>[ \t]*)*)(.*)$/.exec(line)!;
+    const level = markers.split(">").length - 1;
+    const body = content.trim();
+    if (body === "") { out += "\n"; depth = -1; continue; }
+    const joins = depth >= 0 && level <= depth && !BLOCK_START.test(body);
+    out += (joins ? " " : "\n") + body;
+    if (!joins) depth = level;
+    // A heading, a fence line or a break is a block of one line, so the next line starts afresh.
+    if (ONE_LINE_BLOCK.test(body)) depth = -1;
+  }
+  return out;
+}
 
 // A field's value is a credential unless the whole value is one of these forms; a value that only contains one,
 // such as p@ss<word>, is still a credential, and so is a short one. Placeholders: <your key>, ${KEY}, ${{ secrets.KEY }},
@@ -126,7 +148,7 @@ function realValue(raw: string, quoted: boolean, field: string, after: string, l
 }
 
 function credentialField(text: string, literal: boolean): boolean {
-  return fieldIn(text, CREDENTIAL_FIELD, literal) || (text.includes("\n") && fieldIn(text.replace(LINE_WRAP, " "), PROSE_FIELD, literal));
+  return fieldIn(text, CREDENTIAL_FIELD, literal) || (text.includes("\n") && fieldIn(paragraphs(text), PROSE_FIELD, literal));
 }
 
 function fieldIn(text: string, pattern: RegExp, literal: boolean): boolean {

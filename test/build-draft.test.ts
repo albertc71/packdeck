@@ -695,6 +695,10 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/notes/wrapped-passphrase.md", "Unlock the vault. The passphrase is\ncorrect horse wrapped staple.\n");
   write("skills/deploy/notes/quoted-wrap.md", "> The vault passphrase\n> is correct horse quoted staple.\n");
   write("skills/deploy/notes/paragraph-end.md", "Ask the team which passphrase is\n\ncurrent; it changes weekly.\n");
+  // A marker-only line ends a quoted paragraph, and a heading or a deeper quote starts a new block, so none joins.
+  write("skills/deploy/notes/quote-separator.md", "> Ask the team which passphrase is\n>\n> current; it changes weekly.\n");
+  write("skills/deploy/notes/next-heading.md", "Ask the team which passphrase is\n# Rotation\nIt changes weekly.\n");
+  write("skills/deploy/notes/next-quote.md", "Ask the team which passphrase is\n> current, as the team notes say.\n");
   write("skills/deploy/settings/db.yaml", "database:\n  password: dbpassword2026\n");
   // A settings file is read as its format reads it: a value is the whole rest of its line, a JSON value may sit on
   // the next line, and a value that goes on below its line cannot be read safely.
@@ -750,7 +754,7 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/settings/template.properties", "db.password <your password>\n# token rotation runs weekly\n");
   const staged = engine.stageFolder(source) as { id: string };
   const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
-  assert.deepEqual(security.shared.map((file) => file.path), ["skills/deploy/SKILL.md", "skills/deploy/notes/closed-excerpt.md", "skills/deploy/notes/fields.md", "skills/deploy/notes/paragraph-end.md", "skills/deploy/notes/template.md", "skills/deploy/settings/template.json", "skills/deploy/settings/template.properties", "skills/deploy/settings/template.yaml"]);
+  assert.deepEqual(security.shared.map((file) => file.path), ["skills/deploy/SKILL.md", "skills/deploy/notes/closed-excerpt.md", "skills/deploy/notes/fields.md", "skills/deploy/notes/next-heading.md", "skills/deploy/notes/next-quote.md", "skills/deploy/notes/paragraph-end.md", "skills/deploy/notes/quote-separator.md", "skills/deploy/notes/template.md", "skills/deploy/settings/template.json", "skills/deploy/settings/template.properties", "skills/deploy/settings/template.yaml"]);
   assert.deepEqual(security.omitted.map((item) => [item.path, item.reason]), [
     ["skills/deploy/.aws/credentials", "a file that holds credentials by name"],
     ["skills/deploy/.docker/config.json", "a file that holds credentials by name"],
@@ -816,6 +820,10 @@ test("credential stores and fields stay out of a request whatever their names or
     "Example:\n\n    ```md\n    Notes.\nAfter the example.\n```properties\ndb.password   pasted-hunter2\n```",
     "Use these settings:\n```yaml\npassword:\n- pasted-hunter2\n```", "Use these settings:\n```yaml\npassword:\n# rotated weekly\n- pasted-hunter2\n```"]) {
     assert.throws(() => engine.stageBuild(text, [], "skill"), /looks like it holds a credential/, text);
+  }
+  // A sentence ends with its paragraph: a marker-only quote line, a heading or a deeper quote names no value.
+  for (const text of ["> Which passphrase is\n>\n> current?", "Which passphrase is\n# Rotation", "Which passphrase is\n> current?"]) {
+    assert.equal(engine.stageBuild(text, [], "skill").kind, "build", text);
   }
 });
 
