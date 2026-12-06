@@ -4331,11 +4331,16 @@ for (const [when, after] of [["before the version was read", path.join("pd-work.
 
 // A setup failure, such as the staging folder's skills folder not being made, is reported with the staging it leaves:
 // a folder this call never confirmed as its own is left as it is, and the note says so beside the error.
-test("a staging folder that already holds the name is not taken as this write's own", (t) => {
-  const { homes, engine, notes } = withRunner(t, () => {});
+test("a staging folder that already holds the name is left, refused for its profile, and its sibling is still cleaned", (t) => {
+  const { homes, engine, notes, pack } = withRunner(t, () => {});
+  engine.createProfile("Home");
+  engine.addToProfile("Home", pack.id);
   const part = notes();
   engine.allowPart(part.id, part.hash);
-  const staging = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work.next");
+  const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
+  const staging = path.join(plugins, "pd-work.next");
+  const sibling = path.join(plugins, "pd-home");
+  assert.ok(fs.existsSync(path.join(sibling, "codex-mcp.json")), "the sibling holds the allowed server before restore");
   // Another folder holds the name when this write makes its own, as it would had it been created just after the old one was removed.
   const make = fs.mkdirSync;
   t.mock.method(fs, "mkdirSync", (file: fs.PathLike, ...rest: unknown[]) => {
@@ -4345,14 +4350,10 @@ test("a staging folder that already holds the name is not taken as this write's 
     }
     return (make as (...args: unknown[]) => unknown)(file, ...rest);
   });
-  let message = "";
-  try {
-    engine.restore();
-  } catch (error) {
-    message = (error as Error).message;
-  }
-  assert.ok(message.includes("left as it is, since it was not confirmed to be the one this write made"), message);
+  const lines = engine.restore();
   assert.equal(fs.readFileSync(path.join(staging, "theirs.txt"), "utf8"), "not Packdeck's", "the folder that was already there was left");
+  assert.ok(!fs.existsSync(path.join(sibling, "codex-mcp.json")), "restore took the server out of the later plugin");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging name is held by a folder this write did not make")), lines.join(String.fromCharCode(10)));
 });
 
 // A folder the writer did not make is as unexpected as a file it did not write: the staged tree is checked against the
@@ -4369,9 +4370,9 @@ test("restore does not publish a plugin whose staging holds a folder the writer 
     return result;
   });
   const lines = engine.restore();
-  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files")), lines.join(String.fromCharCode(10)));
   assert.equal(fs.readFileSync(path.join(plugin, "plugin.json"), "utf8"), before, "the plugin agents load was not replaced");
   assert.ok(!fs.existsSync(`${plugin}.next`), "its staging folder was cleaned");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files")), lines.join(String.fromCharCode(10)));
 });
 
 // A setup failure after this write made its staging folder is cleaned like any other write failure, and says so only when it cannot be.
