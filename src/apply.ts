@@ -128,7 +128,8 @@ export function apply(
             installed: (slug) => {
               const checked = checkedCopy(options.homes.gemini, gemini, slug);
               if ("fault" in checked) {
-                foreignNotices.push(uncheckedAfterInstall(path.join(gemini, "plugins", slug), checked.fault));
+                const where = path.join(gemini, "plugins", slug);
+                foreignNotices.push(checked.absent ? missingAfterInstall(where) : uncheckedAfterInstall(where, checked.fault));
                 return;
               }
               const copy = checked.copy;
@@ -486,7 +487,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       // route checked before the install, still free of links.
       const afterInstall = checkedCopy(options.homes.gemini, gemini, slug);
       if ("fault" in afterInstall) {
-        notices.push(uncheckedAfterInstall(copy, afterInstall.fault));
+        notices.push(afterInstall.absent ? missingAfterInstall(copy) : uncheckedAfterInstall(copy, afterInstall.fault));
         continue;
       }
       // What the copy holds, who it is recorded as, and the stamp the advice relies on are taken from one stable look:
@@ -767,10 +768,21 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       removeTree(staging, true);
       // Not recursive, so a folder that already holds the name is refused rather than taken: the staging folder is this
       // call's own only when this call made it; only the plugins folder above it is made when missing.
+      // The route is looked at again after the removal and before each creation, and once more before the new folder's
+      // identity is taken, so that identity is only taken from a folder reached on a checked route.
+      routed(path.dirname(staging));
       fs.mkdirSync(path.dirname(staging), { recursive: true });
-      fs.mkdirSync(staging);
+      routed(staging);
+      try {
+        fs.mkdirSync(staging);
+      } catch (error) {
+        if (route && (error as NodeJS.ErrnoException).code === "EEXIST") throw new RouteChanged(name, "occupied");
+        throw error;
+      }
       if (route) {
+        routed(staging);
         const stat = fs.lstatSync(staging, { bigint: true });
+        if (!stat.isDirectory()) throw new RouteChanged(name, "occupied");
         made = `${stat.dev}:${stat.ino}`;
       }
       routed(path.join(staging, "skills"));
@@ -1014,7 +1026,10 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           // The same fact as a refused route, so it is said once; beside any other reason it is a separate outcome.
           if (!(error instanceof RouteChanged && ["link", "moved", "unchecked"].includes(error.cause))) cleanup = "its staging folder was left as it is, since its route could not be confirmed";
         } else if (made === null) {
-          cleanup = "its staging folder was left as it is, since it was not confirmed to be the one this write made";
+          // Nothing this write made: a folder under the name is someone else's and stays; none there is only said.
+          const there = fs.lstatSync(staging, { throwIfNoEntry: false });
+          if (there === undefined) cleanup = "its staging folder was not made";
+          else if (!(error instanceof RouteChanged && error.cause === "occupied")) cleanup = "its staging folder was left as it is, since it was not confirmed to be the one this write made";
         } else {
           const state = stagingState();
           if (state === "same") removeTree(staging, true);
@@ -1035,12 +1050,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
 }
 
 // A generated plugin whose way from Packdeck's home turned out to be a link, or whose home moved, while it was being written.
-type RouteCause = "link" | "moved" | "unchecked" | "replaced" | "gone" | "unverified";
+type RouteCause = "link" | "moved" | "unchecked" | "replaced" | "gone" | "unverified" | "occupied";
 const ROUTE_CAUSES: Record<RouteCause, string> = {
   link: "reached through a link or its route could not be checked",
   moved: "Packdeck's home has moved",
   unchecked: "Packdeck's home could not be resolved",
   unverified: "its staging output could not be listed and read as checked files",
+  occupied: "its staging name is held by a folder this write did not make",
   replaced: "its staging folder was replaced while it was written",
   gone: "its staging folder disappeared while it was written",
 };
@@ -1226,6 +1242,7 @@ function contentHash(directory: string, check?: (place: string) => void, staged?
   const files: { name: string; identity: string }[] = [];
   const limit = staged ? staged.files.size + staged.dirs.size : Infinity;
   let seen = 0;
+  let folders = 0;
   const list = (folder: string, relative: string) => {
     check?.(folder);
     const stream = fs.opendirSync(folder);
@@ -1239,6 +1256,7 @@ function contentHash(directory: string, check?: (place: string) => void, staged?
         const name = relative === "" ? entry.name : `${relative}/${entry.name}`;
         if (stat.isDirectory()) {
           if (staged && !staged.dirs.has(name)) throw new PackdeckError(`${place} is not a folder Packdeck made there, so the plugin's version was not read`);
+          folders += 1;
           list(place, name);
         } else if (stat.isFile()) {
           if (staged && !staged.files.has(name)) throw new PackdeckError(`${place} is not a file Packdeck wrote there, so the plugin's version was not read`);
@@ -1250,6 +1268,7 @@ function contentHash(directory: string, check?: (place: string) => void, staged?
     }
   };
   list(directory, "");
+  if (staged && folders !== staged.dirs.size) throw new PackdeckError(`${directory} lacks a folder Packdeck made there, so the plugin's version was not read`);
   if (staged && files.length !== staged.files.size) throw new PackdeckError(`${directory} lacks a file Packdeck wrote there, so the plugin's version was not read`);
   const chunk = Buffer.alloc(1 << 16);
   for (const { name, identity } of files.sort((one, other) => (one.name < other.name ? -1 : one.name > other.name ? 1 : 0))) {
@@ -2011,6 +2030,8 @@ function antigravityHomeFault(configured: string, place: string): string | null 
   if (now === null) return "the way to the Antigravity home could not be resolved";
   return now === place ? null : "the Antigravity home now leads elsewhere";
 }
+
+const missingAfterInstall = (copy: string) => `Antigravity's copy at ${copy} is not there after its install, so Packdeck records none as its own`;
 
 const uncheckedAfterInstall = (copy: string, fault: string) => `Antigravity's copy at ${copy} could not be checked after its install, since ${fault}, so Packdeck does not count it as its own; it may still run hooks or tool servers`;
 
