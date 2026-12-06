@@ -273,11 +273,23 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
   const columns = (line: string) => [...line].reduce((written, char) => written + (char === "\t" ? " ".repeat(4 - (written.length % 4)) : char), "");
   let next = 0;
   let codeMayStart = true;
-  let htmlClose: RegExp | null = null;
+  let htmlClose: Closer | null = null;
+  // A closing pre tag inside a comment of the element closes nothing, so the pre block's end is found with the comment
+  // state each line starts in: preStart for the line being read, preNext for the line after it.
+  let preStart = false;
+  let preNext = false;
+  const preCloser: Closer = {
+    test: (line) => preScan(line, preStart).index !== -1,
+    exec: (line) => {
+      const found = preScan(line, preStart);
+      return found.index === -1 ? null : Object.assign([line.slice(found.index, found.index + found.length)], { index: found.index });
+    },
+  };
   for (const piece of text.split("\n")) {
     const from = next;
     next += piece.length + 1;
     const line = columns(piece.endsWith("\r") ? piece.slice(0, -1) : piece);
+    if (htmlClose === preCloser) { preStart = preNext; preNext = preScan(line, preStart).comment; }
     if (open) {
       const { kept, rest } = enter(line, open.marks, open.quotes);
       const body = kept === open.marks.length ? rest.slice(Math.min(open.pad, /^ */.exec(rest)![0].length)) : null;
@@ -354,12 +366,18 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
         // there, so what follows can open a list; any other HTML block runs to the next blank line.
         ended = /^ {0,3}(?:<!--[^]*-->|<\?[^]*\?>|<!\[CDATA\[[^]*\]\]>|<![A-Za-z][^>]*>|<(script|pre|style|textarea)[\s>][^]*<\/\1>)/i.test(rest);
         const kind = HTML_CLOSE.findIndex(([opener]) => opener.test(rest));
+        if (kind === PRE) {
+          preStart = false;
+          const scanned = preScan(rest.slice(HTML_CLOSE[PRE][0].exec(rest)![0].length), false);
+          ended = scanned.index !== -1;
+          preNext = scanned.comment;
+        }
         if (!ended) {
-          htmlClose = kind === -1 ? null : HTML_CLOSE[kind][1];
+          htmlClose = kind === -1 ? null : kind === PRE ? preCloser : HTML_CLOSE[kind][1];
           htmlText = kind !== PRE;
           htmlFrom = from;
           htmlDepth = containers.length;
-        } else if (kind >= 4) (kind === PRE ? pre : html).push([from, after(from, piece, line, rest, HTML_CLOSE[kind][1], HTML_CLOSE[kind][0].exec(rest)![0].length)]);
+        } else if (kind >= 4) (kind === PRE ? pre : html).push([from, after(from, piece, line, rest, kind === PRE ? preCloser : HTML_CLOSE[kind][1], HTML_CLOSE[kind][0].exec(rest)![0].length)]);
       }
       if (!blank && /^ */.exec(rest)![0].length >= 4 && (codeMayStart || containers.length > depth) && !inHtml) {
         literal(from, next);
@@ -711,12 +729,12 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
   let htmlAt = 0;
   let preAt = 0;
   // Where each raw-text element's closing tag starts, found once, and how many of them the scan has passed.
-  const rawEnds = new Map<string, number[]>();
-  for (const close of text.matchAll(/<\/(script|style|textarea)>/gi)) {
+  const rawEnds = new Map<string, { at: number; length: number }[]>();
+  for (const close of text.matchAll(/<\/(script|style|textarea)[\t\n\f\r ]*>/gi)) {
     const name = close[1].toLowerCase();
     const list = rawEnds.get(name);
-    if (list) list.push(close.index);
-    else rawEnds.set(name, [close.index]);
+    if (list) list.push({ at: close.index, length: close[0].length });
+    else rawEnds.set(name, [{ at: close.index, length: close[0].length }]);
   }
   const rawSeen = new Map<string, number>();
   let commentEnd = text.indexOf("-->");
@@ -775,11 +793,12 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       const name = RAW_OPEN.exec(text.slice(at, at + 11))![1].toLowerCase();
       const ends = rawEnds.get(name) ?? [];
       let n = rawSeen.get(name) ?? 0;
-      while (n < ends.length && ends[n] < at) n++;
+      while (n < ends.length && ends[n].at < at) n++;
       rawSeen.set(name, n);
       nextBreakAfter(at);
-      const limit = Math.min(nextBreak < breaks.length ? breaks[nextBreak] : text.length, blockStart);
-      at = n < ends.length && ends[n] < limit ? ends[n] + name.length + 3 : at + 1;
+      // A blank line inside a pre element ends no element there, so its own end bounds what it holds.
+      const limit = Math.min(inPre ? pre[preAt][1] : nextBreak < breaks.length ? breaks[nextBreak] : text.length, blockStart);
+      at = n < ends.length && ends[n].at < limit ? ends[n].at + ends[n].length : at + 1;
     } else {
       NAMESPACED_TAG.lastIndex = at;
       const tag = NAMESPACED_TAG.exec(text);
@@ -837,6 +856,17 @@ const HTML_START = new RegExp(String.raw`^ {0,3}<(?:!(?:--|\[CDATA\[|[A-Za-z])|\
 // What ends an HTML block that opens with one of these and runs past its own line; other HTML blocks end at a blank line.
 // Index of the pre element in HTML_CLOSE: its tags are markup, where the other blocks hold text.
 const PRE = 5;
+type Closer = { test(text: string): boolean; exec(text: string): { index: number; 0: string } | null };
+// Where the first closing pre tag outside a comment lies in a line, given whether the line starts inside a comment, and
+// whether it ends inside one.
+function preScan(line: string, comment: boolean): { index: number; length: number; comment: boolean } {
+  for (const token of line.matchAll(/<!--|-->|<\/pre[\t\n\f\r ]*>/gi)) {
+    if (comment) comment = token[0] !== "-->";
+    else if (token[0] === "<!--") comment = true;
+    else if (token[0] !== "-->") return { index: token.index, length: token[0].length, comment: false };
+  }
+  return { index: -1, length: 0, comment };
+}
 const HTML_CLOSE: [RegExp, RegExp][] = [[/^ {0,3}<!--/, /-->/], [/^ {0,3}<\?/, /\?>/], [/^ {0,3}<!\[CDATA\[/, /\]\]>/], [/^ {0,3}<![A-Za-z]/, />/], [/^ {0,3}<script[\s>]/i, /<\/script>/i], [/^ {0,3}<pre[\s>]/i, /<\/pre>/i], [/^ {0,3}<style[\s>]/i, /<\/style>/i], [/^ {0,3}<textarea[\s>]/i, /<\/textarea>/i]];
 const PLAIN_START =new RegExp(String.raw`${AT_LINK}(?![<\s])`, "g");
 const ESCAPED = new RegExp(String.raw`^${ESCAPABLE}$`);
