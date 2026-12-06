@@ -776,9 +776,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (cause !== null) throw new RouteChanged(name, cause);
     return seen.looks;
   };
-  const stateOf = (looks: StagingSeen["looks"]): "same" | "replaced" | "gone" => {
+  // Gone only when every walk of the check found the name missing; one walk seeing a folder there and another finding none
+  // is its own outcome, since a folder was observed at the name and is left as it is.
+  const stateOf = (looks: StagingSeen["looks"]): "same" | "replaced" | "gone" | "mixed" => {
     const now = stagingOf(looks);
-    return now === "absent" || looks.includes("absent") ? "gone" : now === made ? "same" : "replaced";
+    if (now === "absent") return "gone";
+    if (looks.includes("absent")) return "mixed";
+    return now === made ? "same" : "replaced";
   };
   const routed = (place?: string) => {
     if (!route) return;
@@ -1088,7 +1092,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         } else {
           const state = stateOf(seen.looks);
           if (state === "same") removeTree(staging, true);
-          else if (!(error instanceof RouteChanged && error.cause === state)) cleanup = state === "replaced" ? "its staging folder was left as it is, since it was replaced" : "its staging folder was already gone";
+          else if (!(error instanceof RouteChanged && error.cause === state)) cleanup = state === "replaced" ? "its staging folder was left as it is, since it was replaced" : state === "mixed" ? "its staging folder was left as it is, since it was seen and also found missing while it was checked" : "its staging folder was already gone";
         }
       }
     } catch (failed) {
@@ -1116,7 +1120,7 @@ function stagingOf(looks: StagingSeen["looks"]): "absent" | string | null {
 }
 
 // A generated plugin whose way from Packdeck's home turned out to be a link, or whose home moved, while it was being written.
-type RouteCause = "link" | "moved" | "unchecked" | "replaced" | "gone" | "unverified" | "occupied" | "unconfirmed";
+type RouteCause = "link" | "moved" | "unchecked" | "replaced" | "gone" | "mixed" | "unverified" | "occupied" | "unconfirmed";
 const ROUTE_CAUSES: Record<RouteCause, string> = {
   link: "reached through a link or its route could not be checked",
   moved: "Packdeck's home has moved",
@@ -1126,6 +1130,7 @@ const ROUTE_CAUSES: Record<RouteCause, string> = {
   unconfirmed: "its new staging folder could not be confirmed as empty and made by this write",
   replaced: "its staging folder was replaced while it was written",
   gone: "its staging folder disappeared while it was written",
+  mixed: "its staging folder was seen at one look and found missing at another while it was written",
 };
 class RouteChanged extends PackdeckError {
   readonly slug: string;
