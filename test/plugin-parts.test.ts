@@ -495,17 +495,85 @@ test("a declaration nested too deep to read is refused on its own, and listing a
   };
   const plain = packs(false);
   const edited = packs(true);
-  const nests = "it nests lists or maps more than 64 deep, deeper than Packdeck reads";
+  const nests = "it nests lists or maps more than 64 deep or holds more than 1024 values in one, more than Packdeck reads";
   const refused = edited.parts.filter((part) => part.refused === nests);
   assert.deepEqual(refused.map((part) => part.label).sort(), ["hook on Stop in commands/deploy.md", "tool server deep", "tool server deep in agents/release-manager.md"]);
   const kept = ({ id, hash, label, declaredIn, refused, command }: Part) => ({ id, hash, label, declaredIn, refused, command });
   assert.deepEqual(edited.parts.filter((part) => part.refused !== nests).map(kept), plain.parts.map(kept));
   assert.deepEqual(readPayload(folderSource(edited.source)).unreadable.sort((a, b) => a.file.localeCompare(b.file)), [
-    { what: "a tool server deep nested too deep for Packdeck to read", file: "agents/release-manager.md" },
-    { what: "a hook on Stop nested too deep for Packdeck to read", file: "commands/deploy.md" },
+    { what: "a tool server deep nested too deep or too wide for Packdeck to read", file: "agents/release-manager.md" },
+    { what: "a hook on Stop nested too deep or too wide for Packdeck to read", file: "commands/deploy.md" },
   ]);
-  assert.deepEqual(readPayload(folderSource(edited.kit)).unreadable, [{ what: "a tool server deep nested too deep for Packdeck to read", file: ".mcp.json" }]);
+  assert.deepEqual(readPayload(folderSource(edited.kit)).unreadable, [{ what: "a tool server deep nested too deep or too wide for Packdeck to read", file: ".mcp.json" }]);
   assert.deepEqual(edited.audit, plain.audit);
+});
+
+// A tool server too deep or too wide to read is refused, but what it names at its top - the program and its words, or
+// the address and its host - is still shown as read, so a person sees what it would start; nothing inside it is judged.
+test("a tool server too deep or too wide to read still shows the program or address it names", (t) => {
+  const deep = `${"[".repeat(20000)}${"]".repeat(20000)}`;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const kit = path.join(root, "toolkit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  const config = path.join(kit, ".mcp.json");
+  const servers = {
+    deepcmd: { command: "node", args: ["server.js", "--port", "80"], env: { A: "@@DEEP@@" } },
+    deepargs: { command: "node", args: ["@@DEEP@@"] },
+    deepurl: { url: "https://deep.example.com/mcp", headers: { A: "@@DEEP@@" } },
+    widecmd: { command: "node", args: Array.from({ length: 1100 }, (_, index) => `a${index}`) },
+  };
+  const written = Object.entries(servers).map(([name, server]) => `"${name}": ${JSON.stringify(server)}`).join(",").replaceAll('"@@DEEP@@"', deep);
+  fs.writeFileSync(config, fs.readFileSync(config, "utf8").replace('"mcpServers": {', `"mcpServers": {${written},`));
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  engine.add(kit);
+  const parts = new Map((engine.parts() as Part[]).map((part) => [part.label, part]));
+  const shown = (name: string) => {
+    const part = parts.get(`tool server ${name}`)!;
+    assert.match(part.refused ?? "", /more than Packdeck reads/, name);
+    assert.equal(part.status, "refused", name);
+    return { command: part.command, launch: part.launch ?? null, host: part.host ?? null };
+  };
+  assert.deepEqual(shown("deepcmd"), { command: "node server.js --port 80", launch: ["node", "server.js", "--port", "80"], host: null });
+  assert.deepEqual(shown("deepargs"), { command: "node", launch: null, host: null });
+  assert.deepEqual(shown("deepurl"), { command: "https://deep.example.com/mcp", launch: null, host: "deep.example.com" });
+  assert.deepEqual(shown("widecmd"), { command: "node", launch: null, host: null });
+});
+
+// The audit compares what it can read beside a shape it cannot: a group, event or list item in a shape Packdeck does not
+// write is named as unverified in its place, a matcher is judged once for its whole group, and only a value whose
+// boundaries cannot be told apart is refused as a whole.
+test("the copy audit names a hook group, event or list item it cannot read and still compares the ones beside it", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const folder = (files: Record<string, string>) => {
+    const dir = fs.mkdtempSync(path.join(root, "pack-"));
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      fs.writeFileSync(path.join(dir, file), text);
+    }
+    return readPayload(folderSource(dir));
+  };
+  const command = (word: string) => ({ type: "command", command: word });
+  const hooks = folder({ "hooks/hooks.json": JSON.stringify({ hooks: {
+    Stop: [{ hooks: [command("a")] }, 5],
+    Pre: "x",
+    Post: [{ matcher: { any: 1 }, hooks: [command("b"), command("c"), command("d")] }, { matcher: "Bash", hooks: [command("e")] }],
+  } }) });
+  assert.deepEqual(hooks.declarations.map((item) => `${item.name}:${JSON.parse(item.text).entry.command}`).sort(), ["hook on Post:e", "hook on Stop:a"]);
+  assert.deepEqual(hooks.unreadable.map((item) => item.what).sort(), [
+    "a group of hooks on Post with a matcher that is not text",
+    "a group of hooks on Stop Packdeck cannot read",
+    "the hooks on Pre are not a list Packdeck can read",
+  ]);
+  const antigravity = folder({ "hooks.json": JSON.stringify({ good: { Stop: [command("a")] }, bad: "x" }) });
+  assert.deepEqual(antigravity.declarations.map((item) => item.name), ["hook on Stop"]);
+  assert.deepEqual(antigravity.unreadable.map((item) => item.what), ["the hooks under bad are not a map of events Packdeck can read"]);
+  const servers = folder({ "commands/x.md": "---\nmcpServers:\n  - ok:\n      command: node\n  - a:\n      command: node\n    b:\n      command: node\n---\nx\n" });
+  assert.deepEqual(servers.declarations.map((item) => item.name), ["tool server ok"]);
+  assert.deepEqual(servers.unreadable.map((item) => item.what), ["a tool server list item Packdeck cannot read"]);
+  assert.deepEqual(folder({ "hooks/hooks.json": JSON.stringify({ hooks: "x" }) }).unreadable.map((item) => item.what), ["hooks or tool servers Packdeck cannot read"]);
 });
 
 // The block form of front matter refuses a tool server nested too deep on its own too, so a yes for the server beside
@@ -532,7 +600,7 @@ test("a tool server nested too deep in block front matter leaves the yes for the
   const server = `  - deep:\n      command: node\n      env:\n        A:\n${levels}${" ".repeat(150)}v: "1"\n`;
   fs.writeFileSync(library, fs.readFileSync(library, "utf8").replace(/( {2}- tracker:\r?\n)/, (line) => `${server}${line}`));
   engine.on("Work");
-  assert.equal(part("tool server deep in agents/release-manager.md").refused, "it nests lists or maps more than 64 deep, deeper than Packdeck reads");
+  assert.equal(part("tool server deep in agents/release-manager.md").refused, "it nests lists or maps more than 64 deep or holds more than 1024 values in one, more than Packdeck reads");
   const after = part("tool server tracker in agents/release-manager.md");
   assert.deepEqual([after.id, after.hash, after.status], [tracker.id, tracker.hash, "allowed"]);
   assert.equal(read(), written);
@@ -548,7 +616,7 @@ test("a plugin manifest with deep metadata or one deep route still follows its o
     const folder = path.join(root, "toolkit");
     fs.cpSync(toolkit, folder, { recursive: true });
     fs.mkdirSync(path.join(folder, "extra"));
-    fs.writeFileSync(path.join(folder, "extra", "ship.md"), "---\ndescription: Ship the current branch\n---\n\nShip the branch.\n");
+    fs.writeFileSync(path.join(folder, "extra", "ship.md"), "---\ndescription: Ship the current branch\nmcpServers:\n  - ping:\n      url: https://example.com/mcp\n---\n\nShip the branch.\n");
     const file = path.join(folder, ".claude-plugin", "plugin.json");
     fs.writeFileSync(file, manifest(fs.readFileSync(file, "utf8").replace('"name": "toolkit",', '"name": "toolkit", "commands": ["./extra/ship.md"],')));
     const homes = defaultHomes(root);
@@ -559,14 +627,22 @@ test("a plugin manifest with deep metadata or one deep route still follows its o
   };
   const plain = kit((text) => text);
   assert.ok(plain.commands.includes("ship.md"), plain.commands.join(", "));
+  // The tool server in the routed file is read only if the audit opens that file, so it shows whether the file was read.
+  const ping = (payload: typeof plain.payload) => payload.declarations.filter((item) => item.file === "extra/ship.md").map((item) => item.name);
+  assert.deepEqual(ping(plain.payload), ["tool server ping"]);
   const metadata = kit((text) => text.replace('"name": "toolkit",', `"name": "toolkit", "keywords": ${deep},`));
   assert.deepEqual(metadata.commands, plain.commands);
   assert.deepEqual(metadata.payload.unreadable, []);
   assert.deepEqual(metadata.payload.routes, plain.payload.routes);
+  assert.deepEqual(ping(metadata.payload), ["tool server ping"]);
   const route = kit((text) => text.replace('"name": "toolkit",', `"name": "toolkit", "agents": ${deep},`));
   assert.deepEqual(route.commands, plain.commands);
-  assert.deepEqual(route.payload.unreadable, [{ what: "a plugin manifest's agents nested too deep for Packdeck to read", file: ".claude-plugin/plugin.json" }]);
+  assert.deepEqual(route.payload.unreadable, [{ what: "a plugin manifest's agents nested too deep or too wide for Packdeck to read", file: ".claude-plugin/plugin.json" }]);
   assert.deepEqual(route.payload.declarations, plain.payload.declarations);
+  // A list of places holding one that is too deep still has its plain places followed and audited.
+  const mixed = kit((text) => text.replace('"commands": ["./extra/ship.md"]', `"commands": ["./extra/ship.md", ${deep}]`));
+  assert.deepEqual(mixed.payload.unreadable, [{ what: "a plugin manifest's commands nested too deep or too wide for Packdeck to read", file: ".claude-plugin/plugin.json" }]);
+  assert.deepEqual(ping(mixed.payload), ["tool server ping"]);
   const routed = (payload: typeof plain.payload) => JSON.parse(payload.routes!.get(".claude-plugin/plugin.json") ?? "null") as { commands: unknown; agents: unknown } | null;
   assert.deepEqual(routed(route.payload)?.commands, ["./extra/ship.md"]);
   assert.notDeepEqual(routed(route.payload)?.agents, routed(plain.payload)?.agents);
@@ -590,6 +666,17 @@ test("block front matter is read by how deep it nests, not by how many indents i
   const lists = (count: number) => [...Array.from({ length: count - 1 }, (_, index) => `${" ".repeat(index + 1)}-`), `${" ".repeat(count)}- 1`, " - 2"];
   assert.deepEqual(readBlockValue("", lists(65)), [leaf(63, (inner) => [inner], [1]), 2]);
   assert.deepEqual(readBlockValue("", lists(66)), [leaf(63, (inner) => [inner], [TOO_DEEP]), 2]);
+});
+
+// Passing over a block too deep to read looks at every one of its lines, so a stop asked for while it does so reaches
+// the caller from the reader itself, after 1024 lines, not only before and after.
+test("block front matter checks for a stop while it passes over a block nested too deep", () => {
+  const body = [" deep:", ...Array.from({ length: 69 }, (_, index) => `${" ".repeat(index + 2)}k:`), ...Array.from({ length: 5000 }, () => `${" ".repeat(71)}x: 1`)];
+  let calls = 0;
+  assert.throws(() => readBlockValue("", body, () => {
+    if (++calls === 2) throw new Error("stopped");
+  }), /stopped/);
+  assert.equal(calls, 2);
 });
 
 // Fail closed without stopping: a tool server whose type is an object that has no text form is refused like any other

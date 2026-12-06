@@ -1200,8 +1200,8 @@ for (const form of [
 // only before and after it. Each item is an empty map, whose keys the walk lists, so how many it listed shows how far it
 // ran.
 for (const form of [
-  { name: "a long list", value: `[${Array.from({ length: 100000 }, () => "{}").join(",")}]` },
-  { name: "a map of many keys", value: `{${Array.from({ length: 100000 }, (_, index) => `"k${index}": {}`).join(",")}}` },
+  { name: "a long list", value: `[${Array.from({ length: 100 }, () => `[${Array.from({ length: 100 }, () => "{}").join(",")}]`).join(",")}]` },
+  { name: "a map of many keys", value: `{${Array.from({ length: 100 }, (_, index) => `"k${index}": {${Array.from({ length: 100 }, (_, inner) => `"j${inner}": {}`).join(",")}}`).join(",")}}` },
 ]) {
   for (const stop of [
     { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
@@ -1225,7 +1225,7 @@ for (const form of [
         const keys = original(target);
         if (keys.length === 0 && target && typeof target === "object" && !Array.isArray(target)) {
           const stack = new Error().stack ?? "";
-          if (/\bat deeperThan \(/.test(stack) && /\bat retainedParts \(/.test(stack)) {
+          if (/\bat beyondLimits \(/.test(stack) && /\bat retainedParts \(/.test(stack)) {
             walked += 1;
             if (walked === 10) {
               if (stop.cancel) cancelImport(env.PACKDECK_HOME, id);

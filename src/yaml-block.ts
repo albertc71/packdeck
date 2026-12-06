@@ -5,21 +5,33 @@
 
 class Unreadable extends Error {}
 
+// The stop check of the read in progress, run every 1024 lines the reader looks at, including those it passes over, so a
+// stop asked for during a long front matter ends the read. The read is synchronous, so one read never sees another's.
+let stopCheck: () => void = () => {};
+let looked = 0;
+const look = () => {
+  if (++looked % 1024 === 0) stopCheck();
+};
+
 // How deep a declaration's lists and maps may nest. Declarations Packdeck writes nest a few levels; one nested deeper
 // is refused where it is judged, and the block reader below reads no deeper, so reading, hashing and comparing a
 // declaration, all of which walk it, never run out of stack. A JSON value on one line is read by JSON.parse, which does
 // not recurse, and is left to the judging.
 export const DEEPEST = 64;
+// How many values one list or map may hold. A declaration Packdeck writes holds a handful; one past this is refused like
+// a too-deep one, so every later pass over a declaration is bounded by this and DEEPEST.
+export const WIDEST = 1024;
 
 // What the block reader puts in place of a list or map that sits deeper than DEEPEST: its lines are passed over unread,
 // so the declaration holding it is refused on its own while the declarations beside it are read as usual.
 export const TOO_DEEP: object = Object.freeze({});
 
-// Whether value nests deeper than DEEPEST, or holds what the block reader passed over as too deep, found without
-// recursion so a deep value cannot overflow the check itself. Each frame holds one list or map and how far through it
-// the walk is, so no more than DEEPEST frames ever wait and a list's items are looked at in place; checkpoint runs every
-// 1024 values, so a stop asked for during a long walk ends it.
-export function deeperThan(value: unknown, checkpoint: () => void = () => {}, limit = DEEPEST): boolean {
+// Whether value nests deeper than DEEPEST, holds a list or map of more than WIDEST values, or holds what the block
+// reader passed over as too deep, found without recursion so a deep value cannot overflow the check itself. Each frame
+// holds one list or map and how far through it the walk is, so no more than DEEPEST frames ever wait and a list's items
+// are looked at in place. checkpoint runs every 1024 values, and once more when a list or map is found too wide, since
+// listing the keys of one is a single step it cannot interrupt.
+export function beyondLimits(value: unknown, checkpoint: () => void = () => {}, limit = DEEPEST): boolean {
   if (value === TOO_DEEP) return true;
   if (!value || typeof value !== "object") return false;
   const open = (container: object) => ({ container, keys: Array.isArray(container) ? null : Object.keys(container), at: 0 });
@@ -28,6 +40,10 @@ export function deeperThan(value: unknown, checkpoint: () => void = () => {}, li
   while (frames.length > 0) {
     const frame = frames[frames.length - 1];
     const size = frame.keys ? frame.keys.length : (frame.container as unknown[]).length;
+    if (size > WIDEST) {
+      checkpoint();
+      return true;
+    }
     if (frame.at === size) {
       frames.pop();
       continue;
@@ -96,12 +112,16 @@ function parseBlock(lines: Line[], start: number, parentIndent: number, depth: n
 function parseMap(lines: Line[], start: number, indent: number, parentIndent: number, depth: number): { value: unknown; next: number } {
   if (depth > DEEPEST) {
     let end = start;
-    while (end < lines.length && lines[end].indent >= indent) end++;
+    while (end < lines.length && lines[end].indent >= indent) {
+      look();
+      end++;
+    }
     return { value: TOO_DEEP, next: end };
   }
   const map: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   let at = start;
   while (at < lines.length && lines[at].indent >= indent) {
+    look();
     const line = lines[at];
     if (line.indent !== indent) throw new Unreadable();
     const match = KEY.exec(line.text);
@@ -132,12 +152,16 @@ function parseMap(lines: Line[], start: number, indent: number, parentIndent: nu
 function parseList(lines: Line[], start: number, indent: number, depth: number): { value: unknown; next: number } {
   if (depth > DEEPEST) {
     let end = start;
-    while (end < lines.length && (lines[end].indent > indent || (lines[end].indent === indent && (lines[end].text === "-" || lines[end].text.startsWith("- "))))) end++;
+    while (end < lines.length && (lines[end].indent > indent || (lines[end].indent === indent && (lines[end].text === "-" || lines[end].text.startsWith("- "))))) {
+      look();
+      end++;
+    }
     return { value: TOO_DEEP, next: end };
   }
   const list: unknown[] = [];
   let at = start;
   while (at < lines.length && lines[at].indent === indent && (lines[at].text === "-" || lines[at].text.startsWith("- "))) {
+    look();
     const rest = lines[at].text.slice(1);
     const content = rest.trimStart();
     if (content === "" || content.startsWith("#")) {
@@ -151,7 +175,10 @@ function parseList(lines: Line[], start: number, indent: number, depth: number):
       // A mapping that starts on the dash's line continues on the lines indented to its first key.
       const inner: Line[] = [{ indent: column, text: content }];
       let end = at + 1;
-      while (end < lines.length && lines[end].indent >= column) inner.push(lines[end++]);
+      while (end < lines.length && lines[end].indent >= column) {
+        look();
+        inner.push(lines[end++]);
+      }
       const parsed = parseMap(inner, 0, column, indent, depth + 1);
       if (parsed.next !== inner.length) throw new Unreadable();
       list.push(parsed.value);
@@ -167,10 +194,13 @@ function parseList(lines: Line[], start: number, indent: number, depth: number):
 }
 
 // inline is what follows the key's colon on its own line; body is each line after it that belongs to the key.
-export function readBlockValue(inline: string, body: string[]): unknown | undefined {
+export function readBlockValue(inline: string, body: string[], checkpoint: () => void = () => {}): unknown | undefined {
+  stopCheck = checkpoint;
+  looked = 0;
   try {
     const lines: Line[] = [];
     for (const raw of body) {
+      look();
       const text = raw.replace(/\r?\n$/, "");
       if (text.trim() === "" || text.trim().startsWith("#")) continue;
       const leading = /^[ ]*/.exec(text)![0].length;
@@ -188,5 +218,7 @@ export function readBlockValue(inline: string, body: string[]): unknown | undefi
   } catch (error) {
     if (error instanceof Unreadable) return undefined;
     throw error;
+  } finally {
+    stopCheck = () => {};
   }
 }
