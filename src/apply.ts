@@ -136,7 +136,7 @@ export function apply(
               if (left) {
                 state.antigravityCopies = { ...state.antigravityCopies, [copyKey(copy)]: left };
                 saveState(home, state);
-              }
+              } else foreignNotices.push(`Antigravity's copy at ${copy} could not be read after its install, so Packdeck does not count it as its own; it may still run hooks or tool servers`);
             },
           }),
           ...released.flatMap(({ command, id, enabled }) =>
@@ -189,8 +189,11 @@ const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).di
 // Copies a file in chunks and takes its digest from those bytes as they are written, so nothing is read a second time.
 // What a plugin's copied files add up to is charged to budget, and past the verification limit the file is still copied
 // but is given a digest no real file has, so Restore refuses a plugin it could not verify under its own limit.
-export function copyDigest(from: string, to: string, budget: { bytes: number }, beforeOpen?: () => void): string {
+// exact, when given, receives the file's real digest and length whatever the limit.
+export function copyDigest(from: string, to: string, budget: { bytes: number }, beforeOpen?: () => void, exact?: { sum: string; len: number }): string {
   const hash = createHash("sha256");
+  const whole = createHash("sha256");
+  let length = 0;
   const chunk = Buffer.alloc(1 << 16);
   let over = false;
   const named = fs.lstatSync(from, { bigint: true });
@@ -206,6 +209,8 @@ export function copyDigest(from: string, to: string, budget: { bytes: number }, 
       for (let n = fs.readSync(input, chunk, 0, chunk.length, null); n > 0; n = fs.readSync(input, chunk, 0, chunk.length, null)) {
         for (let done = 0; done < n; ) done += fs.writeSync(output, chunk, done, n - done);
         budget.bytes += n;
+        length += n;
+        if (exact) whole.update(chunk.subarray(0, n));
         if (budget.bytes > SOURCE_LIMITS.bytes) over = true;
         else hash.update(chunk.subarray(0, n));
       }
@@ -214,6 +219,10 @@ export function copyDigest(from: string, to: string, budget: { bytes: number }, 
     }
   } finally {
     fs.closeSync(input);
+  }
+  if (exact) {
+    exact.sum = whole.digest("hex");
+    exact.len = length;
   }
   return over ? "over the verification limit" : hash.digest("hex");
 }
@@ -378,7 +387,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     const route = (): "plain" | "absent" | "unchecked" => {
       const checked = checkedCopy(options.homes.gemini, gemini, slug);
       if ("copy" in checked) return "plain";
-      if (resolvedPlace(options.homes.gemini) === gemini && missingPlainly(copy, path.join(gemini, "plugins"))) return "absent";
+      if (checked.absent) return "absent";
       fault = checked.fault;
       return "unchecked";
     };
@@ -749,24 +758,28 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     }
   };
   // What the writer wrote under a route, to check the staged tree against before it is published.
-  const staged: Staged = new Map();
+  const staged: Staged = { files: new Map(), dirs: new Set(["skills"]) };
   const notices: string[] = [];
   try {
     // Setup is under the same reporting as the writes: a failure here leaves staging as this call can vouch for it, and says so.
     if (!dry) {
       routed(staging);
       removeTree(staging, true);
-      routed(path.join(staging, "skills"));
-      fs.mkdirSync(path.join(staging, "skills"), { recursive: true });
+      // Not recursive, so a folder that already holds the name is refused rather than taken: the staging folder is this
+      // call's own only when this call made it; only the plugins folder above it is made when missing.
+      fs.mkdirSync(path.dirname(staging), { recursive: true });
+      fs.mkdirSync(staging);
       if (route) {
         const stat = fs.lstatSync(staging, { bigint: true });
         made = `${stat.dev}:${stat.ino}`;
       }
+      routed(path.join(staging, "skills"));
+      fs.mkdirSync(path.join(staging, "skills"));
     }
     const wrote = new Set<string>();
     const write = (relative: string, bytes: Buffer | string, mode = 0o644) => {
       wrote.add(relative);
-      if (route && !dry) staged.set(relative, { sum: digest(bytes), len: Buffer.byteLength(bytes) });
+      if (route && !dry) recordStaged(staged, relative, { sum: digest(bytes), len: Buffer.byteLength(bytes) });
       // What restore holds a replacement to: the manifests, which say where an agent is sent, and the commands, subagents
       // and skills, which a restore keeps with the references in them, by their text; any other file by its digest.
       if (MANIFESTS.includes(relative) || /^(?:commands|agents|command-skills)\//.test(relative)) kept?.set(relative, Buffer.from(bytes));
@@ -915,12 +928,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         const relativeName = `skills/${folder}/${file.split(path.sep).join("/")}`;
         if (file === "SKILL.md" && text) {
           fs.writeFileSync(target, text);
-          if (route) staged.set(relativeName, { sum: digest(text), len: Buffer.byteLength(text) });
+          if (route) recordStaged(staged, relativeName, { sum: digest(text), len: Buffer.byteLength(text) });
         } else if (kept || route) {
-          const before = captured.bytes;
-          const sum = copyDigest(path.join(skill.directory, file), target, captured, () => routed(target));
+          // The staging record holds the file's true digest and length; the copy audit's own limit only shapes what is kept.
+          const exact = { sum: "", len: 0 };
+          const sum = copyDigest(path.join(skill.directory, file), target, captured, () => routed(target), exact);
           kept?.set(relativeName, sum);
-          if (route) staged.set(relativeName, { sum, len: captured.bytes - before });
+          if (route) recordStaged(staged, relativeName, exact);
         } else fs.copyFileSync(path.join(skill.directory, file), target);
       }
     }
@@ -997,9 +1011,10 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       if (!dry) {
         if (!route) removeTree(staging, true);
         else if (route() !== null) {
-          if (!(error instanceof RouteChanged)) cleanup = "its staging folder was left as it is, since its route could not be confirmed";
+          // The same fact as a refused route, so it is said once; beside any other reason it is a separate outcome.
+          if (!(error instanceof RouteChanged && ["link", "moved", "unchecked"].includes(error.cause))) cleanup = "its staging folder was left as it is, since its route could not be confirmed";
         } else if (made === null) {
-          if (!(error instanceof RouteChanged)) cleanup = "its staging folder was left as it is, since it was not confirmed to be the one this write made";
+          cleanup = "its staging folder was left as it is, since it was not confirmed to be the one this write made";
         } else {
           const state = stagingState();
           if (state === "same") removeTree(staging, true);
@@ -1190,35 +1205,53 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   return found;
 }
 
-// What the writer put in a staged plugin, file by file: the digest and length of the bytes it wrote.
-type Staged = Map<string, { sum: string; len: number }>;
+// What the writer put in a staged plugin: each file's digest and length, and every folder those files and the skills folder
+// sit in, so a folder the writer did not make is as unexpected as a file it did not write.
+type Staged = { files: Map<string, { sum: string; len: number }>; dirs: Set<string> };
+
+function recordStaged(staged: Staged, relative: string, entry: { sum: string; len: number }): void {
+  staged.files.set(relative, entry);
+  for (let slash = relative.lastIndexOf("/"); slash > 0; slash = relative.lastIndexOf("/", slash - 1)) staged.dirs.add(relative.slice(0, slash));
+}
 
 // The version of a staged plugin: every file by its relative name and bytes, listed and read under the route check. A link,
 // an entry that is neither plain file nor folder, a listing that fails or a read that does not find the very file listed
 // is refused, never skipped, so the version cannot name a plugin that holds something it did not hash.
-// Given what the writer wrote, the walk also refuses a file the writer did not write, a missing one, and one whose length or
-// digest differs, and reads no more of a file than the writer wrote, so the traversal and the bytes are bounded by that.
+// Given what the writer wrote, the walk streams each folder's entries and refuses a file or folder the writer did not make,
+// a missing file, and one whose length or digest differs, stopping once the entries seen pass what the writer made; each
+// file is read in fixed-size chunks and no more than the writer wrote of it, so the work and the memory are bounded by that.
 // version false only verifies, and hashes nothing.
 function contentHash(directory: string, check?: (place: string) => void, staged?: Staged, version = true): string {
   const hash = createHash("sha256");
   const files: { name: string; identity: string }[] = [];
+  const limit = staged ? staged.files.size + staged.dirs.size : Infinity;
+  let seen = 0;
   const list = (folder: string, relative: string) => {
     check?.(folder);
-    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
-      if (!staged && (entry.name === ".git" || entry.name === "node_modules")) continue;
-      const place = path.join(folder, entry.name);
-      check?.(place);
-      const stat = fs.lstatSync(place, { bigint: true });
-      const name = relative === "" ? entry.name : `${relative}/${entry.name}`;
-      if (stat.isDirectory()) list(place, name);
-      else if (stat.isFile()) {
-        if (staged && (!staged.has(name) || files.length >= staged.size)) throw new PackdeckError(`${place} is not a file Packdeck wrote there, so the plugin's version was not read`);
-        files.push({ name, identity: `${stat.dev}:${stat.ino}` });
-      } else throw new PackdeckError(`${place} is a link or not a plain file, so the plugin's version was not read`);
+    const stream = fs.opendirSync(folder);
+    try {
+      for (let entry = stream.readSync(); entry !== null; entry = stream.readSync()) {
+        if (!staged && (entry.name === ".git" || entry.name === "node_modules")) continue;
+        const place = path.join(folder, entry.name);
+        if (++seen > limit) throw new PackdeckError(`${folder} holds more than Packdeck wrote there, so the plugin's version was not read`);
+        check?.(place);
+        const stat = fs.lstatSync(place, { bigint: true });
+        const name = relative === "" ? entry.name : `${relative}/${entry.name}`;
+        if (stat.isDirectory()) {
+          if (staged && !staged.dirs.has(name)) throw new PackdeckError(`${place} is not a folder Packdeck made there, so the plugin's version was not read`);
+          list(place, name);
+        } else if (stat.isFile()) {
+          if (staged && !staged.files.has(name)) throw new PackdeckError(`${place} is not a file Packdeck wrote there, so the plugin's version was not read`);
+          files.push({ name, identity: `${stat.dev}:${stat.ino}` });
+        } else throw new PackdeckError(`${place} is a link or not a plain file, so the plugin's version was not read`);
+      }
+    } finally {
+      stream.closeSync();
     }
   };
   list(directory, "");
-  if (staged && files.length !== staged.size) throw new PackdeckError(`${directory} lacks a file Packdeck wrote there, so the plugin's version was not read`);
+  if (staged && files.length !== staged.files.size) throw new PackdeckError(`${directory} lacks a file Packdeck wrote there, so the plugin's version was not read`);
+  const chunk = Buffer.alloc(1 << 16);
   for (const { name, identity } of files.sort((one, other) => (one.name < other.name ? -1 : one.name > other.name ? 1 : 0))) {
     const place = path.join(directory, ...name.split("/"));
     check?.(place);
@@ -1229,23 +1262,28 @@ function contentHash(directory: string, check?: (place: string) => void, staged?
     try {
       const opened = fs.fstatSync(fd, { bigint: true });
       if (!same(opened)) throw new PackdeckError(`${place} is not the file that was listed, so the plugin's version was not read`);
-      const wrote = staged?.get(name);
+      const wrote = staged?.files.get(name);
       if (wrote && opened.size !== BigInt(wrote.len)) throw new PackdeckError(`${place} is not the length Packdeck wrote, so the plugin's version was not read`);
       check?.(place);
-      let bytes: Buffer;
+      const counted = version && !/(?:^|\/)(?:\.git|node_modules)\//.test(name);
       if (wrote) {
-        const buffer = Buffer.alloc(wrote.len + 1);
+        // The length is the writer's, already matched to the opened file, so the version's header can come before the bytes.
+        if (counted) hash.update(`${name}\0${wrote.len}\0`);
+        const each = createHash("sha256");
         let got = 0;
-        for (;;) {
-          const more = fs.readSync(fd, buffer, got, buffer.length - got, got);
-          if (more === 0 || (got += more) >= buffer.length) break;
+        for (let n = fs.readSync(fd, chunk, 0, Math.min(chunk.length, wrote.len + 1 - got), got); n > 0; n = fs.readSync(fd, chunk, 0, Math.min(chunk.length, wrote.len + 1 - got), got)) {
+          each.update(chunk.subarray(0, n));
+          if (counted) hash.update(chunk.subarray(0, n));
+          got += n;
+          if (got > wrote.len) break;
         }
-        bytes = buffer.subarray(0, got);
-        if (bytes.length !== wrote.len || digest(bytes) !== wrote.sum) throw new PackdeckError(`${place} differs from what Packdeck wrote, so the plugin's version was not read`);
-      } else bytes = fs.readFileSync(fd);
+        if (got !== wrote.len || each.digest("hex") !== wrote.sum) throw new PackdeckError(`${place} differs from what Packdeck wrote, so the plugin's version was not read`);
+      } else {
+        const bytes = fs.readFileSync(fd);
+        if (counted) hash.update(`${name}\0${bytes.length}\0`).update(bytes);
+      }
       check?.(place);
       if (!same(fs.lstatSync(place, { bigint: true }))) throw new PackdeckError(`${place} changed while it was read, so the plugin's version was not read`);
-      if (version && !/(?:^|\/)(?:\.git|node_modules)\//.test(name)) hash.update(`${name}\0${bytes.length}\0`).update(bytes);
     } finally {
       fs.closeSync(fd);
     }
@@ -1885,9 +1923,8 @@ function foreignAntigravityCopy(configured: string, home: string, state: StateFi
   // plugin's too, so a takeover or release never switches a plugin in another home; only the ownership rule below is
   // for names a profile plugin can have.
   const copy = path.join(home, "plugins", slug);
-  const resolved = resolvedPlace(configured);
-  if (resolved === null) return `Antigravity's copy at ${copy} could not be checked, since the way to the Antigravity home could not be resolved, so Packdeck left it as it is; it may still run hooks or tool servers`;
-  if (resolved !== home) return `Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  const homeFault = antigravityHomeFault(configured, home);
+  if (homeFault !== null) return `Antigravity's copy at ${copy} could not be checked, since ${homeFault}, so Packdeck left it as it is; it may still run hooks or tool servers`;
   if (!isPluginSlug(slug)) return null;
   try {
     fs.lstatSync(copy);
@@ -1960,12 +1997,19 @@ function plainCopy(geminiHome: string, place: string, slug: string): string | nu
 
 // The same look as plainCopy, keeping what it observed when the copy cannot be taken as plain: the home could not be
 // resolved, it leads elsewhere, or a folder on the way is a link or could not be checked.
-function checkedCopy(geminiHome: string, place: string, slug: string): { copy: string } | { fault: string } {
+// absent says the same look saw the copy missing on a plain route.
+function checkedCopy(geminiHome: string, place: string, slug: string): { copy: string } | { fault: string; absent: boolean } {
   const copy = path.join(place, "plugins", slug);
-  const now = resolvedPlace(geminiHome);
-  if (now === null) return { fault: "the way to the Antigravity home could not be resolved" };
-  if (now !== place) return { fault: "the Antigravity home now leads elsewhere" };
-  return reachedThroughLink(copy, place) ? { fault: "a folder on the way to it is a link or could not be checked" } : { copy };
+  const fault = antigravityHomeFault(geminiHome, place);
+  if (fault !== null) return { fault, absent: false };
+  return reachedThroughLink(copy, place) ? { fault: "a folder on the way to it is a link or could not be checked", absent: missingPlainly(copy, path.join(place, "plugins")) } : { copy };
+}
+
+// What was observed of the Antigravity home when it does not resolve to the place found as the step began.
+function antigravityHomeFault(configured: string, place: string): string | null {
+  const now = resolvedPlace(configured);
+  if (now === null) return "the way to the Antigravity home could not be resolved";
+  return now === place ? null : "the Antigravity home now leads elsewhere";
 }
 
 const uncheckedAfterInstall = (copy: string, fault: string) => `Antigravity's copy at ${copy} could not be checked after its install, since ${fault}, so Packdeck does not count it as its own; it may still run hooks or tool servers`;
