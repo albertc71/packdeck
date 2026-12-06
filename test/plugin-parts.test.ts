@@ -2964,7 +2964,7 @@ test("restore sends Antigravity no install when either side changes at any look 
   // by the kind of look its caller makes: a stamp, a check of the route, or a read of what is there.
   const kindOf = () => {
     const stack = new Error().stack ?? "";
-    return stack.includes("copyStamp") ? "stamp" : /publicationLink|plainCopy/.test(stack) ? "route" : "read";
+    return stack.includes("copyStamp") ? "stamp" : /publicationLink|plainCopy|rootIdentity/.test(stack) ? "route" : "read";
   };
   const looks: string[] = [];
   prepare();
@@ -2993,12 +2993,16 @@ test("restore sends Antigravity no install when either side changes at any look 
   // route are each checked after it. A change is then rejected when a look that can see it comes after it: a stamp or
   // read for the plugin, a stamp for the copy, a check of the copy's route for the home. A change made in the middle of
   // a look is not counted as seen by that same look, and the home is seen only by a later one.
+  const failures: string[] = [];
+  const holds = (ok: boolean, message: string) => {
+    if (!ok) failures.push(message);
+  };
   const observers: Record<"plugin" | "copy" | "home", string[]> = { plugin: ["source:stamp", "source:read"], copy: ["copy:stamp"], home: ["copy:route"] };
   const labels = groups.map((group) => group.label);
   const lastOf = (label: string) => labels.lastIndexOf(label);
-  assert.ok(lastOf("source:read") >= 0 && lastOf("copy:stamp") > lastOf("source:read"), "the copy is stamped after the last read of the plugin");
-  assert.ok(lastOf("copy:route") > lastOf("copy:stamp") && lastOf("source:route") > lastOf("copy:stamp"), "both routes are checked after the last stamp of the copy");
-  assert.ok(labels.slice(lastOf("copy:stamp")).every((label) => label === "copy:stamp" || label.endsWith(":route")), "nothing is read after the last stamp of the copy");
+  holds(lastOf("source:read") >= 0 && lastOf("copy:stamp") > lastOf("source:read"), "the copy is stamped after the last read of the plugin");
+  holds(lastOf("copy:route") > lastOf("copy:stamp") && lastOf("source:route") > lastOf("copy:stamp"), "both routes are checked after the last stamp of the copy");
+  holds(labels.slice(lastOf("copy:stamp")).every((label) => label === "copy:stamp" || label.endsWith(":route")), "nothing is read after the last stamp of the copy");
   const seen = (what: "plugin" | "copy" | "home", pass: number, atStart: boolean): boolean =>
     labels.some((label, index) => observers[what].includes(label) && (index > pass || (index === pass && atStart && what !== "home")));
 
@@ -3038,9 +3042,40 @@ test("restore sends Antigravity no install when either side changes at any look 
       },
     },
   };
-  // Each change is made at the first look of every pass, and in the middle of each pass that observes it, and restore
-  // must send no install wherever the written order says it is seen.
-  const failures: string[] = [];
+  // Each change is made at one look, and restore must send no install wherever the rule says the change is seen.
+  const run = (point: number, change: (target: string) => void) => {
+    prepare();
+    let count = -1;
+    let fired = false;
+    fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+      const where = path.resolve(String(file));
+      if (!fired && installs.length === 0 && (inside(where, published) || inside(where, copy))) {
+        count += 1;
+        if (count === point) {
+          fired = true;
+          change(published);
+        }
+      }
+      return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+    }) as typeof fs.lstatSync;
+    let notices: string[] = [];
+    try {
+      notices = engine.restore();
+    } finally {
+      fs.lstatSync = lstat;
+      if (fs.lstatSync(homes.gemini).isSymbolicLink()) {
+        fs.rmSync(homes.gemini, { recursive: false, force: true });
+        fs.renameSync(`${homes.gemini}-moved`, homes.gemini);
+      }
+      if (fs.lstatSync(published, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        fs.rmSync(published, { recursive: false, force: true });
+        fs.renameSync(`${published}-old`, published);
+      }
+      fs.rmSync(`${published}-old`, { recursive: true, force: true });
+      fs.rmSync(`${copy}-old`, { recursive: true, force: true });
+    }
+    return { fired, notices };
+  };
   for (const [name, { sees, change }] of Object.entries(changes)) {
     const points = groups.flatMap((group, pass) => {
       const middle = Math.floor((group.first + group.last) / 2);
@@ -3048,34 +3083,45 @@ test("restore sends Antigravity no install when either side changes at any look 
     });
     for (const { pass, point, atStart } of points) {
       if (!seen(sees, pass, atStart)) continue;
-      prepare();
-      let count = -1;
-      let fired = false;
-      fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
-        const where = path.resolve(String(file));
-        if (!fired && installs.length === 0 && (inside(where, published) || inside(where, copy))) {
-          count += 1;
-          if (count === point) {
-            fired = true;
-            change(published);
-          }
-        }
-        return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
-      }) as typeof fs.lstatSync;
-      let notices: string[] = [];
-      try {
-        notices = engine.restore();
-      } finally {
-        fs.lstatSync = lstat;
-        if (fs.lstatSync(homes.gemini).isSymbolicLink()) {
-          fs.rmSync(homes.gemini, { recursive: false, force: true });
-          fs.renameSync(`${homes.gemini}-moved`, homes.gemini);
-        }
-      }
+      const { fired, notices } = run(point, change);
       // A copy that is gone is finished cleanup, not one Packdeck could not check.
       if (fired && name === "the copy is gone" && notices.some((line) => line.includes("could not be checked"))) failures.push(`${name} at look ${point}: reported as unchecked`);
       if (!fired || installs.length > 0) failures.push(`${name} at look ${point} (pass ${pass}, ${labels[pass]}): ${fired ? "installed anyway" : "never fired"}`);
     }
+  }
+  // After the last stamp of the copy and of the plugin only the routes and the identity of each folder are looked at, so
+  // a folder replaced by an identical one, a plugin made a link, or a copy that disappears there is checked by outcome:
+  // no install, and a copy that is gone is cleaned up rather than reported as unchecked.
+  const afterCopyStamp = groups[lastOf("copy:stamp") + 1].first;
+  const afterSourceStamp = groups[labels.findIndex((label, index) => index > lastOf("source:stamp") && label === "source:route")].first;
+  const late: Record<string, { point: number; change: () => void; cleaned?: boolean }> = {
+    "the plugin folder becomes a link": {
+      point: afterCopyStamp,
+      change: () => {
+        fs.renameSync(published, `${published}-old`);
+        fs.symlinkSync(`${published}-old`, published, "junction");
+      },
+    },
+    "the plugin folder is replaced by an identical one": {
+      point: afterSourceStamp,
+      change: () => {
+        fs.renameSync(published, `${published}-old`);
+        fs.cpSync(`${published}-old`, published, { recursive: true });
+      },
+    },
+    "the copy folder is replaced by an identical one": {
+      point: afterCopyStamp,
+      change: () => {
+        fs.renameSync(copy, `${copy}-old`);
+        fs.cpSync(`${copy}-old`, copy, { recursive: true });
+      },
+    },
+    "the copy is gone": { point: afterCopyStamp, change: () => fs.rmSync(copy, { recursive: true, force: true }), cleaned: true },
+  };
+  for (const [name, { point, change, cleaned }] of Object.entries(late)) {
+    const { fired, notices } = run(point, change);
+    if (!fired || installs.length > 0) failures.push(`${name} after the last stamp: ${fired ? "installed anyway" : "never fired"}`);
+    if (cleaned && notices.some((line) => line.includes("could not be checked") || line.includes("is not the one Packdeck installed"))) failures.push(`${name} after the last stamp: not treated as finished cleanup`);
   }
   assert.deepEqual(failures, []);
 });
@@ -3115,13 +3161,17 @@ test("restore sends Antigravity no install from a plugin reached through a link"
   const marketplace = path.join(homes.packdeck, "generated", "marketplace");
   fs.renameSync(marketplace, `${marketplace}-real`);
   fs.symlinkSync(`${marketplace}-real`, marketplace, "junction");
+  const treeOf = (folder: string): string[] =>
+    fs.readdirSync(folder, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => path.join(entry.parentPath, entry.name)).sort().map((file) => `${file}\0${createHash("sha256").update(fs.readFileSync(file)).digest("hex")}`);
+  const before = treeOf(`${marketplace}-real`);
+  const copyBefore = treeOf(path.join(homes.gemini, "plugins", "pd-work"));
   const lines = engine.restore();
   assert.deepEqual(installs, []);
-  assert.ok(lines.some((line) => line.includes("is reached through a link or its folder has moved, so it was not read")), lines.join("\n"));
+  assert.ok(lines.some((line) => line.includes("reached through a link, or Packdeck's home has moved, so Packdeck did not rewrite them")), lines.join("\n"));
   assert.ok(!lines.some((line) => line.includes("reinstall the plugin there")), lines.join("\n"));
-  // Nothing is replaced through the link: the plugin it leads to is still there and the copy Antigravity holds is as it was.
-  assert.ok(fs.existsSync(path.join(`${marketplace}-real`, "plugins", "pd-work", "plugin.json")));
-  assert.ok(fs.readFileSync(path.join(homes.gemini, "plugins", "pd-work", "agents", "release-manager.md"), "utf8").includes('"other"'));
+  // Nothing is written through the link, and the copy Antigravity holds is as it was.
+  assert.deepEqual(treeOf(`${marketplace}-real`), before);
+  assert.deepEqual(treeOf(path.join(homes.gemini, "plugins", "pd-work")), copyBefore);
 });
 
 // A copy whose install failed is not one Packdeck has recorded as replaced, so restore names it without telling anyone
@@ -3260,6 +3310,12 @@ test("a companion file is copied whole with the digest of what was written, and 
   assert.equal(copyDigest(from, path.join(root, "one.md"), budget), createHash("sha256").update(bytes).digest("hex"));
   assert.ok(fs.readFileSync(path.join(root, "one.md")).equals(bytes));
   assert.equal(budget.bytes, bytes.length);
+  assert.throws(() => copyDigest(root, path.join(root, "dir.md"), { bytes: 0 }), /not a plain file/);
+  if (process.platform !== "win32") {
+    fs.chmodSync(from, 0o750);
+    copyDigest(from, path.join(root, "mode.md"), { bytes: 0 });
+    assert.equal(fs.statSync(path.join(root, "mode.md")).mode & 0o7777, 0o750);
+  }
   const full = { bytes: SOURCE_LIMITS.bytes - 3 };
   assert.equal(copyDigest(from, path.join(root, "two.md"), full), "over the verification limit");
   assert.ok(fs.readFileSync(path.join(root, "two.md")).equals(bytes));
