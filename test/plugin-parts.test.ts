@@ -736,6 +736,21 @@ test("aliases of one place take one place and a spelling not looked up is named 
   assert.deepEqual(some.unreadable.filter((item) => item.what.includes("places")), [{ what: "the commands route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" }]);
 });
 
+// A folder of commands named by a route in one spelling and by the usual walk in another is one place on a disk that
+// ignores letter case, even when the route has used up every lookup: a declaration in it is read once.
+test("the usual folders are read once when a route names them in another spelling after the lookups are used up", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "Commands"));
+  if (!fs.existsSync(path.join(root, "commands"))) return t.skip("the disk tells letter cases apart, so one spelling cannot alias another");
+  fs.writeFileSync(path.join(root, "Commands", "one.md"), ["---", "description: x", "mcpServers:", "  - one:", "      url: https://example.com/mcp", "---", "x", ""].join("\n"));
+  const missing = Array.from({ length: SOURCE_LIMITS.files + 100 }, (_, index) => `./missing/n${index}.md`);
+  fs.mkdirSync(path.join(root, ".claude-plugin"));
+  fs.writeFileSync(path.join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pack", commands: ["./COMMANDS", ...missing] }));
+  const payload = readPayload(folderSource(root));
+  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`), ["Commands/one.md:tool server one"]);
+});
+
 // Places past the limit are named once and do not hide places the route already counted before or after them.
 test("a route past its places keeps following the places already counted", () => {
   const text = (name: string) => Buffer.from(["---", "description: x", "mcpServers:", `  - ${name}:`, "      url: https://example.com/mcp", "---", "x", ""].join(String.fromCharCode(10)));
@@ -1064,8 +1079,8 @@ test("a copy an agent still holds is named after a yes is taken back and after r
   assert.equal(listed.status, "still-active");
   assert.deepEqual(listed.activeIn, [copy]);
   // The copy was made here, not by Antigravity's install from Packdeck, so restore leaves it as it is and says so, and
-  // names each file in it that still declares or brings the server.
-  const held = (what: string, file: string) => `${what} is still in ${path.join(copy, file)}; remove that copy or reinstall the plugin there to take it out`;
+  // names each file in it that still declares or brings the server, without advice to reinstall over a copy it did not install.
+  const held = (what: string, file: string) => `${what} is still in ${path.join(copy, file)}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
   assert.deepEqual(engine.restore(), [
     `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`,
     // Its Codex manifest still names the server file, which Packdeck no longer writes once the yes is gone.
@@ -1074,7 +1089,7 @@ test("a copy an agent still holds is named after a yes is taken back and after r
     held("tool server notes without a current yes", "codex-mcp.json"),
     held("tool server notes without a current yes", "mcp_config.json"),
     held("a file no part with a current yes brings", `parts/${alias}/servers/notes.js`),
-    notice,
+    `${notes.id} is still in ${copy}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`,
   ]);
   assert.ok(fs.existsSync(path.join(copy, ".packdeck-parts.json")));
   fs.rmSync(copy, { recursive: true });
@@ -2760,6 +2775,101 @@ test("restore leaves an Antigravity copy that holds only the reference Packdeck 
   const final = engine.restore();
   assert.ok(final.some((line) => line.includes(`${copy}`) && line.includes("Packdeck has no verified plugin to replace that copy with, so remove it to take it out")), final.join("\n"));
   assert.ok(!final.some((line) => line.includes("reinstall the plugin there")), final.join("\n"));
+});
+
+// Restore sends Antigravity to install only what Packdeck wrote and can read where agy installs from, and checks the copy
+// is still the one Packdeck installed after that read, so a copy replaced during it is left as it is.
+test("restore sends Antigravity nothing when the plugin it would install is not the clean one, and leaves a copy replaced while that is read", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const kit = path.join(root, "kit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
+  const homes = defaultHomes(root);
+  const installs: string[] = [];
+  let tamper = false;
+  const runner: CommandRunner = {
+    run: (agent, args) => {
+      if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
+        installs.push(args[2]);
+        const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+        fs.rmSync(copy, { recursive: true, force: true });
+        fs.cpSync(args[2], copy, { recursive: true });
+        const agentFile = path.join(copy, "agents", "release-manager.md");
+        if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
+      }
+      return success;
+    },
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+  const pack = engine.add(kit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  tamper = true;
+  engine.on("Work");
+  tamper = false;
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const published = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+
+  // Restore publishes its plugin by one rename; the observer changes what was published right after it, as a failing
+  // disk or another program could.
+  const rename = fs.renameSync;
+  const after = (change: (target: string) => void) => {
+    fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+      rename(from, to);
+      if (path.resolve(String(to)) === path.resolve(published)) change(published);
+    }) as typeof fs.renameSync;
+  };
+  try {
+    for (const change of [
+      (target: string) => fs.rmSync(path.join(target, "plugin.json")),
+      (target: string) => {
+        fs.mkdirSync(path.join(target, "parts"));
+        fs.writeFileSync(path.join(target, "parts", "run.sh"), "echo hi\n");
+      },
+      (target: string) => fs.writeFileSync(path.join(target, "hooks.json"), JSON.stringify({ PreToolUse: [{ matcher: "", hooks: [{ type: "command", command: "echo hi" }] }] })),
+    ]) {
+      tamper = true;
+      engine.on("Work");
+      tamper = false;
+      after(change);
+      installs.length = 0;
+      const notices = engine.restore();
+      fs.renameSync = rename;
+      assert.deepEqual(installs, []);
+      assert.ok(notices.some((line) => line.includes(`Antigravity's copy at ${copy} still holds agents/release-manager.md, and was not replaced: Packdeck's plugin pd-work is not the clean plugin Packdeck wrote`)), notices.join("\n"));
+      assert.ok(notices.some((line) => line.includes(copy) && line.includes("Packdeck has no verified plugin to replace that copy with, so remove it to take it out")), notices.join("\n"));
+      assert.ok(!notices.some((line) => line.includes("reinstall the plugin there")), notices.join("\n"));
+    }
+  } finally {
+    fs.renameSync = rename;
+  }
+
+  // A copy replaced while the plugin is read is left as it is: the ownership check comes after that read.
+  tamper = true;
+  engine.on("Work");
+  tamper = false;
+  const note = path.join(copy, "note.txt");
+  const lstat = fs.lstatSync;
+  let touched = false;
+  fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+    if (!touched && path.resolve(String(file)).startsWith(path.resolve(published) + path.sep)) {
+      touched = true;
+      fs.writeFileSync(note, "mine\n");
+    }
+    return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+  }) as typeof fs.lstatSync;
+  installs.length = 0;
+  let notices: string[];
+  try {
+    notices = engine.restore();
+  } finally {
+    fs.lstatSync = lstat;
+  }
+  assert.ok(touched);
+  assert.deepEqual(installs, []);
+  assert.equal(fs.readFileSync(note, "utf8"), "mine\n");
+  assert.ok(notices.some((line) => line.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is`)), notices.join("\n"));
 });
 
 // A runnable tool server whose name begins with "reference " is still told apart from a named reference: it is reported

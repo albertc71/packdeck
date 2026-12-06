@@ -5,7 +5,7 @@ import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, skillLinkName } from "./paths.ts";
-import { byName, commandSkill, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
+import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
 import { assignmentValue, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
@@ -152,15 +152,16 @@ export function apply(
 // Notices naming each agent copy that still holds a hook or tool server without a current yes.
 // A switch, removal or deny has already taken effect when this runs, so an audit that fails is named beside that
 // result rather than hiding it.
-export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], bare: string[] = []): string[] {
+export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], verified?: string[]): string[] {
   try {
-    return activeCopies(home, homes, approvals, inventory, profiles).map((item) => (bare.some((folder) => path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep)) ? bareLine(item) : activeLine(item)));
+    // Restore passes the copies it verified a plugin for; only those are told to be reinstalled.
+    return activeCopies(home, homes, approvals, inventory, profiles).map((item) => (verified === undefined || verified.some((folder) => path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep)) ? activeLine(item) : bareLine(item)));
   } catch (error) {
     return [`the agents' copies could not be checked: ${errorMessage(error)}`];
   }
 }
 
-// A copy restore had no verified plugin to replace is not told to be reinstalled.
+// A copy restore verified no plugin to replace it with is not told to be reinstalled.
 const bareLine = ({ id, where }: { id: string; where: string }) => `${id} is still in ${where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
 
 export const activeLine = ({ id, where }: { id: string; where: string }) => `${id} is still in ${where}; remove that copy or reinstall the plugin there to take it out`;
@@ -175,7 +176,7 @@ export function restore(home: string, options: ApplyOptions): string[] {
   saveApprovals(home, []);
   const inventory: Inventory = new Map();
   const kept = new Map<string, Map<string, Buffer>>();
-  const bare: string[] = [];
+  const verified: string[] = [];
   try {
     writeProfilePlugins(home, [], inventory, kept);
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
@@ -184,28 +185,30 @@ export function restore(home: string, options: ApplyOptions): string[] {
     // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind
     // a link that leads nowhere, is named by restore.
     assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
-    return cleanAll(home, options, state, inventory, kept, bare);
+    return cleanAll(home, options, state, inventory, kept, verified);
   } catch (error) {
-    const left = stillActive(home, options.homes, [], new Map(), undefined, bare);
+    const left = stillActive(home, options.homes, [], new Map(), undefined, verified);
     if (left.length > 0 && error instanceof Error) error.message += `; ${left.join("; ")}`;
     throw error;
   }
 }
 
-function cleanAll(home: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer>>, bare: string[]): string[] {
+function cleanAll(home: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer>>, verified: string[]): string[] {
   const notices: string[] = [];
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
   // wrote and not from the disk after; a copy holding exactly that is clean, and a copy holding anything else, a
   // changed or moved reference included, is not. No entry from the writer, or one that cannot be read, is no verified
   // source: it excuses nothing, the copy is still checked, and Antigravity is not sent to install from it.
-  const baseline = new Map<string, { expected: Payload; problem: string | null }>();
+  const baseline = new Map<string, { expected: Payload; source: Payload; problem: string | null }>();
   const keptFor = (slug: string) => {
     let kept = baseline.get(slug);
     if (!kept) {
       const files = written.get(slug);
       const read = files ? readPayload(filesSource(files)) : null;
       const problem = !read ? `Packdeck wrote no plugin ${slug} to replace it with` : read.unreadable.length > 0 ? `Packdeck could not read ${read.unreadable.map((item) => item.file).join(", ")} as it wrote ${slug}` : null;
-      kept = { expected: { declarations: read && !problem ? read.declarations.filter((item) => item.reference) : [], files: new Map(), unreadable: [] }, problem };
+      const references = read && !problem ? read.declarations.filter((item) => item.reference) : [];
+      // The source adds the manifests the writer wrote, so what agy would install is held to the routes Packdeck wrote.
+      kept = { expected: { declarations: references, files: new Map(), unreadable: [] }, source: { declarations: references, files: new Map(), unreadable: [], routes: read?.routes ?? new Map() }, problem };
       baseline.set(slug, kept);
     }
     return kept;
@@ -220,17 +223,21 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     const copy = plainCopy(options.homes.gemini, gemini, slug);
     const present = copy === null ? [] : holding(copy, slug);
     if (copy !== null && present.length === 0) continue;
+    // The plugin agy would install from is read as it is now and held to what the writer wrote, manifests included. It is
+    // read before the ownership check, which stays the last check before agy is sent, since the read can outlast it.
+    let problem = copy === null ? null : keptFor(slug).problem;
+    if (copy !== null && problem === null) {
+      const found = unexpectedPayload(readPayload(folderSource(path.join(home, "generated", "marketplace", "plugins", slug))), keptFor(slug).source);
+      if (found.length > 0) problem = `Packdeck's plugin ${slug} is not the clean plugin Packdeck wrote where agy would install it from: ${found.map((item) => `${item.what} in ${item.file}`).join(", ")}`;
+    }
     const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
     if (refusal) notices.push(refusal);
     if (copy === null || refusal) continue;
-    // The plugin agy would install from is read as it is now, not only as the writer produced it.
-    const published = readPayload(folderSource(path.join(home, "generated", "marketplace", "plugins", slug)));
-    const problem = keptFor(slug).problem ?? (published.unreadable.length > 0 || published.routes!.size === 0 ? `Packdeck's plugin ${slug} cannot be read where agy would install it from` : null);
     if (problem) {
-      bare.push(copy);
       notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}, and was not replaced: ${problem}`);
       continue;
     }
+    verified.push(copy);
     if (!options.registerWithCli || !options.runner) {
       notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${path.join(home, "generated", "marketplace", "plugins", slug)} to replace it`);
     } else {
@@ -312,7 +319,7 @@ function cleanAll(home: string, options: ApplyOptions, state: StateFile, invento
     saveState(home, state);
   });
   // A copy named above also appears among the still active ones; each line is said once.
-  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, undefined, bare)])];
+  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, undefined, verified)])];
 }
 
 // Why restore writes nothing at the place Packdeck recorded for a settings file, or null when it can write there. A
@@ -493,7 +500,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const referring = new WeakSet<Buffer>();
     const write = (relative: string, bytes: Buffer | string, mode = 0o644) => {
       wrote.add(relative);
-      if (Buffer.isBuffer(bytes) && referring.has(bytes)) kept?.set(relative, bytes);
+      // The manifests are kept to say where an agent is sent, the references to say what the clean files hold on purpose.
+      if (MANIFESTS.includes(relative)) kept?.set(relative, Buffer.from(bytes));
+      else if (Buffer.isBuffer(bytes) && referring.has(bytes)) kept?.set(relative, bytes);
       if (dry) {
         dry.set(relative, Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes));
         return;
