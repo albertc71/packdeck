@@ -308,6 +308,47 @@ test("the summary of kept plugin parts names a hook declared in a chosen skill",
   assert.ok(fs.existsSync(path.join(files, "tools", "run.js")), "Save keeps the file the hook runs");
 });
 
+// A hook brings the whole folder its script sits in, except what Save leaves out: a skill left out inside that folder,
+// holding as many files as the limit allows, is neither saved nor counted, so the hook still brings its script.
+test("a skill left out inside a kept hook's folder spends none of the limit and the hook keeps its script", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "toolkit");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  const hooks = path.join(source, "hooks", "hooks.json");
+  const config = JSON.parse(fs.readFileSync(hooks, "utf8"));
+  config.hooks.Stop = [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/tools/run.js" }] }];
+  fs.writeFileSync(hooks, JSON.stringify(config));
+  fs.mkdirSync(path.join(source, "tools", "bulk"), { recursive: true });
+  fs.writeFileSync(path.join(source, "tools", "run.js"), "console.log(\"ran\");\n");
+  fs.writeFileSync(path.join(source, "tools", "bulk", "SKILL.md"), "---\nname: bulk\ndescription: Carry the bulk data.\n---\nCarry the bulk data.\n");
+  for (let index = 1; index < SUPPORT_LIMITS.files; index++) fs.writeFileSync(path.join(source, "tools", "bulk", `data${index}.txt`), `${index}\n`);
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const review = staged.choices.find((choice) => choice.name === "review-pr")!;
+  const engine = engineFromEnv(env);
+  engine.validateDraft(staged.id, { selection: [review.code] });
+  const files = packFilesRoot(home, engine.confirmDraft(staged.id).id);
+  assert.ok(fs.existsSync(path.join(files, "tools", "run.js")), "the kept hook's script is saved");
+  assert.equal(fs.existsSync(path.join(files, "tools", "bulk")), false);
+});
+
+// A chosen skill under no plugin manifest is read with its own folder as its root, as a profile's plugin reads it, so
+// the summary names the hook its front matter declares.
+test("the summary of kept plugin parts names a hook declared in a chosen skill under no plugin manifest", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "checker");
+  fs.mkdirSync(path.join(source, "skills", "check", "tools"), { recursive: true });
+  fs.writeFileSync(path.join(source, "skills", "check", "SKILL.md"), `---\nname: check\ndescription: Check the open file.\nhooks: ${JSON.stringify({ PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/tools/run.js" }] }] })}\n---\nCheck the open file.\n`);
+  fs.writeFileSync(path.join(source, "skills", "check", "tools", "run.js"), "console.log(\"checked\");\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  assert.deepEqual(staged.pluginParts?.kept, ["hooks"]);
+});
+
 test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
