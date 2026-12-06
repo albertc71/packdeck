@@ -1136,29 +1136,32 @@ for (const stop of [
   });
 }
 
-// A tool server entry Packdeck cannot read is passed over with a check for a stop, as a readable one is, whether it
-// sits in a front matter list or map or in a config file's map, so a run of such entries cannot carry the walk past a
-// stop. Each entry's value is a list, which passing it over looks at, and that tells the entries apart.
+// A hook or tool server entry Packdeck cannot read is passed over with a check for a stop, as a readable one is, at
+// each level it can sit - a hook event, a group under it, a hook in a group, a tool server in a front matter list or
+// map or in a config file's map - so a run of such entries cannot carry the walk past a stop. Each entry carries a
+// marker word, in a list or under the key m, which passing it over looks at, and that tells the entries apart.
+const marked = (index: number) => `"packdeck-malformed-${index}"`;
+const unreadableRun = (text: (index: number) => string, join: string) => Array.from({ length: 300 }, (_, index) => text(index)).join(join);
+const inSkill = (key: string, value: string) => [{ name: "SKILL.md", data: Buffer.from(`---\nname: many\ndescription: Serve many notes.\n${key}:${value}---\nServe many notes.\n`) }];
 for (const form of [
-  { name: "a front matter list", file: "SKILL.md", text: (index: number) => `  - {"server${index}": ["packdeck-malformed-${index}"]}\n` },
-  { name: "a front matter map", file: "SKILL.md", text: (index: number) => `  "server${index}": ["packdeck-malformed-${index}"]\n` },
-  { name: "a config file's map", file: ".mcp.json", text: (index: number) => `"server${index}": ["packdeck-malformed-${index}"]` },
+  { name: "hook events", files: inSkill("hooks", ` {${unreadableRun((index) => `"Event${index}": {"m": ${marked(index)}}`, ", ")}}\n`) },
+  { name: "hook groups", files: inSkill("hooks", ` {"Stop": [${unreadableRun((index) => `[${marked(index)}]`, ", ")}]}\n`) },
+  { name: "hooks in a group", files: inSkill("hooks", ` {"Stop": [{"hooks": [${unreadableRun((index) => `[${marked(index)}]`, ", ")}]}]}\n`) },
+  { name: "tool servers in a front matter list", files: inSkill("mcpServers", `\n${unreadableRun((index) => `  - {"server${index}": [${marked(index)}]}\n`, "")}`) },
+  { name: "tool servers in a front matter map", files: inSkill("mcpServers", `\n${unreadableRun((index) => `  "server${index}": [${marked(index)}]\n`, "")}`) },
+  {
+    name: "tool servers in a config file's map",
+    files: [{ name: "SKILL.md", data: Buffer.from("---\nname: many\ndescription: Serve many notes.\n---\nServe many notes.\n") }, { name: ".mcp.json", data: Buffer.from(`{"mcpServers": {${unreadableRun((index) => `"server${index}": [${marked(index)}]`, ", ")}}}`) }],
+  },
 ]) {
   for (const stop of [
     { name: "a cancel marker", jump: 1000, expected: /import cancelled/, cancel: true },
     { name: "the two-minute limit", jump: 3 * 60 * 1000, expected: /took too long/, cancel: false },
   ]) {
-    test(`${stop.name} arriving while unreadable tool servers in ${form.name} are passed over for the plugin parts Save keeps stops before the next one, and removes its scratch`, async (t) => {
+    test(`${stop.name} arriving while unreadable ${form.name} are passed over for the plugin parts Save keeps stops before the next one, and removes its scratch`, async (t) => {
       const { dir, env } = workspace();
       t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-      const entries = Array.from({ length: 300 }, (_, index) => form.text(index));
-      const files = form.file === ".mcp.json"
-        ? [
-          { name: "SKILL.md", data: Buffer.from("---\nname: many\ndescription: Serve many notes.\n---\nServe many notes.\n") },
-          { name: ".mcp.json", data: Buffer.from(`{"mcpServers": {${entries.join(", ")}}}`) },
-        ]
-        : [{ name: "SKILL.md", data: Buffer.from(`---\nname: many\ndescription: Serve many notes.\nmcpServers:\n${entries.join("")}---\nServe many notes.\n`) }];
-      const bytes = tarGz([...files, { name: ".claude-plugin/plugin.json", data: Buffer.from(JSON.stringify({ name: "many" })) }]);
+      const bytes = tarGz([...form.files, { name: ".claude-plugin/plugin.json", data: Buffer.from(JSON.stringify({ name: "many" })) }]);
       const { network } = stubNetwork({ "https://example.com/skills.tar.gz": { body: bytes } });
       let id = "";
       const passed = new Set<string>();
@@ -1167,8 +1170,10 @@ for (const form of [
       Error.stackTraceLimit = 40;
       t.after(() => { Error.stackTraceLimit = limit; });
       const original = Array.isArray;
+      const markerOf = (target: unknown): unknown => (original(target) ? target[0] : target && typeof target === "object" ? (target as { m?: unknown }).m : undefined);
       t.mock.method(Array, "isArray", (target: unknown) => {
-        const entry = original(target) && typeof target[0] === "string" && /^packdeck-malformed-\d+$/.test(target[0]) ? target[0] : null;
+        const marker = markerOf(target);
+        const entry = typeof marker === "string" && /^packdeck-malformed-\d+$/.test(marker) ? marker : null;
         if (entry !== null && !passed.has(entry)) {
           const stack = new Error().stack ?? "";
           if (/\bat retainedParts \(/.test(stack) && !/\bat gateFrontMatter \(/.test(stack)) {
