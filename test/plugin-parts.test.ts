@@ -2915,6 +2915,207 @@ test("restore sends Antigravity nothing when the plugin it would install is not 
   }
 });
 
+// The order restore must follow before it hands agy a plugin to install, written as the spec this replays: the plugin
+// is read, the copy is shown to be Packdeck's, the plugin is read again, and the copy is looked at last. A change to
+// either side at any of those looks, up to the last, sends no install. What happens after the last look, between it
+// and the native command, cannot be observed from here; the test stops there.
+test("restore sends Antigravity no install when either side changes at any look it takes before the handoff", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const kit = path.join(root, "kit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
+  const homes = defaultHomes(root);
+  const installs: string[] = [];
+  let tamper = false;
+  const runner: CommandRunner = {
+    run: (agent, args) => {
+      if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
+        installs.push(args[2]);
+        const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+        fs.rmSync(copy, { recursive: true, force: true });
+        fs.cpSync(args[2], copy, { recursive: true });
+        const agentFile = path.join(copy, "agents", "release-manager.md");
+        if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
+      }
+      return success;
+    },
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+  const pack = engine.add(kit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const published = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const inside = (file: string, folder: string) => file === path.resolve(folder) || file.startsWith(path.resolve(folder) + path.sep);
+  const lstat = fs.lstatSync;
+  const prepare = () => {
+    fs.rmSync(copy, { recursive: true, force: true });
+    tamper = true;
+    engine.on("Work");
+    tamper = false;
+    installs.length = 0;
+  };
+
+  // The looks restore takes: every lstat of the published plugin or the copy, in order, until the install.
+  const looks: ("source" | "copy")[] = [];
+  prepare();
+  fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+    const where = path.resolve(String(file));
+    if (installs.length === 0) {
+      if (inside(where, published)) looks.push("source");
+      else if (inside(where, copy)) looks.push("copy");
+    }
+    return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+  }) as typeof fs.lstatSync;
+  try {
+    engine.restore();
+  } finally {
+    fs.lstatSync = lstat;
+  }
+  assert.equal(installs.length, 1, "an unchanged pair is installed");
+  // Runs of looks at one side, in the order restore takes them: the copy is listed, the plugin read, the copy shown to be
+  // Packdeck's, the plugin read again, the copy looked at last.
+  const runs: { side: "source" | "copy"; first: number; last: number }[] = [];
+  looks.forEach((side, index) => {
+    const run = runs[runs.length - 1];
+    if (run?.side === side) run.last = index;
+    else runs.push({ side, first: index, last: index });
+  });
+  assert.deepEqual(runs.map((run) => run.side), ["copy", "source", "copy", "source", "copy"]);
+  const lastCopy = runs[4].last;
+  const lastSource = runs[3].last;
+  // The first, a middle and the last look of every run after the first.
+  const points = [...new Set(runs.slice(1).flatMap((run) => [run.first, Math.floor((run.first + run.last) / 2), run.last]))];
+
+  const changes: Record<string, (target: string) => void> = {
+    "a manifest is gone": (target) => fs.rmSync(path.join(target, "plugin.json")),
+    "a reference is missing": (target) => {
+      const file = path.join(target, "agents", "release-manager.md");
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/mcpServers: .*\n/, ""));
+    },
+    "a command is gone": (target) => fs.rmSync(path.join(target, "commands"), { recursive: true, force: true }),
+    "the copy is gone": () => fs.rmSync(copy, { recursive: true, force: true }),
+    "the copy is replaced": () => {
+      fs.rmSync(copy, { recursive: true, force: true });
+      fs.mkdirSync(path.join(copy, "agents"), { recursive: true });
+      fs.writeFileSync(path.join(copy, "agents", "release-manager.md"), "mine\n");
+    },
+  };
+  const failures: string[] = [];
+  for (const [name, change] of Object.entries(changes)) {
+    for (const point of points) {
+      // A change after the last look at a side, which comes just before the file it changes is read or the install is sent,
+      // falls past what the order observes.
+      const side = name.startsWith("the copy") ? "copy" : "source";
+      if (point > (side === "copy" ? lastCopy : lastSource - 1)) continue;
+      prepare();
+      let count = -1;
+      let fired = false;
+      fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+        const where = path.resolve(String(file));
+        if (!fired && installs.length === 0 && (inside(where, published) || inside(where, copy))) {
+          count += 1;
+          if (count === point) {
+            fired = true;
+            change(published);
+          }
+        }
+        return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+      }) as typeof fs.lstatSync;
+      try {
+        engine.restore();
+      } finally {
+        fs.lstatSync = lstat;
+      }
+      if (!fired || installs.length > 0) failures.push(`${name} at look ${point}: ${fired ? "installed anyway" : "never fired"}`);
+    }
+  }
+  assert.deepEqual(failures, []);
+});
+
+// Without the agent command, restore tells you to install the plugin itself, and says so only after its last check of
+// that plugin and of the Antigravity home, not when it first finds the copy.
+test("restore advises installing the plugin only while the plugin is still the clean one at the end", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const kit = path.join(root, "kit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
+  const homes = defaultHomes(root);
+  let tamper = true;
+  const runner: CommandRunner = {
+    run: (agent, args) => {
+      if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
+        const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+        fs.rmSync(copy, { recursive: true, force: true });
+        fs.cpSync(args[2], copy, { recursive: true });
+        const agentFile = path.join(copy, "agents", "release-manager.md");
+        if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
+      }
+      return success;
+    },
+  };
+  const installer = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+  const pack = installer.add(kit);
+  installer.createProfile("Work");
+  installer.addToProfile("Work", pack.id);
+  installer.on("Work");
+  tamper = false;
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const published = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const advised = (lines: string[]) => lines.some((line) => line.includes(`run agy plugin install ${published} to replace it`));
+  const inside = (file: string, folder: string) => file === path.resolve(folder) || file.startsWith(path.resolve(folder) + path.sep);
+  const lstat = fs.lstatSync;
+
+  const looks: ("source" | "copy")[] = [];
+  fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+    const where = path.resolve(String(file));
+    if (inside(where, published)) looks.push("source");
+    else if (inside(where, copy)) looks.push("copy");
+    return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+  }) as typeof fs.lstatSync;
+  let lines: string[];
+  try {
+    lines = engine.restore();
+  } finally {
+    fs.lstatSync = lstat;
+  }
+  assert.ok(advised(lines), lines.join("\n"));
+
+  // The same restore with the Antigravity home made a link on the first look after the last look at the copy, which is
+  // the audit's: the advice is withdrawn, since the home it was given for is no longer the one checked.
+  tamper = true;
+  installer.on("Work");
+  tamper = false;
+  const runs = looks.reduce<string[]>((all, side) => (all[all.length - 1] === side ? all : [...all, side]), []);
+  const final = looks.length - 1 - [...looks].reverse().findIndex((side) => side === "copy");
+  const audit = looks.findIndex((side, index) => index > final && side === "source");
+  assert.ok(audit > 0, `${runs.join(",")}`);
+  let count = -1;
+  let fired = false;
+  fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
+    const where = path.resolve(String(file));
+    if (inside(where, published) || inside(where, copy)) {
+      count += 1;
+      if (count === audit && !fired) {
+        fired = true;
+        fs.renameSync(homes.gemini, `${homes.gemini}-moved`);
+        fs.symlinkSync(`${homes.gemini}-moved`, homes.gemini, "junction");
+      }
+    }
+    return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+  }) as typeof fs.lstatSync;
+  try {
+    lines = engine.restore();
+  } finally {
+    fs.lstatSync = lstat;
+  }
+  assert.ok(fired);
+  assert.ok(!advised(lines), lines.join("\n"));
+});
+
 // Restore says only that a location it could not check was not checked, and gives removal advice for a plugin copy only.
 test("restore names a location it could not check without telling you to remove it", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
@@ -3362,8 +3563,9 @@ test("an earlier agent home with a folder above it now a link is named rather th
   fs.renameSync(agents, path.join(root, "agents-moved"));
   fs.symlinkSync(elsewhere, agents, "junction");
   const notices = open(homes.gemini).restore();
-  assert.ok(notices.includes(`copies Packdeck cannot check, since a folder on the way to this agent home Packdeck wrote to is now a link or cannot be read is still in ${place}; remove that copy or reinstall the plugin there to take it out`), notices.join("\n"));
+  assert.ok(notices.includes(`copies Packdeck cannot check, since a folder on the way to this agent home Packdeck wrote to is now a link or cannot be read at ${place} could not be checked, so Packdeck does not know what it holds`), notices.join("\n"));
   assert.ok(!notices.some((line) => line.includes("mcp_config.json")), notices.join("\n"));
+  assert.ok(!notices.some((line) => line.includes("remove it to take it out") || line.includes("remove that copy")), notices.join(String.fromCharCode(10)));
 });
 
 // Restore is how every yes is taken back: Grok's settings protection stops it changing agents' settings, but not
