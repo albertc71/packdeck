@@ -4267,6 +4267,38 @@ test("restore names a plugin whose version could not be read and still finishes"
   assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files")), lines.join(String.fromCharCode(10)));
 });
 
+// One plugin's refused version read, and a staging cleanup that fails after it, skip that plugin alone: the sibling plugin
+// is still rewritten from the pack, and the skip names the cleanup failure beside its cause.
+test("restore still rewrites a sibling plugin after one plugin's version read is refused and its cleanup fails", (t) => {
+  const { homes, engine, notes, pack, plugin } = withRunner(t, () => {});
+  engine.createProfile("Home");
+  engine.addToProfile("Home", pack.id);
+  const sibling = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-home");
+  fs.cpSync(plugin, sibling, { recursive: true });
+  fs.writeFileSync(path.join(sibling, ".codex-plugin", "plugin.json"), "stale");
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const list = fs.readdirSync;
+  const remove = fs.rmSync;
+  let failed = false;
+  t.mock.method(fs, "readdirSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    if (!failed && String(file).includes("pd-work.next") && new Error().stack?.includes("contentHash")) {
+      failed = true;
+      throw Object.assign(new Error("denied"), { code: "EACCES" });
+    }
+    return (list as (...args: unknown[]) => unknown)(file, ...rest);
+  });
+  t.mock.method(fs, "rmSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    if (failed && String(file).endsWith("pd-work.next")) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    return (remove as (...args: unknown[]) => unknown)(file, ...rest);
+  });
+  const lines = engine.restore();
+  assert.ok(failed);
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files") && line.includes("could not be cleaned")), lines.join(String.fromCharCode(10)));
+  assert.ok(!lines.some((line) => line.includes("pd-home") && line.includes("did not rewrite")), lines.join(String.fromCharCode(10)));
+  assert.notEqual(fs.readFileSync(path.join(sibling, ".codex-plugin", "plugin.json"), "utf8"), "stale", "the later plugin was rewritten");
+});
+
 // A different plain file in the listed file's place when it is opened is refused, not read into the version.
 test("restore refuses a version read that opens a different file than the one listed", (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
