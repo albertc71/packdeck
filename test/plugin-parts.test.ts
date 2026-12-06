@@ -4244,6 +4244,53 @@ for (const moment of ["listing", "opening a file"] as const) {
   });
 }
 
+// A version read that fails on a listing or a file is an unverified output of that one plugin: it is named, the published
+// plugin stays as it was, and restore itself finishes instead of throwing out of the rewrite loop.
+test("restore names a plugin whose version could not be read and still finishes", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const before = fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8");
+  const list = fs.readdirSync;
+  let failed = false;
+  t.mock.method(fs, "readdirSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    if (!failed && String(file).includes("pd-work.next") && new Error().stack?.includes("contentHash")) {
+      failed = true;
+      throw Object.assign(new Error("denied"), { code: "EACCES" });
+    }
+    return (list as (...args: unknown[]) => unknown)(file, ...rest);
+  });
+  const lines = engine.restore();
+  assert.ok(failed);
+  assert.equal(fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"), before, "the plugin was not republished");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files")), lines.join(String.fromCharCode(10)));
+});
+
+// A different plain file in the listed file's place when it is opened is refused, not read into the version.
+test("restore refuses a version read that opens a different file than the one listed", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const before = fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8");
+  const open = fs.openSync;
+  let swapped = false;
+  t.mock.method(fs, "openSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    if (!swapped && String(file).includes("pd-work.next") && !String(file).endsWith(".swap") && new Error().stack?.includes("contentHash")) {
+      swapped = true;
+      const other = `${String(file)}.swap`;
+      fs.writeFileSync(other, "different");
+      fs.renameSync(other, String(file));
+    }
+    return (open as (...args: unknown[]) => unknown)(file, ...rest);
+  });
+  const lines = engine.restore();
+  assert.ok(swapped);
+  assert.equal(fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"), before, "the plugin was not republished");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files")), lines.join(String.fromCharCode(10)));
+});
+
 // A staging folder that is gone is named as gone, not as replaced.
 test("restore names a staging folder that disappeared as gone, not replaced", (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
@@ -4412,7 +4459,7 @@ test("an Antigravity install is not recorded for a home that leads elsewhere by 
   const { effects } = engine.on("Work");
   const recorded = Object.keys(JSON.parse(fs.readFileSync(path.join(homes.packdeck, "state.json"), "utf8")).antigravityCopies ?? {});
   assert.deepEqual(recorded.filter((key) => key.startsWith(fs.realpathSync.native(second))), []);
-  assert.ok(effects.includes(`Antigravity's copy at ${path.join(fs.realpathSync.native(first), "plugins", "pd-work")} could not be checked after its install, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck does not count it as its own; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.ok(effects.includes(`Antigravity's copy at ${path.join(fs.realpathSync.native(first), "plugins", "pd-work")} could not be checked after its install, since the Antigravity home now leads elsewhere, a folder on the way to it is a link, or the way to it could not be resolved, so Packdeck does not count it as its own; it may still run hooks or tool servers`), effects.join("\n"));
 });
 
 // agy opens the Antigravity home by its usual route, so once that route leads to another folder than the one whose
@@ -4446,7 +4493,7 @@ test("agy is sent nothing once the Antigravity home leads to another folder than
   assert.deepEqual(sent.filter((args) => args.includes("pd-work") || args.some((arg) => arg.endsWith("pd-work"))), []);
   assert.ok(!fs.existsSync(path.join(second, "plugins", "pd-work")));
   const copy = path.join(fs.realpathSync.native(first), "plugins", "pd-work");
-  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere, a folder on the way to it is a link, or the way to it could not be resolved, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
 });
 
 // Codex's settings are written only where no copy of a profile's plugin is one this library cannot verify it
@@ -4543,7 +4590,7 @@ test("agy does not switch a taken-over native plugin once the Antigravity home l
   assert.deepEqual(sent.filter((args) => args.includes("toolbelt")), []);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(second, "config.json"), "utf8")).plugins.toolbelt, { enabled: false });
   const copy = path.join(fs.realpathSync.native(first), "plugins", "toolbelt");
-  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere or a folder on the way to it is a link, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere, a folder on the way to it is a link, or the way to it could not be resolved, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
 });
 
 // A version folder of Codex's cache that is a link is a copy Packdeck cannot check: never absent, so a switch with
