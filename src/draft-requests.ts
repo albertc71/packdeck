@@ -290,7 +290,7 @@ function markdownBlocks(text: string): { excerpts: { format: string; body: strin
         containers.push({ quote: false, width: used });
         // An item that closes the previous item's container is that list's next item, whatever its number, so it
         // starts a block; inside the same container a number other than 1 only continues the paragraph.
-        starts = /^ *(?:[-*+]|1[.)])$/.test(item[1]) || (closed && containers.length === entered.kept + 1);
+        starts = starts || /^ *(?:[-*+]|1[.)])$/.test(item[1]) || (closed && containers.length === entered.kept + 1);
       } else break;
       rest = rest.slice(used);
     }
