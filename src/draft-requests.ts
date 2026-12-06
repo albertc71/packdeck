@@ -241,15 +241,16 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
   // How many of the marks, outermost first, the line carries, and the line after them. The line's indentation is
   // counted once and consumed by offset, and a line with nothing left to read jumps to the next quote mark, whose
   // position quotes lists, so a deep nesting costs a line no more than its own length.
-  const enter = (line: string, marks: Mark[], quotes: number[]): { kept: number; rest: string } => {
+  const enter = (line: string, marks: Mark[], quotes: number[], count = marks.length): { kept: number; rest: string } => {
     let last = line.length;
     while (last > 0 && /\s/.test(line[last - 1])) last--;
     const QUOTE = / {0,3}>[ \t]?/y;
     let at = 0;
     let run = -1;
     let seen = 0;
-    for (const [kept, mark] of marks.entries()) {
-      if (at >= last) return { kept: quotes[seen] ?? marks.length, rest: "" };
+    for (let kept = 0; kept < count; kept++) {
+      const mark = marks[kept];
+      if (at >= last) return { kept: Math.min(quotes[seen] ?? count, count), rest: "" };
       if (mark.quote) {
         QUOTE.lastIndex = at;
         if (!QUOTE.test(line)) return { kept, rest: line.slice(at) };
@@ -261,7 +262,7 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
         at += mark.width;
       }
     }
-    return { kept: marks.length, rest: line.slice(at) };
+    return { kept: count, rest: line.slice(at) };
   };
   // The containers a line outside a fence sits in, outermost first, quotes and list items in the order they nest. A
   // fence belongs to all of them, its opener's own included, so it ends where any of them does, whichever way a
@@ -292,7 +293,7 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
     const line = columns(piece.endsWith("\r") ? piece.slice(0, -1) : piece);
     // The HTML block's closer is looked for, and the split-closer state advanced, on the same content: what is left of
     // the line after the containers the block belongs to, whatever inner containers a fence has opened inside it.
-    const owner = htmlClose === null ? null : enter(line, containers.slice(0, htmlDepth), quoteAt.filter((index) => index < htmlDepth));
+    const owner = htmlClose === null ? null : enter(line, containers, quoteAt, htmlDepth);
     if (htmlClose === preCloser && owner!.kept >= htmlDepth) { preStart = preNext; preNext = preScan(owner!.rest, preStart, scanTarget).state; }
     if (open) {
       const { kept, rest } = enter(line, open.marks, open.quotes);
@@ -816,6 +817,9 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       rawSeen.set(name, n);
       // A verified opening tag is one token whether or not a closer follows, so its attribute text is never read as markup;
       // the closer must fit the owning block whole.
+      // A closer split over lines ends at a `>` that must be content, not a quote marker of a continuation line.
+      while (n < ends.length && !realCloser(text, at, ends[n])) n++;
+      rawSeen.set(name, n);
       at = bodyAt === -1 ? at + 1 : n < ends.length && ends[n].at + ends[n].length <= limit ? ends[n].at + ends[n].length : bodyAt;
     } else {
       START_TAG.lastIndex = at;
@@ -984,6 +988,23 @@ function quoteDepth(text: string, at: number): number {
 // An angle-bracket link that starts with a local root and was not cleaned, as one that closes is, has no known end.
 const AT_ANGLE_OPEN = new RegExp(String.raw`${AT_LINK}<`, "g");
 const openAngleLink = (text: string) => [...text.matchAll(AT_ANGLE_OPEN)].some((match) => localStart(text, match.index + match[0].length, BOUNDED_START));
+// The quote markers on a line between two positions, list markers and indentation aside.
+function markersBetween(text: string, from: number, to: number): number {
+  let count = 0;
+  for (let i = from; i < to; i++) {
+    if (text[i] === ">") count++;
+    else if (!/[ \t\-+*\d.)]/.test(text[i])) break;
+  }
+  return count;
+}
+// A raw-text closer that runs over lines is real only when its `>` stands beyond the quote markers of its own line.
+function realCloser(text: string, opener: number, end: { at: number; length: number }): boolean {
+  const last = end.at + end.length - 1;
+  const lineStart = text.lastIndexOf("\n", last) + 1;
+  if (lineStart <= end.at) return true;
+  const openerLine = text.lastIndexOf("\n", opener) + 1;
+  return markersBetween(text, lineStart, last + 1) > markersBetween(text, openerLine, opener);
+}
 // The quote markers on the line holding a position, counted once per line however many links it holds, for
 // positions that only move forward.
 function lineQuotes(text: string): (position: number) => number {
