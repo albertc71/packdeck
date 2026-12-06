@@ -203,19 +203,22 @@ function settingsCredential(text: string, relative: string, continuedOnly = fals
 // Both readers follow where an HTML block ends. The markup reader takes the lines inside one as its text, while the
 // credential reader keeps reading quotes, items and fences inside, so settings there are screened; a fence opened
 // inside a block ends with it, so it cannot take in a settings excerpt that follows.
-function markdownBlocks(text: string, markup = false): { excerpts: { format: string; body: string }[]; code: [number, number][]; html: [number, number][]; pre: [number, number][]; breaks: number[] } {
+function markdownBlocks(text: string, markup = false): { excerpts: { format: string; body: string }[]; code: [number, number][]; html: [number, number][]; pre: [number, number, number][]; breaks: number[] } {
   const found: { format: string; body: string }[] = [];
   const code: [number, number][] = [];
   // HTML blocks, from the opening line to the closing delimiter, or to where the quote or item holding them ends. The
   // pairing pass skips those whose text is not markup; a pre element's tags are real, so its ranges are kept apart,
   // and Markdown inline syntax does not apply inside them.
   const html: [number, number][] = [];
-  const pre: [number, number][] = [];
+  // Each pre range also holds how many quote markers its owner strips from a line, which a line's literal leading
+  // punctuation inside the element does not change.
+  const pre: [number, number, number][] = [];
   let htmlFrom = 0;
+  let htmlQuotes = 0;
   let htmlText = false;
   // The container depth that owns the open HTML block: marks entered inside it end with the block, never before it.
   let htmlDepth = 0;
-  const endHtml = (to: number) => { (htmlText ? html : pre).push([htmlFrom, to]); };
+  const endHtml = (to: number) => { if (htmlText) html.push([htmlFrom, to]); else pre.push([htmlFrom, to, htmlQuotes]); };
   // The text position just after the first match of a delimiter in a line's rest, which is a suffix of the line with
   // its tabs written out as columns, so a column is walked back to the character it came from.
   const after = (from: number, piece: string, line: string, rest: string, re: RegExp, skip = 0) => {
@@ -387,7 +390,12 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
           htmlText = kind !== PRE;
           htmlFrom = from;
           htmlDepth = containers.length;
-        } else if (kind >= 4) (kind === PRE ? pre : html).push([from, after(from, piece, line, rest, preCloser, HTML_CLOSE[kind][0].exec(rest)![0].length)]);
+          htmlQuotes = containers.filter((mark) => mark.quote).length;
+        } else if (kind >= 4) {
+          const end = after(from, piece, line, rest, preCloser, HTML_CLOSE[kind][0].exec(rest)![0].length);
+          if (kind === PRE) pre.push([from, end, containers.filter((mark) => mark.quote).length]);
+          else html.push([from, end]);
+        }
       }
       if (!blank && /^ */.exec(rest)![0].length >= 4 && (codeMayStart || containers.length > depth) && !inHtml) {
         literal(from, next);
@@ -824,7 +832,7 @@ function namespacedClosers(text: string): { index: number; tag: string }[] {
       if (bodyAt !== -1) {
         if (at < lineFrom) { lineFrom = 0; lineNext = text.indexOf("\n"); }
         while (lineNext !== -1 && lineNext < at) { lineFrom = lineNext + 1; lineNext = text.indexOf("\n", lineFrom); }
-        if (lineFrom !== quotesLine) { quotesLine = lineFrom; quotes = markersBetween(text, lineFrom, at); }
+        if (lineFrom !== quotesLine) { quotesLine = lineFrom; quotes = inPre ? pre[preAt][2] : markersBetween(text, lineFrom, at); }
         while (n < ends.length && ends[n] < limit) {
           if (ends[n] >= bodyAt) {
             close = closerEnd(text, ends[n] + 2 + name.length, quotes, limit);
