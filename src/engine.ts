@@ -5,7 +5,7 @@ import path from "node:path";
 import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
-import { homesFromEnv, packDir, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, homesFromEnv, packDir, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { quarantineSkill, restoreQuarantinedSkill } from "./quarantine.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
@@ -406,12 +406,28 @@ export function openEngine(options: EngineOptions) {
 
         if (configOps.length > 0) {
           const existingSwitches = loadSwitches(options.home);
-          const isSameSwitch = (a: SkillSwitch, b: SkillSwitch) =>
-            a.packId === b.packId &&
-            a.name === b.name &&
-            (a.relativePath ?? "") === (b.relativePath ?? "") &&
-            (a.harness ?? "") === (b.harness ?? "");
-          const remaining = existingSwitches.filter((item) => !configOps.some((op) => isSameSwitch(item, op)));
+          const matchesOp = (item: SkillSwitch, op: SkillSwitch) => {
+            if (item.packId !== op.packId || item.name !== op.name) return false;
+            if (op.enabled) {
+              return (!item.relativePath || !op.relativePath || item.relativePath === op.relativePath) &&
+                (!item.harness || !op.harness || item.harness === op.harness);
+            }
+            return (item.relativePath ?? "") === (op.relativePath ?? "") && (item.harness ?? "") === (op.harness ?? "");
+          };
+          const remaining: SkillSwitch[] = [];
+          for (const item of existingSwitches) {
+            const matched = configOps.filter((op) => matchesOp(item, op));
+            if (matched.length === 0) {
+              remaining.push(item);
+              continue;
+            }
+            if (!item.harness && !item.enabled && matched.some((op) => op.enabled && op.harness)) {
+              const enabledHarnesses = new Set(matched.filter((op) => op.enabled && op.harness).map((op) => op.harness!));
+              for (const other of configHarnessesForRoot(item.packId)) {
+                if (!enabledHarnesses.has(other)) remaining.push({ ...item, harness: other });
+              }
+            }
+          }
           const pending = [...remaining, ...configOps];
           report = apply(options.home, options, { switches: pending });
           const saved = pending.filter((item) => !item.enabled);
