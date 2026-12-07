@@ -913,7 +913,7 @@ export function checkImport(home: string, id: string, review?: { kind: "security
 }
 
 // The files a review request may share: the skill files of the chosen skills (all of them before a selection),
-// without the nested skills left out. The file-sharing answer allows skill files only, so a license, manifest or
+// without the nested skills left out, those a source@skill import hides included. The file-sharing answer allows skill files only, so a license, manifest or
 // other plugin part stays on this computer.
 export function reviewFilesOfImport(home: string, id: string) {
   const dir = directory(home, id);
@@ -930,7 +930,9 @@ export function reviewFilesOfImport(home: string, id: string) {
   // Git writes a link as a plain file holding its target, a path that may name a place on the author's computer.
   const links = new Set((draft.links ?? []).map((link) => link.replaceAll("\\", "/")));
   const parts = partFilesOf(home, draft);
-  const wanted = listTree(files).filter((relative) => !links.has(relative) && skillFileOf(draft.choices, relative, chosen, parts, false, draft.subpath));
+  // A skill a source@skill import hides owns its folder as any nested skill does, and is never chosen.
+  const owners = [...draft.choices, ...(draft.hidden ?? []).map((folder, index) => ({ code: `hidden-${index + 1}`, folder }))];
+  const wanted = listTree(files).filter((relative) => !links.has(relative) && skillFileOf(owners, relative, chosen, parts, false, draft.subpath));
   return { draft, skills: chosen, ...shareFiles(files, wanted) };
 }
 
@@ -947,7 +949,7 @@ const PLUGIN_FOLDER = /(?:^|\/)\.(?:claude|codex|cursor)-plugin(?:\/|$)/i;
 // folder in. A skill build is known to hold one skill and nothing else, so standalone is true for it and its folder
 // may be named commands, agents or hooks. root is the folder the source was imported from, such as a repository's
 // subfolder, whose files keep their repository paths: the conventional parts sit at the top of that folder.
-export function skillFileOf(choices: ImportDraft["choices"], relative: string, chosen: string[], parts: Set<string>, standalone = false, root = ""): boolean {
+export function skillFileOf(choices: { code: string; folder: string }[], relative: string, chosen: string[], parts: Set<string>, standalone = false, root = ""): boolean {
   const top = root.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
   const local = top && relative.startsWith(`${top}/`) ? relative.slice(top.length + 1) : relative;
   if (parts.has(relative) || PLUGIN_FOLDER.test(relative) || (!standalone && SOURCE_PART.test(local))) return false;
