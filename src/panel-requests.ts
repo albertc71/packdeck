@@ -1,3 +1,4 @@
+import os from "node:os";
 import { engineFromEnv } from "./engine.ts";
 import { EFFECTS } from "./apply.ts";
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
@@ -204,7 +205,8 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.draft.import": ({ source, entry }: { source: string; entry?: string }) => imports.start(source, entry),
     "packdeck.draft.wait": ({ id }: { id: string }) => imports.wait(id),
     "packdeck.draft.folder": ({ path }: { path: string }) => {
-      const draft = engine.stageFolder(path);
+      // A path typed into the app reaches no shell, so ~ is expanded here as a shell would.
+      const draft = engine.stageFolder(/^~[\\/]/.test(path) ? os.homedir() + path.slice(1) : path);
       engine.threads.create(draft.id, "import", path);
       return draft;
     },

@@ -777,6 +777,9 @@ test('AI Studio builds a skill by copy and paste: the whole request, Save off wh
   const review = () => doc.querySelector('[aria-label=Review]')!;
   assert.match(review().querySelector('[aria-label=Findings]')!.textContent!, /release-notes\/SKILL\.md.*Blocker.*line 8/s);
   assert.match(review().textContent!, /Built with AI/);
+  // The approved plan's review shows the reply's files, each with its size on disk.
+  const size = Buffer.byteLength(hidden.files[0].text, 'utf8');
+  assert.deepEqual([...review().querySelectorAll('[aria-label="Files in this build"] li')].map(node => node.textContent), [`release-notes/SKILL.md${size} bytes`]);
   assert.equal(button('Save to library').disabled, true);
   assert.match(review().textContent!, /Save stays off while a blocker stands/);
 
