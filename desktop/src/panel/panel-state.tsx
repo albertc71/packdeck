@@ -4,7 +4,6 @@ import { flushSync } from "react-dom"
 import { frontMatter, report, request, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 
 export type View = "profiles" | "skills" | "settings"
-export type LegacyView = View | "installed" | "library"
 export type SkillsMode = "packs" | "all"
 export type SkillsLayout = "grid" | "list"
 export type Filter = "all" | "github" | "installed" | "overrides"
@@ -42,11 +41,11 @@ export type State = {
   confirmRestore: boolean
   fingerprints: unknown
   reader: { pack: string; skill: string; relativePath?: string; from: View; key?: string } | null
+  readerError: string
   inspectorTab: InspectorTab
   files: string[]
   file: string
   text: string | null
-  mode: "rendered" | "raw"
 }
 
 // The panel counts as busy until its first snapshot arrives.
@@ -57,7 +56,7 @@ const initial: State = {
   skillsSource: "all", skillsTag: "all", selectedKeys: [], paletteOpen: false, customRootInput: "",
   add: false, create: false,
   source: "", folders: "", name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmRestore: false,
-  fingerprints: null, reader: null, inspectorTab: "rendered", files: [], file: "", text: null, mode: "rendered",
+  fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
 }
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
@@ -171,11 +170,7 @@ function usePanelState() {
   const clashes = state.data?.clashes ?? []
 
   const actions = {
-    go: (view: LegacyView, mode?: SkillsMode) => {
-      if (view === "installed") set({ view: "skills", skillsMode: mode ?? "all", reader: null, confirmPack: "", confirmRestore: false })
-      else if (view === "library") set({ view: "skills", skillsMode: mode ?? "packs", reader: null, confirmPack: "", confirmRestore: false })
-      else set({ view, ...(mode ? { skillsMode: mode } : {}), reader: null, confirmPack: "", confirmRestore: false })
-    },
+    go: (view: View, mode?: SkillsMode) => set({ view, ...(mode ? { skillsMode: mode } : {}), reader: null, confirmPack: "", confirmRestore: false }),
     toggleProfile: (name: string, nextEnabled: boolean) => void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled })),
     addMember: (pack: string, skill?: string, relativePath?: string) => {
       if (!target) { set({ error: "Create a profile first to add skills." }); return }
@@ -203,26 +198,63 @@ function usePanelState() {
       void run(() => request("packdeck.installed.toggle", { pack, path, enabled, ...(harness ? { harness } : {}) })),
     toggleInstalledMany: (items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>, enabled: boolean) =>
       void run(() => request("packdeck.installed.toggleMany", { items, enabled })),
+    toggleSkillsBatch: (
+      installedItems: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>,
+      libraryItems: Array<{ name: string; packId: string }>,
+      nextEnabled: boolean,
+    ) => void run(async () => {
+      let lastReport: unknown = null
+      if (installedItems.length) {
+        lastReport = await request("packdeck.installed.toggleMany", { items: installedItems, enabled: nextEnabled })
+      }
+      if (libraryItems.length) {
+        lastReport = await request("packdeck.skill.switchMany", {
+          items: libraryItems.map((item) => ({ ...item, enabled: nextEnabled })),
+        })
+      }
+      return lastReport
+    }),
     readFile: (file: string) => {
       const r = state.reader!
-      set({ file, text: null })
-      void run(async () => { const result = await request("packdeck.read", { pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file }); set({ text: result.text ?? "" }) })
+      set({ file, text: null, readerError: "" })
+      void run(async () => {
+        try {
+          const result = await request("packdeck.read", { pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file })
+          set({ text: result.text ?? "", readerError: "" })
+        } catch (error) {
+          set({ text: "", readerError: (error as Error)?.message || String(error) })
+          throw error
+        }
+      })
     },
     openReader: (pack: string, skill: string, relativePath?: string, tab: InspectorTab = "rendered", skillKey?: string) => {
+      const resolvedRel = relativePath
+        ?? packFor(pack)?.skills.find((s) => s.name === skill)?.relativePath
+        ?? installed.find((i) => i.packId === pack && i.name === skill)?.relativePath
       set((s) => ({
-        reader: { pack, skill, ...(relativePath ? { relativePath } : {}), ...(skillKey ? { key: skillKey } : {}), from: s.view },
+        reader: { pack, skill, ...(resolvedRel ? { relativePath: resolvedRel } : {}), ...(skillKey ? { key: skillKey } : {}), from: s.view },
+        readerError: "",
         inspectorTab: tab,
         files: [],
         file: "",
         text: null,
-        mode: tab === "raw" ? "raw" : "rendered",
       }))
       void run(async () => {
-        const result = await request("packdeck.read", { pack, skill, ...(relativePath ? { relativePath } : {}) })
-        const files: string[] = result.files
-        const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
-        set({ files, file })
-        if (file) { const content = await request("packdeck.read", { pack, skill, ...(relativePath ? { relativePath } : {}), file }); set({ text: content.text ?? "" }) }
+        try {
+          const result = await request("packdeck.read", { pack, skill, ...(resolvedRel ? { relativePath: resolvedRel } : {}) })
+          const files: string[] = result.files
+          const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
+          set({ files, file })
+          if (file) {
+            const content = await request("packdeck.read", { pack, skill, ...(resolvedRel ? { relativePath: resolvedRel } : {}), file })
+            set({ text: content.text ?? "", readerError: "" })
+          } else {
+            set({ text: "", readerError: "" })
+          }
+        } catch (error) {
+          set({ text: "", readerError: (error as Error)?.message || String(error) })
+          throw error
+        }
       })
     },
     closeReader: () => set({ reader: null }),

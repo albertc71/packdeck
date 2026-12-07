@@ -32,7 +32,7 @@ export type CustomSkillRoot = { id: string; path: string }
 
 export type Skill = { name: string; packId: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
 export type Pack = { id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; skills: Skill[] }
-export type Member = { packId: string; skillName?: string }
+export type Member = { packId: string; skillName?: string; relativePath?: string }
 export type Profile = { name: string; on: boolean; members: Member[] }
 export type Clash = { name: string; profiles: string[] }
 export type Snapshot = {
@@ -43,6 +43,7 @@ export type Snapshot = {
   tags?: Record<string, string[]>
   clashes: Clash[]
   singleSkillSwitch?: "on" | "off"
+  batchLibrarySwitch?: "on" | "off"
   customSkillRoots?: CustomSkillRoot[]
 }
 export type Reload = { agent: string; step: string }

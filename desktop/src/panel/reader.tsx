@@ -3,8 +3,10 @@ import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
 import { CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 
 import {
@@ -102,18 +104,6 @@ export function Reader() {
   const r = state.reader
   const [tagDraft, setTagDraft] = React.useState("")
 
-  React.useEffect(() => {
-    if (!r) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !state.paletteOpen) {
-        event.preventDefault()
-        actions.closeReader()
-      }
-    }
-    window.addEventListener("keydown", onKeyDown)
-    return () => window.removeEventListener("keydown", onKeyDown)
-  }, [r, state.paletteOpen, actions])
-
   if (!r) return null
 
   const p = packFor(r.pack)
@@ -124,7 +114,8 @@ export function Reader() {
   const holders = profiles.filter((q) => inProfile(q, r.pack, r.skill))
   const override = state.data?.switches.find((item) => item.packId === r.pack && item.name === r.skill)
   const installedMatch = installed.find((item) => item.packId === r.pack && item.name === r.skill && (!r.relativePath || item.relativePath === r.relativePath))
-  const key = r.key ?? installedMatch?.key ?? skillTagKey(r.pack, r.skill, r.relativePath)
+  const packSkillRel = p?.skills.find((s) => s.name === r.skill)?.relativePath
+  const key = r.key ?? installedMatch?.key ?? skillTagKey(r.pack, r.skill, r.relativePath ?? packSkillRel)
   const skillTags = tags[key] ?? []
   const allLibraryTags = [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b))
   const info = p ? installedPackInfo(p) : null
@@ -161,14 +152,17 @@ export function Reader() {
     : "Read-only"
 
   return (
-    <div role="dialog" aria-modal="true" aria-label={`Inspect ${r.skill}`} className="inspector-backdrop fixed inset-0 z-40 flex justify-end">
-      <div className="absolute inset-0 bg-background/60 backdrop-blur-[1px]" onClick={actions.closeReader} />
-      <aside className="inspector-drawer relative z-10 flex h-full w-full max-w-[680px] flex-col border-l bg-background shadow-xl">
+    <Dialog open={Boolean(r)} onOpenChange={(open) => { if (!open) actions.closeReader() }}>
+      <DialogContent
+        showCloseButton={false}
+        aria-label={`Inspect ${r.skill}`}
+        className="inspector-drawer top-0 right-0 bottom-0 left-auto flex h-full w-full max-w-[680px] translate-x-0 translate-y-0 flex-col gap-0 rounded-none border-l bg-background p-0 shadow-xl sm:max-w-[680px]"
+      >
         <div className="flex items-start gap-2.5 border-b bg-surface px-4 py-3">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
               {r.pack.startsWith("installed:") ? <HarnessIcon packId={r.pack} className="size-4 shrink-0 text-foreground" /> : null}
-              <h2 className="truncate text-base font-semibold [overflow-wrap:anywhere]">{r.skill}</h2>
+              <DialogTitle className="truncate text-base font-semibold [overflow-wrap:anywhere]">{r.skill}</DialogTitle>
               {installedMatch?.system ? <Badge variant="secondary">System</Badge> : null}
               {installedMatch?.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
             </div>
@@ -183,7 +177,7 @@ export function Reader() {
               disabled={busy || Boolean(installedMatch?.system)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
             />
-            <Button variant="outline" size="sm" disabled={busy || state.text === null} onClick={copy}>
+            <Button variant="outline" size="sm" disabled={busy || state.text === null || Boolean(state.readerError)} onClick={copy}>
               <CopyIcon data-icon="inline-start" />Copy
             </Button>
             <Button variant="ghost" size="icon-sm" aria-label="Close inspector" data-focus-key="close-inspector" onClick={actions.closeReader}>
@@ -205,7 +199,7 @@ export function Reader() {
                 variant={active ? "secondary" : "ghost"}
                 size="sm"
                 data-focus-key={`inspector-tab:${id}`}
-                onClick={() => set({ inspectorTab: id, ...(id === "raw" || id === "rendered" ? { mode: id } : {}) })}
+                onClick={() => set({ inspectorTab: id })}
                 className={`h-7 px-2.5 text-xs ${active ? "font-semibold text-foreground" : "text-muted-foreground"}`}
               >
                 {label}
@@ -223,7 +217,11 @@ export function Reader() {
                 <code className="truncate font-mono">{state.file || "No file"}</code>
                 {!isMarkdown && state.file ? <span className="font-mono text-[11px]">Raw text</span> : null}
               </div>
-              {state.text === null ? (
+              {state.readerError ? (
+                <Alert variant="destructive">
+                  <AlertDescription>{state.readerError}</AlertDescription>
+                </Alert>
+              ) : state.text === null ? (
                 <p className="text-xs text-muted-foreground">Loading…</p>
               ) : raw ? (
                 <div className={document_}><pre className="raw font-mono text-xs whitespace-pre-wrap">{state.text}</pre></div>
@@ -405,7 +403,7 @@ export function Reader() {
             </div>
           ) : null}
         </div>
-      </aside>
-    </div>
+      </DialogContent>
+    </Dialog>
   )
 }

@@ -127,6 +127,7 @@ export interface CustomSkillRoot {
 
 export interface PackdeckSettings {
   singleSkillSwitch: "off" | "on";
+  batchLibrarySwitch?: "off" | "on";
   customSkillRoots?: CustomSkillRoot[];
 }
 
@@ -137,6 +138,7 @@ export function loadSettings(home: string): PackdeckSettings {
     : undefined;
   return {
     singleSkillSwitch: saved?.singleSkillSwitch === "on" ? "on" : "off",
+    batchLibrarySwitch: saved?.batchLibrarySwitch === "off" ? "off" : "on",
     ...(customSkillRoots?.length ? { customSkillRoots } : {}),
   };
 }
@@ -144,6 +146,7 @@ export function loadSettings(home: string): PackdeckSettings {
 export function saveSettings(home: string, settings: PackdeckSettings): void {
   const next: PackdeckSettings = {
     singleSkillSwitch: settings.singleSkillSwitch === "on" ? "on" : "off",
+    ...(settings.batchLibrarySwitch === "off" ? { batchLibrarySwitch: "off" } : {}),
     ...(settings.customSkillRoots?.length ? { customSkillRoots: settings.customSkillRoots } : {}),
   };
   fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n");

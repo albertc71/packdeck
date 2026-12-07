@@ -171,11 +171,11 @@ export function Skills() {
   })
 
   const visibleSignature = state.skillsMode === "all"
-    ? filtered.slice(0, 60).map((item) => `${item.packId}\n${item.name}\n${item.relativePath ?? ""}`).join("\t")
+    ? filtered.map((item) => `${item.packId}\n${item.name}\n${item.relativePath ?? ""}`).join("\t")
     : ""
   React.useLayoutEffect(() => {
     if (state.skillsMode !== "all" || !visibleSignature) return
-    wantMany(filtered.slice(0, 60).map((item) => ({ pack: item.packId, skill: item.name, relativePath: item.relativePath })))
+    wantMany(filtered.map((item) => ({ pack: item.packId, skill: item.name, relativePath: item.relativePath })))
     return () => wantMany([])
   }, [state.skillsMode, visibleSignature, wantMany])
 
@@ -449,9 +449,16 @@ function BatchToolbar({
   const [profileName, setProfileName] = React.useState(target?.name ?? profiles[0]?.name ?? "")
   const busy = state.busy
   const selectedItems = catalog.filter((item) => selectedKeys.includes(item.key))
+  const activeHarness = state.installedHarness !== "all" ? (state.installedHarness as HarnessId) : undefined
   const installedTargets = selectedItems
     .filter((item) => item.installed && !item.system)
-    .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath }))
+    .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath, ...(activeHarness ? { harness: activeHarness } : {}) }))
+  const batchLibraryOn = state.data?.batchLibrarySwitch !== "off"
+  const libraryTargets = selectedItems
+    .filter((item) => !item.installed && !item.pack.libraryOnly && !item.system)
+    .map((item) => ({ name: item.name, packId: item.packId }))
+  const activeLibraryTargets = batchLibraryOn ? libraryTargets : []
+  const skippedLibraryCount = batchLibraryOn ? 0 : libraryTargets.length
   const profileTargets = selectedItems
     .filter((item) => item.packId !== "installed:grok" && !item.pack.libraryOnly && !item.system)
     .map((item) => ({ packId: item.packId, skillName: item.name, ...(item.relativePath ? { relativePath: item.relativePath } : {}) }))
@@ -472,8 +479,8 @@ function BatchToolbar({
         type="button"
         variant="outline"
         size="xs"
-        disabled={busy || installedTargets.length === 0}
-        onClick={() => actions.toggleInstalledMany(installedTargets, true)}
+        disabled={busy || (installedTargets.length === 0 && activeLibraryTargets.length === 0)}
+        onClick={() => actions.toggleSkillsBatch(installedTargets, activeLibraryTargets, true)}
       >
         Enable
       </Button>
@@ -481,11 +488,16 @@ function BatchToolbar({
         type="button"
         variant="outline"
         size="xs"
-        disabled={busy || installedTargets.length === 0}
-        onClick={() => actions.toggleInstalledMany(installedTargets, false)}
+        disabled={busy || (installedTargets.length === 0 && activeLibraryTargets.length === 0)}
+        onClick={() => actions.toggleSkillsBatch(installedTargets, activeLibraryTargets, false)}
       >
         Disable
       </Button>
+      {skippedLibraryCount > 0 ? (
+        <span className="text-[11px] text-muted-foreground">
+          {`${skippedLibraryCount} library ${skippedLibraryCount === 1 ? "skill" : "skills"} skipped (enable in Settings)`}
+        </span>
+      ) : null}
       <form
         className="flex items-center gap-1"
         onSubmit={(e) => {
@@ -730,8 +742,9 @@ function AgentBadgeButton({
   onToggle: () => void
 }) {
   const name = HARNESS_LABELS[state.harness] ?? state.harness
+  const sharedMove = state.mode === "quarantine" && Boolean(state.detail?.startsWith("Moves shared folder"))
   const text =
-    state.status === "on" ? `${name} on`
+    state.status === "on" ? (sharedMove ? `${name} (moves shared)` : `${name} on`)
     : state.status === "off-packdeck" ? `${name} off`
     : state.status === "quarantined" ? `${name} quarantined`
     : state.status === "off-external" ? `${name} external off`
@@ -767,7 +780,7 @@ function AgentBadgeButton({
       className={`h-5 gap-1 rounded px-1.5 font-mono text-[10px] font-normal ${cls}`}
     >
       <HarnessIcon harness={state.harness} className="size-3" />
-      <span>{name}</span>
+      <span>{sharedMove && state.status === "on" ? `${name} (moves shared)` : name}</span>
     </Button>
   )
 }

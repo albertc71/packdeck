@@ -106,7 +106,7 @@ export function Profiles() {
                         aria-label={`Read ${s.name}`}
                         data-focus-key={`profile-reader:${p.name}:${s.packId}:${s.name}`}
                         disabled={busy}
-                        onClick={() => actions.openReader(s.packId, s.name)}
+                        onClick={() => actions.openReader(s.packId, s.name, s.relativePath)}
                       >
                         <FileIcon data-icon="inline-start" />{s.name}
                       </Button>
@@ -127,7 +127,7 @@ export function Profiles() {
                     <TableRow key={`${m.packId}\n${m.skillName}`} className="hover:bg-transparent">
                       <TableCell className="px-3 whitespace-normal">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`profile-reader:${p.name}:${m.packId}:${m.skillName}`} disabled={busy} onClick={() => actions.openReader(m.packId, m.skillName!)}>{m.skillName}</Button>
+                          <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`profile-reader:${p.name}:${m.packId}:${m.skillName}`} disabled={busy} onClick={() => actions.openReader(m.packId, m.skillName!, m.relativePath)}>{m.skillName}</Button>
                           <Badge variant="secondary" className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}</Badge>
                           {clashIn(p.name, m.skillName!) ? <Badge variant="warning">clash</Badge> : null}
                         </div>

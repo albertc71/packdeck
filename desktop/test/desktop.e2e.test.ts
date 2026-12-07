@@ -742,13 +742,35 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await page.getByLabel("Batch tag").fill("batch-e2e");
   await page.locator(".batch-toolbar").getByRole("button", { name: "Add tag" }).click();
   await idle(page);
+  await page.locator(".batch-toolbar").getByRole("button", { name: "Disable" }).click();
+  await idle(page);
+  await page.locator(".batch-toolbar").getByRole("button", { name: "Enable" }).click();
+  await idle(page);
+  await page.locator(".batch-toolbar").getByRole("button", { name: "Add to profile" }).click();
+  await idle(page);
   await page.locator(".batch-toolbar").getByRole("button", { name: "Clear" }).click();
+
+  // Toggle per-agent badge directly on card & test Escape in Inspector
+  const claudeBadge = page.locator('.skill-card button[aria-label^="Toggle ub-mode for Claude"]').first();
+  await claudeBadge.click();
+  await idle(page);
+  assert.match((await claudeBadge.getAttribute("aria-label")) ?? "", /Claude off/);
+  await claudeBadge.click();
+  await idle(page);
+  assert.match((await claudeBadge.getAttribute("aria-label")) ?? "", /Claude on/);
+
+  await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
+  await idle(page);
+  assert.ok(await page.locator(".inspector-drawer").isVisible());
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".inspector-drawer").count(), 0);
 
   // Verify tags.json on disk and persistence across restart
   const tagsFile = path.join(root, "packdeck", "tags.json");
   assert.ok(fs.existsSync(tagsFile), "tags.json is written to disk");
   const savedTags = JSON.parse(fs.readFileSync(tagsFile, "utf8"));
   assert.ok(Object.values(savedTags).some((arr: any) => Array.isArray(arr) && arr.includes("workflow")));
+  assert.ok(Object.values(savedTags).some((arr: any) => Array.isArray(arr) && arr.includes("batch-e2e")), "batch-e2e tag persisted");
 
   // Ctrl+K Command Palette
   await page.keyboard.press("Control+k");

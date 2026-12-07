@@ -107,7 +107,6 @@ test('reader preserves non-Markdown file text in raw mode', async t => {
   const { doc, button, nav, row, tick } = await setup(t);
   nav('library'); row('matt').click(); button('tdd').click(); await tick();
   button('Files').click();
-  button('Files').click();
   button('settings.json').click(); await tick();
   const expected = fs.readFileSync(path.join(fixtures, 'settings', 'claude-settings.json'), 'utf8');
   assert.equal(doc.querySelector('.document pre')?.textContent, expected);
@@ -650,6 +649,25 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
   assert.ok(doc.querySelector('[data-focus-key="skills-tag:batch-qa"]'));
   button('Clear').click();
   assert.equal(doc.querySelector('.batch-toolbar'), null);
+
+  // Batch switch library skills (F12) & add-to-profile dedupe (F3)
+  const cards = [...doc.querySelectorAll<HTMLElement>('.skill-card')];
+  const tddCard = cards.find(c => c.getAttribute('data-skill-key')?.startsWith('matt:'))!;
+  const blastCard = cards.find(c => c.getAttribute('data-skill-key')?.startsWith('pstack:') && c.textContent?.includes('blast-radius'))!;
+  tddCard.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  blastCard.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  const bar2 = doc.querySelector('.batch-toolbar')!;
+  ;[...bar2.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Disable')!.click();
+  await tick();
+  const addToProfileBtn = [...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Add to profile') as HTMLButtonElement;
+  addToProfileBtn.click();
+  await tick();
+  assert.equal(doc.querySelector('#messages .error')?.textContent ?? null, null);
+  // Adding again skips already-present members instead of throwing
+  addToProfileBtn.click();
+  await tick();
+  assert.equal(doc.querySelector('#messages .error')?.textContent ?? null, null);
+  button('Clear').click();
 
   // Global Ctrl+K Command Palette
   const openCmdK = new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
