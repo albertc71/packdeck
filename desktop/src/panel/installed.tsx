@@ -1,6 +1,7 @@
 // Installed: cross-harness skill matrix with live states, filters, per-harness chips and bulk toggles.
 import * as React from "react"
 
+import { HarnessIcon } from "@/components/harness-icons"
 import { LockIcon, PlusIcon, SearchIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -312,6 +313,7 @@ function HarnessChip({
   if (!state.canToggle) {
     return (
       <Badge variant="warning" title={state.detail ?? `${name} is read-only`} className="gap-1 font-mono text-[10.5px]">
+        <HarnessIcon harness={state.harness} className="size-3" />
         <LockIcon className="size-2.5" />
         {text}
       </Badge>
@@ -334,8 +336,9 @@ function HarnessChip({
       aria-label={`Toggle ${skillName} for ${name}: currently ${text}`}
       disabled={busy}
       onClick={onToggle}
-      className={`h-5 rounded px-1.5 font-mono text-[10.5px] font-normal ${cls}`}
+      className={`h-5 gap-1 rounded px-1.5 font-mono text-[10.5px] font-normal ${cls}`}
     >
+      <HarnessIcon harness={state.harness} className="size-3" />
       {text}
     </Button>
   )

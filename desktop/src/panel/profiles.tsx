@@ -1,6 +1,7 @@
 // Profiles: the list of profiles beside the chosen one's whole packs and single skills.
 import * as React from "react"
 
+import { HarnessIcon } from "@/components/harness-icons"
 import { FileIcon, PlusIcon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -8,12 +9,12 @@ import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
-import { count, request, type Member, type Profile } from "./model"
+import { count, installedPackInfo, packSwitchState, packTitle, request, type Member, type Profile } from "./model"
 import { useKeepShown, usePanel } from "./panel-state"
 import { Cap, EmptyView, IconButton, ListPane, Note, PackBadge, PanelSwitch, Row, Rows } from "./parts"
 
 export function Profiles() {
-  const { state, set, run, profiles, packFor, profileFor, memberSkills, clashes, actions } = usePanel()
+  const { state, set, run, profiles, installed, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
   const busy = state.busy
   const summary = (p: Profile) => `${count(memberSkills(p).length, "skill")} · ${count(p.members.filter((m) => !m.skillName).length, "whole pack")}`
   const clashIn = (profile: string, skill: string) => clashes.some((c) => c.name === skill && c.profiles.includes(profile))
@@ -45,7 +46,7 @@ export function Profiles() {
   const whole = p.members.filter((m) => !m.skillName), single = p.members.filter((m) => m.skillName)
   return (
     <>
-      <ListPane head={<><Cap>{count(profiles.length, "profile")}</Cap>{createRow}</>}>
+      <ListPane head={<><div className="flex items-center gap-2"><Cap>{count(profiles.length, "profile")}</Cap><Button variant="outline" size="sm" data-focus-key="profiles-all-off" disabled={busy || !profiles.some((q) => q.on)} onClick={actions.allProfilesOff} className="ml-auto h-6 px-2 text-[11.5px]">All profiles off</Button></div>{createRow}</>}>
         <Rows label="Profiles" shows={`profiles\n${profiles.map((q) => q.name).join("\n")}`}>
           {profiles.map((q) => (
             <Row
@@ -79,13 +80,20 @@ export function Profiles() {
             <Cap>Whole packs</Cap>
             {whole.map((m) => {
               const pack = packFor(m.packId)
+              const info = pack ? installedPackInfo(pack) : null
+              const title = pack ? packTitle(pack) : m.packId
+              const sw = pack ? packSwitchState(pack, installed, enabled) : { total: 0, checked: false }
               return (
                 <Card key={m.packId} size="sm" className="gap-0 py-0">
                   <div className="flex flex-wrap items-center gap-2 px-3 py-2">
-                    <b className="min-w-0 font-semibold [overflow-wrap:anywhere]">{m.packId}</b>
-                    <span className="text-xs text-muted-foreground">{pack?.author ?? ""}</span>
+                    {pack?.id.startsWith("installed:") ? <HarnessIcon packId={pack.id} className="size-4 text-muted-foreground" /> : null}
+                    <b className="min-w-0 font-semibold [overflow-wrap:anywhere]">{title}</b>
+                    <span className="text-xs text-muted-foreground">{info ? info.compactPath : (pack?.author ?? "")}</span>
                     {pack ? <PackBadge pack={pack} /> : null}
                     <span className="flex-1" />
+                    {sw.total > 0 && pack ? (
+                      <PanelSwitch checked={sw.checked} label={`Switch ${title} folder`} disabled={busy} onChange={() => actions.togglePack(pack.id, !sw.checked)} />
+                    ) : null}
                     <Button variant="ghost" size="sm" aria-label={`Remove ${m.packId} from ${p.name}`} data-focus-key={`member-remove:${p.name}:${m.packId}:`} disabled={busy} onClick={remove(m)}>Remove</Button>
                   </div>
                   <div className="flex flex-wrap gap-1.5 px-3 pb-2.5">
@@ -120,7 +128,7 @@ export function Profiles() {
                       <TableCell className="px-3 whitespace-normal">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`profile-reader:${p.name}:${m.packId}:${m.skillName}`} disabled={busy} onClick={() => actions.openReader(m.packId, m.skillName!)}>{m.skillName}</Button>
-                          <Badge variant="secondary" className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{m.packId}</Badge>
+                          <Badge variant="secondary" className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}</Badge>
                           {clashIn(p.name, m.skillName!) ? <Badge variant="warning">clash</Badge> : null}
                         </div>
                       </TableCell>

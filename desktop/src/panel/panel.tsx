@@ -28,6 +28,32 @@ function useNarrow() {
   return narrow
 }
 
+function ZoomHud() {
+  const [zoom, setZoom] = React.useState<number | null>(null)
+  const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  React.useEffect(() => {
+    const bridge = window.packdeckZoom
+    if (!bridge) return
+    return bridge.onChange((factor) => {
+      setZoom(factor)
+      if (timer.current) clearTimeout(timer.current)
+      timer.current = setTimeout(() => setZoom(null), 1500)
+    })
+  }, [])
+  React.useEffect(() => () => { if (timer.current) clearTimeout(timer.current) }, [])
+  if (zoom === null) return null
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid="zoom-hud"
+      className="pointer-events-none fixed right-4 bottom-4 z-50 rounded-full border bg-popover px-3 py-1 font-mono text-xs font-medium text-popover-foreground shadow-md"
+    >
+      {`${Math.round(zoom * 100)}%`}
+    </div>
+  )
+}
+
 function Panel() {
   const { state } = usePanel()
   const narrow = useNarrow()
@@ -43,6 +69,7 @@ function Panel() {
         <main id="content" className="flex min-h-0 flex-1 border-t">
           {state.reader ? <Reader /> : state.view === "profiles" ? <Profiles /> : state.view === "installed" ? <Installed /> : state.view === "library" ? <Library /> : <Settings />}
         </main>
+        <ZoomHud />
       </div>
     </SidebarProvider>
   )

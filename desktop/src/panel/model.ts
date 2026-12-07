@@ -55,7 +55,14 @@ export const HARNESS_LABELS: Record<HarnessId, string> = {
 }
 
 declare global {
-  interface Window { packdeckRequest: (name: string, input?: unknown) => Promise<any> }
+  interface Window {
+    packdeckRequest: (name: string, input?: unknown) => Promise<any>
+    packdeckZoom?: {
+      get: () => Promise<number>
+      set: (action: "in" | "out" | "reset") => Promise<number>
+      onChange: (listener: (factor: number) => void) => () => void
+    }
+  }
 }
 export const request = (name: string, input?: unknown) => window.packdeckRequest(name, input)
 
@@ -83,6 +90,82 @@ export function report(result: any): { reload: Reload[]; notice: string } {
 export const shortStep = (step: string) => step.replace(/^run /, "").replace(/^start a /, "")
 
 export const grokOnly = (pack?: Pack) => pack?.id === "installed:grok"
+
+const INSTALLED_PACK_META: Record<string, { title: string; dotFolder: string; aliases: string }> = {
+  "installed:claude": { title: "Claude Code", dotFolder: "~/.claude/skills", aliases: "claude .claude .claude/skills" },
+  "installed:codex": { title: "Codex", dotFolder: "~/.codex/skills", aliases: "codex .codex .codex/skills" },
+  "installed:gemini": { title: "Antigravity", dotFolder: "~/.gemini/config/skills", aliases: "antigravity gemini .gemini .gemini/config/skills" },
+  "installed:grok": { title: "Grok Build", dotFolder: "~/.grok/skills", aliases: "grok .grok .grok/skills" },
+  "installed:agents": { title: "Shared agents", dotFolder: "~/.agents/skills", aliases: "agents shared .agents .agents/skills" },
+  "installed:cursor": { title: "Cursor", dotFolder: "~/.cursor/skills", aliases: "cursor .cursor .cursor/skills" },
+  "installed:cursor-system": { title: "Cursor (system)", dotFolder: "~/.cursor/skills-cursor", aliases: "cursor system .cursor .cursor/skills-cursor" },
+  "installed:pi": { title: "Pi", dotFolder: "~/.pi/agent/skills", aliases: "pi .pi .pi/agent/skills" },
+}
+
+export function installedPackInfo(pack: Pick<Pack, "id" | "author" | "source">): { title: string; compactPath: string; searchText: string } | null {
+  if (!pack.id.startsWith("installed:")) return null
+  const known = INSTALLED_PACK_META[pack.id]
+  if (known) {
+    const normalizedSource = pack.source.replace(/\\/g, "/").replace(/\/+$/, "")
+    const suffix = known.dotFolder.slice(1)
+    const compactPath = normalizedSource.endsWith(suffix) ? known.dotFolder : pack.source
+    return {
+      title: known.title,
+      compactPath,
+      searchText: `${pack.id} ${known.title} ${known.dotFolder} ${known.aliases} ${pack.source}`.toLowerCase(),
+    }
+  }
+  const parts = pack.source.replace(/[\\/]+$/, "").split(/[\\/]/)
+  const basename = parts[parts.length - 1] || "Custom folder"
+  return {
+    title: basename,
+    compactPath: pack.source,
+    searchText: `${pack.id} ${basename} ${pack.source}`.toLowerCase(),
+  }
+}
+
+export function packSwitchState(
+  p: Pack,
+  installed: InstalledSkill[],
+  enabled: (pack: string, name: string) => boolean,
+): { total: number; onCount: number; systemCount: number; checked: boolean; statusText: string } {
+  if (p.id.startsWith("installed:")) {
+    const items = installed.filter((item) => item.packId === p.id)
+    if (items.length > 0) {
+      const toggleable = items.filter((item) => !item.system && item.states.some((s) => s.canToggle))
+      const onCount = toggleable.filter((item) => item.states.some((s) => s.status === "on" || s.status === "custom-external")).length
+      const systemCount = items.filter((item) => item.system).length
+      const total = toggleable.length
+      return {
+        total,
+        onCount,
+        systemCount,
+        checked: onCount > 0,
+        statusText: total === 0 ? "" : onCount === 0 ? "Off" : `${onCount}/${total} on`,
+      }
+    }
+  }
+  if (p.libraryOnly) return { total: 0, onCount: 0, systemCount: 0, checked: false, statusText: "" }
+  const toggleable = p.skills.filter((s) => !s.system)
+  const onCount = toggleable.filter((s) => enabled(p.id, s.name)).length
+  const total = toggleable.length
+  return {
+    total,
+    onCount,
+    systemCount: p.skills.length - total,
+    checked: onCount > 0,
+    statusText: total === 0 ? "" : onCount === 0 ? "Off" : `${onCount}/${total} on`,
+  }
+}
+
+export function packTitle(pack: Pick<Pack, "id" | "author" | "source">): string {
+  return installedPackInfo(pack)?.title ?? pack.id
+}
+
+export function packSearchHaystack(pack: Pick<Pack, "id" | "author" | "source">): string {
+  const info = installedPackInfo(pack)
+  return info ? info.searchText : `${pack.id} ${pack.author} ${pack.source}`.toLowerCase()
+}
 export const inProfile = (profile: Profile | undefined, pack: string, skill: string) =>
   Boolean(profile?.members.some((m) => m.packId === pack && (!m.skillName || m.skillName === skill)))
 
