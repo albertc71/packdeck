@@ -189,7 +189,7 @@ Each draft also stores compatibility rules for Claude Code, Codex, Antigravity a
 
 ## AI routes and Send
 
-`packdeck send` replaces copying a request into your own AI app and pasting its reply. It sends any request that carries a full prompt: a mix's request, a build draft's build, fix and review requests, and an import's review requests. An import's own request is a list of choices with no prompt to send.
+`packdeck send` replaces copying a request into your own AI app and pasting its reply. It sends a mix's request, a build draft's build, fix and review requests, and an import's review requests. An import's own request is a list of choices with no prompt to send, and AI Studio's revise requests are copied and pasted only.
 
 1. Run `packdeck request <draft-id>` with the options that request takes, `--text <request>` for a mix, none for a build, or `--fix` or `--review security|compatibility`, and read the request. A mix's request prints the full request text as `prompt` and its `sha256`; a build, fix or review request prints the prompt itself, followed on standard error by the `packdeck send` command with its sha256, and `--json` prints both.
 2. Run `packdeck send <draft-id> --agent codex --request <sha256>` with the same options. Packdeck renders the request again and refuses if its sha256 differs, so it sends only the text you read. Once a draft has expired, its request is refused before anything is sent; a mix, fix or review request is also refused once the preview it was made from has changed.
