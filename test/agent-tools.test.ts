@@ -145,28 +145,32 @@ test("validate --folder reads a plugin's name and description from its manifest"
   assert.equal(preview.description, "Release helpers.");
 });
 
-// Formal verification, bounded check: every combination of who staged the draft, who validated its reply and how
-// confirm was reached, run on the real engine, the app's request table and the packdeck command.
+// Formal verification, bounded check: every combination of who staged the draft, who validated its reply (a person,
+// or an agent through either validate route of the packdeck command) and how confirm was reached, run on the real
+// engine, the app's request table and the packdeck command.
 test("an agent-made build draft is saved only when a person confirms the preview they were shown, for every combination of stage, validate and confirm path", (t) => {
   const { dir, env, home, engine } = workspace(t);
   const requests = createPanelRequests(engine);
   const folder = writeFolder(path.join(dir, "reply"), { "release-notes/SKILL.md": SKILL_MD });
   const reply = { name: "release-notes", description: "Writes release notes from the git log.", files: [{ path: "release-notes/SKILL.md", text: SKILL_MD }] };
+  const replyFile = path.join(dir, "reply.json");
+  fs.writeFileSync(replyFile, JSON.stringify(reply));
   type Path = "engine" | "engine-person" | "engine-person-shown" | "engine-person-stale" | "app" | "command";
   const paths: Path[] = ["engine", "engine-person", "engine-person-shown", "engine-person-stale", "app", "command"];
   let cases = 0;
   for (const stagedByAgent of [false, true]) {
-    for (const validatedByAgent of [false, true]) {
+    for (const validator of ["person", "agent --folder", "agent --draft"] as const) {
       for (const confirmPath of paths) {
         cases++;
-        const label = `staged by ${stagedByAgent ? "agent" : "person"}, validated by ${validatedByAgent ? "agent" : "person"}, confirmed through ${confirmPath}`;
+        const label = `staged by ${stagedByAgent ? "agent" : "person"}, validated by ${validator}, confirmed through ${confirmPath}`;
         // A person staging in the app, or an agent through the packdeck command with no terminal.
         const id = stagedByAgent
           ? (JSON.parse(run(env, "stage", "build", "--text", "A skill that writes release notes", "--json").stdout).id as string)
           : (engine.stageBuild("A skill that writes release notes", [], "skill") as { id: string }).id;
-        if (validatedByAgent) assert.equal(run(env, "validate", id, "--folder", folder).status, 0, label);
+        if (validator === "agent --folder") assert.equal(run(env, "validate", id, "--folder", folder).status, 0, label);
+        else if (validator === "agent --draft") assert.equal(run(env, "validate", id, "--draft", replyFile).status, 0, label);
         else engine.validateDraft(id, reply);
-        const agentMade = stagedByAgent || validatedByAgent;
+        const agentMade = stagedByAgent || validator !== "person";
         assert.equal(draftJson(home, id).agentMade === true, agentMade, label);
         const shown = draftJson(home, id).preview.hash as string;
         const attempt = (): { saved: boolean; message: string } => {
@@ -200,7 +204,7 @@ test("an agent-made build draft is saved only when a person confirms the preview
       }
     }
   }
-  assert.equal(cases, 24);
+  assert.equal(cases, 36);
 });
 
 test("a saved agent-made build records that an agent made it", (t) => {
@@ -209,4 +213,12 @@ test("a saved agent-made build records that an agent made it", (t) => {
   assert.equal(run(env, "validate", id, "--folder", writeFolder(path.join(dir, "reply"), { "release-notes/SKILL.md": SKILL_MD })).status, 0);
   const saved = engine.confirmDraft(id, { person: true }) as { builtWithAi: { agentMade?: boolean } };
   assert.equal(saved.builtWithAi.agentMade, true);
+});
+
+test("confirming an agent-made build draft with nothing validated tells everyone to validate first, and the packdeck command with no terminal still refuses it as agent-made", (t) => {
+  const { env, engine } = workspace(t);
+  const id = JSON.parse(run(env, "stage", "build", "--text", "A skill that writes release notes", "--json").stdout).id as string;
+  assert.throws(() => engine.confirmDraft(id, { person: true }), /^PackdeckError: validate a reply first$/);
+  assert.throws(() => engine.confirmDraft(id), /^PackdeckError: validate a reply first$/);
+  assert.equal(run(env, "confirm", id).stderr.trim(), "an agent made this draft, so a person saves it: review it in the Packdeck desktop app, or run packdeck confirm in your own terminal and type the draft's name; this shell has no terminal");
 });

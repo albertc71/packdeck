@@ -399,8 +399,9 @@ export function reviewFilesOfBuild(home: string, id: string) {
 
 export function confirmBuild(home: string, id: string, confirmation: PersonConfirmation = {}): PackRecord & { builtWithAi: BuiltWithAi } {
   const draft = readCurrent(home, id);
-  if (draft.agentMade === true && confirmation.person !== true) throw new PackdeckError(AGENT_MADE_REFUSAL);
+  // The preview comes first, so a draft with nothing validated yet says so to everyone, a person included.
   const preview = currentPreview(home, draft);
+  if (draft.agentMade === true && confirmation.person !== true) throw new PackdeckError(AGENT_MADE_REFUSAL);
   if (confirmation.hash !== undefined && confirmation.hash !== preview.hash) throw new PackdeckError("the draft changed after it was shown; review it again");
   const checks = runChecks(home, preview);
   if (checks.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(checks)}`);
