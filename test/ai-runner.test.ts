@@ -54,7 +54,6 @@ function sha(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-// The events of the Codex stream codex-mix-reply.sse records, carrying text in three deltas.
 function skillText(name: string, description: string, body: string): string {
   return `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n\n${body}`;
 }

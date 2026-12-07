@@ -80,6 +80,7 @@ export function codexAccess(accountId = "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", 
   return token({ "https://api.openai.com/auth": { chatgpt_account_id: accountId, chatgpt_plan_type: "plus" }, exp: Math.floor(Date.now() / 1000) + seconds });
 }
 
+// The events of the Codex stream codex-mix-reply.sse records, carrying text in three deltas.
 export function codexEvents(text: string): string {
   const characters = [...text];
   const third = Math.ceil(characters.length / 3);

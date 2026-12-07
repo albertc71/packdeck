@@ -22,6 +22,7 @@ import { codexAccess, providerStandIn, replying } from "./provider-stand-in.ts";
 // typed name in their own terminal, a setting no packdeck command changes.
 
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/cli.ts");
+const agyStandIn = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "agy-stand-in.mjs");
 
 function workspace(t: import("node:test").TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-agent-tools-"));
@@ -180,7 +181,7 @@ test("an agent-made build draft is saved only when a person confirms the preview
         for (const confirmPath of paths) {
           cases++;
           const label = `saving set to ${setting}, staged by ${stagedByAgent ? "agent" : "person"}, validated by ${validator}, confirmed through ${confirmPath}`;
-          // A person staging in the app, or an agent through the packdeck command with no terminal.
+          // A person staging in the app, or anyone, an agent included, through the packdeck command.
           const id = stagedByAgent
             ? (JSON.parse(run(env, "stage", "build", "--text", "A skill that writes release notes", "--json").stdout).id as string)
             : (engine.stageBuild("A skill that writes release notes", [], "skill") as { id: string }).id;
@@ -240,6 +241,29 @@ test("no packdeck command turns on saving agent drafts from a terminal, and othe
   requests["packdeck.setting.agentDraftSave"]({ mode: "typed-name" });
   assert.equal(run(env, "setting", "single-skill-switch", "off").status, 0);
   assert.equal(JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8")).agentDraftSave, "typed-name");
+});
+
+// packdeck send looks for the installed agy in its install folders before the search path; on macOS and Linux the
+// first is ~/.local/bin, so a script named agy there under a scratch HOME runs the Antigravity stand-in before any
+// installed program. Windows looks only for agy.exe, which a script cannot stand in for.
+test("packdeck send through the command marks a draft a person staged as agent-made when it takes the draft's build reply", { skip: process.platform === "win32" ? "Windows finds only agy.exe, which a script cannot stand in for" : false }, (t) => {
+  const { dir, env, home, engine } = workspace(t);
+  const scratchHome = path.join(dir, "home");
+  const bin = path.join(scratchHome, ".local", "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  const scenario = path.join(dir, "agy-scenario.json");
+  const reply = JSON.stringify({ name: "release-notes", description: "Writes release notes from the git log.", files: [{ path: "release-notes/SKILL.md", text: SKILL_MD }] });
+  fs.writeFileSync(scenario, JSON.stringify({ chunks: [reply.slice(0, 40), reply.slice(40)], log: path.join(dir, "agy.log") }));
+  fs.writeFileSync(path.join(bin, "agy"), `#!/bin/sh\nexec "${process.execPath}" "${agyStandIn}" "${scenario}" "$@"\n`, { mode: 0o755 });
+  const build = engine.stageBuild("A skill that writes release notes", ["claude"], "skill") as { id: string };
+  assert.equal(draftJson(home, build.id).agentMade, undefined);
+  const shown = engine.draftRequest(build.id) as DraftRequest;
+  const sent = run({ ...env, HOME: scratchHome, PACKDECK_ACCOUNTS_HOME: path.join(dir, "accounts") }, "send", build.id, "--agent", "antigravity", "--request", shown.sha256!);
+  assert.equal(sent.status, 0, sent.stderr);
+  assert.equal(draftJson(home, build.id).rounds, 1);
+  assert.equal(draftJson(home, build.id).agentMade, true);
+  assert.match(run(env, "confirm", build.id).stderr, /^an agent made this draft, so a person saves it with Save in the Packdeck desktop app/);
+  assert.equal(libraryIds(home).includes("built--release-notes"), false);
 });
 
 test("a saved agent-made build records that an agent made it", (t) => {
