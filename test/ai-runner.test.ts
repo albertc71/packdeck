@@ -168,6 +168,20 @@ test("Send refuses any sha256 but the shown request's and otherwise sends that r
   }
 });
 
+// Send takes mix drafts only for now: a build draft's build, fix and review requests are copied into the person's
+// own AI app, so Send refuses one by name and makes no call.
+test("Send refuses a build draft by name and calls no provider", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const provider = await providerStandIn({ "POST /backend-api/codex/responses": stream("codex-mix-reply.sse") });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  connected(accountsHome, homes.packdeck, "codex");
+  const build = engine.stageBuild("A skill that writes release notes from the git log", ["codex"], "skill") as { id: string };
+  const shown = engine.draftRequest(build.id) as { prompt: { text: string } };
+  await assert.rejects(engine.send(build.id, { agent: "codex", sha256: sha(shown.prompt.text), text: "" }), (error: Error) => error.message === "packdeck send takes only mix drafts; copy a build draft's request into your own AI app");
+  assert.equal(provider.seen.length, 0);
+});
+
 test("a reply that is not one JSON object is refused and the draft keeps its selection", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const prose = (seen: unknown, response: import("node:http").ServerResponse) => {
