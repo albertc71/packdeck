@@ -897,7 +897,7 @@ export function openEngine(options: EngineOptions) {
         if (slug !== null && !where.split(/[\\/]/).includes(slug)) continue;
         unknown.set(id, [...(unknown.get(id) ?? []), where]);
       }
-      // What is at a generated plugin's aside or staging name is no copy agents load: it is listed as kept, with the
+      // What is at a generated plugin's staging name is no copy agents load: it is listed as kept, with the
       // profile whose plugin that name is for.
       const kept = audited.filter((item) => item.kept && (slug === null || item.slug === slug));
       return [...rows, ...[...unknown].map(([id, activeIn]) => ({ id, kind: "unknown" as const, status: "still-active" as const, activeIn })), ...kept.map(({ id, where, unchecked }) => ({ id, kind: "kept" as const, status: "kept" as const, keptIn: [where], ...(unchecked ? { unchecked: true } : {}) }))];
@@ -1561,7 +1561,7 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
         problems.push(`the plugins could not all be put back without it: ${message(reconcileError)}`);
       }
       // Only the copies that hold a part because of this yes keep it; a copy that was already stale says nothing here,
-      // and one that cannot be checked may hold it, so it keeps the yes too. A kept aside or staging name is no copy an
+      // and one that cannot be checked may hold it, so it keeps the yes too. A kept staging name is no copy an
       // agent loads, so it holds no yes back however its two observations here differ.
       let held: string[];
       try {
