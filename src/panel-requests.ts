@@ -99,10 +99,10 @@ function importSessions(engine: Engine) {
         // The engine names the draft before its first wait, so this can run before stageImport has returned.
         const done = engine.stageImport(source, (started) => {
           id = started;
-          engine.threads.create(started, "import", entry ? `${source} (${entry})` : source);
-          engine.threads.add(started, { role: "event", text: "Staging started" });
           if (settled) running.set(started, settled);
           resolve({ id: started });
+          engine.threads.create(started, "import", entry ? `${source} (${entry})` : source);
+          engine.threads.add(started, { role: "event", text: "Staging started" });
         }, entry);
         settled = done.catch(() => undefined);
         if (id !== null) running.set(id, settled);
@@ -147,6 +147,7 @@ export function createPanelRequests(engine = engineFromEnv()) {
   }
   // Each pasted reply is kept on its thread whether the engine takes it or refuses it, with the reason.
   const keepReply = <T,>(id: string, kind: ReplyKind, reply: unknown, step: () => T): T => {
+    engine.threads.ensure(id);
     try {
       const result = step();
       engine.threads.add(id, { role: "reply", kind, text: replyText(reply), accepted: true });
@@ -216,16 +217,22 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.draft.inspect": ({ id }: { id: string }) => engine.inspectDraft(id),
     "packdeck.draft.read": ({ id, file }: { id: string; file?: string }) => engine.readDraft(id, file),
     "packdeck.draft.request": ({ id, text, fix, revise, review }: { id: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility" }) => {
+      engine.threads.ensure(id);
       const request = engine.draftRequest(id, text, { fix, revise, review });
       const message = requestMessage(request);
       if (message) engine.threads.add(id, message);
       return request;
     },
     "packdeck.draft.validate": ({ id, reply }: { id: string; reply: unknown }) => keepReply(id, "reply", reply, () => engine.validateDraft(id, reply)),
-    "packdeck.draft.check": ({ id, review }: { id: string; review?: { kind: "security" | "compatibility"; reply: unknown } }) =>
-      review ? keepReply(id, review.kind, review.reply, () => engine.check(id, review)) : engine.check(id),
+    "packdeck.draft.check": ({ id, review }: { id: string; review?: { kind: "security" | "compatibility"; reply: unknown } }) => {
+      if (review) return keepReply(id, review.kind, review.reply, () => engine.check(id, review));
+      engine.threads.ensure(id);
+      return engine.check(id);
+    },
     // The app's Save is a person's click, so it confirms an agent-made build draft as the person.
     "packdeck.draft.confirm": ({ id, hash }: { id: string; hash?: string }) => {
+      // Started before the step, as a saved draft is gone and no longer names its kind and title.
+      engine.threads.ensure(id);
       const saved = engine.confirmDraft(id, { person: true, via: "app", ...(hash === undefined ? {} : { hash }) }) as { id?: string; name?: string };
       engine.threads.close(id, "saved", saved.id ? `Saved to the library as ${saved.id}` : `Saved as profile ${saved.name ?? ""}`);
       return saved;

@@ -49,7 +49,7 @@ import { antigravityLogin, antigravitySignedIn, findAgy, type AgyProgram } from 
 import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import type { NetworkOptions } from "./net-guard.ts";
-import { addMessage, closeThread, createThread, deleteThread, listDrafts, readThread } from "./threads.ts";
+import { addMessage, closeThread, createThread, deleteThread, ensureThread, listDrafts, readThread } from "./threads.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
@@ -140,13 +140,16 @@ export function openEngine(options: EngineOptions) {
     stageBuild(text: string, agents: string[], kind: string, made: DraftMaker = {}) {
       return stageBuild(options.home, text, agents, kind, made);
     },
-    // The desktop app's threads, kept beside the drafts until the person deletes them.
+    // The desktop app's threads, kept beside the drafts until the person deletes them. A thread records the steps
+    // taken on its draft, so its writes never throw: a full disk or a refused write loses that line of the record
+    // but leaves the step's own result, and a started import still answers with its id.
     threads: {
       list: () => listDrafts(options.home),
       get: (id: string) => readThread(options.home, id),
-      create: (id: string, kind: Parameters<typeof createThread>[2], title: string) => createThread(options.home, id, kind, title),
-      add: (id: string, message: Parameters<typeof addMessage>[2]) => addMessage(options.home, id, message),
-      close: (id: string, how: Parameters<typeof closeThread>[2], text: string) => closeThread(options.home, id, how, text),
+      create: (id: string, kind: Parameters<typeof createThread>[2], title: string) => record(() => createThread(options.home, id, kind, title)),
+      ensure: (id: string) => record(() => ensureThread(options.home, id)),
+      add: (id: string, message: Parameters<typeof addMessage>[2]) => record(() => addMessage(options.home, id, message)),
+      close: (id: string, how: Parameters<typeof closeThread>[2], text: string) => record(() => closeThread(options.home, id, how, text)),
       remove: (id: string) => deleteThread(options.home, id),
     },
     inspectDraft(id: string) {
@@ -888,6 +891,10 @@ export function openEngine(options: EngineOptions) {
     cancelDraft: (...args: Parameters<typeof engine.cancelDraft>) => draftStep("cancel the draft", () => engine.cancelDraft(...args)),
     check: (...args: Parameters<typeof engine.check>) => draftStep("check the draft", () => engine.check(...args)),
   };
+}
+
+function record(write: () => unknown): void {
+  try { write(); } catch { /* see engine.threads: a thread write never changes a step's result */ }
 }
 
 const LOCK_WARNING = "Packdeck could not finish releasing its write lock; the next Packdeck write tries again";
