@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
 import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, writeProfilePlugins } from "../src/apply.ts";
 import { commandRunner, engineFromEnv, openEngine } from "../src/engine.ts";
-import { defaultHomes, folderSpelling, missingPlainly } from "../src/paths.ts";
+import { defaultHomes, folderSpelling, missingPlainly, pluginSlug } from "../src/paths.ts";
 import { loadProfiles, loadState } from "../src/store.ts";
 import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
@@ -278,13 +278,52 @@ test("restore takes every hook and tool server out and forgets each yes", (t) =>
 // a file Restore needs that cannot be read stops all cleanup and leaves every generated plugin and agent copy as it
 // is, whether it became unreadable before Packdeck opened or while it was open, as the desktop app keeps it; once the
 // file is repaired the same open Packdeck finishes Restore. A write cut short leaves part of a file.
+const contents = (folder: string) => Object.fromEntries(listFiles(folder).map((file) => [file, fs.readFileSync(path.join(folder, file)).toString("base64")]));
+
+// Source: the choice to leave a generated plugin alone unless Packdeck can verify it. A Restore whose rewrite stops
+// before it has checked a generated plugin names that plugin as left, while the audit after it still reads every copy,
+// and never advises removing a folder Packdeck did not check. A pack record that fails once with a read error stops the
+// rewrite there.
+test("restore that stops before checking a generated plugin names it as left, without advice to remove it", (t) => {
+  const { homes, engine, pack, hookCommands, byLabel } = setup(t);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const format = byLabel("hook on PostToolUse matching Edit|Write");
+  engine.allowPart(format.id, format.hash);
+  assert.equal(hookCommands().length, 1);
+  const generated = path.join(homes.packdeck, "generated");
+  const untouched = contents(generated);
+  const read = fs.readFileSync;
+  let armed = true;
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+    if (armed && String(args[0]).endsWith(`${path.sep}pack.json`)) {
+      armed = false;
+      throw Object.assign(new Error("i/o error"), { code: "EIO" });
+    }
+    return read(...args);
+  });
+  assert.throws(() => engine.restore(), (error: Error) => {
+    assert.match(error.message, /^every yes for hooks and tool servers was taken back, but Restore stopped before it finished: i\/o error; /);
+    const plugin = path.join(generated, "marketplace", "plugins", pluginSlug("Work"));
+    // Each line naming something in the plugin is followed by what Restore says it did with that plugin.
+    const said = [...error.message.matchAll(/ is still in ([^;]+); ([^;]+)/g)].filter((match) => match[1].startsWith(plugin));
+    assert.ok(said.some((match) => match[1] === plugin), error.message);
+    for (const match of said) assert.equal(match[2], "Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there");
+    assert.doesNotMatch(error.message, /remove it|remove that copy/);
+    return true;
+  });
+  assert.equal(armed, false);
+  assert.deepEqual(loadApprovals(homes.packdeck), []);
+  assert.deepEqual(contents(generated), untouched);
+});
+
 const UNREAD_CASES = [
   { file: "state.json", what: "its record of the agent settings it changed", opened: "open" },
   { file: "profiles.json", what: "its profiles", opened: "open" },
   { file: "settings.json", what: "its settings", opened: "open" },
   { file: "settings.json", what: "its settings", opened: "after" },
 ] as const;
-const contents = (folder: string) => Object.fromEntries(listFiles(folder).map((file) => [file, fs.readFileSync(path.join(folder, file)).toString("base64")]));
 for (const { file, what, opened: when } of UNREAD_CASES) {
   test(`restore takes back every yes and changes nothing else when ${file} cannot be read ${when === "open" ? "while Packdeck is open" : "as Packdeck opens"}, and finishes once it is repaired`, (t) => {
     const { root, homes, engine, pack, hookCommands, byLabel } = setup(t);
