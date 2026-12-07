@@ -104,7 +104,8 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.draft.request": ({ id, text, fix, review }: { id: string; text?: string; fix?: boolean; review?: "security" | "compatibility" }) => engine.draftRequest(id, text, { fix, review }),
     "packdeck.draft.validate": ({ id, reply }: { id: string; reply: unknown }) => engine.validateDraft(id, reply),
     "packdeck.draft.check": ({ id, review }: { id: string; review?: { kind: "security" | "compatibility"; reply: unknown } }) => engine.check(id, review),
-    "packdeck.draft.confirm": ({ id }: { id: string }) => engine.confirmDraft(id),
+    // The app's Save is a person's click, so it confirms an agent-made build draft as the person.
+    "packdeck.draft.confirm": ({ id, hash }: { id: string; hash?: string }) => engine.confirmDraft(id, { person: true, ...(hash === undefined ? {} : { hash }) }),
     "packdeck.draft.cancel": ({ id }: { id: string }) => engine.cancelDraft(id),
     "packdeck.prompts": ({ id }: { id?: string } = {}) => engine.prompts(id),
     "packdeck.routes": () => engine.routes(),
