@@ -30,21 +30,24 @@ function setup() {
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-// A Send, a sign-in and a routes check each can start an AI program, here Claude Code; one asked for while the
-// login-shell lookup still runs, once a quit began, would start in an engine the quit no longer stops.
-test("a Send, sign-in or routes check waiting for the login shell when quitting begins is refused and starts no engine", async () => {
+// A Send, a sign-in, a routes check and a link import each can start work outside the panel, a Send, sign-in or
+// routes check an AI program, here Claude Code, and Add from link a download; one asked for while the login-shell
+// lookup still runs, once a quit began, would start in an engine the quit no longer stops.
+test("a Send, sign-in, routes check or link import waiting for the login shell when quitting begins is refused and starts no engine", async () => {
   const { requests, resolveEnv, engines, quits } = setup();
   const send = requests.request("packdeck.send", { draftId: "d1", agent: "codex", request: "a".repeat(64) });
   const connect = requests.request("packdeck.account.connect", { route: "grok" });
   const routes = requests.request("packdeck.routes", {});
-  assert.equal(requests.beginQuit(), true, "the quit waits for the three requests already asked for");
+  const link = requests.request("packdeck.draft.import", { source: "https://github.com/example/ponytail" });
+  assert.equal(requests.beginQuit(), true, "the quit waits for the four requests already asked for");
   resolveEnv({ PATH: "/usr/bin" });
   await tick();
   assert.equal(engines.length, 0, "no engine was started");
   assert.deepEqual(await send, { ok: false, message: "Packdeck is closing." });
   assert.deepEqual(await connect, { ok: false, message: "Packdeck is closing." });
   assert.deepEqual(await routes, { ok: false, message: "Packdeck is closing." });
-  assert.equal(quits(), 1, "the quit is asked for again once all three have answered");
+  assert.deepEqual(await link, { ok: false, message: "Packdeck is closing." });
+  assert.equal(quits(), 1, "the quit is asked for again once all four have answered");
   assert.deepEqual(await requests.request("packdeck.routes", {}), { ok: false, message: "Packdeck is closing." });
 });
 

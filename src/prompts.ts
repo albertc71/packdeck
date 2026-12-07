@@ -1,6 +1,6 @@
 import { PackdeckError } from "./store.ts";
 
-export type PromptId = "build-skill" | "build-plugin" | "fix-findings" | "security-review" | "compatibility-review" | "mix" | "send";
+export type PromptId = "build-skill" | "build-plugin" | "fix-findings" | "revise" | "security-review" | "compatibility-review" | "mix" | "send";
 
 export interface BuiltInPrompt {
   id: PromptId;
@@ -99,6 +99,33 @@ ${FILES_REPLY}`,
 Findings:
 BEGIN DATA
 {{findings}}
+END DATA
+
+Files:
+BEGIN DATA
+{{files}}
+END DATA
+${UNTRUSTED}
+
+${AUTHORING_RULES}
+
+Return every file shown here, changed or not; a file you leave out is dropped. You may add a file inside a skill's folder. A plugin's other parts, such as its manifest, hooks, commands, subagents and tool server settings, are not shown: they stay as they are on the person's computer, and a reply that writes one of them is refused.
+
+${JSON_ONLY}
+${FIX_REPLY}`,
+  },
+  {
+    id: "revise",
+    version: 1,
+    title: "Revise",
+    purpose: "Send the person's follow-up words back with the skill files and ask for revised skill files.",
+    inputs: ["name", "request", "files"],
+    reply: FIX_REPLY,
+    text: `The person wants these skill files of {{name}} changed. Return a revised, complete set of these files that does what they ask while keeping the skill safe and working. Keep the name {{name}}.
+
+What the person wants changed:
+BEGIN DATA
+{{request}}
 END DATA
 
 Files:

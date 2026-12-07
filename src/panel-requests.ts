@@ -59,8 +59,77 @@ function signInSessions(engine: Engine) {
   };
 }
 
+type ReplyKind = "reply" | "security" | "compatibility";
+
+function failure(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function replyText(reply: unknown): string {
+  if (typeof reply === "string") return reply;
+  try { return JSON.stringify(reply) ?? ""; } catch { return ""; }
+}
+
+// What a draft's thread keeps of a request: the text exactly as shown, with its digest and what it shares.
+function requestMessage(request: unknown) {
+  const shown = request as { kind?: string; prompt?: { id: string; version: number; text: string }; sha256?: string; shared?: { path: string; bytes: number }[]; omitted?: { path: string; reason: string }[] };
+  if (!shown?.prompt || typeof shown.sha256 !== "string") return null;
+  return {
+    role: "request" as const,
+    kind: shown.kind ?? shown.prompt.id,
+    prompt: { id: shown.prompt.id, version: shown.prompt.version },
+    sha256: shown.sha256,
+    bytes: Buffer.byteLength(shown.prompt.text, "utf8"),
+    text: shown.prompt.text,
+    shared: shown.shared ?? [],
+    omitted: shown.omitted ?? [],
+  };
+}
+
+// The panel asks in single requests, so staging an import is a session too: start answers with the draft id as soon
+// as the folder exists, wait answers with the staged draft. A quit cancels each import still running and waits for
+// it to stop, so a wait never holds the quit for the length of a download.
+function importSessions(engine: Engine) {
+  const running = new Map<string, Promise<unknown>>();
+  return {
+    start(source: string, entry?: string): Promise<unknown> {
+      return new Promise((resolve, reject) => {
+        let id: string | null = null;
+        let settled: Promise<unknown> | undefined;
+        // The engine names the draft before its first wait, so this can run before stageImport has returned.
+        const done = engine.stageImport(source, (started) => {
+          id = started;
+          engine.threads.create(started, "import", entry ? `${source} (${entry})` : source);
+          engine.threads.add(started, { role: "event", text: "Staging started" });
+          if (settled) running.set(started, settled);
+          resolve({ id: started });
+        }, entry);
+        settled = done.catch(() => undefined);
+        if (id !== null) running.set(id, settled);
+        done.then((draft) => {
+          // A marketplace link lists its entries instead of staging; nothing was started.
+          if (id === null) return resolve(draft);
+          engine.threads.add(id, { role: "event", text: "Staged; ready to review" });
+        }, (error) => {
+          if (id === null) return reject(error);
+          engine.threads.close(id, /cancelled/.test(failure(error)) ? "cancelled" : "failed", failure(error));
+        }).finally(() => { if (id !== null) running.delete(id); });
+      });
+    },
+    async wait(id: string): Promise<unknown> {
+      await running.get(id);
+      return engine.inspectDraft(id);
+    },
+    stopAll(): Promise<unknown> {
+      for (const id of running.keys()) try { engine.cancelDraft(id); } catch { /* already gone */ }
+      return Promise.allSettled(running.values());
+    },
+  };
+}
+
 export function createPanelRequests(engine = engineFromEnv()) {
   const signIns = signInSessions(engine);
+  const imports = importSessions(engine);
   const sends = new Map<AbortController, Promise<unknown>>();
   // Kept for the quit whenever it comes, even after its Send has already answered: a program may still run.
   let unconfirmed: StopNotConfirmed | null = null;
@@ -76,6 +145,17 @@ export function createPanelRequests(engine = engineFromEnv()) {
       sends.delete(controller);
     }
   }
+  // Each pasted reply is kept on its thread whether the engine takes it or refuses it, with the reason.
+  const keepReply = <T,>(id: string, kind: ReplyKind, reply: unknown, step: () => T): T => {
+    try {
+      const result = step();
+      engine.threads.add(id, { role: "reply", kind, text: replyText(reply), accepted: true });
+      return result;
+    } catch (error) {
+      engine.threads.add(id, { role: "reply", kind, text: replyText(reply), accepted: false, error: failure(error) });
+      throw error;
+    }
+  };
   return {
     "packdeck.snapshot": () => {
       const installed = engine.installed();
@@ -113,15 +193,55 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.read": ({ pack, skill, file, relativePath }: { pack: string; skill: string; file?: string; relativePath?: string }) =>
       engine.read(pack, skill, file, relativePath),
     "packdeck.restore": () => { engine.restore(); return { restored: true, effects: EFFECTS }; },
-    // Drafts: build with AI, review and save. A build or fix reply is the pasted text, parsed strictly by the engine.
-    "packdeck.draft.build": ({ text, agents, kind }: { text: string; agents: string[]; kind: string }) => engine.stageBuild(text, agents ?? [], kind),
+    // Drafts: build with AI, review a link or folder, mix profiles, and save. A reply is the pasted text, parsed
+    // strictly by the engine. Each draft staged here gets a thread that keeps its requests and replies.
+    "packdeck.draft.build": ({ text, agents, kind }: { text: string; agents: string[]; kind: string }) => {
+      const draft = engine.stageBuild(text, agents ?? [], kind);
+      engine.threads.create(draft.id, "build", text.trim().split(/\r?\n/)[0] ?? "");
+      return draft;
+    },
+    "packdeck.draft.import": ({ source, entry }: { source: string; entry?: string }) => imports.start(source, entry),
+    "packdeck.draft.wait": ({ id }: { id: string }) => imports.wait(id),
+    "packdeck.draft.folder": ({ path }: { path: string }) => {
+      const draft = engine.stageFolder(path);
+      engine.threads.create(draft.id, "import", path);
+      return draft;
+    },
+    "packdeck.draft.mix": ({ name, profiles }: { name: string; profiles: string[] }) => {
+      const draft = engine.stageMix(name, profiles ?? []);
+      engine.threads.create(draft.id, "mix", `Mix: ${name}`);
+      return draft;
+    },
+    "packdeck.draft.list": () => engine.threads.list(),
     "packdeck.draft.inspect": ({ id }: { id: string }) => engine.inspectDraft(id),
-    "packdeck.draft.request": ({ id, text, fix, review }: { id: string; text?: string; fix?: boolean; review?: "security" | "compatibility" }) => engine.draftRequest(id, text, { fix, review }),
-    "packdeck.draft.validate": ({ id, reply }: { id: string; reply: unknown }) => engine.validateDraft(id, reply),
-    "packdeck.draft.check": ({ id, review }: { id: string; review?: { kind: "security" | "compatibility"; reply: unknown } }) => engine.check(id, review),
+    "packdeck.draft.read": ({ id, file }: { id: string; file?: string }) => engine.readDraft(id, file),
+    "packdeck.draft.request": ({ id, text, fix, revise, review }: { id: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility" }) => {
+      const request = engine.draftRequest(id, text, { fix, revise, review });
+      const message = requestMessage(request);
+      if (message) engine.threads.add(id, message);
+      return request;
+    },
+    "packdeck.draft.validate": ({ id, reply }: { id: string; reply: unknown }) => keepReply(id, "reply", reply, () => engine.validateDraft(id, reply)),
+    "packdeck.draft.check": ({ id, review }: { id: string; review?: { kind: "security" | "compatibility"; reply: unknown } }) =>
+      review ? keepReply(id, review.kind, review.reply, () => engine.check(id, review)) : engine.check(id),
     // The app's Save is a person's click, so it confirms an agent-made build draft as the person.
-    "packdeck.draft.confirm": ({ id, hash }: { id: string; hash?: string }) => engine.confirmDraft(id, { person: true, via: "app", ...(hash === undefined ? {} : { hash }) }),
-    "packdeck.draft.cancel": ({ id }: { id: string }) => engine.cancelDraft(id),
+    "packdeck.draft.confirm": ({ id, hash }: { id: string; hash?: string }) => {
+      const saved = engine.confirmDraft(id, { person: true, via: "app", ...(hash === undefined ? {} : { hash }) }) as { id?: string; name?: string };
+      engine.threads.close(id, "saved", saved.id ? `Saved to the library as ${saved.id}` : `Saved as profile ${saved.name ?? ""}`);
+      return saved;
+    },
+    "packdeck.draft.cancel": ({ id }: { id: string }) => {
+      const cancelled = engine.cancelDraft(id);
+      engine.threads.close(id, "cancelled", "Cancelled");
+      return cancelled;
+    },
+    "packdeck.thread.get": ({ id }: { id: string }) => engine.threads.get(id),
+    // Deleting a thread also cancels its draft, so nothing of it stays behind.
+    "packdeck.thread.delete": ({ id }: { id: string }) => {
+      try { engine.cancelDraft(id); } catch { /* the draft is already gone */ }
+      engine.threads.remove(id);
+      return { deleted: true };
+    },
     "packdeck.prompts": ({ id }: { id?: string } = {}) => engine.prompts(id),
     // Asks the installed Claude Code, so a quit stops it as it stops a Send.
     "packdeck.routes": () => tracked((signal) => engine.routes(signal)),
@@ -135,13 +255,13 @@ export function createPanelRequests(engine = engineFromEnv()) {
     // The same text, fix or review as packdeck.draft.request, which render the request again for its sha256.
     "packdeck.send": ({ id, agent, request, text, fix, review, model }: { id: string; agent: string; request: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string }) =>
       tracked((signal) => engine.send(id, { agent, sha256: request, text, fix, review, model, signal })),
-    // Asked when the app quits: a Send or sign-in stops at once and applies nothing. The answer comes only
+    // Asked when the app quits: a Send, sign-in or import stops at once and applies nothing. The answer comes only
     // after each has finished stopping, so the quit never ends one halfway through writing an account or
     // draft; settings changes, which must not be cut off, keep the quit waiting on their own. When Packdeck
     // could not confirm that a program one of them started has stopped, now or earlier, the answer is that error.
     "packdeck.stop-ai": async () => {
       for (const controller of sends.keys()) controller.abort();
-      await Promise.allSettled([...sends.values(), signIns.stopAll()]);
+      await Promise.allSettled([...sends.values(), signIns.stopAll(), imports.stopAll()]);
       if (unconfirmed) throw unconfirmed;
       return { stopped: true };
     },

@@ -282,3 +282,36 @@ export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, sou
     await served.close();
   }
 }
+
+export type Served = { status?: number; headers?: Record<string, string>; body?: Buffer | string };
+
+// Serves fixed answers by URL in place of the internet. Each host resolves to the address given,
+// so the public-address check runs on real addresses: 10.0.0.5 is a private network address.
+export function stubNetwork(pages: Record<string, Served>, addresses: Record<string, string> = {}) {
+  const requests: { url: string; address: string }[] = [];
+  const network: NetworkOptions = {
+    lookup: async (host) => [{ address: addresses[host] ?? "140.82.112.3", family: (addresses[host] ?? "").includes(":") ? 6 : 4 } as ResolvedAddress],
+    transport: async (url, address): Promise<TransportResponse> => {
+      requests.push({ url: url.href, address: address.address });
+      const page = pages[url.href] ?? { status: 404 };
+      const body = Buffer.from(page.body ?? "");
+      return { status: page.status ?? 200, headers: { "content-length": String(body.length), ...page.headers }, body: (async function* () { yield body; })(), close() {} };
+    },
+  };
+  return { network, requests };
+}
+
+export function gitArchive(repo: string, format: "zip" | "tar.gz"): Buffer {
+  const result = spawnSync("git", ["-C", repo, "archive", `--format=${format}`, "--prefix=skills-main/", "HEAD"], { maxBuffer: 64 * 1024 * 1024, env: fixtureGitEnv });
+  assert.equal(result.status, 0, String(result.stderr));
+  return result.stdout as Buffer;
+}
+
+export function plainRepository(dir: string): string {
+  const repo = path.join(dir, "plain");
+  fs.cpSync(fixture, repo, { recursive: true });
+  runGit(repo, ["init", "--quiet"]);
+  runGit(repo, ["add", "."]);
+  runGit(repo, ["commit", "--quiet", "-m", "Fixture"]);
+  return repo;
+}

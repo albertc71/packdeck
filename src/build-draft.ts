@@ -119,7 +119,7 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
     agents: known.filter((agent) => chosen.includes(agent)),
     buildKind: kind,
     expires: Date.now() + DRAFT_LIFETIME_MS,
-    prompts: promptVersions([promptFor(kind), "fix-findings", "security-review", "compatibility-review"]),
+    prompts: promptVersions([promptFor(kind), "fix-findings", "revise", "security-review", "compatibility-review"]),
     rounds: 0,
     preview: null,
     ...(made.agent === true ? { agentMade: true } : {}),
@@ -145,10 +145,22 @@ export function fixRequest(home: string, id: string): DraftRequest {
   return fixPreflight(home, readCurrent(home, id)).request;
 }
 
-// The one read-only path to a fix request, which a marked reply also takes: a reply that answers a fix request is
-// refused whenever that request would be, so it never replaces files the request could not show as they are. The
-// files it read are returned with the request, so a marked reply is compared with the very text the request showed.
-function fixPreflight(home: string, draft: BuildDraft): { request: DraftRequest; shared: SharedFile[] } {
+// A revise request carries the same skill files as a fix request with the person's follow-up words instead of the
+// findings, and its reply takes the same shape and the same path back in.
+export function reviseRequest(home: string, id: string, text: string): DraftRequest {
+  if (typeof text !== "string" || !text.trim()) throw new PackdeckError("say what to change");
+  if (text.length > REQUEST_CHARS) throw new PackdeckError("request is too long");
+  assertNoCredential(text, "the request");
+  if (ambiguousPathIn(text)) throw new PackdeckError(`the request ${AMBIGUOUS_PATH}`);
+  return fixPreflight(home, readCurrent(home, id), text).request;
+}
+
+// The one read-only path to a fix or revise request, which a marked reply also takes: a reply that answers either
+// request is refused whenever the revise request would be, so it never replaces files a request could not show as
+// they are. The files it read are returned with the request, so a marked reply is compared with the very text the
+// request showed. Given words, it renders the revise request, which needs no findings; a marked reply is read with
+// words too, since it may answer either request.
+function fixPreflight(home: string, draft: BuildDraft, words?: string): { request: DraftRequest; shared: SharedFile[] } {
   if (!draft.preview) throw new PackdeckError("validate a reply before asking for fixes");
   const preview = currentPreview(home, draft);
   const { files, shareable } = skillFilesOfBuild(home, draft, preview);
@@ -157,6 +169,9 @@ function fixPreflight(home: string, draft: BuildDraft): { request: DraftRequest;
   if (omitted.length > 0) throw new PackdeckError(`a fix request must carry every skill file; ${safePathLabel(home, omitted[0].path)} cannot be shared (${omitted[0].reason})`);
   const sharedPaths = shared.map((file) => file.path);
   const sharedSkills = preview.choices.filter((choice) => sharedPaths.includes(choice.folder ? `${choice.folder}/SKILL.md` : "SKILL.md")).map((choice) => choice.code);
+  if (words !== undefined) {
+    return { request: finishRequest(home, draft.id, "revise", "revise", { name: preview.name, request: words, files: filesText(shared) }, shared, omitted, replyHint(draft.id)), shared };
+  }
   const findings = findingsText(preview.checks, sharedPaths, sharedSkills);
   if (findings === "[]") throw new PackdeckError(preview.checks && preview.checks.findings.length > 0 ? "the checks found nothing to fix in the skill files; change the plugin's other parts on this computer" : "the checks found nothing to fix");
   return { request: finishRequest(home, draft.id, "fix", "fix-findings", { name: preview.name, findings, files: filesText(shared) }, shared, omitted, replyHint(draft.id)), shared };
@@ -182,7 +197,7 @@ function fixReplyFiles(home: string, draft: BuildDraft, reply: FilesReply): { wr
   if (draft.preview.name !== reply.name) throw new PackdeckError(`invalid reply: a fix reply keeps the name ${draft.preview.name}`);
   let shown: SharedFile[];
   try {
-    shown = fixPreflight(home, draft).shared;
+    shown = fixPreflight(home, draft, "").shared;
   } catch (error) {
     throw error instanceof PackdeckError ? new PackdeckError(`invalid reply: ${error.message}`) : error;
   }
