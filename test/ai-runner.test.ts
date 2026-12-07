@@ -831,7 +831,7 @@ test("the Grok sign-in shows only an https device link, honours slow_down and sa
   const provider = await providerStandIn({
     "POST /oauth2/device/code": (_seen, response) => json(200, { device_code: "dev-123", user_code: "WDJB-MJHT", verification_uri: "https://accounts.x.ai/device", verification_uri_complete: link, expires_in: 600, interval: 1 })(_seen, response),
     "POST /oauth2/token": (_seen, response) => {
-      pollAt.push(Date.now());
+      pollAt.push(performance.now());
       polls += 1;
       if (polls === 1) return json(400, { error: "authorization_pending" })(_seen, response);
       if (polls === 2) return json(400, { error: "slow_down", interval: 2 })(_seen, response);
@@ -1394,17 +1394,22 @@ test("a Grok refresh answer with a null refresh token keeps the one it has", asy
   assert.equal(fresh.refresh, "xai-refresh-1");
 });
 
+// Poll times are read on the monotonic clock (performance.now), which a step of the wall clock cannot move. A test
+// that counts polls also hands the sign-in this wall clock, which never steps, so a step of the computer's own clock,
+// such as the second-long steps seen under WSL, cannot add or cut a poll.
+const steadyWall = () => performance.timeOrigin + performance.now();
+
 test("the Grok sign-in never polls sooner than the interval and stops at the code's expiry", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const pollAt: number[] = [];
   const provider = await providerStandIn({
     "POST /oauth2/device/code": json(200, { device_code: "dev-1", user_code: "ABCD-EFGH", verification_uri_complete: "https://accounts.x.ai/device?user_code=ABCD-EFGH", expires_in: 2.5, interval: 1 }),
-    "POST /oauth2/token": (seen, response) => { pollAt.push(Date.now()); json(400, { error: "authorization_pending" })(seen, response); },
+    "POST /oauth2/token": (seen, response) => { pollAt.push(performance.now()); json(400, { error: "authorization_pending" })(seen, response); },
   });
   t.after(provider.close);
   const store = openAccounts(accountsHome, homes.packdeck);
-  const started = Date.now();
-  await assert.rejects(connectGrok(store, { endpoints: provider.endpoints, emit: () => undefined }), /the xAI sign-in code expired/);
+  const started = performance.now();
+  await assert.rejects(connectGrok(store, { endpoints: provider.endpoints, emit: () => undefined, now: steadyWall }), /the xAI sign-in code expired/);
   const gaps = [pollAt[0] - started, ...pollAt.slice(1).map((at, index) => at - pollAt[index])];
   assert.equal(pollAt.length, 2, `polls at ${gaps.join(", ")} ms apart`);
   assert.ok(gaps.every((gap) => gap >= 950), `polls at ${gaps.join(", ")} ms apart`);
@@ -1418,7 +1423,7 @@ test("the Grok sign-in slows down by five seconds after slow_down and makes no p
   const provider = await providerStandIn({
     "POST /oauth2/device/code": json(200, { device_code: "dev-1", user_code: "ABCD-EFGH", verification_uri_complete: "https://accounts.x.ai/device?user_code=ABCD-EFGH", expires_in: 600, interval: 1 }),
     "POST /oauth2/token": (seen, response) => {
-      pollAt.push(Date.now());
+      pollAt.push(performance.now());
       if (pollAt.length === 1) json(400, { error: "slow_down", interval: 1 })(seen, response);
       else json(200, { access_token: "xai-access-1", refresh_token: "xai-refresh-1", expires_in: 3600 })(seen, response);
     },
@@ -1429,13 +1434,61 @@ test("the Grok sign-in slows down by five seconds after slow_down and makes no p
   assert.equal(pollAt.length, 2);
   assert.ok(pollAt[1] - pollAt[0] >= 5950, `second poll ${pollAt[1] - pollAt[0]} ms after the first`);
 
-  // The clock jumps ten minutes while the first wait runs, as when the computer sleeps.
+  // The clock jumps ten minutes while the first wait runs, as when the computer sleeps. The jump's timer starts
+  // when the device code is shown, which the sign-in does just before its first wait, so the jump always lands in it.
   pollAt.length = 0;
   let skipped = 0;
-  const late = setTimeout(() => { skipped = 10 * 60 * 1000; }, 500);
+  let late: NodeJS.Timeout | undefined;
   t.after(() => clearTimeout(late));
-  await assert.rejects(connectGrok(store, { endpoints: provider.endpoints, emit: () => undefined, now: () => Date.now() + skipped }), /the xAI sign-in code expired/);
+  const shown = (event: SignInEvent) => { if (event.event === "device-code") late = setTimeout(() => { skipped = 10 * 60 * 1000; }, 500); };
+  await assert.rejects(connectGrok(store, { endpoints: provider.endpoints, emit: shown, now: () => steadyWall() + skipped }), /the xAI sign-in code expired/);
   assert.equal(pollAt.length, 0);
+});
+
+// Intent: RFC 8628 as the approved plan cites it (never poll sooner than the interval, and make no poll once the code
+// has expired), held whatever the computer's wall clock does. Found as a bug: with the wall clock stepped back 1.1 s,
+// as seen under WSL, the sign-in polled after its code expired.
+// Bounded check: every wall-clock step from -2.75 s to +2.75 s in half-second steps, at each of three moments.
+test("the Grok sign-in never polls sooner than the interval or after the code expires, whichever way the wall clock steps", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const store = openAccounts(accountsHome, homes.packdeck);
+  const lifeMs = 2500;
+  const intervalMs = 1000;
+  // Polls fall on whole intervals, about 1000 and 2000 ms in, and every step is a quarter second off the half
+  // seconds, so on either clock a poll lands at least 250 ms before the expiry or at least 250 ms after it. The
+  // 125 ms margin leaves room for the time a request takes to arrive.
+  const marginMs = 125;
+  const offsets = Array.from({ length: 12 }, (_, index) => (index - 6) * 500 + 250);
+  const moments = ["during the first wait", "at the first poll", "at the second poll"] as const;
+  const cases = moments.flatMap((moment) => offsets.map((offsetMs) => ({ moment, offsetMs })));
+  const timers: NodeJS.Timeout[] = [];
+  t.after(() => timers.forEach(clearTimeout));
+  const outcomes = await Promise.all(cases.map(async ({ moment, offsetMs }) => {
+    let stepped = 0;
+    const wall = () => steadyWall() + stepped;
+    let answeredSteady = 0;
+    let answeredWall = 0;
+    const polls: { steady: number; wall: number }[] = [];
+    const provider = await providerStandIn({
+      "POST /oauth2/device/code": (seen, response) => {
+        answeredSteady = performance.now();
+        answeredWall = wall();
+        json(200, { device_code: "dev-1", user_code: "ABCD-EFGH", verification_uri_complete: "https://accounts.x.ai/device?user_code=ABCD-EFGH", expires_in: lifeMs / 1000, interval: intervalMs / 1000 })(seen, response);
+      },
+      "POST /oauth2/token": (seen, response) => {
+        polls.push({ steady: Math.round(performance.now() - answeredSteady), wall: Math.round(wall() - answeredWall) });
+        if ((moment === "at the first poll" && polls.length === 1) || (moment === "at the second poll" && polls.length === 2)) stepped = offsetMs;
+        json(400, { error: "authorization_pending" })(seen, response);
+      },
+    });
+    t.after(provider.close);
+    const shown = (event: SignInEvent) => { if (event.event === "device-code" && moment === "during the first wait") timers.push(setTimeout(() => { stepped = offsetMs; }, 500)); };
+    const ended = await connectGrok(store, { endpoints: provider.endpoints, emit: shown, now: wall }).then(() => "connected", (error: Error) => error.message);
+    return { moment, offsetMs, polls, ended };
+  }));
+  const broken = outcomes.filter(({ polls, ended }) => !/the xAI sign-in code expired/.test(ended)
+    || polls.some((poll, index) => poll.steady - (index ? polls[index - 1].steady : 0) < intervalMs - 50 || poll.steady > lifeMs + marginMs || poll.wall > lifeMs + marginMs));
+  assert.deepEqual(broken, []);
 });
 
 test("the ChatGPT return address answers a malformed request with a refusal and still finishes the sign-in", async (t) => {
