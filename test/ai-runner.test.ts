@@ -1458,6 +1458,9 @@ test("the Grok sign-in never polls sooner than the interval or after the code ex
   // seconds, so on either clock a poll lands at least 250 ms before the expiry or at least 250 ms after it. The
   // 125 ms margin leaves room for the time a request takes to arrive.
   const marginMs = 125;
+  // Each wait starts only once the previous answer has arrived, so the stand-in never sees a gap shorter than the
+  // wait; the 5 ms slack covers timers counting whole milliseconds and the rounding below.
+  const slackMs = 5;
   const offsets = Array.from({ length: 12 }, (_, index) => (index - 6) * 500 + 250);
   const moments = ["during the first wait", "at the first poll", "at the second poll"] as const;
   const cases = moments.flatMap((moment) => offsets.map((offsetMs) => ({ moment, offsetMs })));
@@ -1487,7 +1490,7 @@ test("the Grok sign-in never polls sooner than the interval or after the code ex
     return { moment, offsetMs, polls, ended };
   }));
   const broken = outcomes.filter(({ polls, ended }) => !/the xAI sign-in code expired/.test(ended)
-    || polls.some((poll, index) => poll.steady - (index ? polls[index - 1].steady : 0) < intervalMs - 50 || poll.steady > lifeMs + marginMs || poll.wall > lifeMs + marginMs));
+    || polls.some((poll, index) => poll.steady - (index ? polls[index - 1].steady : 0) < intervalMs - slackMs || poll.steady > lifeMs + marginMs || poll.wall > lifeMs + marginMs));
   assert.deepEqual(broken, []);
 });
 
