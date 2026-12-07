@@ -183,7 +183,8 @@ test("a folder path starting with ~ is staged from the home folder", (t) => {
   process.env.USERPROFILE = home;
   t.after(() => { for (const [name, value] of Object.entries(earlier)) if (value === undefined) delete process.env[name]; else process.env[name] = value; });
   const requests = panel();
-  for (const typed of ["~/skills/review-me", "~\\skills\\review-me"]) {
+  // A backslash separates folders only on Windows; elsewhere it is part of a file name.
+  for (const typed of ["~/skills/review-me", ...(process.platform === "win32" ? ["~\\skills\\review-me"] : [])]) {
     const draft = requests["packdeck.draft.folder"]({ path: typed });
     assert.equal(draft.source, fs.realpathSync(path.join(home, "skills", "review-me")), typed);
     assert.deepEqual(draft.choices.map((choice: { name: string }) => choice.name).sort(), ["grill-with-docs", "tdd"]);
