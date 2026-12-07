@@ -306,6 +306,35 @@ else {
   assert.deepEqual(Object.entries(results).filter(([, { ms }]) => ms >= 600).map(([name]) => name), []);
 });
 
+// A settings key's value may sit on a later line, so the line after each key is looked up; copying the rest of the
+// file for every key made a file of short keys at the size cap take seconds, with either line ending.
+test("a settings file at the size cap holding a key on every line is screened in bounded time, with any line ending", () => {
+  const screen = `import { credentialIn } from ${JSON.stringify(new URL("../src/draft-requests.ts", import.meta.url).href)};
+const cap = 128 * 1024;
+const fill = (unit) => unit.repeat(Math.floor(cap / unit.length));
+const shapes = { lineFeeds: fill("pwd=*\\n"), carriageReturns: fill("pwd=*\\r"), both: fill("pwd=*\\r\\n") };
+const name = process.argv[1];
+if (name === undefined) process.stdout.write(JSON.stringify(Object.keys(shapes)));
+else {
+  const began = performance.now();
+  const credential = credentialIn(shapes[name], "settings/app.properties");
+  process.stdout.write(JSON.stringify({ credential, ms: performance.now() - began }));
+}`;
+  const run = (name?: string) => spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", screen, ...(name === undefined ? [] : [name])], { encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL" });
+  const listed = run();
+  assert.equal(listed.status, 0, listed.stderr);
+  const results: Record<string, { credential: boolean; ms: number }> = {};
+  for (const name of JSON.parse(listed.stdout) as string[]) {
+    const child = run(name);
+    results[name] = child.status === 0 ? JSON.parse(child.stdout) : { credential: true, ms: Infinity };
+  }
+  // A *** value is a placeholder, so every shape is clean.
+  assert.deepEqual(Object.fromEntries(Object.entries(results).map(([name, { credential }]) => [name, credential])), { lineFeeds: false, carriageReturns: false, both: false });
+  // Each shape costs about 100 ms here when each key's next line is found in one pass; copying the lines after every
+  // key took 0.5 to 1.7 s for each.
+  assert.deepEqual(Object.entries(results).filter(([, { ms }]) => ms >= 400).map(([name]) => name), []);
+});
+
 test("a saved reply is reported saved even when what an earlier validate left cannot be removed", (t) => {
   const { env, engine } = workspace(t);
   const draft = engine.stageBuild("Release notes", [], "skill") as Build;
@@ -700,7 +729,8 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/notes/next-heading.md", "Ask the team which passphrase is\n# Rotation\nIt changes weekly.\n");
   write("skills/deploy/notes/next-quote.md", "Ask the team which passphrase is\n> current, as the team notes say.\n");
   // A heading inside a list item ends its block too; a number other than 1 cannot start a list inside a paragraph, so
-  // it continues the sentence; and Unicode line and paragraph separators or a lone carriage return are ordinary text.
+  // it continues the sentence; and Unicode line and paragraph separators are ordinary text, while a lone carriage return
+  // ends a line as a line feed does.
   write("skills/deploy/notes/item-heading.md", "- # Which passphrase is\n  current is asked of the team.\n");
   write("skills/deploy/notes/numbered-wrap.md", "The passphrase is\n2. correct horse numbered staple.\n");
   write("skills/deploy/notes/unicode.md", "Release notes  group changes  by type \u{1F680}.\rEach line\r\nends cleanly.\n");
