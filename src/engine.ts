@@ -227,9 +227,10 @@ export function openEngine(options: EngineOptions) {
         if (request.sha256 !== input.sha256) throw new PackdeckError("the request differs from the one shown for that sha256; run packdeck request again with the same options, read it, and send its sha256");
         return { kind, prompt: request.prompt };
       };
-      // An expired, changed or cancelled preview would refuse the reply, so it is refused before any allowance
-      // is spent: when the Send starts and again just before the call, after any wait for the sign-in. A build or
-      // import request is made only from its current preview; a mix is held to the library here.
+      // A draft that would refuse any reply is refused before any allowance is spent: when the Send starts and again
+      // just before the call, after any wait for the sign-in. Making a build or import draft's request refuses it
+      // once the draft expired or was cancelled, and a fix or review request also once the preview it was made from
+      // changed; a mix is held to its library here.
       const current = () => draftStep("make the request", () => {
         const request = shown();
         if (request.kind === "mix") assertMixCurrent(options.home, options.homes.skillRoots, id);

@@ -190,7 +190,7 @@ test("an Antigravity Send takes a build draft's build and fix requests and refus
   await assert.rejects(engine.send(build.id, { agent: "antigravity", sha256: security.sha256, review: "security" }), /a security-review request of a build draft is refused/);
   const imported = engine.stageFolder(path.join(fixtures, "matt"));
   const compatibility = engine.draftRequest(imported.id, undefined, { review: "compatibility" }) as { sha256: string };
-  await assert.rejects(engine.send(imported.id, { agent: "antigravity", sha256: compatibility.sha256, review: "compatibility" }), /a compatibility-review request of a import draft is refused/);
+  await assert.rejects(engine.send(imported.id, { agent: "antigravity", sha256: compatibility.sha256, review: "compatibility" }), /a compatibility-review request of an import draft is refused\. Send it through Codex or Grok Build/);
   assert.equal(entries().filter((entry) => entry.started).length, started);
   assert.equal((engine.inspectDraft(build.id) as unknown as { sends: unknown[] }).sends.length, 2);
 });
@@ -199,7 +199,7 @@ test("each review and a fix of an imported draft is refused before the program s
   const { accountsHome, homes, program, entries } = setUp(t);
   const runner = createRunner({ accounts: openAccounts(accountsHome, homes.packdeck), agy: () => program });
   for (const purpose of [{ prompt: "security-review", draft: "import" }, { prompt: "compatibility-review", draft: "import" }, { prompt: "fix-findings", draft: "import" }]) {
-    await assert.rejects(runner.backend("antigravity").send({ system: "s", request: "Review these files", purpose }), new RegExp(`a ${purpose.prompt} request of a import draft is refused`));
+    await assert.rejects(runner.backend("antigravity").send({ system: "s", request: "Review these files", purpose }), new RegExp(`a ${purpose.prompt} request of an import draft is refused`));
   }
   assert.deepEqual(entries(), []);
   assert.equal(fs.existsSync(path.join(accountsHome, "antigravity")), false, "nothing is made for a refused Send");
