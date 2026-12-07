@@ -234,13 +234,7 @@ export function openEngine(options: EngineOptions) {
       const profiles = loadProfiles(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
-      profile.members.push(
-        skillName === undefined
-          ? { packId }
-          : relativePath === undefined
-            ? { packId, skillName }
-            : { packId, skillName, relativePath },
-      );
+      appendProfileMember(profile, { packId, skillName, relativePath });
       assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
       const report = profile.on ? apply(options.home, options, { profiles }) : null;
       saveProfiles(options.home, profiles);
@@ -251,17 +245,8 @@ export function openEngine(options: EngineOptions) {
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
       for (const item of items) {
-        const exists = profile.members.some(
-          (m) => m.packId === item.packId && m.skillName === item.skillName && (item.relativePath === undefined || m.relativePath === item.relativePath),
-        );
-        if (!exists) {
-          profile.members.push(
-            item.skillName === undefined
-              ? { packId: item.packId }
-              : item.relativePath === undefined
-                ? { packId: item.packId, skillName: item.skillName }
-                : { packId: item.packId, skillName: item.skillName, relativePath: item.relativePath },
-          );
+        if (!hasProfileMember(profile, item)) {
+          appendProfileMember(profile, item);
         }
       }
       assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
@@ -665,17 +650,22 @@ export function openEngine(options: EngineOptions) {
       return { files, text: readSkillFile(skill.directory, file) };
     },
     status() {
+      const settings = loadSettings(options.home);
       return {
         profiles: loadProfiles(options.home),
         clashes: clashes(options.home),
         switches: loadSwitches(options.home),
         tags: loadTags(options.home),
-        singleSkillSwitch: loadSettings(options.home).singleSkillSwitch,
-        customSkillRoots: loadSettings(options.home).customSkillRoots ?? [],
+        singleSkillSwitch: settings.singleSkillSwitch,
+        batchLibrarySwitch: settings.batchLibrarySwitch ?? "on",
+        customSkillRoots: settings.customSkillRoots ?? [],
       };
     },
-    tags() {
-      return loadTags(options.home);
+    setBatchLibrarySwitch(enabled: boolean): { batchLibrarySwitch: "on" | "off" } {
+      const before = loadSettings(options.home);
+      const next = enabled ? "on" : "off";
+      saveSettings(options.home, { ...before, batchLibrarySwitch: next });
+      return { batchLibrarySwitch: next };
     },
     setTags(key: string, tags: string[]) {
       const k = key.trim();
@@ -761,6 +751,7 @@ export function openEngine(options: EngineOptions) {
     addCustomSkillRoot: (...args: Parameters<typeof engine.addCustomSkillRoot>) => withWriteLock(options.home, () => engine.addCustomSkillRoot(...args)),
     removeCustomSkillRoot: (...args: Parameters<typeof engine.removeCustomSkillRoot>) => withWriteLock(options.home, () => engine.removeCustomSkillRoot(...args)),
     setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => withWriteLock(options.home, () => engine.setSingleSkillSwitch(...args)),
+    setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => withWriteLock(options.home, () => engine.setBatchLibrarySwitch(...args)),
     restore: () => withWriteLock(options.home, () => engine.restore()),
     stageMix: (...args: Parameters<typeof engine.stageMix>) => withWriteLock(options.home, () => engine.stageMix(...args)),
     stageFolder: (...args: Parameters<typeof engine.stageFolder>) => withWriteLock(options.home, () => engine.stageFolder(...args)),
@@ -1197,6 +1188,23 @@ function findSkill(home: string, packId: string, skillName: string, relativePath
 function fileHash(skill: SkillRecord): string {
   const file = path.join(skill.directory, "SKILL.md");
   return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : skill.directory;
+}
+
+function hasProfileMember(profile: Profile, item: { packId: string; skillName?: string; relativePath?: string }): boolean {
+  if (item.skillName === undefined) {
+    return profile.members.some((m) => m.packId === item.packId && m.skillName === undefined);
+  }
+  return profile.members.some((m) => m.packId === item.packId && (m.skillName === undefined || m.skillName === item.skillName));
+}
+
+function appendProfileMember(profile: Profile, item: { packId: string; skillName?: string; relativePath?: string }): void {
+  profile.members.push(
+    item.skillName === undefined
+      ? { packId: item.packId }
+      : item.relativePath === undefined
+        ? { packId: item.packId, skillName: item.skillName }
+        : { packId: item.packId, skillName: item.skillName, relativePath: item.relativePath },
+  );
 }
 
 export type { Homes };

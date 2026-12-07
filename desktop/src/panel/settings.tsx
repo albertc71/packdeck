@@ -29,6 +29,7 @@ export function Settings() {
   const { state, set, run } = usePanel()
   const busy = state.busy
   const takeover = state.data?.singleSkillSwitch === "on"
+  const batchLibrary = state.data?.batchLibrarySwitch !== "off"
   const customRoots = state.data?.customSkillRoots ?? []
   const [zoom, setZoom] = React.useState(1)
   React.useEffect(() => {
@@ -59,6 +60,9 @@ export function Settings() {
           <Card size="sm" className="gap-0 py-0">
             <Setting title="Single-skill plugin takeover" detail="Switch an installed plugin off when a profile holds one of its skills on its own.">
               <PanelSwitch checked={takeover} label="Single-skill plugin takeover" disabled={busy} onChange={() => void run(() => request("packdeck.setting", { enabled: !takeover }))} />
+            </Setting>
+            <Setting title="Batch switch library skills" detail="Allow the multi-select toolbar in Skills to enable or disable library pack skills alongside installed skills.">
+              <PanelSwitch checked={batchLibrary} label="Batch switch library skills" disabled={busy} onChange={() => void run(() => request("packdeck.setting.batchLibrary", { enabled: !batchLibrary }))} />
             </Setting>
           </Card>
         </section>

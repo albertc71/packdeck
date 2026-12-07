@@ -91,7 +91,9 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.pack.switch": ({ pack, enabled }: { pack: string; enabled: boolean }) => engine.packSwitch(pack, enabled),
     "packdeck.pack.allOff": () => engine.allPacksOff(),
     "packdeck.skill.switch": ({ name, enabled, pack }: { name: string; enabled: boolean; pack: string }) => engine.skillSwitch(name, enabled, pack),
+    "packdeck.skill.switchMany": ({ items }: { items: Array<{ name: string; enabled: boolean; packId: string }> }) => engine.skillSwitchMany(items),
     "packdeck.setting": ({ enabled }: { enabled: boolean }) => engine.setSingleSkillSwitch(enabled),
+    "packdeck.setting.batchLibrary": ({ enabled }: { enabled: boolean }) => engine.setBatchLibrarySwitch(enabled),
     "packdeck.read": ({ pack, skill, file, relativePath }: { pack: string; skill: string; file?: string; relativePath?: string }) =>
       engine.read(pack, skill, file, relativePath),
     "packdeck.restore": () => { engine.restore(); return { restored: true, effects: EFFECTS }; },
