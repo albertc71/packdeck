@@ -650,23 +650,45 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
   button('Clear').click();
   assert.equal(doc.querySelector('.batch-toolbar'), null);
 
-  // Batch switch library skills (F12) & add-to-profile dedupe (F3)
+  // Batch switch library skills, harness-scoped batch disable, add-to-profile dedupe without relativePath, and Settings off path
+  requests['packdeck.profile.create']({ name: 'Solo' });
+  requests['packdeck.profile.add']({ name: 'Solo', pack: 'matt', skill: 'tdd' });
+  button('Refresh').click(); await tick();
   const cards = [...doc.querySelectorAll<HTMLElement>('.skill-card')];
-  const tddCard = cards.find(c => c.getAttribute('data-skill-key')?.startsWith('matt:'))!;
+  const tddCard = cards.find(c => c.getAttribute('data-skill-key')?.startsWith('matt:') && c.textContent?.includes('tdd'))!;
   const blastCard = cards.find(c => c.getAttribute('data-skill-key')?.startsWith('pstack:') && c.textContent?.includes('blast-radius'))!;
   tddCard.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   blastCard.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   const bar2 = doc.querySelector('.batch-toolbar')!;
   ;[...bar2.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Disable')!.click();
   await tick();
+  assert.equal(tddCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'false', 'batch Disable switches library skill off');
+  assert.equal(blastCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'false', 'batch Disable switches second library skill off');
+  ;[...bar2.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Enable')!.click();
+  await tick();
+  assert.equal(tddCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'true', 'batch Enable switches library skill back on');
+
+  const profileSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Target profile for batch add"]')!;
+  profileSelect.value = 'Solo';
+  profileSelect.dispatchEvent(new doc.defaultView!.Event('change', { bubbles: true }));
   const addToProfileBtn = [...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Add to profile') as HTMLButtonElement;
   addToProfileBtn.click();
   await tick();
-  assert.equal(doc.querySelector('#messages .error')?.textContent ?? null, null);
-  // Adding again skips already-present members instead of throwing
-  addToProfileBtn.click();
+  assert.equal(doc.querySelector('#messages .error')?.textContent ?? null, null, 'skips members already added without relativePath');
+  button('Clear').click();
+
+  // Turn off Batch switch library skills in Settings -> batch toolbar skips library skills with a notice
+  nav('settings');
+  const batchSetting = doc.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="Batch switch library skills"]')!;
+  assert.equal(batchSetting.getAttribute('aria-checked'), 'true');
+  batchSetting.click();
   await tick();
-  assert.equal(doc.querySelector('#messages .error')?.textContent ?? null, null);
+  assert.equal(batchSetting.getAttribute('aria-checked'), 'false');
+  nav('skills');
+  const tddCardAfter = [...doc.querySelectorAll<HTMLElement>('.skill-card')].find(c => c.getAttribute('data-skill-key')?.startsWith('matt:') && c.textContent?.includes('tdd'))!;
+  tddCardAfter.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  assert.match(doc.querySelector('.batch-toolbar')!.textContent!, /1 library skill skipped \(enable in Settings\)/);
+  assert.equal(([...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Disable') as HTMLButtonElement).disabled, true);
   button('Clear').click();
 
   // Global Ctrl+K Command Palette

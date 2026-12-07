@@ -657,6 +657,7 @@ test("Settings Display zoom controls clamp between 75% and 150%, step on 10% gri
   await waitZoom(1);
   for (let i = 0; i < 3; i += 1) await page.getByRole("button", { name: "Zoom out" }).click();
   await waitZoom(0.75);
+  await page.waitForFunction(() => document.querySelector('button[aria-label="Reset zoom"]')?.textContent === "75%", { timeout: 5000 });
   assert.equal(await page.getByRole("button", { name: "Zoom out" }).isDisabled(), true);
 
   await page.getByRole("button", { name: "Zoom in" }).click();
@@ -734,7 +735,7 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   assert.equal(await page.locator("#skills-search").inputValue(), "ub-mode");
   await page.locator("#skills-search").fill("");
 
-  // Multi-select batch toolbar
+  // Multi-select batch toolbar: tag, disable, enable, add-to-profile (all asserted)
   const boxes = page.locator('.skill-card [role="checkbox"]');
   await boxes.nth(0).click();
   await boxes.nth(1).click();
@@ -744,13 +745,17 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await idle(page);
   await page.locator(".batch-toolbar").getByRole("button", { name: "Disable" }).click();
   await idle(page);
+  assert.equal(await page.locator('.skill-card button[role="switch"]').nth(0).getAttribute("aria-checked"), "false", "batch Disable turns first selected skill off");
   await page.locator(".batch-toolbar").getByRole("button", { name: "Enable" }).click();
   await idle(page);
+  assert.equal(await page.locator('.skill-card button[role="switch"]').nth(0).getAttribute("aria-checked"), "true", "batch Enable turns first selected skill back on");
+  await page.locator(".batch-toolbar").getByLabel("Target profile for batch add").selectOption("Daily");
   await page.locator(".batch-toolbar").getByRole("button", { name: "Add to profile" }).click();
   await idle(page);
+  assert.equal(await page.locator("#messages .error").count(), 0, "batch Add to profile succeeds");
   await page.locator(".batch-toolbar").getByRole("button", { name: "Clear" }).click();
 
-  // Toggle per-agent badge directly on card & test Escape in Inspector
+  // Toggle per-agent badge directly on card & test Escape in Inspector + Ctrl+K over open drawer
   const claudeBadge = page.locator('.skill-card button[aria-label^="Toggle ub-mode for Claude"]').first();
   await claudeBadge.click();
   await idle(page);
@@ -762,8 +767,13 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
   await idle(page);
   assert.ok(await page.locator(".inspector-drawer").isVisible());
+  await page.keyboard.press("Control+k");
+  assert.ok(await page.locator(".command-palette").isVisible());
   await page.keyboard.press("Escape");
-  assert.equal(await page.locator(".inspector-drawer").count(), 0);
+  assert.equal(await page.locator(".command-palette").count(), 0, "Escape closes Command Palette first");
+  assert.ok(await page.locator(".inspector-drawer").isVisible(), "Inspector stays open when palette closes");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".inspector-drawer").count(), 0, "Escape closes Inspector drawer");
 
   // Verify tags.json on disk and persistence across restart
   const tagsFile = path.join(root, "packdeck", "tags.json");

@@ -455,8 +455,8 @@ function BatchToolbar({
     .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath, ...(activeHarness ? { harness: activeHarness } : {}) }))
   const batchLibraryOn = state.data?.batchLibrarySwitch !== "off"
   const libraryTargets = selectedItems
-    .filter((item) => !item.installed && !item.pack.libraryOnly && !item.system)
-    .map((item) => ({ name: item.name, packId: item.packId }))
+    .filter((item) => !item.installed && !item.pack.libraryOnly && !item.system && (!activeHarness || item.harnesses.includes(activeHarness)))
+    .map((item) => ({ name: item.name, packId: item.packId, ...(activeHarness ? { harness: activeHarness } : {}) }))
   const activeLibraryTargets = batchLibraryOn ? libraryTargets : []
   const skippedLibraryCount = batchLibraryOn ? 0 : libraryTargets.length
   const profileTargets = selectedItems
