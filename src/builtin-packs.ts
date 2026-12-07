@@ -68,7 +68,7 @@ Tell the person, in your own words:
 
 - the draft id, the name, and what the files do;
 - the findings that are left, warnings included;
-- that they review and save it themselves: in the Packdeck desktop app, or by running \`packdeck confirm <id>\` in their own terminal, where Packdeck asks them to type the name. Packdeck refuses to save a draft an agent made from a shell without a terminal.
+- that they review and save it themselves with Save in the Packdeck desktop app. If they turned on saving agent drafts from their terminal in the app's Settings, they can instead run \`packdeck confirm <id>\` in their own terminal, where Packdeck asks them to type the name.
 - that the draft expires after a day unless they save it.
 
 ## What this skill does not do

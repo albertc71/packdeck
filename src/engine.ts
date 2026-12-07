@@ -735,7 +735,16 @@ export function openEngine(options: EngineOptions) {
         singleSkillSwitch: settings.singleSkillSwitch,
         batchLibrarySwitch: settings.batchLibrarySwitch ?? "on",
         customSkillRoots: settings.customSkillRoots ?? [],
+        agentDraftSave: settings.agentDraftSave ?? "app",
       };
+    },
+    agentDraftSave(): "app" | "typed-name" {
+      return loadSettings(options.home).agentDraftSave ?? "app";
+    },
+    setAgentDraftSave(mode: "app" | "typed-name"): { agentDraftSave: "app" | "typed-name" } {
+      if (mode !== "app" && mode !== "typed-name") throw new PackdeckError("agent draft saving needs app or typed-name");
+      saveSettings(options.home, { ...loadSettings(options.home), agentDraftSave: mode });
+      return { agentDraftSave: mode };
     },
     setBatchLibrarySwitch(enabled: boolean): { batchLibrarySwitch: "on" | "off" } {
       const before = loadSettings(options.home);

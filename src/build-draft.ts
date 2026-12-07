@@ -10,7 +10,7 @@ import { packDir } from "./paths.ts";
 import { getPrompt, promptVersions } from "./prompts.ts";
 import { checkReplyPaths, FILES_REPLY_LIMITS, parseFilesReply, parseReplyText, type FilesReply } from "./replies.ts";
 import { removeTree } from "./remove-tree.ts";
-import { describePack, fileStep, loadPacks, PackdeckError } from "./store.ts";
+import { describePack, fileStep, loadPacks, loadSettings, PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { AgentId, PackRecord } from "./types.ts";
 
@@ -38,27 +38,33 @@ export interface BuildDraft {
   preview: BuildPreview | null;
   // One record per Send whose reply this draft took, kept in the same write as the reply.
   sends?: unknown[];
-  // True once the draft was staged or a reply validated by an agent: through the packdeck command without an
-  // interactive terminal. It never goes back to false, so files an agent wrote are always saved by a person.
+  // True once the draft was staged or a reply validated through the packdeck command, which Packdeck cannot tell
+  // apart from an agent even inside a terminal. It never goes back to false, so files an agent wrote are always saved
+  // by a person.
   agentMade?: boolean;
 }
 
-// Who started a step: agent true when it came from an agent rather than a person, as the packdeck command decides
-// from whether it runs in an interactive terminal.
+// Who started a step: agent true when it may have come from an agent, as every step through the packdeck command may.
 export interface DraftMaker {
   agent?: boolean;
 }
 
-// Saving an agent-made build draft needs a person: the desktop app's Save, or a name typed into an interactive
-// terminal. Every caller says so explicitly; leaving it out refuses.
+// Saving an agent-made build draft needs a person: the desktop app's Save, or, when the app's Settings allow it, a
+// name typed into an interactive terminal. Every caller says so explicitly; leaving it out refuses.
 export interface PersonConfirmation {
   person?: boolean;
+  // How the person said yes; a typed name counts only while agentDraftSave is "typed-name".
+  via?: "app" | "typed-name";
   // The preview hash the person was shown; given, confirm saves only that preview, so files validated after it
   // was shown are never saved under the person's yes.
   hash?: string;
 }
 
-export const AGENT_MADE_REFUSAL = "an agent made this draft, so a person saves it: review it in the Packdeck desktop app, or run packdeck confirm in your own terminal and type the draft's name";
+export function agentMadeRefusal(mode: "app" | "typed-name"): string {
+  return mode === "typed-name"
+    ? "an agent made this draft, so a person saves it: review it in the Packdeck desktop app, or run packdeck confirm in your own terminal and type the draft's name"
+    : "an agent made this draft, so a person saves it with Save in the Packdeck desktop app; to save from your own terminal instead, allow it in the app's Settings";
+}
 
 export type BuiltWithAi = NonNullable<PackRecord["builtWithAi"]>;
 
@@ -401,7 +407,10 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
   const draft = readCurrent(home, id);
   // The preview comes first, so a draft with nothing validated yet says so to everyone, a person included.
   const preview = currentPreview(home, draft);
-  if (draft.agentMade === true && confirmation.person !== true) throw new PackdeckError(AGENT_MADE_REFUSAL);
+  if (draft.agentMade === true) {
+    const mode = loadSettings(home).agentDraftSave ?? "app";
+    if (confirmation.person !== true || (confirmation.via === "typed-name" && mode !== "typed-name")) throw new PackdeckError(agentMadeRefusal(mode));
+  }
   if (confirmation.hash !== undefined && confirmation.hash !== preview.hash) throw new PackdeckError("the draft changed after it was shown; review it again");
   const checks = runChecks(home, preview);
   if (checks.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(checks)}`);

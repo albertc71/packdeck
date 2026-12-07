@@ -95,6 +95,7 @@ export function createPanelRequests(engine = engineFromEnv()) {
       engine.skillSwitchMany(items),
     "packdeck.setting": ({ enabled }: { enabled: boolean }) => engine.setSingleSkillSwitch(enabled),
     "packdeck.setting.batchLibrary": ({ enabled }: { enabled: boolean }) => engine.setBatchLibrarySwitch(enabled),
+    "packdeck.setting.agentDraftSave": ({ mode }: { mode: "app" | "typed-name" }) => engine.setAgentDraftSave(mode),
     "packdeck.read": ({ pack, skill, file, relativePath }: { pack: string; skill: string; file?: string; relativePath?: string }) =>
       engine.read(pack, skill, file, relativePath),
     "packdeck.restore": () => { engine.restore(); return { restored: true, effects: EFFECTS }; },
@@ -105,7 +106,7 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.draft.validate": ({ id, reply }: { id: string; reply: unknown }) => engine.validateDraft(id, reply),
     "packdeck.draft.check": ({ id, review }: { id: string; review?: { kind: "security" | "compatibility"; reply: unknown } }) => engine.check(id, review),
     // The app's Save is a person's click, so it confirms an agent-made build draft as the person.
-    "packdeck.draft.confirm": ({ id, hash }: { id: string; hash?: string }) => engine.confirmDraft(id, { person: true, ...(hash === undefined ? {} : { hash }) }),
+    "packdeck.draft.confirm": ({ id, hash }: { id: string; hash?: string }) => engine.confirmDraft(id, { person: true, via: "app", ...(hash === undefined ? {} : { hash }) }),
     "packdeck.draft.cancel": ({ id }: { id: string }) => engine.cancelDraft(id),
     "packdeck.prompts": ({ id }: { id?: string } = {}) => engine.prompts(id),
     "packdeck.routes": () => engine.routes(),

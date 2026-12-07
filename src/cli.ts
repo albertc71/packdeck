@@ -5,7 +5,7 @@ import readline from "node:readline";
 import { pathLabel, visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import type { SignInEvent } from "./sign-in.ts";
-import { AGENT_MADE_REFUSAL, type BuildDraft } from "./build-draft.ts";
+import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
@@ -25,7 +25,7 @@ async function main(): Promise<void> {
   }
   if (command === "stage" && rest[0] === "build") {
     const agents = (flag(rest, "--for") ?? "").split(",").map((agent) => agent.trim()).filter(Boolean);
-    emit(engine.stageBuild(required(flag(rest, "--text"), "build needs --text"), agents, flag(rest, "--kind") ?? "skill", { agent: !interactive() }));
+    emit(engine.stageBuild(required(flag(rest, "--text"), "build needs --text"), agents, flag(rest, "--kind") ?? "skill", { agent: true }));
     return;
   }
   if (command === "stage" && rest[0] === "mix") {
@@ -59,7 +59,7 @@ async function main(): Promise<void> {
     const draft = flag(rest, "--draft");
     const folder = flag(rest, "--folder");
     if (Boolean(draft) === Boolean(folder)) throw new PackdeckError("validate needs --draft <json-file> or --folder <folder>");
-    const made = { agent: !interactive() };
+    const made = { agent: true };
     if (folder) {
       const build = engine.inspectDraft(id) as { kind: string; buildKind?: "skill" | "plugin" };
       if (build.kind !== "build" || !build.buildKind) throw new PackdeckError("--folder is for build drafts");
@@ -73,7 +73,9 @@ async function main(): Promise<void> {
     const id = required(rest[0], "confirm needs a draft id");
     const draft = engine.inspectDraft(id) as { kind: string };
     if (draft.kind === "build" && (draft as BuildDraft).agentMade === true) {
-      emit(engine.confirmDraft(id, await personConfirms(draft as BuildDraft)));
+      // With saving from a terminal off, nobody is asked: the engine refuses and says to use the app.
+      const confirmation = engine.agentDraftSave() === "typed-name" ? await personConfirms(draft as BuildDraft) : { via: "typed-name" as const };
+      emit(engine.confirmDraft(id, confirmation));
       return;
     }
     emit(engine.confirmDraft(id));
@@ -304,19 +306,19 @@ async function main(): Promise<void> {
   throw new PackdeckError("commands: add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
 }
 
-// An agent runs the packdeck command from a shell without an interactive terminal; a person types into one. This
-// is how Packdeck tells files an agent wrote from files a person asked for, and who may save them.
+// Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
+// pipes cannot. An agent whose commands run inside a terminal can, so typed names are off unless the app allows them.
 function interactive(): boolean {
   return process.stdin.isTTY === true && process.stderr.isTTY === true;
 }
 
 // Saving an agent-made build asks the person, in their own terminal, to type the draft's name after seeing what it
 // holds. The yes is bound to the preview shown, so files validated meanwhile are not saved under it.
-async function personConfirms(draft: BuildDraft): Promise<{ person: true; hash: string } | Record<string, never>> {
-  if (!interactive()) throw new PackdeckError(`${AGENT_MADE_REFUSAL}; this shell has no terminal`);
+async function personConfirms(draft: BuildDraft): Promise<{ person: true; via: "typed-name"; hash: string } | { via: "typed-name" }> {
+  if (!interactive()) throw new PackdeckError(`${agentMadeRefusal("typed-name")}; this shell has no terminal`);
   const preview = draft.preview;
   // Without a checked preview nobody is asked: the engine refuses with "validate a reply first".
-  if (!preview) return {};
+  if (!preview) return { via: "typed-name" };
   const findings = preview.checks?.findings ?? [];
   const blockers = findings.filter((finding) => finding.blocking).length;
   console.error(visible(`An agent made draft ${draft.id}: ${preview.name}, a ${draft.buildKind} for ${draft.agents.join(", ")}.`));
@@ -324,7 +326,7 @@ async function personConfirms(draft: BuildDraft): Promise<{ person: true; hash: 
   console.error(`${blockers} blocking finding${blockers === 1 ? "" : "s"} and ${findings.length - blockers} other finding${findings.length - blockers === 1 ? "" : "s"}. Run packdeck check ${draft.id} to read them.`);
   const typed = await askLine(visible(`Type ${preview.name} to save it as a pack, or anything else to stop: `));
   if (typed.trim() !== preview.name) throw new PackdeckError("nothing saved: the name typed did not match");
-  return { person: true, hash: preview.hash };
+  return { person: true, via: "typed-name", hash: preview.hash };
 }
 
 function askLine(question: string): Promise<string> {
