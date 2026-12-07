@@ -707,6 +707,10 @@ test("credential stores and fields stay out of a request whatever their names or
   // A line of hyphens under a paragraph underlines a heading and ends it, however short; nor does a bare bullet there
   // give the sentence a value.
   write("skills/deploy/notes/short-underline.md", "How long a passphrase is\n-\n\nWhich passphrase is\n--\n\nWhen a passphrase is\n- \n");
+  // A lone carriage return ends a Markdown line as a line feed does: a sentence wraps across it, and a blank line
+  // written with two of them still ends the paragraph.
+  write("skills/deploy/notes/cr-wrap.md", "The passphrase is\rcorrect horse returned staple.\r");
+  write("skills/deploy/notes/cr-paragraph.md", "Ask the team which passphrase is\r\rcurrent; it changes weekly.\r");
   write("skills/deploy/settings/db.yaml", "database:\n  password: dbpassword2026\n");
   // A settings file is read as its format reads it: a value is the whole rest of its line, a JSON value may sit on
   // the next line, and a value that goes on below its line cannot be read safely.
@@ -726,6 +730,8 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/settings/spaced.properties", "db.password   spaced-hunter2\n");
   // A byte-order mark before the first key, as some Windows editors save, hides nothing.
   write("skills/deploy/settings/marked.properties", "\uFEFFdb.password   marked-hunter2\n");
+  // Nor do lone carriage returns, as old Mac editors saved: each still starts a key's line.
+  write("skills/deploy/settings/returned.properties", "db.url jdbc:local\rdb.password returned-hunter2\r");
   // A JSON key spelled as a settings key, with dotted parts before the field name, is a credential key too.
   write("skills/deploy/settings/qualified.json", "{\"spring.datasource.password\":\n  {\"value\": \"qualified-hunter2\"}}\n");
   // A settings excerpt pasted into a skill's Markdown holds its value below the key just as a settings file does.
@@ -762,7 +768,7 @@ test("credential stores and fields stay out of a request whatever their names or
   write("skills/deploy/settings/template.properties", "db.password <your password>\n# token rotation runs weekly\n");
   const staged = engine.stageFolder(source) as { id: string };
   const security = engine.draftRequest(staged.id, undefined, { review: "security" }) as Request;
-  assert.deepEqual(security.shared.map((file) => file.path), ["skills/deploy/SKILL.md", "skills/deploy/notes/closed-excerpt.md", "skills/deploy/notes/fields.md", "skills/deploy/notes/item-heading.md", "skills/deploy/notes/next-heading.md", "skills/deploy/notes/next-quote.md", "skills/deploy/notes/paragraph-end.md", "skills/deploy/notes/quote-separator.md", "skills/deploy/notes/short-underline.md", "skills/deploy/notes/template.md", "skills/deploy/notes/unicode.md", "skills/deploy/settings/template.json", "skills/deploy/settings/template.properties", "skills/deploy/settings/template.yaml"]);
+  assert.deepEqual(security.shared.map((file) => file.path), ["skills/deploy/SKILL.md", "skills/deploy/notes/closed-excerpt.md", "skills/deploy/notes/cr-paragraph.md", "skills/deploy/notes/fields.md", "skills/deploy/notes/item-heading.md", "skills/deploy/notes/next-heading.md", "skills/deploy/notes/next-quote.md", "skills/deploy/notes/paragraph-end.md", "skills/deploy/notes/quote-separator.md", "skills/deploy/notes/short-underline.md", "skills/deploy/notes/template.md", "skills/deploy/notes/unicode.md", "skills/deploy/settings/template.json", "skills/deploy/settings/template.properties", "skills/deploy/settings/template.yaml"]);
   assert.deepEqual(security.omitted.map((item) => [item.path, item.reason]), [
     ["skills/deploy/.aws/credentials", "a file that holds credentials by name"],
     ["skills/deploy/.docker/config.json", "a file that holds credentials by name"],
@@ -773,6 +779,7 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/notes/api.md", "looks like it holds a credential"],
     ["skills/deploy/notes/client.json", "looks like it holds a credential"],
     ["skills/deploy/notes/continued-excerpt.md", "looks like it holds a credential"],
+    ["skills/deploy/notes/cr-wrap.md", "looks like it holds a credential"],
     ["skills/deploy/notes/database.md", "looks like it holds a credential"],
     ["skills/deploy/notes/excerpt-json.md", "looks like it holds a credential"],
     ["skills/deploy/notes/excerpt-properties.md", "looks like it holds a credential"],
@@ -812,11 +819,12 @@ test("credential stores and fields stay out of a request whatever their names or
     ["skills/deploy/settings/nested.json", "looks like it holds a credential"],
     ["skills/deploy/settings/next-line.json", "looks like it holds a credential"],
     ["skills/deploy/settings/qualified.json", "looks like it holds a credential"],
+    ["skills/deploy/settings/returned.properties", "looks like it holds a credential"],
     ["skills/deploy/settings/spaced.properties", "looks like it holds a credential"],
     ["skills/deploy/settings/split.yaml", "looks like it holds a credential"],
   ]);
-  assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|correct horse|prose staple|wrapped staple|quoted staple|numbered staple|dbpassword2026|hunter2|p@ss|7Qz2k/);
-  for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in", "Open it with passphrase: correct horse battery staple", "The passphrase is correct horse battery staple", "The passphrase is\ncorrect horse battery staple", "> The passphrase\n> is correct horse battery staple", "The passphrase is\n2. correct horse battery staple", "Set password: dbpassword2026", "Set secret: required hunter2 first",
+  assert.doesNotMatch(security.prompt.text, /Pa55word|ZGVwbG95|9f8e7d6c5b4a|q8Zr2mXk7Lw4|abcdefghijklmnop|correcthorse|correct horse|prose staple|wrapped staple|quoted staple|numbered staple|returned staple|dbpassword2026|hunter2|p@ss|7Qz2k/);
+  for (const text of ["Log in with password: correcthorsebatterystaple", "Log in with pwd: hunter2", "Use \"secret\": \"p@ss.w0rd!\" to sign in", "Open it with passphrase: correct horse battery staple", "The passphrase is correct horse battery staple", "The passphrase is\ncorrect horse battery staple", "> The passphrase\n> is correct horse battery staple", "The passphrase is\n2. correct horse battery staple", "The passphrase is\rcorrect horse battery staple", "Set password: dbpassword2026", "Set secret: required hunter2 first",
     // Settings pasted into the request hold a value below its key, or continued past its line, as a file does.
     "Use these settings:\ndatabase:\n  password:\n    pasted-hunter2", "Use these settings:\n\"spring.datasource.password\":\n{\"value\": \"pasted-hunter2\"}", "Use db.password=\\\n  pasted-hunter2", "Use these settings:\n```properties\ndb.password   pasted-hunter2\n```",
     "Use these settings:\n> ```properties\n> db.password   pasted-hunter2\n> ```", "Use these settings:\n- ```properties\n  db.password   pasted-hunter2\n  ```",
@@ -831,7 +839,7 @@ test("credential stores and fields stay out of a request whatever their names or
     assert.throws(() => engine.stageBuild(text, [], "skill"), /looks like it holds a credential/, text);
   }
   // A sentence ends with its paragraph: a marker-only quote line, a heading or a deeper quote names no value.
-  for (const text of ["> Which passphrase is\n>\n> current?", "Which passphrase is\n# Rotation", "Which passphrase is\n> current?", "- # Which passphrase is\n  current?", "How long a passphrase is\n-", "Which passphrase is\n--", "When a passphrase is\n- ", "Release notes  group changes  by type.\rEach line ends cleanly."]) {
+  for (const text of ["> Which passphrase is\n>\n> current?", "Which passphrase is\n# Rotation", "Which passphrase is\n> current?", "- # Which passphrase is\n  current?", "How long a passphrase is\n-", "Which passphrase is\n--", "When a passphrase is\n- ", "Which passphrase is\r\rcurrent?", "Release notes  group changes  by type.\rEach line ends cleanly."]) {
     assert.equal(engine.stageBuild(text, [], "skill").kind, "build", text);
   }
 });

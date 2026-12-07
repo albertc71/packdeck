@@ -441,8 +441,11 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
 }
 
 // relative names the file the text comes from, when there is one, so its format decides how a value reads.
-export function credentialIn(text: string, relative?: string): boolean {
+export function credentialIn(original: string, relative?: string): boolean {
   const literal = relative !== undefined && LITERAL_FORMATS.test(relative);
+  // Markdown, and the settings formats, end a line at a lone carriage return as at a line feed, while the readers below
+  // split on line feeds; this copy is only read, so the text shared or saved keeps its own line endings.
+  const text = original.replace(/\r\n?/g, "\n");
   return CREDENTIAL_TEXT.some((pattern) => pattern.test(text)) || credentialField(text, literal) || settingsCredential(text, relative ?? "", !literal)
     || (!literal && markdownBlocks(text).excerpts.some((excerpt) => credentialIn(excerpt.body, `excerpt.${excerpt.format}`)));
 }
