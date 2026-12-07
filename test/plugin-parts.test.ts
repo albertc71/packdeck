@@ -274,10 +274,19 @@ test("restore takes every hook and tool server out and forgets each yes", (t) =>
   assert.deepEqual(servers(), {});
 });
 
-// Source: Restore takes back every yes before it reads anything else, and says apart from that what it could not check.
-// A write cut short leaves part of a file.
-for (const file of ["state.json", "profiles.json", "settings.json"]) {
-  test(`restore takes back every yes and names what it did not check when ${file} cannot be read`, (t) => {
+// Source: Restore takes back every yes before it reads anything else, and says apart from that what it could not check:
+// a file Restore needs that cannot be read stops all cleanup and leaves every generated plugin and agent copy as it
+// is, whether it became unreadable before Packdeck opened or while it was open, as the desktop app keeps it; once the
+// file is repaired the same open Packdeck finishes Restore. A write cut short leaves part of a file.
+const UNREAD_CASES = [
+  { file: "state.json", what: "its record of the agent settings it changed", opened: "open" },
+  { file: "profiles.json", what: "its profiles", opened: "open" },
+  { file: "settings.json", what: "its settings", opened: "open" },
+  { file: "settings.json", what: "its settings", opened: "after" },
+] as const;
+const contents = (folder: string) => Object.fromEntries(listFiles(folder).map((file) => [file, fs.readFileSync(path.join(folder, file)).toString("base64")]));
+for (const { file, what, opened: when } of UNREAD_CASES) {
+  test(`restore takes back every yes and changes nothing else when ${file} cannot be read ${when === "open" ? "while Packdeck is open" : "as Packdeck opens"}, and finishes once it is repaired`, (t) => {
     const { root, homes, engine, pack, hookCommands, byLabel } = setup(t);
     engine.createProfile("Work");
     engine.addToProfile("Work", pack.id);
@@ -286,16 +295,26 @@ for (const file of ["state.json", "profiles.json", "settings.json"]) {
     engine.allowPart(format.id, format.hash);
     assert.equal(hookCommands().length, 1);
     const saved = path.join(homes.packdeck, file);
-    fs.writeFileSync(saved, (fs.existsSync(saved) ? fs.readFileSync(saved, "utf8") : JSON.stringify({ singleSkillSwitch: "off" }, null, 2)).slice(0, 10));
-    // settings.json is read as the CLI and the desktop app open Packdeck, from the agent homes under the person's home.
+    const before = fs.existsSync(saved) ? fs.readFileSync(saved) : null;
+    fs.writeFileSync(saved, (before?.toString("utf8") ?? JSON.stringify({ singleSkillSwitch: "off" }, null, 2)).slice(0, 10));
+    // Opening reads settings.json as the CLI and the desktop app do, from the agent homes under the person's home.
     t.mock.method(os, "homedir", () => root);
-    const opened = file === "settings.json" ? engineFromEnv({}) : engine;
-    if (file === "settings.json") assert.throws(() => opened.list(), SyntaxError, "every other step stops on the settings");
+    const opened = when === "after" ? engineFromEnv({}) : engine;
+    if (when === "after") assert.throws(() => opened.list(), SyntaxError, "every other step stops on the settings");
+    const generated = path.join(homes.packdeck, "generated");
+    const agents = [homes.claude, homes.codex, homes.gemini, homes.grok].filter((home) => fs.existsSync(home));
+    const untouched = [contents(generated), ...agents.map(contents)];
     assert.throws(() => opened.restore(), (error: Error) => {
-      assert.match(error.message, file === "profiles.json" ? /every yes for hooks and tool servers was taken back, but Restore stopped before it finished: / : /every yes for hooks and tool servers was taken back, but Packdeck could not read/);
+      assert.match(error.message, new RegExp(`^every yes for hooks and tool servers was taken back, but Packdeck could not read ${what} \\(.+\\); Packdeck did not check or clean its generated plugins or the agents' copies and settings$`));
       return true;
     });
     assert.deepEqual(loadApprovals(homes.packdeck), []);
+    assert.deepEqual([contents(generated), ...agents.map(contents)], untouched);
+
+    if (before) fs.writeFileSync(saved, before);
+    else fs.rmSync(saved);
+    opened.restore();
+    assert.deepEqual(hookCommands(), []);
   });
 }
 

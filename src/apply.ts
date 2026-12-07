@@ -268,9 +268,10 @@ const keptLine = ({ id, where, unchecked }: { id: string; where: string; uncheck
 
 const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
 
-// A settings file Restore could not read is named apart from the yeses, which it took back before reading anything.
-const unreadLine = (what: string, error: unknown) =>
-  `every yes for hooks and tool servers was taken back, but Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))})`;
+// A settings file Restore could not read is named apart from the yeses, which it took back before reading anything,
+// and so is all the cleanup it then left: without the file Restore cannot know which plugins and copies it may change.
+export const unreadSettings = (what: string, error: unknown) =>
+  new PackdeckError(`every yes for hooks and tool servers was taken back, but Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))}); Packdeck did not check or clean its generated plugins or the agents' copies and settings`);
 
 export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
 
@@ -285,12 +286,18 @@ export function restore(home: string, options: ApplyOptions): string[] {
   // so every hook and tool server leaves them next. Both touch only Packdeck's own home, so they come before the Grok
   // refusals, which stop only the agents' settings and copies.
   saveApprovals(home, []);
-  let state: StateFile;
-  try {
-    state = loadState(home);
-  } catch (error) {
-    throw new PackdeckError(`${unreadLine("its record of the agent settings it changed", error)}; Packdeck did not check or clean its generated plugins or the agents' copies and settings`);
-  }
+  // Every file the cleanup depends on is read now, under the write lock, so a file that became unreadable after
+  // Packdeck opened is found before anything else is changed.
+  const read = <T>(what: string, load: () => T): T => {
+    try {
+      return load();
+    } catch (error) {
+      throw unreadSettings(what, error);
+    }
+  };
+  read("its settings", () => loadSettings(home));
+  read("its profiles", () => loadProfiles(home));
+  const state = read("its record of the agent settings it changed", () => loadState(home));
   const inventory: Inventory = new Map();
   const kept = new Map<string, Map<string, Buffer | string>>();
   const verified: Verified[] = [];
