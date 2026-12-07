@@ -4381,9 +4381,11 @@ test("restore moves aside only the folder the look accepting the aside name stil
   assert.ok(run.skipped.some((line) => line.startsWith("pd-work (a name it is published under or its earlier plugin is moved aside to is held")), run.skipped.join(" | "));
 });
 
+// The earlier plugin is moved on rather than removed before another folder is made at the aside name, since a volume may
+// give a folder made just after a removal the removed folder's number, which is what Packdeck tells folders apart by.
 test("restore removes the plugin it replaced only when the aside folder is still the one moved there", (t) => {
   const run = backupRun(t, "published", ({ previous }) => {
-    fs.rmSync(previous, { recursive: true, force: true });
+    fs.renameSync(previous, `${previous}-moved`);
     fs.mkdirSync(previous);
     fs.writeFileSync(path.join(previous, "keep.txt"), "not Packdeck's");
   });
@@ -4675,7 +4677,8 @@ test("restore reports a replaced plugin it left aside, after it finishes and whe
       if (failing && String(to).endsWith("state.json")) throw new Error("the state file could not be saved");
       rename(from, to);
       if (path.resolve(String(to)) === plugin && path.resolve(String(from)) === `${plugin}.next`) {
-        fs.rmSync(previous, { recursive: true, force: true });
+        // Moved on rather than removed, for the same reason as in the test above.
+        rename(previous, `${previous}-moved`);
         fs.mkdirSync(previous);
       }
     });
