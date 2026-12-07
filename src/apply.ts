@@ -1845,8 +1845,8 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
   // On POSIX the record's mode is owner-only within the process's mask, set on the handle rather than left to the create,
   // since a folder's inherited default access list can take the place of the mask there. It gives group and others no
   // access, and the owner read and write within the mask, whatever owner access an inherited list would have given. On
-  // Windows the mode sets only whether the file may be written, and who may read it follows the folder's own access rules. The record is held to this mode, not to what a look at it shows, which a change before that look would
-  // already carry.
+  // Windows the mode sets only whether the file may be written, and who may read it follows the folder's own access rules.
+  // The record is held to this mode, not to what a look at it shows, which a change before that look would already carry.
   const perm = 0o600 & ~process.umask();
   const fd = fs.openSync(next, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), perm);
   // The fresh record as its handle last saw it once the whole record was written to it, and those bytes. Only that version
