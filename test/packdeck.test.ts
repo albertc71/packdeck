@@ -250,7 +250,8 @@ test("turning one profile off leaves the other on and does not fetch the pack ag
   assert.equal(fs.readFileSync(linked, "utf8"), before);
 });
 
-test("an existing skill can be switched off without changing its files", () => {
+// README: Claude Code skill toggles update skillOverrides, and Packdeck does not edit skill files you already have.
+test("an existing skill can be switched off for Claude Code without changing its files", () => {
   const { engine, homes } = engineFor();
   const skillDir = path.join(homes.skillRoots[0].path, "notes");
   fs.mkdirSync(skillDir, { recursive: true });
@@ -261,7 +262,9 @@ test("an existing skill can be switched off without changing its files", () => {
   const before = engine.fingerprint();
   const scanned = engine.scan();
   assert.equal(scanned.some((skill) => skill.name === "notes" && skill.author === "already on this computer"), true);
-  engine.skillSwitch("notes", false);
+  // Grok also reads ~/.claude/skills and has no settings switch, so a switch for every agent moves the folder
+  // into ~/.packdeck/disabled; only Claude Code's own switch leaves the files where they are.
+  engine.skillSwitch("notes", false, undefined, { harness: "claude" });
   const after = engine.fingerprint();
   assert.equal(after.hash, before.hash);
   assert.equal(fs.readFileSync(path.join(skillDir, "SKILL.md"), "utf8").includes("keep-me"), true);
