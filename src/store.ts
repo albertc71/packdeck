@@ -689,9 +689,9 @@ export function assertUniqueNames(skills: SkillRecord[], profileName: string): v
   }
 }
 
-// Only a file that is not there reads as absent. existsSync also answers false when the file cannot be looked at, such as
-// when the computer is short of resources or a folder above it cannot be searched; read as absent, profiles.json would
-// make Restore find no profiles and finish without checking any plugin.
+// Only a file that is not there reads as absent. existsSync also answers false when the file is there but cannot be
+// looked at, such as when a folder above it cannot be searched; read as absent, profiles.json would make Restore find no
+// profiles and finish without checking any plugin.
 function readJson<T>(file: string): T | null {
   let text: string;
   try {

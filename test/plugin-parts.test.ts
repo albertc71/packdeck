@@ -12,9 +12,9 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
 import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, writeProfilePlugins } from "../src/apply.ts";
-import { commandRunner, openEngine } from "../src/engine.ts";
+import { commandRunner, engineFromEnv, openEngine } from "../src/engine.ts";
 import { defaultHomes, folderSpelling, missingPlainly } from "../src/paths.ts";
-import { loadProfiles } from "../src/store.ts";
+import { loadProfiles, loadState } from "../src/store.ts";
 import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
@@ -273,6 +273,31 @@ test("restore takes every hook and tool server out and forgets each yes", (t) =>
   assert.deepEqual(hookCommands(), []);
   assert.deepEqual(servers(), {});
 });
+
+// Source: Restore takes back every yes before it reads anything else, and says apart from that what it could not check.
+// A write cut short leaves part of a file.
+for (const file of ["state.json", "profiles.json", "settings.json"]) {
+  test(`restore takes back every yes and names what it did not check when ${file} cannot be read`, (t) => {
+    const { root, homes, engine, pack, hookCommands, byLabel } = setup(t);
+    engine.createProfile("Work");
+    engine.addToProfile("Work", pack.id);
+    engine.on("Work");
+    const format = byLabel("hook on PostToolUse matching Edit|Write");
+    engine.allowPart(format.id, format.hash);
+    assert.equal(hookCommands().length, 1);
+    const saved = path.join(homes.packdeck, file);
+    fs.writeFileSync(saved, (fs.existsSync(saved) ? fs.readFileSync(saved, "utf8") : JSON.stringify({ singleSkillSwitch: "off" }, null, 2)).slice(0, 10));
+    // settings.json is read as the CLI and the desktop app open Packdeck, from the agent homes under the person's home.
+    t.mock.method(os, "homedir", () => root);
+    const opened = file === "settings.json" ? engineFromEnv({}) : engine;
+    if (file === "settings.json") assert.throws(() => opened.list(), SyntaxError, "every other step stops on the settings");
+    assert.throws(() => opened.restore(), (error: Error) => {
+      assert.match(error.message, file === "profiles.json" ? /every yes for hooks and tool servers was taken back, but Restore stopped before it finished: / : /every yes for hooks and tool servers was taken back, but Packdeck could not read/);
+      return true;
+    });
+    assert.deepEqual(loadApprovals(homes.packdeck), []);
+  });
+}
 
 test("parts allow asks a person in a terminal and records nothing from a script", (t) => {
   const { root, byLabel } = setup(t);
@@ -6877,8 +6902,9 @@ test("restore keeps a put-off Codex install's settings though the Codex home the
   assert.deepEqual(sent, [["plugin", "remove", "pd-work@packdeck"]]);
 });
 
-// Source: a Restore whose look at profiles.json failed found no profiles and finished without checking any plugin.
-// A folder that cannot be searched is one way a file that is there cannot be looked at.
+// Source: the rule that a settings file that is there but cannot be read is reported, never read as missing; read as
+// missing, profiles.json would let Restore finish without checking any plugin. A folder that cannot be searched is one
+// way a file that is there cannot be looked at.
 test("profiles that cannot be read are reported, never read as no profiles", { skip: (process.platform === "win32" && "Windows has no search permission on a folder") || (process.getuid?.() === 0 && "the superuser searches any folder") }, (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-profiles-"));
   t.after(() => {
@@ -6888,4 +6914,50 @@ test("profiles that cannot be read are reported, never read as no profiles", { s
   fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify([{ name: "Work", members: [], on: true }]) + "\n");
   fs.chmodSync(home, 0o600);
   assert.throws(() => loadProfiles(home), { code: "EACCES" });
+});
+
+// Source: the same rule, checked for every way a read can end: a file read whole, a missing file or folder, a plain file
+// where a folder should be, a file that is not JSON, a folder where the file should be, and every error code Node names.
+// Only a file or folder that is not there reads as missing; everything else is reported.
+test("a settings file reads as missing only when it is not there, however its read ends", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-settings-read-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const missing = { version: 1, files: {}, takeovers: [] };
+  const saved = { version: 1, files: {}, takeovers: [], agentHomes: { codex: [path.join(root, "codex")] } };
+  const home = (name: string) => {
+    const folder = path.join(root, name);
+    fs.mkdirSync(folder);
+    return folder;
+  };
+  const read = home("read");
+  fs.writeFileSync(path.join(read, "state.json"), JSON.stringify(saved, null, 2) + "\n");
+  assert.deepEqual(loadState(read), saved);
+  assert.deepEqual(loadState(home("no-file")), missing);
+  assert.deepEqual(loadState(path.join(root, "no-folder")), missing);
+  fs.writeFileSync(path.join(root, "plain-file"), "");
+  assert.deepEqual(loadState(path.join(root, "plain-file")), missing);
+  // A write cut short leaves part of the file.
+  const cut = home("cut");
+  fs.writeFileSync(path.join(cut, "state.json"), JSON.stringify(saved, null, 2).slice(0, 40));
+  assert.throws(() => loadState(cut), SyntaxError);
+  const folder = home("folder");
+  fs.mkdirSync(path.join(folder, "state.json"));
+  assert.throws(() => loadState(folder), { code: "EISDIR" });
+
+  // Every other way a read can fail is one this computer may not produce on demand, so the read is made to fail with
+  // each code Node knows.
+  const failing = home("failing");
+  fs.writeFileSync(path.join(failing, "state.json"), JSON.stringify(saved) + "\n");
+  const readFile = fs.readFileSync;
+  let code = "";
+  t.mock.method(fs, "readFileSync", (file: fs.PathOrFileDescriptor, options?: unknown) => {
+    if (String(file) === path.join(failing, "state.json")) throw Object.assign(new Error(`${code}: failed`), { code });
+    return readFile(file, options as never);
+  });
+  const codes = Object.keys(os.constants.errno);
+  assert.ok(codes.length > 40, "Node names its error codes");
+  for (code of codes) {
+    if (code === "ENOENT" || code === "ENOTDIR") assert.deepEqual(loadState(failing), missing, code);
+    else assert.throws(() => loadState(failing), { code }, code);
+  }
 });
