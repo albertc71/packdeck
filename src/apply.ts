@@ -791,6 +791,18 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   let made: string | null = null;
   // Set once this call's own mkdir of the staging folder succeeded, whether or not its identity could then be taken.
   let created = false;
+  // The staging folder made and the plugin moved aside are held open from when their identity is taken until this call is
+  // done with them, so no folder made at either name later can be given their number; see holdFolder.
+  const holds: number[] = [];
+  const release = () => {
+    for (const held of holds.splice(0)) {
+      try {
+        fs.closeSync(held);
+      } catch {
+        // A handle that cannot be closed holds nothing this call still relies on.
+      }
+    }
+  };
   // The staging folder as seen by the very route look that was accepted, so no separate lookup can see another folder.
   const look = (place?: string): StagingSeen => {
     const seen: StagingSeen = { looks: [], places: new Map() };
@@ -825,6 +837,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (first === "absent") throw new RouteChanged(name, "gone");
     const identity = first;
     if (identity === null) throw new RouteChanged(name, "unconfirmed");
+    const held = holdFolder(staging, identity);
+    if (held === null) throw new RouteChanged(name, "unconfirmed");
+    holds.push(held);
     let empty = false;
     try {
       const listing = fs.opendirSync(staging);
@@ -1103,6 +1118,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const original = at(routed(directory)!, path.resolve(directory));
       if (original === null) throw new RouteChanged(name, "held");
       if (original !== "absent") {
+        const held = holdFolder(directory, original);
+        if (held === null) throw new RouteChanged(name, "held");
+        holds.push(held);
         // The look that accepts the aside name sees the plugin's name too: the folder moved is the one both looks saw.
         const before = routed(previous)!;
         if (at(before, path.resolve(directory)) !== original || at(before, path.resolve(previous)) !== "absent") throw new RouteChanged(name, "held");
@@ -1154,6 +1172,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     } catch (failed) {
       cleanup = `its staging folder could not be cleaned: ${errorMessage(failed)}`;
     }
+    release();
     const outcome = [back, cleanup].filter((line) => line !== undefined).join("; ") || undefined;
     if (error instanceof RouteChanged) {
       error.cleanup = outcome;
@@ -1162,17 +1181,21 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const message = error instanceof Error ? error.message : String(error);
     throw new PackdeckError(`${name} was not written: ${message}${outcome === undefined ? "" : `; ${outcome}`}`);
   }
-  if (aside !== null) {
-    // Published: the earlier plugin moved aside is removed only when an accepted look sees the very folder moved, and is
-    // otherwise left and said, beside restore's other results when the caller keeps them.
-    const said = (line: string) => (left ?? notices).push(`Packdeck's generated plugin ${name}: ${line}`);
-    try {
-      if (at(look(previous), path.resolve(previous)) === aside) removeTree(previous, true);
-      else said(`the folder at ${path.basename(previous)}, where its earlier plugin was moved aside, is no longer the one moved there, so it was not removed`);
-    } catch (error) {
-      if (!(error instanceof RouteChanged)) throw new PackdeckError(`${name} was written, but its earlier plugin, moved aside to ${path.basename(previous)}, could not be removed: ${errorMessage(error)}`);
-      said(`its earlier plugin, moved aside to ${path.basename(previous)}, was left there, since ${ROUTE_CAUSES[error.cause]}; it may still hold hooks or tool servers`);
+  try {
+    if (aside !== null) {
+      // Published: the earlier plugin moved aside is removed only when an accepted look sees the very folder moved, and is
+      // otherwise left and said, beside restore's other results when the caller keeps them.
+      const said = (line: string) => (left ?? notices).push(`Packdeck's generated plugin ${name}: ${line}`);
+      try {
+        if (at(look(previous), path.resolve(previous)) === aside) removeTree(previous, true);
+        else said(`the folder at ${path.basename(previous)}, where its earlier plugin was moved aside, is no longer the one moved there, so it was not removed`);
+      } catch (error) {
+        if (!(error instanceof RouteChanged)) throw new PackdeckError(`${name} was written, but its earlier plugin, moved aside to ${path.basename(previous)}, could not be removed: ${errorMessage(error)}`);
+        said(`its earlier plugin, moved aside to ${path.basename(previous)}, was left there, since ${ROUTE_CAUSES[error.cause]}; it may still hold hooks or tool servers`);
+      }
     }
+  } finally {
+    release();
   }
   return notices;
 }
@@ -1189,6 +1212,28 @@ function stagingOf(looks: StagingSeen["looks"]): "absent" | string | null {
   if (looks.length > 0 && looks.every((one) => one === "absent")) return "absent";
   const identities = looks.map((one) => (one !== "absent" && one.isDirectory() && one.ino !== 0n ? `${one.dev}:${one.ino}` : null));
   return identities.length > 0 && identities.every((one) => one !== null && one === identities[0]) ? identities[0] : null;
+}
+
+// A folder's number tells it apart from a folder made later only while the folder is held open: some volumes give a folder
+// made just after one is deleted the deleted folder's number, but a folder still open keeps its number. The handle is
+// taken here and kept by the caller, and is the very folder seen only when its own number matches. null when it cannot be
+// opened or is another, so the caller leaves the name as it is. Nonblocking and not following a link, so a FIFO or link
+// put at the name is refused rather than waited on or followed.
+function holdFolder(place: string, identity: string): number | null {
+  let held: number;
+  try {
+    held = fs.openSync(place, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  } catch {
+    return null;
+  }
+  try {
+    const seen = fs.fstatSync(held, { bigint: true });
+    if (seen.isDirectory() && seen.ino !== 0n && `${seen.dev}:${seen.ino}` === identity) return held;
+  } catch {
+    // Not checked, so not held.
+  }
+  fs.closeSync(held);
+  return null;
 }
 
 // A generated plugin whose way from Packdeck's home turned out to be a link, or whose home moved, while it was being written.
