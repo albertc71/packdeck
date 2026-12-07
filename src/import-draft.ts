@@ -76,10 +76,10 @@ interface Retained {
   standalone: string[];
   inText: string[];
   embedded: EmbeddedDeclaration[];
-  // The files a hook's or tool server's command names, or that sit in a folder it names, never a file declaring a part
-  // or a skill's SKILL.md: what the part runs stays on this computer whether or not it can be switched on, while a
-  // skill's other files beside it are still the skill's.
-  support: string[];
+  // The files and folders a hook's or tool server's command names, whether or not it can be switched on, and the files
+  // declaring a part or a skill: partFilesOf keeps what the first name, except the second, out of a request.
+  named: string[];
+  declaring: string[];
 }
 
 function retainedParts(files: string, draft: ImportDraft, selection: string[], step: () => void = () => {}): Retained {
@@ -121,7 +121,7 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
           return path.basename(parent).startsWith(".") ? path.dirname(parent) : parent;
         }))].sort().map((root) => ({ root, skillsOnly: false }));
   const kept: string[] = [];
-  const support = new Set<string>();
+  const namedPaths = new Set<string>();
   const declaring = new Set(draft.choices.map((choice) => (choice.folder ? `${choice.folder}/SKILL.md` : "SKILL.md")));
   const standalone = new Set<string>();
   const inText = new Set<string>();
@@ -142,7 +142,7 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
     // Parts naming the same files share one map of them, which is visited once.
     const visited = new Set<Map<string, Buffer>>();
     for (const part of [...parts.hooks, ...parts.servers]) {
-      for (const item of part.named) support.add(relative(item));
+      for (const item of part.named) namedPaths.add(relative(item));
       if (!declares(part.config)) continue;
       (part.inText ? inText : standalone).add(part.kind === "hook" ? "hooks" : "mcpServers");
       if (part.inText) {
@@ -163,7 +163,8 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
     standalone: SAVED_PARTS.filter((kind) => standalone.has(kind)),
     inText: SAVED_PARTS.filter((kind) => inText.has(kind)),
     embedded: embedded.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)),
-    support: support.size === 0 ? [] : listTree(files).filter((file) => !declaring.has(file) && [...support].some((item) => file === item || file.startsWith(`${item}/`))),
+    named: [...namedPaths].sort(),
+    declaring: [...declaring].sort(),
   };
 }
 
@@ -195,10 +196,27 @@ function scanDraft(home: string, draft: ImportDraft, step?: () => void, embedded
   return { files, manifests, scan: scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests, embedded }, step }) };
 }
 
-// The files the checks read as plugin parts, by the same rules, and the files only a kept hook or tool server runs, so
-// a request can leave them out before reading any.
-export function partFilesOf(home: string, draft: ImportDraft): Set<string> {
-  return new Set([...scanDraft(home, draft).scan.partFiles, ...retainedOf(home, draft).support]);
+// The files the checks read as plugin parts, by the same rules, and the files a hook or tool server names or that sit
+// in a folder it names, except a file declaring a part or a skill, so a request can leave them out before reading any.
+// Only a request needs these, so the walk for them is made here, once, and each file looks up its own folders.
+export function partFilesOf(home: string, draft: ImportDraft, step: () => void = () => {}): Set<string> {
+  const { files, scan } = scanDraft(home, draft, step);
+  const out = new Set(scan.partFiles);
+  const retained = retainedOf(home, draft, step);
+  if (retained.named.length === 0) return out;
+  const named = new Set(retained.named);
+  const declaring = new Set(retained.declaring);
+  for (const file of listTree(files)) {
+    step();
+    if (declaring.has(file)) continue;
+    for (let at = file; at !== "."; at = path.posix.dirname(at)) {
+      if (named.has(at)) {
+        out.add(file);
+        break;
+      }
+    }
+  }
+  return out;
 }
 
 // The part kinds a build's Save keeps: a built plugin that brings parts joins profiles whole even without skills.

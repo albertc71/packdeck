@@ -486,11 +486,16 @@ function interpreterLine(bytes: Buffer): { refused: string } | { program: string
 // first line names, and runWith that one again when it is written before the file. All go into the part's hash.
 type Judged = { refused: string | null; named: string[]; entryPoints: string[]; program: string | null; interpreter?: string | null; runWith?: string[] | null };
 
-function judgeLaunch(tokens: string[], context: RootContext): Judged {
-  const references = tokens.filter((token) => token.includes(ROOT_MARK));
-  const named = references
+// The files or folders of the pack a command's words name under the plugin root, relative to it.
+const namedUnderRoot = (tokens: string[]) =>
+  tokens
+    .filter((token) => token.includes(ROOT_MARK))
     .map((token) => underRoot(token.slice(token.indexOf(ROOT_MARK) + ROOT_MARK.length).replace(/^[\\/]+/, "")))
     .filter((item): item is string => item !== null && item !== ".");
+
+function judgeLaunch(tokens: string[], context: RootContext): Judged {
+  const references = tokens.filter((token) => token.includes(ROOT_MARK));
+  const named = namedUnderRoot(tokens);
   const refuse = (refused: string): Judged => ({ refused, named, entryPoints: [], program: null });
   const unresolved = references.find((token) => {
     if (!rootReference(token)) return true;
@@ -621,7 +626,7 @@ function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoi
   const refused = typeof support === "string" ? support : judged.refused;
   const kept = support && typeof support !== "string" ? support : null;
   const settled: Judged = refused ? { ...judged, refused, entryPoints: [], program: null, interpreter: null, runWith: null } : judged;
-  return { ...part, program: settled.program, runWith: settled.runWith ?? null, support: kept?.files ?? new Map(), entryPoints: settled.entryPoints, named: judged.named, hash: hashOf(context, part, declared, settled, kept), refused };
+  return { ...part, program: settled.program, runWith: settled.runWith ?? null, support: kept?.files ?? new Map(), entryPoints: settled.entryPoints, named: part.launch ? namedUnderRoot(part.launch.map((token) => token.replaceAll(ROOT_WORD, ROOT_MARK))) : [], hash: hashOf(context, part, declared, settled, kept), refused };
 }
 
 const refusedAs = (refused: string): Judged => ({ refused, named: [], entryPoints: [], program: null });
