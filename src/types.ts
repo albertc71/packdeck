@@ -36,6 +36,8 @@ export interface PackRecord {
     promptVersion: number;
     rounds: number;
     built: string;
+    // The person's own agent wrote the files through the packdeck command, and a person saved them.
+    agentMade?: boolean;
   };
   version?: string;
   provenance?: string;

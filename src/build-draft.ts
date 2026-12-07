@@ -38,7 +38,27 @@ export interface BuildDraft {
   preview: BuildPreview | null;
   // One record per Send whose reply this draft took, kept in the same write as the reply.
   sends?: unknown[];
+  // True once the draft was staged or a reply validated by an agent: through the packdeck command without an
+  // interactive terminal. It never goes back to false, so files an agent wrote are always saved by a person.
+  agentMade?: boolean;
 }
+
+// Who started a step: agent true when it came from an agent rather than a person, as the packdeck command decides
+// from whether it runs in an interactive terminal.
+export interface DraftMaker {
+  agent?: boolean;
+}
+
+// Saving an agent-made build draft needs a person: the desktop app's Save, or a name typed into an interactive
+// terminal. Every caller says so explicitly; leaving it out refuses.
+export interface PersonConfirmation {
+  person?: boolean;
+  // The preview hash the person was shown; given, confirm saves only that preview, so files validated after it
+  // was shown are never saved under the person's yes.
+  hash?: string;
+}
+
+export const AGENT_MADE_REFUSAL = "an agent made this draft, so a person saves it: review it in the Packdeck desktop app, or run packdeck confirm in your own terminal and type the draft's name";
 
 export type BuiltWithAi = NonNullable<PackRecord["builtWithAi"]>;
 
@@ -73,7 +93,7 @@ function save(home: string, draft: BuildDraft): void {
   fileStep("save the draft", () => atomicWrite(path.join(directory(home, draft.id), "draft.json"), JSON.stringify(draft)));
 }
 
-export function stageBuild(home: string, text: string, agents: string[], kind: string): BuildDraft {
+export function stageBuild(home: string, text: string, agents: string[], kind: string, made: DraftMaker = {}): BuildDraft {
   if (typeof text !== "string" || !text.trim()) throw new PackdeckError("say what the skill or plugin should do");
   if (text.length > REQUEST_CHARS) throw new PackdeckError("request is too long");
   assertNoCredential(text, "the request");
@@ -96,6 +116,7 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
     prompts: promptVersions([promptFor(kind), "fix-findings", "security-review", "compatibility-review"]),
     rounds: 0,
     preview: null,
+    ...(made.agent === true ? { agentMade: true } : {}),
   };
   fileStep("make the draft folder", () => fs.mkdirSync(directory(home, id), { recursive: true }));
   save(home, draft);
@@ -259,7 +280,7 @@ function removeLeftovers(dir: string, keep: string | null): boolean {
 // Each reply is written into a new revision folder and checked there. Saving draft.json is the one step that makes
 // it the preview, so until then the earlier preview, its files and findings stay as they were: a refused reply,
 // a failed save or a stopped validate leaves the draft as it stood.
-export function validateBuild(home: string, id: string, raw: unknown, send?: unknown): BuildDraft {
+export function validateBuild(home: string, id: string, raw: unknown, send?: unknown, made: DraftMaker = {}): BuildDraft {
   const draft = readCurrent(home, id);
   const reply = parseFilesReply(replyValue(raw));
   checkReply(reply, draft.buildKind);
@@ -304,7 +325,7 @@ export function validateBuild(home: string, id: string, raw: unknown, send?: unk
       const added = reply.files.findIndex((file) => newParts.has(file.path) && !keptPaths.has(file.path));
       if (added >= 0) throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${added}] is a part of the plugin`);
     }
-    result = { ...draft, preview: { ...preview, name: reply.name, description: reply.description }, rounds: draft.rounds + 1, ...withSend(draft, send) };
+    result = { ...draft, preview: { ...preview, name: reply.name, description: reply.description }, rounds: draft.rounds + 1, ...withSend(draft, send), ...(draft.agentMade === true || made.agent === true ? { agentMade: true } : {}) };
     save(home, result);
     saved = true;
   } finally {
@@ -376,9 +397,11 @@ export function reviewFilesOfBuild(home: string, id: string) {
   return { draft, preview, ...shareFiles(files, shareable) };
 }
 
-export function confirmBuild(home: string, id: string): PackRecord & { builtWithAi: BuiltWithAi } {
+export function confirmBuild(home: string, id: string, confirmation: PersonConfirmation = {}): PackRecord & { builtWithAi: BuiltWithAi } {
   const draft = readCurrent(home, id);
+  if (draft.agentMade === true && confirmation.person !== true) throw new PackdeckError(AGENT_MADE_REFUSAL);
   const preview = currentPreview(home, draft);
+  if (confirmation.hash !== undefined && confirmation.hash !== preview.hash) throw new PackdeckError("the draft changed after it was shown; review it again");
   const checks = runChecks(home, preview);
   if (checks.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(checks)}`);
   if (loadPacks(home).some((pack) => pack.id === preview.packId)) throw new PackdeckError(`the library already has a pack built with AI named ${preview.name}`);
@@ -394,6 +417,7 @@ export function confirmBuild(home: string, id: string): PackRecord & { builtWith
     promptVersion: draft.prompts[prompt.id] ?? prompt.version,
     rounds: draft.rounds,
     built: new Date().toISOString(),
+    ...(draft.agentMade === true ? { agentMade: true } : {}),
   };
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
   let pack: PackRecord & { builtWithAi: BuiltWithAi };
