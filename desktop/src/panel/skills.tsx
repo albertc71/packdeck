@@ -610,6 +610,7 @@ function SkillCard({
         {item.system ? <Badge variant="secondary" className="h-4 px-1.5 py-0 text-[10px]">System</Badge> : null}
         {item.quarantined ? <Badge variant="warning" className="h-4 px-1.5 py-0 text-[10px]">Quarantined</Badge> : null}
         {item.isSymlink ? <Badge variant="secondary" className="h-4 px-1.5 py-0 text-[10px]">Linked</Badge> : null}
+        {item.pack.builtWithAi ? <Badge variant="brand" className="h-4 px-1.5 py-0 text-[10px]">Built with AI</Badge> : null}
       </div>
 
       <p className="line-clamp-2 min-h-[2.25rem] text-xs leading-relaxed text-muted-foreground">
@@ -696,6 +697,7 @@ function SkillCompactRow({
             {item.sourceHarness ? <HarnessIcon harness={item.sourceHarness} className="size-3" /> : <LibraryIcon className="size-3" />}
             {item.sourceLabel}
           </span>
+          {item.pack.builtWithAi ? <Badge variant="brand" className="h-4 px-1.5 py-0 text-[10px]">Built with AI</Badge> : null}
           {item.tags.map((tag) => (
             <Badge key={tag} variant="outline" className={`h-4 px-1.5 py-0 text-[10px] ${tagBadgeClass(tag)}`}>{tag}</Badge>
           ))}

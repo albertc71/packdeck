@@ -31,7 +31,11 @@ export type InstalledSkill = {
 export type CustomSkillRoot = { id: string; path: string }
 
 export type Skill = { name: string; packId: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
-export type Pack = { id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; skills: Skill[] }
+// builtWithAi is set only when Packdeck saved a build draft: an AI wrote the pack's files from Packdeck's build prompt.
+export type Pack = {
+  id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; skills: Skill[]
+  builtWithAi?: { kind: "skill" | "plugin"; agents: string[]; prompt: string; promptVersion: number; rounds: number; built: string }
+}
 export type Member = { packId: string; skillName?: string; relativePath?: string }
 export type Profile = { name: string; on: boolean; members: Member[] }
 export type Clash = { name: string; profiles: string[] }
@@ -48,6 +52,31 @@ export type Snapshot = {
   customSkillRoots?: CustomSkillRoot[]
 }
 export type Reload = { agent: string; step: string }
+
+// One row of AI Studio's threads, as packdeck.draft.list answers it.
+export type DraftSummary = {
+  id: string
+  kind: "build" | "import" | "mix"
+  title: string
+  status: "staging" | "cancelling" | "failed" | "waiting" | "ready" | "blocked" | "saved" | "cancelled" | "expired"
+  route: string
+  expires: number | null
+  createdAt: number
+  updatedAt: number
+  blockers: number
+  warnings: number
+  thread: boolean
+}
+// A draft still open: one a person can still check, review or save.
+export const OPEN_DRAFT = new Set<DraftSummary["status"]>(["staging", "cancelling", "waiting", "ready", "blocked"])
+
+// How long a draft has before it expires, in the largest whole unit.
+export function timeLeft(expires: number | null, now = Date.now()): string {
+  if (expires === null) return ""
+  const minutes = Math.floor((expires - now) / 60000)
+  if (minutes < 1) return "expired"
+  return minutes >= 60 ? `${Math.floor(minutes / 60)} h left` : `${minutes} min left`
+}
 
 export const HARNESS_LABELS: Record<HarnessId, string> = {
   claude: "Claude",

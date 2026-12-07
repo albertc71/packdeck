@@ -99,6 +99,9 @@ const TABS: Array<[InspectorTab, string]> = [
   ["tags", "Tags"],
 ]
 
+// A draft's files are read before it is saved, so it has no switches, profiles or tags to show yet.
+const DRAFT_TABS: InspectorTab[] = ["rendered", "raw", "files"]
+
 export function Reader() {
   const { state, set, packFor, installed, tags, target, memberSkills, enabled, profiles, actions } = usePanel()
   const r = state.reader
@@ -164,19 +167,21 @@ export function Reader() {
               {r.pack.startsWith("installed:") ? <HarnessIcon packId={r.pack} className="size-4 shrink-0 text-foreground" /> : null}
               <DialogTitle className="truncate text-base font-semibold [overflow-wrap:anywhere]">{r.skill}</DialogTitle>
               {installedMatch?.system ? <Badge variant="secondary">System</Badge> : null}
+              {p?.builtWithAi ? <Badge variant="brand" title={`Written by an AI from Packdeck's ${p.builtWithAi.prompt} prompt, version ${p.builtWithAi.promptVersion}`}>Built with AI</Badge> : null}
+              {r.draft ? <Badge variant="secondary">Draft, not saved</Badge> : null}
               {installedMatch?.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
             </div>
             <div className="sub truncate text-xs text-muted-foreground">
-              {p ? `${packTitle(p)} · ${info ? info.compactPath : (p.author || "Skill")}` : `${r.pack} · Skill`}
+              {r.draft ? "Staged files, read before anything is saved" : p ? `${packTitle(p)} · ${info ? info.compactPath : (p.author || "Skill")}` : `${r.pack} · Skill`}
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <PanelSwitch
+            {r.draft ? null : <PanelSwitch
               checked={enabled(r.pack, r.skill)}
               label={`Switch ${r.skill}`}
               disabled={busy || Boolean(installedMatch?.system)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
-            />
+            />}
             <Button variant="outline" size="sm" disabled={busy || state.text === null || Boolean(state.readerError)} onClick={copy}>
               <CopyIcon data-icon="inline-start" />Copy
             </Button>
@@ -187,7 +192,7 @@ export function Reader() {
         </div>
 
         <div role="tablist" aria-label="Inspector sections" className="flex flex-wrap items-center gap-1 border-b bg-surface px-4 py-1.5">
-          {TABS.map(([id, label]) => {
+          {TABS.filter(([id]) => !r.draft || DRAFT_TABS.includes(id)).map(([id, label]) => {
             const active = state.inspectorTab === id
             return (
               <Button
@@ -233,7 +238,7 @@ export function Reader() {
 
           {state.inspectorTab === "files" ? (
             <div className="flex flex-col gap-2">
-              <Cap>Skill files</Cap>
+              <Cap>{r.draft ? "Staged files" : "Skill files"}</Cap>
               <div className="flex flex-col gap-1">
                 {state.files.map((file) => (
                   <Button

@@ -1,13 +1,11 @@
-// The frame around the screens: sidebar, top bar and the Add pack form.
+// The frame around the screens: sidebar and top bar.
 import * as React from "react"
 
 import { HarnessIcon, type HarnessIconKey } from "@/components/harness-icons"
-import { CommandIcon, LayersIcon, LibraryIcon, PlusIcon, RefreshCwIcon, ScanLineIcon, SlidersHorizontalIcon } from "@/components/icons"
+import { CommandIcon, LayersIcon, LibraryIcon, LinkIcon, PlusIcon, RefreshCwIcon, ScanLineIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { Input } from "@/components/ui/input"
 import {
   Sidebar,
   SidebarContent,
@@ -19,7 +17,7 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
 
-import { count, packTitle, RELOAD_AGENTS, request, shortStep } from "./model"
+import { count, OPEN_DRAFT, RELOAD_AGENTS, shortStep } from "./model"
 import { usePanel, type View } from "./panel-state"
 import { Cap, IconButton } from "./parts"
 
@@ -30,6 +28,8 @@ export function PanelSidebar() {
   const sections: Array<[View, string, React.ComponentType, number | ""]> = [
     ["profiles", "Profiles", LayersIcon, profiles.length],
     ["skills", "Skills", LibraryIcon, totalSkills],
+    // AI Studio counts the drafts still open, whichever route staged them.
+    ["studio", "AI Studio", SparklesIcon, state.drafts.filter((d) => OPEN_DRAFT.has(d.status)).length],
     ["settings", "Settings", SlidersHorizontalIcon, ""],
   ]
   const hint = (name: string) => state.reload.find((r) => r.agent === name)
@@ -103,9 +103,9 @@ export function TopBar() {
       <IconButton label="Refresh" onClick={actions.refresh} disabled={busy}><RefreshCwIcon /></IconButton>
     </>
   )
-  const add = (
-    <Button id="open-add" aria-expanded={state.add} disabled={busy} onClick={() => (state.add ? set({ add: false }) : actions.startAdd())}>
-      <PlusIcon data-icon="inline-start" />Add pack
+  const add = state.view === "studio" ? null : (
+    <Button id="open-add" disabled={busy} onClick={actions.startAdd}>
+      <LinkIcon data-icon="inline-start" />Add from link
     </Button>
   )
   const title = (text: string) => <h1 className="min-w-0 truncate text-lg font-semibold tracking-tight">{text}</h1>
@@ -115,6 +115,8 @@ export function TopBar() {
     head = <>{title("Profiles")}{sub("Profiles that are on stack together")}</>
   } else if (state.view === "skills") {
     head = <>{title("Skills")}{sub(`${count(packs.length, "pack")} · ${count(packs.reduce((n, p) => n + p.skills.length, 0), "skill")}`)}</>
+  } else if (state.view === "studio") {
+    head = <>{title("AI Studio")}{sub("Build, review and mix with AI by copy and paste")}</>
   } else head = title("Settings")
   return (
     <header id="top" className="flex min-w-0 items-center gap-2 px-[18px] pt-3.5 pb-2.5">
@@ -126,32 +128,13 @@ export function TopBar() {
             <PlusIcon data-icon="inline-start" />New profile
           </Button>
         ) : null}
+        {state.view === "profiles" ? (
+          <Button variant="outline" data-focus-key="mix-with-ai" disabled={busy} onClick={() => actions.studio("mix")}>
+            <ShuffleIcon data-icon="inline-start" />Mix with AI
+          </Button>
+        ) : null}
         {add}
       </div>
     </header>
-  )
-}
-
-export function AddForm() {
-  const { state, set, run, forgetDescriptions } = usePanel()
-  if (!state.add) return <div id="add-form" />
-  const submit = () => void run(async () => {
-    const source = state.source.trim()
-    if (!source) throw new Error("Enter a GitHub link or folder.")
-    const result = await request("packdeck.add", { source, folders: state.folders.split(",").map((s) => s.trim()).filter(Boolean) })
-    forgetDescriptions()
-    set({ pack: result.id, source: "", folders: "", add: false, view: "skills", skillsMode: "packs", reader: null })
-  })
-  return (
-    <div id="add-form" className="px-[18px] pb-2.5">
-      <Card size="sm" className="py-2.5">
-        <form aria-label="Add pack to library" className="flex flex-wrap items-center gap-2 px-3" onSubmit={(e) => { e.preventDefault(); submit() }}>
-          <Input id="input-source" className="flex-[1_1_220px]" placeholder="GitHub link or local folder" aria-label="GitHub link or local folder" autoFocus value={state.source} onChange={(e) => set({ source: e.target.value })} />
-          <Input id="input-folders" className="flex-[1_1_220px]" placeholder="Optional skill folders (comma separated)" aria-label="Optional skill folders (comma separated)" value={state.folders} onChange={(e) => set({ folders: e.target.value })} />
-          <Button type="submit" disabled={state.busy}>Add to library</Button>
-          <Button type="button" variant="outline" disabled={state.busy} onClick={() => set({ add: false })}>Cancel</Button>
-        </form>
-      </Card>
-    </div>
   )
 }

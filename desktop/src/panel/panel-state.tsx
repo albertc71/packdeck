@@ -1,9 +1,11 @@
 import * as React from "react"
 import { flushSync } from "react-dom"
 
-import { frontMatter, report, request, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
+import { frontMatter, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 
-export type View = "profiles" | "skills" | "settings"
+export type View = "profiles" | "skills" | "studio" | "settings"
+// What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
+export type Compose = "build-skill" | "build-plugin" | "review" | "mix"
 export type SkillsMode = "packs" | "all"
 export type SkillsLayout = "grid" | "list"
 export type Filter = "all" | "github" | "installed" | "overrides"
@@ -13,6 +15,9 @@ export type InspectorTab = "rendered" | "raw" | "files" | "agents" | "tags"
 export type State = {
   data: Snapshot | null
   view: View
+  drafts: DraftSummary[]
+  thread: string
+  compose: Compose
   skillsMode: SkillsMode
   skillsLayout: SkillsLayout
   selected: string
@@ -28,10 +33,7 @@ export type State = {
   selectedKeys: string[]
   paletteOpen: boolean
   customRootInput: string
-  add: boolean
   create: boolean
-  source: string
-  folders: string
   name: string
   error: string
   notice: string
@@ -40,7 +42,8 @@ export type State = {
   confirmPack: string
   confirmRestore: boolean
   fingerprints: unknown
-  reader: { pack: string; skill: string; relativePath?: string; from: View; key?: string } | null
+  // A draft's files open in the same reader, read from the draft instead of the library.
+  reader: { pack: string; skill: string; relativePath?: string; from: View; key?: string; draft?: string } | null
   readerError: string
   inspectorTab: InspectorTab
   files: string[]
@@ -50,12 +53,12 @@ export type State = {
 
 // The panel counts as busy until its first snapshot arrives.
 const initial: State = {
-  data: null, view: "profiles", skillsMode: "all", skillsLayout: "grid",
+  data: null, view: "profiles", drafts: [], thread: "", compose: "build-skill", skillsMode: "all", skillsLayout: "grid",
   selected: "", pack: "", target: "", search: "", filter: "all",
   installedSearch: "", installedHarness: "all", installedStatus: "all",
   skillsSource: "all", skillsTag: "all", selectedKeys: [], paletteOpen: false, customRootInput: "",
-  add: false, create: false,
-  source: "", folders: "", name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmRestore: false,
+  create: false,
+  name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmRestore: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
 }
 
@@ -132,6 +135,7 @@ function usePanelState() {
       done.notice = result.notice
       if (result.reload.length) done.reload = result.reload
       done.data = await request("packdeck.snapshot")
+      done.drafts = await request("packdeck.draft.list")
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
     } finally {
@@ -227,7 +231,9 @@ function usePanelState() {
       set({ file, text: null, readerError: "" })
       void run(async () => {
         try {
-          const result = await request("packdeck.read", { pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file })
+          const result = r.draft
+            ? await request("packdeck.draft.read", { id: r.draft, file })
+            : await request("packdeck.read", { pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file })
           set({ text: result.text ?? "", readerError: "" })
         } catch (error) {
           set({ text: "", readerError: (error as Error)?.message || String(error) })
@@ -265,10 +271,29 @@ function usePanelState() {
         }
       })
     },
+    openDraftFiles: (id: string, title: string) => {
+      set((s) => ({ reader: { pack: "", skill: title, draft: id, from: s.view }, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null }))
+      void run(async () => {
+        try {
+          const { files } = await request("packdeck.draft.read", { id }) as { files: string[] }
+          const file = files.find((f) => /(?:^|\/)SKILL\.md$/.test(f)) ?? files[0] ?? ""
+          set({ files, file })
+          set({ text: file ? (await request("packdeck.draft.read", { id, file })).text ?? "" : "", readerError: "" })
+        } catch (error) {
+          set({ text: "", readerError: (error as Error)?.message || String(error) })
+          throw error
+        }
+      })
+    },
     closeReader: () => set({ reader: null }),
-    // The new profile and Add pack fields take focus as they appear (autoFocus).
+    // AI Studio opens on its composer, or on a thread.
+    studio: (compose?: Compose) => set((s) => ({ view: "studio", thread: "", compose: compose ?? s.compose, reader: null, confirmPack: "", confirmRestore: false })),
+    openThread: (id: string) => set({ view: "studio", thread: id, reader: null }),
+    // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
+    refreshDrafts: async () => { try { set({ drafts: await request("packdeck.draft.list") }) } catch { /* the next request reads it again */ } },
+    // The new profile field takes focus as it appears (autoFocus); Add from link opens AI Studio's Review composer.
     startCreate: () => set({ view: "profiles", reader: null, create: true }),
-    startAdd: () => set({ add: true }),
+    startAdd: () => set({ view: "studio", thread: "", compose: "review", reader: null }),
     scan: () => void run(async () => { const result = await request("packdeck.scan"); forgetDescriptions(); set({ view: "skills", reader: null }); return result }),
     refresh: () => void run(async () => { forgetDescriptions() }),
     restore: () => void run(() => request("packdeck.restore")),
