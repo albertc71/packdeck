@@ -76,6 +76,8 @@ interface Retained {
   standalone: string[];
   inText: string[];
   embedded: EmbeddedDeclaration[];
+  // The files only a kept hook or tool server runs, never a file declaring a part or a skill's SKILL.md.
+  support: string[];
 }
 
 function retainedParts(files: string, draft: ImportDraft, selection: string[], step: () => void = () => {}): Retained {
@@ -117,6 +119,8 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
           return path.basename(parent).startsWith(".") ? path.dirname(parent) : parent;
         }))].sort().map((root) => ({ root, skillsOnly: false }));
   const kept: string[] = [];
+  const support = new Set<string>();
+  const declaring = new Set(draft.choices.map((choice) => (choice.folder ? `${choice.folder}/SKILL.md` : "SKILL.md")));
   const standalone = new Set<string>();
   const inText = new Set<string>();
   const embedded: EmbeddedDeclaration[] = [];
@@ -132,6 +136,7 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
     const declares = (config: string) => skillFiles.includes(config) || !leftBehind(relative(config));
     const parts = readPluginParts(draft.packId, root, files, reader, skillFiles, skillsOnly, { declares, takes: (file) => !leftBehind(relative(file)) });
     const keep = new Set(parts.declarations.filter(declares).map(relative));
+    for (const file of parts.declarations) declaring.add(relative(file));
     // Parts naming the same files share one map of them, which is visited once.
     const visited = new Set<Map<string, Buffer>>();
     for (const part of [...parts.hooks, ...parts.servers]) {
@@ -143,7 +148,10 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
       }
       if (visited.has(part.support)) continue;
       visited.add(part.support);
-      for (const item of part.support.keys()) keep.add(relative(item));
+      for (const item of part.support.keys()) {
+        keep.add(relative(item));
+        support.add(relative(item));
+      }
     }
     kept.push(...keep);
     if (parts.commands.some((part) => keep.has(relative(part.file)))) standalone.add("commands");
@@ -155,14 +163,21 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
     standalone: SAVED_PARTS.filter((kind) => standalone.has(kind)),
     inText: SAVED_PARTS.filter((kind) => inText.has(kind)),
     embedded: embedded.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)),
+    support: [...support].filter((file) => !declaring.has(file)).sort(),
   };
+}
+
+// What Save keeps of the plugin parts of a draft's files as they stand, for its selection or every skill before one is
+// made. A build's files are in its revision folder, and it selects every skill.
+function retainedOf(home: string, draft: ImportDraft, step?: () => void): Retained {
+  return retainedParts(path.join(directory(home, draft.id), draft.filesFolder ?? "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code), step);
 }
 
 // Sets what Save keeps of the draft's plugin parts and what it only lists, worked out from its files and current
 // selection, or every skill before one is made, so staging, validating and inspecting a draft all say the same. What
 // it returns is what the checks and Save then use, so one walk serves each step.
 function withRetention(home: string, draft: ImportDraft, step?: () => void): Retained {
-  const retained = retainedParts(path.join(directory(home, draft.id), "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code), step);
+  const retained = retainedOf(home, draft, step);
   draft.pluginParts = { kept: retained.kinds, listedOnly: draft.ignored.filter((kind) => !retained.kinds.includes(kind)) };
   return retained;
 }
@@ -180,15 +195,22 @@ function scanDraft(home: string, draft: ImportDraft, step?: () => void, embedded
   return { files, manifests, scan: scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests, embedded }, step }) };
 }
 
-// The files the checks read as plugin parts, by the same rules, so a request can leave them out before reading any.
+// The files the checks read as plugin parts, by the same rules, and the files only a kept hook or tool server runs, so
+// a request can leave them out before reading any.
 export function partFilesOf(home: string, draft: ImportDraft): Set<string> {
-  return new Set(scanDraft(home, draft).scan.partFiles);
+  return new Set([...scanDraft(home, draft).scan.partFiles, ...retainedOf(home, draft).support]);
 }
 
-// retained is what Save keeps of an import's plugin parts, from withRetention for the same selection; a build keeps
-// every file.
+// The part kinds a build's Save keeps: a built plugin that brings parts joins profiles whole even without skills.
+export function keptPartKinds(home: string, draft: ImportDraft): string[] {
+  return retainedOf(home, draft).kinds;
+}
+
+// retained is what Save keeps of an import's plugin parts, from withRetention for the same selection. A build keeps
+// every file; the hooks and tool servers its front matter declares are read the same way.
 export function runChecks(home: string, draft: ImportDraft, retained?: Retained, step?: () => void): CheckReport {
-  const { files, manifests, scan } = scanDraft(home, draft, step, retained?.embedded);
+  const declared = retained ?? (draft.keepsAll ? retainedOf(home, draft, step) : undefined);
+  const { files, manifests, scan } = scanDraft(home, draft, step, declared?.embedded);
   const library = loadPacks(home).flatMap((pack) => pack.skills.map((skill) => ({ name: skill.name, packId: pack.id })));
   // Confirm always copies the license, and copies the manifests when the source has no skills.
   const kept = draft.keepsAll
@@ -203,7 +225,7 @@ export function runChecks(home: string, draft: ImportDraft, retained?: Retained,
     // The kinds an import's Save keeps come from the parts it keeps, so a config in a skill left out counts for none;
     // language servers, which it only lists, come from the scan. A build keeps every file, so all its parts count.
     compatibility: retained === undefined
-      ? compatibilityFor([...(draft.choices.length > 0 ? ["skills"] : []), ...scan.parts])
+      ? compatibilityFor([...(draft.choices.length > 0 ? ["skills"] : []), ...scan.parts], declared?.inText)
       : compatibilityFor([...(draft.choices.length > 0 ? ["skills"] : []), ...retained.standalone, ...scan.parts.filter((kind) => !SAVED_PARTS.includes(kind))], retained.inText),
     prompts: draft.prompts ?? {},
     previous: draft.checks,
