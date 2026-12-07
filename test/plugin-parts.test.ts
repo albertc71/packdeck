@@ -4395,6 +4395,30 @@ test("restore removes the plugin it replaced only when the aside folder is still
   assert.ok(run.left.some((line) => line.includes("pd-work") && line.includes("is no longer the one moved there, so it was not removed")), run.left.join(" | "));
 });
 
+// Source: the choice that Restore leaves a folder alone unless it can verify it is the one it moved or made. Each folder
+// here is made at the name just after Packdeck's own was deleted, which is when a volume such as Linux ext4 gives it the
+// deleted folder's number; on Windows the number differs anyway, so these fail only where numbers are reused.
+test("restore does not remove a folder made at the aside name just after the plugin moved there was deleted", (t) => {
+  const run = backupRun(t, "published", ({ previous }) => {
+    fs.rmSync(previous, { recursive: true, force: true });
+    fs.mkdirSync(previous);
+    fs.writeFileSync(path.join(previous, "keep.txt"), "not Packdeck's");
+  });
+  assert.deepEqual(listing(run.previous), ["keep.txt"], "the other folder was not removed");
+  assert.ok(run.left.some((line) => line.includes("pd-work") && line.includes("is no longer the one moved there, so it was not removed")), run.left.join(" | "));
+});
+
+test("restore does not put back a folder made at the aside name just after the plugin moved there was deleted", (t) => {
+  const run = backupRun(t, "aside", ({ previous }) => {
+    fs.rmSync(previous, { recursive: true, force: true });
+    fs.mkdirSync(previous);
+    fs.writeFileSync(path.join(previous, "keep.txt"), "not Packdeck's");
+  }, true);
+  assert.equal(run.putBacks, 0, "the other folder was not put back");
+  assert.deepEqual(listing(run.previous), ["keep.txt"], "the other folder was not removed");
+  assert.ok(run.skipped.some((line) => line.includes("the folder there now is not the one moved, so nothing was put back or removed")), run.skipped.join(" | "));
+});
+
 test("restore and allow leave a folder already at the aside name alone", (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
   const part = notes();
@@ -5595,6 +5619,31 @@ test("restore leaves a plain folder that replaced its staging folder alone", (t)
   assert.ok(swapped);
   assert.deepEqual(fs.readdirSync(staging), ["keep.txt"], "the replacement folder was not written into or removed");
   assert.ok(lines.some((line) => line.includes("pd-work (its staging folder was replaced while it was written; its staging folder was left as it is)") &&line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
+});
+
+// Source: the choice that Restore leaves a folder alone unless it can verify it is the one it made. The staging folder is
+// deleted and another made at its name at once, which a volume such as Linux ext4 gives the deleted folder's number.
+test("restore leaves a folder made at the staging name just after its staging folder was deleted", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const staging = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work.next");
+  let swapped = false;
+  const chmod = fs.chmodSync;
+  t.mock.method(fs, "chmodSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    const answer = (chmod as (...args: unknown[]) => unknown)(file, ...rest);
+    if (!swapped) {
+      swapped = true;
+      fs.rmSync(staging, { recursive: true, force: true });
+      fs.mkdirSync(staging);
+      fs.writeFileSync(path.join(staging, "keep.txt"), "kept\n");
+    }
+    return answer;
+  });
+  const lines = engine.restore();
+  assert.ok(swapped);
+  assert.deepEqual(listing(staging), ["keep.txt"], "the folder made in its place was not written into or removed");
+  assert.ok(lines.some((line) => line.includes("pd-work (its staging folder was replaced while it was written; its staging folder was left as it is)")), lines.join(String.fromCharCode(10)));
 });
 
 // A missing leaf below a link is not a plugin that was never written: restore names it as not rewritten.
