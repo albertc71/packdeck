@@ -32,6 +32,7 @@ export function HarnessIcon({
   className?: string
 }) {
   const key = harness ?? (packId ? harnessIconKeyFromPackId(packId) : null) ?? "custom"
+  const gradId = React.useId()
   const base = cn("size-4 shrink-0", className)
 
   if (key === "claude") {
@@ -52,7 +53,6 @@ export function HarnessIcon({
   }
 
   if (key === "antigravity" || key === "gemini") {
-    const gradId = React.useId()
     return (
       <svg viewBox="0 0 28 28" fill="none" aria-hidden="true" className={base}>
         <path

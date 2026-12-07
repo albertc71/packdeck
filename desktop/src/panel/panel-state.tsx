@@ -72,9 +72,9 @@ function usePanelState() {
   const busy = React.useRef(false)
 
   // Library rows show each skill's front-matter description, which the snapshot does not carry. The panel keeps at
-  // most one SKILL.md read in flight, only for rows on screen, and starts none while a foreground request runs, so
-  // background reads never queue ahead of what a person asked for; leaving a pack replaces the waiting list, so its
-  // reads stop. Each of Refresh, Scan and Add can change a pack's files: Refresh forgets every description when it
+  // most one SKILL.md read in flight, only for the current pack's rows (or filtered skills in All Skills), and starts
+  // none while a foreground request runs, so background reads never queue ahead of what a person asked for; leaving
+  // a pack or changing filters replaces the waiting list, so earlier reads stop. Each of Refresh, Scan and Add can change a pack's files: Refresh forgets every description when it
   // starts, and Scan and Add forget them once they succeed, before their new snapshot is applied. A reply to a read
   // started before that is dropped. A failed read shows nothing.
   // Each answer redraws only the description cells that show it, not the panel (useDescription).
@@ -196,23 +196,31 @@ function usePanelState() {
     allProfilesOff: () => void run(() => request("packdeck.profile.allOff")),
     toggleInstalled: (pack: string, path: string, enabled: boolean, harness?: HarnessId | "all") =>
       void run(() => request("packdeck.installed.toggle", { pack, path, enabled, ...(harness ? { harness } : {}) })),
-    toggleInstalledMany: (items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>, enabled: boolean) =>
-      void run(() => request("packdeck.installed.toggleMany", { items, enabled })),
     toggleSkillsBatch: (
       installedItems: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>,
-      libraryItems: Array<{ name: string; packId: string }>,
+      libraryItems: Array<{ name: string; packId: string; harness?: HarnessId }>,
       nextEnabled: boolean,
     ) => void run(async () => {
-      let lastReport: unknown = null
+      const effects: string[] = []
+      const commands: Array<{ code: number; command: string; stderr?: string; stdout?: string }> = []
+      const collect = (res: any) => {
+        const value = res?.report ?? res
+        for (const e of (value?.effects ?? []) as string[]) {
+          if (!effects.includes(e)) effects.push(e)
+        }
+        for (const c of (value?.commands ?? []) as Array<{ code: number; command: string; stderr?: string; stdout?: string }>) {
+          commands.push(c)
+        }
+      }
       if (installedItems.length) {
-        lastReport = await request("packdeck.installed.toggleMany", { items: installedItems, enabled: nextEnabled })
+        collect(await request("packdeck.installed.toggleMany", { items: installedItems, enabled: nextEnabled }))
       }
       if (libraryItems.length) {
-        lastReport = await request("packdeck.skill.switchMany", {
+        collect(await request("packdeck.skill.switchMany", {
           items: libraryItems.map((item) => ({ ...item, enabled: nextEnabled })),
-        })
+        }))
       }
-      return lastReport
+      return { effects, commands }
     }),
     readFile: (file: string) => {
       const r = state.reader!
