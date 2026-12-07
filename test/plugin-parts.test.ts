@@ -4220,8 +4220,9 @@ for (const limit of ["entries", "bytes"] as const) {
 
 // Source: review of Restore's records: every record a Restore may leave when stopped part way is one the next Restore reads,
 // so a Restore whose largest such record would hold more names than the ownership check reads changes nothing. That
-// record lists each name the plugin has, each folder, and one fresh name beside each file it replaces, Codex's manifest
-// included, so the fewest entries a rewrite needs are counted from what a Restore of the same plugin replaces elsewhere.
+// record lists each name the plugin has, each folder, and two fresh names beside each file it replaces, Codex's manifest
+// included: its own, and one more for a Restore after it should this one be stopped before it records the file it made.
+// So the fewest entries a rewrite needs are counted from what a Restore of the same plugin replaces elsewhere.
 test("restore changes nothing when a record it may leave part way would hold more entries than it checks, and finishes at that bound", (t) => {
   const recordEntries = (home: string) => {
     const record = JSON.parse(fs.readFileSync(path.join(home, "generated", "published", "pd-work.json"), "utf8")) as { files: unknown[]; dirs: unknown[] };
@@ -4240,7 +4241,7 @@ test("restore changes nothing when a record it may leave part way would hold mor
   const { homes, engine, notes, plugin } = withRunner(t, () => {});
   const part = notes();
   engine.allowPart(part.id, part.hash);
-  const needed = recordEntries(homes.packdeck) + replaced;
+  const needed = recordEntries(homes.packdeck) + 2 * replaced;
   const saved = OWNERSHIP_LIMITS.entries;
   t.after(() => {
     OWNERSHIP_LIMITS.entries = saved;
@@ -4347,11 +4348,17 @@ test("restore changes no file under a folder put in place of one the plugin hold
 });
 
 // Source: review of Restore's records. Restore puts its record in place only over the record it read: one written by
-// anything else since is left as it is, and nothing in the plugin is changed.
-test("restore leaves a record changed since it read it, and the plugin with it", (t) => {
-  const { homes, engine, notes, plugin } = withRunner(t, () => {});
+// anything else since is left as it is, and nothing in that plugin is changed, while another profile's plugin is still
+// cleaned.
+test("restore leaves a record changed since it read it, and the plugin with it, and still cleans the others", (t) => {
+  const { homes, engine, notes, plugin, pack } = withRunner(t, () => {});
+  engine.createProfile("Zed");
+  engine.addToProfile("Zed", pack.id);
+  engine.on("Zed");
   const part = notes();
   engine.allowPart(part.id, part.hash);
+  const zed = path.join(path.dirname(plugin), "pd-zed");
+  assert.ok(fs.existsSync(path.join(zed, "codex-mcp.json")), "the second profile's plugin holds the tool server");
   const record = path.join(homes.packdeck, "generated", "published", "pd-work.json");
   const before = pluginTree(plugin);
   const open = fs.openSync;
@@ -4365,10 +4372,211 @@ test("restore leaves a record changed since it read it, and the plugin with it",
     }
     return (open as (...args: unknown[]) => number)(file, ...rest);
   });
-  assert.throws(() => engine.restore(), /is not the record Packdeck read/);
+  const lines = engine.restore();
+  assert.ok(lines.some((line) => line.includes("pd-work (Packdeck's record of the plugin it published there is not the one Restore read") && line.includes("is not the record Packdeck read")), lines.join(String.fromCharCode(10)));
   assert.ok(other !== null && fs.readFileSync(record).equals(other), "the other record is as it was written");
   assert.deepEqual(pluginTree(plugin), before, "the plugin was not changed");
   assert.deepEqual(fs.readdirSync(path.dirname(record)).filter((name) => name.endsWith(".next")), [], "Restore's own record was removed again");
+  assert.equal(fs.existsSync(path.join(zed, "codex-mcp.json")), false, "the other profile's plugin was cleaned");
+});
+
+// Rewrites a file in place, to bytes of the same length, just after the first read Restore makes from the nth handle it
+// opens on it to read; it returns whether it did.
+const rewriteAsRead = (t: test.TestContext, file: string, bytes: Buffer, nth = 1) => {
+  const open = fs.openSync;
+  const readSync = fs.readSync;
+  let watched: number | null = null;
+  let opened = 0;
+  let done = false;
+  t.mock.method(fs, "openSync", (place: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
+    const fd = (open as (...args: unknown[]) => number)(place, flags, ...rest);
+    const reads = typeof flags === "number" && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT)) === 0;
+    if (!done && reads && path.resolve(String(place)) === file && ++opened === nth) watched = fd;
+    return fd;
+  });
+  t.mock.method(fs, "readSync", (fd: number, ...rest: unknown[]) => {
+    const got = (readSync as (...args: unknown[]) => number)(fd, ...rest);
+    if (fd === watched) {
+      watched = null;
+      done = true;
+      fs.writeFileSync(file, bytes);
+    }
+    return got;
+  });
+  return () => done;
+};
+
+// Source: the round 86 review of Restore's checks. A file is held to the version whose bytes Restore hashed: one rewritten
+// in place with bytes of the same length while Restore reads it is not taken for the file it checked, and is left as it is.
+test("restore leaves a file rewritten in place while it reads it", (t) => {
+  const { engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const server = path.join(plugin, "codex-mcp.json");
+  const edited = Buffer.from(fs.readFileSync(server, "utf8").replace("mcpServers", "MCPServers"));
+  assert.equal(edited.length, fs.statSync(server).size);
+  const rewritten = rewriteAsRead(t, server, edited);
+  const lines = engine.restore();
+  assert.ok(rewritten());
+  assert.ok(fs.readFileSync(server).equals(edited), "the rewritten file is as it was written");
+  assert.ok(lines.some((line) => line.includes("pd-work (the folder at its name does not match Packdeck's record of the plugin it published there")), lines.join(String.fromCharCode(10)));
+});
+
+// Source: the round 86 review of Restore's reads. Codex's manifest takes its version from bytes read as the version of each
+// file checked: a file rewritten in place with bytes of the same length as Restore reads it for that version leaves the
+// manifest as it was, and Restore names what it had changed.
+test("restore leaves Codex's manifest when a file it reads for its version is rewritten in place", (t) => {
+  const { engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const manifest = path.join(plugin, ".codex-plugin", "plugin.json");
+  const manifestBefore = fs.readFileSync(manifest);
+  const file = path.join(plugin, "plugin.json");
+  const edited = Buffer.from(fs.readFileSync(file, "utf8").replace("pd-work", "PD-WORK"));
+  assert.equal(edited.length, fs.statSync(file).size);
+  // The first read of the file is the full check, the second the read for the version.
+  const rewritten = rewriteAsRead(t, file, edited, 2);
+  const lines = engine.restore();
+  assert.ok(rewritten());
+  assert.ok(fs.readFileSync(manifest).equals(manifestBefore), "Codex's manifest was not replaced");
+  assert.ok(lines.some((line) => line.includes("pd-work (the folder at its name does not match Packdeck's record of the plugin it published there") && line.includes("Packdeck had already removed")), lines.join(String.fromCharCode(10)));
+});
+
+// Source: the round 86 review of Restore's records. Restore's record is read as one version: a record rewritten in place
+// with bytes of the same length while Restore reads it is not taken for the record read, and neither it nor the plugin is
+// changed.
+test("restore leaves its record, and the plugin, when the record is rewritten in place as it is read", (t) => {
+  const { homes, engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const record = path.join(homes.packdeck, "generated", "published", "pd-work.json");
+  const text = fs.readFileSync(record, "utf8");
+  const edited = Buffer.from(text.replace(/\n$/, " "));
+  assert.equal(edited.length, Buffer.byteLength(text));
+  const before = pluginTree(plugin);
+  const rewritten = rewriteAsRead(t, record, edited);
+  const lines = engine.restore();
+  assert.ok(rewritten());
+  assert.ok(fs.readFileSync(record).equals(edited), "the rewritten record is as it was written");
+  assert.deepEqual(pluginTree(plugin), before, "the plugin was not changed");
+  assert.ok(lines.some((line) => line.includes("pd-work (")), lines.join(String.fromCharCode(10)));
+});
+
+// Source: the round 86 review of Restore's cleanup. A fresh file Restore made is removed after a failed rewrite only while it
+// is the file as its handle last saw it: one changed after that is left, and named apart from a file Restore made.
+test("restore leaves a fresh file that changed after it wrote it, and names it as one it could not check", (t) => {
+  const { engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const open = fs.openSync;
+  const writeSync = fs.writeSync;
+  const closeSync = fs.closeSync;
+  let fresh: { fd: number; place: string } | null = null;
+  let changed: string | null = null;
+  t.mock.method(fs, "openSync", (place: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
+    const fd = (open as (...args: unknown[]) => number)(place, flags, ...rest);
+    if (changed === null && fresh === null && typeof flags === "number" && (flags & fs.constants.O_CREAT) !== 0 && String(place).endsWith(".restore")) fresh = { fd, place: path.resolve(String(place)) };
+    return fd;
+  });
+  t.mock.method(fs, "writeSync", (fd: number, ...rest: unknown[]) => {
+    if (fresh !== null && fd === fresh.fd) throw Object.assign(new Error("the disk is busy"), { code: "EBUSY" });
+    return (writeSync as (...args: unknown[]) => number)(fd, ...rest);
+  });
+  t.mock.method(fs, "closeSync", (fd: number) => {
+    closeSync(fd);
+    if (fresh !== null && fd === fresh.fd) {
+      // Something else writes to the file once Restore has closed it.
+      changed = fresh.place;
+      fresh = null;
+      fs.appendFileSync(changed, "x");
+    }
+  });
+  let message = "";
+  try {
+    engine.restore();
+  } catch (error) {
+    message = (error as Error).message;
+  }
+  assert.match(message, /the disk is busy/);
+  assert.ok(changed !== null);
+  const name = path.relative(plugin, changed).split(path.sep).join("/");
+  assert.ok(fs.existsSync(changed), "the changed file is left");
+  assert.ok(message.includes(`Packdeck left ${name} in it as it is, an entry it could not show to be the file it made there, and a later Restore leaves it as it is`), message);
+  assert.ok(!message.includes("which it made there but could not remove"), message);
+});
+
+// Source: the round 86 review of Restore's records. A record is saved only in the folder it was read from: when that folder
+// is gone before the save, Restore makes no folder in its place, leaves the plugin as it is and names it.
+test("restore makes no record folder in place of the one it read its record from", (t) => {
+  const { homes, engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const published = path.join(homes.packdeck, "generated", "published");
+  const before = pluginTree(plugin);
+  const opendir = fs.opendirSync;
+  let moved = false;
+  t.mock.method(fs, "opendirSync", (place: fs.PathLike, ...rest: unknown[]) => {
+    // Once Restore has read the record and begins to list the plugin, the record's folder is moved away.
+    if (!moved && path.resolve(String(place)) === plugin) {
+      moved = true;
+      fs.renameSync(published, `${published}-aside`);
+    }
+    return (opendir as (...args: unknown[]) => fs.Dir)(place, ...rest);
+  });
+  const lines = engine.restore();
+  assert.ok(moved);
+  assert.equal(fs.existsSync(published), false, "no record folder was made in its place");
+  assert.deepEqual(pluginTree(plugin), before, "the plugin was not changed");
+  assert.ok(lines.some((line) => line.includes("pd-work (Packdeck's record of the plugin it published there is not the one Restore read, or is no longer in the folder it was read from")), lines.join(String.fromCharCode(10)));
+});
+
+// Source: the round 86 review of Restore's records. A Restore stopped after it made a file at a fresh name, before it
+// recorded which file, leaves that name to the next Restore, which makes one more beside it. A rewrite is begun only with
+// room for both, so one entry short of that nothing is changed, and at it a Restore stopped that way is still finished by
+// the next.
+test("a restore stopped at the bound before it records a file it made leaves a plugin the next restore finishes", (t) => {
+  const { homes, engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const recordPath = path.join(homes.packdeck, "generated", "published", "pd-work.json");
+  const manifest = path.join(plugin, ".codex-plugin", "plugin.json");
+  const open = fs.openSync;
+  // "before" stops Restore as it begins a fresh file for Codex's manifest, "after" just after it made it.
+  let stop: "before" | "after" | null = "before";
+  t.mock.method(fs, "openSync", (place: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
+    const where = path.resolve(String(place));
+    if (stop !== null && typeof flags === "number" && (flags & fs.constants.O_CREAT) !== 0 && where.startsWith(`${manifest}.`) && where.endsWith(".restore")) {
+      if (stop === "after") fs.closeSync((open as (...args: unknown[]) => number)(place, flags, ...rest));
+      stop = null;
+      throw Object.assign(new Error("the disk is busy"), { code: "EBUSY" });
+    }
+    return (open as (...args: unknown[]) => number)(place, flags, ...rest);
+  });
+  // The first Restore takes the tool server out and stops before Codex's manifest, so only that manifest is left to rewrite.
+  assert.throws(() => engine.restore(), /the disk is busy/);
+  assert.equal(fs.existsSync(path.join(plugin, "codex-mcp.json")), false, "the first restore took the tool server out");
+  const saved = OWNERSHIP_LIMITS.entries;
+  t.after(() => {
+    OWNERSHIP_LIMITS.entries = saved;
+  });
+  // The next record lists each file in the plugin and each folder.
+  const entries = fileNumbers(plugin).size + (JSON.parse(fs.readFileSync(recordPath, "utf8")) as { dirs: unknown[] }).dirs.length;
+  const before = pluginTree(plugin);
+  const recordBefore = fs.readFileSync(recordPath);
+  OWNERSHIP_LIMITS.entries = entries + 1;
+  const refused = engine.restore();
+  assert.deepEqual(pluginTree(plugin), before, "one entry short, the plugin was not changed");
+  assert.ok(fs.readFileSync(recordPath).equals(recordBefore), "one entry short, the record was not changed");
+  assert.ok(refused.some((line) => line.includes("pd-work (the folder at its name holds more than Packdeck checks before it changes a plugin)")), refused.join(String.fromCharCode(10)));
+  OWNERSHIP_LIMITS.entries = entries + 2;
+  stop = "after";
+  assert.throws(() => engine.restore(), /the disk is busy/);
+  const left = fs.readdirSync(path.dirname(manifest)).filter((name) => name.endsWith(".restore"));
+  assert.equal(left.length, 1, "the stopped restore left the file it made");
+  const finished = engine.restore();
+  assert.deepEqual(finished.filter((line) => line.includes("pd-work (")), [], finished.join(String.fromCharCode(10)));
+  assert.ok(finished.some((line) => line.includes(`Restore left .codex-plugin/${left[0]} as it is`)), finished.join(String.fromCharCode(10)));
+  assert.equal("mcpServers" in (JSON.parse(fs.readFileSync(manifest, "utf8")) as object), false, "Codex's manifest no longer names the tool server");
 });
 
 // Source: the round 86 review of Restore's notices. A file an earlier Restore left at a fresh name stays named when this
@@ -4545,8 +4753,13 @@ test("restore reads and changes a plugin only after an accepted route check, and
       assert.equal(everyEffectIsLookedAt(run.events, within), true, where);
       assert.ok(run.skipped.some((line) => line.startsWith("pd-work (")), where);
       if (lasts) assert.ok(!run.events.slice(refusal).some((event) => event.op !== "look"), `nothing follows a lasting refusal; ${where}`);
-      // A refusal after the first change names what was already changed apart from what was not.
-      if (run.skipped.some((line) => /Packdeck had already (?:removed|replaced|wrote|written) .* in it.*, and its record lists what is there now, so a later Restore can finish it/.test(line))) partial += 1;
+      // A refusal after the first change names what was already changed apart from what was not, and, having refused what
+      // it found, does not promise that a later Restore can finish it.
+      const told = run.skipped.find((line) => /Packdeck had already (?:removed|replaced|wrote|written) .* in it.*, and its record lists what is there now/.test(line));
+      if (told !== undefined) {
+        partial += 1;
+        assert.ok(!told.includes("a later Restore can finish it"), `${told}; ${where}`);
+      }
       // The next Restore, unrefused, finishes the plugin from wherever this one stopped.
       const retry = runWith(() => false, false);
       assert.deepEqual(retry.skipped, [], where);
