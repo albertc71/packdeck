@@ -2974,7 +2974,7 @@ test("restore sends Antigravity no install when either side changes at any look 
   fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
     const where = path.resolve(String(file));
     // The writer's own route check comes before it rewrites the plugin, so a change made there is overwritten and is no look.
-    if (installs.length === 0 && !/\b(?:plainPlace|absent|allows)\b/.test(new Error().stack ?? "")) {
+    if (installs.length === 0 && !/\b(?:plainPlace|absent|allows|ownPlugin)\b/.test(new Error().stack ?? "")) {
       if (inside(where, published)) looks.push(`source:${kindOf()}`);
       else if (inside(where, copy)) looks.push(`copy:${kindOf()}`);
     }
@@ -3053,7 +3053,7 @@ test("restore sends Antigravity no install when either side changes at any look 
     let fired = false;
     fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
       const where = path.resolve(String(file));
-      if (!fired && installs.length === 0 && !/\b(?:plainPlace|absent|allows)\b/.test(new Error().stack ?? "") && (inside(where, published) || inside(where, copy))) {
+      if (!fired && installs.length === 0 && !/\b(?:plainPlace|absent|allows|ownPlugin)\b/.test(new Error().stack ?? "") && (inside(where, published) || inside(where, copy))) {
         count += 1;
         if (count === point) {
           fired = true;
@@ -4016,6 +4016,27 @@ test("restore takes every yes back and empties the generated plugins when Grok's
   assert.equal(fs.readFileSync(grok, "utf8"), "[plugins]\npaths = []\n");
 });
 
+// Source: review of restore's audit. A restore stopped by Grok's protection names what a generated plugin it could not verify
+// still holds, as a finished restore does, without telling anyone to remove it.
+test("restore stopped by Grok's protection gives no advice to remove a generated plugin it could not verify", (t) => {
+  const { homes, engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  fs.writeFileSync(path.join(plugin, "keep.txt"), "not Packdeck's");
+  const statePath = path.join(homes.packdeck, "state.json");
+  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const grok = path.join(homes.grok, "config.toml");
+  fs.mkdirSync(homes.grok, { recursive: true });
+  fs.writeFileSync(grok, "[plugins]\npaths = []\n");
+  state.files[grok] = { path: grok, backup: null, created: false, entries: [{ pointer: "tarray:plugins.paths/x", before: "absent" }] };
+  fs.writeFileSync(statePath, JSON.stringify(state));
+  let message = "";
+  assert.throws(() => engine.restore(), (error: Error) => ((message = error.message), /Grok settings restore is unavailable/.test(error.message)));
+  assert.ok(message.includes(`${path.join(plugin, "codex-mcp.json")}; Packdeck left that generated plugin as it is`), message);
+  assert.ok(!/\bremove\b/.test(message), message);
+  assert.ok(fs.existsSync(path.join(plugin, "codex-mcp.json")), "the plugin was left at its name");
+});
+
 // When the generated plugins sit behind a link, restore rewrites none of them, and Grok's refusal says so instead of
 // claiming they hold nothing; the folder behind the link is left as it was.
 test("restore under Grok's protection reports a generated rewrite it skipped behind a link", (t) => {
@@ -4119,6 +4140,9 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
     return fs.statSync(place).isDirectory() ? `${name}/` : `${name}=${fs.readFileSync(place).toString("base64")}`;
   }) : [];
   fs.cpSync(plugin, snapshot, { recursive: true });
+  // Packdeck's record of what it published there goes with the plugin, as a run that publishes replaces it.
+  const record = path.join(homes.packdeck, "generated", "published", "pd-work.json");
+  const recordBefore = fs.readFileSync(record);
   assert.ok(fs.existsSync(path.join(snapshot, "codex-mcp.json")), "the plugin starts with its tool server written");
   let trace: RouteEvent[] | null = null;
   // Only the writer's own call is an effect: Node's writeFileSync and readFileSync open the file through fs.openSync too.
@@ -4136,9 +4160,20 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
     }
   };
   const kinds: Record<string, "read" | "change" | "cleanup"> = { readFileSync: "read", opendirSync: "read", readdirSync: "read", mkdirSync: "change", writeFileSync: "change", copyFileSync: "change", chmodSync: "change", rmSync: "cleanup", rmdirSync: "cleanup", unlinkSync: "cleanup" };
+  // A failed run: the write of the last manifest fails, just after a file this write did not write appears in staging, so
+  // the cleanup runs with something in staging that it must leave.
+  let failing = false;
+  const manifestNext = path.join(staging, ".codex-plugin", "plugin.json");
+  const stray = path.join(staging, "stray.txt");
   for (const [name, op] of Object.entries(kinds)) {
     const original = (fs as unknown as Record<string, (...args: unknown[]) => unknown>)[name];
-    t.mock.method(fs, name as "readFileSync", (...args: unknown[]) => recorded(op, [name === "copyFileSync" ? args[1] : args[0]], () => original(...args)));
+    t.mock.method(fs, name as "readFileSync", (...args: unknown[]) => recorded(op, [name === "copyFileSync" ? args[1] : args[0]], () => {
+      if (failing && name === "writeFileSync" && path.resolve(String(args[0])) === manifestNext) {
+        original(stray, "not Packdeck's");
+        throw Object.assign(new Error("disk is full"), { code: "ENOSPC" });
+      }
+      return original(...args);
+    }));
   }
   const rename = fs.renameSync;
   t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => recorded("publish", [from, to], () => rename(from, to)));
@@ -4175,6 +4210,7 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
       fs.rmSync(plugin, { recursive: true, force: true });
       fs.cpSync(snapshot, plugin, { recursive: true });
     }
+    fs.writeFileSync(record, recordBefore);
     const events: RouteEvent[] = [];
     const skipped: string[] = [];
     let checks = 0;
@@ -4198,14 +4234,18 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
       return plain ? null : "link";
     };
     trace = events;
-    let notices: string[];
+    let notices: string[] = [];
+    let failure = "";
     try {
       notices = writeProfilePlugins(homes.packdeck, [], new Map(), new Map(), { allows, absent: () => false, skipped } as Parameters<typeof writeProfilePlugins>[4]);
+    } catch (error) {
+      if (!failing) throw error;
+      failure = error instanceof Error ? error.message : String(error);
     } finally {
       trace = null;
     }
     touched = events.some((event) => event.op !== "look" && event.op !== "read" && event.places.some((place) => place === plugin || place.startsWith(plugin + path.sep)));
-    return { events, skipped, checks, notices };
+    return { events, skipped, checks, notices, failure };
   };
   const healthy = runWith(() => false);
   assert.equal(everyEffectIsLookedAt(healthy.events, within), true, JSON.stringify(healthy.events));
@@ -4289,6 +4329,34 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
   }
   assert.ok(cleaned > 0, "a refusal followed by an accepted check cleaned the staging folder");
   assert.equal(movedAside, 1, "the lasting refusal before publication left the plugin aside, whole");
+
+  // The failed run, unrefused: the write's own failure is the reason, the cleanup removes only what this write created,
+  // and the file it did not write stays with the staging folder.
+  failing = true;
+  const failed = runWith(() => false);
+  assert.equal(everyEffectIsLookedAt(failed.events, within), true, JSON.stringify(failed.events));
+  assert.ok(failed.failure.includes("disk is full") && failed.failure.includes("its staging folder was left as it is with what is in it"), failed.failure);
+  assert.deepEqual(fs.readdirSync(staging), ["stray.txt"], "only the file this write did not write is left");
+  assert.deepEqual(tree(plugin), tree(snapshot), "the plugin agents load is as it was");
+  // Each check reached only once the write failed, that is during its cleanup, refused alone and for the rest of the run:
+  // nothing follows a refusal unchecked, the failure stays the reason, the folder is said to be left, and the file this
+  // write did not write is never removed.
+  const failedAt = failed.events.findIndex((event) => event.op === "change" && event.places.includes(manifestNext));
+  const cleanupFrom = failed.events.slice(0, failedAt).filter((event) => event.op === "look").length + 1;
+  assert.ok(failed.checks > cleanupFrom, "the cleanup checks the route before its effects");
+  for (let index = cleanupFrom; index <= failed.checks; index += 1) {
+    for (const lasts of [false, true]) {
+      const run = runWith((at) => (lasts ? at >= index : at === index));
+      const where = `cleanup check ${index}${lasts ? " and after" : " alone"}: ${JSON.stringify(run.events)}`;
+      assert.ok(run.events.some((event) => event.op === "look" && !event.plain), where);
+      assert.equal(everyEffectIsLookedAt(run.events, within), true, where);
+      assert.ok(run.failure.includes("disk is full") && run.failure.includes("its staging folder was left as it is"), `${run.failure}; ${where}`);
+      assert.equal(fs.readFileSync(stray, "utf8"), "not Packdeck's", `the file this write did not write is left; ${where}`);
+      assert.deepEqual(tree(plugin), tree(snapshot), `the plugin agents load is as it was; ${where}`);
+      if (lasts) assert.ok(!run.events.slice(run.events.findIndex((event) => event.op === "look" && !event.plain)).some((event) => event.op !== "look"), `nothing follows a lasting refusal; ${where}`);
+    }
+  }
+  failing = false;
 });
 
 // Source: review of restore's publication backup. Restore drives the writer with a stand-in route check that answers
@@ -4894,7 +4962,7 @@ test("restore still takes the tool server out of a sibling plugin after one plug
   const sibling = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-home");
   assert.ok(fs.existsSync(path.join(sibling, "codex-mcp.json")), "the sibling holds the allowed server before restore");
   const list = fs.opendirSync;
-  const remove = fs.rmSync;
+  const remove = fs.rmdirSync;
   let failed = false;
   t.mock.method(fs, "opendirSync", (file: fs.PathLike, ...rest: unknown[]) => {
     if (!failed && String(file).includes("pd-work.next") && new Error().stack?.includes("contentHash")) {
@@ -4903,7 +4971,7 @@ test("restore still takes the tool server out of a sibling plugin after one plug
     }
     return (list as (...args: unknown[]) => unknown)(file, ...rest);
   });
-  t.mock.method(fs, "rmSync", (file: fs.PathLike, ...rest: unknown[]) => {
+  t.mock.method(fs, "rmdirSync", (file: fs.PathLike, ...rest: unknown[]) => {
     if (failed && String(file).endsWith("pd-work.next")) throw Object.assign(new Error("busy"), { code: "EBUSY" });
     return (remove as (...args: unknown[]) => unknown)(file, ...rest);
   });
@@ -4916,7 +4984,8 @@ test("restore still takes the tool server out of a sibling plugin after one plug
 
 // A staged file that differs from what the writer wrote is not published, whether it changed before the version was read
 // (two reads of it would agree) or after, while the last manifest is written: the staged tree is checked against the
-// writer's own record, and the earlier plugin stays.
+// writer's own record, and the earlier plugin stays. The changed file no longer holds what the writer wrote, so the
+// cleanup leaves it, with the staging folder, and removes the rest.
 for (const [when, after] of [["before the version was read", path.join("pd-work.next", "plugin.json")], ["after the version was read", path.join("pd-work.next", ".codex-plugin", "plugin.json")]] as const) {
   test(`restore does not publish a plugin whose staged file changed ${when}`, (t) => {
     const { engine, notes, plugin } = withRunner(t, () => {});
@@ -4936,8 +5005,8 @@ for (const [when, after] of [["before the version was read", path.join("pd-work.
     const lines = engine.restore();
     // The plugin agents load comes first: it is what a missed check would have replaced.
     assert.equal(fs.readFileSync(path.join(plugin, "plugin.json"), "utf8"), before, "the plugin agents load was not replaced");
-    assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files")), lines.join(String.fromCharCode(10)));
-    assert.ok(!fs.existsSync(`${plugin}.next`), "its staging folder was cleaned");
+    assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files") && line.includes("its staging folder was left as it is with what is in it")), lines.join(String.fromCharCode(10)));
+    assert.deepEqual(fs.readdirSync(`${plugin}.next`, { recursive: true }), ["plugin.json"], "only the changed file was left");
   });
 }
 
@@ -5270,7 +5339,7 @@ test("restore keeps a failed install notice beside a later error", (t) => {
 });
 
 // A folder the writer did not make is as unexpected as a file it did not write: the staged tree is checked against the
-// folders it made too, so extra empty folders are neither walked into nor published.
+// folders it made too, so extra empty folders are neither walked into nor published, nor removed.
 test("restore does not publish a plugin whose staging holds a folder the writer did not make", (t) => {
   const { engine, notes, plugin } = withRunner(t, () => {});
   const part = notes();
@@ -5287,8 +5356,8 @@ test("restore does not publish a plugin whose staging holds a folder the writer 
   const published = path.join(plugin, "codex-mcp.json");
   assert.equal(fs.existsSync(published) ? fs.readFileSync(published, "utf8") : null, servers, "the plugin agents load was not replaced");
   assert.ok(!fs.existsSync(path.join(plugin, "extra")), "the extra folder was not published");
-  assert.ok(!fs.existsSync(`${plugin}.next`), "its staging folder was cleaned");
-  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files")), lines.join(String.fromCharCode(10)));
+  assert.deepEqual(fs.readdirSync(`${plugin}.next`, { recursive: true }).map((name) => String(name).split(path.sep).join("/")).sort(), ["extra", "extra/deeper"], "only the folders the writer did not make were left");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("its staging output could not be listed and read as checked files") && line.includes("its staging folder was left as it is with what is in it")), lines.join(String.fromCharCode(10)));
 });
 
 // Source: review of restore's staging setup. A new folder gone before it is first confirmed is a refusal for its profile, as
@@ -5731,9 +5800,9 @@ test("restore refuses an empty folder made at the staging name just before it is
 });
 
 // Source: the choice that Restore moves or removes a plugin folder only once it can verify it. A plugin folder holding a
-// file Packdeck did not write there does not show by its content that it is Packdeck's, so it is left at its name whole
-// and restore says it may still hold a tool server.
-test("restore leaves a plugin whose content does not show Packdeck wrote it at its name", (t) => {
+// file Packdeck did not write there does not match Packdeck's record of what it published, so it is left at its name
+// whole and restore says it may still hold a tool server, without advice to remove it.
+test("restore leaves a plugin that does not match Packdeck's record of what it published at its name", (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
   const part = notes();
   engine.allowPart(part.id, part.hash);
@@ -5743,7 +5812,25 @@ test("restore leaves a plugin whose content does not show Packdeck wrote it at i
   const lines = engine.restore();
   assert.deepEqual((fs.readdirSync(plugin, { recursive: true }) as string[]).sort(), before, "the plugin folder was not moved aside or changed");
   assert.equal(fs.existsSync(`${plugin}.previous`), false, "nothing was moved aside");
-  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("does not show by its content that it is a plugin Packdeck wrote") && line.includes("may still hold hooks or tool servers")), lines.join(String.fromCharCode(10)));
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("does not match Packdeck's record of the plugin it published there") && line.includes("may still hold hooks or tool servers")), lines.join(String.fromCharCode(10)));
+  assert.ok(lines.some((line) => line.includes(path.join(plugin, "codex-mcp.json")) && line.includes("Packdeck left that generated plugin as it is")), lines.join(String.fromCharCode(10)));
+  assert.ok(!lines.some((line) => line.includes(plugin) && /\bremove\b/.test(line)), lines.join(String.fromCharCode(10)));
+});
+
+// Source: the same choice. A plugin with no record of what Packdeck published there, such as one written before Packdeck
+// kept that record, cannot be verified, so it is left at its name whole and named, with no advice to remove it.
+test("restore leaves a plugin with no record of what Packdeck published there at its name", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  fs.rmSync(path.join(homes.packdeck, "generated", "published", "pd-work.json"));
+  const before = (fs.readdirSync(plugin, { recursive: true }) as string[]).sort();
+  const lines = engine.restore();
+  assert.deepEqual((fs.readdirSync(plugin, { recursive: true }) as string[]).sort(), before, "the plugin folder was not moved aside or changed");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("does not match Packdeck's record of the plugin it published there")), lines.join(String.fromCharCode(10)));
+  assert.ok(lines.some((line) => line.includes(path.join(plugin, "codex-mcp.json")) && line.includes("Packdeck left that generated plugin as it is")), lines.join(String.fromCharCode(10)));
+  assert.ok(!lines.some((line) => line.includes(plugin) && /\bremove\b/.test(line)), lines.join(String.fromCharCode(10)));
 });
 
 // Source: the same choice. Something put in the plugin moved aside after the move is not removed with it.
@@ -5753,7 +5840,7 @@ test("restore does not remove the plugin it moved aside once something else is p
   });
   assert.ok(fs.existsSync(path.join(run.previous, "keep.txt")), "the file put in the plugin moved aside is still there");
   assert.deepEqual(run.tree(run.previous).filter((entry) => !entry.startsWith("keep.txt")), run.tree(run.snapshot), "the plugin moved aside is otherwise whole");
-  assert.ok(run.left.some((line) => line.includes("no longer shows by its content that it is a plugin Packdeck wrote, so it was not removed")), run.left.join(" | "));
+  assert.ok(run.left.some((line) => line.includes("no longer holds exactly what Packdeck's record says it published, so it was not removed")), run.left.join(" | "));
 });
 
 // Source: the same choice. A file put in the staging folder at a name the writer writes later is neither written over nor
@@ -5782,6 +5869,72 @@ test("restore neither writes over nor removes a file it did not write in its sta
   assert.ok(fs.existsSync(path.join(plugin, "codex-mcp.json")), "the published plugin was left as it was");
   assert.ok(lines.some((line) => line.includes("pd-work (something this write did not write appeared in its staging folder; its staging folder was left as it is with what is in it")), lines.join(String.fromCharCode(10)));
 });
+
+// Source: review of restore's cleanup. What the cleanup removes is what this write created, never what it meant to write:
+// a file put at a name the writer writes later is left even when it holds the very bytes the writer would have written.
+test("restore leaves a file it did not create in its staging folder even when it holds what Packdeck would write there", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const staging = `${plugin}.next`;
+  // The manifest restore writes names the same profile as the one published, so its bytes are the published one's.
+  const manifest = fs.readFileSync(path.join(plugin, "plugin.json"));
+  let placed = false;
+  const chmod = fs.chmodSync;
+  t.mock.method(fs, "chmodSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    const answer = (chmod as (...args: unknown[]) => unknown)(file, ...rest);
+    if (!placed && path.resolve(String(file)).startsWith(staging + path.sep)) {
+      placed = true;
+      fs.writeFileSync(path.join(staging, "plugin.json"), manifest);
+    }
+    return answer;
+  });
+  const lines = engine.restore();
+  assert.ok(placed);
+  assert.deepEqual(fs.readdirSync(staging, { recursive: true }).map(String), ["plugin.json"], "only that file is left");
+  assert.deepEqual(fs.readFileSync(path.join(staging, "plugin.json")), manifest);
+  assert.ok(lines.some((line) => line.includes("pd-work (something this write did not write appeared in its staging folder; its staging folder was left as it is with what is in it")), lines.join(String.fromCharCode(10)));
+});
+
+// Source: review of restore's skill copies. A skill's text and its other files are only ever created in the staging folder,
+// as every other file there is: one put at either name first is neither written over nor removed.
+for (const file of ["SKILL.md", "checklist.md"]) {
+  test(`restore neither writes over nor removes a skill's ${file} it did not write in its staging folder`, (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const kit = path.join(root, "kit");
+    fs.cpSync(toolkit, kit, { recursive: true });
+    fs.writeFileSync(path.join(kit, "skills", "review-pr", "checklist.md"), "- tests pass\n");
+    const homes = defaultHomes(root);
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: { run: () => success } });
+    const pack = engine.add(kit);
+    engine.createProfile("Work");
+    engine.addToProfile("Work", pack.id);
+    engine.on("Work");
+    const part = (engine.parts() as Part[]).find((item) => item.label === "tool server notes")! as Part & { id: string; hash: string };
+    engine.allowPart(part.id, part.hash);
+    const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+    const staging = `${plugin}.next`;
+    let placed: string | null = null;
+    const make = fs.mkdirSync;
+    t.mock.method(fs, "mkdirSync", (folder: fs.PathLike, ...rest: unknown[]) => {
+      const answer = (make as (...args: unknown[]) => unknown)(folder, ...rest);
+      if (placed === null && path.dirname(path.resolve(String(folder))) === path.join(staging, "skills")) {
+        placed = path.join(String(folder), file);
+        fs.writeFileSync(placed, "not Packdeck's");
+      }
+      return answer;
+    });
+    const lines = engine.restore();
+    assert.ok(placed);
+    assert.equal(fs.readFileSync(placed, "utf8"), "not Packdeck's", "the file was not written over");
+    const skill = path.basename(path.dirname(placed));
+    assert.deepEqual(fs.readdirSync(staging, { recursive: true }).map((name) => String(name).split(path.sep).join("/")).sort(), ["skills", `skills/${skill}`, `skills/${skill}/${file}`], "only that file and its folders are left");
+    assert.ok(fs.existsSync(path.join(plugin, "codex-mcp.json")), "the published plugin was left as it was");
+    assert.ok(lines.some((line) => line.includes("pd-work (something this write did not write appeared in its staging folder; its staging folder was left as it is with what is in it")), lines.join(String.fromCharCode(10)));
+  });
+}
 
 // A missing leaf below a link is not a plugin that was never written: restore names it as not rewritten.
 test("restore names a generated plugin whose folder above is a link instead of calling its missing leaf absent", (t) => {
