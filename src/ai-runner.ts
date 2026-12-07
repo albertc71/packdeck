@@ -67,7 +67,8 @@ export interface Backend {
 }
 
 export interface RunnerOptions {
-  // Packdeck's own sign-ins, opened only for the Codex and Grok Build routes; null when no folder is set.
+  // Packdeck's accounts folder, opened only for the Codex, Grok Build and Antigravity routes, so the Claude Code
+  // route never depends on it; null when no folder is set.
   accounts: () => AccountStore | null;
   endpoints?: Endpoints;
   now?: () => number;

@@ -190,7 +190,7 @@ test("an Antigravity Send takes a build draft's build and fix requests and refus
   await assert.rejects(engine.send(build.id, { agent: "antigravity", sha256: security.sha256, review: "security" }), /a security-review request of a build draft is refused/);
   const imported = engine.stageFolder(path.join(fixtures, "matt"));
   const compatibility = engine.draftRequest(imported.id, undefined, { review: "compatibility" }) as { sha256: string };
-  await assert.rejects(engine.send(imported.id, { agent: "antigravity", sha256: compatibility.sha256, review: "compatibility" }), /a compatibility-review request of an import draft is refused\. Send it through Codex or Grok Build/);
+  await assert.rejects(engine.send(imported.id, { agent: "antigravity", sha256: compatibility.sha256, review: "compatibility" }), /a compatibility-review request of an import draft is refused\. Send it through Codex, Grok Build or Claude Code/);
   assert.equal(entries().filter((entry) => entry.started).length, started);
   assert.equal((engine.inspectDraft(build.id) as unknown as { sends: unknown[] }).sends.length, 2);
 });
