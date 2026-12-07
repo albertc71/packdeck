@@ -67,6 +67,45 @@ export function saveSwitches(home: string, switches: SkillSwitch[]): void {
   fs.writeFileSync(path.join(home, "switches.json"), JSON.stringify(switches, null, 2) + "\n");
 }
 
+export function normalizeTags(tags: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of tags) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function loadTags(home: string): Record<string, string[]> {
+  const saved = readJson<Record<string, unknown>>(path.join(home, "tags.json"));
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [rawKey, rawValue] of Object.entries(saved)) {
+    const key = rawKey.trim();
+    if (!key || !Array.isArray(rawValue)) continue;
+    const normalized = normalizeTags(rawValue.filter((item): item is string => typeof item === "string"));
+    if (normalized.length > 0) out[key] = normalized;
+  }
+  return out;
+}
+
+export function saveTags(home: string, tags: Record<string, string[]>): void {
+  const clean: Record<string, string[]> = {};
+  for (const key of Object.keys(tags).sort()) {
+    const k = key.trim();
+    if (!k) continue;
+    const normalized = normalizeTags(tags[key] ?? []);
+    if (normalized.length > 0) clean[k] = normalized;
+  }
+  atomicWrite(path.join(home, "tags.json"), JSON.stringify(clean, null, 2) + "\n");
+}
+
 export function loadState(home: string): StateFile {
   return (
     readJson<StateFile>(path.join(home, "state.json")) ?? {

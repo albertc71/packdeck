@@ -78,6 +78,11 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.profile.create": ({ name }: { name: string }) => engine.createProfile(name),
     "packdeck.profile.add": ({ name, pack, skill, relativePath }: { name: string; pack: string; skill?: string; relativePath?: string }) =>
       engine.addToProfile(name, pack, skill, relativePath),
+    "packdeck.profile.addMany": ({ name, items }: { name: string; items: Array<{ packId: string; skillName?: string; relativePath?: string }> }) =>
+      engine.addManyToProfile(name, items),
+    "packdeck.tags.set": ({ key, tags }: { key: string; tags: string[] }) => engine.setTags(key, tags),
+    "packdeck.tags.batch": ({ keys, add, remove, set }: { keys: string[]; add?: string[]; remove?: string[]; set?: string[] }) =>
+      engine.batchTags(keys, { add, remove, set }),
     "packdeck.profile.remove": ({ name, pack, skill }: { name: string; pack: string; skill?: string }) => engine.removeFromProfile(name, pack, skill),
     "packdeck.pack.remove": ({ pack }: { pack: string }) => { engine.removePack(pack); return { removed: true }; },
     "packdeck.fingerprint": () => engine.fingerprint(),

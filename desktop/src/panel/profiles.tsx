@@ -144,7 +144,7 @@ export function Profiles() {
         ) : null}
         {!p.members.length ? <Note>No packs or skills in this profile yet.</Note> : null}
         <div>
-          <Button variant="outline" disabled={busy} onClick={() => { set({ target: p.name }); actions.go("library") }}>
+          <Button variant="outline" disabled={busy} onClick={() => { set({ target: p.name }); actions.go("skills", "packs") }}>
             <PlusIcon data-icon="inline-start" />Add skills from Library
           </Button>
         </div>

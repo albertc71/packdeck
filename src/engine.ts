@@ -21,7 +21,10 @@ import {
   loadSettings,
   loadState,
   loadSwitches,
+  loadTags,
+  normalizeTags,
   saveSettings,
+  saveTags,
   profileSkills,
   removeTree,
   saveProfiles,
@@ -238,6 +241,29 @@ export function openEngine(options: EngineOptions) {
             ? { packId, skillName }
             : { packId, skillName, relativePath },
       );
+      assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
+      const report = profile.on ? apply(options.home, options, { profiles }) : null;
+      saveProfiles(options.home, profiles);
+      return { profile, report };
+    },
+    addManyToProfile(name: string, items: Array<{ packId: string; skillName?: string; relativePath?: string }>): { profile: Profile; report: ApplyReport | null } {
+      const profiles = loadProfiles(options.home);
+      const profile = profiles.find((item) => item.name === name);
+      if (!profile) throw new PackdeckError(`no profile ${name}`);
+      for (const item of items) {
+        const exists = profile.members.some(
+          (m) => m.packId === item.packId && m.skillName === item.skillName && (item.relativePath === undefined || m.relativePath === item.relativePath),
+        );
+        if (!exists) {
+          profile.members.push(
+            item.skillName === undefined
+              ? { packId: item.packId }
+              : item.relativePath === undefined
+                ? { packId: item.packId, skillName: item.skillName }
+                : { packId: item.packId, skillName: item.skillName, relativePath: item.relativePath },
+          );
+        }
+      }
       assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
       const report = profile.on ? apply(options.home, options, { profiles }) : null;
       saveProfiles(options.home, profiles);
@@ -643,9 +669,50 @@ export function openEngine(options: EngineOptions) {
         profiles: loadProfiles(options.home),
         clashes: clashes(options.home),
         switches: loadSwitches(options.home),
+        tags: loadTags(options.home),
         singleSkillSwitch: loadSettings(options.home).singleSkillSwitch,
         customSkillRoots: loadSettings(options.home).customSkillRoots ?? [],
       };
+    },
+    tags() {
+      return loadTags(options.home);
+    },
+    setTags(key: string, tags: string[]) {
+      const k = key.trim();
+      if (!k) throw new PackdeckError("invalid skill key");
+      if (!Array.isArray(tags)) throw new PackdeckError("tags must be a list");
+      const current = loadTags(options.home);
+      const normalized = normalizeTags(tags);
+      if (normalized.length > 0) current[k] = normalized;
+      else delete current[k];
+      saveTags(options.home, current);
+      const allTags = loadTags(options.home);
+      return { key: k, tags: allTags[k] ?? [], allTags };
+    },
+    batchTags(keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) {
+      if (!Array.isArray(keys)) throw new PackdeckError("keys must be a list");
+      const uniqueKeys = [...new Set(keys.map((item) => (typeof item === "string" ? item.trim() : "")).filter(Boolean))];
+      if (uniqueKeys.length === 0) throw new PackdeckError("select at least one skill");
+      const current = loadTags(options.home);
+      if (ops.set !== undefined) {
+        if (!Array.isArray(ops.set)) throw new PackdeckError("tags must be a list");
+        const normalized = normalizeTags(ops.set);
+        for (const k of uniqueKeys) {
+          if (normalized.length > 0) current[k] = normalized;
+          else delete current[k];
+        }
+      } else {
+        const toAdd = normalizeTags(ops.add ?? []);
+        const toRemove = new Set(normalizeTags(ops.remove ?? []).map((item) => item.toLowerCase()));
+        for (const k of uniqueKeys) {
+          const existing = (current[k] ?? []).filter((item) => !toRemove.has(item.toLowerCase()));
+          const next = normalizeTags([...existing, ...toAdd]);
+          if (next.length > 0) current[k] = next;
+          else delete current[k];
+        }
+      }
+      saveTags(options.home, current);
+      return { updated: uniqueKeys.length, allTags: loadTags(options.home) };
     },
     setSingleSkillSwitch(enabled: boolean): ApplyReport {
       const before = loadSettings(options.home);
@@ -676,6 +743,9 @@ export function openEngine(options: EngineOptions) {
     scan: () => withWriteLock(options.home, () => engine.scan()),
     createProfile: (...args: Parameters<typeof engine.createProfile>) => withWriteLock(options.home, () => engine.createProfile(...args)),
     addToProfile: (...args: Parameters<typeof engine.addToProfile>) => withWriteLock(options.home, () => engine.addToProfile(...args)),
+    addManyToProfile: (...args: Parameters<typeof engine.addManyToProfile>) => withWriteLock(options.home, () => engine.addManyToProfile(...args)),
+    setTags: (...args: Parameters<typeof engine.setTags>) => withWriteLock(options.home, () => engine.setTags(...args)),
+    batchTags: (...args: Parameters<typeof engine.batchTags>) => withWriteLock(options.home, () => engine.batchTags(...args)),
     removeFromProfile: (...args: Parameters<typeof engine.removeFromProfile>) => withWriteLock(options.home, () => engine.removeFromProfile(...args)),
     removePack: (...args: Parameters<typeof engine.removePack>) => withWriteLock(options.home, () => engine.removePack(...args)),
     on: (...args: Parameters<typeof engine.on>) => withWriteLock(options.home, () => engine.on(...args)),

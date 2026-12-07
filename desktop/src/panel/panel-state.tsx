@@ -3,12 +3,19 @@ import { flushSync } from "react-dom"
 
 import { frontMatter, report, request, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 
-export type View = "profiles" | "installed" | "library" | "settings"
+export type View = "profiles" | "skills" | "settings"
+export type LegacyView = View | "installed" | "library"
+export type SkillsMode = "packs" | "all"
+export type SkillsLayout = "grid" | "list"
 export type Filter = "all" | "github" | "installed" | "overrides"
-export type InstalledStatusFilter = "all" | "on" | "off" | "external-off"
+export type InstalledStatusFilter = "all" | "on" | "off" | "external-off" | "quarantined"
+export type SkillsSourceFilter = "all" | "installed" | "github" | "local"
+export type InspectorTab = "rendered" | "raw" | "files" | "agents" | "tags"
 export type State = {
   data: Snapshot | null
   view: View
+  skillsMode: SkillsMode
+  skillsLayout: SkillsLayout
   selected: string
   pack: string
   target: string
@@ -17,6 +24,10 @@ export type State = {
   installedSearch: string
   installedHarness: string
   installedStatus: InstalledStatusFilter
+  skillsSource: SkillsSourceFilter
+  skillsTag: string
+  selectedKeys: string[]
+  paletteOpen: boolean
   customRootInput: string
   add: boolean
   create: boolean
@@ -30,7 +41,8 @@ export type State = {
   confirmPack: string
   confirmRestore: boolean
   fingerprints: unknown
-  reader: { pack: string; skill: string; relativePath?: string; from: View } | null
+  reader: { pack: string; skill: string; relativePath?: string; from: View; key?: string } | null
+  inspectorTab: InspectorTab
   files: string[]
   file: string
   text: string | null
@@ -39,11 +51,13 @@ export type State = {
 
 // The panel counts as busy until its first snapshot arrives.
 const initial: State = {
-  data: null, view: "profiles", selected: "", pack: "", target: "", search: "", filter: "all",
-  installedSearch: "", installedHarness: "all", installedStatus: "all", customRootInput: "",
+  data: null, view: "profiles", skillsMode: "all", skillsLayout: "grid",
+  selected: "", pack: "", target: "", search: "", filter: "all",
+  installedSearch: "", installedHarness: "all", installedStatus: "all",
+  skillsSource: "all", skillsTag: "all", selectedKeys: [], paletteOpen: false, customRootInput: "",
   add: false, create: false,
   source: "", folders: "", name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmRestore: false,
-  fingerprints: null, reader: null, files: [], file: "", text: null, mode: "rendered",
+  fingerprints: null, reader: null, inspectorTab: "rendered", files: [], file: "", text: null, mode: "rendered",
 }
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
@@ -71,17 +85,17 @@ function usePanelState() {
     listeners.current.add(listener)
     return () => { listeners.current.delete(listener) }
   }, [])
-  const reader = React.useRef({ wanted: [] as Array<{ pack: string; skill: string }>, reading: false, generation: 0 })
+  const reader = React.useRef({ wanted: [] as Array<{ pack: string; skill: string; relativePath?: string }>, reading: false, generation: 0 })
   const key = (pack: string, skill: string) => `${pack}\n${skill}`
   const readDescription = React.useCallback(async () => {
     const r = reader.current
     // A skill whose read was in flight when its pack was queued again is skipped once its answer is in.
     while (r.wanted.length && descriptions.current.has(key(r.wanted[0].pack, r.wanted[0].skill))) r.wanted.shift()
     if (r.reading || busy.current || !r.wanted.length) return
-    const { pack, skill } = r.wanted.shift()!, at = r.generation
+    const { pack, skill, relativePath } = r.wanted.shift()!, at = r.generation
     r.reading = true
     let description = ""
-    try { description = frontMatter((await request("packdeck.read", { pack, skill, file: "SKILL.md" }))?.text ?? "").description } catch {}
+    try { description = frontMatter((await request("packdeck.read", { pack, skill, ...(relativePath ? { relativePath } : {}), file: "SKILL.md" }))?.text ?? "").description } catch {}
     // A read started before descriptions were last forgotten is stale, so its skill stays unread and is read afresh.
     if (at === r.generation) { descriptions.current.set(key(pack, skill), description); flushSync(() => listeners.current.forEach((listener) => listener())) }
     r.reading = false
@@ -89,6 +103,10 @@ function usePanelState() {
   }, [])
   const want = React.useCallback((pack: string, skills: string[]) => {
     reader.current.wanted = skills.filter((skill) => !descriptions.current.has(key(pack, skill))).map((skill) => ({ pack, skill }))
+    void readDescription()
+  }, [readDescription])
+  const wantMany = React.useCallback((items: Array<{ pack: string; skill: string; relativePath?: string }>) => {
+    reader.current.wanted = items.filter((item) => !descriptions.current.has(key(item.pack, item.skill)))
     void readDescription()
   }, [readDescription])
   // Screens that show descriptions ask for them again when the generation moves on.
@@ -149,14 +167,26 @@ function usePanelState() {
     }
     return state.data?.switches.find((s) => s.packId === pack && s.name === name && !s.harness)?.enabled !== false
   }
+  const tags = state.data?.tags ?? {}
   const clashes = state.data?.clashes ?? []
 
   const actions = {
-    go: (view: View) => set({ view, reader: null, confirmPack: "", confirmRestore: false }),
+    go: (view: LegacyView, mode?: SkillsMode) => {
+      if (view === "installed") set({ view: "skills", skillsMode: mode ?? "all", reader: null, confirmPack: "", confirmRestore: false })
+      else if (view === "library") set({ view: "skills", skillsMode: mode ?? "packs", reader: null, confirmPack: "", confirmRestore: false })
+      else set({ view, ...(mode ? { skillsMode: mode } : {}), reader: null, confirmPack: "", confirmRestore: false })
+    },
+    toggleProfile: (name: string, nextEnabled: boolean) => void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled })),
     addMember: (pack: string, skill?: string, relativePath?: string) => {
       if (!target) { set({ error: "Create a profile first to add skills." }); return }
       void run(() => request("packdeck.profile.add", { name: target.name, pack, ...(skill ? { skill } : {}), ...(relativePath ? { relativePath } : {}) }))
     },
+    addManyMembers: (name: string, items: Array<{ packId: string; skillName?: string; relativePath?: string }>) =>
+      void run(() => request("packdeck.profile.addMany", { name, items })),
+    setSkillTags: (skillKey: string, nextTags: string[]) =>
+      void run(() => request("packdeck.tags.set", { key: skillKey, tags: nextTags })),
+    batchTags: (keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) =>
+      void run(() => request("packdeck.tags.batch", { keys, ...ops })),
     toggleSkill: (pack: string, name: string, relativePath?: string) => {
       if (pack === "installed:grok") {
         const match = installed.find((item) => item.packId === pack && item.name === name && (!relativePath || item.relativePath === relativePath))
@@ -178,8 +208,15 @@ function usePanelState() {
       set({ file, text: null })
       void run(async () => { const result = await request("packdeck.read", { pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file }); set({ text: result.text ?? "" }) })
     },
-    openReader: (pack: string, skill: string, relativePath?: string) => {
-      set((s) => ({ reader: { pack, skill, ...(relativePath ? { relativePath } : {}), from: s.view }, files: [], file: "", text: null, mode: "rendered" }))
+    openReader: (pack: string, skill: string, relativePath?: string, tab: InspectorTab = "rendered", skillKey?: string) => {
+      set((s) => ({
+        reader: { pack, skill, ...(relativePath ? { relativePath } : {}), ...(skillKey ? { key: skillKey } : {}), from: s.view },
+        inspectorTab: tab,
+        files: [],
+        file: "",
+        text: null,
+        mode: tab === "raw" ? "raw" : "rendered",
+      }))
       void run(async () => {
         const result = await request("packdeck.read", { pack, skill, ...(relativePath ? { relativePath } : {}) })
         const files: string[] = result.files
@@ -188,16 +225,18 @@ function usePanelState() {
         if (file) { const content = await request("packdeck.read", { pack, skill, ...(relativePath ? { relativePath } : {}), file }); set({ text: content.text ?? "" }) }
       })
     },
+    closeReader: () => set({ reader: null }),
     // The new profile and Add pack fields take focus as they appear (autoFocus).
     startCreate: () => set({ view: "profiles", reader: null, create: true }),
     startAdd: () => set({ add: true }),
-    scan: () => void run(async () => { const result = await request("packdeck.scan"); forgetDescriptions(); set((s) => ({ view: s.view === "installed" ? "installed" : "library", reader: null })); return result }),
+    scan: () => void run(async () => { const result = await request("packdeck.scan"); forgetDescriptions(); set({ view: "skills", reader: null }); return result }),
     refresh: () => void run(async () => { forgetDescriptions() }),
+    restore: () => void run(() => request("packdeck.restore")),
   }
 
   return {
-    state, set, keep, run, actions, want, forgetDescriptions, generation, descriptions: descriptions.current, descriptionKey: key, subscribeDescriptions,
-    profiles, packs, installed, packFor, profileFor, target, memberSkills, enabled, clashes,
+    state, set, keep, run, actions, want, wantMany, forgetDescriptions, generation, descriptions: descriptions.current, descriptionKey: key, subscribeDescriptions,
+    profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes,
   }
 }
 

@@ -176,6 +176,12 @@ async function click(page: Page, name: string | RegExp): Promise<void> {
 }
 
 async function tab(page: Page, name: string): Promise<void> {
+  if (name === "Library" || name === "Installed") {
+    await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: /^Skills/ }).click();
+    const sub = name === "Library" ? "By Harness / Pack" : "All Skills";
+    await page.getByRole("button", { name: sub, exact: true }).click();
+    return;
+  }
   await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: new RegExp(`^${name}`) }).click();
 }
 
@@ -205,7 +211,7 @@ function profileSwitch(page: Page, name: string) {
 }
 
 async function on(page: Page, name: string): Promise<boolean> {
-  return (await page.locator(".list, .meta, .settings").getByRole("switch", { name }).getAttribute("aria-checked")) === "true";
+  return (await page.locator(".list, .inspector-drawer, .settings").getByRole("switch", { name }).getAttribute("aria-checked")) === "true";
 }
 
 test("desktop window drives every panel action through the shared engine", { timeout: 180_000 }, async (t) => {
@@ -244,15 +250,15 @@ test("desktop window drives every panel action through the shared engine", { tim
   assert.equal(selectedBoxShadow, "none", "selected row has no purple inset border");
   assert.equal(await page.locator('.list [data-focus-key="pack:installed:claude"] svg').count(), 1, "Claude Code row has harness SVG icon");
   assert.equal(await page.locator('.list [data-slot="badge"]', { hasText: "Installed" }).count(), 0, "no redundant Installed badge");
-  assert.equal(await page.locator('#nav [data-focus-key="nav:library"] .count').innerText(), "3");
+  assert.equal(await page.locator('#nav [data-focus-key="nav:skills"] .count').innerText(), "4");
   await tab(page, "Installed");
   assert.match(await page.locator("#content").innerText(), /ub-mode/);
   await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude on" }).click();
   await page.waitForFunction(() => !document.getElementById("app")?.getAttribute("aria-busy") || document.getElementById("app")?.getAttribute("aria-busy") === "false");
-  assert.match(await page.locator("#content").innerText(), /Claude off/);
+  assert.ok(await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude off" }).isVisible());
   await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude off" }).click();
   await page.waitForFunction(() => !document.getElementById("app")?.getAttribute("aria-busy") || document.getElementById("app")?.getAttribute("aria-busy") === "false");
-  assert.match(await page.locator("#content").innerText(), /Claude on/);
+  assert.ok(await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude on" }).isVisible());
   await tab(page, "Library");
   if (!windows) assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/, "the engine found git on the login shell's PATH");
 
@@ -310,12 +316,13 @@ test("desktop window drives every panel action through the shared engine", { tim
   await shot(page, "reader-skill");
   const copied = fs.readdirSync(path.join(root, "packdeck", "library"), { recursive: true, encoding: "utf8" }).find((file) => file.endsWith("notes.md"))!;
   fs.rmSync(path.join(root, "packdeck", "library", copied));
+  await page.getByRole("tab", { name: "Files" }).click();
   await click(page, "notes.md");
   assert.equal(await errorText(page), "no file notes.md");
-  await page.getByRole("switch", { name: "Switch tdd" }).click();
+  await page.locator(".inspector-drawer").getByRole("switch", { name: "Switch tdd" }).click();
   await idle(page);
   assert.equal(await on(page, "Switch tdd"), false);
-  await click(page, "Back to Library");
+  await page.getByRole("button", { name: "Close inspector" }).click();
 
   // Settings: the single-skill setting, fingerprints, and restore.
   await tab(page, "Settings");
@@ -365,7 +372,7 @@ test("the reader shows a file rendered and raw, and Copy copies its exact text",
   const document = page.locator(".doc-scroll .document");
   await assert.doesNotReject(document.getByRole("heading", { name: "Test-Driven Development" }).waitFor());
   assert.equal(await document.locator("pre").count(), 0, "rendered Markdown shows no raw text");
-  await page.getByRole("radio", { name: "Raw" }).or(page.getByRole("button", { name: "Raw" })).click();
+  await page.getByRole("tab", { name: "Raw" }).click();
   assert.equal(await document.locator("pre.raw").textContent(), file);
   if (testDisplay) {
     await page.bringToFront();
@@ -379,7 +386,7 @@ test("the reader shows a file rendered and raw, and Copy copies its exact text",
   } else {
     t.diagnostic("Copy's clipboard check skipped: it runs only on Linux with an X display of its own in PACKDECK_TEST_DISPLAY");
   }
-  await page.getByRole("radio", { name: "Rendered" }).or(page.getByRole("button", { name: "Rendered" })).click();
+  await page.getByRole("tab", { name: "Rendered" }).click();
   await assert.doesNotReject(document.getByRole("heading", { name: "Test-Driven Development" }).waitFor());
   assert.equal(await document.locator("pre").count(), 0, "Rendered after Raw shows no raw text");
 });
@@ -668,5 +675,97 @@ test("Settings Display zoom controls clamp between 75% and 150%, step on 10% gri
   await tab(app2.page, "Settings");
   await app2.page.getByRole("button", { name: "Reset zoom" }).click();
   await app2.page.waitForFunction(async () => (await (window as any).packdeckZoom.get()) === 1, { timeout: 5000 });
+  await quitWithin(app2, await mainPid(app2), 30_000);
+});
+
+test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 120_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-hub-"));
+  const env = scratch(root);
+  const app1 = await launch(t, root, env);
+  const { page } = app1;
+
+  await addPack(page, path.join(root, "matt"));
+  await click(page, "Scan installed agent skills");
+  await tab(page, "Profiles");
+  for (const name of ["Daily", "Review"]) {
+    if (!(await page.getByLabel("New profile name").isVisible())) await page.getByRole("button", { name: "New profile", exact: true }).click();
+    await page.getByLabel("New profile name").fill(name);
+    await click(page, "Create");
+    await idle(page);
+  }
+  await tab(page, "Library");
+  await select(page, "matt");
+  await page.getByLabel("Profile to add to").selectOption("Daily");
+  await click(page, "Add whole pack to Daily");
+  await page.getByLabel("Profile to add to").selectOption("Review");
+  await click(page, "Add whole pack to Review");
+
+  await tab(page, "Installed");
+  // Quick Profile Pills toggle both on -> clash badge appears
+  await page.locator('[data-focus-key="quick-profile:Daily"]').click();
+  await idle(page);
+  await page.locator('[data-focus-key="quick-profile:Review"]').click();
+  await idle(page);
+  assert.match(await page.locator('[data-focus-key="quick-profile:Daily"]').innerText(), /clash/);
+
+  // Card Grid -> Compact List -> Card Grid
+  assert.ok((await page.locator(".skill-card").count()) >= 3);
+  await shot(page, "skills-hub-grid");
+  await page.getByRole("button", { name: "Compact List" }).click();
+  assert.equal(await page.locator(".skill-card").count(), 0);
+  assert.ok((await page.locator("tr[data-skill-key]").count()) >= 3);
+  await page.getByRole("button", { name: "Card Grid" }).click();
+
+  // Search + slide-over Inspector drawer across all 5 tabs
+  await page.locator("#skills-search").fill("ub-mode");
+  assert.equal(await page.locator(".skill-card").count(), 1);
+  await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
+  await idle(page);
+  assert.ok(await page.locator(".inspector-drawer").isVisible());
+  await page.getByRole("tab", { name: "Raw" }).click();
+  await page.getByRole("tab", { name: "Files" }).click();
+  await page.getByRole("tab", { name: "Agents & Security" }).click();
+  await page.getByRole("tab", { name: "Tags" }).click();
+  await page.getByLabel("Add tag").fill("workflow");
+  await click(page, "Add tag");
+  await shot(page, "skills-hub-inspector-tags");
+  await page.getByRole("button", { name: "Close inspector" }).click();
+  assert.equal(await page.locator(".inspector-drawer").count(), 0);
+  assert.equal(await page.locator("#skills-search").inputValue(), "ub-mode");
+  await page.locator("#skills-search").fill("");
+
+  // Multi-select batch toolbar
+  const boxes = page.locator('.skill-card [role="checkbox"]');
+  await boxes.nth(0).click();
+  await boxes.nth(1).click();
+  assert.match(await page.locator(".batch-toolbar").innerText(), /2 selected/);
+  await page.getByLabel("Batch tag").fill("batch-e2e");
+  await page.locator(".batch-toolbar").getByRole("button", { name: "Add tag" }).click();
+  await idle(page);
+  await page.locator(".batch-toolbar").getByRole("button", { name: "Clear" }).click();
+
+  // Verify tags.json on disk and persistence across restart
+  const tagsFile = path.join(root, "packdeck", "tags.json");
+  assert.ok(fs.existsSync(tagsFile), "tags.json is written to disk");
+  const savedTags = JSON.parse(fs.readFileSync(tagsFile, "utf8"));
+  assert.ok(Object.values(savedTags).some((arr: any) => Array.isArray(arr) && arr.includes("workflow")));
+
+  // Ctrl+K Command Palette
+  await page.keyboard.press("Control+k");
+  assert.ok(await page.locator(".command-palette").isVisible());
+  await shot(page, "skills-hub-command-palette");
+  await page.getByLabel("Command palette search").fill("By Harness");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator(".command-palette").count(), 0);
+  assert.ok(await page.locator(".list").isVisible());
+
+  await quitWithin(app1, await mainPid(app1), 30_000);
+
+  // Restart and confirm tags survived
+  const app2 = await launch(t, root, env);
+  await tab(app2.page, "Installed");
+  assert.ok(await app2.page.locator('[data-focus-key="skills-tag:workflow"]').isVisible());
+  await app2.page.locator('[data-focus-key="skills-tag:workflow"]').click();
+  assert.equal(await app2.page.locator(".skill-card").count(), 1);
   await quitWithin(app2, await mainPid(app2), 30_000);
 });

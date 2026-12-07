@@ -32,6 +32,10 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   requests['packdeck.add']({ source: pack, folders: [] });
   requests['packdeck.add']({ source: path.join(fixtures, 'pstack'), folders: [] });
   const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
+  if (!dom.window.requestAnimationFrame) {
+    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+    dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
+  }
   t.after(() => dom.window.close());
   let snapshotGate: Promise<void> | undefined;
   dom.window.packdeckRequest = async (name: keyof typeof requests, input: never) => {
@@ -49,7 +53,19 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   }
   // Buttons are found by their visible text, or by their accessible name when they show only an icon.
   const button = (text: string) => { const found = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === text || node.getAttribute('aria-label') === text); assert.ok(found, `Button ${text} exists`); return found; };
-  const nav = (view: string) => { const found = doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${view}"]`); assert.ok(found, `Section ${view} exists`); found.click(); };
+  const nav = (view: string) => {
+    const target = view === 'library' || view === 'installed' ? 'skills' : view;
+    const found = doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${target}"]`);
+    assert.ok(found, `Section ${view} exists`);
+    found.click();
+    if (view === 'library') {
+      const packsBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'By Harness / Pack');
+      packsBtn?.click();
+    } else if (view === 'installed') {
+      const allBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'All Skills');
+      allBtn?.click();
+    }
+  };
   const row = (name: string) => { const found = [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main')].find(node => node.querySelector('b')?.textContent === name); assert.ok(found, `Row ${name} exists`); return found; };
   // React wraps each input's value setter to track changes, so a test types through the prototype's setter, as the
   // browser does for a keypress; setting input.value directly would look like no change to React.
@@ -67,7 +83,7 @@ test('sidebar groups collisions from multiple shared skills', async t => {
   const warnings = doc.querySelectorAll('#messages .warn');
   assert.equal(warnings.length, 1);
   assert.match(warnings[0].textContent!, /blast-radius/); assert.match(warnings[0].textContent!, /tdd/);
-  assert.ok(button('Inspect Daily')); assert.equal(doc.querySelectorAll('#nav button').length, 4);
+  assert.ok(button('Inspect Daily')); assert.equal(doc.querySelectorAll('#nav button').length, 3);
 });
 
 // The approved revamp plan found the clash notice's Inspect stuck disabled after a request that cleared another notice:
@@ -90,10 +106,11 @@ test('clash Inspect stays available after another request and opens the first cl
 test('reader preserves non-Markdown file text in raw mode', async t => {
   const { doc, button, nav, row, tick } = await setup(t);
   nav('library'); row('matt').click(); button('tdd').click(); await tick();
+  button('Files').click();
+  button('Files').click();
   button('settings.json').click(); await tick();
   const expected = fs.readFileSync(path.join(fixtures, 'settings', 'claude-settings.json'), 'utf8');
   assert.equal(doc.querySelector('.document pre')?.textContent, expected);
-  assert.equal(button('Raw').disabled, true);
 });
 
 test('sidebar retains keyboard focus and does not reannounce unchanged clashes during search', async t => {
@@ -166,6 +183,7 @@ test('reader Copy is off after a failed read and on for a loaded file', async t 
   assert.equal(button('Copy').disabled, false);
   const copy = fs.readdirSync(path.join(dir, 'packdeck', 'library'), { recursive: true, encoding: 'utf8' }).find(file => file.endsWith('settings.json'))!;
   fs.rmSync(path.join(dir, 'packdeck', 'library', copy));
+  button('Files').click();
   button('settings.json').click(); await tick();
   assert.match(doc.querySelector('#messages .error')!.textContent!, /no file settings\.json/);
   assert.equal(button('Copy').disabled, true);
@@ -247,7 +265,8 @@ test('library reads descriptions only for rows on screen and keeps the search bo
 test('reader labels the skill switch as Packdeck override', async t => {
   const { doc, button, nav, row, tick } = await setup(t);
   nav('library'); row('matt').click(); button('tdd').click(); await tick();
-  const label = () => doc.querySelector('.meta .line .sub')?.textContent;
+  button('Agents & Security').click();
+  const label = () => doc.querySelector('.inspector-override-status')?.textContent;
   assert.equal(label(), 'No Packdeck switch: profiles decide');
   button('Switch tdd').click(); await tick(); await tick();
   assert.equal(label(), 'Packdeck switched it off');
@@ -324,7 +343,7 @@ test('every Library filter and Reader mode button is its own Tab stop', async t 
   button('tdd').click(); await tick();
   assert.deepEqual(stops(['Rendered', 'Raw']), [], 'mode buttons taken out of the Tab order');
   button('Raw').click(); await tick();
-  assert.equal(button('Raw').getAttribute('aria-pressed'), 'true');
+  assert.equal(button('Raw').getAttribute('aria-selected'), 'true');
   assert.ok(doc.querySelector('.doc-scroll pre.raw'), 'Raw shows the raw text');
 });
 
@@ -357,7 +376,7 @@ test('description reads follow the Library and never show a reply from before Re
   assert.equal(orders.length, 125);
   for (const order of orders) {
     await t.test(order, async t => {
-      let epoch = 0;
+      let epoch = 0, ready = false;
       const epochOf: number[] = [], waiting: Array<() => void> = [], broken: string[] = [];
       let doc!: Document;
       const onScreen = () => {
@@ -365,7 +384,7 @@ test('description reads follow the Library and never show a reply from before Re
         return new Set([...doc.querySelectorAll('.detail .link')].map(node => `${pack}/${node.textContent}`));
       };
       const panel = await setup(t, (name, result, input) => {
-        if (name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
+        if (!ready || name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
         if (doc.querySelector('#app')?.getAttribute('aria-busy') !== 'false') broken.push(`read of ${input.skill} started during a request`);
         if (!onScreen().has(`${input.pack}/${input.skill}`)) broken.push(`read of ${input.pack}/${input.skill} started off screen`);
         const n = epochOf.push(epoch) - 1;
@@ -374,7 +393,10 @@ test('description reads follow the Library and never show a reply from before Re
       doc = panel.doc;
       const { button, nav, row, tick, holdSnapshot, type } = panel;
       const settle = async () => { for (let i = 0; i < 5; i++) await tick(); };
-      nav('library'); row('matt').click(); await settle();
+      nav('library');
+      row('matt').click();
+      ready = true;
+      button('Refresh').click(); await settle();
       assert.equal(waiting.length, 1, 'a description read is in flight');
       let release: (() => void) | undefined;
       for (const step of order) {
@@ -484,6 +506,10 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
   const requests = createPanelRequests(engine);
 
   const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
+  if (!dom.window.requestAnimationFrame) {
+    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+    dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
+  }
   t.after(() => dom.window.close());
   dom.window.packdeckRequest = async (name: keyof typeof requests, input: never) => requests[name](input);
   dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
@@ -493,7 +519,14 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
     await new Promise(resolve => setTimeout(resolve, 2));
   }
 
-  const nav = (view: string) => doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${view}"]`)!.click();
+  const nav = (view: string) => {
+    const target = view === 'library' || view === 'installed' ? 'skills' : view;
+    doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${target}"]`)!.click();
+    if (view === 'library') {
+      const packsBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'By Harness / Pack');
+      packsBtn?.click();
+    }
+  };
   const type = (input: HTMLInputElement, value: string) => {
     Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(input, value);
     input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
@@ -547,4 +580,84 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
   await tick();
   assert.equal(engine.installed({ harness: 'codex' }).find(i => i.name === 'sys-keep')!.states[0].status, 'on');
   assert.equal(engine.installed({ harness: 'codex' }).find(i => i.name === 'codex-skill')!.states[0].status, 'off-packdeck');
+});
+
+test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette', async t => {
+  const { requests, doc, button, nav, tick, type } = await setup(t);
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  requests['packdeck.profile.add']({ name: 'Daily', pack: 'pstack' });
+  requests['packdeck.profile.create']({ name: 'Review' });
+  requests['packdeck.profile.add']({ name: 'Review', pack: 'pstack' });
+  requests['packdeck.profile.switch']({ name: 'Daily', enabled: true });
+  requests['packdeck.profile.switch']({ name: 'Review', enabled: true });
+  button('Refresh').click(); await tick();
+
+  nav('skills');
+  // Quick Profile Pills show both profiles with clash badges and toggle live
+  const dailyPill = doc.querySelector<HTMLButtonElement>('[data-focus-key="quick-profile:Daily"]')!;
+  assert.ok(dailyPill);
+  assert.match(dailyPill.textContent!, /clash/);
+  dailyPill.click(); await tick();
+  assert.equal(requests['packdeck.snapshot']().profiles.find((p: any) => p.name === 'Daily').on, false);
+
+  // Card Grid & Compact List toggles
+  assert.ok(doc.querySelectorAll('.skill-card').length >= 2, 'renders skill cards in Card Grid');
+  button('Compact List').click();
+  assert.equal(doc.querySelectorAll('.skill-card').length, 0);
+  assert.ok(doc.querySelectorAll('tr[data-skill-key]').length >= 2, 'renders compact list rows');
+  button('Card Grid').click();
+
+  // Search + filter state preserved across slide-over Inspector open/close
+  const search = doc.querySelector<HTMLInputElement>('#skills-search')!;
+  type(search, 'blast-radius');
+  assert.equal(doc.querySelectorAll('.skill-card').length, 1);
+
+  // Open slide-over Inspector drawer and add tag
+  doc.querySelector<HTMLButtonElement>('.skill-card button[data-focus-key^="skill-inspect:"]')!.click();
+  await tick();
+  assert.ok(doc.querySelector('.inspector-drawer'), 'Inspector drawer opens');
+  button('Tags').click();
+  const tagInput = doc.querySelector<HTMLInputElement>('input[aria-label="Add tag"]')!;
+  type(tagInput, 'testing, core');
+  button('Add tag').click(); await tick();
+  assert.ok(doc.querySelector('[data-focus-key="skills-tag:testing"]'), 'colored tag filter pill appears');
+
+  // Close Inspector and verify search query is still intact
+  button('Close inspector').click();
+  assert.equal(doc.querySelector('.inspector-drawer'), null);
+  assert.equal(doc.querySelector<HTMLInputElement>('#skills-search')!.value, 'blast-radius');
+  type(search, '');
+
+  // Filter by Untagged vs tagged
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-tag:testing"]')!.click();
+  assert.equal(doc.querySelectorAll('.skill-card').length, 1);
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-tag:untagged"]')!.click();
+  assert.ok(doc.querySelectorAll('.skill-card').length >= 1);
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-tag:all"]')!.click();
+
+  // Multi-select batch toolbar
+  const checkboxes = [...doc.querySelectorAll<HTMLButtonElement>('.skill-card [role="checkbox"]')];
+  assert.ok(checkboxes.length >= 2);
+  checkboxes[0].click();
+  checkboxes[1].click();
+  const batchBar = doc.querySelector('.batch-toolbar')!;
+  assert.ok(batchBar);
+  assert.match(batchBar.textContent!, /2 selected/);
+  const batchTagInput = batchBar.querySelector<HTMLInputElement>('input[aria-label="Batch tag"]')!;
+  type(batchTagInput, 'batch-qa');
+  batchBar.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+  await tick();
+  assert.ok(doc.querySelector('[data-focus-key="skills-tag:batch-qa"]'));
+  button('Clear').click();
+  assert.equal(doc.querySelector('.batch-toolbar'), null);
+
+  // Global Ctrl+K Command Palette
+  const openCmdK = new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
+  doc.defaultView!.dispatchEvent(openCmdK);
+  assert.ok(doc.querySelector('.command-palette'), 'Ctrl+K opens Command Palette');
+  const paletteInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
+  type(paletteInput, 'By Harness');
+  paletteInput.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  assert.equal(doc.querySelector('.command-palette'), null);
+  assert.ok(doc.querySelector('.list'), 'Command Palette switched to By Harness / Pack');
 });
