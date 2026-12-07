@@ -837,13 +837,12 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     placed.set(finding.file!, items);
   };
   const resolve = (base: string, item: string) => path.posix.normalize(path.posix.join(base === "." ? "" : base, posix(item).replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "")));
-  // The files a part names, for the build's list of plugin part files; each step of the walk counts toward the stop.
-  const filesAt = (target: string) => (target === ".." || target.startsWith("../") ? [] : inventory.filter((file) => {
-    step?.();
-    return file === target || file.startsWith(target === "." ? "" : target + "/");
-  }));
+  // The files and folders parts name, for the build's list of plugin part files. They are gathered here and matched
+  // in one pass over the inventory once every config is walked, so a config naming many paths costs no inventory walk
+  // per path.
+  const partTargets = new Set<string>();
+  const markAt = (target: string) => { if (target !== ".." && !target.startsWith("../")) partTargets.add(target); };
   const known = new Set(inventory);
-  const mark = (files: string[]) => { for (const file of files) out.partFiles.add(label(file)); };
   // Every file and folder the inventory holds, built once on first use so a config naming many paths
   // looks each one up instead of walking the inventory for each.
   let present: Set<string> | null = null;
@@ -867,14 +866,14 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     const role = kind !== "any" ? kind : base === "plugin.json" ? "manifest" : base === "hooks.json" ? "hooks" : base === ".lsp.json" ? "lspServers" : "mcpServers";
     if (seen.has(`${relative}\0${role}`)) return;
     seen.add(`${relative}\0${role}`);
-    if (known.has(relative)) mark([relative]);
+    if (known.has(relative)) markAt(relative);
     const folder = path.posix.dirname(relative);
     const pluginRoot = path.posix.basename(folder).startsWith(".") ? path.posix.dirname(folder) : folder;
     // A manifest makes its own folder, such as .claude-plugin, and its root's hook, command and subagent folders plugin
     // parts, even when it cannot be read.
     if (role === "manifest" && known.has(relative)) {
-      if (folder !== pluginRoot) mark(filesAt(folder));
-      for (const part of ["hooks", "commands", "agents"]) mark(filesAt(resolve(pluginRoot, part)));
+      if (folder !== pluginRoot) markAt(folder);
+      for (const part of ["hooks", "commands", "agents"]) markAt(resolve(pluginRoot, part));
     }
     const text = texts.get(relative);
     if (text === undefined) return;
@@ -906,7 +905,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
           step?.();
           if (typeof item === "string" && item.trim() !== "") named.push(resolve(pluginRoot, item));
         }
-        for (const target of named) mark(filesAt(target));
+        for (const target of named) markAt(target);
         if (inline || [...named, resolve(pluginRoot, part)].some(holdsFiles)) out.parts.add(part);
       }
       if (record.hooks) follow(record.hooks, "hooks");
@@ -1018,6 +1017,14 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     if (PART_FILES.has(path.posix.basename(file)) && (!under || file === under || file.startsWith(under + "/"))) entries.push(file);
   }
   for (const file of [...new Set([...entries, ...(scope?.also ?? []).map(posix)])].sort()) visit(file, "any");
+  if (partTargets.size > 0) {
+    for (const file of inventory) {
+      step?.();
+      let named = partTargets.has(".");
+      for (let at = file; !named && at !== "."; at = path.posix.dirname(at)) named = partTargets.has(at);
+      if (named) out.partFiles.add(label(file));
+    }
+  }
   for (const [file, items] of placed) {
     const lines = fieldLines(texts.get(file)!, items.map((item) => item.at), step);
     for (const { kept, at } of items) {
