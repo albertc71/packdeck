@@ -76,7 +76,9 @@ interface Retained {
   standalone: string[];
   inText: string[];
   embedded: EmbeddedDeclaration[];
-  // The files only a kept hook or tool server runs, never a file declaring a part or a skill's SKILL.md.
+  // The files a hook's or tool server's command names, or that sit in a folder it names, never a file declaring a part
+  // or a skill's SKILL.md: what the part runs stays on this computer whether or not it can be switched on, while a
+  // skill's other files beside it are still the skill's.
   support: string[];
 }
 
@@ -140,6 +142,7 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
     // Parts naming the same files share one map of them, which is visited once.
     const visited = new Set<Map<string, Buffer>>();
     for (const part of [...parts.hooks, ...parts.servers]) {
+      for (const item of part.named) support.add(relative(item));
       if (!declares(part.config)) continue;
       (part.inText ? inText : standalone).add(part.kind === "hook" ? "hooks" : "mcpServers");
       if (part.inText) {
@@ -148,10 +151,7 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
       }
       if (visited.has(part.support)) continue;
       visited.add(part.support);
-      for (const item of part.support.keys()) {
-        keep.add(relative(item));
-        support.add(relative(item));
-      }
+      for (const item of part.support.keys()) keep.add(relative(item));
     }
     kept.push(...keep);
     if (parts.commands.some((part) => keep.has(relative(part.file)))) standalone.add("commands");
@@ -163,7 +163,7 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
     standalone: SAVED_PARTS.filter((kind) => standalone.has(kind)),
     inText: SAVED_PARTS.filter((kind) => inText.has(kind)),
     embedded: embedded.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)),
-    support: [...support].filter((file) => !declaring.has(file)).sort(),
+    support: support.size === 0 ? [] : listTree(files).filter((file) => !declaring.has(file) && [...support].some((item) => file === item || file.startsWith(`${item}/`))),
   };
 }
 
