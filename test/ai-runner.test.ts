@@ -19,7 +19,7 @@ import { getPrompt } from "../src/prompts.ts";
 import type { DraftRequest } from "../src/draft-requests.ts";
 import { FILES_REPLY_LIMITS, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "../src/replies.ts";
 import { CODEX_CLIENT_ID, connectCodex, connectGrok, freshAccount, XAI_CLIENT_ID, type SignInEvent } from "../src/sign-in.ts";
-import { codexAccess, json, providerStandIn, stream, token, type Answer } from "./provider-stand-in.ts";
+import { codexAccess, codexEvents, json, providerStandIn, replying, stream, token, type Answer } from "./provider-stand-in.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.join(here, "fixtures");
@@ -55,25 +55,6 @@ function sha(text: string): string {
 }
 
 // The events of the Codex stream codex-mix-reply.sse records, carrying text in three deltas.
-function codexEvents(text: string): string {
-  const characters = [...text];
-  const third = Math.ceil(characters.length / 3);
-  const deltas = [0, 1, 2].map((part) => characters.slice(part * third, (part + 1) * third).join("")).filter(Boolean);
-  const event = (type: string, data: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
-  const message = { id: "msg_01", type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text, annotations: [] }] };
-  return event("response.created", { response: { id: "resp_0a1b2c", object: "response", status: "in_progress", model: "gpt-6.1-terra", output: [], usage: null } })
-    + deltas.map((delta) => event("response.output_text.delta", { item_id: "msg_01", output_index: 0, content_index: 0, delta })).join("")
-    + event("response.completed", { response: { id: "resp_0a1b2c", object: "response", status: "completed", model: "gpt-6.1-terra", output: [message], usage: { input_tokens: 2048, output_tokens: 512, total_tokens: 2560 } } });
-}
-
-function replying(next: () => string): Answer {
-  return (_seen, response) => {
-    const text = next();
-    response.writeHead(200, { "content-type": "text/event-stream" });
-    response.end(codexEvents(text));
-  };
-}
-
 function skillText(name: string, description: string, body: string): string {
   return `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n\n${body}`;
 }

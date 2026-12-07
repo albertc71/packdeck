@@ -79,3 +79,22 @@ export function token(claims: Record<string, unknown>): string {
 export function codexAccess(accountId = "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", seconds = 864000): string {
   return token({ "https://api.openai.com/auth": { chatgpt_account_id: accountId, chatgpt_plan_type: "plus" }, exp: Math.floor(Date.now() / 1000) + seconds });
 }
+
+export function codexEvents(text: string): string {
+  const characters = [...text];
+  const third = Math.ceil(characters.length / 3);
+  const deltas = [0, 1, 2].map((part) => characters.slice(part * third, (part + 1) * third).join("")).filter(Boolean);
+  const event = (type: string, data: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+  const message = { id: "msg_01", type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text, annotations: [] }] };
+  return event("response.created", { response: { id: "resp_0a1b2c", object: "response", status: "in_progress", model: "gpt-6.1-terra", output: [], usage: null } })
+    + deltas.map((delta) => event("response.output_text.delta", { item_id: "msg_01", output_index: 0, content_index: 0, delta })).join("")
+    + event("response.completed", { response: { id: "resp_0a1b2c", object: "response", status: "completed", model: "gpt-6.1-terra", output: [message], usage: { input_tokens: 2048, output_tokens: 512, total_tokens: 2560 } } });
+}
+
+export function replying(next: () => string): Answer {
+  return (_seen, response) => {
+    const text = next();
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(codexEvents(text));
+  };
+}

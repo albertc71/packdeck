@@ -5,9 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { openAccounts } from "../src/accounts.ts";
 import { builtinPackFiles, PACKDECK_TOOLS_ID } from "../src/builtin-packs.ts";
-import { engineFromEnv } from "../src/engine.ts";
+import type { DraftRequest } from "../src/draft-requests.ts";
+import { engineFromEnv, openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { codexAccess, providerStandIn, replying } from "./provider-stand-in.ts";
 
 // Intent: the captain asked that people can prompt their own AI subscription to build the skills and plugins they
 // need, with the tools and prompts built in. The approved plan's agent-tools part sets the rules tested here: a
@@ -149,11 +152,20 @@ test("validate --folder reads a plugin's name and description from its manifest"
 });
 
 // Formal verification, bounded check: every combination of the app's agent-draft setting, who staged the draft, who
-// validated its reply (a person, or an agent through either validate route of the packdeck command) and how confirm
-// was reached, run on the real engine, the app's request table and the packdeck command.
-test("an agent-made build draft is saved only when a person confirms the preview they were shown, by a typed name only when the app's Settings allow it, for every combination of setting, stage, validate and confirm path", (t) => {
+// validated its reply (a person pasting or pressing Send in the app, or an agent through either validate route of the
+// packdeck command or packdeck send) and how confirm was reached, run on the real engine, the app's request table and
+// the packdeck command. A Send reaches a local Codex stand-in, which the packdeck command cannot be pointed at, so
+// packdeck send is the engine's Send given the mark the command passes.
+test("an agent-made build draft is saved only when a person confirms the preview they were shown, by a typed name only when the app's Settings allow it, for every combination of setting, stage, validate and confirm path", async (t) => {
   const { dir, env, home, engine } = workspace(t);
   const requests = createPanelRequests(engine);
+  const accountsHome = path.join(dir, "accounts");
+  const provider = await providerStandIn({ "POST /backend-api/codex/responses": replying(() => JSON.stringify(reply)) });
+  t.after(provider.close);
+  const homes = { packdeck: home, claude: env.PACKDECK_CLAUDE_HOME!, codex: env.PACKDECK_CODEX_HOME!, gemini: env.PACKDECK_GEMINI_HOME!, grok: env.PACKDECK_GROK_HOME!, skillRoots: [] };
+  const sender = openEngine({ home, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  openAccounts(accountsHome, home).save({ route: "codex", access: codexAccess(), refresh: "rt_codex_1", expires: Date.now() + 3_600_000, accountId: "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", label: "person@example.com", connectedAt: Date.now() });
+  const shownRequest = (id: string) => (sender.draftRequest(id) as DraftRequest).sha256!;
   const folder = writeFolder(path.join(dir, "reply"), { "release-notes/SKILL.md": SKILL_MD });
   const reply = { name: "release-notes", description: "Writes release notes from the git log.", files: [{ path: "release-notes/SKILL.md", text: SKILL_MD }] };
   const replyFile = path.join(dir, "reply.json");
@@ -164,7 +176,7 @@ test("an agent-made build draft is saved only when a person confirms the preview
   for (const setting of ["app", "typed-name"] as const) {
     requests["packdeck.setting.agentDraftSave"]({ mode: setting });
     for (const stagedByAgent of [false, true]) {
-      for (const validator of ["person", "agent --folder", "agent --draft"] as const) {
+      for (const validator of ["person", "app send", "agent --folder", "agent --draft", "agent send"] as const) {
         for (const confirmPath of paths) {
           cases++;
           const label = `saving set to ${setting}, staged by ${stagedByAgent ? "agent" : "person"}, validated by ${validator}, confirmed through ${confirmPath}`;
@@ -174,8 +186,10 @@ test("an agent-made build draft is saved only when a person confirms the preview
             : (engine.stageBuild("A skill that writes release notes", [], "skill") as { id: string }).id;
           if (validator === "agent --folder") assert.equal(run(env, "validate", id, "--folder", folder).status, 0, label);
           else if (validator === "agent --draft") assert.equal(run(env, "validate", id, "--draft", replyFile).status, 0, label);
+          else if (validator === "app send") await createPanelRequests(sender)["packdeck.send"]({ id, agent: "codex", request: shownRequest(id) });
+          else if (validator === "agent send") await sender.send(id, { agent: "codex", sha256: shownRequest(id), made: { agent: true } });
           else engine.validateDraft(id, reply);
-          const agentMade = stagedByAgent || validator !== "person";
+          const agentMade = stagedByAgent || validator.startsWith("agent");
           assert.equal(draftJson(home, id).agentMade === true, agentMade, label);
           const shown = draftJson(home, id).preview.hash as string;
           const attempt = (): { saved: boolean; message: string } => {
@@ -214,7 +228,7 @@ test("an agent-made build draft is saved only when a person confirms the preview
       }
     }
   }
-  assert.equal(cases, 84);
+  assert.equal(cases, 140);
 });
 
 test("no packdeck command turns on saving agent drafts from a terminal, and other setting changes keep the app's choice", (t) => {
