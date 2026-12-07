@@ -36,15 +36,16 @@ async function main(): Promise<void> {
   }
   if (command === "request") {
     const id = required(rest[0], "request needs a draft id");
-    const review = flag(rest, "--review");
-    if (rest.includes("--review") && review !== "security" && review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
-    const request = engine.draftRequest(id, flag(rest, "--text"), { fix: rest.includes("--fix"), review: review as "security" | "compatibility" | undefined });
+    const { text, fix, review } = requestOptions(rest);
+    const request = engine.draftRequest(id, text, { fix, review });
     // Build, fix and review requests print the prompt itself, whole, so it can be read before it is copied.
     if (!asJson && request && typeof request === "object" && "prompt" in request && "shared" in request) {
-      const { prompt, omitted, reply, cleanupWarning } = request as { prompt: { text: string }; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
+      const { prompt, sha256, omitted, reply, cleanupWarning } = request as { prompt: { text: string }; sha256: string; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
       process.stdout.write(prompt.text + "\n");
       for (const item of omitted) console.error(`left out ${pathLabel(item.path)}: ${item.reason}`);
       console.error(reply);
+      // Antigravity takes no review, so a review's line names only the routes that do.
+      console.error(`Or send it through a connected AI: packdeck send ${id} --agent ${review ? "codex|grok" : "codex|grok|antigravity"} --request ${sha256}${review ? ` --review ${review}` : fix ? " --fix" : ""}`);
       if (cleanupWarning) console.error(cleanupWarning);
       return;
     }
@@ -142,7 +143,8 @@ async function main(): Promise<void> {
     emit(await engine.send(id, {
       agent: required(flag(rest, "--agent"), "send needs --agent codex, grok or antigravity"),
       sha256: required(flag(rest, "--request"), "send needs --request with the sha256 that packdeck request showed"),
-      text: required(flag(rest, "--text"), "send needs the same --text as packdeck request"),
+      // The same --text, --fix or --review as packdeck request, which render the request again for the sha256.
+      ...requestOptions(rest),
       model: flag(rest, "--model"),
       signal: controller.signal,
     }));
@@ -329,6 +331,12 @@ function positionalArgs(argv: string[]): string[] {
 function flag(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(name);
   return index >= 0 ? argv[index + 1] : undefined;
+}
+
+function requestOptions(argv: string[]): { text?: string; fix: boolean; review?: "security" | "compatibility" } {
+  const review = flag(argv, "--review");
+  if (argv.includes("--review") && review !== "security" && review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
+  return { text: flag(argv, "--text"), fix: argv.includes("--fix"), review: review as "security" | "compatibility" | undefined };
 }
 
 function flags(argv: string[], name: string): string[] {

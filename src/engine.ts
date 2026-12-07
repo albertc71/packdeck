@@ -44,7 +44,7 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { antigravityLogin, antigravitySignedIn, findAgy, type AgyProgram } from "./antigravity.ts";
-import { parseReplyText, PASTED_DRAFT_BYTES } from "./replies.ts";
+import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
@@ -89,6 +89,26 @@ export function openEngine(options: EngineOptions) {
     return accounts;
   };
   const runner = () => createRunner({ accounts: options.accountsHome ? accountStore() : null, endpoints: options.endpoints, agy: options.agy });
+  // A draft step's file system failure is named by the step and the system's error code, never by a path: a draft's
+  // paths and the library's may hold names a request never shows. A step that finished keeps its result when
+  // releasing the write lock fails afterwards, with the trouble reported beside it.
+  const draftStep = <T>(operation: string, run: () => T): T => fileStep(operation, () => withWriteLock(options.home, run, (result) => withLockWarning(result)));
+  // A pasted reply and a sent one meet these same steps; only a Send passes the record the draft keeps of it.
+  const checkDraft = (id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: SendRecord) => {
+    if (review !== undefined && (review === null || typeof review !== "object" || (review.kind !== "security" && review.kind !== "compatibility"))) throw new PackdeckError("--review needs security or compatibility");
+    const kind = draftKind(options.home, id);
+    if (kind === "build") return checkBuild(options.home, id, review, send);
+    return kind === "import" ? checkImport(options.home, id, review, send) : checkMix(options.home, options.homes.skillRoots, id, review);
+  };
+  // A build reply arrives as text or bytes and is parsed strictly within its own cap; a selection reply is small.
+  const validateReply = (id: string, draft: unknown, send?: SendRecord) => {
+    const kind = draftKind(options.home, id);
+    if (kind === "build") return validateBuild(options.home, id, draft, send);
+    const raw = typeof draft === "string" || Buffer.isBuffer(draft) ? draft : undefined;
+    if (raw !== undefined && Buffer.byteLength(raw) > PASTED_DRAFT_BYTES) throw new PackdeckError("draft is too large");
+    const value = raw !== undefined ? parseReplyText(raw, PASTED_DRAFT_BYTES) : draft;
+    return kind === "import" ? validateImport(options.home, id, value) : validateMix(options.home, options.homes.skillRoots, id, value, send);
+  };
   const engine = {
     add(source: string, skillFolders: string[] = []) {
       return addPackAtomic(options.home, source, skillFolders);
@@ -145,22 +165,13 @@ export function openEngine(options: EngineOptions) {
       return { request: text, choices, response: { selection: ["selection codes"] }, ...(prompt ? { prompt, sha256: sha256(prompt.text) } : {}) };
     },
     check(id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
-      if (review !== undefined && (review === null || typeof review !== "object" || (review.kind !== "security" && review.kind !== "compatibility"))) throw new PackdeckError("--review needs security or compatibility");
-      const kind = draftKind(options.home, id);
-      if (kind === "build") return checkBuild(options.home, id, review);
-      return kind === "import" ? checkImport(options.home, id, review) : checkMix(options.home, options.homes.skillRoots, id, review);
+      return checkDraft(id, review);
     },
     prompts(id?: string) {
       return id ? getPrompt(id) : listPrompts();
     },
-    // A build reply arrives as text or bytes and is parsed strictly within its own cap; a selection reply is small.
     validateDraft(id: string, draft: unknown) {
-      const kind = draftKind(options.home, id);
-      if (kind === "build") return validateBuild(options.home, id, draft);
-      const raw = typeof draft === "string" || Buffer.isBuffer(draft) ? draft : undefined;
-      if (raw !== undefined && Buffer.byteLength(raw) > PASTED_DRAFT_BYTES) throw new PackdeckError("draft is too large");
-      const value = raw !== undefined ? parseReplyText(raw, PASTED_DRAFT_BYTES) : draft;
-      return kind === "import" ? validateImport(options.home, id, value) : validateMix(options.home, options.homes.skillRoots, id, value);
+      return validateReply(id, draft);
     },
     confirmDraft(id: string) {
       const kind = draftKind(options.home, id);
@@ -201,28 +212,32 @@ export function openEngine(options: EngineOptions) {
       if (!(await antigravitySignedIn(program, folder, { signal }))) throw new PackdeckError("Antigravity is still not signed in");
       return { connected: "antigravity", alreadySignedIn: false };
     },
-    // A Send replaces only the copy and paste: the text sent is the one request showed for this sha256, and the
-    // reply goes through the same validate step as a pasted reply. The library lock is held only to read the
-    // request and to apply the reply, never across the call, so cancel can remove the draft while it runs.
-    async send(id: string, input: { agent: string; sha256: string; text: string; model?: string; signal?: AbortSignal; timeoutMs?: number }) {
+    // A Send replaces only the copy and paste: the text sent is the one packdeck request showed for this sha256 and
+    // these request options, and the reply goes through the same validate or check step as a pasted reply. The
+    // library lock is held only to read the request and to apply the reply, never across the call, so cancel can
+    // remove the draft while it runs.
+    async send(id: string, input: { agent: string; sha256: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number }) {
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
+      const ask = { fix: input.fix, review: input.review };
       const shown = () => {
-        // Send takes mix drafts only; a build draft's request goes through the person's own AI app.
-        if (draftKind(options.home, id) === "build") throw new PackdeckError("packdeck send takes only mix drafts; copy a build draft's request into your own AI app");
-        const request = engine.draftRequest(id, input.text) as { prompt?: { id: string; version: number; text: string }; sha256?: string };
+        const kind = draftKind(options.home, id);
+        const request = engine.draftRequest(id, input.text, ask) as { prompt?: { id: string; version: number; text: string }; sha256?: string };
         if (!request.prompt) throw new PackdeckError("this draft's request has no prompt to send; copy its choices instead");
-        if (request.sha256 !== input.sha256) throw new PackdeckError("the request differs from the one shown for that sha256; run packdeck request again, read it, and send its sha256");
-        return request.prompt;
+        if (request.sha256 !== input.sha256) throw new PackdeckError("the request differs from the one shown for that sha256; run packdeck request again with the same options, read it, and send its sha256");
+        return { kind, prompt: request.prompt };
       };
       // An expired, changed or cancelled preview would refuse the reply, so it is refused before any allowance
-      // is spent: when the Send starts and again just before the call, after any wait for the sign-in.
-      const current = () => withWriteLock(options.home, () => {
+      // is spent: when the Send starts and again just before the call, after any wait for the sign-in. A build or
+      // import request is made only from its current preview; a mix is held to the library here.
+      const current = () => draftStep("make the request", () => {
         const request = shown();
-        assertMixCurrent(options.home, options.homes.skillRoots, id);
+        if (request.kind === "mix") assertMixCurrent(options.home, options.homes.skillRoots, id);
         return request;
       });
-      const prompt = current();
+      const { kind, prompt } = current();
+      // Each reply is held to its paste step's own size while it streams.
+      const maxOutputBytes = input.review ? REVIEW_REPLY_LIMITS.replyBytes : kind === "build" ? FILES_REPLY_LIMITS.replyBytes : PASTED_DRAFT_BYTES;
       const system = getPrompt("send");
       const controller = new AbortController();
       const forward = () => controller.abort();
@@ -231,8 +246,7 @@ export function openEngine(options: EngineOptions) {
       const watch = setInterval(() => { if (!draftFile(options.home, id)) controller.abort(); }, 200);
       let result;
       try {
-        // A mix reply is held to the same size as a pasted one, while it streams.
-        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes: PASTED_DRAFT_BYTES, purpose: { prompt: prompt.id, draft: "mix" }, beforeCall: () => { current(); } });
+        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, purpose: { prompt: prompt.id, draft: kind }, beforeCall: () => { current(); } });
       } catch (error) {
         if (!draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
         throw error;
@@ -240,20 +254,33 @@ export function openEngine(options: EngineOptions) {
         clearInterval(watch);
         input.signal?.removeEventListener("abort", forward);
       }
-      const reply = parseReplyText(result.text, PASTED_DRAFT_BYTES);
-      return withWriteLock(options.home, () => {
+      const reply = result.text;
+      const record = (): SendRecord => ({
+        route: result.route,
+        model: result.model,
+        prompt: { id: "send", version: system.version, sha256: sha256(system.text) },
+        request: { prompt: { id: prompt.id, version: prompt.version }, sha256: input.sha256 },
+        replySha256: sha256(reply),
+        usage: result.usage,
+        sentAt: Date.now(),
+      });
+      // The request is shown again first, so a reply only lands on the draft as it stood when it was asked for.
+      const applying = () => {
         if (!draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
         shown();
-        const record: SendRecord = {
-          route: result.route,
-          model: result.model,
-          prompt: { id: "send", version: system.version, sha256: sha256(system.text) },
-          request: { prompt: { id: prompt.id, version: prompt.version }, sha256: input.sha256 },
-          replySha256: sha256(result.text),
-          usage: result.usage,
-          sentAt: Date.now(),
-        };
-        return { draft: validateMix(options.home, options.homes.skillRoots, id, reply, record), send: record };
+      };
+      if (input.review) {
+        const review = input.review;
+        return draftStep("check the draft", () => {
+          applying();
+          const send = record();
+          return { check: checkDraft(id, { kind: review, reply }, send), send };
+        });
+      }
+      return draftStep("validate the reply", () => {
+        applying();
+        const send = record();
+        return { draft: validateReply(id, reply, send), send };
       });
     },
     list() {
@@ -770,10 +797,6 @@ export function openEngine(options: EngineOptions) {
       }
     },
   };
-  // A draft step's file system failure is named by the step and the system's error code, never by a path: a draft's
-  // paths and the library's may hold names a request never shows. A step that finished keeps its result when
-  // releasing the write lock fails afterwards, with the trouble reported beside it.
-  const draftStep = <T>(operation: string, run: () => T): T => fileStep(operation, () => withWriteLock(options.home, run, (result) => withLockWarning(result)));
   return {
     ...engine,
     add: (...args: Parameters<typeof engine.add>) => withWriteLock(options.home, () => engine.add(...args)),

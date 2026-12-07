@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { attachReview, describeBlockers } from "./checks.ts";
 import { AGENTS } from "./compatibility.ts";
-import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
+import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecycle.ts";
 import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, findingsText, finishRequest, restoreCleanedLines, safePathLabel, shareFiles, type DraftRequest, type SharedFile } from "./draft-requests.ts";
 import { describeTree, directory, listTree, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
 import { packDir } from "./paths.ts";
@@ -36,6 +36,8 @@ export interface BuildDraft {
   // Replies validated so far: the first build reply and each fix reply.
   rounds: number;
   preview: BuildPreview | null;
+  // One record per Send whose reply this draft took, kept in the same write as the reply.
+  sends?: unknown[];
 }
 
 export type BuiltWithAi = NonNullable<PackRecord["builtWithAi"]>;
@@ -257,7 +259,7 @@ function removeLeftovers(dir: string, keep: string | null): boolean {
 // Each reply is written into a new revision folder and checked there. Saving draft.json is the one step that makes
 // it the preview, so until then the earlier preview, its files and findings stay as they were: a refused reply,
 // a failed save or a stopped validate leaves the draft as it stood.
-export function validateBuild(home: string, id: string, raw: unknown): BuildDraft {
+export function validateBuild(home: string, id: string, raw: unknown, send?: unknown): BuildDraft {
   const draft = readCurrent(home, id);
   const reply = parseFilesReply(replyValue(raw));
   checkReply(reply, draft.buildKind);
@@ -302,7 +304,7 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
       const added = reply.files.findIndex((file) => newParts.has(file.path) && !keptPaths.has(file.path));
       if (added >= 0) throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${added}] is a part of the plugin`);
     }
-    result = { ...draft, preview: { ...preview, name: reply.name, description: reply.description }, rounds: draft.rounds + 1 };
+    result = { ...draft, preview: { ...preview, name: reply.name, description: reply.description }, rounds: draft.rounds + 1, ...withSend(draft, send) };
     save(home, result);
     saved = true;
   } finally {
@@ -356,13 +358,13 @@ function currentPreview(home: string, draft: BuildDraft): BuildPreview {
   return draft.preview;
 }
 
-export function checkBuild(home: string, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
+export function checkBuild(home: string, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: unknown) {
   const draft = readCurrent(home, id);
   const preview = currentPreview(home, draft);
   let checks = runChecks(home, preview);
   if (review) checks = attachReview(checks, review.kind, review.reply);
   preview.checks = checks;
-  save(home, draft);
+  save(home, { ...draft, ...withSend(draft, send) });
   return { id, kind: "build" as const, selection: preview.selection, ...checks };
 }
 

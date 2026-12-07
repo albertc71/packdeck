@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -565,6 +566,8 @@ export interface DraftRequest {
   id: string;
   kind: "build" | "fix" | "security" | "compatibility";
   prompt: { id: PromptId; version: number; text: string };
+  // Of prompt.text as UTF-8. packdeck send renders the request again and refuses any other text.
+  sha256: string;
   shared: { path: string; bytes: number }[];
   omitted: Omitted[];
   reply: string;
@@ -1354,6 +1357,7 @@ export function finishRequest(
     id,
     kind,
     prompt: { ...rendered, text },
+    sha256: createHash("sha256").update(text, "utf8").digest("hex"),
     shared: shared.map((file) => ({ path: clean(file.path), bytes: Buffer.byteLength(file.text, "utf8") })),
     omitted: omitted.map((item) => ({ path: clean(item.path), reason: item.reason })),
     reply,

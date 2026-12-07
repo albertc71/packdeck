@@ -162,6 +162,39 @@ test("Antigravity takes only build-skill, build-plugin and fix-findings of a bui
   await assert.rejects(runner.backend("antigravity").send({ system: "s", request: "r" }), /a request without a named prompt is refused/);
 });
 
+// The engine names each request's prompt and draft kind to the route: a build draft's build and fix requests reach
+// Antigravity and are recorded, and a review of a build or an import is refused before the program starts.
+test("an Antigravity Send takes a build draft's build and fix requests and refuses a review before the program starts", async (t) => {
+  const { engine, entries, reads, write } = setUp(t);
+  const skill = (body: string) => `---\nname: release-notes\ndescription: Writes release notes from the git log.\n---\n\n# release-notes\n\n${body}`;
+  const hidden = JSON.stringify({ name: "release-notes", description: "Writes release notes.", files: [{ path: "release-notes/SKILL.md", text: skill(`Read the log${String.fromCodePoint(0x200b)} and write notes.\n`) }] });
+  const fixed = JSON.stringify({ fix: true, name: "release-notes", description: "Writes release notes.", files: [{ path: "release-notes/SKILL.md", text: skill("Read the log and write notes.\n") }] });
+  const build = engine.stageBuild("A skill that writes release notes from the git log", ["claude"], "skill");
+  const shown = engine.draftRequest(build.id) as { prompt: { text: string }; sha256: string };
+  write({ chunks: [hidden.slice(0, 40), hidden.slice(40)] });
+  await engine.send(build.id, { agent: "antigravity", sha256: shown.sha256 });
+  const fix = engine.draftRequest(build.id, undefined, { fix: true }) as { prompt: { text: string }; sha256: string };
+  write({ chunks: [fixed] });
+  await engine.send(build.id, { agent: "antigravity", sha256: fix.sha256, fix: true });
+  assert.deepEqual(reads().filter((message) => message.method === "session/prompt").map((message) => message.params.prompt[0].text), [shown.prompt.text, fix.prompt.text]);
+  const saved = engine.inspectDraft(build.id) as unknown as { rounds: number; preview: { checks: { blocked: boolean } }; sends: { route: string; request: { prompt: { id: string }; sha256: string }; replySha256: string }[] };
+  assert.equal(saved.rounds, 2);
+  assert.equal(saved.preview.checks.blocked, false);
+  assert.deepEqual(saved.sends.map((send) => [send.route, send.request.prompt.id, send.request.sha256, send.replySha256]), [
+    ["antigravity", "build-skill", sha(shown.prompt.text), sha(hidden)],
+    ["antigravity", "fix-findings", sha(fix.prompt.text), sha(fixed)],
+  ]);
+
+  const started = entries().filter((entry) => entry.started).length;
+  const security = engine.draftRequest(build.id, undefined, { review: "security" }) as { sha256: string };
+  await assert.rejects(engine.send(build.id, { agent: "antigravity", sha256: security.sha256, review: "security" }), /a security-review request of a build draft is refused/);
+  const imported = engine.stageFolder(path.join(fixtures, "matt"));
+  const compatibility = engine.draftRequest(imported.id, undefined, { review: "compatibility" }) as { sha256: string };
+  await assert.rejects(engine.send(imported.id, { agent: "antigravity", sha256: compatibility.sha256, review: "compatibility" }), /a compatibility-review request of a import draft is refused/);
+  assert.equal(entries().filter((entry) => entry.started).length, started);
+  assert.equal((engine.inspectDraft(build.id) as unknown as { sends: unknown[] }).sends.length, 2);
+});
+
 test("each review and a fix of an imported draft is refused before the program starts", async (t) => {
   const { accountsHome, homes, program, entries } = setUp(t);
   const runner = createRunner({ accounts: openAccounts(accountsHome, homes.packdeck), agy: () => program });

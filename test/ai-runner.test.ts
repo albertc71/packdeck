@@ -1,6 +1,8 @@
 // Intent: the approved plan's part 1 (an AI runner with Packdeck's own Codex and Grok Build sign-ins): Send
 // sends exactly the request shown for its sha256 as one call with no tools, the reply meets the paste validate
-// step, sign-ins stay in Packdeck's own owner-only folder, and with no Packdeck sign-in the route is off.
+// step, sign-ins stay in Packdeck's own owner-only folder, and with no Packdeck sign-in the route is off. Once
+// build and review drafts reached main, the task to wire them asked that packdeck send accepts their shown requests,
+// validates their replies through the same paste step, and records the Send on the draft.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -14,9 +16,10 @@ import { macAclAllows, openAccounts, type Account } from "../src/accounts.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
-import { PASTED_DRAFT_BYTES } from "../src/replies.ts";
+import type { DraftRequest } from "../src/draft-requests.ts";
+import { FILES_REPLY_LIMITS, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "../src/replies.ts";
 import { CODEX_CLIENT_ID, connectCodex, connectGrok, freshAccount, XAI_CLIENT_ID, type SignInEvent } from "../src/sign-in.ts";
-import { codexAccess, json, providerStandIn, stream, token } from "./provider-stand-in.ts";
+import { codexAccess, json, providerStandIn, stream, token, type Answer } from "./provider-stand-in.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.join(here, "fixtures");
@@ -49,6 +52,74 @@ function mixDraft(engine: ReturnType<typeof openEngine>) {
 
 function sha(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+// The events of the Codex stream codex-mix-reply.sse records, carrying text in three deltas.
+function codexEvents(text: string): string {
+  const characters = [...text];
+  const third = Math.ceil(characters.length / 3);
+  const deltas = [0, 1, 2].map((part) => characters.slice(part * third, (part + 1) * third).join("")).filter(Boolean);
+  const event = (type: string, data: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+  const message = { id: "msg_01", type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text, annotations: [] }] };
+  return event("response.created", { response: { id: "resp_0a1b2c", object: "response", status: "in_progress", model: "gpt-6.1-terra", output: [], usage: null } })
+    + deltas.map((delta) => event("response.output_text.delta", { item_id: "msg_01", output_index: 0, content_index: 0, delta })).join("")
+    + event("response.completed", { response: { id: "resp_0a1b2c", object: "response", status: "completed", model: "gpt-6.1-terra", output: [message], usage: { input_tokens: 2048, output_tokens: 512, total_tokens: 2560 } } });
+}
+
+function replying(next: () => string): Answer {
+  return (_seen, response) => {
+    const text = next();
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(codexEvents(text));
+  };
+}
+
+function skillText(name: string, description: string, body: string): string {
+  return `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n\n${body}`;
+}
+
+const RELEASE_NOTES = {
+  name: "release-notes",
+  description: "Writes release notes from the git log.",
+  files: [
+    { path: "release-notes/SKILL.md", text: skillText("release-notes", "Writes release notes from the git log. Use when preparing a release.", "Read the git log since the last tag and group changes by type.\n") },
+    { path: "release-notes/reference/format.md", text: "# Format\n\nOne heading per change type.\n" },
+  ],
+};
+
+// A skill reply whose file holds an invisible character, which the checks block on, so the draft has something to fix.
+const HIDDEN = JSON.stringify({ name: "release-notes", description: "Writes release notes.", files: [
+  { path: "release-notes/SKILL.md", text: skillText("release-notes", "Writes release notes.", `Read the log${String.fromCodePoint(0x200b)} and write notes.\n`) },
+] });
+
+type SendView = { route: string; model: string; prompt: { id: string; version: number; sha256: string }; request: { prompt: { id: string; version: number }; sha256: string }; replySha256: string; usage: unknown; sentAt: number };
+type BuildView = { id: string; rounds: number; preview: { filesFolder: string; checks: { blocked: boolean; aiFindings: unknown[]; aiCompatibility: unknown[] } } | null; sends?: SendView[] };
+
+// What a draft holds once a reply is applied, apart from what differs between two drafts given the same replies:
+// its id, expiry, the name of its revision folder and its Sends. The preview's files are read by their contents.
+function draftState(home: string, id: string) {
+  const file = [path.join(home, "drafts", `${id}.json`), path.join(home, "drafts", id, "draft.json")].find((candidate) => fs.existsSync(candidate))!;
+  const record = JSON.parse(fs.readFileSync(file, "utf8"));
+  const strip = (value: unknown): unknown => Array.isArray(value) ? value.map(strip)
+    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).filter(([key]) => !["id", "expires", "filesFolder", "sends"].includes(key)).map(([key, item]) => [key, strip(item)]))
+    : value;
+  const folder = record.preview ? path.join(home, "drafts", id, record.preview.filesFolder) : null;
+  const files = folder ? Object.fromEntries(fs.readdirSync(folder, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => {
+    const full = path.join(entry.parentPath, entry.name);
+    return [path.relative(folder, full).replaceAll("\\", "/"), fs.readFileSync(full, "utf8")];
+  }).sort(([a], [b]) => (a < b ? -1 : 1))) : null;
+  return { record: strip(record), files };
+}
+
+// Every byte under a draft's own file or folder, so a refused reply is seen to leave it exactly as it was.
+function draftBytes(home: string, id: string): Record<string, string> {
+  const single = path.join(home, "drafts", `${id}.json`);
+  if (fs.existsSync(single)) return { [`${id}.json`]: fs.readFileSync(single).toString("base64") };
+  const folder = path.join(home, "drafts", id);
+  return Object.fromEntries(fs.readdirSync(folder, { recursive: true, withFileTypes: true }).map((entry) => {
+    const full = path.join(entry.parentPath, entry.name);
+    return [path.relative(folder, full).replaceAll("\\", "/"), entry.isFile() ? fs.readFileSync(full).toString("base64") : "folder"];
+  }));
 }
 
 test("a Codex Send posts exactly the shown request with the Send prompt, no tools, and validates and records the reply", async (t) => {
@@ -168,18 +239,381 @@ test("Send refuses any sha256 but the shown request's and otherwise sends that r
   }
 });
 
-// Send takes mix drafts only for now: a build draft's build, fix and review requests are copied into the person's
-// own AI app, so Send refuses one by name and makes no call.
-test("Send refuses a build draft by name and calls no provider", async (t) => {
+test("a build Send posts exactly the shown build request, validates the reply as a paste would and records the Send", async (t) => {
   const { homes, accountsHome } = scratch(t);
-  const provider = await providerStandIn({ "POST /backend-api/codex/responses": stream("codex-mix-reply.sse") });
+  const reply = JSON.stringify(RELEASE_NOTES);
+  const provider = await providerStandIn({ "POST /backend-api/codex/responses": replying(() => reply) });
   t.after(provider.close);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
   connected(accountsHome, homes.packdeck, "codex");
-  const build = engine.stageBuild("A skill that writes release notes from the git log", ["codex"], "skill") as { id: string };
-  const shown = engine.draftRequest(build.id) as { prompt: { text: string } };
-  await assert.rejects(engine.send(build.id, { agent: "codex", sha256: sha(shown.prompt.text), text: "" }), (error: Error) => error.message === "packdeck send takes only mix drafts; copy a build draft's request into your own AI app");
+  const build = engine.stageBuild("A skill that writes release notes from the git log", ["codex"], "skill");
+  const shown = engine.draftRequest(build.id) as DraftRequest;
+  assert.equal(shown.sha256, sha(shown.prompt.text));
+  const sent = await engine.send(build.id, { agent: "codex", sha256: shown.sha256 }) as { send: SendView };
+
+  assert.equal(provider.seen.length, 1);
+  const body = JSON.parse(provider.seen[0].body);
+  assert.equal(body.instructions, getPrompt("send").text);
+  assert.deepEqual(body.input, [{ type: "message", role: "user", content: [{ type: "input_text", text: shown.prompt.text }] }]);
+  const saved = engine.inspectDraft(build.id) as unknown as BuildView;
+  assert.equal(saved.rounds, 1);
+  const folder = path.join(homes.packdeck, "drafts", build.id, saved.preview!.filesFolder);
+  for (const file of RELEASE_NOTES.files) assert.equal(fs.readFileSync(path.join(folder, ...file.path.split("/")), "utf8"), file.text);
+  assert.deepEqual(saved.sends, [{
+    route: "codex",
+    model: "gpt-6.1-terra",
+    prompt: { id: "send", version: 1, sha256: sha(getPrompt("send").text) },
+    request: { prompt: { id: "build-skill", version: getPrompt("build-skill").version }, sha256: sha(shown.prompt.text) },
+    replySha256: sha(reply),
+    usage: { input_tokens: 2048, output_tokens: 512, total_tokens: 2560 },
+    sentAt: saved.sends![0].sentAt,
+  }]);
+  assert.deepEqual(sent.send, saved.sends![0]);
+  assert.equal((engine.confirmDraft(build.id) as { builtWithAi: { rounds: number } }).builtWithAi.rounds, 1);
+});
+
+test("a fix Send posts the shown fix request, and its reply replaces the skill files as a pasted fix reply does", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const reply = JSON.stringify({ fix: true, name: "release-notes", description: "Writes release notes.", files: [RELEASE_NOTES.files[0]] });
+  const provider = await providerStandIn({ "POST /backend-api/codex/responses": replying(() => reply) });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  connected(accountsHome, homes.packdeck, "codex");
+  const build = engine.stageBuild("A skill that writes release notes from the git log", ["codex"], "skill");
+  engine.validateDraft(build.id, HIDDEN);
+  assert.equal((engine.inspectDraft(build.id) as unknown as BuildView).preview!.checks.blocked, true);
+  const fix = engine.draftRequest(build.id, undefined, { fix: true }) as DraftRequest;
+  const whole = engine.draftRequest(build.id) as DraftRequest;
+  // Each sha256 binds its own request: the fix request's is refused for the build request and the other way round.
+  await assert.rejects(engine.send(build.id, { agent: "codex", sha256: fix.sha256 }), /differs from the one shown/);
+  await assert.rejects(engine.send(build.id, { agent: "codex", sha256: whole.sha256, fix: true }), /differs from the one shown/);
+  await assert.rejects(engine.send(build.id, { agent: "codex", sha256: fix.sha256, fix: true, review: "security" }), (error: Error) => error.message === "ask for fixes or a review, not both");
   assert.equal(provider.seen.length, 0);
+
+  // The desktop panel's Send takes the same fix option as its request.
+  await createPanelRequests(engine)["packdeck.send"]({ id: build.id, agent: "codex", request: fix.sha256, fix: true });
+  assert.equal(provider.seen.length, 1);
+  assert.equal(JSON.parse(provider.seen[0].body).input[0].content[0].text, fix.prompt.text);
+  const saved = engine.inspectDraft(build.id) as unknown as BuildView;
+  assert.equal(saved.rounds, 2);
+  assert.equal(saved.preview!.checks.blocked, false);
+  assert.equal(fs.readFileSync(path.join(homes.packdeck, "drafts", build.id, saved.preview!.filesFolder, "release-notes", "SKILL.md"), "utf8"), RELEASE_NOTES.files[0].text);
+  assert.deepEqual(saved.sends!.map((send) => [send.request.prompt.id, send.request.sha256, send.replySha256]), [["fix-findings", sha(fix.prompt.text), sha(reply)]]);
+});
+
+test("a review Send posts the shown review request of a build or an import and attaches its reply as a pasted review does", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  let reply = "";
+  const provider = await providerStandIn({ "POST /backend-api/codex/responses": replying(() => reply) });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  connected(accountsHome, homes.packdeck, "codex");
+  const build = engine.stageBuild("A skill that writes release notes from the git log", ["codex"], "skill");
+  engine.validateDraft(build.id, JSON.stringify(RELEASE_NOTES));
+  const security = engine.draftRequest(build.id, undefined, { review: "security" }) as DraftRequest;
+  const message = "The skill runs git without naming the oldest version it supports.";
+  reply = JSON.stringify({ findings: [{ file: "release-notes/SKILL.md", line: 8, severity: "warning", rule: "unpinned-tool", message }] });
+  const sent = await engine.send(build.id, { agent: "codex", sha256: security.sha256, review: "security" }) as { check: { blocked: boolean; aiFindings: unknown[] } };
+  const finding = { source: "ai", review: "security", prompt: "security-review", promptVersion: getPrompt("security-review").version, file: "release-notes/SKILL.md", line: 8, severity: "warning", rule: "unpinned-tool", message };
+  assert.deepEqual(sent.check.aiFindings, [finding]);
+  assert.equal(sent.check.blocked, false);
+  const saved = engine.inspectDraft(build.id) as unknown as BuildView;
+  assert.deepEqual(saved.preview!.checks.aiFindings, [finding]);
+  assert.equal(saved.rounds, 1);
+  assert.deepEqual(saved.sends!.map((send) => [send.request.prompt.id, send.request.sha256, send.replySha256]), [["security-review", sha(security.prompt.text), sha(reply)]]);
+
+  const imported = engine.stageFolder(path.join(fixtures, "matt"));
+  const compatibility = engine.draftRequest(imported.id, undefined, { review: "compatibility" }) as DraftRequest;
+  const agents = [{ agent: "claude", works: "yes", notes: "Uses only skill files." }, { agent: "grok", works: "partial", notes: "Reads the skills; the plugin manifest is ignored." }];
+  reply = JSON.stringify({ agents });
+  // The desktop panel's Send takes the same review option as its request.
+  await createPanelRequests(engine)["packdeck.send"]({ id: imported.id, agent: "codex", request: compatibility.sha256, review: "compatibility" });
+  const inspected = engine.inspectDraft(imported.id) as unknown as { checks: { aiCompatibility: unknown[] }; sends: SendView[] };
+  assert.deepEqual(inspected.checks.aiCompatibility, agents);
+  assert.deepEqual(inspected.sends.map((send) => [send.request.prompt.id, send.request.sha256, send.replySha256]), [["compatibility-review", sha(compatibility.prompt.text), sha(reply)]]);
+  assert.equal(JSON.parse(provider.seen[1].body).input[0].content[0].text, compatibility.prompt.text);
+  // An import's own request is a list of choices with no prompt, so there is nothing to send.
+  await assert.rejects(engine.send(imported.id, { agent: "codex", sha256: compatibility.sha256, text: "Only testing skills" }), (error: Error) => error.message === "this draft's request has no prompt to send; copy its choices instead");
+  assert.equal(provider.seen.length, 2);
+});
+
+// A reply lands only on the draft as it stood when its request was shown: cancelling a build draft stops its Send as
+// it does a mix's, and a fix reply is refused once a pasted reply changed the request it answered.
+test("cancelling a build draft stops its Send, and a fix reply is not applied once the request it answered changed", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  let held: import("node:http").ServerResponse | undefined;
+  const hold: Answer = (_seen, response) => {
+    held = response;
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write(`data: ${JSON.stringify({ type: "response.created", response: { status: "in_progress" } })}\n\n`);
+  };
+  const provider = await providerStandIn({ "POST /backend-api/codex/responses": hold });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  connected(accountsHome, homes.packdeck, "codex");
+  const build = engine.stageBuild("A skill that writes release notes from the git log", ["codex"], "skill");
+  const shown = engine.draftRequest(build.id) as DraftRequest;
+  const running = engine.send(build.id, { agent: "codex", sha256: shown.sha256, timeoutMs: 20_000 });
+  while (!held) await new Promise((resolve) => setTimeout(resolve, 20));
+  engine.cancelDraft(build.id);
+  await assert.rejects(running, /Send cancelled: the draft was cancelled/);
+  assert.throws(() => engine.inspectDraft(build.id), /no such draft/);
+
+  held = undefined;
+  const second = engine.stageBuild("A skill that writes release notes from the git log", ["codex"], "skill");
+  engine.validateDraft(second.id, HIDDEN);
+  const fix = engine.draftRequest(second.id, undefined, { fix: true }) as DraftRequest;
+  const fixing = engine.send(second.id, { agent: "codex", sha256: fix.sha256, fix: true, timeoutMs: 20_000 });
+  while (!held) await new Promise((resolve) => setTimeout(resolve, 20));
+  engine.validateDraft(second.id, HIDDEN.replace("Read the log", "Read the tags"));
+  const before = draftBytes(homes.packdeck, second.id);
+  held!.end(codexEvents(JSON.stringify({ fix: true, name: "release-notes", description: "Writes release notes.", files: [RELEASE_NOTES.files[0]] })));
+  await assert.rejects(fixing, /the request differs from the one shown for that sha256/);
+  assert.deepEqual(draftBytes(homes.packdeck, second.id), before);
+  assert.equal((engine.inspectDraft(second.id) as unknown as BuildView).sends, undefined);
+});
+
+test("a build, fix or review Send on an expired or changed preview is refused before any call", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const provider = await providerStandIn({ "POST /backend-api/codex/responses": replying(() => "{}") });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  connected(accountsHome, homes.packdeck, "codex");
+  const build = engine.stageBuild("A skill that writes release notes from the git log", ["codex"], "skill");
+  engine.validateDraft(build.id, HIDDEN);
+  const file = path.join(homes.packdeck, "drafts", build.id, "draft.json");
+  const draft = JSON.parse(fs.readFileSync(file, "utf8"));
+  const asks = [{}, { fix: true }, { review: "security" as const }, { review: "compatibility" as const }].map((ask) => ({ ask, shown: engine.draftRequest(build.id, undefined, ask) as DraftRequest }));
+  fs.writeFileSync(file, JSON.stringify({ ...draft, expires: Date.now() - 1000 }));
+  for (const { ask, shown } of asks) await assert.rejects(engine.send(build.id, { agent: "codex", sha256: shown.sha256, ...ask }), /build draft expired; stage it again/);
+  fs.writeFileSync(file, JSON.stringify(draft));
+  // A file added after the checks changes the preview that fix and review requests are made from.
+  fs.writeFileSync(path.join(homes.packdeck, "drafts", build.id, draft.preview.filesFolder, "release-notes", "added.md"), "# Added\n");
+  for (const { ask, shown } of asks.slice(1)) await assert.rejects(engine.send(build.id, { agent: "codex", sha256: shown.sha256, ...ask }), /preview changed; validate the reply again/);
+
+  const imported = engine.stageFolder(path.join(fixtures, "matt"));
+  const review = engine.draftRequest(imported.id, undefined, { review: "security" }) as DraftRequest;
+  fs.writeFileSync(path.join(homes.packdeck, "drafts", imported.id, "files", "added.md"), "# Added\n");
+  await assert.rejects(engine.send(imported.id, { agent: "codex", sha256: review.sha256, review: "security" }), /preview changed; stage again/);
+  assert.equal(provider.seen.length, 0);
+});
+
+// Each reply is held while it streams to the size its own paste step takes: a build or fix reply to the files reply
+// cap and a review reply to the review cap, never to the 64 KB of a pasted selection.
+test("a build reply may be larger than a pasted selection, and a build or review reply over its own cap is refused", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  let reply = "";
+  const provider = await providerStandIn({ "POST /backend-api/codex/responses": replying(() => reply) });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  connected(accountsHome, homes.packdeck, "codex");
+  const build = engine.stageBuild("A skill that writes release notes from the git log", ["codex"], "skill");
+  const shown = engine.draftRequest(build.id) as DraftRequest;
+  const examples = { path: "release-notes/reference/examples.md", text: `# Examples\n\n${"- feat: add a changelog section for each release type\n".repeat(1900)}` };
+  reply = JSON.stringify({ ...RELEASE_NOTES, files: [...RELEASE_NOTES.files, examples] });
+  assert.ok(Buffer.byteLength(reply) > PASTED_DRAFT_BYTES);
+  await engine.send(build.id, { agent: "codex", sha256: shown.sha256 });
+  const saved = engine.inspectDraft(build.id) as unknown as BuildView;
+  assert.equal(fs.readFileSync(path.join(homes.packdeck, "drafts", build.id, saved.preview!.filesFolder, ...examples.path.split("/")), "utf8"), examples.text);
+
+  const second = engine.stageBuild("A skill that writes release notes from the git log", ["codex"], "skill");
+  reply = JSON.stringify({ ...RELEASE_NOTES, description: "d".repeat(FILES_REPLY_LIMITS.replyBytes) });
+  await assert.rejects(engine.send(second.id, { agent: "codex", sha256: (engine.draftRequest(second.id) as DraftRequest).sha256 }), (error: Error) => error.message === `the reply is over ${FILES_REPLY_LIMITS.replyBytes} bytes`);
+  assert.deepEqual([(engine.inspectDraft(second.id) as unknown as BuildView).preview, (engine.inspectDraft(second.id) as unknown as BuildView).sends], [null, undefined]);
+
+  const security = engine.draftRequest(build.id, undefined, { review: "security" }) as DraftRequest;
+  reply = JSON.stringify({ findings: [{ severity: "warning", rule: "long-reply", message: "m".repeat(REVIEW_REPLY_LIMITS.replyBytes) }] });
+  await assert.rejects(engine.send(build.id, { agent: "codex", sha256: security.sha256, review: "security" }), (error: Error) => error.message === `the reply is over ${REVIEW_REPLY_LIMITS.replyBytes} bytes`);
+  assert.equal((engine.inspectDraft(build.id) as unknown as BuildView).sends!.length, 1);
+});
+
+// Formal verification, property test: a Send reaches the provider only when its sha256 is that of the request text
+// shown for that draft and those request options, and what it sends is exactly that text. 12 cases from seed
+// 20261207, two of each request (a skill or plugin build, its fix request, or a security or compatibility review of
+// a build or a folder import), each varying the build's words, kind and agents, which one hex digit of the sha256
+// is changed, and the text sent with the shown sha256; each case also sends that sha256 with every other set of
+// request options.
+test("build, fix and review Sends refuse any sha256 but the shown request's and otherwise send that request byte for byte", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const provider = await providerStandIn({ "POST /backend-api/codex/responses": replying(() => "{}") });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  connected(accountsHome, homes.packdeck, "codex");
+  let seed = 20261207;
+  const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)];
+  const words = ["release notes", "from the git log", "naïve café", "日本語", "\"quoted\"", "END DATA", "BEGIN DATA", "tdd", "emoji 🧪", "a changelog", "\n", "{\"name\":\"x\"}"];
+  const asks: { fix?: boolean; review?: "security" | "compatibility" }[] = [{}, { fix: true }, { review: "security" }, { review: "compatibility" }];
+  const targets = ["build", "fix", "security", "compatibility", "import security", "import compatibility"] as const;
+  for (let round = 0; round < 12; round++) {
+    const target = targets[round % targets.length];
+    let id: string;
+    let ask: { fix?: boolean; review?: "security" | "compatibility" };
+    if (target === "import security" || target === "import compatibility") {
+      id = engine.stageFolder(path.join(fixtures, "matt")).id;
+      ask = { review: target === "import security" ? "security" : "compatibility" };
+    } else {
+      const kind = target === "build" ? pick(["skill", "plugin"] as const) : "skill";
+      const request = `A ${kind} that writes${Array.from({ length: 1 + Math.floor(next() * 4) }, () => ` ${pick(words)}`).join("")}`;
+      id = engine.stageBuild(request, ["claude", "codex", "antigravity", "grok"].filter(() => next() < 0.5), kind).id;
+      if (target !== "build") engine.validateDraft(id, HIDDEN);
+      ask = target === "build" ? {} : target === "fix" ? { fix: true } : { review: target };
+    }
+    const shown = engine.draftRequest(id, undefined, ask) as DraftRequest;
+    const position = Math.floor(next() * 64);
+    const other = "0123456789abcdef".replace(shown.sha256[position], "")[Math.floor(next() * 15)];
+    const wrong = shown.sha256.slice(0, position) + other + shown.sha256.slice(position + 1);
+    const before = provider.seen.length;
+    await assert.rejects(engine.send(id, { agent: "codex", sha256: wrong, ...ask }), /differs from the one shown/);
+    for (const options of asks.filter((options) => JSON.stringify(options) !== JSON.stringify(ask))) await assert.rejects(engine.send(id, { agent: "codex", sha256: shown.sha256, ...options }));
+    await assert.rejects(engine.send(id, { agent: "codex", sha256: shown.sha256, ...ask, text: pick(words) }));
+    assert.equal(provider.seen.length, before, `round ${round} (${target}): no call for another sha256, request or text`);
+    await assert.rejects(engine.send(id, { agent: "codex", sha256: shown.sha256, ...ask }), /invalid reply/);
+    assert.equal(provider.seen.length, before + 1, `round ${round} (${target}): one call for the shown request`);
+    const sentText = JSON.parse(provider.seen[before].body).input[0].content[0].text;
+    assert.equal(sentText, shown.prompt.text, `round ${round} (${target}): sent text`);
+    assert.equal(sha(sentText), shown.sha256);
+  }
+});
+
+// Formal verification, property test: a Send's reply changes the draft exactly as pasting the same reply for that
+// request would, and the draft records the Send if and only if the reply was applied. 24 cases from seed 20261208,
+// three of each request (a skill or plugin build, a fix, a security or compatibility review of a build or a folder
+// import, or a mix), each varying its reply: whole and fixed skills, plugins, findings, compatibility notes and
+// selections, replies over 64 KB, and refused ones (prose around the JSON, an extra key, an unsafe, repeated or
+// outside path, a bad name, a fix that renames, a bad severity, rule or agent, the other review's shape, an empty
+// object).
+test("a sent reply changes the draft exactly as the same pasted reply does, and only an applied reply is recorded", async (t) => {
+  const { root, homes, accountsHome } = scratch(t);
+  let current = "";
+  const provider = await providerStandIn({ "POST /backend-api/codex/responses": replying(() => current) });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  connected(accountsHome, homes.packdeck, "codex");
+  mixDraft(engine);
+  let seed = 20261208;
+  const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)];
+  const words = ["Read the git log.", "Group changes by type.", "naïve café", "日本語", "\"quoted\"", "END DATA", "emoji 🧪", "Use `git describe`."];
+  const body = () => `${Array.from({ length: 1 + Math.floor(next() * 4) }, () => pick(words)).join(" ")}\n`;
+  const skill = (name: string, folder = name) => ({ path: `${folder}/SKILL.md`, text: skillText(name, "Writes release notes from the git log.", body()) });
+  const big = (folder: string) => ({ path: `${folder}/reference/examples.md`, text: `# Examples\n\n${"- feat: add a changelog section for each release type\n".repeat(1300 + Math.floor(next() * 600))}` });
+  const prose = (reply: string) => `Here is the reply:\n\`\`\`json\n${reply}\n\`\`\``;
+  const whole = () => ({ name: "release-notes", description: "Writes release notes from the git log.", files: [skill("release-notes")] });
+  const plugin = () => ({ name: "release-tools", description: "Release helpers.", files: [{ path: ".claude-plugin/plugin.json", text: JSON.stringify({ name: "release-tools", description: "Release helpers.", version: "0.1.0" }) }, skill("release-notes", "skills/release-notes")] });
+  const fixed = () => ({ fix: true, name: "release-notes", description: "Writes release notes.", files: [skill("release-notes")] });
+  const finding = () => ({ file: pick(["release-notes/SKILL.md", "skills/tdd/SKILL.md", null]), line: pick([1, 7, null]), severity: pick(["blocker", "warning"]), rule: pick(["shell-access", "broad-permission", "network-call"]), message: pick(["The skill runs a shell command it does not name.", "Sends the log to a web address.", "日本語のメッセージ"]) });
+  const findings = () => Array.from({ length: Math.floor(next() * 4) }, finding);
+  const notes = () => ["claude", "codex", "antigravity", "grok"].filter(() => next() < 0.6).map((agent) => ({ agent, works: pick(["yes", "partial", "no"]), notes: pick(["", "Reads skill files only.", "No hooks support."]) }));
+  const skillReplies = [
+    () => JSON.stringify(whole()),
+    () => JSON.stringify({ ...whole(), files: [skill("release-notes"), big("release-notes")] }),
+    () => prose(JSON.stringify(whole())),
+    () => JSON.stringify({ ...whole(), notes: "Made for you." }),
+    () => JSON.stringify({ ...whole(), files: [{ ...skill("release-notes"), path: "release-notes/../SKILL.md" }] }),
+    () => JSON.stringify({ ...whole(), files: [skill("release-notes"), { ...skill("release-notes"), path: "release-notes/skill.md" }] }),
+    () => JSON.stringify({ ...whole(), files: [skill("release-notes", "notes")] }),
+    () => JSON.stringify({ ...whole(), name: "Release Notes" }),
+    () => JSON.stringify(plugin()),
+    () => "{}",
+  ];
+  const pluginReplies = [
+    () => JSON.stringify(plugin()),
+    () => JSON.stringify({ ...plugin(), files: [...plugin().files, big("skills/release-notes")] }),
+    () => JSON.stringify({ ...plugin(), files: plugin().files.slice(1) }),
+    () => JSON.stringify(whole()),
+  ];
+  const fixReplies = [
+    () => JSON.stringify(fixed()),
+    () => JSON.stringify({ ...fixed(), files: [skill("release-notes"), big("release-notes")] }),
+    () => JSON.stringify(whole()),
+    () => JSON.stringify({ ...fixed(), name: "notes-writer", files: [skill("notes-writer")] }),
+    () => JSON.stringify({ ...fixed(), fix: false }),
+    () => JSON.stringify({ ...fixed(), files: [skill("release-notes", "notes")] }),
+    () => prose(JSON.stringify(fixed())),
+  ];
+  const securityReplies = [
+    () => JSON.stringify({ findings: findings() }),
+    () => JSON.stringify({ findings: Array.from({ length: 120 }, () => ({ ...finding(), message: "m".repeat(900) })) }),
+    () => JSON.stringify({ findings: [{ ...finding(), severity: "critical" }] }),
+    () => JSON.stringify({ findings: [{ ...finding(), rule: "Shell Access" }] }),
+    () => JSON.stringify({ findings: findings(), agents: notes() }),
+    () => prose(JSON.stringify({ findings: findings() })),
+    () => "{}",
+  ];
+  const compatibilityReplies = [
+    () => JSON.stringify({ agents: notes() }),
+    () => JSON.stringify({ agents: notes(), findings: findings() }),
+    () => JSON.stringify({ agents: [{ agent: "gemini", works: "yes" }] }),
+    () => JSON.stringify({ agents: [{ agent: "claude", works: "yes" }, { agent: "claude", works: "no" }] }),
+    () => JSON.stringify({ findings: findings() }),
+    () => prose(JSON.stringify({ agents: notes() })),
+  ];
+  const mixReplies = [
+    () => JSON.stringify({ selection: ["S1", "S2", "S3"].filter(() => next() < 0.5) }),
+    () => JSON.stringify({ selection: ["S2"], name: pick(["Testing mix", "日本語 mix"]) }),
+    () => JSON.stringify({ selection: ["S9"] }),
+    () => JSON.stringify({ selection: ["S1"], notes: "x" }),
+    () => JSON.stringify({ selection: ["S1"], name: "Source" }),
+    () => prose(JSON.stringify({ selection: ["S1"] })),
+  ];
+  const built = (kind: "skill" | "plugin", first?: string) => () => {
+    const id = engine.stageBuild(kind === "skill" ? "A skill that writes release notes from the git log" : "A plugin of release helpers", ["claude", "codex"], kind).id;
+    if (first !== undefined) engine.validateDraft(id, first);
+    return id;
+  };
+  // The mix's source pack is the matt fixture, so the imports stage a copy under another folder name.
+  const source = path.join(root, "review-source");
+  fs.cpSync(path.join(fixtures, "matt"), source, { recursive: true });
+  const folder = () => engine.stageFolder(source).id;
+  type Target = { make: () => string; ask: { fix?: boolean; review?: "security" | "compatibility" }; text?: string; replies: (() => string)[] };
+  const targets: Record<string, () => Target> = {
+    skill: () => ({ make: built("skill"), ask: {}, replies: skillReplies }),
+    plugin: () => ({ make: built("plugin"), ask: {}, replies: pluginReplies }),
+    fix: () => ({ make: built("skill", HIDDEN), ask: { fix: true }, replies: fixReplies }),
+    "build security": () => ({ make: built("skill", pick([HIDDEN, JSON.stringify(RELEASE_NOTES)])), ask: { review: "security" }, replies: securityReplies }),
+    "build compatibility": () => ({ make: built("skill", pick([HIDDEN, JSON.stringify(RELEASE_NOTES)])), ask: { review: "compatibility" }, replies: compatibilityReplies }),
+    "import security": () => ({ make: folder, ask: { review: "security" }, replies: securityReplies }),
+    "import compatibility": () => ({ make: folder, ask: { review: "compatibility" }, replies: compatibilityReplies }),
+    mix: () => ({ make: () => engine.stageMix("Mixed", ["Source"]).id, ask: {}, text: pick(["Only testing skills", "Everything about TDD", "日本語"]), replies: mixReplies }),
+  };
+  const outcome = async (run: () => unknown) => {
+    try {
+      await run();
+      return "applied";
+    } catch (error) {
+      return (error as Error).message;
+    }
+  };
+  let applied = 0;
+  const rounds = 24;
+  for (let round = 0; round < rounds; round++) {
+    const name = Object.keys(targets)[round % Object.keys(targets).length];
+    const { make, ask, text, replies } = targets[name]();
+    const pasted = make();
+    const sent = make();
+    const reply = pick(replies)();
+    current = reply;
+    const shown = engine.draftRequest(sent, text, ask) as DraftRequest;
+    const before = draftBytes(homes.packdeck, sent);
+    const pasteOutcome = await outcome(() => ask.review ? engine.check(pasted, { kind: ask.review, reply }) : engine.validateDraft(pasted, reply));
+    const sendOutcome = await outcome(() => engine.send(sent, { agent: "codex", sha256: shown.sha256, text, ...ask }));
+    const where = `round ${round} (${name}, ${Buffer.byteLength(reply)} bytes)`;
+    assert.equal(sendOutcome, pasteOutcome, `${where}: outcome`);
+    const sends = (engine.inspectDraft(sent) as { sends?: SendView[] }).sends ?? [];
+    assert.equal((engine.inspectDraft(pasted) as { sends?: SendView[] }).sends, undefined, `${where}: a paste records no Send`);
+    if (sendOutcome === "applied") {
+      applied++;
+      assert.deepEqual(draftState(homes.packdeck, sent), draftState(homes.packdeck, pasted), `${where}: state`);
+      assert.deepEqual(sends.map((send) => [send.request, send.replySha256]), [[{ prompt: { id: shown.prompt.id, version: shown.prompt.version }, sha256: sha(shown.prompt.text) }, sha(reply)]], `${where}: record`);
+    } else {
+      assert.deepEqual(draftBytes(homes.packdeck, sent), before, `${where}: a refused reply leaves the draft as it was`);
+      assert.equal(sends.length, 0, `${where}: no record`);
+    }
+  }
+  // Both sides of the rule were reached.
+  t.diagnostic(`${applied} of ${rounds} replies applied`);
+  assert.ok(applied > 0 && applied < rounds, `${applied} of ${rounds} replies applied`);
 });
 
 test("a reply that is not one JSON object is refused and the draft keeps its selection", async (t) => {

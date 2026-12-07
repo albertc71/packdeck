@@ -4,7 +4,7 @@ import path from "node:path";
 import { insideSource, libraryRoot, packFilesRoot, pluginSlug, reachedThroughLink, sameFolderSpelledPlainly, skillLinkName } from "./paths.ts";
 import { assertUniqueNames, INSTALLED_AUTHOR, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
-import { cleanExpiredDrafts, DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
+import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecycle.ts";
 import type { Homes, PackRecord, ProfileMember, SkillRecord } from "./types.ts";
 import { attachReview, buildReport, clashFindings, Collector, containedInventory, describeBlockers, LIMITS, scanTree, type CheckReport, type Finding } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
@@ -230,7 +230,7 @@ export function validateMix(home: string, roots: Roots, id: string, value: unkno
   if (new Set(links).size !== links.length) throw new PackdeckError("selected skills have conflicting names");
   draft.selection = normalized.map((choice) => choice.code);
   draft.checks = runChecks(home, roots, draft);
-  if (send !== undefined) draft.sends = [...(Array.isArray(draft.sends) ? draft.sends : []), send];
+  Object.assign(draft, withSend(draft, send));
   save(home, draft);
   return draft;
 }
