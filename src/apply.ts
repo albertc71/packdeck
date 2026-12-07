@@ -1186,6 +1186,10 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     // anything else is refused, never taken in its place.
     const stillAt = (place: string, file: Made): fs.BigIntStats => {
       inFolder(place);
+      return versionAt(place, file);
+    };
+    // The same, for a place whose folders were just checked.
+    const versionAt = (place: string, file: Made): fs.BigIntStats => {
       const stat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
       if (stat === undefined || !stat.isFile() || !isMade(file, stat) || mark(stat) !== observed.get(place)) throw new RouteChanged(name, "foreign");
       return stat;
@@ -1381,14 +1385,15 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       }
       for (const [file, { temp, wrote, bytes, last, mode }] of written) {
         const place = placeOf(file);
-        // The file that is to take the name first, then what the name holds now.
-        stillAt(placeOf(temp), wrote.made);
+        // The folders both names are in are checked first, so the last looks before the move are at the two files alone: the
+        // file that is to take the name, then what the name holds now. A change in the moment between those looks and the
+        // move is not seen; this is not a lock.
+        inFolder(placeOf(temp));
+        inFolder(place);
+        versionAt(placeOf(temp), wrote.made);
         const was = actual.get(file);
-        if (was !== undefined) stillAt(place, was.made);
-        else {
-          inFolder(place);
-          if (fs.lstatSync(place, { throwIfNoEntry: false }) !== undefined) throw new RouteChanged(name, "foreign");
-        }
+        if (was !== undefined) versionAt(place, was.made);
+        else if (fs.lstatSync(place, { throwIfNoEntry: false }) !== undefined) throw new RouteChanged(name, "foreign");
         fs.renameSync(placeOf(temp), place);
         changed = true;
         made.push(`${was === undefined ? "wrote" : "replaced"} ${file}`);
@@ -1837,20 +1842,23 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
   const instance: Instance | null = "instance" in folder ? folder.instance : folderStat && folderStat.isDirectory() && folderStat.birthtimeNs !== 0n ? { dev: String(folderStat.dev), ino: String(folderStat.ino), birth: String(folderStat.birthtimeNs) } : null;
   const next = `${place}.${randomBytes(8).toString("hex")}.next`;
   inParent(next);
-  const fd = fs.openSync(next, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o644);
+  // The record is Packdeck's own and private to its account. Its permissions are set on the handle rather than left to the
+  // create, since a folder's inherited default access list can take the place of the process's mask there; owner-only
+  // under the mask grants no more than either would. The record is held to these, not to what a look at it shows, which a
+  // change before that look would already carry.
+  const perm = 0o600 & ~process.umask();
+  const fd = fs.openSync(next, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), perm);
   // The fresh record as its handle last saw it once the whole record was written to it, and those bytes. Only that version
   // is put in place, taken as the record saved, or removed again; anything else at its name is left and named.
   let created: Made | undefined;
   let closing: fs.BigIntStats | undefined;
-  // The permissions the create asks for under the process's mask, never wider; the record is held to these, not to what a
-  // first look at it shows, which a change before that look would already carry.
-  const perm = 0o644 & ~process.umask();
   let written = Buffer.alloc(0);
   // The fresh record's version once it was read back as those bytes.
   let verified: string | undefined;
   let committed = false;
   try {
     try {
+      fs.fchmodSync(fd, perm);
       created = madeOf(fs.fstatSync(fd, { bigint: true }));
       const writeWhole = (bytes: Buffer) => {
         fs.ftruncateSync(fd, 0);
@@ -1888,14 +1896,14 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
     const ready = writtenVersion(next, created, closing, written, perm, inParent);
     if (ready === null || ready !== mark(closing)) throw new PackdeckError(`${next} is no longer the record Packdeck wrote`);
     verified = ready;
-    // At the move both sides are looked at, one straight after the other with nothing else between: the fresh record as the
-    // version read back, then the record there as the one read or last written. A path can only be looked at and then
-    // moved, not held while it moves, so a change in the moment between the last look and the move is not seen; the fresh
-    // record is read back again at its name after it, so a change to it there is.
+    // At the move the folder both names are in is checked first, then both sides are looked at, one straight after the other
+    // with nothing else between: the fresh record as the version read back, then the record there as the one read or last
+    // written. A path can only be looked at and then moved, not held while it moves, so a change in the moment between the
+    // last look and the move is not seen; the fresh record is read back again at its name after it, so a change to it there is.
     inParent(next);
+    inParent(place);
     const moving = fs.lstatSync(next, { bigint: true, throwIfNoEntry: false });
     if (moving === undefined || !moving.isFile() || !isMade(created, moving) || mark(moving) !== verified) throw new PackdeckError(`${next} is no longer the record Packdeck wrote`);
-    inParent(place);
     const there = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
     if (seen !== undefined ? there === undefined || mark(there) !== seen.record : there !== undefined && !there.isFile()) throw new PackdeckError(`${place} is not the record Packdeck read`);
     fs.renameSync(next, place);

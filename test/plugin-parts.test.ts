@@ -5016,6 +5016,40 @@ test("restore stopped by a failure to read back its record says what it changed 
   assert.ok(!message.includes("the record Packdeck last saved lists those changes"), message);
 });
 
+// Source: the choice to move the last file checks closer to replacement. Every folder check comes before the last looks at
+// the two files a move joins, so nothing but the look at the name being replaced falls between the look at the file that
+// takes it and the move.
+test("restore looks at nothing else between its last look at a replacement and its move", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const record = path.join(homes.packdeck, "generated", "published", "pd-work.json");
+  const calls: string[] = [];
+  for (const name of ["lstatSync", "statSync", "realpathSync", "openSync", "opendirSync", "readlinkSync"] as const) {
+    const real = fs[name] as (...args: unknown[]) => unknown;
+    t.mock.method(fs, name, (place: fs.PathLike | number, ...rest: unknown[]) => {
+      if (typeof place !== "number") calls.push(`${name} ${path.resolve(String(place))}`);
+      return real(place, ...rest);
+    });
+  }
+  const rename = fs.renameSync;
+  const moves: { from: string; to: string; at: number }[] = [];
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    moves.push({ from: path.resolve(String(from)), to: path.resolve(String(to)), at: calls.length });
+    calls.push(`renameSync ${path.resolve(String(from))}`);
+    rename(from, to);
+  });
+  engine.restore();
+  const replacements = moves.filter((move) => move.from.endsWith(".restore") || move.to === record);
+  assert.ok(replacements.some((move) => move.to === record), "the record was saved");
+  assert.ok(replacements.some((move) => move.from.endsWith(".restore")), "a plugin file was replaced");
+  for (const move of replacements) {
+    const last = calls.lastIndexOf(`lstatSync ${move.from}`, move.at);
+    assert.ok(last >= 0, move.from);
+    assert.deepEqual(calls.slice(last + 1, move.at), [`lstatSync ${move.to}`], `${move.from} -> ${move.to}`);
+  }
+});
+
 // Source: the round 86 review of Restore's records. A record is saved only in the folder it was read from: when that folder
 // is gone before the save, Restore makes no folder in its place, leaves the plugin as it is and names it.
 test("restore makes no record folder in place of the one it read its record from", (t) => {
