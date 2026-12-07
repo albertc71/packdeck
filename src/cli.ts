@@ -166,6 +166,8 @@ async function main(): Promise<void> {
       ...requestOptions(rest),
       model: flag(rest, "--model"),
       signal: controller.signal,
+      // A build reply this command validates counts as an agent's, as validate's does.
+      made: { agent: true },
     }));
     return;
   }

@@ -221,7 +221,7 @@ export function openEngine(options: EngineOptions) {
     // these request options, and the reply goes through the same validate or check step as a pasted reply. The
     // library lock is held only to read the request and to apply the reply, never across the call, so cancel can
     // remove the draft while it runs.
-    async send(id: string, input: { agent: string; sha256: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number }) {
+    async send(id: string, input: { agent: string; sha256: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker }) {
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
       const ask = { fix: input.fix, review: input.review };
@@ -286,7 +286,7 @@ export function openEngine(options: EngineOptions) {
       return draftStep("validate the reply", () => {
         applying();
         const send = record();
-        return { draft: validateReply(id, reply, send), send };
+        return { draft: validateReply(id, reply, send, input.made), send };
       });
     },
     list() {
