@@ -954,7 +954,14 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // Each skill file is matched to its pack's reading of it, by full path.
     const skillTexts = new Map<string, { text: TextFile; root: string }>();
     for (const { roots } of whole) for (const parts of roots) for (const text of parts.skills) skillTexts.set(path.resolve(parts.root, text.file), { text, root: parts.root });
-    const skills = profileSkills(profile, packs).flatMap((skill) => {
+    // A profile can list one pack twice; each skill folder is written once, since every file in the plugin is created afresh.
+    const listed = new Set<string>();
+    const skills = profileSkills(profile, packs).filter((skill) => {
+      const key = path.resolve(skill.directory);
+      if (listed.has(key)) return false;
+      listed.add(key);
+      return true;
+    }).flatMap((skill) => {
       const file = path.join(skill.directory, "SKILL.md");
       if (!fs.existsSync(file)) return [{ skill, text: null }];
       const known = skillTexts.get(path.resolve(file));
@@ -1353,8 +1360,12 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
           ...(unchecked.length > 0 ? [`Packdeck left ${unchecked.join(", ")} in it as ${unchecked.length === 1 ? "it is, an entry" : "they are, entries"} it could not show to be the ${unchecked.length === 1 ? "file" : "files"} it made there`] : []),
         ];
         if (said.length > 0 && error instanceof Error) {
-          const whole = `${said.join("; ")}, and a later Restore leaves ${own.length + unchecked.length === 1 ? "it" : "them"} as ${own.length + unchecked.length === 1 ? "it is" : "they are"}`;
-          if (error instanceof RouteChanged) error.cleanup = whole;
+          // What a later Restore does with these follows from the record it reads, so it is said only while the record on
+          // disk is one this Restore saved.
+          const later = recordKept ? `, and a later Restore leaves ${own.length + unchecked.length === 1 ? "it" : "them"} as ${own.length + unchecked.length === 1 ? "it is" : "they are"}` : "";
+          const whole = `${said.join("; ")}${later}`;
+          // A refused record already says what it left of its own, which is kept beside these.
+          if (error instanceof RouteChanged) error.cleanup = error.cleanup === undefined ? whole : `${error.cleanup}; ${whole}`;
           else error.message += `; ${whole}`;
         }
         throw error;
@@ -1751,7 +1762,6 @@ const OPEN_PLAIN = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.
 // thing its name may hold, null for nothing, so a Restore stopped part way leaves a record that still says what is there.
 const publishedRecord = (home: string, slug: string) => path.join(home, "generated", "published", `${slug}.json`);
 const RECORD_LIMIT = 16 << 20;
-const RECORD_MODE = 0o644;
 // The most a plugin may hold for Packdeck to check it as its own before changing it, whatever its record says, so one large
 // or crowded plugin cannot hold up Restore's other plugins.
 export const OWNERSHIP_LIMITS = { entries: 40_000, bytes: 400 * 1024 * 1024 };
@@ -1834,13 +1844,17 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
   // is put in place, taken as the record saved, or removed again; anything else at its name is left and named.
   let created: Made | undefined;
   let closing: fs.BigIntStats | undefined;
+  let perm = 0;
   let written = Buffer.alloc(0);
   // The fresh record's version once it was read back as those bytes.
   let verified: string | undefined;
   let committed = false;
   try {
     try {
-      created = madeOf(fs.fstatSync(fd, { bigint: true }));
+      const first = fs.fstatSync(fd, { bigint: true });
+      created = madeOf(first);
+      // The permissions the create gave the record under the process's mask, held from here on as the ones written.
+      perm = Number(first.mode & 0o7777n);
       const writeWhole = (bytes: Buffer) => {
         fs.ftruncateSync(fd, 0);
         writeAll(fd, bytes);
@@ -1861,8 +1875,6 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
         }
         if (stamped.dev !== folderStat.dev || stamped.mtimeNs <= folderStat.birthtimeNs) writeWhole(Buffer.from(recordText(record, null)));
       }
-      // The permissions are set rather than left to the creating process's mask, so the read-back holds them to one value.
-      fs.fchmodSync(fd, RECORD_MODE);
       closing = fs.fstatSync(fd, { bigint: true });
     } finally {
       try {
@@ -1876,23 +1888,25 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
     if (created === undefined || closing === undefined) throw new PackdeckError(`${next} is no longer the record Packdeck wrote`);
     // The fresh record is read back before it replaces the record there, and is put in place, or removed again, only as the
     // version that holds the very bytes written, as its handle last saw it.
-    const ready = writtenVersion(next, created, closing, written, RECORD_MODE, inParent);
+    const ready = writtenVersion(next, created, closing, written, perm, inParent);
     if (ready === null || ready !== mark(closing)) throw new PackdeckError(`${next} is no longer the record Packdeck wrote`);
     verified = ready;
-    inParent(place);
-    const there = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
-    if (seen !== undefined ? there === undefined || mark(there) !== seen.record : there !== undefined && !there.isFile()) throw new PackdeckError(`${place} is not the record Packdeck read`);
-    // The fresh record is looked at once more after the record there, last before the move, so the record there is replaced
-    // only by the version read back, not by one changed while the record there was checked.
+    // At the move both sides are looked at, one straight after the other with nothing else between: the fresh record as the
+    // version read back, then the record there as the one read or last written. A path can only be looked at and then
+    // moved, not held while it moves, so a change in the moment between the last look and the move is not seen; the fresh
+    // record is read back again at its name after it, so a change to it there is.
     inParent(next);
     const moving = fs.lstatSync(next, { bigint: true, throwIfNoEntry: false });
     if (moving === undefined || !moving.isFile() || !isMade(created, moving) || mark(moving) !== verified) throw new PackdeckError(`${next} is no longer the record Packdeck wrote`);
+    inParent(place);
+    const there = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
+    if (seen !== undefined ? there === undefined || mark(there) !== seen.record : there !== undefined && !there.isFile()) throw new PackdeckError(`${place} is not the record Packdeck read`);
     fs.renameSync(next, place);
     committed = true;
     // Some volumes change a file's change time as it is renamed, so the record is read back again under its own name: it is
     // taken as saved, and the next save held to it, only as the very file written, with the very bytes and permissions
     // written, seen unchanged across the read and still at its name.
-    const kept = writtenVersion(place, created, closing, written, RECORD_MODE, inParent);
+    const kept = writtenVersion(place, created, closing, written, perm, inParent);
     if (kept === null) throw new PackdeckError(`${place} is not the record Packdeck wrote`);
     if (seen !== undefined) seen.record = kept;
   } catch (error) {
