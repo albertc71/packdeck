@@ -110,6 +110,9 @@ export interface ExecPart {
   support: Map<string, Buffer>;
   // Support files the agent starts directly, which keep their execute permission.
   entryPoints: string[];
+  // The files or folders of the pack its command names under the plugin root, relative to it, whether or not Packdeck
+  // can switch it on: what it runs, never what sits beside that.
+  named: string[];
   hash: string;
   // Why Packdeck will never switch it on, or null.
   refused: string | null;
@@ -618,7 +621,7 @@ function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoi
   const refused = typeof support === "string" ? support : judged.refused;
   const kept = support && typeof support !== "string" ? support : null;
   const settled: Judged = refused ? { ...judged, refused, entryPoints: [], program: null, interpreter: null, runWith: null } : judged;
-  return { ...part, program: settled.program, runWith: settled.runWith ?? null, support: kept?.files ?? new Map(), entryPoints: settled.entryPoints, hash: hashOf(context, part, declared, settled, kept), refused };
+  return { ...part, program: settled.program, runWith: settled.runWith ?? null, support: kept?.files ?? new Map(), entryPoints: settled.entryPoints, named: judged.named, hash: hashOf(context, part, declared, settled, kept), refused };
 }
 
 const refusedAs = (refused: string): Judged => ({ refused, named: [], entryPoints: [], program: null });
