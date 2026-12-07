@@ -1,7 +1,7 @@
 // Small pieces the panel's screens share, all drawn from the design system.
 import * as React from "react"
 
-import { LayersIcon, LibraryIcon, PlusIcon, ScanLineIcon } from "@/components/icons"
+import { LayersIcon, LibraryIcon, LinkIcon, PlusIcon, ScanLineIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
@@ -20,6 +20,7 @@ export function Cap({ children, className = "" }: { children: React.ReactNode; c
 export function PackBadge({ pack }: { pack: Pack }) {
   if (pack.id.startsWith("installed:")) return null
   if (pack.libraryOnly) return <Badge variant="secondary">Library-only</Badge>
+  if (pack.builtWithAi) return <Badge variant="brand">Built with AI</Badge>
   if (pack.commit) return <Badge variant="secondary" className="font-mono text-[10.5px]">@{pack.commit.slice(0, 7)}</Badge>
   return <Badge variant="secondary">Local</Badge>
 }
@@ -108,7 +109,7 @@ export function EmptyView({ kind }: { kind: "profiles" | "library" }) {
         {!library && packs.length ? (
           <Button disabled={busy} onClick={actions.startCreate}><PlusIcon data-icon="inline-start" />Create first profile</Button>
         ) : (
-          <Button disabled={busy} onClick={actions.startAdd}><PlusIcon data-icon="inline-start" />Add pack to library</Button>
+          <Button disabled={busy} onClick={actions.startAdd}><LinkIcon data-icon="inline-start" />Add from link</Button>
         )}
         <Button variant="outline" disabled={busy} onClick={actions.scan}><ScanLineIcon data-icon="inline-start" />Scan installed skills</Button>
         {!library && !packs.length ? first : null}

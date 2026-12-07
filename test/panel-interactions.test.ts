@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import { openEngine } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
@@ -69,11 +70,23 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   const row = (name: string) => { const found = [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main')].find(node => node.querySelector('b')?.textContent === name); assert.ok(found, `Row ${name} exists`); return found; };
   // React wraps each input's value setter to track changes, so a test types through the prototype's setter, as the
   // browser does for a keypress; setting input.value directly would look like no change to React.
-  const type = (input: HTMLInputElement, value: string) => {
-    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+  const type = (input: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    const proto = input instanceof dom.window.HTMLTextAreaElement ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(input, value);
     input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   };
-  return { dir, requests, doc, button, nav, row, tick, holdSnapshot, type };
+  // AI Studio reads a thread and its draft after each answer, outside the busy request; this waits for what it draws.
+  const until = async (what: string, ready: () => unknown) => {
+    for (let i = 0; !ready(); i++) { assert.ok(i < 500, what); await new Promise(resolve => setTimeout(resolve, 2)); }
+  };
+  // Add from link with a folder: the Review composer stages it, and its checks are ready once Save is drawn.
+  const stage = async (source: string) => {
+    button('Add from link').click();
+    type(doc.querySelector<HTMLInputElement>('#input-source')!, source);
+    button('Stage for review').click();
+    await until('the staged folder shows its review', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Save to library'));
+  };
+  return { dir, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until, stage };
 }
 
 test('sidebar groups collisions from multiple shared skills', async t => {
@@ -83,7 +96,7 @@ test('sidebar groups collisions from multiple shared skills', async t => {
   const warnings = doc.querySelectorAll('#messages .warn');
   assert.equal(warnings.length, 1);
   assert.match(warnings[0].textContent!, /blast-radius/); assert.match(warnings[0].textContent!, /tdd/);
-  assert.ok(button('Inspect Daily')); assert.equal(doc.querySelectorAll('#nav button').length, 3);
+  assert.ok(button('Inspect Daily')); assert.equal(doc.querySelectorAll('#nav button').length, 4);
 });
 
 // The approved revamp plan found the clash notice's Inspect stuck disabled after a request that cleared another notice:
@@ -416,15 +429,18 @@ test('description reads follow the Library and never show a reply from before Re
   }
 });
 
-// SCR-290's panel showed the pack Add pack added and the profile Create made, once their request's snapshot was in.
-test('Add pack and Create profile show what they made after a slow snapshot', async t => {
-  const { requests, doc, button, nav, row, tick, holdSnapshot, type } = await setup(t);
+// SCR-290's panel showed what Add (now Save after Add from link) and Create made, once their request's snapshot was in.
+test('Save after Add from link and Create profile show what they made after a slow snapshot', async t => {
+  const { requests, doc, button, nav, row, tick, holdSnapshot, type, until, stage } = await setup(t);
   nav('library'); row('pstack').click();
-  button('Add pack').click();
-  type(doc.querySelector<HTMLInputElement>('#input-source')!, path.join(fixtures, 'lauren'));
+  await stage(path.join(fixtures, 'lauren'));
+  button('Check choices').click(); await tick();
+  await until('the checked choices allow Save', () => !button('Save to library').disabled);
   let release = holdSnapshot();
-  button('Add to library').click(); await tick();
-  release(); for (let i = 0; i < 5; i++) await tick();
+  button('Save to library').click(); await tick();
+  release();
+  await until('the saved thread says what it saved', () => doc.querySelector('[aria-label=Saved]')?.textContent?.includes('Saved to the library as lauren'));
+  button('Show in Skills').click();
   assert.equal(doc.querySelector('.detail h2')?.textContent, 'lauren');
 
   requests['packdeck.profile.create']({ name: 'Daily' });
@@ -443,7 +459,7 @@ for (const action of ['Scan', 'Add'] as const) {
   test(`no description read before ${action} is shown after it, even a late reply`, async t => {
     let epoch = 0;
     const epochOf: number[] = [], waiting: Array<() => void> = [];
-    const { doc, button, nav, row, tick, holdSnapshot, type } = await setup(t, (name, result, input) => {
+    const { doc, button, nav, row, tick, holdSnapshot, until, stage } = await setup(t, (name, result, input) => {
       if (name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
       const n = epochOf.push(epoch) - 1;
       return new Promise(resolve => waiting.push(() => resolve({ ...result, text: `---\ndescription: read-${n}\n---\n` })));
@@ -452,11 +468,16 @@ for (const action of ['Scan', 'Add'] as const) {
     nav('library'); row('matt').click(); await settle();
     waiting.shift()!(); await settle();
     assert.equal(waiting.length, 1, 'one description is shown and the next read is in flight');
-    if (action === 'Add') { button('Add pack').click(); type(doc.querySelector<HTMLInputElement>('#input-source')!, path.join(fixtures, 'lauren')); }
+    if (action === 'Add') {
+      await stage(path.join(fixtures, 'lauren'));
+      button('Check choices').click(); await settle();
+      await until('the checked choices allow Save', () => !button('Save to library').disabled);
+    }
     const release = holdSnapshot();
-    button(action === 'Scan' ? 'Scan installed agent skills' : 'Add to library').click(); epoch++;
+    button(action === 'Scan' ? 'Scan installed agent skills' : 'Save to library').click(); epoch++;
     waiting.shift()!(); await settle();
     release(); await settle();
+    if (action === 'Add') nav('library');
     row('matt').click(); await settle();
     while (waiting.length) { waiting.shift()!(); await settle(); }
     const shown = [...doc.querySelectorAll('.detail td .sub')].map(node => node.textContent!);
@@ -719,4 +740,142 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
   paletteInput.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   assert.equal(doc.querySelector('.command-palette'), null);
   assert.ok(doc.querySelector('.list'), 'Command Palette switched to By Harness / Pack');
+});
+
+// Intent: the captain asked to prompt an AI to build the skills and plugins people need, review and apply them from a
+// link with security ensured, and build that UI in the desktop app; the approved AI Studio plan shows each request
+// whole (prompt and version, bytes, sha256, what leaves) before Copy prompt, keeps Save off while a blocker stands and
+// offers Add to profile after Save, and marks saved builds Built with AI.
+const studioSkill = (name: string, body: string) => `---\nname: ${name}\ndescription: Writes release notes from the git log. Use when preparing a release.\n---\n\n# ${name}\n\n${body}`;
+const RELEASE_NOTES = { name: 'release-notes', description: 'Writes release notes from the git log.', files: [{ path: 'release-notes/SKILL.md', text: studioSkill('release-notes', 'Group the git log by change type.\n') }] };
+
+test('AI Studio builds a skill by copy and paste: the whole request, Save off while a blocker stands, a fix round, Save, Add to profile and the Built with AI badge', async t => {
+  const { requests, doc, button, nav, tick, type, until } = await setup(t);
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  button('Refresh').click(); await tick();
+  nav('studio');
+  const count = () => doc.querySelector('#nav [data-focus-key="nav:studio"] .count')?.textContent;
+  assert.equal(count(), '0');
+  assert.equal(button('Build skill').getAttribute('aria-pressed'), 'true');
+  type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
+  button('Make request').click();
+  await until('the request card shows', () => doc.querySelector('[aria-label=Request] pre'));
+  const card = () => doc.querySelector('[aria-label=Request]')!;
+  const text = card().querySelector('pre')!.textContent!;
+  assert.match(text, /A skill that writes release notes from the git log/);
+  assert.match(card().textContent!, /build-skill v2/);
+  assert.match(card().textContent!, new RegExp(`sha256 ${createHash('sha256').update(text, 'utf8').digest('hex')}`));
+  assert.match(card().textContent!, /What leaves: this text only; no files/);
+  assert.ok(button('Copy prompt'));
+  assert.equal(count(), '1');
+
+  // A reply whose skill hides a zero-width character is checked, kept and stops Save.
+  const hidden = { ...RELEASE_NOTES, files: [{ path: 'release-notes/SKILL.md', text: studioSkill('release-notes', `Read the log${String.fromCodePoint(0x200b)}.\n`) }] };
+  type(card().querySelector('textarea')!, JSON.stringify(hidden));
+  button('Check reply').click();
+  await until('the review shows its findings', () => doc.querySelector('[aria-label=Review] [aria-label=Findings]'));
+  const review = () => doc.querySelector('[aria-label=Review]')!;
+  assert.match(review().querySelector('[aria-label=Findings]')!.textContent!, /release-notes\/SKILL\.md.*Blocker.*line 8/s);
+  assert.match(review().textContent!, /Built with AI/);
+  assert.equal(button('Save to library').disabled, true);
+  assert.match(review().textContent!, /Save stays off while a blocker stands/);
+
+  button('Fix findings').click();
+  await until('the fix request shows', () => /fix-findings v\d/.test(doc.querySelector('[aria-label=Request]')?.textContent ?? ''));
+  type(card().querySelector('textarea')!, JSON.stringify({ fix: true, ...RELEASE_NOTES }));
+  button('Check reply').click();
+  await until('the fixed build may be saved', () => doc.querySelector('[aria-label=Review]') && !button('Save to library').disabled);
+  assert.equal(doc.querySelector('[aria-label=Request]'), null, 'the answered request is put away');
+  button('Save to library').click();
+  await until('the saved thread offers Add to profile', () => doc.querySelector('[aria-label=Saved]')?.textContent?.includes('Saved to the library as built:release-notes'));
+  assert.equal(count(), '0');
+  button('Add to profile').click();
+  await until('the pack is in Daily', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'In Daily'));
+  assert.deepEqual(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Daily').members, [{ packId: 'built:release-notes' }]);
+  assert.match(doc.querySelector('[aria-label="Thread history"]')!.textContent!, /Request build-skill v2.*Reply checked.*Request fix-findings.*Reply checked.*Saved to the library as built:release-notes/s);
+
+  nav('installed');
+  const built = [...doc.querySelectorAll('.skill-card')].find(node => node.textContent?.includes('release-notes'));
+  assert.ok(built, 'the saved skill is listed');
+  assert.match(built.textContent!, /Built with AI/);
+
+  nav('studio');
+  button('Delete thread').click();
+  await until('the thread is gone from the list', () => !doc.querySelector('.list .row-main'));
+});
+
+test('Add from link reviews a folder: source, version, license, findings by file and line, a works-in row, files in the reader, choices, then Save', async t => {
+  const { dir, requests, doc, button, nav, tick, until, stage } = await setup(t);
+  const folder = path.join(dir, 'review-me');
+  fs.cpSync(path.join(dir, 'matt'), folder, { recursive: true });
+  nav('library');
+  await stage(folder);
+  const review = doc.querySelector('[aria-label=Review]')!;
+  const id = requests['packdeck.draft.list']()[0].id;
+  const staged = requests['packdeck.draft.inspect']({ id });
+  assert.match(review.querySelector('dl')!.textContent!, new RegExp(`Source${folder.replace(/[\\.]/g, '\\$&')}`));
+  assert.match(review.querySelector('dl')!.textContent!, /Pinned versionlocal folder, not pinned/);
+  assert.match(review.querySelector('dl')!.textContent!, /LicenseNo license found/);
+  for (const finding of staged.checks.findings) assert.ok(review.querySelector('[aria-label=Findings]')!.textContent!.includes(finding.message), finding.message);
+  assert.deepEqual([...review.querySelectorAll('[aria-label="Works in"] [data-slot=badge]')].map(node => node.textContent), ['Claude Code: Works', 'Codex: Works', 'Antigravity: Works', 'Grok Build: Works']);
+
+  button('Open files').click(); await tick();
+  await until('the reader shows the draft file', () => doc.querySelector('.document'));
+  assert.match(doc.querySelector('[role=dialog]')!.textContent!, /Staged files, read before anything is saved/);
+  // The copy holds matt's three files and the settings.json setup put beside tdd's SKILL.md.
+  assert.equal([...doc.querySelectorAll('[role=tab]')].map(node => node.textContent).join(','), 'Rendered,Raw,Files4');
+  button('Close inspector').click();
+
+  // Only grill-with-docs is kept: the choice is checked before Save may keep it.
+  const tdd = [...review.querySelectorAll('label')].find(node => node.textContent?.startsWith('tdd'))!;
+  tdd.querySelector<HTMLButtonElement>('[role=checkbox]')!.click();
+  assert.equal(button('Save to library').disabled, true);
+  button('Check choices').click();
+  await until('the checked choice may be saved', () => !button('Save to library').disabled);
+  button('Save to library').click();
+  await until('the folder is saved', () => doc.querySelector('[aria-label=Saved]')?.textContent?.includes('Saved to the library as review-me'));
+  assert.deepEqual(requests['packdeck.snapshot']().packs.find((p: { id: string }) => p.id === 'review-me').skills.map((s: { name: string }) => s.name), ['grill-with-docs']);
+});
+
+test('Mix with AI beside New profile stages a mix, shows the mix request and saves the picked profile', async t => {
+  const { requests, doc, button, nav, tick, type, until } = await setup(t);
+  for (const [name, pack] of [['Daily', 'pstack'], ['Review', 'matt']]) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack }); }
+  button('Refresh').click(); await tick();
+  nav('profiles');
+  button('Mix with AI').click();
+  assert.equal(button('Mix profile').getAttribute('aria-pressed'), 'true');
+  type(doc.querySelector<HTMLInputElement>('form[aria-label="New thread"] input')!, 'Combined');
+  for (const label of doc.querySelectorAll('form[aria-label="New thread"] fieldset label')) label.querySelector<HTMLButtonElement>('[role=checkbox]')!.click();
+  type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'Reviewing pull requests');
+  button('Stage mix').click();
+  await until('the mix request shows', () => /mix v1/.test(doc.querySelector('[aria-label=Request]')?.textContent ?? ''));
+  const id = requests['packdeck.draft.list']()[0].id;
+  const first = requests['packdeck.draft.inspect']({ id }).choices[0].code;
+  assert.match(doc.querySelector('[aria-label=Request] pre')!.textContent!, new RegExp(`${first}: Whole pack`));
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify({ selection: [first] }));
+  button('Check reply').click();
+  await until('the picked profile may be saved', () => doc.querySelector('#messages .error') || (doc.querySelector('[aria-label=Review]') && !button('Save profile').disabled));
+  assert.equal(doc.querySelector('#messages .error'), null, doc.querySelector('#messages')?.textContent ?? '');
+  button('Save profile').click();
+  await until('the profile is saved', () => doc.querySelector('[aria-label=Saved]')?.textContent?.includes('Saved as profile Combined'));
+  assert.equal(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Combined').members.length, 1);
+});
+
+test('Ctrl+K offers the AI Studio entries, each opening its composer, and Settings lists AI routes read-only', async t => {
+  const { requests, doc, button, nav, type, until } = await setup(t);
+  for (const [title, pressed] of [['Ask AI: build a skill', 'Build skill'], ['Ask AI: build a plugin', 'Build plugin'], ['Add from link', 'Review link or folder'], ['Mix profile with AI', 'Mix profile']]) {
+    doc.defaultView!.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }));
+    type(doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!, title);
+    const item = [...doc.querySelectorAll<HTMLElement>('.command-palette [role=option] button')].find(node => node.textContent?.includes(title));
+    assert.ok(item, `${title} is in the palette`);
+    item.click();
+    assert.equal(doc.querySelector('#nav [aria-current=page]')?.getAttribute('data-focus-key'), 'nav:studio');
+    assert.equal(button(pressed).getAttribute('aria-pressed'), 'true', `${title} opens ${pressed}`);
+  }
+  nav('settings');
+  await until('the routes are read', () => doc.querySelectorAll('[aria-label="AI routes"] tr').length > 1);
+  const routes = doc.querySelector('[aria-label="AI routes"]')!;
+  assert.match(routes.querySelector('tr')!.textContent!, /Copy and paste.*ready/);
+  assert.deepEqual([...routes.querySelectorAll('tr')].slice(1).map(node => node.querySelector('b')!.textContent), requests['packdeck.routes']().map((route: { label: string }) => route.label));
+  assert.equal(routes.querySelectorAll('button, input, [role=switch]').length, 0, 'the routes are read-only');
 });

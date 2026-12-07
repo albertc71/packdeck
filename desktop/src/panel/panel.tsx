@@ -1,4 +1,4 @@
-// The desktop panel: Packdeck's sidebar, top bar, notices and the four screens, built from the design system in src/ui.
+// The desktop panel: Packdeck's sidebar, top bar, notices and its screens, built from the design system in src/ui.
 import * as React from "react"
 import { createRoot } from "react-dom/client"
 
@@ -11,7 +11,8 @@ import { PanelProvider, usePanel } from "./panel-state"
 import { Profiles } from "./profiles"
 import { Reader } from "./reader"
 import { Settings } from "./settings"
-import { AddForm, PanelSidebar, TopBar } from "./shell"
+import { PanelSidebar, TopBar } from "./shell"
+import { Studio } from "./ai-studio"
 import { Skills } from "./skills"
 
 // A window near its 760 px minimum keeps both panes and shrinks the sidebar to its icon rail.
@@ -64,10 +65,9 @@ function Panel() {
           content, as in the hand-built panel. */}
       <div className="relative flex h-svh w-full min-w-0 flex-1 flex-col bg-background">
         <TopBar />
-        <AddForm />
         <Notices />
         <main id="content" className="flex min-h-0 flex-1 border-t">
-          {state.view === "profiles" ? <Profiles /> : state.view === "skills" ? <Skills /> : <Settings />}
+          {state.view === "profiles" ? <Profiles /> : state.view === "skills" ? <Skills /> : state.view === "studio" ? <Studio /> : <Settings />}
         </main>
         <Reader />
         <CommandPalette />

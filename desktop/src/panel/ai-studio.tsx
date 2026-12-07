@@ -1,0 +1,501 @@
+// AI Studio: threads that build a skill or plugin with AI, review a link or folder, or mix profiles. Every request is
+// shown whole before it is copied, every reply is pasted back and checked by the engine, and nothing is saved while a
+// blocker stands. The panel itself reaches no network: a link is fetched by the engine through the request table.
+import * as React from "react"
+
+import { ChevronDownIcon, CopyIcon, FileIcon, LinkIcon, PlusIcon, ShuffleIcon, SparklesIcon, Trash2Icon, XIcon } from "@/components/icons"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Card } from "@/components/ui/card"
+import { Checkbox } from "@/components/ui/checkbox"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { Input } from "@/components/ui/input"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
+import { Spinner } from "@/components/ui/spinner"
+import { Textarea } from "@/components/ui/textarea"
+
+import { count, OPEN_DRAFT, request, timeLeft, type DraftSummary } from "./model"
+import { usePanel, type Compose } from "./panel-state"
+import { saveAllowed } from "./save-rule"
+import { Cap, ListPane, Note, Row, Rows } from "./parts"
+
+export const AGENT_CHOICES = [["claude", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"], ["grok", "Grok Build"]] as const
+const KIND_LABEL: Record<DraftSummary["kind"], string> = { build: "Build", import: "Review", mix: "Mix" }
+const STATUS_LABEL: Record<DraftSummary["status"], string> = {
+  staging: "Staging", cancelling: "Cancelling", failed: "Failed", waiting: "Waiting for reply", ready: "Ready to save",
+  blocked: "Blocked", saved: "Saved", cancelled: "Cancelled", expired: "Expired",
+}
+const COMPOSE: Array<[Compose, string, React.ComponentType]> = [
+  ["build-skill", "Build skill", SparklesIcon],
+  ["build-plugin", "Build plugin", SparklesIcon],
+  ["review", "Review link or folder", LinkIcon],
+  ["mix", "Mix profile", ShuffleIcon],
+]
+// A path on this computer is staged as a folder; anything else is a link the engine fetches.
+const LOCAL_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/]|\.{1,2}[\\/])/
+
+type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; bytes: number; text: string; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
+type Message = RequestMessage
+  | { role: "reply"; at: number; kind: "reply" | "security" | "compatibility"; text: string; accepted: boolean; error?: string }
+  | { role: "event"; at: number; text: string }
+type Thread = { id: string; kind: DraftSummary["kind"]; title: string; closed?: { how: string; text: string }; messages: Message[] }
+type Finding = { rule: string; severity: "blocker" | "warning"; file: string | null; line: number | null; message: string; blocking?: boolean; source?: "ai" }
+type Checks = {
+  findings: Finding[]; aiFindings: Finding[]; blockers: number; warnings: number; blocked: boolean
+  compatibility?: { agents: Array<{ agent: string; label: string; works: "yes" | "partial" | "no" }> }
+  aiCompatibility: Array<{ agent: string; works: "yes" | "partial" | "no"; notes: string }>
+}
+
+export const statusLine = (d: DraftSummary) => [KIND_LABEL[d.kind], STATUS_LABEL[d.status], d.route, OPEN_DRAFT.has(d.status) ? timeLeft(d.expires) : ""].filter(Boolean).join(" · ")
+const bytes = (n: number) => (n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(1)} KB`)
+const WORKS = { yes: "Works", partial: "Partly", no: "Does not work" } as const
+
+export function Studio() {
+  const { state, actions } = usePanel()
+  const busy = state.busy
+  const rows = state.drafts.map((d) => (
+    <Row key={d.id} selected={state.thread === d.id} title={d.title || KIND_LABEL[d.kind]} sub={statusLine(d)} focusKey={`thread:${d.id}`} disabled={busy} onSelect={() => actions.openThread(d.id)} />
+  ))
+  return (
+    <>
+      {/* At 900 px and below the list folds into the Threads menu above the thread. */}
+      <div className="contents max-[900px]:hidden">
+        <ListPane head={
+          <div className="flex items-center gap-2">
+            <Cap>Threads</Cap>
+            <Button variant="outline" size="sm" className="ml-auto" data-focus-key="new-thread" disabled={busy} onClick={() => actions.studio()}><PlusIcon data-icon="inline-start" />New thread</Button>
+          </div>
+        }>
+          {rows.length ? <Rows label="Threads" shows="threads">{rows}</Rows> : <div className="p-3"><Note>No threads yet. Start one on the right.</Note></div>}
+        </ListPane>
+      </div>
+      <div className="detail flex min-h-0 min-w-0 flex-1 flex-col overflow-auto px-[18px] py-3.5">
+        <div className="mb-3 hidden items-center gap-2 max-[900px]:flex">
+          <DropdownMenu>
+            <DropdownMenuTrigger render={<Button variant="outline" size="sm" disabled={busy} />}>
+              Threads<span className="font-mono text-[11px] text-muted-foreground">{state.drafts.length}</span><ChevronDownIcon data-icon="inline-end" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent className="w-72">
+              <DropdownMenuItem onClick={() => actions.studio()}><PlusIcon />New thread</DropdownMenuItem>
+              {state.drafts.map((d) => (
+                <DropdownMenuItem key={d.id} onClick={() => actions.openThread(d.id)} className="flex-col items-start gap-0">
+                  <span className="max-w-full truncate font-semibold">{d.title || KIND_LABEL[d.kind]}</span>
+                  <span className="max-w-full truncate text-xs text-muted-foreground">{statusLine(d)}</span>
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+        {state.thread ? <ThreadView key={state.thread} id={state.thread} /> : <Composer />}
+      </div>
+    </>
+  )
+}
+
+function Composer() {
+  const { state, set, run, profiles } = usePanel()
+  const busy = state.busy, mode = state.compose
+  const [words, setWords] = React.useState("")
+  const [agents, setAgents] = React.useState<string[]>(AGENT_CHOICES.map(([id]) => id))
+  const [source, setSource] = React.useState("")
+  const [mixName, setMixName] = React.useState("")
+  const [mixFrom, setMixFrom] = React.useState<string[]>([])
+  const [catalog, setCatalog] = React.useState<{ source: string; entries: Array<{ name: string; description: string; stageable: boolean; refused: string | null }> } | null>(null)
+
+  const stageLink = (link: string, entry?: string) => void run(async () => {
+    const started = await request("packdeck.draft.import", { source: link, ...(entry ? { entry } : {}) })
+    if (started?.kind === "catalog") { setCatalog(started); return }
+    setCatalog(null)
+    set({ thread: started.id })
+  })
+  const submit = () => {
+    if (mode === "build-skill" || mode === "build-plugin") {
+      void run(async () => {
+        if (!words.trim()) throw new Error("Say what the skill or plugin should do.")
+        const draft = await request("packdeck.draft.build", { text: words, agents, kind: mode === "build-skill" ? "skill" : "plugin" })
+        await request("packdeck.draft.request", { id: draft.id })
+        set({ thread: draft.id })
+      })
+    } else if (mode === "review") {
+      const link = source.trim()
+      if (!link) { set({ error: "Paste a link or a folder path." }); return }
+      if (LOCAL_PATH.test(link)) void run(async () => { const draft = await request("packdeck.draft.folder", { path: link }); set({ thread: draft.id }) })
+      else stageLink(link)
+    } else {
+      void run(async () => {
+        if (!mixName.trim()) throw new Error("Name the new profile.")
+        const draft = await request("packdeck.draft.mix", { name: mixName.trim(), profiles: mixFrom })
+        if (words.trim()) await request("packdeck.draft.request", { id: draft.id, text: words })
+        set({ thread: draft.id })
+      })
+    }
+  }
+  const building = mode === "build-skill" || mode === "build-plugin"
+  return (
+    <form aria-label="New thread" className="flex max-w-[760px] flex-col gap-3.5" onSubmit={(e) => { e.preventDefault(); submit() }}>
+      <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
+        {COMPOSE.map(([id, label, Icon]) => (
+          <Button key={id} type="button" variant={mode === id ? "secondary" : "outline"} size="sm" aria-pressed={mode === id} data-focus-key={`compose:${id}`} disabled={busy} onClick={() => set({ compose: id })}>
+            <Icon data-icon="inline-start" />{label}
+          </Button>
+        ))}
+      </div>
+      {mode === "review" ? (
+        <label className="flex flex-col gap-1.5 text-xs font-medium">
+          Link or folder
+          <Input id="input-source" autoFocus placeholder="GitHub link, archive link or local folder" value={source} disabled={busy} onChange={(e) => setSource(e.target.value)} />
+          <span className="font-normal text-muted-foreground">Packdeck downloads the files itself, pinned to one version, without npm or npx, and checks them before anything is saved.</span>
+        </label>
+      ) : null}
+      {mode === "mix" ? (
+        <>
+          <label className="flex flex-col gap-1.5 text-xs font-medium">
+            New profile name
+            <Input autoFocus value={mixName} disabled={busy} onChange={(e) => setMixName(e.target.value)} />
+          </label>
+          <fieldset className="flex flex-col gap-1.5 text-xs">
+            <legend className="mb-1.5 font-medium">Mix from these profiles</legend>
+            {profiles.length ? profiles.map((p) => (
+              <label key={p.name} className="flex items-center gap-2">
+                <Checkbox checked={mixFrom.includes(p.name)} disabled={busy} onCheckedChange={(on) => setMixFrom(on ? [...mixFrom, p.name] : mixFrom.filter((n) => n !== p.name))} />
+                {p.name}<span className="text-muted-foreground">{count(p.members.length, "member")}</span>
+              </label>
+            )) : <span className="text-muted-foreground">Create a profile first.</span>}
+          </fieldset>
+        </>
+      ) : null}
+      {mode !== "review" ? (
+        <label className="flex flex-col gap-1.5 text-xs font-medium">
+          {building ? "What should it do?" : "What should the new profile be for? (optional; the request is made when you start)"}
+          <Textarea autoFocus={building} rows={5} value={words} disabled={busy} onChange={(e) => setWords(e.target.value)}
+            placeholder={building ? "Describe the skill or plugin you need" : "Describe the work the profile is for"} />
+        </label>
+      ) : null}
+      {building ? (
+        <fieldset className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
+          <legend className="mb-1.5 font-medium">For agents</legend>
+          {AGENT_CHOICES.map(([id, label]) => (
+            <label key={id} className="flex items-center gap-2">
+              <Checkbox checked={agents.includes(id)} aria-label={label} disabled={busy} onCheckedChange={(on) => setAgents(on ? [...agents, id] : agents.filter((a) => a !== id))} />{label}
+            </label>
+          ))}
+        </fieldset>
+      ) : null}
+      <div className="flex gap-2">
+        <Button type="submit" data-focus-key="start-thread" disabled={busy}>{mode === "review" ? "Stage for review" : building ? "Make request" : "Stage mix"}</Button>
+      </div>
+      {catalog ? (
+        <Card size="sm" className="gap-2 px-3.5 py-3">
+          <Cap>{`This link lists ${count(catalog.entries.length, "entry")}`}</Cap>
+          {catalog.entries.map((entry) => (
+            <div key={entry.name} className="flex items-center gap-2 text-xs">
+              <div className="min-w-0 flex-1"><b>{entry.name}</b><div className="text-muted-foreground">{entry.refused ?? entry.description}</div></div>
+              <Button type="button" size="sm" variant="outline" disabled={busy || !entry.stageable} onClick={() => stageLink(catalog.source, entry.name)}>Review</Button>
+            </div>
+          ))}
+        </Card>
+      ) : null}
+      {mode === "mix" ? null : <Note>Nothing leaves this computer until you copy a request you have read in full.</Note>}
+    </form>
+  )
+}
+
+function ThreadView({ id }: { id: string }) {
+  const { state, set, run, actions, forgetDescriptions } = usePanel()
+  const busy = state.busy
+  const summary = state.drafts.find((d) => d.id === id)
+  const [thread, setThread] = React.useState<Thread | null>(null)
+  const [draft, setDraft] = React.useState<any>(null)
+  const [asking, setAsking] = React.useState<string | null>(null)
+  const [saved, setSaved] = React.useState<{ id?: string; name?: string } | null>(null)
+  const waiting = React.useRef(false)
+  const open = summary ? OPEN_DRAFT.has(summary.status) : false
+
+  // Each answer the panel gets reads the list again; the thread and its draft are read again with it.
+  React.useEffect(() => {
+    let live = true
+    void (async () => {
+      const t = await request("packdeck.thread.get", { id }).catch(() => null)
+      let d: any = null
+      if (open && summary?.status !== "staging" && summary?.status !== "cancelling") d = await request("packdeck.draft.inspect", { id }).catch(() => null)
+      if (live) { setThread(t); setDraft(d) }
+    })()
+    return () => { live = false }
+  }, [id, state.drafts])
+
+  // A link stages beside other work: the wait answers once the files are in, cancelled or failed.
+  React.useEffect(() => {
+    if (summary?.status !== "staging" || waiting.current) return
+    waiting.current = true
+    void request("packdeck.draft.wait", { id }).catch(() => undefined).finally(() => { waiting.current = false; void actions.refreshDrafts() })
+  }, [id, summary?.status])
+
+  if (!summary) return <Note>This thread is gone.</Note>
+  const messages = thread?.messages ?? []
+  const lastRequest = [...messages].reverse().find((m): m is RequestMessage => m.role === "request")
+  const preview = summary.kind === "build" ? draft?.preview : draft
+  const checks: Checks | null = preview?.checks ?? null
+  // The request waiting for a paste: a build's first or a mix's until a reply is checked, else the one asked for.
+  const pasteFor = asking ?? (summary.status === "waiting" && lastRequest && summary.kind !== "import" ? lastRequest.kind : null)
+  const shown = pasteFor ? [...messages].reverse().find((m): m is RequestMessage => m.role === "request" && m.kind === pasteFor) : undefined
+
+  const ask = (input: Record<string, unknown>, kind: string) => void run(async () => {
+    await request("packdeck.draft.request", { id, ...input })
+    setAsking(kind)
+  })
+  // Saving adds files to the library, so descriptions read before it are forgotten, as Scan does.
+  const save = () => void run(async () => { const result = await request("packdeck.draft.confirm", { id }); forgetDescriptions(); setSaved(result) })
+
+  return (
+    <div className="flex max-w-[860px] flex-col gap-3.5">
+      <div className="flex flex-wrap items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <h2 className="truncate text-base font-semibold">{summary.title || KIND_LABEL[summary.kind]}</h2>
+          <div className="sub text-xs text-muted-foreground">{statusLine(summary)}</div>
+        </div>
+        {open && summary.status !== "staging" && summary.status !== "cancelling" ? (
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => void run(() => request("packdeck.draft.cancel", { id }))}><XIcon data-icon="inline-start" />Cancel draft</Button>
+        ) : null}
+        <Button variant="outline" size="sm" aria-label="Delete thread" disabled={busy} onClick={() => void run(async () => { await request("packdeck.thread.delete", { id }); set({ thread: "" }) })}>
+          <Trash2Icon data-icon="inline-start" />Delete
+        </Button>
+      </div>
+
+      {summary.status === "staging" || summary.status === "cancelling" ? (
+        <Card size="sm" className="flex-row items-center gap-2.5 px-3.5 py-3 text-xs">
+          <Spinner className="size-4" />
+          <span className="flex-1">{summary.status === "staging" ? "Downloading and checking the files. Nothing runs and nothing is saved yet." : "Cancelling…"}</span>
+          <Button variant="outline" size="sm" disabled={summary.status === "cancelling"} onClick={() => void request("packdeck.draft.cancel", { id }).catch(() => undefined).finally(() => void actions.refreshDrafts())}>Cancel</Button>
+        </Card>
+      ) : null}
+
+      {shown ? <RequestCard id={id} message={shown} onChecked={() => setAsking(null)} /> : null}
+
+      {summary.kind === "mix" && open && draft && !shown ? <MixAsk onAsk={(text) => ask({ text }, "mix")} busy={busy} /> : null}
+
+      {(checks || (summary.kind === "mix" && draft)) && open ? (
+        <ReviewCard id={id} kind={summary.kind} draft={draft} checks={checks} busy={busy}
+          onFiles={() => actions.openDraftFiles(id, summary.title || KIND_LABEL[summary.kind])}
+          onAsk={ask} onSave={save} />
+      ) : null}
+
+      {summary.status === "saved" ? <SavedCard saved={saved} text={thread?.closed?.text ?? "Saved"} /> : null}
+
+      {messages.length ? (
+        <section aria-label="Thread history" className="flex flex-col gap-1.5">
+          <Cap>History</Cap>
+          <ol className="m-0 flex list-none flex-col gap-1 p-0 text-xs">
+            {messages.map((m, i) => (
+              <li key={i} className="rounded-md bg-muted px-2.5 py-1.5">
+                {m.role === "request" ? (
+                  <details><summary className="cursor-pointer">{`Request ${m.prompt.id} v${m.prompt.version} · ${bytes(m.bytes)} · sha256 ${m.sha256.slice(0, 12)}…`}</summary><pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{m.text}</pre></details>
+                ) : m.role === "reply" ? (
+                  <details><summary className="cursor-pointer">{m.accepted ? `${m.kind === "reply" ? "Reply" : `AI ${m.kind} review`} checked` : `${m.kind === "reply" ? "Reply" : `AI ${m.kind} review`} refused: ${m.error ?? ""}`}</summary><pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{m.text}</pre></details>
+                ) : <span className="text-muted-foreground">{m.text}</span>}
+              </li>
+            ))}
+          </ol>
+        </section>
+      ) : null}
+    </div>
+  )
+}
+
+// The request exactly as it leaves: its prompt and version, size, digest, the files it carries and its whole text.
+function RequestCard({ id, message, onChecked }: { id: string; message: RequestMessage; onChecked: () => void }) {
+  const { state, set, run } = usePanel()
+  const [reply, setReply] = React.useState("")
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(message.text); set({ notice: "Copied the request. Paste the AI's whole reply below." }) }
+    catch (error) { set({ error: (error as Error)?.message || String(error) }) }
+  }
+  const review = message.kind === "security" || message.kind === "compatibility"
+  const check = () => void run(async () => {
+    if (!reply.trim()) throw new Error("Paste the AI's reply first.")
+    if (review) await request("packdeck.draft.check", { id, review: { kind: message.kind, reply } })
+    else await request("packdeck.draft.validate", { id, reply })
+    setReply("")
+    onChecked()
+  })
+  return (
+    <Card size="sm" aria-label="Request" className="gap-2.5 px-3.5 py-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Cap>Request</Cap>
+        <Badge variant="secondary" className="font-mono text-[10.5px]">{`${message.prompt.id} v${message.prompt.version}`}</Badge>
+        <span className="text-xs text-muted-foreground">{bytes(message.bytes)}</span>
+        <Button className="ml-auto" size="sm" data-focus-key="copy-prompt" onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy prompt</Button>
+      </div>
+      <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${message.sha256}`}</div>
+      <div className="text-xs">
+        <b>What leaves: </b>
+        {message.shared.length ? `this text and ${count(message.shared.length, "file")} shown inside it` : "this text only; no files"}
+        {message.shared.length ? <ul className="mt-1 ml-4 list-disc font-mono text-[11px]">{message.shared.map((f) => <li key={f.path}>{`${f.path} · ${bytes(f.bytes)}`}</li>)}</ul> : null}
+        {message.omitted.length ? (
+          <details className="mt-1"><summary className="cursor-pointer">{`${count(message.omitted.length, "file")} left out`}</summary>
+            <ul className="mt-1 ml-4 list-disc font-mono text-[11px]">{message.omitted.map((f) => <li key={f.path}>{`${f.path}: ${f.reason}`}</li>)}</ul>
+          </details>
+        ) : null}
+      </div>
+      <pre aria-label="Request text" tabIndex={0} className="max-h-[320px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{message.text}</pre>
+      <label className="flex flex-col gap-1.5 text-xs font-medium">
+        Paste the reply
+        <Textarea rows={5} value={reply} disabled={state.busy} onChange={(e) => setReply(e.target.value)} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />
+      </label>
+      <div><Button size="sm" data-focus-key="check-reply" disabled={state.busy} onClick={check}>Check reply</Button></div>
+    </Card>
+  )
+}
+
+// A mix draft asks an AI to pick its members from the words given here; the picks can also be made by hand below.
+function MixAsk({ onAsk, busy }: { onAsk: (text: string) => void; busy: boolean }) {
+  const [words, setWords] = React.useState("")
+  return (
+    <form aria-label="Ask AI to pick" className="flex items-center gap-2" onSubmit={(e) => { e.preventDefault(); onAsk(words) }}>
+      <Input aria-label="What the profile is for" placeholder="What the new profile is for" className="h-8 flex-1 text-xs" value={words} disabled={busy} onChange={(e) => setWords(e.target.value)} />
+      <Button type="submit" size="sm" variant="outline" disabled={busy || !words.trim()}>Ask AI to pick</Button>
+    </form>
+  )
+}
+
+const NO_CHECKS: Checks = { findings: [], aiFindings: [], blockers: 0, warnings: 0, blocked: false, aiCompatibility: [] }
+
+function ReviewCard({ id, kind, draft, checks: report, busy, onFiles, onAsk, onSave }: {
+  id: string; kind: DraftSummary["kind"]; draft: any; checks: Checks | null; busy: boolean
+  onFiles: () => void; onAsk: (input: Record<string, unknown>, kind: string) => void; onSave: () => void
+}) {
+  const { run, packFor } = usePanel()
+  const [revise, setRevise] = React.useState("")
+  const checks = report ?? NO_CHECKS
+  const preview = kind === "build" ? draft.preview : draft
+  const choices: Array<{ code: string; label: string; detail: string }> = (preview?.choices ?? []).map((c: any) => (
+    c.member ? { code: c.code, label: c.member.skillName ?? c.member.packId, detail: c.member.skillName ? `from ${packFor(c.member.packId)?.id ?? c.member.packId}` : "whole pack" } : { code: c.code, label: c.name, detail: c.folder || "top folder" }
+  ))
+  const [chosen, setChosen] = React.useState<string[]>(preview?.selection ?? choices.map((c) => c.code))
+  const checkedSelection: string[] | null = kind === "build" ? null : preview?.selection ?? null
+  // A checked reply or Check choices sets the selection after this card is drawn; the ticks follow what was checked.
+  const selectionKey = JSON.stringify(checkedSelection)
+  React.useEffect(() => { if (checkedSelection) setChosen(checkedSelection) }, [selectionKey])
+  const choicesChecked = saveAllowed(kind, NO_CHECKS, checkedSelection, chosen)
+  const canSave = saveAllowed(kind, report, checkedSelection, chosen)
+  const findings = [...checks.findings, ...checks.aiFindings.map((f) => ({ ...f, source: "ai" as const }))]
+  const files = [...new Set(findings.map((f) => f.file ?? ""))]
+  const commit = kind === "import" ? (draft.commit ? String(draft.commit).slice(0, 12) : draft.version ?? (draft.publicSource ? "" : "local folder, not pinned")) : ""
+  return (
+    <Card size="sm" aria-label="Review" className="gap-3 px-3.5 py-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Cap>Review</Cap>
+        <Badge variant={checks.blockers ? "warning" : "success"}>{count(checks.blockers, "blocker")}</Badge>
+        <Badge variant="secondary">{count(checks.warnings, "warning")}</Badge>
+        {kind !== "mix" ? <Button className="ml-auto" variant="outline" size="sm" disabled={busy} onClick={onFiles}><FileIcon data-icon="inline-start" />Open files</Button> : null}
+      </div>
+      {kind === "import" ? (
+        <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-xs">
+          <dt className="text-muted-foreground">Source</dt><dd className="min-w-0 font-mono text-[11px] break-all">{draft.source}</dd>
+          <dt className="text-muted-foreground">Pinned version</dt><dd className="font-mono text-[11px]">{commit || "none"}</dd>
+          <dt className="text-muted-foreground">License</dt>
+          <dd>{draft.license ?? "No license found"}{draft.licenseExcerpt ? <details><summary className="cursor-pointer text-muted-foreground">License text</summary><pre className="mt-1 max-h-40 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{draft.licenseExcerpt}</pre></details> : null}</dd>
+        </dl>
+      ) : kind === "build" ? (
+        <div className="text-xs"><Badge variant="brand"><SparklesIcon />Built with AI</Badge> <span className="text-muted-foreground">{`${preview?.name ?? ""}: ${preview?.description ?? ""}`}</span></div>
+      ) : null}
+
+      <section aria-label="Findings" className="flex flex-col gap-1.5">
+        <Cap>Findings by file and line</Cap>
+        {findings.length ? files.map((file) => (
+          <div key={file} className="rounded-md border px-2.5 py-1.5 text-xs">
+            <div className="font-mono text-[11px] font-semibold">{file || "Whole draft"}</div>
+            <ul className="m-0 mt-1 flex list-none flex-col gap-1 p-0">
+              {findings.filter((f) => (f.file ?? "") === file).map((f, i) => (
+                <li key={i} className="flex flex-wrap items-baseline gap-1.5">
+                  <Badge variant={f.severity === "blocker" && f.blocking !== false ? "warning" : "secondary"} className="text-[10.5px]">{f.severity === "blocker" ? (f.blocking === false ? "Blocker, not chosen" : "Blocker") : "Warning"}</Badge>
+                  {f.line ? <span className="font-mono text-[11px]">{`line ${f.line}`}</span> : null}
+                  <span className="font-mono text-[11px] text-muted-foreground">{f.rule}</span>
+                  {f.source === "ai" ? <Badge variant="brand" className="text-[10.5px]">AI review</Badge> : null}
+                  <span className="basis-full">{f.message}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )) : <span className="text-xs text-muted-foreground">No findings.</span>}
+      </section>
+
+      {checks.compatibility?.agents?.length ? (
+        <section aria-label="Works in" className="flex flex-col gap-1.5">
+          <Cap>Works in</Cap>
+          <div className="flex flex-wrap gap-1.5">
+            {checks.compatibility.agents.map((a) => (
+              <Badge key={a.agent} variant={a.works === "yes" ? "success" : a.works === "partial" ? "warning" : "secondary"}>{`${a.label}: ${WORKS[a.works]}`}</Badge>
+            ))}
+          </div>
+          {checks.aiCompatibility.length ? (
+            <ul className="m-0 ml-4 list-disc text-xs">{checks.aiCompatibility.map((n) => <li key={n.agent}>{`AI review, ${n.agent}: ${WORKS[n.works]}. ${n.notes}`}</li>)}</ul>
+          ) : null}
+        </section>
+      ) : null}
+
+      {kind !== "mix" ? (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Cap className="mr-1">Ask an AI to review, by copy and paste</Cap>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => onAsk({ review: "security" }, "security")}>AI security review</Button>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => onAsk({ review: "compatibility" }, "compatibility")}>AI compatibility review</Button>
+        </div>
+      ) : null}
+
+      {choices.length ? (
+        <fieldset className="flex flex-col gap-1.5 text-xs">
+          <legend className="mb-1.5"><Cap>{kind === "build" ? "Skills in this build (Save keeps every file)" : "Choose what to save"}</Cap></legend>
+          {choices.map((c) => (
+            <label key={c.code} className="flex items-center gap-2">
+              {kind === "build" ? null : <Checkbox checked={chosen.includes(c.code)} disabled={busy} onCheckedChange={(on) => setChosen(on ? [...chosen, c.code] : chosen.filter((x) => x !== c.code))} />}
+              <b>{c.label}</b><span className="text-muted-foreground">{c.detail}</span>
+            </label>
+          ))}
+          {kind !== "build" && !choicesChecked ? (
+            <div><Button variant="outline" size="sm" disabled={busy} onClick={() => void run(() => request("packdeck.draft.validate", { id, reply: { selection: chosen } }))}>Check choices</Button></div>
+          ) : null}
+        </fieldset>
+      ) : null}
+
+      {kind === "build" ? (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button variant="outline" size="sm" disabled={busy || !checks.findings.length} onClick={() => onAsk({ fix: true }, "fix")}>Fix findings</Button>
+          </div>
+          <form className="flex items-center gap-2" onSubmit={(e) => { e.preventDefault(); onAsk({ text: revise, revise: true }, "revise"); setRevise("") }}>
+            <Input aria-label="What to change" placeholder="Ask for a change, such as: add a step that runs the tests" className="h-8 flex-1 text-xs" value={revise} disabled={busy} onChange={(e) => setRevise(e.target.value)} />
+            <Button type="submit" size="sm" variant="outline" disabled={busy || !revise.trim()}>Ask for changes</Button>
+          </form>
+        </div>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-2 border-t pt-2.5">
+        <Button data-focus-key="save-draft" disabled={busy || !canSave} onClick={onSave}>{kind === "mix" ? "Save profile" : "Save to library"}</Button>
+        <span className="text-xs text-muted-foreground">
+          {checks.blocked ? "Save stays off while a blocker stands." : !choicesChecked ? "Check your choices before saving." : kind === "mix" ? "Saves a new profile, switched off." : "Saves to the library, switched off."}
+        </span>
+      </div>
+    </Card>
+  )
+}
+
+function SavedCard({ saved, text }: { saved: { id?: string; name?: string } | null; text: string }) {
+  const { state, set, run, profiles } = usePanel()
+  const [profile, setProfile] = React.useState(profiles[0]?.name ?? "")
+  const added = saved?.id ? profiles.find((p) => p.name === profile)?.members.some((m) => m.packId === saved.id && !m.skillName) : false
+  return (
+    <Card size="sm" aria-label="Saved" className="gap-2 px-3.5 py-3 text-xs">
+      <b>{text}</b>
+      {saved?.id && profiles.length ? (
+        <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); void run(() => request("packdeck.profile.add", { name: profile, pack: saved.id })) }}>
+          <NativeSelect size="sm" aria-label="Profile to add to" value={profile} onChange={(e) => setProfile(e.target.value)}>
+            {profiles.map((p) => <NativeSelectOption key={p.name} value={p.name}>{p.name}</NativeSelectOption>)}
+          </NativeSelect>
+          <Button type="submit" size="sm" disabled={state.busy || !profile || added}>{added ? `In ${profile}` : "Add to profile"}</Button>
+        </form>
+      ) : null}
+      {saved?.id ? (
+        <div><Button variant="outline" size="sm" disabled={state.busy} onClick={() => set({ view: "skills", skillsMode: "packs", pack: saved.id!, thread: "", reader: null })}>Show in Skills</Button></div>
+      ) : null}
+    </Card>
+  )
+}

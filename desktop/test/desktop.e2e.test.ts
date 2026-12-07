@@ -205,10 +205,30 @@ async function tab(page: Page, name: string): Promise<void> {
   await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: new RegExp(`^${name}`) }).click();
 }
 
+// A local folder goes through Add from link as a person would: stage, check the choices, save, back to the Library.
+// A link import first asks the network whether the host answers, so this offline test adds a GitHub link (rewritten
+// to a local repository by git's insteadOf) through the engine's direct add and the panel's Refresh instead.
 async function addPack(page: Page, source: string): Promise<void> {
-  if (!(await page.getByLabel("GitHub link or local folder").isVisible())) await page.click("#open-add");
-  await page.getByLabel("GitHub link or local folder").fill(source);
-  await click(page, "Add to library");
+  if (/^https?:/.test(source)) {
+    await page.evaluate((link) => (window as any).packdeckRequest("packdeck.add", { source: link, folders: [] }), source);
+    await click(page, "Refresh");
+    await tab(page, "Library");
+    return;
+  }
+  // Add from link sits in the top bar of every view but AI Studio itself, where a failed staging leaves the panel.
+  await tab(page, "Library");
+  await page.click("#open-add");
+  await page.locator("#input-source").fill(source);
+  await click(page, "Stage for review");
+  const save = page.getByRole("button", { name: "Save to library", exact: true });
+  await page.waitForFunction(() => document.querySelector("#messages .error") || [...document.querySelectorAll("button")].some((node) => node.textContent?.trim() === "Save to library"));
+  if (await page.locator("#messages .error").count()) return;
+  const check = page.getByRole("button", { name: "Check choices", exact: true });
+  if (await check.count()) await click(page, "Check choices");
+  await save.click();
+  await page.locator("[aria-label=Saved]").waitFor();
+  await idle(page);
+  await tab(page, "Library");
 }
 
 // The names in the list pane of Profiles or Library, and selecting one to show it in the detail pane.

@@ -2,6 +2,7 @@
 // comes from the design system.
 export {
   CheckIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   CommandIcon,
   CopyIcon,
@@ -11,15 +12,19 @@ export {
   LayersIcon,
   LayoutGridIcon,
   LibraryIcon,
+  LinkIcon,
   ListIcon,
   LockIcon,
   PlusIcon,
   RefreshCwIcon,
   ScanLineIcon,
   SearchIcon,
+  ShuffleIcon,
   ShieldIcon,
   SlidersHorizontalIcon,
+  SparklesIcon,
   TagIcon,
+  Trash2Icon,
   TriangleAlertIcon,
   XIcon,
 } from "lucide-react"

@@ -25,6 +25,43 @@ function Setting({ title, detail, children }: { title: string; detail: string; c
   )
 }
 
+type Route = { agent: string; label: string; route: string; state: string; model: string | null; account: string | null; note: string }
+
+// Read-only: which way each agent's AI work can go and whether a sign-in stands behind it. Copy and paste needs none.
+function AiRoutes() {
+  const [routes, setRoutes] = React.useState<Route[] | null>(null)
+  const [error, setError] = React.useState("")
+  React.useEffect(() => {
+    let live = true
+    request("packdeck.routes").then((value) => { if (live) setRoutes(value) }, (e) => { if (live) setError((e as Error)?.message || String(e)) })
+    return () => { live = false }
+  }, [])
+  return (
+    <section aria-label="AI routes" className="flex flex-col gap-2">
+      <Cap>AI routes</Cap>
+      <Card size="sm" className="py-0">
+        <Table>
+          <TableBody>
+            <TableRow className="hover:bg-transparent">
+              <TableCell className="px-3"><b className="font-semibold">Copy and paste</b></TableCell>
+              <TableCell className="px-3"><Badge variant="success">ready</Badge></TableCell>
+              <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground">Every agent, no sign-in: you read each request, copy it and paste the reply back.</TableCell>
+            </TableRow>
+            {(routes ?? []).map((r) => (
+              <TableRow key={r.agent} className="hover:bg-transparent">
+                <TableCell className="px-3"><b className="font-semibold">{r.label}</b></TableCell>
+                <TableCell className="px-3"><Badge variant={r.state === "ready" ? "success" : "secondary"}>{r.state}</Badge></TableCell>
+                <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground">{[r.account, r.model, r.note].filter(Boolean).join(" · ")}</TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+        {error ? <p className="px-3 pb-2.5 text-xs text-destructive-foreground">{error}</p> : null}
+      </Card>
+    </section>
+  )
+}
+
 export function Settings() {
   const { state, set, run } = usePanel()
   const busy = state.busy
@@ -128,6 +165,7 @@ export function Settings() {
             </Table>
           </Card>
         </section>
+        <AiRoutes />
         <section className="flex flex-col gap-2">
           <Cap>Diagnostics</Cap>
           <Card size="sm" className="gap-0 py-0">
