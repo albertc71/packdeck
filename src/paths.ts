@@ -204,9 +204,28 @@ export function missingPlainly(target: string, within: string, watch?: RouteWatc
 // spelling names from where it first differs is a plain folder, not a link, since lstat on the last folder alone
 // would not see a link earlier on the way. lstat only, as above.
 export function sameFolderSpelledPlainly(alias: string, folder: string): boolean {
+  return folderSpelling(alias, folder) === "same";
+}
+
+// Whether two spellings name one plain folder: same as above; different when one names nothing or something that is no
+// folder, or both name folders the volume tells apart; unchecked when that cannot be told: a look fails, a look gives
+// no file identity (an inode of 0, which every folder on such a volume shares), or the spellings agree on the folder but
+// the alias reaches it through a link or something that cannot be read on the way.
+export function folderSpelling(alias: string, folder: string): "same" | "different" | "unchecked" {
+  const look = (place: string): fs.BigIntStats | "absent" | null => {
+    try {
+      return fs.lstatSync(place, { bigint: true });
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR" ? "absent" : null;
+    }
+  };
+  const [a, b] = [look(alias), look(folder)];
+  if (a === "absent" || b === "absent") return "different";
+  if (a === null || b === null) return "unchecked";
+  if (!a.isDirectory() || !b.isDirectory()) return "different";
+  if (a.ino === 0n || b.ino === 0n) return "unchecked";
+  if (a.dev !== b.dev || a.ino !== b.ino) return "different";
   try {
-    const [a, b] = [fs.lstatSync(alias, { bigint: true }), fs.lstatSync(folder, { bigint: true })];
-    if (!a.isDirectory() || !b.isDirectory() || a.dev !== b.dev || a.ino !== b.ino) return false;
     const parts = alias.split(path.sep);
     const known = folder.split(path.sep);
     let at = 0;
@@ -215,11 +234,11 @@ export function sameFolderSpelledPlainly(alias: string, folder: string): boolean
       // A drive or root alone ("C:" or "") names the current folder there, so it is read with its separator.
       const prefix = parts.slice(0, end).join(path.sep);
       const step = fs.lstatSync(end === 1 ? prefix + path.sep : prefix);
-      if (step.isSymbolicLink() || !step.isDirectory()) return false;
+      if (step.isSymbolicLink() || !step.isDirectory()) return "unchecked";
     }
-    return true;
+    return "same";
   } catch {
-    return false;
+    return "unchecked";
   }
 }
 

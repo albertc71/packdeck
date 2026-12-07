@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
 import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, writeProfilePlugins } from "../src/apply.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
-import { defaultHomes, missingPlainly } from "../src/paths.ts";
+import { defaultHomes, folderSpelling, missingPlainly } from "../src/paths.ts";
 import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
@@ -3181,7 +3181,7 @@ for (const above of [[], ["plugins"]]) test(`restore sends Antigravity no instal
   assert.deepEqual(treeOf(`${marketplace}-real`), before);
   assert.deepEqual(treeOf(path.join(homes.gemini, "plugins", "pd-work")), copyBefore);
   assert.deepEqual(installs, []);
-  assert.ok(lines.some((line) => line.includes("pd-work (reached through a link") && line.includes("Packdeck did not rewrite them")), lines.join("\n"));
+  assert.ok(lines.some((line) => line.includes("Packdeck did not finish rewriting its generated plugins pd-work (reached through a link")), lines.join("\n"));
   assert.ok(!lines.some((line) => line.includes("reinstall the plugin there")), lines.join("\n"));
 });
 
@@ -4062,7 +4062,7 @@ test("restore under Grok's protection reports a generated rewrite it skipped beh
   fs.writeFileSync(grok, "[plugins]\npaths = []\n");
   state.files[grok] = { path: grok, backup: null, created: false, entries: [{ pointer: "tarray:plugins.paths/x", before: "absent" }] };
   fs.writeFileSync(statePath, JSON.stringify(state));
-  assert.throws(() => engine.restore(), (error: Error) => /did not rewrite them/.test(error.message) && !/hold no hooks or tool servers/.test(error.message), "the skipped rewrite is reported");
+  assert.throws(() => engine.restore(), (error: Error) => /did not finish rewriting/.test(error.message) && !/hold no hooks or tool servers/.test(error.message), "the skipped rewrite is reported");
   assert.equal(readPayload(folderSource(behind)).declarations.length, before, "nothing was written behind the link");
 });
 
@@ -4084,7 +4084,7 @@ test("restore still cleans the generated plugins of other profiles when one prof
   const lines = engine.restore();
   assert.deepEqual(readPayload(folderSource(path.join(plugins, "pd-work"))).declarations, [], "the plugin with a plain route is cleaned");
   assert.deepEqual(pluginTree(behind), before, "nothing was written or removed behind the link");
-  assert.ok(lines.some((line) => line.includes("pd-play") && line.includes("did not rewrite them")) && !lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite")), lines.join(String.fromCharCode(10)));
+  assert.ok(lines.some((line) => line.includes("pd-play") && line.includes("did not finish rewriting")) && !lines.some((line) => line.includes("pd-work") && line.includes("did not finish rewriting")), lines.join(String.fromCharCode(10)));
 });
 
 // The rule for every effect on a plugin's folders, stated apart from the code that keeps it: each read, change, cleanup
@@ -4218,6 +4218,48 @@ for (const limit of ["entries", "bytes"] as const) {
   });
 }
 
+// Source: review of Restore's records: every record a Restore may leave when stopped part way is one the next Restore reads,
+// so a Restore whose largest such record would hold more names than the ownership check reads changes nothing. That
+// record lists each name the plugin has, each folder, and one fresh name beside each file it replaces, Codex's manifest
+// included, so the fewest entries a rewrite needs are counted from what a Restore of the same plugin replaces elsewhere.
+test("restore changes nothing when a record it may leave part way would hold more entries than it checks, and finishes at that bound", (t) => {
+  const recordEntries = (home: string) => {
+    const record = JSON.parse(fs.readFileSync(path.join(home, "generated", "published", "pd-work.json"), "utf8")) as { files: unknown[]; dirs: unknown[] };
+    return record.files.length + record.dirs.length;
+  };
+  const bytesOf = (plugin: string) => new Map([...fileNumbers(plugin).keys()].map((file) => [file, fs.readFileSync(path.join(plugin, ...file.split("/")))]));
+  const reference = withRunner(t, () => {});
+  const referencePart = reference.notes();
+  reference.engine.allowPart(referencePart.id, referencePart.hash);
+  const published = bytesOf(reference.plugin);
+  reference.engine.restore();
+  const restored = bytesOf(reference.plugin);
+  const changed = [...restored].filter(([file, bytes]) => published.has(file) && !published.get(file)!.equals(bytes)).map(([file]) => file);
+  assert.ok(changed.includes(".codex-plugin/plugin.json"), "the reference Restore replaced Codex's manifest");
+  const replaced = changed.length;
+  const { homes, engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const needed = recordEntries(homes.packdeck) + replaced;
+  const saved = OWNERSHIP_LIMITS.entries;
+  t.after(() => {
+    OWNERSHIP_LIMITS.entries = saved;
+  });
+  const record = path.join(homes.packdeck, "generated", "published", "pd-work.json");
+  const before = pluginTree(plugin);
+  const recordBefore = fs.readFileSync(record);
+  OWNERSHIP_LIMITS.entries = needed - 1;
+  const refused = engine.restore();
+  assert.deepEqual(pluginTree(plugin), before, "the plugin was not changed");
+  assert.ok(fs.readFileSync(record).equals(recordBefore), "the record was not changed");
+  assert.ok(refused.some((line) => line.includes("pd-work (the folder at its name holds more than Packdeck checks before it changes a plugin)")), refused.join(String.fromCharCode(10)));
+  OWNERSHIP_LIMITS.entries = needed;
+  const finished = engine.restore();
+  assert.deepEqual(finished.filter((line) => line.includes("pd-work")), [], finished.join(String.fromCharCode(10)));
+  assert.deepEqual([...bytesOf(plugin).keys()].sort(), [...restored.keys()].sort(), "the plugin holds what the reference Restore left");
+  assert.equal(fs.existsSync(path.join(plugin, "codex-mcp.json")), false, "the tool server is out");
+});
+
 // Source: the direction that a Restore stopped part way stays retryable. A failure while it changes the plugin's files,
 // and one while it keeps its record before them, each leave a plugin the next Restore finishes.
 for (const [what, fails] of [
@@ -4249,6 +4291,133 @@ for (const [what, fails] of [
     assert.deepEqual(recordedFiles(homes.packdeck), [...fileNumbers(plugin).keys()].sort());
   });
 }
+
+// Source: review of the writer's record. A record vouches for a plugin only once the name it was put at leads to the very
+// folder Packdeck made and held: when another folder takes the name as it is put in place, even one holding the very files
+// Packdeck wrote, no record is kept for it, which is said.
+test("a switch keeps no record of a plugin when the folder at its name is not the one it made", (t) => {
+  const { homes, engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const record = path.join(homes.packdeck, "generated", "published", "pd-work.json");
+  const recordBefore = fs.readFileSync(record);
+  const rename = fs.renameSync;
+  const aside = `${plugin}-made`;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (path.resolve(String(from)) !== `${plugin}.next` || path.resolve(String(to)) !== plugin) return;
+    // Another folder takes the name, holding the very files Packdeck made, each moved, not copied.
+    rename(plugin, aside);
+    fs.mkdirSync(plugin);
+    for (const entry of fs.readdirSync(aside)) rename(path.join(aside, entry), path.join(plugin, entry));
+  });
+  const notices = writeProfilePlugins(homes.packdeck, loadApprovals(homes.packdeck));
+  assert.ok(notices.some((line) => line.includes("Packdeck's generated plugin pd-work: Packdeck could not keep its record of what it published there") && line.includes("is not the folder Packdeck made")), notices.join(String.fromCharCode(10)));
+  assert.ok(fs.readFileSync(record).equals(recordBefore), "no record was kept for the folder now at the name");
+});
+
+// Source: review of Restore's changes. Each change is made only while every folder from the file up to the plugin's own is
+// the very folder the full check found: a folder put in the place of one the plugin holds, with the plugin's own folders and
+// files moved into it, is not taken for it, and nothing in it is changed.
+test("restore changes no file under a folder put in place of one the plugin holds", (t) => {
+  const { homes, engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const parts = path.join(plugin, "parts");
+  const [alias] = fs.readdirSync(parts);
+  const files = (fs.readdirSync(path.join(parts, alias), { recursive: true }) as string[]).map(String).filter((name) => fs.lstatSync(path.join(parts, alias, name)).isFile());
+  assert.ok(files.length > 0, "the plugin holds the tool server's own files");
+  const rename = fs.renameSync;
+  let swapped = false;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    // Just after Restore's first record is put in place, and before it changes any file.
+    if (swapped || !String(from).includes(`${path.sep}published${path.sep}pd-work.json.`)) return;
+    swapped = true;
+    const aside = path.join(path.dirname(plugin), "parts-aside");
+    rename(parts, aside);
+    fs.mkdirSync(parts);
+    rename(path.join(aside, alias), path.join(parts, alias));
+  });
+  const lines = engine.restore();
+  assert.ok(swapped);
+  for (const name of files) assert.ok(fs.existsSync(path.join(parts, alias, name)), `${name} is still there`);
+  assert.ok(lines.some((line) => line.includes("pd-work (the folder at its name does not match Packdeck's record of the plugin it published there")), lines.join(String.fromCharCode(10)));
+  assert.ok(fs.existsSync(path.join(homes.packdeck, "generated", "published", "pd-work.json")));
+});
+
+// Source: review of Restore's records. Restore puts its record in place only over the record it read: one written by
+// anything else since is left as it is, and nothing in the plugin is changed.
+test("restore leaves a record changed since it read it, and the plugin with it", (t) => {
+  const { homes, engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const record = path.join(homes.packdeck, "generated", "published", "pd-work.json");
+  const before = pluginTree(plugin);
+  const open = fs.openSync;
+  const write = fs.writeFileSync;
+  let other: Buffer | null = null;
+  t.mock.method(fs, "openSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    // As Restore begins its first record, another write puts a record of its own in place.
+    if (other === null && String(file).startsWith(`${record}.`) && String(file).endsWith(".next")) {
+      other = Buffer.concat([fs.readFileSync(record), Buffer.from(" ")]);
+      write(record, other);
+    }
+    return (open as (...args: unknown[]) => number)(file, ...rest);
+  });
+  assert.throws(() => engine.restore(), /is not the record Packdeck read/);
+  assert.ok(other !== null && fs.readFileSync(record).equals(other), "the other record is as it was written");
+  assert.deepEqual(pluginTree(plugin), before, "the plugin was not changed");
+  assert.deepEqual(fs.readdirSync(path.dirname(record)).filter((name) => name.endsWith(".next")), [], "Restore's own record was removed again");
+});
+
+// Source: the round 86 review of Restore's notices. A file an earlier Restore left at a fresh name stays named when this
+// Restore, or a later plugin's, fails, and a Restore stopped part way names what it had changed apart from what it had not.
+test("restore still names a file it left, and what it had changed, when it or a later plugin fails", (t) => {
+  const { homes, engine, notes, plugin, pack } = withRunner(t, () => {});
+  engine.createProfile("Zed");
+  engine.addToProfile("Zed", pack.id);
+  engine.on("Zed");
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const other = path.join(path.dirname(plugin), "pd-zed");
+  assert.ok(fs.existsSync(path.join(other, "codex-mcp.json")), "the second profile's plugin holds the tool server");
+  // An earlier Restore was stopped after it created a file at a fresh name it had recorded, before it recorded which file.
+  const record = path.join(homes.packdeck, "generated", "published", "pd-work.json");
+  const leftover = "plugin.json.0123456789abcdef.restore";
+  const saved = JSON.parse(fs.readFileSync(record, "utf8")) as { files: [string, unknown[]][] };
+  saved.files.push([leftover, ["maybe"]]);
+  fs.writeFileSync(record, JSON.stringify(saved) + "\n");
+  fs.writeFileSync(path.join(plugin, leftover), "{}\n");
+  const unlink = fs.unlinkSync;
+  let failing = path.join(plugin, "mcp_config.json");
+  t.mock.method(fs, "unlinkSync", (file: fs.PathLike) => {
+    if (path.resolve(String(file)) === failing) throw Object.assign(new Error("the disk is busy"), { code: "EBUSY" });
+    return unlink(file);
+  });
+  const failure = () => {
+    try {
+      engine.restore();
+    } catch (error) {
+      return (error as Error).message;
+    }
+    return "";
+  };
+  // pd-work's own Restore fails on a removal after it removed a file before it.
+  const own = failure();
+  assert.match(own, /the disk is busy/);
+  assert.ok(own.includes(`Restore left ${leftover} as it is`), own);
+  assert.match(own, /pd-work: Packdeck had already removed \.mcp\.json\b.* in it and had not yet changed .*\bmcp_config\.json\b.*, and its record lists what is there now, so a later Restore can finish it/);
+  const parts = own.split("; ");
+  assert.ok(!parts.some((part, index) => part.includes(plugin + path.sep) && /\bremove\b/.test(parts[index + 1] ?? "")), `no advice to remove what is left in the plugin Restore did not finish; ${own}`);
+  // The next Restore finishes pd-work, and a failure in the later plugin pd-zed still leaves pd-work's leftover named.
+  failing = path.join(other, "codex-mcp.json");
+  const later = failure();
+  assert.match(later, /the disk is busy/);
+  assert.ok(later.includes(`Packdeck's generated plugin pd-work: Restore left ${leftover} as it is`), later);
+  assert.equal(fs.existsSync(path.join(plugin, "mcp_config.json")), false, "the next restore finished pd-work");
+  assert.ok(fs.existsSync(path.join(plugin, leftover)));
+});
 
 // Source: the round 85 review of the audit's spelling. A plugin Restore left because it could not verify it is named
 // without advice to remove it, also when Packdeck's home is given in a spelling other than the one it resolves to.
@@ -4376,7 +4545,8 @@ test("restore reads and changes a plugin only after an accepted route check, and
       assert.equal(everyEffectIsLookedAt(run.events, within), true, where);
       assert.ok(run.skipped.some((line) => line.startsWith("pd-work (")), where);
       if (lasts) assert.ok(!run.events.slice(refusal).some((event) => event.op !== "look"), `nothing follows a lasting refusal; ${where}`);
-      if (run.skipped.some((line) => line.includes("Packdeck had changed part of it already and kept its record of what is there now, so a later Restore can finish it"))) partial += 1;
+      // A refusal after the first change names what was already changed apart from what was not.
+      if (run.skipped.some((line) => /Packdeck had already (?:removed|replaced|wrote|written) .* in it.*, and its record lists what is there now, so a later Restore can finish it/.test(line))) partial += 1;
       // The next Restore, unrefused, finishes the plugin from wherever this one stopped.
       const retry = runWith(() => false, false);
       assert.deepEqual(retry.skipped, [], where);
@@ -4435,6 +4605,48 @@ test("staging names in the generated plugins are kept rows in Deny and Parts, ne
     assert.deepEqual(activeIn.filter((where) => where.startsWith(staging) || where.startsWith(elsewhere)), []);
     assert.ok(activeIn.some((where) => where.startsWith(cached)), activeIn.join(String.fromCharCode(10)));
   }
+});
+
+// Source: the round 86 review of the audit's kept names. The name earlier versions of Packdeck moved a replaced plugin aside
+// to is no copy agents load: whatever is there is named as kept and unchecked, never audited as a copy to remove.
+test("the aside name earlier versions used is a kept row, never a copy to remove", (t) => {
+  const { homes, engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const previous = `${plugin}.previous`;
+  fs.cpSync(plugin, previous, { recursive: true });
+  const id = "the name earlier versions of Packdeck moved a replaced generated plugin aside to";
+  const lines = activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)).map(activeLine);
+  assert.deepEqual(lines.filter((line) => line.includes(previous)), [`${previous} is ${id}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`]);
+  const listed = engine.parts("Work") as { id: string; kind: string; status?: string; activeIn?: string[]; keptIn?: string[] }[];
+  assert.deepEqual(listed.filter((row) => row.kind === "kept").map(({ id, keptIn }) => ({ id, keptIn })), [{ id, keptIn: [previous] }]);
+  assert.deepEqual(listed.flatMap((row) => (row.status === "still-active" ? row.activeIn ?? [] : [])).filter((where) => where.startsWith(previous)), []);
+});
+
+// Source: the round 86 review of the audit's alias advice. Two spellings name one folder only when the volume shows the
+// same folder for both; they name different folders when it shows two, or nothing at one; and they are unchecked when a
+// look fails or gives no file identity, so neither answer is taken from a look that cannot tell.
+test("two spellings of a folder are the same, different or unchecked", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-spelling-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const one = path.join(root, "one");
+  const other = path.join(root, "other");
+  fs.mkdirSync(one);
+  fs.mkdirSync(other);
+  assert.equal(folderSpelling(one, one), "same");
+  if (process.platform === "win32") assert.equal(folderSpelling(path.join(root, "ONE"), one), "same");
+  assert.equal(folderSpelling(one, other), "different");
+  assert.equal(folderSpelling(path.join(root, "none"), one), "different");
+  const lstat = fs.lstatSync;
+  const answers = new Map<string, () => unknown>();
+  t.mock.method(fs, "lstatSync", (file: fs.PathLike, ...rest: []) => answers.get(path.resolve(String(file)))?.() ?? lstat(file, ...rest));
+  answers.set(other, () => {
+    throw Object.assign(new Error(`EACCES: permission denied, lstat '${other}'`), { code: "EACCES" });
+  });
+  assert.equal(folderSpelling(one, other), "unchecked", "a look that fails");
+  answers.clear();
+  for (const place of [one, other]) answers.set(place, () => Object.assign(Object.create(Object.getPrototypeOf(lstat(place, { bigint: true }))), lstat(place, { bigint: true }), { ino: 0n }));
+  assert.equal(folderSpelling(one, other), "unchecked", "two looks with no file identity are not the same folder");
 });
 
 // The two ways a look at the writer's lowercase spelling leaves it uncompared with an entry spelled otherwise: the look
@@ -4937,7 +5149,7 @@ test("restore names a generated plugin whose folder above is a link instead of c
   fs.symlinkSync(elsewhere, plugins, "junction");
   fs.rmSync(path.join(elsewhere, "pd-work"), { recursive: true, force: true });
   const lines = engine.restore();
-  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not finish rewriting")), lines.join(String.fromCharCode(10)));
 });
 
 // A generated plugin path that is a dangling link is not a plugin that was never written: restore names it as not rewritten.
@@ -4947,7 +5159,7 @@ test("restore names a generated plugin whose path is a link to nothing instead o
   fs.rmSync(plugin, { recursive: true, force: true });
   fs.symlinkSync(path.join(path.dirname(homes.packdeck), "nowhere"), plugin, "junction");
   const lines = engine.restore();
-  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not rewrite them")), lines.join(String.fromCharCode(10)));
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("did not finish rewriting")), lines.join(String.fromCharCode(10)));
 });
 
 // The skip stays in what restore says when a later plugin's rewrite fails.
@@ -4968,7 +5180,7 @@ test("restore still names a skipped generated plugin when a later plugin's rewri
     if (path.resolve(String(file)) === path.join(plugins, "pd-play", "codex-mcp.json")) throw new Error("disk full");
     return unlink(file);
   });
-  assert.throws(() => engine.restore(), (error: Error) => /disk full/.test(error.message) && /pd-work/.test(error.message) && /did not rewrite them/.test(error.message));
+  assert.throws(() => engine.restore(), (error: Error) => /disk full/.test(error.message) && /pd-work/.test(error.message) && /did not finish rewriting/.test(error.message));
   assert.deepEqual(pluginTree(behind), before);
 });
 
