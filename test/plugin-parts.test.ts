@@ -4501,8 +4501,9 @@ test("restore leaves a fresh file that changed after it wrote it, and names it a
   assert.ok(changed !== null);
   const name = path.relative(plugin, changed).split(path.sep).join("/");
   assert.ok(fs.existsSync(changed), "the changed file is left");
-  assert.ok(message.includes(`Packdeck left ${name} in it as it is, an entry it could not show to be the file it made there, and a later Restore leaves it as it is`), message);
+  assert.ok(message.includes(`Packdeck left ${name} in it as it is, an entry it could not show to be the file it made there`), message);
   assert.ok(!message.includes("which it made there but could not remove"), message);
+  assert.ok(!message.includes("a later Restore leaves"), message);
 });
 
 // Source: the round 86c review of Restore's cleanup. A fresh file is taken as the one Restore wrote only once every byte was
@@ -4842,8 +4843,8 @@ test("restore leaves a fresh file whose permissions changed while it was written
 });
 
 // Source: the decision to leave alone what Packdeck cannot show is its own. The permissions a record is held to are the
-// ones its create gave it, not its handle's last look, which would already show a change made before that look. The
-// restore is caught rather than left to throw, so a record taken in spite of the change shows here as preserved or not,
+// ones its create asks for, not any look at it, which would already show a change made before that look; the change here
+// comes before the first look. The restore is caught rather than left to throw, so a record taken in spite of the change shows here as preserved or not,
 // not as whatever the volume does when it is moved.
 test("restore leaves a fresh record whose permissions changed while it was written, and names it", (t) => {
   const { homes, engine, notes, plugin } = withRunner(t, () => {});
@@ -4861,8 +4862,8 @@ test("restore leaves a fresh record whose permissions changed while it was writt
     return fd;
   });
   t.mock.method(fs, "fstatSync", (fd: number, ...rest: unknown[]) => {
-    if (fresh !== null && fd === fresh.fd && ++fresh.looks === 2) {
-      // Just before Packdeck's handle takes its last look, something else makes the fresh record read-only.
+    if (fresh !== null && fd === fresh.fd && ++fresh.looks === 1) {
+      // Just before Packdeck's handle first looks at it, something else makes the fresh record read-only.
       fs.chmodSync(fresh.place, 0o444);
       const left = fresh.place;
       t.after(() => {
@@ -4911,14 +4912,13 @@ test("restore does not put in place a fresh record rewritten after it was read b
   t.mock.method(fs, "closeSync", (fd: number) => {
     close(fd);
     if (reading !== null && fd === reading.fd) {
-      // Once Packdeck has read the fresh record back, something else rewrites its first byte. The handle numbers the
-      // rewrite opens may repeat the one just closed, so nothing is watched while it runs.
+      // Once Packdeck has read the fresh record back, something else adds to it. A version is told apart by size and
+      // times, and a volume's clock can keep a rewrite of the same size in one tick, so the rewrite here changes the size.
+      // The handle numbers the rewrite opens may repeat the one just closed, so nothing is watched while it runs.
       const place = reading.place;
       reading = null;
       rewritten = place;
-      const bytes = fs.readFileSync(place);
-      bytes[0] = bytes[0] === 0x7b ? 0x20 : 0x7b;
-      fs.writeFileSync(place, bytes);
+      fs.appendFileSync(place, " ");
     }
   });
   const before = pluginTree(plugin);
@@ -4944,11 +4944,8 @@ test("restore names both a refused record and a fresh file it left, without sayi
   let next: { fd: number; place: string; looks: number } | null = null;
   let rewritten: string | null = null;
   let temp: string | null = null;
-  const flip = (place: string) => {
-    const bytes = fs.readFileSync(place);
-    bytes[0] = bytes[0] === 0x7b ? 0x20 : 0x7b;
-    fs.writeFileSync(place, bytes);
-  };
+  // A rewrite of the same size can fall in one tick of a volume's clock and show no new version, so each changes the size.
+  const flip = (place: string) => fs.appendFileSync(place, " ");
   t.mock.method(fs, "openSync", (place: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
     const fd = (open as (...args: unknown[]) => number)(place, flags, ...rest);
     const where = path.resolve(String(place));
