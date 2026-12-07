@@ -4514,7 +4514,7 @@ for (const how of Object.keys(UNCOMPARED) as (keyof typeof UNCOMPARED)[]) test(`
 });
 
 // Source: README, Allow: a kept aside or staging name is no agent copy, so it holds no yes back after a failed Allow even
-// when the audit before the failure and the one after it see it differently.
+// when the two audits made after the failure, one with the new yes and one without it, see it differently.
 test("a kept name observed differently by the two audits of a failed Allow holds no yes back", (t) => {
   let failing = false;
   const { homes, engine, notes } = withRunner(t, (_homes, agent) => {
