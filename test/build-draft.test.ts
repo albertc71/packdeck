@@ -307,7 +307,7 @@ else {
 });
 
 // A settings key's value may sit on a later line, so the line after each key is looked up; copying the rest of the
-// file for every key made a file of short keys at the size cap take seconds, with either line ending.
+// file for every key made the work grow with the square of the line count, with either line ending.
 test("a settings file at the size cap holding a key on every line is screened in bounded time, with any line ending", () => {
   const screen = `import { credentialIn } from ${JSON.stringify(new URL("../src/draft-requests.ts", import.meta.url).href)};
 const cap = 128 * 1024;
@@ -328,10 +328,10 @@ else {
     const child = run(name);
     results[name] = child.status === 0 ? JSON.parse(child.stdout) : { credential: true, ms: Infinity };
   }
-  // A *** value is a placeholder, so every shape is clean.
+  // A value of asterisks alone, as in pwd=*, is a placeholder, so every shape is clean.
   assert.deepEqual(Object.fromEntries(Object.entries(results).map(([name, { credential }]) => [name, credential])), { lineFeeds: false, carriageReturns: false, both: false });
-  // Each shape costs about 100 ms here when each key's next line is found in one pass; copying the lines after every
-  // key took 0.5 to 1.7 s for each.
+  // Each shape is timed on its own, so one that walks the lines after every key again is named instead of hiding in a
+  // total; finding each key's next line in one pass keeps every shape well under the limit.
   assert.deepEqual(Object.entries(results).filter(([, { ms }]) => ms >= 400).map(([name]) => name), []);
 });
 
