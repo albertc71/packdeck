@@ -1360,10 +1360,8 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
           ...(unchecked.length > 0 ? [`Packdeck left ${unchecked.join(", ")} in it as ${unchecked.length === 1 ? "it is, an entry" : "they are, entries"} it could not show to be the ${unchecked.length === 1 ? "file" : "files"} it made there`] : []),
         ];
         if (said.length > 0 && error instanceof Error) {
-          // What a later Restore does with these follows from the record it reads, so it is said only while the record on
-          // disk is one this Restore saved.
-          const later = recordKept ? `, and a later Restore leaves ${own.length + unchecked.length === 1 ? "it" : "them"} as ${own.length + unchecked.length === 1 ? "it is" : "they are"}` : "";
-          const whole = `${said.join("; ")}${later}`;
+          // What a later Restore does with these is left to that Restore's own checks, so only what is left is said.
+          const whole = said.join("; ");
           // A refused record already says what it left of its own, which is kept beside these.
           if (error instanceof RouteChanged) error.cleanup = error.cleanup === undefined ? whole : `${error.cleanup}; ${whole}`;
           else error.message += `; ${whole}`;
@@ -1844,17 +1842,16 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
   // is put in place, taken as the record saved, or removed again; anything else at its name is left and named.
   let created: Made | undefined;
   let closing: fs.BigIntStats | undefined;
-  let perm = 0;
+  // The permissions the create asks for under the process's mask, never wider; the record is held to these, not to what a
+  // first look at it shows, which a change before that look would already carry.
+  const perm = 0o644 & ~process.umask();
   let written = Buffer.alloc(0);
   // The fresh record's version once it was read back as those bytes.
   let verified: string | undefined;
   let committed = false;
   try {
     try {
-      const first = fs.fstatSync(fd, { bigint: true });
-      created = madeOf(first);
-      // The permissions the create gave the record under the process's mask, held from here on as the ones written.
-      perm = Number(first.mode & 0o7777n);
+      created = madeOf(fs.fstatSync(fd, { bigint: true }));
       const writeWhole = (bytes: Buffer) => {
         fs.ftruncateSync(fd, 0);
         writeAll(fd, bytes);
