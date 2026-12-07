@@ -1138,6 +1138,8 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
   const held = holdFolder(directory, sight[0]);
   if (held === null) throw new RouteChanged(name, "held");
   let changed = false;
+  // Whether the record on disk is still one this Restore read or wrote, so it lists what is in the plugin.
+  let recordKept = true;
   // What a stopped Restore names: each change made, each still to make, and each file left as it was found.
   const made: string[] = [];
   const todo = new Set<string>();
@@ -1215,12 +1217,28 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       notices.push(leftNotice);
     }
     // Each save goes only into the folder the record was read from and over the record as read, or as this Restore last
-    // wrote it.
-    const save = () => savePublished(home, name, now, { instance: record.instance }, check, recordSeen);
+    // wrote it. A record that is not that one is a refusal of this plugin alone, so the other plugins are still rewritten;
+    // a save that fails for any other reason stops Restore.
+    const save = () => {
+      try {
+        savePublished(home, name, now, { instance: record.instance }, check, recordSeen);
+      } catch (error) {
+        // A save that failed leaves the record it would have replaced, which already lists what may be there; one refused
+        // leaves a record Packdeck did not write.
+        if (!(error instanceof PackdeckError) || error instanceof RouteChanged) throw error;
+        recordKept = false;
+        const refused = new RouteChanged(name, "record");
+        refused.cleanup = error.message;
+        throw refused;
+      }
+    };
     const codexTarget = target.get(CODEX_MANIFEST);
     // Every record this Restore may leave, should it be stopped at any point, is one the next Restore reads and checks: the
     // largest of them lists every fresh name and every changing name with both what it was and what it becomes, Codex's
-    // manifest included, at the most a record's numbers can take. Past the reader's limits nothing is changed.
+    // manifest included, at the most a record's numbers can take. A Restore stopped after it made a file at a fresh name but
+    // before it recorded which file leaves that name to every later Restore, which makes one more beside it, so each changing
+    // file is given room for two fresh names, less those earlier Restores already left for it, and never less than its own:
+    // after one stopped Restore the next still fits. Past the reader's limits nothing is changed.
     if (remove.length > 0 || replace.size > 0 || codexTarget !== undefined) {
       const most = 10n ** 20n - 1n;
       const placeholder = (len: number): Wrote => ({ sum: "f".repeat(64), len, made: { dev: most, ino: most, birth: most } });
@@ -1229,7 +1247,8 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       // Codex's manifest differs from the one a dry write gives only in its version, which grows by at most a few letters.
       const lengths = new Map([...[...replace].map(([file, bytes]): [string, number] => [file, bytes.length]), ...(codexTarget === undefined ? [] : [[CODEX_MANIFEST, codexTarget.length + 64] as [string, number]])]);
       for (const [file, len] of lengths) {
-        largest.files.set(`${file}.${"f".repeat(16)}.restore`, [placeholder(len), null]);
+        const earlier = leftovers.filter((left) => left.startsWith(`${file}.`) && /^\.[0-9a-f]{16}\.restore$/.test(left.slice(file.length))).length;
+        for (let slot = 0; slot < Math.max(1, 2 - earlier); slot += 1) largest.files.set(`${file}.${String(slot).padStart(16, "f")}.restore`, [placeholder(len), null]);
         largest.files.set(file, [actual.get(file) ?? null, placeholder(len)]);
       }
       let bytes = 0;
@@ -1252,7 +1271,8 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
         for (const temp of names.values()) now.files.delete(temp);
         throw error;
       }
-      const temps = new Map<string, { temp: string; wrote: Wrote }>();
+      // Each fresh file with what Packdeck wrote to it and its handle's last look before it was closed, when it had one.
+      const temps = new Map<string, { temp: string; wrote: Wrote; closing?: string }>();
       try {
         for (const [file, bytes] of replacements) {
           const temp = names.get(file)!;
@@ -1262,22 +1282,25 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
           const mode = was === undefined ? 0o644 : Number(stillAt(placeOf(file), was.made).mode & 0o777n);
           inFolder(place);
           const fd = fs.openSync(place, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), mode);
-          let written: fs.BigIntStats;
+          const fresh: { temp: string; wrote: Wrote; closing?: string } = { temp, wrote: { sum: digest(bytes), len: bytes.length, made: madeOf(fs.fstatSync(fd, { bigint: true })) } };
+          temps.set(file, fresh);
           try {
-            const wrote = { sum: digest(bytes), len: bytes.length, made: madeOf(fs.fstatSync(fd, { bigint: true })) };
-            temps.set(file, { temp, wrote });
             writeAll(fd, bytes);
             fs.fchmodSync(fd, mode);
-            written = fs.fstatSync(fd, { bigint: true });
           } finally {
+            try {
+              fresh.closing = mark(fs.fstatSync(fd, { bigint: true }));
+            } catch {
+              // A file with no last look is one cleanup cannot show is unchanged, so it is left and named.
+            }
             fs.closeSync(fd);
           }
-          // The fresh file is taken as the one written only when its name leads to the very file the create made, of the
-          // length written and unchanged since the last write to it.
+          // The fresh file is taken as the one written only when its name leads to the very file the create made, as the
+          // handle last saw it after the write.
           inFolder(place);
           const stat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
-          if (stat === undefined || !stat.isFile() || !isMade(temps.get(file)!.wrote.made, stat) || stat.size !== BigInt(bytes.length) || stat.mtimeNs !== written.mtimeNs) throw new RouteChanged(name, "foreign");
-          observed.set(place, mark(stat));
+          if (stat === undefined || !stat.isFile() || !isMade(fresh.wrote.made, stat) || stat.size !== BigInt(bytes.length) || mark(stat) !== fresh.closing) throw new RouteChanged(name, "foreign");
+          observed.set(place, fresh.closing);
         }
         for (const [file, { temp, wrote }] of temps) {
           now.files.set(temp, [wrote, null]);
@@ -1293,25 +1316,34 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
         // and is left by a later Restore, which cannot take it for its own.
         for (const [file] of temps) now.files.set(file, actual.has(file) ? [actual.get(file)!] : []);
         for (const file of removals) now.files.set(file, [actual.get(file)!]);
-        const left: string[] = [];
-        for (const [file, { temp, wrote }] of temps) {
+        // A fresh file is removed only while it is the file the create made, as its handle last saw it; one that is not, or
+        // that could not be looked at, is left as an entry Packdeck cannot show is its own, apart from one it could not remove.
+        const own: string[] = [];
+        const unchecked: string[] = [];
+        for (const [file, { temp, wrote, closing }] of temps) {
           now.files.set(temp, ["maybe"]);
           if (now.files.get(file)?.length === 0) now.files.delete(file);
           const place = placeOf(temp);
+          let verified = false;
           try {
-            // A file whose write failed was never looked at whole, so it is known only by the file its create made.
             inFolder(place);
             const stat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
-            if (stat !== undefined && stat.isFile() && isMade(wrote.made, stat) && (!observed.has(place) || mark(stat) === observed.get(place))) fs.unlinkSync(place);
-            else if (stat !== undefined) left.push(temp);
+            if (stat === undefined) continue;
+            verified = stat.isFile() && isMade(wrote.made, stat) && closing !== undefined && mark(stat) === closing;
+            if (!verified) unchecked.push(temp);
+            else fs.unlinkSync(place);
           } catch {
-            left.push(temp);
+            (verified ? own : unchecked).push(temp);
           }
         }
-        if (left.length > 0 && error instanceof Error) {
-          const said = `Packdeck left ${left.join(", ")} in it, which it made there but could not remove, and which a later Restore leaves as it is`;
-          if (error instanceof RouteChanged) error.cleanup = said;
-          else error.message += `; ${said}`;
+        const said = [
+          ...(own.length > 0 ? [`Packdeck left ${own.join(", ")} in it, which it made there but could not remove`] : []),
+          ...(unchecked.length > 0 ? [`Packdeck left ${unchecked.join(", ")} in it as ${unchecked.length === 1 ? "it is, an entry" : "they are, entries"} it could not show to be the ${unchecked.length === 1 ? "file" : "files"} it made there`] : []),
+        ];
+        if (said.length > 0 && error instanceof Error) {
+          const whole = `${said.join("; ")}, and a later Restore leaves ${own.length + unchecked.length === 1 ? "it" : "them"} as ${own.length + unchecked.length === 1 ? "it is" : "they are"}`;
+          if (error instanceof RouteChanged) error.cleanup = whole;
+          else error.message += `; ${whole}`;
         }
         throw error;
       }
@@ -1378,10 +1410,13 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       }
     }
   } catch (error) {
-    // A stopped Restore says what it had already changed apart from what it had not, and still names the files it left.
+    // A stopped Restore says what it had already changed apart from what it had not, and still names the files it left. A
+    // later Restore can finish only a plugin whose record still lists what is there and which it can still verify, so that
+    // is promised only when this one stopped on a failure, not when it refused what it found.
     if (error instanceof Error) {
+      const record = !recordKept ? ", and Packdeck could not keep its record of what is there now" : error instanceof RouteChanged ? ", and its record lists what is there now" : ", and its record lists what is there now, so a later Restore can finish it";
       const said = [
-        ...(changed ? [`Packdeck had already ${made.length > 0 ? made.join(", ") : "written its replacements beside the files they replace"} in it${todo.size > 0 ? ` and had not yet changed ${[...todo].join(", ")}` : ""}, and its record lists what is there now, so a later Restore can finish it`] : []),
+        ...(changed ? [`Packdeck had already ${made.length > 0 ? made.join(", ") : "written its replacements beside the files they replace"} in it${todo.size > 0 ? ` and had not yet changed ${[...todo].join(", ")}` : ""}${record}`] : []),
         ...(leftNotice === undefined ? [] : [leftNotice]),
       ];
       if (said.length > 0) {
@@ -1397,8 +1432,8 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
 }
 
 // A file's bytes, read only as the very file the record lists and only when they are what it says. The bytes returned are
-// the very bytes whose digest was checked, read once, and the name still leads to that file, unchanged in length, after
-// they are read; a change to it after that look is not seen.
+// the very bytes whose digest was checked, read once, from a version of the file the handle saw unchanged before and after
+// the read, and the name still leads to that version after they are read; a change to it after that look is not seen.
 function readChecked(place: string, wrote: Wrote, check: (place: string) => unknown): Buffer {
   const refused = () => new PackdeckError(`${place} is not the file Packdeck's record lists`);
   check(place);
@@ -1414,7 +1449,7 @@ function readChecked(place: string, wrote: Wrote, check: (place: string) => unkn
     if (got !== wrote.len || digest(bytes.subarray(0, got)) !== wrote.sum) throw refused();
     check(place);
     const after = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
-    if (after === undefined || !after.isFile() || !isMade(wrote.made, after) || after.size !== BigInt(wrote.len)) throw refused();
+    if (mark(fs.fstatSync(fd, { bigint: true })) !== mark(opened) || after === undefined || !after.isFile() || !isMade(wrote.made, after) || mark(after) !== mark(opened)) throw refused();
     return bytes.subarray(0, wrote.len);
   } finally {
     fs.closeSync(fd);
@@ -1459,8 +1494,9 @@ function holdFolder(place: string, saw: fs.BigIntStats | "absent" | undefined): 
 }
 
 // Why Restore left a generated plugin as it is: its way from Packdeck's home is a link or could not be checked, the home
-// moved, or the folder at its name could not be held, or verified, as the plugin Packdeck's record says it published there.
-type RouteCause = "link" | "moved" | "unchecked" | "held" | "foreign" | "budget";
+// moved, or the folder at its name could not be held, or verified, as the plugin Packdeck's record says it published there,
+// or that record changed since Restore read it.
+type RouteCause = "link" | "moved" | "unchecked" | "held" | "foreign" | "budget" | "record";
 const ROUTE_CAUSES: Record<RouteCause, string> = {
   link: "reached through a link or its route could not be checked",
   moved: "Packdeck's home has moved",
@@ -1468,6 +1504,7 @@ const ROUTE_CAUSES: Record<RouteCause, string> = {
   held: "the folder at its name could not be held open as the one Packdeck looked at",
   foreign: "the folder at its name does not match Packdeck's record of the plugin it published there",
   budget: "the folder at its name holds more than Packdeck checks before it changes a plugin",
+  record: "Packdeck's record of the plugin it published there is not the one Restore read, or is no longer in the folder it was read from",
 };
 class RouteChanged extends PackdeckError {
   readonly slug: string;
@@ -1693,38 +1730,6 @@ type Staged = { files: Map<string, { sum: string; len: number }>; dirs: Set<stri
 
 const OPEN_PLAIN = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 
-// The plain file at a place, opened and found to hold exactly what the writer wrote there, still open with its identity
-// as the open handle gives it; "absent" when nothing is at the name, and null for anything else there: a link, or a file of
-// other length or bytes. check runs before the file is opened and again before its bytes are read. The caller closes it.
-function openIfHolds(place: string, wrote: { sum: string; len: number }, check: (place: string) => unknown): { fd: number; dev: bigint; ino: bigint } | "absent" | null {
-  check(place);
-  let fd: number;
-  try {
-    fd = fs.openSync(place, OPEN_PLAIN);
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : null;
-  }
-  let holds = false;
-  try {
-    const stat = fs.fstatSync(fd, { bigint: true });
-    if (stat.isFile() && wrote.len >= 0 && stat.size === BigInt(wrote.len)) {
-      check(place);
-      const each = createHash("sha256");
-      const chunk = Buffer.alloc(1 << 16);
-      let got = 0;
-      for (let n = fs.readSync(fd, chunk, 0, chunk.length, got); n > 0 && got <= wrote.len; n = fs.readSync(fd, chunk, 0, chunk.length, got)) {
-        each.update(chunk.subarray(0, n));
-        got += n;
-      }
-      holds = got === wrote.len && each.digest("hex") === wrote.sum;
-    }
-    if (holds) return { fd, dev: stat.dev, ino: stat.ino };
-    return null;
-  } finally {
-    if (!holds) fs.closeSync(fd);
-  }
-}
-
 // Packdeck's record of what it published under a generated plugin's name: the published folder itself, every file with
 // its length, digest and the file Packdeck created there, and every folder, empty ones included. It is kept apart from the
 // plugins, in Packdeck's home, so that a folder at a plugin's name is taken as the plugin Packdeck published only when it
@@ -1789,17 +1794,20 @@ const folderId = (stat: fs.BigIntStats | undefined) => (stat !== undefined && st
 function savePublished(home: string, slug: string, record: Omit<Published, "instance">, folder: { held: number | null } | { instance: Instance | null }, check: (place: string) => unknown, seen?: RecordSeen): void {
   const place = publishedRecord(home, slug);
   const parent = path.dirname(place);
-  check(parent);
-  try {
-    fs.mkdirSync(parent);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-  }
   const inParent = (at: string) => {
     check(at);
     const id = folderId(fs.lstatSync(parent, { bigint: true, throwIfNoEntry: false }));
     if (id === null || (seen !== undefined && id !== seen.parent)) throw new PackdeckError(`${parent} is not the folder Packdeck keeps its records in`);
   };
+  // A save over a record read is made only in the folder it was read from, so that folder is never made again.
+  if (seen === undefined) {
+    check(parent);
+    try {
+      fs.mkdirSync(parent);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
   inParent(parent);
   const folderStat = "held" in folder && folder.held !== null ? fs.fstatSync(folder.held, { bigint: true }) : null;
   const instance: Instance | null = "instance" in folder ? folder.instance : folderStat && folderStat.isDirectory() && folderStat.birthtimeNs !== 0n ? { dev: String(folderStat.dev), ino: String(folderStat.ino), birth: String(folderStat.birthtimeNs) } : null;
@@ -1893,11 +1901,11 @@ function loadPublished(home: string, slug: string, check: (place: string) => unk
       if (got > RECORD_LIMIT) return null;
       chunks.push(Buffer.from(chunk.subarray(0, n)));
     }
-    // The name still leads to the very file read, of the length read, so the mark kept for a later save is the record's
-    // as read.
+    // The bytes read are the version the handle saw before and after they were read, and the name still leads to that very
+    // version, so the mark kept for a later save is the record's as read.
     check(place);
     const named = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
-    if (named === undefined || !named.isFile() || named.dev !== stat.dev || named.ino !== stat.ino || named.size !== BigInt(got)) return null;
+    if (mark(fs.fstatSync(fd, { bigint: true })) !== mark(stat) || named === undefined || !named.isFile() || mark(named) !== mark(stat) || named.size !== BigInt(got)) return null;
     if (seen !== undefined) {
       if (parent === null || named.ino === 0n || folderId(fs.lstatSync(path.dirname(place), { bigint: true, throwIfNoEntry: false })) !== parent) return null;
       seen.parent = parent;
@@ -2052,10 +2060,13 @@ function checkPublished(directory: string, record: Published, check: (place: str
         if (got > wrote.len) break;
       }
       if (got !== wrote.len || each.digest("hex") !== wrote.sum) throw new PackdeckError(`${place} differs from what Packdeck wrote`);
+      // The bytes hashed are the version the handle saw before and after they were read, and the name still leads to that
+      // very version, so the mark every later change is held to is the one whose bytes were checked.
       check(place);
+      const version = mark(opened);
       const after = fs.lstatSync(place, { bigint: true });
-      if (!after.isFile() || !isMade(wrote.made, after)) throw new PackdeckError(`${place} changed while it was read`);
-      observed.set(place, mark(after));
+      if (mark(fs.fstatSync(fd, { bigint: true })) !== version || !after.isFile() || !isMade(wrote.made, after) || mark(after) !== version) throw new PackdeckError(`${place} changed while it was read`);
+      observed.set(place, version);
       actual.set(name, wrote);
     } finally {
       fs.closeSync(fd);
