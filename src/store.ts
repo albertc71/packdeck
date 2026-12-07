@@ -689,7 +689,17 @@ export function assertUniqueNames(skills: SkillRecord[], profileName: string): v
   }
 }
 
+// Only a file that is not there reads as absent. existsSync also answers false when the file cannot be looked at, such as
+// when the computer is short of resources or a folder above it cannot be searched; read as absent, profiles.json would
+// make Restore find no profiles and finish without checking any plugin.
 function readJson<T>(file: string): T | null {
-  if (!fs.existsSync(file)) return null;
-  return JSON.parse(fs.readFileSync(file, "utf8")) as T;
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    // A path through a plain file, such as a stray file in the library folder, names no file either.
+    if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return null;
+    throw error;
+  }
+  return JSON.parse(text) as T;
 }
