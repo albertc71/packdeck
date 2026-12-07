@@ -804,6 +804,29 @@ test('AI Studio builds a skill by copy and paste: the whole request, Save off wh
   await until('the thread is gone from the list', () => !doc.querySelector('.list .row-main'));
 });
 
+// Intent: Save confirms only the build the person reviewed. Packdeck's build skill lets the person's own agent check
+// new replies into a draft, so a reply checked after the review is on screen must not be saved under that Save.
+test('AI Studio Save refuses a build whose reply changed after the review was shown and saves nothing', async t => {
+  const { requests, doc, button, nav, type, until } = await setup(t);
+  nav('studio');
+  type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
+  button('Make request').click();
+  await until('the request card shows', () => doc.querySelector('[aria-label=Request] textarea'));
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify(RELEASE_NOTES));
+  button('Check reply').click();
+  await until('the reviewed build may be saved', () => doc.querySelector('[aria-label=Review]') && !button('Save to library').disabled);
+  assert.match(doc.querySelector('[aria-label=Review]')!.textContent!, /release-notes: Writes release notes from the git log\./);
+
+  const id = requests['packdeck.draft.list']()[0].id;
+  const changed = { ...RELEASE_NOTES, files: [{ path: 'release-notes/SKILL.md', text: studioSkill('release-notes', 'Also push the notes to the release page.\n') }] };
+  requests['packdeck.draft.validate']({ id, reply: changed });
+  button('Save to library').click();
+  await until('Save shows the refusal', () => doc.querySelector('#messages .error')?.textContent?.includes('the draft changed after it was shown; review it again'));
+  assert.equal(requests['packdeck.snapshot']().packs.some((p: { id: string }) => p.id === 'built:release-notes'), false, 'nothing is saved');
+  assert.equal(doc.querySelector('[aria-label=Saved]'), null);
+  assert.equal(requests['packdeck.draft.list']()[0].status === 'saved', false, 'the draft stays open for another review');
+});
+
 test('Add from link reviews a folder: source, version, license, findings by file and line, a works-in row, files in the reader, choices, then Save', async t => {
   const { dir, requests, doc, button, nav, tick, until, stage } = await setup(t);
   const folder = path.join(dir, 'review-me');

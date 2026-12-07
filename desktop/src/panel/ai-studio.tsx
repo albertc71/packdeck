@@ -243,8 +243,12 @@ function ThreadView({ id }: { id: string }) {
     await request("packdeck.draft.request", { id, ...input })
     setAsking(kind)
   })
-  // Saving adds files to the library, so descriptions read before it are forgotten, as Scan does.
-  const save = () => void run(async () => { const result = await request("packdeck.draft.confirm", { id }); forgetDescriptions(); setSaved(result) })
+  // Saving adds files to the library, so descriptions read before it are forgotten, as Scan does. A build sends the
+  // hash of the preview on screen, so the engine refuses Save if another reply was checked after the person reviewed.
+  const save = () => void run(async () => {
+    const result = await request("packdeck.draft.confirm", summary.kind === "build" ? { id, hash: preview?.hash } : { id })
+    forgetDescriptions(); setSaved(result)
+  })
 
   return (
     <div className="flex max-w-[860px] flex-col gap-3.5">
