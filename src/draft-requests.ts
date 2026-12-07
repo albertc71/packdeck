@@ -198,10 +198,16 @@ function settingsCredential(text: string, relative: string, continuedOnly = fals
   // its line; prose such as "Set the token:" before a list does not.
   const listUnder = (line: string, at: number, next: string) =>
     /^[ \t]*["']?$/.test(line.slice(0, at)) && indent(next) === indent(line) && /^[ \t]*-(?:[ \t]|$)/.test(next);
+  // A comment line, as in password:\n# rotated weekly\n- hunter2, sits between a key and its value without ending it.
+  // Each line's next written line is found in one pass from the end, so a file of many keys is read once.
+  const written: (string | undefined)[] = new Array(lines.length);
+  for (let at = lines.length - 1, later: string | undefined; at >= 0; at--) {
+    written[at] = later;
+    if (!/^[ \t]*(?:#.*)?$/.test(lines[at])) later = lines[at];
+  }
   return lines.some((line, at) => keys(line).some((match) => {
     const rest = line.slice(match.index + match[0].length).trim();
-    // A comment line, as in password:\n# rotated weekly\n- hunter2, sits between a key and its value without ending it.
-    const next = lines.slice(at + 1).find((later) => !/^[ \t]*(?:#.*)?$/.test(later));
+    const next = written[at];
     if (rest === "" || /^[|>][-+0-9]*$/.test(rest)) return next !== undefined && (indent(next) > indent(line) || (rest === "" && (/^[ \t]*[{["']/.test(next) || listUnder(line, match.index, next))));
     if (rest.endsWith("\\")) return true;
     const quote = rest[0] === '"' ? /^"((?:[^"\\]|\\.)*)"(.*)$/.exec(rest) : rest[0] === "'" ? /^'((?:[^']|'')*)'(.*)$/.exec(rest) : null;
