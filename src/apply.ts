@@ -832,7 +832,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   // The new staging folder is this call's when it is held open as the folder an accepted look saw, the accepted looks just
   // after the hold and after one bounded look inside it see that held folder, and that bounded look finds it empty, as a
   // folder just made is. A failed look inside it is classified by the last route look: gone, or not confirmed; either
-  // refuses this profile alone and leaves the folder as it is.
+  // refuses this profile alone and leaves the folder as it is. An empty folder put at the name within one tick of the
+  // volume's clock can still pass; that is safe only because the writer then never writes over or removes anything it did
+  // not write there (see write and clearStaging), so at worst an empty folder is filled and published, or removed empty.
   const confirmStaging = (): string => {
     const seen = look(staging).looks;
     if (stagingOf(seen) === "absent") throw new RouteChanged(name, "gone");
@@ -861,6 +863,47 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   };
   // What the writer wrote under a route, to check the staged tree against before it is published.
   const staged: Staged = { files: new Map(), dirs: new Set(["skills"]) };
+  // Whether a folder shows by its content that it is a plugin Packdeck wrote for this profile, read under the given check;
+  // a route change still refuses the write, and anything else that stops the read is a no.
+  const ownPlugin = (folder: string, check: (place: string) => unknown): boolean => {
+    try {
+      return pluginWritten(folder, name, check);
+    } catch (error) {
+      if (error instanceof RouteChanged) throw error;
+      return false;
+    }
+  };
+  // What a failed write leaves in its staging folder is removed piece by piece: each file the writer wrote there that still
+  // holds what it wrote, then each folder it made once that is empty, deepest first, and the staging folder last. Whatever
+  // else is there stays with the folder and is said, since nothing shows this write put it there; a file the failure cut
+  // short is among them.
+  const clearStaging = (): string | undefined => {
+    let others = false;
+    for (const [relative, wrote] of staged.files) {
+      const place = path.join(staging, ...relative.split("/"));
+      const same = fileHolds(place, wrote, routed);
+      if (same === "absent") continue;
+      if (!same) {
+        others = true;
+        continue;
+      }
+      routed(place);
+      fs.unlinkSync(place);
+    }
+    const folders = [...staged.dirs].map((relative) => path.join(staging, ...relative.split("/"))).sort((one, other) => other.length - one.length);
+    for (const place of [...folders, staging]) {
+      routed(place);
+      try {
+        fs.rmdirSync(place);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" && place !== staging) continue;
+        if (code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
+        others = true;
+      }
+    }
+    return others ? `${LEFT} with what is in it, since it holds what this write did not write there or what it could not show it wrote` : undefined;
+  };
   const notices: string[] = [];
   try {
     // Setup is under the same reporting as the writes: a failure here leaves staging as this call can vouch for it, and says so.
@@ -889,6 +932,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     }
     const wrote = new Set<string>();
     const write = (relative: string, bytes: Buffer | string, mode = 0o644) => {
+      const first = !wrote.has(relative);
       wrote.add(relative);
       if (route && !dry) recordStaged(staged, relative, { sum: digest(bytes), len: Buffer.byteLength(bytes) });
       // What restore holds a replacement to: the manifests, which say where an agent is sent, and the commands, subagents
@@ -903,7 +947,14 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       routed(path.dirname(target));
       fs.mkdirSync(path.dirname(target), { recursive: true });
       routed(target);
-      fs.writeFileSync(target, bytes, { mode });
+      // Under a route a file is only ever made, never written over: the staging folder may be one this write cannot prove
+      // it made, so a file already at a name it writes first is someone else's and is left as it is.
+      try {
+        fs.writeFileSync(target, bytes, { mode, flag: route && first ? "wx" : "w" });
+      } catch (error) {
+        if (route && first && (error as NodeJS.ErrnoException).code === "EEXIST") throw new RouteChanged(name, "crowded");
+        throw error;
+      }
       routed(target);
       fs.chmodSync(target, mode);
     };
@@ -1117,7 +1168,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     } else {
       // The plugin agents load is moved aside, not removed, before the staged one takes its name, so a check refused
       // between the two leaves it whole. Each name is taken only when the accepted look before it saw it free, and the
-      // folder moved is the one that look saw, so a folder nothing shows this write made is never taken or removed.
+      // folder moved is the one that look saw and this call holds open.
       const sight = routed(directory)!.places?.get(path.resolve(directory)) ?? [];
       const original = stagingOf(sight);
       if (original === null) throw new RouteChanged(name, "held");
@@ -1125,6 +1176,10 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         const held = holdFolder(directory, sight[0]);
         if (held === null) throw new RouteChanged(name, "held");
         holds.push(held.handle);
+        // Which folder is held cannot settle whose it is: one put at the name within a tick of the volume's clock can match
+        // what the look saw. So the held folder is moved, and later removed, only when its content shows it is a plugin
+        // Packdeck wrote for this profile; anything else is left at the name, and this profile is not rewritten.
+        if (!ownPlugin(directory, (place) => routed(place))) throw new RouteChanged(name, "foreign");
         // The look that accepts the aside name sees the plugin's name too: the folder moved is the one held open.
         const before = routed(previous)!;
         if (at(before, path.resolve(directory)) !== held.identity || at(before, path.resolve(previous)) !== "absent") throw new RouteChanged(name, "held");
@@ -1168,7 +1223,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           else if (!(error instanceof RouteChanged && error.cause === "occupied")) cleanup = "its staging folder was left as it is, since it was not confirmed to be the one this write made";
         } else {
           const state = stateOf(seen.looks);
-          if (state === "same") removeTree(staging, true);
+          if (state === "same") cleanup = clearStaging();
           else if (error instanceof RouteChanged && error.cause === state) cleanup = state === "gone" ? undefined : LEFT;
           else cleanup = state === "replaced" ? `${LEFT}, since it was replaced` : state === "mixed" ? `${LEFT}, since it was seen and also found missing while it was checked` : "its staging folder was already gone";
         }
@@ -1191,8 +1246,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       // otherwise left and said, beside restore's other results when the caller keeps them.
       const said = (line: string) => (left ?? notices).push(`Packdeck's generated plugin ${name}: ${line}`);
       try {
-        if (at(look(previous), path.resolve(previous)) === aside) removeTree(previous, true);
-        else said(`the folder at ${path.basename(previous)}, where its earlier plugin was moved aside, is no longer the one moved there, so it was not removed`);
+        const gone = `the folder at ${path.basename(previous)}, where its earlier plugin was moved aside, is no longer the one moved there, so it was not removed`;
+        // Its content is checked again, as anything may have been put in it since it was moved; the look after that check
+        // sees the very folder checked, which is still held open.
+        if (at(look(previous), path.resolve(previous)) !== aside) said(gone);
+        else if (!ownPlugin(previous, (place) => look(place))) said(`the folder at ${path.basename(previous)}, where its earlier plugin was moved aside, no longer shows by its content that it is a plugin Packdeck wrote, so it was not removed; it may still hold hooks or tool servers`);
+        else if (at(look(previous), path.resolve(previous)) === aside) removeTree(previous, true);
+        else said(gone);
       } catch (error) {
         if (!(error instanceof RouteChanged)) throw new PackdeckError(`${name} was written, but its earlier plugin, moved aside to ${path.basename(previous)}, could not be removed: ${errorMessage(error)}`);
         said(`its earlier plugin, moved aside to ${path.basename(previous)}, was left there, since ${ROUTE_CAUSES[error.cause]}; it may still hold hooks or tool servers`);
@@ -1245,7 +1305,7 @@ function holdFolder(place: string, saw: fs.BigIntStats | "absent" | undefined): 
 }
 
 // A generated plugin whose way from Packdeck's home turned out to be a link, or whose home moved, while it was being written.
-type RouteCause = "link" | "moved" | "unchecked" | "replaced" | "gone" | "mixed" | "unverified" | "occupied" | "unconfirmed" | "held";
+type RouteCause = "link" | "moved" | "unchecked" | "replaced" | "gone" | "mixed" | "unverified" | "occupied" | "unconfirmed" | "held" | "foreign" | "crowded";
 const ROUTE_CAUSES: Record<RouteCause, string> = {
   link: "reached through a link or its route could not be checked",
   moved: "Packdeck's home has moved",
@@ -1254,6 +1314,8 @@ const ROUTE_CAUSES: Record<RouteCause, string> = {
   occupied: "its staging name is held by a folder this write did not make",
   held: "a name it is published under or its earlier plugin is moved aside to is held by something this write cannot confirm as that plugin",
   unconfirmed: "its new staging folder could not be confirmed as empty and made by this write",
+  foreign: "the folder at its name does not show by its content that it is a plugin Packdeck wrote for this profile",
+  crowded: "something this write did not write appeared in its staging folder",
   replaced: "its staging folder was replaced while it was written",
   gone: "its staging folder disappeared while it was written",
   mixed: "its staging folder was seen at one look and found missing at another while it was written",
@@ -1481,6 +1543,77 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
 // sit in, so a folder the writer did not make is as unexpected as a file it did not write.
 type Staged = { files: Map<string, { sum: string; len: number }>; dirs: Set<string> };
 
+const OPEN_PLAIN = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+// Whether the plain file at a place holds exactly what the writer wrote there, or "absent" when nothing is at the name.
+// Anything else at the name, a link or a file of other length or bytes, is a no.
+// check runs before the file is opened and again before its bytes are read.
+function fileHolds(place: string, wrote: { sum: string; len: number }, check: (place: string) => unknown): boolean | "absent" {
+  check(place);
+  let fd: number;
+  try {
+    fd = fs.openSync(place, OPEN_PLAIN);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+    return false;
+  }
+  try {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.size !== BigInt(wrote.len)) return false;
+    check(place);
+    const each = createHash("sha256");
+    const chunk = Buffer.alloc(1 << 16);
+    let got = 0;
+    for (let n = fs.readSync(fd, chunk, 0, chunk.length, got); n > 0; n = fs.readSync(fd, chunk, 0, chunk.length, got)) {
+      each.update(chunk.subarray(0, n));
+      got += n;
+      if (got > wrote.len) return false;
+    }
+    return got === wrote.len && each.digest("hex") === wrote.sum;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// The Codex manifest, which carries a plugin's version: Packdeck gives every plugin it writes the version 0.0.0-h and the
+// first twelve hex digits of the content hash of every other file in it, taken before this file is written.
+const CODEX_MANIFEST = ".codex-plugin/plugin.json";
+const MANIFEST_LIMIT = 1 << 20;
+
+// Whether a folder shows by its content that it is a plugin Packdeck wrote for this profile: its Codex manifest names the
+// profile's plugin and carries a version Packdeck gives, and the content hash of everything else in it, taken now with
+// nothing skipped, agrees with that version. It needs no record of the write, so it holds on every volume; a plugin written
+// before plugins carried that version, or a folder holding anything more or less, does not pass. It reads what is there
+// now and is not a lock: what is put in the folder after the check is not seen by it.
+function pluginWritten(folder: string, slug: string, check: (place: string) => unknown): boolean {
+  const place = path.join(folder, ...CODEX_MANIFEST.split("/"));
+  check(place);
+  let text: string;
+  const fd = fs.openSync(place, OPEN_PLAIN);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > MANIFEST_LIMIT) return false;
+    check(place);
+    const bytes = Buffer.alloc(stat.size + 1);
+    const n = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    if (n !== stat.size) return false;
+    text = bytes.subarray(0, n).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (typeof manifest !== "object" || manifest === null) return false;
+  const { name, version } = manifest as { name?: unknown; version?: unknown };
+  const match = typeof version === "string" ? /^0\.0\.0-h([0-9a-f]{12})$/.exec(version) : null;
+  if (match === null || name !== slug) return false;
+  return contentHash(folder, check, undefined, true, CODEX_MANIFEST).startsWith(match[1]);
+}
+
 function recordStaged(staged: Staged, relative: string, entry: { sum: string; len: number }): void {
   staged.files.set(relative, entry);
   for (let slash = relative.lastIndexOf("/"); slash > 0; slash = relative.lastIndexOf("/", slash - 1)) staged.dirs.add(relative.slice(0, slash));
@@ -1492,8 +1625,9 @@ function recordStaged(staged: Staged, relative: string, entry: { sum: string; le
 // Given what the writer wrote, the walk streams each folder's entries and refuses a file or folder the writer did not make,
 // a missing file, and one whose length or digest differs, stopping once the entries seen pass what the writer made; each
 // file is read in fixed-size chunks and no more than the writer wrote of it, so the work and the memory are bounded by that.
-// version false only verifies, and hashes nothing.
-function contentHash(directory: string, check?: (place: string) => void, staged?: Staged, version = true): string {
+// version false only verifies, and hashes nothing. own names the manifest of a plugin checked by its own version: that
+// file is listed and read but not hashed, and nothing else is skipped, so the hash covers all the folder holds.
+function contentHash(directory: string, check?: (place: string) => unknown, staged?: Staged, version = true, own?: string): string {
   const hash = createHash("sha256");
   const files: { name: string; identity: string }[] = [];
   const limit = staged ? staged.files.size + staged.dirs.size : Infinity;
@@ -1504,7 +1638,7 @@ function contentHash(directory: string, check?: (place: string) => void, staged?
     const stream = fs.opendirSync(folder);
     try {
       for (let entry = stream.readSync(); entry !== null; entry = stream.readSync()) {
-        if (!staged && (entry.name === ".git" || entry.name === "node_modules")) continue;
+        if (!staged && own === undefined && (entry.name === ".git" || entry.name === "node_modules")) continue;
         const place = path.join(folder, entry.name);
         if (++seen > limit) throw new PackdeckError(`${folder} holds more than Packdeck wrote there, so the plugin's version was not read`);
         check?.(place);
@@ -1540,7 +1674,7 @@ function contentHash(directory: string, check?: (place: string) => void, staged?
       const wrote = staged?.files.get(name);
       if (wrote && opened.size !== BigInt(wrote.len)) throw new PackdeckError(`${place} is not the length Packdeck wrote, so the plugin's version was not read`);
       check?.(place);
-      const counted = version && !/(?:^|\/)(?:\.git|node_modules)\//.test(name);
+      const counted = version && name !== own && (own !== undefined || !/(?:^|\/)(?:\.git|node_modules)\//.test(name));
       if (wrote) {
         // The length is the writer's, already matched to the opened file, so the version's header can come before the bytes.
         if (counted) hash.update(`${name}\0${wrote.len}\0`);
@@ -1554,8 +1688,15 @@ function contentHash(directory: string, check?: (place: string) => void, staged?
         }
         if (got !== wrote.len || each.digest("hex") !== wrote.sum) throw new PackdeckError(`${place} differs from what Packdeck wrote, so the plugin's version was not read`);
       } else {
-        const bytes = fs.readFileSync(fd);
-        if (counted) hash.update(`${name}\0${bytes.length}\0`).update(bytes);
+        // The length is the opened file's, so a file that grows while it is read is caught by the length check after.
+        if (counted) hash.update(`${name}\0${opened.size}\0`);
+        let got = 0n;
+        for (let n = fs.readSync(fd, chunk, 0, chunk.length, Number(got)); n > 0; n = fs.readSync(fd, chunk, 0, chunk.length, Number(got))) {
+          if (counted) hash.update(chunk.subarray(0, n));
+          got += BigInt(n);
+          if (got > opened.size) break;
+        }
+        if (got !== opened.size) throw new PackdeckError(`${place} changed length while it was read, so the plugin's version was not read`);
       }
       check?.(place);
       if (!same(fs.lstatSync(place, { bigint: true }))) throw new PackdeckError(`${place} changed while it was read, so the plugin's version was not read`);
