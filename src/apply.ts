@@ -268,19 +268,29 @@ const keptLine = ({ id, where, unchecked }: { id: string; where: string; uncheck
 
 const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
 
+// A settings file Restore could not read is named apart from the yeses, which it took back before reading anything.
+const unreadLine = (what: string, error: unknown) =>
+  `every yes for hooks and tool servers was taken back, but Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))})`;
+
 export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
 
 // Returns notices for agent copies that still hold a hook or tool server.
 export function restore(home: string, options: ApplyOptions): string[] {
   assertCommandsStopped(home);
-  const state = loadState(home);
   // Packdeck's home as it resolves before the writer publishes anything: the plugin is written, read and handed to agy by
   // this route, and a home that leads elsewhere by then is no source.
   const homePlace = placeKey(home);
-  // Every yes is withdrawn on record first, so a failure on the way can never bring a part back with a later switch;
-  // Claude Code loads Packdeck's plugins where they are, so every hook and tool server leaves them next. Both touch
-  // only Packdeck's own home, so they come before the Grok refusals, which stop only the agents' settings and copies.
+  // Every yes is withdrawn on record first, before any other file is read, so neither a failure on the way nor a record
+  // that cannot be read can bring a part back with a later switch; Claude Code loads Packdeck's plugins where they are,
+  // so every hook and tool server leaves them next. Both touch only Packdeck's own home, so they come before the Grok
+  // refusals, which stop only the agents' settings and copies.
   saveApprovals(home, []);
+  let state: StateFile;
+  try {
+    state = loadState(home);
+  } catch (error) {
+    throw new PackdeckError(`${unreadLine("its record of the agent settings it changed", error)}; Packdeck did not check or clean its generated plugins or the agents' copies and settings`);
+  }
   const inventory: Inventory = new Map();
   const kept = new Map<string, Map<string, Buffer | string>>();
   const verified: Verified[] = [];
@@ -329,6 +339,8 @@ export function restore(home: string, options: ApplyOptions): string[] {
     const left = stillActive(home, options.homes, [], new Map(), undefined, verified, unverified);
     const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
     if (said.length + left.length > 0 && error instanceof Error) error.message += `; ${[...said, ...left].join("; ")}`;
+    // Every yes went before anything could fail, and a failure says so apart from the cleanup it stopped.
+    if (error instanceof Error && !error.message.includes("every yes")) error.message = `every yes for hooks and tool servers was taken back, but Restore stopped before it finished: ${error.message}`;
     throw error;
   }
 }
