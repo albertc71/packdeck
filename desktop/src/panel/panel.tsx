@@ -5,14 +5,14 @@ import { createRoot } from "react-dom/client"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 
-import { Installed } from "./installed"
-import { Library } from "./library"
+import { CommandPalette } from "./command-palette"
 import { Notices } from "./notices"
 import { PanelProvider, usePanel } from "./panel-state"
 import { Profiles } from "./profiles"
 import { Reader } from "./reader"
 import { Settings } from "./settings"
 import { AddForm, PanelSidebar, TopBar } from "./shell"
+import { Skills } from "./skills"
 
 // A window near its 760 px minimum keeps both panes and shrinks the sidebar to its icon rail.
 const NARROW = "(max-width: 900px)"
@@ -67,8 +67,10 @@ function Panel() {
         <AddForm />
         <Notices />
         <main id="content" className="flex min-h-0 flex-1 border-t">
-          {state.reader ? <Reader /> : state.view === "profiles" ? <Profiles /> : state.view === "installed" ? <Installed /> : state.view === "library" ? <Library /> : <Settings />}
+          {state.view === "profiles" ? <Profiles /> : state.view === "skills" ? <Skills /> : <Settings />}
         </main>
+        <Reader />
+        <CommandPalette />
         <ZoomHud />
       </div>
     </SidebarProvider>

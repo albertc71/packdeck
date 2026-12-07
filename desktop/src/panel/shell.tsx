@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon, type HarnessIconKey } from "@/components/harness-icons"
-import { ChevronLeftIcon, LayersIcon, LibraryIcon, PlusIcon, RefreshCwIcon, ScanLineIcon, SlidersHorizontalIcon } from "@/components/icons"
+import { CommandIcon, LayersIcon, LibraryIcon, PlusIcon, RefreshCwIcon, ScanLineIcon, SlidersHorizontalIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -24,12 +24,12 @@ import { usePanel, type View } from "./panel-state"
 import { Cap, IconButton } from "./parts"
 
 export function PanelSidebar() {
-  const { state, profiles, packs, installed, actions } = usePanel()
+  const { state, profiles, packs, actions } = usePanel()
   const view = state.reader ? state.reader.from : state.view
+  const totalSkills = packs.reduce((n, p) => n + p.skills.length, 0)
   const sections: Array<[View, string, React.ComponentType, number | ""]> = [
     ["profiles", "Profiles", LayersIcon, profiles.length],
-    ["installed", "Installed", ScanLineIcon, installed.length],
-    ["library", "Library", LibraryIcon, packs.length],
+    ["skills", "Skills", LibraryIcon, totalSkills],
     ["settings", "Settings", SlidersHorizontalIcon, ""],
   ]
   const hint = (name: string) => state.reload.find((r) => r.agent === name)
@@ -83,10 +83,22 @@ export function PanelSidebar() {
 }
 
 export function TopBar() {
-  const { state, set, packs, packFor, installed, actions } = usePanel()
+  const { state, set, packs, actions } = usePanel()
   const busy = state.busy
   const tools = (
     <>
+      <Button
+        variant="outline"
+        size="sm"
+        aria-label="Open command palette"
+        data-focus-key="open-palette"
+        onClick={() => set({ paletteOpen: true })}
+        className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground"
+      >
+        <CommandIcon className="size-3.5" />
+        <span className="max-[900px]:hidden">Command</span>
+        <kbd className="rounded border bg-muted px-1 font-mono text-[10px] max-[900px]:hidden">Ctrl+K</kbd>
+      </Button>
       <IconButton label="Scan installed agent skills" onClick={actions.scan} disabled={busy}><ScanLineIcon /></IconButton>
       <IconButton label="Refresh" onClick={actions.refresh} disabled={busy}><RefreshCwIcon /></IconButton>
     </>
@@ -99,30 +111,17 @@ export function TopBar() {
   const title = (text: string) => <h1 className="min-w-0 truncate text-lg font-semibold tracking-tight">{text}</h1>
   const sub = (text: string) => <span className="sub min-w-0 truncate text-xs text-muted-foreground max-[900px]:hidden">{text}</span>
   let head: React.ReactNode
-  if (state.reader) {
-    const back = state.reader.from === "profiles" ? "Profiles" : state.reader.from === "installed" ? "Installed" : "Library"
-    head = (
-      <>
-        <Button variant="ghost" size="sm" aria-label={`Back to ${back}`} disabled={busy} onClick={() => set({ reader: null })}>
-          <ChevronLeftIcon data-icon="inline-start" />{back}
-        </Button>
-        {sub(`/ ${packFor(state.reader.pack) ? packTitle(packFor(state.reader.pack)!) : state.reader.pack} /`)}
-        {title(state.reader.skill)}
-      </>
-    )
-  } else if (state.view === "profiles") {
+  if (state.view === "profiles") {
     head = <>{title("Profiles")}{sub("Profiles that are on stack together")}</>
-  } else if (state.view === "installed") {
-    head = <>{title("Installed skills")}{sub(`${installed.length} ${installed.length === 1 ? "copy" : "copies"} · auto-scanned`)}</>
-  } else if (state.view === "library") {
-    head = <>{title("Library")}{sub(`${count(packs.length, "pack")} · ${count(packs.reduce((n, p) => n + p.skills.length, 0), "skill")}`)}</>
+  } else if (state.view === "skills") {
+    head = <>{title("Skills")}{sub(`${count(packs.length, "pack")} · ${count(packs.reduce((n, p) => n + p.skills.length, 0), "skill")}`)}</>
   } else head = title("Settings")
   return (
     <header id="top" className="flex min-w-0 items-center gap-2 px-[18px] pt-3.5 pb-2.5">
       {head}
       <div className="ml-auto flex shrink-0 items-center gap-1.5">
         {tools}
-        {!state.reader && state.view === "profiles" ? (
+        {state.view === "profiles" ? (
           <Button variant="outline" aria-expanded={state.create} data-focus-key="new-profile" disabled={busy} onClick={() => (state.create ? set({ create: false }) : actions.startCreate())}>
             <PlusIcon data-icon="inline-start" />New profile
           </Button>
@@ -141,7 +140,7 @@ export function AddForm() {
     if (!source) throw new Error("Enter a GitHub link or folder.")
     const result = await request("packdeck.add", { source, folders: state.folders.split(",").map((s) => s.trim()).filter(Boolean) })
     forgetDescriptions()
-    set({ pack: result.id, source: "", folders: "", add: false, view: "library", reader: null })
+    set({ pack: result.id, source: "", folders: "", add: false, view: "skills", skillsMode: "packs", reader: null })
   })
   return (
     <div id="add-form" className="px-[18px] pb-2.5">

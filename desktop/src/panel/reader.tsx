@@ -1,13 +1,24 @@
-// Skill Reader: a skill's files, switch and profiles beside the chosen file, rendered or raw.
+// Slide-over Inspector drawer: Rendered, Raw, Files, Agents & Security, and Tags tabs without leaving the hub.
 import * as React from "react"
 
-import { CopyIcon, FileIcon, PlusIcon } from "@/components/icons"
+import { HarnessIcon } from "@/components/harness-icons"
+import { CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Toggle } from "@/components/ui/toggle"
+import { Input } from "@/components/ui/input"
 
-import { frontMatter, grokOnly, inProfile, installedPackInfo, packTitle } from "./model"
-import { usePanel } from "./panel-state"
+import {
+  frontMatter,
+  grokOnly,
+  HARNESS_LABELS,
+  inProfile,
+  installedPackInfo,
+  packTitle,
+  skillTagKey,
+  tagBadgeClass,
+  type HarnessId,
+} from "./model"
+import { usePanel, type InspectorTab } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
 
 // Inline Markdown: code, bold, italic, and links shown as text with their address, since the panel opens no pages.
@@ -78,89 +89,323 @@ const document_ = "document max-w-[640px] leading-relaxed text-sidebar-foregroun
 // Code blocks are boxed only in rendered Markdown; the Raw view shows the whole file unboxed.
 const rendered = `${document_} [&_pre]:mb-2.5 [&_pre]:rounded-[5px] [&_pre]:bg-muted [&_pre]:px-3 [&_pre]:py-2.5 [&_pre]:font-mono [&_pre]:text-xs [&_pre]:whitespace-pre-wrap [&_pre]:text-foreground`
 
+const TABS: Array<[InspectorTab, string]> = [
+  ["rendered", "Rendered"],
+  ["raw", "Raw"],
+  ["files", "Files"],
+  ["agents", "Agents & Security"],
+  ["tags", "Tags"],
+]
+
 export function Reader() {
-  const { state, set, packFor, target, memberSkills, enabled, profiles, actions } = usePanel()
-  const r = state.reader!, p = packFor(r.pack), grok = grokOnly(p), busy = state.busy
+  const { state, set, packFor, installed, tags, target, memberSkills, enabled, profiles, actions } = usePanel()
+  const r = state.reader
+  const [tagDraft, setTagDraft] = React.useState("")
+
+  React.useEffect(() => {
+    if (!r) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !state.paletteOpen) {
+        event.preventDefault()
+        actions.closeReader()
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [r, state.paletteOpen, actions])
+
+  if (!r) return null
+
+  const p = packFor(r.pack)
+  const grok = grokOnly(p)
+  const busy = state.busy
   const isMarkdown = /\.(?:md|markdown)$/i.test(state.file)
-  const raw = state.mode === "raw" || !isMarkdown
+  const raw = state.inspectorTab === "raw" || !isMarkdown
   const holders = profiles.filter((q) => inProfile(q, r.pack, r.skill))
   const override = state.data?.switches.find((item) => item.packId === r.pack && item.name === r.skill)
+  const installedMatch = installed.find((item) => item.packId === r.pack && item.name === r.skill && (!r.relativePath || item.relativePath === r.relativePath))
+  const key = r.key ?? installedMatch?.key ?? skillTagKey(r.pack, r.skill, r.relativePath)
+  const skillTags = tags[key] ?? []
+  const allLibraryTags = [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b))
+  const info = p ? installedPackInfo(p) : null
+
   const copy = async () => {
-    try { await navigator.clipboard.writeText(state.text ?? ""); set({ notice: "Copied" }) } catch (error) { set({ error: (error as Error)?.message || String(error) }) }
+    try {
+      await navigator.clipboard.writeText(state.text ?? "")
+      set({ notice: "Copied" })
+    } catch (error) {
+      set({ error: (error as Error)?.message || String(error) })
+    }
   }
-  const view = `reader:${r.pack}\n${r.skill}`
+
+  const addTagsFromDraft = () => {
+    const additions = tagDraft.split(",").map((t) => t.trim()).filter(Boolean)
+    if (!additions.length) return
+    actions.setSkillTags(key, [...skillTags, ...additions])
+    setTagDraft("")
+  }
+
   let addHere: React.ReactNode = null
   if (!grok && target && !inProfile(target, r.pack, r.skill)) {
     addHere = memberSkills(target).some((x) => x.name === r.skill)
       ? <Badge variant="warning" title={`${target.name} already holds a skill with this name`} className="h-auto max-w-full self-start whitespace-normal [overflow-wrap:anywhere]">{`Name taken in ${target.name}`}</Badge>
-      : <Button variant="outline" size="sm" className="h-auto min-h-7 max-w-full self-start text-left whitespace-normal [overflow-wrap:anywhere]" disabled={busy} onClick={() => actions.addMember(r.pack, r.skill)}><PlusIcon data-icon="inline-start" />{`Add to ${target.name}`}</Button>
+      : <Button variant="outline" size="sm" className="h-auto min-h-7 max-w-full self-start text-left whitespace-normal [overflow-wrap:anywhere]" disabled={busy} onClick={() => actions.addMember(r.pack, r.skill, r.relativePath)}><PlusIcon data-icon="inline-start" />{`Add to ${target.name}`}</Button>
   }
-  const info = p ? installedPackInfo(p) : null
+
+  const stateLabel = (status: string) =>
+    status === "on" ? "On"
+    : status === "off-packdeck" ? "Off (Packdeck)"
+    : status === "quarantined" ? "Quarantined"
+    : status === "off-external" ? "External off"
+    : status === "custom-external" ? "Custom"
+    : "Read-only"
+
   return (
-    <>
-      <div key={view} className="meta flex w-[250px] shrink-0 flex-col gap-3.5 overflow-auto *:shrink-0 border-r bg-surface p-3.5 max-[900px]:w-[210px]">
-        <div>
-          <h2 className="text-base font-semibold [overflow-wrap:anywhere]">{r.skill}</h2>
-          <div className="sub text-xs text-muted-foreground [overflow-wrap:anywhere]">{p ? `${packTitle(p)} · ${info ? info.compactPath : (p.author || "Skill")}` : `${r.pack} · Skill`}</div>
+    <div role="dialog" aria-modal="true" aria-label={`Inspect ${r.skill}`} className="inspector-backdrop fixed inset-0 z-40 flex justify-end">
+      <div className="absolute inset-0 bg-background/60 backdrop-blur-[1px]" onClick={actions.closeReader} />
+      <aside className="inspector-drawer relative z-10 flex h-full w-full max-w-[680px] flex-col border-l bg-background shadow-xl">
+        <div className="flex items-start gap-2.5 border-b bg-surface px-4 py-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              {r.pack.startsWith("installed:") ? <HarnessIcon packId={r.pack} className="size-4 shrink-0 text-foreground" /> : null}
+              <h2 className="truncate text-base font-semibold [overflow-wrap:anywhere]">{r.skill}</h2>
+              {installedMatch?.system ? <Badge variant="secondary">System</Badge> : null}
+              {installedMatch?.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
+            </div>
+            <div className="sub truncate text-xs text-muted-foreground">
+              {p ? `${packTitle(p)} · ${info ? info.compactPath : (p.author || "Skill")}` : `${r.pack} · Skill`}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <PanelSwitch
+              checked={enabled(r.pack, r.skill)}
+              label={`Switch ${r.skill}`}
+              disabled={busy || Boolean(installedMatch?.system)}
+              onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
+            />
+            <Button variant="outline" size="sm" disabled={busy || state.text === null} onClick={copy}>
+              <CopyIcon data-icon="inline-start" />Copy
+            </Button>
+            <Button variant="ghost" size="icon-sm" aria-label="Close inspector" data-focus-key="close-inspector" onClick={actions.closeReader}>
+              <XIcon />
+            </Button>
+          </div>
         </div>
-        <section className="flex flex-col gap-2">
-          <Cap>Files</Cap>
-          <div className="flex flex-col gap-0.5">
-            {state.files.map((file) => (
+
+        <div role="tablist" aria-label="Inspector sections" className="flex flex-wrap items-center gap-1 border-b bg-surface px-4 py-1.5">
+          {TABS.map(([id, label]) => {
+            const active = state.inspectorTab === id
+            return (
               <Button
-                key={file}
-                variant="ghost"
+                key={id}
+                type="button"
+                role="tab"
+                aria-label={label}
+                aria-selected={active}
+                variant={active ? "secondary" : "ghost"}
                 size="sm"
-                aria-pressed={state.file === file}
-                data-focus-key={`file:${file}`}
-                disabled={busy}
-                className="h-auto min-h-7 justify-start py-1.5 text-left font-mono text-xs font-normal whitespace-normal text-sidebar-foreground [overflow-wrap:anywhere] aria-pressed:bg-card aria-pressed:text-foreground aria-pressed:ring-1 aria-pressed:ring-input"
-                onClick={() => actions.readFile(file)}
+                data-focus-key={`inspector-tab:${id}`}
+                onClick={() => set({ inspectorTab: id, ...(id === "raw" || id === "rendered" ? { mode: id } : {}) })}
+                className={`h-7 px-2.5 text-xs ${active ? "font-semibold text-foreground" : "text-muted-foreground"}`}
               >
-                <FileIcon data-icon="inline-start" />{file}
+                {label}
+                {id === "files" && state.files.length ? <span className="ml-1 font-mono text-[10.5px] opacity-70">{state.files.length}</span> : null}
+                {id === "tags" && skillTags.length ? <span className="ml-1 font-mono text-[10.5px] opacity-70">{skillTags.length}</span> : null}
               </Button>
-            ))}
-          </div>
-        </section>
-        <section className="flex flex-col gap-2">
-          <Cap>Skill switch</Cap>
-          <div className="line flex items-center gap-2">
-            <PanelSwitch checked={enabled(r.pack, r.skill)} label={`Switch ${r.skill}`} disabled={busy} onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)} />
-            <span className="sub text-xs text-muted-foreground">{grok ? "Grok Build: toggles via lossless quarantine (profiles and settings stay untouched)" : override ? (override.enabled ? "Packdeck switched it on" : "Packdeck switched it off") : "No Packdeck switch: profiles decide"}</span>
-          </div>
-        </section>
-        <section className="flex flex-col gap-2">
-          <Cap>In profiles</Cap>
-          <div className="flex flex-wrap gap-1.5">
-            {holders.length
-              ? holders.map((q) => <Badge key={q.name} variant={q.on ? "success" : "secondary"} className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{`${q.name} · ${q.on ? "on" : "off"}`}</Badge>)
-              : <span className="text-xs text-muted-foreground">None yet</span>}
-          </div>
-          {addHere}
-        </section>
-      </div>
-      <div className="flex min-w-0 flex-1 flex-col">
-        <div className="flex items-center gap-2 border-b px-4 py-2">
-          <code className="min-w-0 truncate font-mono text-xs text-sidebar-foreground">{state.file || "No file"}</code>
-          <span className="flex-1" />
-          {/* Rendered and Raw are each a Tab stop, as in SCR-290's panel, joined into one segment. */}
-          <div role="group" aria-label="Show the file" className="flex">
-            {(["rendered", "raw"] as const).map((mode) => (
-              <Toggle key={mode} variant="outline" size="sm" pressed={raw === (mode === "raw")} onPressedChange={(pressed) => { if (pressed) set({ mode }) }} data-focus-key={`mode:${mode}`} disabled={busy || !isMarkdown} className="h-6 rounded-none px-2.5 text-xs not-first:border-l-0 first:rounded-l-lg last:rounded-r-lg focus-visible:z-10">{mode === "raw" ? "Raw" : "Rendered"}</Toggle>
-            ))}
-          </div>
-          <Button variant="outline" size="sm" disabled={busy || state.text == null} onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy</Button>
+            )
+          })}
         </div>
-        <div key={`${view}\n${state.file}`} className="doc-scroll min-h-0 flex-1 overflow-auto px-7 py-[18px]">
-          {state.file ? (
-            raw
-              ? <div className={document_}><pre className="raw m-0 font-mono text-xs whitespace-pre-wrap text-sidebar-foreground">{state.text}</pre></div>
-              : <div className={rendered}>{markdown(state.text ?? "")}</div>
-          ) : (
-            <div className={document_}><span className="text-xs text-muted-foreground">{state.files.length ? "No file selected." : "This skill has no files to show."}</span></div>
-          )}
+
+        <div className="doc-scroll min-h-0 flex-1 overflow-auto p-4">
+          {state.inspectorTab === "rendered" || state.inspectorTab === "raw" ? (
+            <div className="flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                <code className="truncate font-mono">{state.file || "No file"}</code>
+                {!isMarkdown && state.file ? <span className="font-mono text-[11px]">Raw text</span> : null}
+              </div>
+              {state.text === null ? (
+                <p className="text-xs text-muted-foreground">Loading…</p>
+              ) : raw ? (
+                <div className={document_}><pre className="raw font-mono text-xs whitespace-pre-wrap">{state.text}</pre></div>
+              ) : (
+                <div className={rendered}>{markdown(state.text)}</div>
+              )}
+            </div>
+          ) : null}
+
+          {state.inspectorTab === "files" ? (
+            <div className="flex flex-col gap-2">
+              <Cap>Skill files</Cap>
+              <div className="flex flex-col gap-1">
+                {state.files.map((file) => (
+                  <Button
+                    key={file}
+                    variant={state.file === file ? "secondary" : "ghost"}
+                    size="sm"
+                    aria-pressed={state.file === file}
+                    data-focus-key={`file:${file}`}
+                    disabled={busy}
+                    className="h-auto min-h-8 justify-start py-1.5 text-left font-mono text-xs font-normal whitespace-normal [overflow-wrap:anywhere]"
+                    onClick={() => {
+                      actions.readFile(file)
+                      set({ inspectorTab: /\.(?:md|markdown)$/i.test(file) ? "rendered" : "raw" })
+                    }}
+                  >
+                    <FileIcon data-icon="inline-start" />{file}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          {state.inspectorTab === "agents" ? (
+            <div className="flex flex-col gap-4">
+              <section className="flex flex-col gap-2">
+                <Cap>Per-agent status</Cap>
+                {installedMatch ? (
+                  <div className="flex flex-col gap-1.5">
+                    {installedMatch.states.map((st) => {
+                      const label = HARNESS_LABELS[st.harness] ?? st.harness
+                      const isOn = st.status === "on" || st.status === "custom-external"
+                      return (
+                        <div key={st.harness} className="flex items-center gap-2.5 rounded-lg border bg-card px-3 py-2">
+                          <HarnessIcon harness={st.harness} className="size-4 text-foreground" />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-semibold">{label}</div>
+                            <div className="text-[11px] text-muted-foreground">
+                              {stateLabel(st.status)}{st.mode ? ` · ${st.mode}` : ""}{st.detail ? ` · ${st.detail}` : ""}
+                            </div>
+                          </div>
+                          {st.canToggle ? (
+                            <PanelSwitch
+                              checked={isOn}
+                              label={`Toggle ${r.skill} for ${label}`}
+                              disabled={busy}
+                              onChange={() => actions.toggleInstalled(r.pack, installedMatch.relativePath, !isOn, st.harness as HarnessId)}
+                            />
+                          ) : (
+                            <Badge variant="warning" className="gap-1 text-[10.5px]"><LockIcon className="size-2.5" />Read-only</Badge>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : (
+                  <div className="rounded-lg border bg-card px-3 py-2.5 text-xs text-muted-foreground">
+                    <div className="inspector-override-status font-medium text-foreground">
+                      {grok
+                        ? "Grok Build: toggles via lossless quarantine (profiles and settings stay untouched)"
+                        : override
+                          ? (override.enabled ? "Packdeck switched it on" : "Packdeck switched it off")
+                          : "No Packdeck switch: profiles decide"}
+                    </div>
+                    <div className="mt-1">
+                      {p?.libraryOnly
+                        ? "Library-only manifest pack: cannot be switched on in agents."
+                        : "Library pack skill: switches across Claude Code, Codex, and Antigravity via profiles or skill overrides."}
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              <section className="flex flex-col gap-2">
+                <Cap>Security &amp; provenance</Cap>
+                <div className="flex flex-col gap-1.5 rounded-lg border bg-card px-3 py-2.5 text-xs">
+                  <div className="flex items-center gap-2">
+                    <ShieldIcon className="size-3.5 text-muted-foreground" />
+                    <span>{installedMatch?.system ? "System skill: protected from bulk disable." : "Standard skill: safe to toggle and organize."}</span>
+                  </div>
+                  {installedMatch?.isSymlink ? (
+                    <div className="font-mono text-[11px] text-muted-foreground">
+                      Symlink target: {installedMatch.symlinkTarget ?? "linked"}
+                    </div>
+                  ) : null}
+                  {installedMatch?.quarantined ? (
+                    <div className="text-[11px] text-warning-foreground">
+                      Quarantined in ~/.packdeck/disabled (lossless; restore anytime).
+                    </div>
+                  ) : null}
+                </div>
+              </section>
+
+              <section className="flex flex-col gap-2">
+                <Cap>In profiles</Cap>
+                <div className="flex flex-wrap gap-1.5">
+                  {holders.length
+                    ? holders.map((q) => <Badge key={q.name} variant={q.on ? "success" : "secondary"}>{`${q.name} · ${q.on ? "on" : "off"}`}</Badge>)
+                    : <span className="text-xs text-muted-foreground">None yet</span>}
+                </div>
+                {addHere}
+              </section>
+            </div>
+          ) : null}
+
+          {state.inspectorTab === "tags" ? (
+            <div className="flex flex-col gap-4">
+              <section className="flex flex-col gap-2">
+                <Cap>Skill tags</Cap>
+                <div className="flex flex-wrap gap-1.5">
+                  {skillTags.length ? skillTags.map((tag) => (
+                    <Badge key={tag} variant="outline" className={`gap-1 pr-1 ${tagBadgeClass(tag)}`}>
+                      <TagIcon className="size-2.5" />
+                      <span>{tag}</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove tag ${tag}`}
+                        disabled={busy}
+                        onClick={() => actions.setSkillTags(key, skillTags.filter((t) => t !== tag))}
+                        className="ml-0.5 rounded-full p-0.5 hover:bg-background/40"
+                      >
+                        <XIcon className="size-2.5" />
+                      </button>
+                    </Badge>
+                  )) : <span className="text-xs text-muted-foreground">Untagged</span>}
+                </div>
+                <form className="flex items-center gap-2" onSubmit={(e) => { e.preventDefault(); addTagsFromDraft() }}>
+                  <Input
+                    aria-label="Add tag"
+                    placeholder="Add tag (comma separated)..."
+                    className="h-8 flex-1 text-xs"
+                    value={tagDraft}
+                    disabled={busy}
+                    onChange={(e) => setTagDraft(e.target.value)}
+                  />
+                  <Button type="submit" size="sm" disabled={busy || !tagDraft.trim()}>Add tag</Button>
+                </form>
+              </section>
+
+              {allLibraryTags.length ? (
+                <section className="flex flex-col gap-2">
+                  <Cap>Quick-pick existing tags</Cap>
+                  <div className="flex flex-wrap gap-1.5">
+                    {allLibraryTags.map((tag) => {
+                      const has = skillTags.some((t) => t.toLowerCase() === tag.toLowerCase())
+                      return (
+                        <Button
+                          key={tag}
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          disabled={busy}
+                          onClick={() => {
+                            const next = has
+                              ? skillTags.filter((t) => t.toLowerCase() !== tag.toLowerCase())
+                              : [...skillTags, tag]
+                            actions.setSkillTags(key, next)
+                          }}
+                          className={`h-6 rounded-full px-2.5 text-[11px] ${has ? tagBadgeClass(tag) : ""}`}
+                        >
+                          {has ? `✓ ${tag}` : `+ ${tag}`}
+                        </Button>
+                      )
+                    })}
+                  </div>
+                </section>
+              ) : null}
+            </div>
+          ) : null}
         </div>
-      </div>
-    </>
+      </aside>
+    </div>
   )
 }

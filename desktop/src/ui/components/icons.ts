@@ -1,18 +1,25 @@
 // The lucide icons Packdeck's screens use. Screens import icons from here, so everything they draw
 // comes from the design system.
 export {
+  CheckIcon,
   ChevronLeftIcon,
+  CommandIcon,
   CopyIcon,
   FileIcon,
+  FolderIcon,
   InfoIcon,
   LayersIcon,
+  LayoutGridIcon,
   LibraryIcon,
+  ListIcon,
   LockIcon,
   PlusIcon,
   RefreshCwIcon,
   ScanLineIcon,
   SearchIcon,
+  ShieldIcon,
   SlidersHorizontalIcon,
+  TagIcon,
   TriangleAlertIcon,
   XIcon,
 } from "lucide-react"

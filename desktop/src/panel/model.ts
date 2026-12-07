@@ -1,5 +1,7 @@
 // What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
 
+import { harnessIconKeyFromPackId, type HarnessIconKey } from "@/components/harness-icons"
+
 export type HarnessId = "claude" | "codex" | "antigravity" | "grok" | "cursor" | "pi" | "custom"
 export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "read-only"
 export type HarnessSkillState = {
@@ -38,6 +40,7 @@ export type Snapshot = {
   installed?: InstalledSkill[]
   profiles: Profile[]
   switches: Array<{ packId: string; name: string; enabled: boolean; harness?: HarnessId; relativePath?: string }>
+  tags?: Record<string, string[]>
   clashes: Clash[]
   singleSkillSwitch?: "on" | "off"
   customSkillRoots?: CustomSkillRoot[]
@@ -192,4 +195,160 @@ function yamlValue(first: string, rest: string[]): string {
   if (block?.[1] === "|") return more.join("\n")
   const fold = (items: string[]) => items.join("\n").split(/\n{2,}/).map((part) => part.replace(/\n/g, " ")).join("\n")
   return block ? fold(more) : fold([first.trim(), ...more]).replace(/^(['"])([\s\S]*)\1$/, "$2")
+}
+
+export type CatalogSkill = {
+  key: string
+  name: string
+  packId: string
+  packTitle: string
+  relativePath?: string
+  folderName?: string
+  sourceKind: "installed" | "github" | "local"
+  sourceLabel: string
+  sourceHarness: HarnessIconKey | null
+  compactPath: string
+  harnesses: HarnessId[]
+  states: HarnessSkillState[]
+  system: boolean
+  quarantined: boolean
+  isSymlink: boolean
+  canToggle: boolean
+  isOn: boolean
+  hasExternalOff: boolean
+  tags: string[]
+  installed?: InstalledSkill
+  pack: Pack
+  skill: Skill
+}
+
+export function skillTagKey(packId: string, name: string, relativePath?: string): string {
+  return `${packId}:${relativePath ?? name}`
+}
+
+const TAG_PALETTE = [
+  "border-brand-border bg-brand-soft text-brand-foreground",
+  "border-success-border bg-success-soft text-success-foreground",
+  "border-warning-border bg-warning-soft text-warning-foreground",
+  "border-border bg-secondary text-secondary-foreground",
+  "border-destructive/30 bg-destructive/10 text-destructive-foreground",
+] as const
+
+export function tagBadgeClass(tag: string): string {
+  let hash = 0
+  const lower = tag.toLowerCase()
+  for (let i = 0; i < lower.length; i++) hash = (hash * 31 + lower.charCodeAt(i)) >>> 0
+  return TAG_PALETTE[hash % TAG_PALETTE.length]
+}
+
+export function buildCatalogSkills(
+  packs: Pack[],
+  installed: InstalledSkill[],
+  enabled: (pack: string, name: string) => boolean,
+  tagsMap: Record<string, string[]>,
+): CatalogSkill[] {
+  const out: CatalogSkill[] = []
+  const packMap = new Map(packs.map((p) => [p.id, p]))
+
+  for (const item of installed) {
+    const pack = packMap.get(item.packId) ?? {
+      id: item.packId,
+      author: item.author,
+      source: item.directory,
+      skills: [{ name: item.name, packId: item.packId, relativePath: item.relativePath, folderName: item.folderName, system: item.system, isSymlink: item.isSymlink }],
+    }
+    const info = installedPackInfo(pack)
+    const toggleable = item.states.filter((s) => s.canToggle)
+    const isOn = toggleable.length > 0
+      ? toggleable.some((s) => s.status === "on" || s.status === "custom-external")
+      : item.states.some((s) => s.status === "on")
+    out.push({
+      key: item.key,
+      name: item.name,
+      packId: item.packId,
+      packTitle: info?.title ?? pack.id,
+      relativePath: item.relativePath,
+      folderName: item.folderName,
+      sourceKind: "installed",
+      sourceLabel: info?.title ?? item.rootId,
+      sourceHarness: harnessIconKeyFromPackId(item.packId),
+      compactPath: info ? `${info.compactPath}/${item.relativePath}` : item.directory,
+      harnesses: item.harnesses,
+      states: item.states,
+      system: Boolean(item.system),
+      quarantined: item.quarantined,
+      isSymlink: Boolean(item.isSymlink),
+      canToggle: toggleable.length > 0,
+      isOn,
+      hasExternalOff: item.states.some((s) => s.status === "off-external"),
+      tags: tagsMap[item.key] ?? [],
+      installed: item,
+      pack,
+      skill: { name: item.name, packId: item.packId, relativePath: item.relativePath, folderName: item.folderName, system: item.system, isSymlink: item.isSymlink },
+    })
+  }
+
+  for (const pack of packs) {
+    if (pack.id.startsWith("installed:")) continue
+    const isGithub = Boolean(pack.commit)
+    for (const skill of pack.skills) {
+      const key = skillTagKey(pack.id, skill.name, skill.relativePath)
+      const isOn = !pack.libraryOnly && enabled(pack.id, skill.name)
+      const harnesses: HarnessId[] = ["claude", "codex", "antigravity"]
+      const states: HarnessSkillState[] = harnesses.map((h) => ({
+        harness: h,
+        status: pack.libraryOnly ? "read-only" : isOn ? "on" : "off-packdeck",
+        canToggle: !pack.libraryOnly && !skill.system,
+        mode: "config",
+      }))
+      out.push({
+        key,
+        name: skill.name,
+        packId: pack.id,
+        packTitle: pack.id,
+        relativePath: skill.relativePath,
+        folderName: skill.folderName,
+        sourceKind: isGithub ? "github" : "local",
+        sourceLabel: isGithub ? pack.author : "Local",
+        sourceHarness: null,
+        compactPath: `${pack.id}/${skill.relativePath ?? skill.name}`,
+        harnesses,
+        states,
+        system: Boolean(skill.system),
+        quarantined: false,
+        isSymlink: Boolean(skill.isSymlink),
+        canToggle: !pack.libraryOnly && !skill.system,
+        isOn,
+        hasExternalOff: false,
+        tags: tagsMap[key] ?? [],
+        pack,
+        skill,
+      })
+    }
+  }
+
+  return out
+}
+
+export function fuzzyScore(query: string, target: string): number {
+  const q = query.trim().toLowerCase()
+  if (!q) return 1
+  const t = target.toLowerCase()
+  if (t === q) return 1000
+  if (t.startsWith(q)) return 500 - (t.length - q.length)
+  const idx = t.indexOf(q)
+  if (idx >= 0) return 300 - idx
+  let qi = 0
+  let score = 0
+  let consecutive = 0
+  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
+    if (t[ti] === q[qi]) {
+      qi++
+      consecutive++
+      score += 10 + consecutive * 4
+    } else {
+      consecutive = 0
+    }
+  }
+  return qi === q.length ? score : 0
 }
