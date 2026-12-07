@@ -278,6 +278,14 @@ function ThreadView({ id }: { id: string }) {
 
       {summary.kind === "mix" && open && draft && !shown ? <MixAsk onAsk={(text) => ask({ text }, "mix")} busy={busy} /> : null}
 
+      {/* The app's own build flow asks for the first request as it stages; a build the packdeck command staged has none yet. */}
+      {summary.kind === "build" && summary.status === "waiting" && !lastRequest && !shown ? (
+        <Card size="sm" className="flex-row items-center gap-2.5 px-3.5 py-3 text-xs">
+          <span className="flex-1">No request has been shown for this build yet. Show it to copy it to an AI, then paste the reply here.</span>
+          <Button size="sm" disabled={busy} onClick={() => ask({}, "build")}>Show request</Button>
+        </Card>
+      ) : null}
+
       {(checks || (summary.kind === "mix" && draft)) && open ? (
         <ReviewCard id={id} kind={summary.kind} draft={draft} checks={checks} busy={busy}
           onFiles={() => actions.openDraftFiles(id, summary.title || KIND_LABEL[summary.kind])}

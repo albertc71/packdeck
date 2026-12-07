@@ -830,6 +830,30 @@ test('AI Studio Save refuses a build whose reply changed after the review was sh
   assert.equal(requests['packdeck.draft.list']()[0].status === 'saved', false, 'the draft stays open for another review');
 });
 
+// Intent: the plan's list shows drafts from every route, the packdeck command included, and the person's own agent
+// stages builds that way, so a build waiting for its first reply offers its request in the app and saves from there.
+test('AI Studio shows the request of a build the packdeck command staged, then checks the pasted reply and saves it', async t => {
+  const { dir, requests, doc, button, nav, row, tick, type, until } = await setup(t);
+  const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
+  const draft = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }).stageBuild('A skill that writes release notes from the git log', [], 'skill') as { id: string };
+  button('Refresh').click(); await tick();
+  nav('studio');
+  row('A skill that writes release notes from the git log').click();
+  await until('the waiting build offers its request', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Show request'));
+  assert.equal(doc.querySelector('[aria-label=Request]'), null);
+
+  button('Show request').click();
+  await until('the request card shows', () => doc.querySelector('[aria-label=Request] textarea'));
+  assert.match(doc.querySelector('[aria-label=Request] pre')!.textContent!, /A skill that writes release notes from the git log/);
+  assert.equal([...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Show request'), false);
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify(RELEASE_NOTES));
+  button('Check reply').click();
+  await until('the checked build may be saved', () => doc.querySelector('[aria-label=Review]') && !button('Save to library').disabled);
+  button('Save to library').click();
+  await until('the saved thread offers Add to profile', () => doc.querySelector('[aria-label=Saved]')?.textContent?.includes('Saved to the library as built:release-notes'));
+  assert.deepEqual(requests['packdeck.thread.get']({ id: draft.id }).messages.map((message: { role: string }) => message.role), ['request', 'reply', 'event']);
+});
+
 test('Add from link reviews a folder: source, version, license, findings by file and line, a works-in row, files in the reader, choices, then Save', async t => {
   const { dir, requests, doc, button, nav, tick, until, stage } = await setup(t);
   const folder = path.join(dir, 'review-me');
