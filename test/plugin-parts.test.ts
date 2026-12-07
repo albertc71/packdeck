@@ -4806,8 +4806,8 @@ test("restore does not take a replacement rewritten as it takes its name for the
   assert.equal(saved.files.find(([file]) => file === name)?.[1].length, 2, JSON.stringify(saved.files.find(([file]) => file === name)));
 });
 
-// Source: the round 86e review of Restore's rewrite. A fresh file whose permissions change before Restore's handle last
-// looks at it does not have the permissions Restore gave it, so it is not taken as the replacement: it is left and named.
+// Source: the decision to leave alone what Packdeck cannot show is its own. The permissions a replacement is held to are
+// the ones Restore gave it, not its handle's last look, which would already show a change made before that look.
 test("restore leaves a fresh file whose permissions changed while it was written, and names it", (t) => {
   const { engine, notes, plugin } = withRunner(t, () => {});
   const part = notes();
@@ -4841,8 +4841,10 @@ test("restore leaves a fresh file whose permissions changed while it was written
   assert.ok(lines.some((line) => line.includes("pd-work (the folder at its name does not match") && line.includes(`Packdeck left ${name} in it as it is, an entry it could not show to be the file it made there`)), lines.join(String.fromCharCode(10)));
 });
 
-// Source: the round 86e review of Restore's records. A fresh record whose permissions change before Packdeck's handle last
-// looks at it is neither put in place nor removed: it is left as it is and named, and so is the plugin.
+// Source: the decision to leave alone what Packdeck cannot show is its own. The permissions a record is held to are the
+// ones its create gave it, not its handle's last look, which would already show a change made before that look. The
+// restore is caught rather than left to throw, so a record taken in spite of the change shows here as preserved or not,
+// not as whatever the volume does when it is moved.
 test("restore leaves a fresh record whose permissions changed while it was written, and names it", (t) => {
   const { homes, engine, notes, plugin } = withRunner(t, () => {});
   const part = notes();
@@ -4850,18 +4852,17 @@ test("restore leaves a fresh record whose permissions changed while it was writt
   const record = path.join(homes.packdeck, "generated", "published", "pd-work.json");
   const recordBefore = fs.readFileSync(record);
   const open = fs.openSync;
-  const fchmod = fs.fchmodSync;
-  let fresh: { fd: number; place: string } | null = null;
+  const fstat = fs.fstatSync;
+  let fresh: { fd: number; place: string; looks: number } | null = null;
   let changed: string | null = null;
   t.mock.method(fs, "openSync", (place: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
     const fd = (open as (...args: unknown[]) => number)(place, flags, ...rest);
-    if (changed === null && fresh === null && typeof flags === "number" && (flags & fs.constants.O_CREAT) !== 0 && path.resolve(String(place)).startsWith(`${record}.`) && String(place).endsWith(".next")) fresh = { fd, place: path.resolve(String(place)) };
+    if (changed === null && fresh === null && typeof flags === "number" && (flags & fs.constants.O_CREAT) !== 0 && path.resolve(String(place)).startsWith(`${record}.`) && String(place).endsWith(".next")) fresh = { fd, place: path.resolve(String(place)), looks: 0 };
     return fd;
   });
-  t.mock.method(fs, "fchmodSync", (fd: number, mode: fs.Mode) => {
-    fchmod(fd, mode);
-    if (fresh !== null && fd === fresh.fd) {
-      // Once Packdeck has set its permissions, something else makes the fresh record read-only.
+  t.mock.method(fs, "fstatSync", (fd: number, ...rest: unknown[]) => {
+    if (fresh !== null && fd === fresh.fd && ++fresh.looks === 2) {
+      // Just before Packdeck's handle takes its last look, something else makes the fresh record read-only.
       fs.chmodSync(fresh.place, 0o444);
       const left = fresh.place;
       t.after(() => {
@@ -4870,18 +4871,26 @@ test("restore leaves a fresh record whose permissions changed while it was writt
       changed = fresh.place;
       fresh = null;
     }
+    return (fstat as (...args: unknown[]) => unknown)(fd, ...rest);
   });
   const before = pluginTree(plugin);
-  const lines = engine.restore();
+  let lines: string[] = [];
+  let thrown = "";
+  try {
+    lines = engine.restore();
+  } catch (error) {
+    thrown = (error as Error).message;
+  }
   assert.ok(changed !== null);
   assert.ok(fs.existsSync(changed), "the changed fresh record is left");
   assert.ok(fs.readFileSync(record).equals(recordBefore), "the record is as it was");
   assert.deepEqual(pluginTree(plugin), before, "the plugin was not changed");
+  assert.equal(thrown, "", "restore refused the plugin instead of stopping");
   assert.ok(lines.some((line) => line.includes("pd-work (Packdeck's record of the plugin it published there is not the one Restore read") && line.includes(`Packdeck left ${changed} as it is`)), lines.join(String.fromCharCode(10)));
 });
 
-// Source: the round 86e review of Restore's records. A fresh record rewritten after Packdeck read it back, while Packdeck
-// checks the record it is to replace, does not replace that record: it is left as it is and named, and so is the plugin.
+// Source: the decision to leave alone what Packdeck cannot show is its own. The fresh record is looked at again just
+// before it is moved, after the read-back, so a change between the two keeps the record it was to replace.
 test("restore does not put in place a fresh record rewritten after it was read back", (t) => {
   const { homes, engine, notes, plugin } = withRunner(t, () => {});
   const part = notes();
@@ -4889,21 +4898,28 @@ test("restore does not put in place a fresh record rewritten after it was read b
   const published = path.join(homes.packdeck, "generated", "published");
   const record = path.join(published, "pd-work.json");
   const recordBefore = fs.readFileSync(record);
-  const lstat = fs.lstatSync;
+  const open = fs.openSync;
+  const close = fs.closeSync;
+  let reading: { fd: number; place: string } | null = null;
   let rewritten: string | null = null;
-  t.mock.method(fs, "lstatSync", (place: fs.PathLike, ...rest: unknown[]) => {
-    if (rewritten === null && path.resolve(String(place)) === record) {
-      const fresh = fs.readdirSync(published).find((entry) => entry.startsWith("pd-work.json.") && entry.endsWith(".next"));
-      if (fresh !== undefined) {
-        // As Packdeck looks at the record its fresh one is to replace, something else rewrites the fresh record's first byte.
-        const where = path.join(published, fresh);
-        const bytes = fs.readFileSync(where);
-        bytes[0] = bytes[0] === 0x7b ? 0x20 : 0x7b;
-        fs.writeFileSync(where, bytes);
-        rewritten = where;
-      }
+  t.mock.method(fs, "openSync", (place: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
+    const fd = (open as (...args: unknown[]) => number)(place, flags, ...rest);
+    const where = path.resolve(String(place));
+    if (rewritten === null && reading === null && typeof flags === "number" && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT)) === 0 && where.startsWith(`${record}.`) && where.endsWith(".next")) reading = { fd, place: where };
+    return fd;
+  });
+  t.mock.method(fs, "closeSync", (fd: number) => {
+    close(fd);
+    if (reading !== null && fd === reading.fd) {
+      // Once Packdeck has read the fresh record back, something else rewrites its first byte. The handle numbers the
+      // rewrite opens may repeat the one just closed, so nothing is watched while it runs.
+      const place = reading.place;
+      reading = null;
+      rewritten = place;
+      const bytes = fs.readFileSync(place);
+      bytes[0] = bytes[0] === 0x7b ? 0x20 : 0x7b;
+      fs.writeFileSync(place, bytes);
     }
-    return (lstat as (...args: unknown[]) => unknown)(place, ...rest);
   });
   const before = pluginTree(plugin);
   const lines = engine.restore();
@@ -4914,8 +4930,61 @@ test("restore does not put in place a fresh record rewritten after it was read b
   assert.ok(lines.some((line) => line.includes("pd-work (Packdeck's record of the plugin it published there is not the one Restore read") && line.includes(`Packdeck left ${rewritten} as it is`)), lines.join(String.fromCharCode(10)));
 });
 
-// Source: the round 86e review of Restore's records. When Restore cannot read back the record it saved after changing the
-// plugin, it stops with that read failure and says what it changed, without saying the record on disk lists those changes.
+// Source: the decision to leave alone what Packdeck cannot show is its own, and to name each thing left. A refused record
+// and a fresh file Restore cannot show is its own are both named, and with the record unconfirmed nothing is said of what a
+// later Restore will do with them.
+test("restore names both a refused record and a fresh file it left, without saying what a later Restore does", (t) => {
+  const { homes, engine, notes, plugin } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const record = path.join(homes.packdeck, "generated", "published", "pd-work.json");
+  const open = fs.openSync;
+  const fstat = fs.fstatSync;
+  const temps: string[] = [];
+  let next: { fd: number; place: string; looks: number } | null = null;
+  let rewritten: string | null = null;
+  let temp: string | null = null;
+  const flip = (place: string) => {
+    const bytes = fs.readFileSync(place);
+    bytes[0] = bytes[0] === 0x7b ? 0x20 : 0x7b;
+    fs.writeFileSync(place, bytes);
+  };
+  t.mock.method(fs, "openSync", (place: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
+    const fd = (open as (...args: unknown[]) => number)(place, flags, ...rest);
+    const where = path.resolve(String(place));
+    if (rewritten === null && next === null && typeof flags === "number" && (flags & fs.constants.O_CREAT) !== 0) {
+      if (where.endsWith(".restore")) temps.push(where);
+      // The first record saved once a fresh file is written is the one that lists it.
+      if (where.startsWith(`${record}.`) && where.endsWith(".next") && temps.length > 0) {
+        next = { fd, place: where, looks: 0 };
+        // Something else rewrites the fresh file Restore wrote, after Restore read it back.
+        temp = temps[0];
+        flip(temp);
+      }
+    }
+    return fd;
+  });
+  t.mock.method(fs, "fstatSync", (fd: number, ...rest: unknown[]) => {
+    if (next !== null && fd === next.fd && ++next.looks === 2) {
+      // And rewrites the fresh record just before Packdeck's handle takes its last look.
+      const place = next.place;
+      next = null;
+      rewritten = place;
+      flip(place);
+    }
+    return (fstat as (...args: unknown[]) => unknown)(fd, ...rest);
+  });
+  const lines = engine.restore();
+  assert.ok(rewritten !== null && temp !== null);
+  const name = path.relative(plugin, temp).split(path.sep).join("/");
+  const line = lines.find((one) => one.includes("pd-work (Packdeck's record of the plugin it published there is not the one Restore read")) ?? lines.join(String.fromCharCode(10));
+  assert.ok(line.includes(`Packdeck left ${rewritten} as it is, the record it began there`), line);
+  assert.ok(line.includes(`Packdeck left ${name} in it as it is, an entry it could not show to be the file it made there`), line);
+  assert.ok(!line.includes("a later Restore leaves"), line);
+});
+
+// Source: the rule that a stopped Restore says only what it knows. A failure to read the record back after it took its name
+// leaves a record on disk Restore cannot vouch for.
 test("restore stopped by a failure to read back its record says what it changed and that the record is unconfirmed", (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
   const part = notes();
@@ -5109,7 +5178,7 @@ test("restore still names a file it left, and what it had changed, when it or a 
   assert.match(own, /the disk is busy/);
   assert.ok(own.includes(`Restore left ${leftover} as it is`), own);
   // What it changed is said as known, and whether a later Restore can finish the plugin as not known.
-  assert.match(own, /pd-work: Packdeck had already removed (?:[^;]*, )?\.mcp\.json\b.* in it and had not yet changed .*\bmcp_config\.json\b.*; the record Packdeck last saved lists those changes, and whether a later Restore can finish the plugin is not known until that Restore checks it/);
+  assert.match(own, /pd-work: Packdeck had already removed (?:[^;]*, removed )?\.mcp\.json\b.* in it and had not yet changed .*\bmcp_config\.json\b.*; the record Packdeck last saved lists those changes, and whether a later Restore can finish the plugin is not known until that Restore checks it/);
   assert.ok(!own.includes("so a later Restore can finish it"), own);
   const parts = own.split("; ");
   assert.ok(!parts.some((part, index) => part.includes(plugin + path.sep) && /\bremove\b/.test(parts[index + 1] ?? "")), `no advice to remove what is left in the plugin Restore did not finish; ${own}`);
