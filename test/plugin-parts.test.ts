@@ -14,6 +14,7 @@ import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts
 import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, writeProfilePlugins } from "../src/apply.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes, folderSpelling, missingPlainly } from "../src/paths.ts";
+import { loadProfiles } from "../src/store.ts";
 import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
@@ -6874,4 +6875,17 @@ test("restore keeps a put-off Codex install's settings though the Codex home the
   fs.symlinkSync(first, homes.codex, "junction");
   engine.restore();
   assert.deepEqual(sent, [["plugin", "remove", "pd-work@packdeck"]]);
+});
+
+// Source: a Restore whose look at profiles.json failed found no profiles and finished without checking any plugin.
+// A folder that cannot be searched is one way a file that is there cannot be looked at.
+test("profiles that cannot be read are reported, never read as no profiles", { skip: (process.platform === "win32" && "Windows has no search permission on a folder") || (process.getuid?.() === 0 && "the superuser searches any folder") }, (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-profiles-"));
+  t.after(() => {
+    fs.chmodSync(home, 0o700);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify([{ name: "Work", members: [], on: true }]) + "\n");
+  fs.chmodSync(home, 0o600);
+  assert.throws(() => loadProfiles(home), { code: "EACCES" });
 });
