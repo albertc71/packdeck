@@ -4513,6 +4513,39 @@ for (const how of Object.keys(UNCOMPARED) as (keyof typeof UNCOMPARED)[]) test(`
   }
 });
 
+// Source: README, Allow: a kept aside or staging name is no agent copy, so it holds no yes back after a failed Allow even
+// when the audit before the failure and the one after it see it differently.
+test("a kept name observed differently by the two audits of a failed Allow holds no yes back", (t) => {
+  let failing = false;
+  const { homes, engine, notes } = withRunner(t, (_homes, agent) => {
+    if (agent === "claude" && failing) {
+      failing = false;
+      throw new Error("an agent command is still running");
+    }
+  });
+  const part = notes();
+  // A name of the aside form for a plugin Packdeck does not write now, so no write in this test reaches it.
+  const spelled = path.join(homes.packdeck, "generated", "marketplace", "plugins", "PD-Other.Previous");
+  fs.mkdirSync(spelled, { recursive: true });
+  // Each look at the lowercase spelling alternates between failing and the volume's own answer, so two audits in a row
+  // never see the name the same way: unchecked in one, and in the other kept as compared or not one of these names.
+  const written = path.join(path.dirname(spelled), "pd-other.previous");
+  const lstat = fs.lstatSync;
+  let looks = 0;
+  t.mock.method(fs, "lstatSync", (file: fs.PathLike, ...rest: []) => {
+    if (path.resolve(String(file)) !== written || looks++ % 2 === 1) return lstat(file, ...rest);
+    throw Object.assign(new Error(`EACCES: permission denied, lstat '${written}'`), { code: "EACCES" });
+  });
+  failing = true;
+  assert.throws(() => engine.allowPart(part.id, part.hash), (error: Error) => {
+    assert.match(error.message, /an agent command is still running/);
+    assert.ok(!error.message.includes("the yes stays recorded"), error.message);
+    return true;
+  });
+  assert.ok(looks >= 2, `the lowercase spelling was looked at ${looks} times`);
+  assert.equal(notes().status, "needs-yes");
+});
+
 // Source: README, Allow and Restore: a kept name whose spelling could not be compared is no copy Packdeck could not read,
 // so it holds no yes back after a failed Allow and Restore names it as kept, not as a copy it could not check.
 test("an uncompared aside-form name neither holds a failed yes back nor reads as an unchecked copy on Restore", (t) => {
