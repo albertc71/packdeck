@@ -80,8 +80,8 @@ export function Studio() {
               <DropdownMenuItem onClick={() => actions.studio()}><PlusIcon />New thread</DropdownMenuItem>
               {state.drafts.map((d) => (
                 <DropdownMenuItem key={d.id} onClick={() => actions.openThread(d.id)} className="flex-col items-start gap-0">
-                  <span className="max-w-full truncate font-semibold">{d.title || KIND_LABEL[d.kind]}</span>
-                  <span className="max-w-full truncate text-xs text-muted-foreground">{statusLine(d)}</span>
+                  <span className="max-w-full font-semibold [overflow-wrap:anywhere]">{d.title || KIND_LABEL[d.kind]}</span>
+                  <span className="max-w-full text-xs text-muted-foreground">{statusLine(d)}</span>
                 </DropdownMenuItem>
               ))}
             </DropdownMenuContent>
@@ -255,7 +255,7 @@ function ThreadView({ id }: { id: string }) {
     <div className="flex max-w-[860px] flex-col gap-3.5">
       <div className="flex flex-wrap items-start gap-2">
         <div className="min-w-0 flex-1">
-          <h2 className="truncate text-base font-semibold">{summary.title || KIND_LABEL[summary.kind]}</h2>
+          <h2 className="text-base font-semibold [overflow-wrap:anywhere]">{summary.title || KIND_LABEL[summary.kind]}</h2>
           <div className="sub text-xs text-muted-foreground">{statusLine(summary)}</div>
         </div>
         {open && summary.status !== "staging" && summary.status !== "cancelling" ? (
