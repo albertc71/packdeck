@@ -115,6 +115,12 @@ async function freePort(): Promise<number> {
 
 type App = { page: Page; process: ChildProcess; exited: Promise<unknown>; userData: string };
 
+// How many launches on each scratch folder have not been cleaned up yet. A test that restarts the app launches it twice
+// on one folder, and the first launch's cleanup runs before the second's; removing the folder there, while the second
+// app still holds it, fails on Windows, and a cleanup that throws skips every later one, so the second app is never
+// stopped. Only the last cleanup on a folder removes it.
+const launches = new Map<string, number>();
+
 async function launch(t: import("node:test").TestContext, root: string, env: NodeJS.ProcessEnv): Promise<App> {
   const exe = process.env.PACKDECK_DESKTOP_EXE ?? (createRequire(import.meta.url)("electron") as string);
   const args = process.env.PACKDECK_DESKTOP_EXE ? [] : [desktop];
@@ -129,6 +135,7 @@ async function launch(t: import("node:test").TestContext, root: string, env: Nod
   });
   const exited = child.exitCode === null ? once(child, "exit") : Promise.resolve();
   let browser: Browser | undefined;
+  launches.set(root, (launches.get(root) ?? 0) + 1);
   t.after(async () => {
     // A stuck git or stalled login shell ignores SIGTERM; without its marker it ends by itself, even when the test failed.
     for (const marker of ["hang", "stall-shell"]) fs.rmSync(path.join(root, marker), { force: true });
@@ -138,6 +145,12 @@ async function launch(t: import("node:test").TestContext, root: string, env: Nod
       else process.kill(-child.pid!);
     }
     await exited;
+    const left = launches.get(root)! - 1;
+    if (left > 0) {
+      launches.set(root, left);
+      return;
+    }
+    launches.delete(root);
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
   });
   const endpoint = `http://127.0.0.1:${port}`;
