@@ -30,6 +30,7 @@ export function Settings() {
   const busy = state.busy
   const takeover = state.data?.singleSkillSwitch === "on"
   const batchLibrary = state.data?.batchLibrarySwitch !== "off"
+  const typedName = state.data?.agentDraftSave === "typed-name"
   const customRoots = state.data?.customSkillRoots ?? []
   const [zoom, setZoom] = React.useState(1)
   React.useEffect(() => {
@@ -63,6 +64,9 @@ export function Settings() {
             </Setting>
             <Setting title="Batch switch library skills" detail="Allow the multi-select toolbar in Skills to enable or disable library pack skills alongside installed skills.">
               <PanelSwitch checked={batchLibrary} label="Batch switch library skills" disabled={busy} onChange={() => void run(() => request("packdeck.setting.batchLibrary", { enabled: !batchLibrary }))} />
+            </Setting>
+            <Setting title="Save agent drafts from your terminal" detail="A build draft made with packdeck commands, as your agent makes them, is saved with Save in this app. On, you can also save one by running packdeck confirm in your own terminal and typing its name.">
+              <PanelSwitch checked={typedName} label="Save agent drafts from your terminal" disabled={busy} onChange={() => void run(() => request("packdeck.setting.agentDraftSave", { mode: typedName ? "app" : "typed-name" }))} />
             </Setting>
           </Card>
         </section>

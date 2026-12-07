@@ -13,7 +13,10 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 // need, with the tools and prompts built in. The approved plan's agent-tools part sets the rules tested here: a
 // built-in packdeck-tools pack with a packdeck-build skill is switched on through a normal profile, so the person's
 // own agent stages a build draft, writes its files, checks them and hands the draft over; a draft an agent made
-// cannot be saved from a shell without an interactive terminal, only by a person.
+// cannot be saved from a shell without an interactive terminal, only by a person. The captain then chose, on the
+// review of this part, that every build draft made through the packdeck command counts as agent-made, and that each
+// person picks in the app's Settings whether such a draft saves only by the app's Save (the default) or also by its
+// typed name in their own terminal, a setting no packdeck command changes.
 
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/cli.ts");
 
@@ -145,66 +148,84 @@ test("validate --folder reads a plugin's name and description from its manifest"
   assert.equal(preview.description, "Release helpers.");
 });
 
-// Formal verification, bounded check: every combination of who staged the draft, who validated its reply (a person,
-// or an agent through either validate route of the packdeck command) and how confirm was reached, run on the real
-// engine, the app's request table and the packdeck command.
-test("an agent-made build draft is saved only when a person confirms the preview they were shown, for every combination of stage, validate and confirm path", (t) => {
+// Formal verification, bounded check: every combination of the app's agent-draft setting, who staged the draft, who
+// validated its reply (a person, or an agent through either validate route of the packdeck command) and how confirm
+// was reached, run on the real engine, the app's request table and the packdeck command.
+test("an agent-made build draft is saved only when a person confirms the preview they were shown, by a typed name only when the app's Settings allow it, for every combination of setting, stage, validate and confirm path", (t) => {
   const { dir, env, home, engine } = workspace(t);
   const requests = createPanelRequests(engine);
   const folder = writeFolder(path.join(dir, "reply"), { "release-notes/SKILL.md": SKILL_MD });
   const reply = { name: "release-notes", description: "Writes release notes from the git log.", files: [{ path: "release-notes/SKILL.md", text: SKILL_MD }] };
   const replyFile = path.join(dir, "reply.json");
   fs.writeFileSync(replyFile, JSON.stringify(reply));
-  type Path = "engine" | "engine-person" | "engine-person-shown" | "engine-person-stale" | "app" | "command";
-  const paths: Path[] = ["engine", "engine-person", "engine-person-shown", "engine-person-stale", "app", "command"];
+  type Path = "engine" | "engine-person" | "engine-person-shown" | "engine-person-stale" | "app" | "typed-name" | "command";
+  const paths: Path[] = ["engine", "engine-person", "engine-person-shown", "engine-person-stale", "app", "typed-name", "command"];
   let cases = 0;
-  for (const stagedByAgent of [false, true]) {
-    for (const validator of ["person", "agent --folder", "agent --draft"] as const) {
-      for (const confirmPath of paths) {
-        cases++;
-        const label = `staged by ${stagedByAgent ? "agent" : "person"}, validated by ${validator}, confirmed through ${confirmPath}`;
-        // A person staging in the app, or an agent through the packdeck command with no terminal.
-        const id = stagedByAgent
-          ? (JSON.parse(run(env, "stage", "build", "--text", "A skill that writes release notes", "--json").stdout).id as string)
-          : (engine.stageBuild("A skill that writes release notes", [], "skill") as { id: string }).id;
-        if (validator === "agent --folder") assert.equal(run(env, "validate", id, "--folder", folder).status, 0, label);
-        else if (validator === "agent --draft") assert.equal(run(env, "validate", id, "--draft", replyFile).status, 0, label);
-        else engine.validateDraft(id, reply);
-        const agentMade = stagedByAgent || validator !== "person";
-        assert.equal(draftJson(home, id).agentMade === true, agentMade, label);
-        const shown = draftJson(home, id).preview.hash as string;
-        const attempt = (): { saved: boolean; message: string } => {
-          try {
-            if (confirmPath === "command") {
-              const result = run(env, "confirm", id);
-              return { saved: result.status === 0, message: result.stderr.trim() };
+  for (const setting of ["app", "typed-name"] as const) {
+    requests["packdeck.setting.agentDraftSave"]({ mode: setting });
+    for (const stagedByAgent of [false, true]) {
+      for (const validator of ["person", "agent --folder", "agent --draft"] as const) {
+        for (const confirmPath of paths) {
+          cases++;
+          const label = `saving set to ${setting}, staged by ${stagedByAgent ? "agent" : "person"}, validated by ${validator}, confirmed through ${confirmPath}`;
+          // A person staging in the app, or an agent through the packdeck command with no terminal.
+          const id = stagedByAgent
+            ? (JSON.parse(run(env, "stage", "build", "--text", "A skill that writes release notes", "--json").stdout).id as string)
+            : (engine.stageBuild("A skill that writes release notes", [], "skill") as { id: string }).id;
+          if (validator === "agent --folder") assert.equal(run(env, "validate", id, "--folder", folder).status, 0, label);
+          else if (validator === "agent --draft") assert.equal(run(env, "validate", id, "--draft", replyFile).status, 0, label);
+          else engine.validateDraft(id, reply);
+          const agentMade = stagedByAgent || validator !== "person";
+          assert.equal(draftJson(home, id).agentMade === true, agentMade, label);
+          const shown = draftJson(home, id).preview.hash as string;
+          const attempt = (): { saved: boolean; message: string } => {
+            try {
+              if (confirmPath === "command") {
+                const result = run(env, "confirm", id);
+                return { saved: result.status === 0, message: result.stderr.trim() };
+              }
+              if (confirmPath === "app") requests["packdeck.draft.confirm"]({ id });
+              else if (confirmPath === "engine") engine.confirmDraft(id);
+              else if (confirmPath === "engine-person") engine.confirmDraft(id, { person: true });
+              else if (confirmPath === "engine-person-shown") engine.confirmDraft(id, { person: true, hash: shown });
+              // What packdeck confirm passes after a person typed the name in an interactive terminal.
+              else if (confirmPath === "typed-name") engine.confirmDraft(id, { person: true, via: "typed-name", hash: shown });
+              else engine.confirmDraft(id, { person: true, hash: "f".repeat(64) });
+              return { saved: true, message: "" };
+            } catch (error) {
+              return { saved: false, message: (error as Error).message };
             }
-            if (confirmPath === "app") requests["packdeck.draft.confirm"]({ id });
-            else if (confirmPath === "engine") engine.confirmDraft(id);
-            else if (confirmPath === "engine-person") engine.confirmDraft(id, { person: true });
-            else if (confirmPath === "engine-person-shown") engine.confirmDraft(id, { person: true, hash: shown });
-            else engine.confirmDraft(id, { person: true, hash: "f".repeat(64) });
-            return { saved: true, message: "" };
-          } catch (error) {
-            return { saved: false, message: (error as Error).message };
-          }
-        };
-        const outcome = attempt();
-        // Worked out from the rule, not from the code: a person-made draft saves on every path that names no other
-        // preview; an agent-made one saves only on a person's path; a yes for another preview never saves.
-        const personPath = confirmPath === "app" || confirmPath === "engine-person" || confirmPath === "engine-person-shown";
-        const expected = confirmPath === "engine-person-stale" ? false : agentMade ? personPath : true;
-        assert.equal(outcome.saved, expected, `${label}: ${outcome.message}`);
-        assert.equal(libraryIds(home).includes("built--release-notes"), expected, label);
-        if (!expected && agentMade && confirmPath !== "engine-person-stale") assert.match(outcome.message, /^an agent made this draft, so a person saves it/, label);
-        if (expected) assert.equal(fs.existsSync(path.join(home, "drafts", id)), false, label);
-        else assert.equal(fs.existsSync(path.join(home, "drafts", id, "draft.json")), true, label);
-        if (expected) engine.removePack("built:release-notes");
-        else engine.cancelDraft(id);
+          };
+          const outcome = attempt();
+          // Worked out from the rule, not from the code: a person-made draft saves on every path that names no other
+          // preview; an agent-made one saves only on a person's path, a typed name counting only while the setting
+          // allows it; a yes for another preview never saves.
+          const personPath = confirmPath === "app" || confirmPath === "engine-person" || confirmPath === "engine-person-shown" || (confirmPath === "typed-name" && setting === "typed-name");
+          const expected = confirmPath === "engine-person-stale" ? false : agentMade ? personPath : true;
+          assert.equal(outcome.saved, expected, `${label}: ${outcome.message}`);
+          assert.equal(libraryIds(home).includes("built--release-notes"), expected, label);
+          if (!expected && agentMade && confirmPath !== "engine-person-stale") assert.match(outcome.message, /^an agent made this draft, so a person saves it/, label);
+          if (!expected && agentMade && confirmPath === "command") assert.equal(outcome.message.endsWith("; this shell has no terminal"), setting === "typed-name", label);
+          if (expected) assert.equal(fs.existsSync(path.join(home, "drafts", id)), false, label);
+          else assert.equal(fs.existsSync(path.join(home, "drafts", id, "draft.json")), true, label);
+          if (expected) engine.removePack("built:release-notes");
+          else engine.cancelDraft(id);
+        }
       }
     }
   }
-  assert.equal(cases, 36);
+  assert.equal(cases, 84);
+});
+
+test("no packdeck command turns on saving agent drafts from a terminal, and other setting changes keep the app's choice", (t) => {
+  const { env, home, engine } = workspace(t);
+  const requests = createPanelRequests(engine);
+  assert.notEqual(run(env, "setting", "agent-draft-save", "typed-name").status, 0);
+  assert.equal(run(env, "setting", "single-skill-switch", "on").status, 0);
+  assert.equal(engine.agentDraftSave(), "app");
+  requests["packdeck.setting.agentDraftSave"]({ mode: "typed-name" });
+  assert.equal(run(env, "setting", "single-skill-switch", "off").status, 0);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8")).agentDraftSave, "typed-name");
 });
 
 test("a saved agent-made build records that an agent made it", (t) => {
@@ -215,10 +236,10 @@ test("a saved agent-made build records that an agent made it", (t) => {
   assert.equal(saved.builtWithAi.agentMade, true);
 });
 
-test("confirming an agent-made build draft with nothing validated tells everyone to validate first, and the packdeck command with no terminal still refuses it as agent-made", (t) => {
+test("confirming an agent-made build draft with nothing validated tells everyone to validate first", (t) => {
   const { env, engine } = workspace(t);
   const id = JSON.parse(run(env, "stage", "build", "--text", "A skill that writes release notes", "--json").stdout).id as string;
   assert.throws(() => engine.confirmDraft(id, { person: true }), /^PackdeckError: validate a reply first$/);
   assert.throws(() => engine.confirmDraft(id), /^PackdeckError: validate a reply first$/);
-  assert.equal(run(env, "confirm", id).stderr.trim(), "an agent made this draft, so a person saves it: review it in the Packdeck desktop app, or run packdeck confirm in your own terminal and type the draft's name; this shell has no terminal");
+  assert.equal(run(env, "confirm", id).stderr.trim(), "validate a reply first");
 });
