@@ -791,8 +791,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   let made: string | null = null;
   // Set once this call's own mkdir of the staging folder succeeded, whether or not its identity could then be taken.
   let created = false;
-  // The staging folder made and the plugin moved aside are held open from when their identity is taken until this call is
-  // done with them, so no folder made at either name later can be given their number; see holdFolder.
+  // The staging folder made and the plugin moved aside are held open until this call is done with them, and the number
+  // relied on is read from the open folder itself, so no folder made at either name later can be given it; see holdFolder.
   const holds: number[] = [];
   const release = () => {
     for (const held of holds.splice(0)) {
@@ -829,17 +829,20 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     }
     return seen;
   };
-  // The new staging folder is this call's when two accepted route looks see the same usable folder and one bounded look
-  // between them finds it empty, as a folder just made is. A failed look inside it is classified by the second route look:
-  // gone, or not confirmed; either refuses this profile alone and leaves the folder as it is.
+  // The new staging folder is this call's when it is held open as the folder an accepted look saw, the accepted looks just
+  // after the hold and after one bounded look inside it see that held folder, and that bounded look finds it empty, as a
+  // folder just made is. A failed look inside it is classified by the last route look: gone, or not confirmed; either
+  // refuses this profile alone and leaves the folder as it is.
   const confirmStaging = (): string => {
+    const seen = look(staging).looks;
+    if (stagingOf(seen) === "absent") throw new RouteChanged(name, "gone");
+    const held = stagingOf(seen) === null ? null : holdFolder(staging, seen[0]);
+    if (held === null) throw new RouteChanged(name, "unconfirmed");
+    holds.push(held.handle);
+    const identity = held.identity;
     const first = stagingOf(look(staging).looks);
     if (first === "absent") throw new RouteChanged(name, "gone");
-    const identity = first;
-    if (identity === null) throw new RouteChanged(name, "unconfirmed");
-    const held = holdFolder(staging, identity);
-    if (held === null) throw new RouteChanged(name, "unconfirmed");
-    holds.push(held);
+    if (first !== identity) throw new RouteChanged(name, "unconfirmed");
     let empty = false;
     try {
       const listing = fs.opendirSync(staging);
@@ -1115,17 +1118,18 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       // The plugin agents load is moved aside, not removed, before the staged one takes its name, so a check refused
       // between the two leaves it whole. Each name is taken only when the accepted look before it saw it free, and the
       // folder moved is the one that look saw, so a folder nothing shows this write made is never taken or removed.
-      const original = at(routed(directory)!, path.resolve(directory));
+      const sight = routed(directory)!.places?.get(path.resolve(directory)) ?? [];
+      const original = stagingOf(sight);
       if (original === null) throw new RouteChanged(name, "held");
       if (original !== "absent") {
-        const held = holdFolder(directory, original);
+        const held = holdFolder(directory, sight[0]);
         if (held === null) throw new RouteChanged(name, "held");
-        holds.push(held);
-        // The look that accepts the aside name sees the plugin's name too: the folder moved is the one both looks saw.
+        holds.push(held.handle);
+        // The look that accepts the aside name sees the plugin's name too: the folder moved is the one held open.
         const before = routed(previous)!;
-        if (at(before, path.resolve(directory)) !== original || at(before, path.resolve(previous)) !== "absent") throw new RouteChanged(name, "held");
+        if (at(before, path.resolve(directory)) !== held.identity || at(before, path.resolve(previous)) !== "absent") throw new RouteChanged(name, "held");
         fs.renameSync(directory, previous);
-        aside = original;
+        aside = held.identity;
       }
       if (at(routed(directory)!, path.resolve(directory)) !== "absent") throw new RouteChanged(name, "held");
       fs.renameSync(staging, directory);
@@ -1215,24 +1219,28 @@ function stagingOf(looks: StagingSeen["looks"]): "absent" | string | null {
 }
 
 // A folder's number tells it apart from a folder made later only while the folder is held open: some volumes give a folder
-// made just after one is deleted the deleted folder's number, but a folder still open keeps its number. The handle is
-// taken here and kept by the caller, and is the very folder seen only when its own number matches. null when it cannot be
-// opened or is another, so the caller leaves the name as it is. Nonblocking and not following a link, so a FIFO or link
-// put at the name is refused rather than waited on or followed.
-function holdFolder(place: string, identity: string): number | null {
-  let held: number;
+// made just after one is deleted the deleted folder's number, but a folder still open keeps its number. So the number
+// relied on is read here from the open handle, which the caller keeps and must see again at the name in an accepted look
+// before trusting it. A folder swapped in between the caller's look and this open can carry the look's number too, so its
+// creation and change times must also be the ones that look saw: a folder made since then has later ones, unless both
+// fall within one tick of the volume's clock, which no check short of a lock can tell apart. null when it cannot be opened
+// or does not match, so the caller leaves the name as it is. Nonblocking and not following a link, so a FIFO or link put at
+// the name is refused rather than waited on or followed.
+function holdFolder(place: string, saw: fs.BigIntStats | "absent" | undefined): { handle: number; identity: string } | null {
+  if (saw === undefined || saw === "absent") return null;
+  let handle: number;
   try {
-    held = fs.openSync(place, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    handle = fs.openSync(place, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   } catch {
     return null;
   }
   try {
-    const seen = fs.fstatSync(held, { bigint: true });
-    if (seen.isDirectory() && seen.ino !== 0n && `${seen.dev}:${seen.ino}` === identity) return held;
+    const seen = fs.fstatSync(handle, { bigint: true });
+    if (seen.isDirectory() && seen.ino !== 0n && seen.dev === saw.dev && seen.ino === saw.ino && seen.birthtimeNs === saw.birthtimeNs && seen.ctimeNs === saw.ctimeNs) return { handle, identity: `${seen.dev}:${seen.ino}` };
   } catch {
     // Not checked, so not held.
   }
-  fs.closeSync(held);
+  fs.closeSync(handle);
   return null;
 }
 

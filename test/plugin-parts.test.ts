@@ -4216,6 +4216,14 @@ test("restore's writer reads, cleans and publishes only after an accepted route 
   assert.ok(fs.existsSync(path.join(plugin, ".codex-plugin", "plugin.json")), "the healthy run left a whole plugin in its place");
   assert.equal(fs.existsSync(previous), false, "the healthy run removed the plugin it replaced");
   assert.ok(healthy.events.some((event) => event.op === "read" && event.handle), "the healthy run read bytes from a handle it opened");
+  // Acquisition: the staging folder and the plugin moved aside are each opened to be held, and an accepted look comes
+  // right after each open, before anything relies on the folder held.
+  for (const held of [staging, plugin]) {
+    const at = healthy.events.findIndex((event) => event.op === "read" && !event.handle && event.places.length === 1 && event.places[0] === held);
+    assert.ok(at > 0, `the healthy run opened ${path.basename(held)} to hold it`);
+    assert.equal(healthy.events[at - 1].op, "look", `an accepted look came before ${path.basename(held)} was opened`);
+    assert.equal(healthy.events[at + 1]?.op, "look", `an accepted look came right after ${path.basename(held)} was opened`);
+  }
   // For each check of the healthy run, the effect it let through next; refusing it must stop that effect.
   const next: Array<RouteEvent["op"] | undefined> = [];
   healthy.events.forEach((event, at) => {
@@ -5644,6 +5652,51 @@ test("restore leaves a folder made at the staging name just after its staging fo
   assert.ok(swapped);
   assert.deepEqual(listing(staging), ["keep.txt"], "the folder made in its place was not written into or removed");
   assert.ok(lines.some((line) => line.includes("pd-work (its staging folder was replaced while it was written; its staging folder was left as it is)")), lines.join(String.fromCharCode(10)));
+});
+
+// Source: the choice that Restore leaves a folder alone unless it can verify it is the one it moved or made. Here the
+// folder is deleted and another made at its name just before Packdeck opens it to hold it, so the folder opened is not the
+// one its last look saw, though a volume such as Linux ext4 can give it the same number.
+function swapBeforeHold(t: test.TestContext, target: string) {
+  let swapped = false;
+  const open = fs.openSync;
+  t.mock.method(fs, "openSync", (file: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
+    const reads = typeof flags === "number" && (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT)) === 0;
+    if (!swapped && reads && path.resolve(String(file)) === target) {
+      swapped = true;
+      fs.rmSync(target, { recursive: true, force: true });
+      fs.mkdirSync(target);
+      fs.writeFileSync(path.join(target, "keep.txt"), "not Packdeck's");
+    }
+    return (open as (...args: unknown[]) => number)(file, flags, ...rest);
+  });
+  return () => swapped;
+}
+
+test("restore leaves a folder made at the plugin's name just before it is held to be moved aside", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const swapped = swapBeforeHold(t, plugin);
+  const lines = engine.restore();
+  assert.ok(swapped());
+  assert.deepEqual(listing(plugin), ["keep.txt"], "the folder made at the plugin's name was not moved aside or removed");
+  assert.equal(fs.existsSync(`${plugin}.previous`), false, "nothing was moved aside");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("held by something this write cannot confirm as that plugin")), lines.join(String.fromCharCode(10)));
+});
+
+test("restore leaves a folder made at the staging name just before it is held", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const part = notes();
+  engine.allowPart(part.id, part.hash);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const swapped = swapBeforeHold(t, `${plugin}.next`);
+  const lines = engine.restore();
+  assert.ok(swapped());
+  assert.deepEqual(listing(`${plugin}.next`), ["keep.txt"], "the folder made at the staging name was not written into or removed");
+  assert.ok(fs.existsSync(path.join(plugin, "codex-mcp.json")), "the published plugin was left as it was");
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("could not be confirmed")), lines.join(String.fromCharCode(10)));
 });
 
 // A missing leaf below a link is not a plugin that was never written: restore names it as not rewritten.
