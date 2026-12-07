@@ -5016,9 +5016,7 @@ test("restore stopped by a failure to read back its record says what it changed 
   assert.ok(!message.includes("the record Packdeck last saved lists those changes"), message);
 });
 
-// Source: the choice to move the last file checks closer to replacement. Every folder check comes before the last looks at
-// the two files a move joins, so nothing but the look at the name being replaced falls between the look at the file that
-// takes it and the move.
+// Source: the choice to move the last file checks closer to replacement.
 test("restore looks at nothing else between its last look at a replacement and its move", (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
   const part = notes();
