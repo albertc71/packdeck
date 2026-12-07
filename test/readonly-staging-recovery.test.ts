@@ -42,6 +42,12 @@ test("a failed publication removes read-only staging before the next write", (t)
 });
 
 test("checking an interrupted read-only import removes it and says to stage again", (t) => {
+  // The fs.rmSync this test replaces below is put back before the folder's cleanup runs: a cleanup that throws skips
+  // every later one, which would leave the replacement in place for the rest of this file.
+  const rmSync = fs.rmSync;
+  t.after(() => {
+    fs.rmSync = rmSync;
+  });
   const root = scratchFolder(t, "packdeck-draft-check-recovery-");
   const homes = defaultHomes(root);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
@@ -55,7 +61,6 @@ test("checking an interrupted read-only import removes it and says to stage agai
   // Some Node versions on Windows refuse to remove a folder holding a read-only file, which is what removeTree
   // works around. The Node running this test may not, so removing this draft while its file is still read-only
   // fails here as it does there; once the file is writable the real removal runs.
-  const rmSync = fs.rmSync;
   if (process.platform === "win32") {
     fs.rmSync = ((target: fs.PathLike, options?: fs.RmOptions) => {
       if (path.resolve(String(target)) === draft && fs.existsSync(file) && !(fs.statSync(file).mode & 0o200)) {
@@ -64,9 +69,6 @@ test("checking an interrupted read-only import removes it and says to stage agai
       return rmSync(target, options);
     }) as typeof fs.rmSync;
   }
-  t.after(() => {
-    fs.rmSync = rmSync;
-  });
   assert.throws(() => engine.check(id), /import was interrupted; stage again/);
   assert.equal(fs.existsSync(draft), false);
   engine.createProfile("Recovered");

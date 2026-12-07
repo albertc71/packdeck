@@ -412,12 +412,14 @@ test("the reader shows a file rendered and raw, and Copy copies its exact text",
 });
 
 test("the window loads only the panel's own files and refuses navigation", { timeout: 60_000 }, async (t) => {
-  const root = scratchRoot(t);
+  // The server's close is registered before the folder's cleanup, so it runs first: a cleanup that throws skips every
+  // later one, and a server left listening keeps the test process from exiting.
   let hits = 0;
   const server = http.createServer((_request, response) => { hits++; response.end("<title>elsewhere</title>"); }).listen(0, "127.0.0.1");
   t.after(() => server.close());
   await once(server, "listening");
   const elsewhere = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/`;
+  const root = scratchRoot(t);
   const { page } = await launch(root, scratch(root));
 
   await assert.rejects(page.evaluate((url) => fetch(url), elsewhere));
