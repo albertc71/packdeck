@@ -799,7 +799,7 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
       plansShared: plansReview.shared.map((file: { path: string }) => file.path),
       plansOmitted: plansReview.omitted,
       plansText: plansReview.prompt.text,
-      plansFix, build: build.prompt.text, review: review.shared, reviewOmitted: review.omitted.map((item: { path: string }) => item.path), reviewText: review.prompt.text, fixShared: fix.shared.map((file: { path: string }) => file.path), fixText: fix.prompt.text, checked: [checked.blocked, checked.aiFindings.map((finding: { rule: string }) => finding.rule)], packs: snapshot.packs.map((pack: { id: string; builtWithAi?: { agents: string[] } }) => [pack.id, pack.builtWithAi?.agents]), profiles: snapshot.profiles };
+      plansFix, build: build.prompt.text, review: review.shared, reviewOmitted: review.omitted.map((item: { path: string }) => item.path), reviewText: review.prompt.text, fixShared: fix.shared.map((file: { path: string }) => file.path), fixText: fix.prompt.text, checked: [checked.blocked, checked.aiFindings.map((finding: { rule: string }) => finding.rule)], packs: snapshot.packs.filter((pack: { origin?: string }) => pack.origin !== "installed").map((pack: { id: string; builtWithAi?: { agents: string[] } }) => [pack.id, pack.builtWithAi?.agents]), profiles: snapshot.profiles };
   }, [reply, plugin, plans, hooks, unsafeLabel, nested, echo, roots]);
   // A refused reply leaves every entry of the draft folder as it was: each file byte for byte, its record included,
   // each folder, and what an interrupted earlier validate left behind, which only a reply that passes clears.
@@ -1057,6 +1057,7 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.equal(result.plansFix.includes(`a fix request must carry every skill file; plans/reference/ledger.md cannot be shared (it ${ambiguous})`), true, result.plansFix);
   for (const text of [result.ambiguousBuild, result.plansText, result.plansFix]) assert.doesNotMatch(text, /morgan|Secret|Plans live/);
   assert.deepEqual(result.checked, [false, ["no-tests"]]);
+  // The scratch homes seed an installed Claude skill, which the snapshot lists as its own pack; the library holds only the built one.
   assert.deepEqual(result.packs, [["built:release-notes", ["claude", "codex"]]]);
   assert.deepEqual(result.profiles, []);
   assert.ok(fs.existsSync(path.join(env.PACKDECK_HOME!, "library", "built--release-notes", "files", "release-notes", "SKILL.md")));
