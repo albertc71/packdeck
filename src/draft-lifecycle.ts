@@ -4,6 +4,12 @@ import { removeTree } from "./remove-tree.ts";
 
 export const DRAFT_LIFETIME_MS = 24 * 60 * 60 * 1000;
 
+// The draft's sends with one more record, for the caller to save in the same write as the reply the Send applied,
+// so a reply is never applied without its record. Nothing when no Send is given, as for a pasted reply.
+export function withSend(draft: { sends?: unknown[] }, send: unknown): { sends?: unknown[] } {
+  return send === undefined ? {} : { sends: [...(Array.isArray(draft.sends) ? draft.sends : []), send] };
+}
+
 export function runningAlive(directory: string): boolean {
   const marker = path.join(directory, "running");
   let pid: number;

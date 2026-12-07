@@ -7,7 +7,7 @@ import { insideSource, packDir, skillLinkName } from "./paths.ts";
 import { describePack, loadPacks, PackdeckError } from "./store.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
-import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive } from "./draft-lifecycle.ts";
+import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive, withSend } from "./draft-lifecycle.ts";
 import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
@@ -48,6 +48,8 @@ export interface ImportDraft {
   keepsAll?: true;
   // Set on a build preview: the draft's folder holding this preview's files. Each validated reply gets its own.
   filesFolder?: string;
+  // One record per Send whose review reply this import took, kept in the same write as the reply.
+  sends?: unknown[];
 }
 
 function scanDraft(home: string, draft: ImportDraft, step?: () => void) {
@@ -895,7 +897,7 @@ export function validateImport(home: string, id: string, value: unknown) {
   return draft;
 }
 
-export function checkImport(home: string, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
+export function checkImport(home: string, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: unknown) {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
     if (runningAlive(dir)) throw new PackdeckError("import is still running");
@@ -908,7 +910,7 @@ export function checkImport(home: string, id: string, review?: { kind: "security
   let checks = runChecks(home, draft);
   if (review) checks = attachReview(checks, review.kind, review.reply);
   draft.checks = checks;
-  save(home, draft);
+  save(home, { ...draft, ...withSend(draft, send) });
   return { id, kind: "import" as const, selection: draft.selection, ...checks };
 }
 

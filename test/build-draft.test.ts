@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1542,6 +1543,10 @@ test("the build prompt and request steps work from the packdeck command", (t) =>
   assert.equal(request.status, 0, request.stderr);
   assert.match(request.stdout, /^You are writing a new agent plugin for these agents: Claude Code, Grok Build\. Packdeck saves it in the person's library, switched off; it does not install or turn on any part of it\./);
   assert.match(request.stderr, new RegExp(`packdeck validate ${id} --draft <file>`));
+  // The request also names the Send that would send it instead, bound to the request by its sha256.
+  const built = JSON.parse(run(env, "request", id, "--json").stdout) as { sha256: string; prompt: { text: string } };
+  assert.equal(built.sha256, createHash("sha256").update(built.prompt.text, "utf8").digest("hex"));
+  assert.match(request.stderr, new RegExp(`\\nOr send it through a connected AI: packdeck send ${id} --agent codex\\|grok\\|antigravity --request ${built.sha256}\\n`));
   const plugin = {
     name: "release-tools",
     description: "Release helpers.",
@@ -1566,6 +1571,10 @@ test("the build prompt and request steps work from the packdeck command", (t) =>
   const validated = run(env, "validate", id, "--draft", reply, "--json");
   assert.equal(validated.status, 0, validated.stderr);
   assert.deepEqual(JSON.parse(validated.stdout).preview.checks.compatibility.parts, ["skills", "commands"]);
+  // Antigravity takes no review, so a review request's Send names only the routes that do.
+  const review = run(env, "request", id, "--review", "security");
+  const reviewSha = (JSON.parse(run(env, "request", id, "--review", "security", "--json").stdout) as { sha256: string }).sha256;
+  assert.match(review.stderr, new RegExp(`\\nOr send it through a connected AI: packdeck send ${id} --agent codex\\|grok --request ${reviewSha} --review security\\n`));
   const confirmed = run(env, "confirm", id, "--json");
   assert.equal(confirmed.status, 0, confirmed.stderr);
   assert.equal(JSON.parse(confirmed.stdout).builtWithAi.kind, "plugin");

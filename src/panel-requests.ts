@@ -115,9 +115,10 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.account.connect.paste": ({ session, address }: { session: string; address: string }) => signIns.paste(session, address),
     "packdeck.account.connect.wait": ({ session }: { session: string }) => signIns.wait(session),
     "packdeck.account.connect.cancel": ({ session }: { session: string }) => signIns.cancel(session),
-    "packdeck.send": async ({ id, agent, request, text, model }: { id: string; agent: string; request: string; text: string; model?: string }) => {
+    // The same text, fix or review as packdeck.draft.request, which render the request again for its sha256.
+    "packdeck.send": async ({ id, agent, request, text, fix, review, model }: { id: string; agent: string; request: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string }) => {
       const controller = new AbortController();
-      const running = engine.send(id, { agent, sha256: request, text, model, signal: controller.signal });
+      const running = engine.send(id, { agent, sha256: request, text, fix, review, model, signal: controller.signal });
       sends.set(controller, running.catch(() => undefined));
       try {
         return await running;
