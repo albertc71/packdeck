@@ -200,9 +200,11 @@ export function runChecks(home: string, draft: ImportDraft, retained?: Retained,
     selection: draft.selection,
     allSkills: draft.choices.map((choice) => choice.code),
     kept,
-    // The kinds Save keeps come from the parts it keeps, so a config in a skill left out counts for none; language
-    // servers, which it only lists, come from the scan.
-    compatibility: compatibilityFor([...(draft.choices.length > 0 ? ["skills"] : []), ...retained.standalone, ...scan.parts.filter((kind) => !SAVED_PARTS.includes(kind))], retained.inText),
+    // The kinds an import's Save keeps come from the parts it keeps, so a config in a skill left out counts for none;
+    // language servers, which it only lists, come from the scan. A build keeps every file, so all its parts count.
+    compatibility: retained === undefined
+      ? compatibilityFor([...(draft.choices.length > 0 ? ["skills"] : []), ...scan.parts])
+      : compatibilityFor([...(draft.choices.length > 0 ? ["skills"] : []), ...retained.standalone, ...scan.parts.filter((kind) => !SAVED_PARTS.includes(kind))], retained.inText),
     prompts: draft.prompts ?? {},
     previous: draft.checks,
   });
