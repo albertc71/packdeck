@@ -199,7 +199,7 @@ function settingsCredential(text: string, relative: string, continuedOnly = fals
   const listUnder = (line: string, at: number, next: string) =>
     /^[ \t]*["']?$/.test(line.slice(0, at)) && indent(next) === indent(line) && /^[ \t]*-(?:[ \t]|$)/.test(next);
   // A comment line, as in password:\n# rotated weekly\n- hunter2, sits between a key and its value without ending it.
-  // Each line's next written line is found in one pass from the end, so a file of many keys is read once.
+  // Each line's next written line is found in one pass from the end, so a key never walks the lines after it again.
   const written: (string | undefined)[] = new Array(lines.length);
   for (let at = lines.length - 1, later: string | undefined; at >= 0; at--) {
     written[at] = later;
