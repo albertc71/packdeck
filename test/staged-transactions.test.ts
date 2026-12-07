@@ -94,6 +94,27 @@ test("a review of a skill imported from a repository's subfolder shares its skil
   assert.deepEqual(JSON.parse(printed.stdout).shared.map((file: { path: string }) => file.path), ["tools/notes/SKILL.md", "tools/notes/reference.md"]);
 });
 
+// A review holds the files of the chosen skills only; a source@skill import hides the source's other skills and
+// confirm saves none of them, a nested skill inside the chosen folder included, so neither review shares its files.
+test("a review of a source@skill import leaves out a skill nested inside the chosen skill's folder", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir, (folder) => {
+    const nested = path.join(folder, "skills", "grill-with-docs", "extra", "nested");
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(nested, "SKILL.md"), "---\nname: nested\ndescription: A skill inside another skill's folder\n---\n\nAsk about the nested docs.\n");
+    fs.writeFileSync(path.join(nested, "notes.md"), "Nested notes.\n");
+    fs.writeFileSync(path.join(folder, "skills", "grill-with-docs", "reference.md"), "Grill reference.\n");
+  });
+  const preview = await stageLocalGithub(env, repo, "example/skills@grill-with-docs");
+  const engine = engineFromEnv(env);
+  for (const review of ["security", "compatibility"] as const) {
+    const request = engine.draftRequest(preview.id, undefined, { review });
+    assert.deepEqual(request.shared.map((file: { path: string }) => file.path), ["skills/grill-with-docs/SKILL.md", "skills/grill-with-docs/reference.md"], review);
+    assert.doesNotMatch(request.prompt.text, /nested docs|Nested notes/, review);
+  }
+});
+
 test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
