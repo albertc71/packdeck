@@ -667,6 +667,25 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
   ;[...bar2.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Enable')!.click();
   await tick();
   assert.equal(tddCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'true', 'batch Enable switches library skill back on');
+  button('Clear').click();
+
+  // Harness-scoped batch disable: under the Claude pill, Disable switches library skill only for Claude
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-harness:claude"]')!.click();
+  const tddClaudeCard = [...doc.querySelectorAll<HTMLElement>('.skill-card')].find(c => c.getAttribute('data-skill-key')?.startsWith('matt:') && c.textContent?.includes('tdd'))!;
+  tddClaudeCard.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  ;[...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Disable')!.click();
+  await tick();
+  const tddSwitches = requests['packdeck.snapshot']().switches.filter((s: any) => s.packId === 'matt' && s.name === 'tdd');
+  assert.deepEqual(tddSwitches.map((s: any) => ({ harness: s.harness, enabled: s.enabled })), [{ harness: 'claude', enabled: false }], 'harness-scoped batch Disable writes only Claude override');
+  ;[...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Enable')!.click();
+  await tick();
+  button('Clear').click();
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-harness:all"]')!.click();
+
+  // Re-select both library cards for add-to-profile dedupe without relativePath
+  const cards2 = [...doc.querySelectorAll<HTMLElement>('.skill-card')];
+  cards2.find(c => c.getAttribute('data-skill-key')?.startsWith('matt:') && c.textContent?.includes('tdd'))!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  cards2.find(c => c.getAttribute('data-skill-key')?.startsWith('pstack:') && c.textContent?.includes('blast-radius'))!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
 
   const profileSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Target profile for batch add"]')!;
   profileSelect.value = 'Solo';
