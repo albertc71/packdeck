@@ -1446,8 +1446,8 @@ test("the Grok sign-in slows down by five seconds after slow_down and makes no p
 });
 
 // Intent: RFC 8628 as the approved plan cites it (never poll sooner than the interval, and make no poll once the code
-// has expired), held whatever the computer's wall clock does. Found as a bug: with the wall clock stepped back 1.1 s,
-// as seen under WSL, the sign-in polled after its code expired.
+// has expired), held whatever the computer's wall clock does: a wall clock stepped back 1.1 s, as seen under WSL, must
+// not let it poll after the code expires.
 // Bounded check: every wall-clock step from -2.75 s to +2.75 s in half-second steps, at each of three moments.
 test("the Grok sign-in never polls sooner than the interval or after the code expires, whichever way the wall clock steps", async (t) => {
   const { homes, accountsHome } = scratch(t);
