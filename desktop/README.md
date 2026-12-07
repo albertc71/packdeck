@@ -1,8 +1,8 @@
 # Packdeck desktop app
 
-The desktop app shows the Packdeck panel in its own window: Profiles, Library and Settings tabs, and a reader for skill files. It uses the same Packdeck library, agent settings and environment variables as the `packdeck` command.
+The desktop app shows the Packdeck panel in its own window: a sidebar with Profiles, Skills and Settings, a unified Skills hub (By Harness / Pack and All Skills card grid or compact list, plus a multi-select batch toolbar with a `Batch switch library skills` Settings option), a slide-over Inspector drawer, Quick Profile Pills, and a Ctrl+K Command Palette. It follows the system light or dark theme. It uses the same Packdeck library, agent settings and environment variables as the `packdeck` command.
 
-The panel's page is in `src/panel`. It has no Node access and loads only its own files. A small preload gives it one call, `window.packdeckRequest(name, input)`, and the main process passes each request to a separate engine process that answers it with the shared request table in `../src/panel-requests.ts`. The table also answers the draft steps for building a skill or plugin with AI and reviewing it (`packdeck.draft.*`), which the panel does not show yet. Closing the window or quitting waits for a request already sent, so a settings change is not cut off halfway. The engine stops a git or agent plugin command after the time limit the main README describes (five minutes unless `PACKDECK_COMMAND_TIMEOUT_MS` sets another), even one that ignores a request to stop, so a stuck command cannot hold the app open; the request then fails and the engine keeps running. If `PACKDECK_COMMAND_TIMEOUT_MS` is not a valid limit, every request in the panel shows that error. On macOS and Linux the engine process takes `PATH` from your login shell, so it finds `git` and the agents' commands when the app is opened from the Finder or an application menu. That lookup gives up after five seconds, whatever the time limit, and then uses the app's own `PATH`.
+The panel's page is in `src/panel`. It has no Node access and loads only its own files. A small preload gives it one call, `window.packdeckRequest(name, input)`, and the main process passes each request to a separate engine process that answers it with the shared request table in `../src/panel-requests.ts`. The table also answers the draft steps for building a skill or plugin with AI and reviewing it (`packdeck.draft.*`), which the panel does not show yet. The engine process answers each request as it finishes, so a long one, such as a Send or an account sign-in, does not hold up the others, including a cancel. Quitting stops a running Send or sign-in, which then applies nothing, and waits for any other request already sent, so a settings change is not cut off halfway. The engine stops a git or agent plugin command after the time limit the main README describes (five minutes unless `PACKDECK_COMMAND_TIMEOUT_MS` sets another), even one that ignores a request to stop, so a stuck command cannot hold the app open; the request then fails and the engine keeps running. If `PACKDECK_COMMAND_TIMEOUT_MS` is not a valid limit, every request in the panel shows that error. On macOS and Linux the engine process takes `PATH` from your login shell, so it finds `git` and the agents' commands when the app is opened from the Finder or an application menu. That lookup gives up after five seconds, whatever the time limit, and then uses the app's own `PATH`.
 
 ## Run and build
 
@@ -12,9 +12,54 @@ From this folder:
 npm install
 npm start          # build and open the app
 npm run test:e2e   # drive the panel in the app with scratch settings
+npm run gallery    # open the design system gallery
+npm run test:ui    # check the design system in the gallery
+npm run icons      # regenerate PNG, ICO, and ICNS assets from assets/icon.svg
+npm run test:icons # check deterministic icon generation and build/manifest wiring
 npm run dist       # build installers for this system
 ```
 
 `npm run dist` builds an NSIS installer on Windows, a dmg on macOS, and an AppImage and a deb on Linux, in `release`. A dmg builds only on macOS. The installers are not code signed and nothing is published: Windows signing is turned off, the macOS signing identity is set to none so no certificate is looked up, the macOS app keeps only the ad hoc signature written after its fuses are set, and the app does not update itself.
 
-Set `PACKDECK_DESKTOP_EXE` to a packaged app's executable to run the end-to-end test against it, and `PACKDECK_DESKTOP_SHOTS` to a folder to save its screenshots there. The test starts the app with its own scratch Packdeck library, agent settings, empty Git configuration and Electron profile, and with agent commands off. On macOS and Linux every launch uses a scratch login shell that puts a logging `git` and stand-in `claude`, `codex` and `agy` commands first on `PATH`. There the test also checks that a request already sent finishes before the app quits when asked to (it sends the app SIGTERM, which quits like the app menu's Quit), and that with a short inherited `PATH` the app still finds `git` and the agent commands. Against an unpacked packaged executable (not an AppImage) it also checks each fuse set in `package.json`.
+Set `PACKDECK_DESKTOP_EXE` to a packaged app's executable to run the end-to-end test against it, and `PACKDECK_DESKTOP_SHOTS` to a folder to save its screenshots there. The test starts the app with its own scratch Packdeck library, agent settings, empty Git configuration and Electron profile, and with agent commands off. On macOS and Linux every launch uses a scratch login shell that puts a logging `git` and stand-in `claude`, `codex` and `agy` commands first on `PATH`. There the test also checks that a request already sent finishes before the app quits when asked to (it sends the app SIGTERM, which quits like the app menu's Quit), and that with a short inherited `PATH` the app still finds `git` and the agent commands. Against an unpacked packaged executable (not an AppImage) it also checks each fuse set in `package.json`. The reader test checks the text Copy puts on the clipboard only on Linux when `PACKDECK_TEST_DISPLAY` names an X display of the test's own, such as a scratch Xvfb, so it never uses the clipboard of the desktop you are working on; on Windows and macOS the variable is ignored. When the check runs, the test log says it passed on that display.
+
+## Design system
+
+Packdeck's design system is built from [shadcn/ui](https://ui.shadcn.com/docs): its components are copied into `src/ui` and styled with Packdeck's own colours. `components.json` sets the Base UI style (`base-nova`), the zinc base colour, CSS variables, lucide icons and the `@/` alias for `src/ui`. Everything it needs (React, Base UI, Tailwind and the `shadcn` command, pinned at 4.24.1) is a devDependency: esbuild and the Tailwind CLI bundle it into plain files, so the installer still packs only `dist`.
+
+- `src/ui/components/ui` holds the copied components. They are changed for Packdeck: Alert has `warning` and `info` variants; Badge has `brand`, `success` and `warning`; Switch is green when on; Input and Textarea keep 14 px text at every width; and the Sidebar never turns into a phone sheet. It stays in the window at the 760 px minimum and collapses to an icon rail (<kbd>Ctrl</kbd>+<kbd>B</kbd> in the gallery).
+- `src/ui/components` holds Packdeck's own pieces built from them, such as `PackdeckBrand`, the sidebar header that shows only the logo in the icon rail.
+- `src/ui/styles/globals.css` holds the colours, the bundled Geist font and 13 px body text.
+- `src/panel` holds the panel's screens (Profiles, Skills, the slide-over Inspector drawer, the Ctrl+K Command Palette, Settings, the notices, the empty views and the Add pack form). They are React components that import only from `src/ui`. In the panel the sidebar follows the window: it collapses to the icon rail at 900 px wide and below, and <kbd>Ctrl</kbd>+<kbd>B</kbd> is left to the page.
+- `src/ui/gallery` is a page that shows every component in the light theme beside the dark one. `npm run gallery` builds it into `dist-gallery` and opens it. It is never packaged.
+
+### Add a component
+
+From this folder, run `npx shadcn add <component>`, for example `npx shadcn add accordion`. Then:
+
+1. Check `package.json`. The command can add packages under `dependencies`; move each one to `devDependencies` with `npm install -D <package>`, because the installer packs only `dist`.
+2. Look for classes that change at a web breakpoint (`md:`, `lg:`). Packdeck's window is 760 px wide at least, so a phone layout below 768 px must not apply.
+3. Use Packdeck's colour names in place of fixed colours.
+4. Add the component to `src/ui/gallery/gallery.tsx` and check it with `npm run gallery` in both themes.
+
+### Use the colours
+
+Write the colour names as Tailwind classes, such as `bg-background`, `text-muted-foreground`, `border-border`, `bg-brand-soft` or `text-warning-foreground`. Never write a colour value in a component, except for `PackdeckLogo` in `src/ui/components/packdeck-brand.tsx` (fixed Stacked Deck brand colours to match `assets/icon.svg`) and `HarnessIcon` in `src/ui/components/harness-icons.tsx` (real AI provider brand marks). The window follows the system's light or dark theme. Each name has a light and a dark value in `globals.css`. `data-theme="light"` or `data-theme="dark"` on an element sets one theme for that element and everything inside it.
+
+| Names | Use |
+| --- | --- |
+| `background`, `foreground`, `surface`, `card`, `popover`, `muted`, `accent`, `border`, `input`, `ring` | shadcn's surfaces, text and lines |
+| `primary`, `secondary`, `destructive`, `destructive-foreground` | shadcn's buttons and errors; `destructive-foreground` is error text on a tinted fill |
+| `sidebar`, `sidebar-foreground`, `sidebar-primary`, `sidebar-accent`, `sidebar-border` | the sidebar |
+| `brand`, `brand-soft`, `brand-border`, `brand-foreground` | Packdeck's indigo: the current item, information and reload hints |
+| `success`, `success-soft`, `success-border`, `success-foreground` | something on or up to date |
+| `warning`, `warning-soft`, `warning-border`, `warning-foreground` | clashes and other warnings |
+| `switch`, `switch-off`, `switch-thumb`, `switch-thumb-off` | the switch track and thumb |
+
+The `-soft` names are fills, the `-border` names are outlines, and the `-foreground` names are text on those fills.
+
+Body text is 13 px. Text is set in Geist (Latin and Latin Extended, about 46 KB, under the SIL Open Font License) so Linux does not fall back to a wider font. The packaged app carries it in `dist/panel/fonts`. Code is set in the system's monospace font.
+
+### Build
+
+`build.mjs` has a `buildUi(entry, outdir)` step for a design system page. It bundles the TSX entry with esbuild into `<entry>.js` and builds `globals.css` with the Tailwind CLI into `ui.css`, which reads class names only from `src/ui` and `src/panel`. It also copies the Geist files into `fonts`. `npm run build` runs it for the panel, so `dist/panel` holds `panel.html`, `panel.js`, `ui.css` and `fonts`, and copies `assets/icon.png` and `assets/icon.ico` into `dist` (and `dist-gallery` for `--gallery`). `assets/icon.svg` is the master source for the app icons; keep it in step with `PackdeckLogo` and run `npm run icons` to regenerate `icon.png`, `icon-256.png`, `icon.ico`, and `icon.icns`. The panel tests in the repository's `test` folder build the same page into a scratch folder with `node build.mjs --panel <folder>`, leaving `dist` alone, and load that `panel.js`. They need `npm install` both in the repository's top folder and in this one.

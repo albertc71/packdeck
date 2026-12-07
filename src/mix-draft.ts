@@ -20,6 +20,8 @@ interface MixDraft {
   selection: string[] | null;
   prompts: Record<string, number>;
   checks: CheckReport | null;
+  // One record per applied Send, as the engine builds it.
+  sends?: unknown[];
 }
 
 type Roots = Homes["skillRoots"];
@@ -189,14 +191,25 @@ export function stageMix(home: string, roots: Roots, name: string, sources: stri
   return draft;
 }
 
+function assertCurrent(home: string, roots: Roots, draft: MixDraft): void {
+  if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
+  if (draft.revision !== revision(home, roots, draft.choices)) throw new PackdeckError("preview changed; stage again");
+}
+
+// The checks validate makes before it reads a reply, for a caller about to ask an AI for one.
+export function assertMixCurrent(home: string, roots: Roots, id: string): void {
+  assertCurrent(home, roots, read(home, id));
+}
+
 export function inspectMix(home: string, id: string) {
   return read(home, id);
 }
 
-export function validateMix(home: string, roots: Roots, id: string, value: unknown) {
+// A Send's record, when given, is saved in the same write as the selection it applied, so a reply is never
+// applied without its record.
+export function validateMix(home: string, roots: Roots, id: string, value: unknown, send?: unknown) {
   const draft = read(home, id);
-  if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
-  if (draft.revision !== revision(home, roots, draft.choices)) throw new PackdeckError("preview changed; stage again");
+  assertCurrent(home, roots, draft);
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new PackdeckError("invalid draft");
   const input = value as Record<string, unknown>;
   if (Object.keys(input).some((key) => key !== "selection" && key !== "name") || !Array.isArray(input.selection) || input.selection.length > 500 || input.selection.some((code) => typeof code !== "string") || (input.name !== undefined && (typeof input.name !== "string" || input.name.length > 100))) throw new PackdeckError("invalid draft");
@@ -217,14 +230,14 @@ export function validateMix(home: string, roots: Roots, id: string, value: unkno
   if (new Set(links).size !== links.length) throw new PackdeckError("selected skills have conflicting names");
   draft.selection = normalized.map((choice) => choice.code);
   draft.checks = runChecks(home, roots, draft);
+  if (send !== undefined) draft.sends = [...(Array.isArray(draft.sends) ? draft.sends : []), send];
   save(home, draft);
   return draft;
 }
 
 export function checkMix(home: string, roots: Roots, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
   const draft = read(home, id);
-  if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
-  if (draft.revision !== revision(home, roots, draft.choices)) throw new PackdeckError("preview changed; stage again");
+  assertCurrent(home, roots, draft);
   let checks = runChecks(home, roots, draft);
   if (review) checks = attachReview(checks, review.kind, review.reply);
   draft.checks = checks;

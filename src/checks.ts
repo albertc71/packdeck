@@ -403,10 +403,11 @@ export interface Walked {
   link: boolean;
 }
 
-function walk(root: string): Walked[] {
+function walk(root: string, step?: () => void): Walked[] {
   const found: Walked[] = [];
   const visit = (folder: string) => {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      step?.();
       if (entry.name === ".git") continue;
       const absolute = path.join(folder, entry.name);
       const relative = posix(path.relative(root, absolute));
@@ -422,9 +423,9 @@ function walk(root: string): Walked[] {
 // The regular files and links a scan and a mix fingerprint may use, or null when the root itself is reached
 // through a link and nothing under it may be read. Only an omitted boundary skips the containment check; a blank
 // one is still checked and holds nothing.
-export function containedInventory(root: string, within: string | undefined): Walked[] | null {
+export function containedInventory(root: string, within: string | undefined, step?: () => void): Walked[] | null {
   const linked = within === undefined ? fs.lstatSync(root).isSymbolicLink() : !within.trim() || reachedThroughLink(root, within);
-  return linked ? null : walk(root);
+  return linked ? null : walk(root, step);
 }
 
 // Ownership compares scanned paths exactly: two folders may differ only in case on a file system that tells them
@@ -519,6 +520,9 @@ export interface ScanOptions {
   prefix?: string;
   // The folder the root must sit in without passing through a link.
   within?: string;
+  // Runs before each entry walked, file read and plugin config visited: a staging scan passes its deadline and
+  // cancel check here, since the whole scan runs without yielding to the stage's timer.
+  step?: () => void;
 }
 
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
@@ -532,7 +536,7 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
   const label = (file: string) => (file === "." ? prefix.replace(/\/$/, "") || "." : prefix + file);
   const sink: Sink = { add: (finding) => out.add(prefix && finding.file !== null ? { ...finding, file: label(finding.file) } : finding) };
   const skillOf = (relative: string) => owner(relative, skills)?.key ?? null;
-  const inventory = containedInventory(root, options.within);
+  const inventory = containedInventory(root, options.within, options.step);
   const rootLinked = inventory === null;
   const files = inventory ?? [];
   const links = new Set([...(options.links ?? []).map(posix), ...files.filter((file) => file.link).map((file) => file.relative)]);
@@ -544,6 +548,7 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
   const texts = new Map<string, string>();
   const skillBytes = new Map<string, number>();
   for (const file of files) {
+    options.step?.();
     if (file.link) continue;
     const skill = skillOf(file.relative);
     if (skill) skillBytes.set(skill, (skillBytes.get(skill) ?? 0) + file.size);
@@ -589,7 +594,7 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
   for (const [skill, total] of skillBytes) {
     if (total > LIMITS.skillBytes) sink.add({ rule: "oversize", severity: "blocker", file: skills.find((item) => item.key === skill)!.folder || ".", line: null, message: `The skill holds ${total} bytes; the limit is ${LIMITS.skillBytes}.`, skill });
   }
-  scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts, label);
+  scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts, label, options.step);
   return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts], partFiles: [...out.partFiles].sort() };
 }
 
@@ -754,7 +759,7 @@ type ConfigKind = "hooks" | "mcpServers" | "lspServers" | "any";
 // a frame is kept only for a container on the way to a wanted field, so frames never outnumber the longest wanted
 // path, and every other subtree is passed over by counting its brackets. A later duplicate key replaces an
 // earlier one, as JSON.parse does.
-function fieldLines(text: string, wanted: string[][]): Map<string, number> {
+function fieldLines(text: string, wanted: string[][], step?: () => void): Map<string, number> {
   const targets = new Set(wanted.map((at) => JSON.stringify(at)));
   const prefixes = new Set(wanted.flatMap((at) => at.map((_, end) => JSON.stringify(at.slice(0, end)))));
   const lines = new Map<string, number>();
@@ -763,11 +768,23 @@ function fieldLines(text: string, wanted: string[][]): Map<string, number> {
   const frames: { object: boolean; index: number; key: string; expectKey: boolean }[] = [];
   const here = () => JSON.stringify(frames.map((frame) => (frame.object ? frame.key : String(frame.index))));
   let skipped = 0;
+  // The stop check runs at each string and every 4,096 characters between, not at every character.
+  let checked = 0;
+  const tick = (at: number) => {
+    if (at - checked < 4096) return;
+    step?.();
+    checked = at;
+  };
   for (let at = 0; at < text.length; at++) {
+    tick(at);
     const char = text[at];
     if (char === '"') {
+      step?.();
       const begin = at;
-      for (at++; at < text.length && text[at] !== '"'; at++) if (text[at] === "\\") at++;
+      for (at++; at < text.length && text[at] !== '"'; at++) {
+        tick(at);
+        if (text[at] === "\\") at++;
+      }
       const top = frames[frames.length - 1];
       if (skipped > 0 || !top) continue;
       if (top.expectKey) {
@@ -805,7 +822,7 @@ function parseConfig(text: string): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
-function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"], label: (relative: string) => string): void {
+function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"], label: (relative: string) => string, step?: () => void): void {
   // One file may be named for more than one role, such as hooks and tool servers; each role is read once.
   const seen = new Set<string>();
   const parsed = new Map<string, Record<string, unknown> | null>();
@@ -820,11 +837,32 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     placed.set(finding.file!, items);
   };
   const resolve = (base: string, item: string) => path.posix.normalize(path.posix.join(base === "." ? "" : base, posix(item).replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "")));
-  const filesAt = (target: string) => (target === ".." || target.startsWith("../") ? [] : inventory.filter((file) => file === target || file.startsWith(target === "." ? "" : target + "/")));
-  const holdsFiles = (target: string) => filesAt(target).length > 0;
+  // The files a part names, for the build's list of plugin part files; each step of the walk counts toward the stop.
+  const filesAt = (target: string) => (target === ".." || target.startsWith("../") ? [] : inventory.filter((file) => {
+    step?.();
+    return file === target || file.startsWith(target === "." ? "" : target + "/");
+  }));
   const known = new Set(inventory);
   const mark = (files: string[]) => { for (const file of files) out.partFiles.add(label(file)); };
+  // Every file and folder the inventory holds, built once on first use so a config naming many paths
+  // looks each one up instead of walking the inventory for each.
+  let present: Set<string> | null = null;
+  const holdsFiles = (target: string) => {
+    step?.();
+    if (target === ".." || target.startsWith("../")) return false;
+    if (target === ".") return inventory.length > 0;
+    if (!present) {
+      present = new Set();
+      for (const file of inventory) {
+        step?.();
+        for (let at = file; at !== "." && !present.has(at); at = path.posix.dirname(at)) present.add(at);
+      }
+    }
+    return present.has(target);
+  };
   const visit = (relative: string, kind: ConfigKind) => {
+    // Checked before the seen test too: a config may name the same file many times.
+    step?.();
     const base = path.posix.basename(relative);
     const role = kind !== "any" ? kind : base === "plugin.json" ? "manifest" : base === "hooks.json" ? "hooks" : base === ".lsp.json" ? "lspServers" : "mcpServers";
     if (seen.has(`${relative}\0${role}`)) return;
@@ -846,6 +884,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     const follow = (declared: unknown, as: Exclude<ConfigKind, "any">) => {
       const items = Array.isArray(declared) ? declared : [declared];
       items.forEach((item, index) => {
+        step?.();
         const where = Array.isArray(declared) ? [as, String(index)] : [as];
         if (typeof item === "string" && item.trim()) visit(resolve(pluginRoot, item), as);
         else if (item && typeof item === "object") {
@@ -857,8 +896,16 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     if (role === "manifest") {
       for (const part of ["commands", "agents"] as const) {
         const declared = record[part];
-        const inline = Boolean(declared) && typeof declared === "object" && !Array.isArray(declared) && Object.keys(declared as object).length > 0;
-        const named = (Array.isArray(declared) ? declared : [declared]).filter((item): item is string => typeof item === "string" && item.trim() !== "").map((item) => resolve(pluginRoot, item));
+        let inline = false;
+        if (declared && typeof declared === "object" && !Array.isArray(declared)) for (const _ in declared) {
+          inline = true;
+          break;
+        }
+        const named: string[] = [];
+        for (const item of Array.isArray(declared) ? declared : [declared]) {
+          step?.();
+          if (typeof item === "string" && item.trim() !== "") named.push(resolve(pluginRoot, item));
+        }
         for (const target of named) mark(filesAt(target));
         if (inline || [...named, resolve(pluginRoot, part)].some(holdsFiles)) out.parts.add(part);
       }
@@ -880,6 +927,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     // A branch past the depth limit is skipped on its own; only the node budget stops the whole walk.
     const walkHooks = (node: unknown, trail: string[], depth: number, where: string[]) => {
       if (stopped) return;
+      step?.();
       if (++nodes > HOOK_LIMITS.nodes) {
         out.truncated++;
         stopped = true;
@@ -913,6 +961,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     const what = kind === "mcpServers" ? "tool server" : "language server";
     for (const [name, server] of Object.entries(value)) {
+      step?.();
       if (!server || typeof server !== "object" || Array.isArray(server)) continue;
       const record = server as Record<string, unknown>;
       if (typeof record.command === "string" && record.command.trim()) {
@@ -963,11 +1012,18 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     }
   };
   const under = scope?.under ? posix(scope.under).replace(/\/+$/, "") : "";
-  const entries = [...texts.keys()].filter((file) => PART_FILES.has(path.posix.basename(file)) && (!under || file === under || file.startsWith(under + "/")));
+  const entries: string[] = [];
+  for (const file of texts.keys()) {
+    step?.();
+    if (PART_FILES.has(path.posix.basename(file)) && (!under || file === under || file.startsWith(under + "/"))) entries.push(file);
+  }
   for (const file of [...new Set([...entries, ...(scope?.also ?? []).map(posix)])].sort()) visit(file, "any");
   for (const [file, items] of placed) {
-    const lines = fieldLines(texts.get(file)!, items.map((item) => item.at));
-    for (const { kept, at } of items) kept.line = lines.get(JSON.stringify(at)) ?? null;
+    const lines = fieldLines(texts.get(file)!, items.map((item) => item.at), step);
+    for (const { kept, at } of items) {
+      step?.();
+      kept.line = lines.get(JSON.stringify(at)) ?? null;
+    }
   }
 }
 

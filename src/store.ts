@@ -2,12 +2,12 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
-import { libraryRoot, packDir, reachedThroughLink, skillLinkName } from "./paths.ts";
+import { harnessesForRoot, libraryRoot, packDir, reachedThroughLink, skillLinkName } from "./paths.ts";
 import { discoverSkills } from "./skills.ts";
 import { atomicWrite } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 export { removeTree } from "./remove-tree.ts";
-import type { Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import type { Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export class PackdeckError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -79,6 +79,45 @@ export function saveSwitches(home: string, switches: SkillSwitch[]): void {
   fs.writeFileSync(path.join(home, "switches.json"), JSON.stringify(switches, null, 2) + "\n");
 }
 
+export function normalizeTags(tags: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of tags) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function loadTags(home: string): Record<string, string[]> {
+  const saved = readJson<Record<string, unknown>>(path.join(home, "tags.json"));
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [rawKey, rawValue] of Object.entries(saved)) {
+    const key = rawKey.trim();
+    if (!key || !Array.isArray(rawValue)) continue;
+    const normalized = normalizeTags(rawValue.filter((item): item is string => typeof item === "string"));
+    if (normalized.length > 0) out[key] = normalized;
+  }
+  return out;
+}
+
+export function saveTags(home: string, tags: Record<string, string[]>): void {
+  const clean: Record<string, string[]> = {};
+  for (const key of Object.keys(tags).sort()) {
+    const k = key.trim();
+    if (!k) continue;
+    const normalized = normalizeTags(tags[key] ?? []);
+    if (normalized.length > 0) clean[k] = normalized;
+  }
+  atomicWrite(path.join(home, "tags.json"), JSON.stringify(clean, null, 2) + "\n");
+}
+
 export function loadState(home: string): StateFile {
   return (
     readJson<StateFile>(path.join(home, "state.json")) ?? {
@@ -93,17 +132,50 @@ export function saveState(home: string, state: StateFile): void {
   atomicWrite(path.join(home, "state.json"), JSON.stringify(state, null, 2) + "\n");
 }
 
+export interface CustomSkillRoot {
+  id: string;
+  path: string;
+}
+
 export interface PackdeckSettings {
   singleSkillSwitch: "off" | "on";
+  batchLibrarySwitch?: "off" | "on";
+  customSkillRoots?: CustomSkillRoot[];
 }
 
 export function loadSettings(home: string): PackdeckSettings {
   const saved = readJson<Partial<PackdeckSettings>>(path.join(home, "settings.json"));
-  return { singleSkillSwitch: saved?.singleSkillSwitch === "on" ? "on" : "off" };
+  const customSkillRoots = Array.isArray(saved?.customSkillRoots)
+    ? saved.customSkillRoots.filter((item): item is CustomSkillRoot => Boolean(item && typeof item.id === "string" && typeof item.path === "string"))
+    : undefined;
+  return {
+    singleSkillSwitch: saved?.singleSkillSwitch === "on" ? "on" : "off",
+    batchLibrarySwitch: saved?.batchLibrarySwitch === "off" ? "off" : "on",
+    ...(customSkillRoots?.length ? { customSkillRoots } : {}),
+  };
 }
 
 export function saveSettings(home: string, settings: PackdeckSettings): void {
-  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(settings, null, 2) + "\n");
+  const next: PackdeckSettings = {
+    singleSkillSwitch: settings.singleSkillSwitch === "on" ? "on" : "off",
+    ...(settings.batchLibrarySwitch === "off" ? { batchLibrarySwitch: "off" } : {}),
+    ...(settings.customSkillRoots?.length ? { customSkillRoots: settings.customSkillRoots } : {}),
+  };
+  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n");
+}
+
+export function loadQuarantine(home: string): QuarantineEntry[] {
+  return readJson<QuarantineEntry[]>(path.join(home, "disabled", "manifest.json")) ?? [];
+}
+
+export function saveQuarantine(home: string, entries: QuarantineEntry[]): void {
+  const dir = path.join(home, "disabled");
+  if (entries.length === 0) {
+    fs.rmSync(path.join(dir, "manifest.json"), { force: true });
+    return;
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  atomicWrite(path.join(dir, "manifest.json"), JSON.stringify(entries, null, 2) + "\n");
 }
 
 export function parseSource(source: string): {
@@ -206,31 +278,47 @@ function insidePack(directory: string, folder: string): string {
   return root;
 }
 
-function readNamedSkillFolders(directory: string, packId: string, author: string, folders: string[]): ReturnType<typeof discoverSkills> {
+function readNamedSkillFolders(directory: string, packId: string, author: string, folders: string[], check?: () => void): ReturnType<typeof discoverSkills> {
   return folders.flatMap((folder) => {
     const root = insidePack(directory, folder);
     if (!fs.existsSync(root)) throw new PackdeckError(`no skill folder ${folder}`);
-    return discoverSkills(root, packId, author);
+    return discoverSkills(root, packId, author, false, check);
   });
 }
 
 const manifestFiles = ["plugin.json", path.join(".claude-plugin", "plugin.json"), path.join(".cursor-plugin", "plugin.json"), path.join(".codex-plugin", "plugin.json")];
 
-function pluginAt(directory: string, folder: string): { name?: string; author?: string } | null {
+// The two fields attribution reads from a plugin manifest.
+type Attribution = { name?: string; author?: string };
+
+// One scan's manifests, read once by file however many folders share them and kept only as the
+// fields attribution reads, and the scan's own check, called at every folder level walked.
+interface PluginScan { manifests: Map<string, Attribution | null>; check?: () => void }
+
+function manifestAt(file: string, scan: PluginScan): Attribution | null {
+  if (scan.manifests.has(file)) return scan.manifests.get(file)!;
+  let manifest: Attribution | null = null;
+  if (fs.existsSync(file)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { name?: string; author?: { name?: string } } | null;
+      if (parsed && typeof parsed === "object") manifest = { name: parsed.name, author: parsed.author?.name };
+    } catch {}
+  }
+  scan.manifests.set(file, manifest);
+  return manifest;
+}
+
+function pluginAt(directory: string, folder: string, scan: PluginScan): { name?: string; author?: string } | null {
   const base = path.resolve(directory);
   let current = insidePack(directory, folder);
   let name: string | undefined;
   while (true) {
+    scan.check?.();
     for (const relative of manifestFiles) {
-      const file = path.join(current, relative);
-      if (!fs.existsSync(file)) continue;
-      try {
-        const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { name?: string; author?: { name?: string } };
-        if (!name && parsed.name) name = parsed.name;
-        if (parsed.author?.name) return { name: name ?? parsed.name, author: parsed.author.name };
-      } catch {
-        continue;
-      }
+      const parsed = manifestAt(path.join(current, relative), scan);
+      if (!parsed) continue;
+      if (!name && parsed.name) name = parsed.name;
+      if (parsed.author) return { name: name ?? parsed.name, author: parsed.author };
     }
     if (current === base) return name ? { name } : null;
     const parent = path.dirname(current);
@@ -239,11 +327,12 @@ function pluginAt(directory: string, folder: string): { name?: string; author?: 
   }
 }
 
-function authorFromFolders(directory: string, fallback: string, folders: string[]): { author: string; pluginNames: string[] } {
+function authorFromFolders(directory: string, fallback: string, folders: string[], check?: () => void): { author: string; pluginNames: string[] } {
   const names: string[] = [];
   let author = fallback;
+  const scan: PluginScan = { manifests: new Map(), check };
   for (const folder of folders) {
-    const plugin = pluginAt(directory, folder);
+    const plugin = pluginAt(directory, folder, scan);
     if (!plugin) continue;
     if (plugin.name) names.push(plugin.name);
     if (plugin.author && author === fallback) author = plugin.author;
@@ -266,14 +355,15 @@ export function describePack(
   defaultBranch: string | null,
   skillFolders: string[],
   subpath: string | null,
+  check?: () => void,
 ): PackRecord {
   const folders = foldersFor(skillFolders, subpath);
   if (folders.length > 0) {
-    const { author, pluginNames } = authorFromFolders(directory, fallback, folders);
-    return { id, source, author, commit, branch, defaultBranch, skills: readNamedSkillFolders(directory, id, author, folders), installedPluginNames: pluginNames };
+    const { author, pluginNames } = authorFromFolders(directory, fallback, folders, check);
+    return { id, source, author, commit, branch, defaultBranch, skills: readNamedSkillFolders(directory, id, author, folders, check), installedPluginNames: pluginNames };
   }
-  const discovered = discoverSkills(directory, id, fallback);
-  const { author, pluginNames, skills } = authorsFromSkills(directory, fallback, discovered);
+  const discovered = discoverSkills(directory, id, fallback, false, check);
+  const { author, pluginNames, skills } = authorsFromSkills(directory, fallback, discovered, check);
   return { id, source, author, commit, branch, defaultBranch, skills, installedPluginNames: pluginNames };
 }
 
@@ -281,11 +371,13 @@ function authorsFromSkills(
   directory: string,
   fallback: string,
   skills: SkillRecord[],
+  check?: () => void,
 ): { author: string; pluginNames: string[]; skills: SkillRecord[] } {
   const names: string[] = [];
   let author = fallback;
+  const scan: PluginScan = { manifests: new Map(), check };
   const next = skills.map((skill) => {
-    const plugin = pluginAt(directory, path.relative(directory, skill.directory));
+    const plugin = pluginAt(directory, path.relative(directory, skill.directory), scan);
     if (!plugin) return skill;
     if (plugin.name) names.push(plugin.name);
     if (plugin.author && author === fallback) author = plugin.author;
@@ -466,12 +558,48 @@ export const INSTALLED_AUTHOR = "already on this computer";
 
 export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
   ensureHome(home);
+  const profiles = loadProfiles(home);
+  const referenced = new Set(profiles.flatMap((profile) => profile.members.map((member) => member.packId)));
+  const quarantine = loadQuarantine(home);
+  const activeRootIds = new Set(homes.skillRoots.map((root) => `installed:${root.id}`));
+  for (const existing of loadPacks(home)) {
+    if (existing.id.startsWith("installed:") && !activeRootIds.has(existing.id) && !referenced.has(existing.id)) {
+      removeTree(packDir(home, existing.id), true);
+    }
+  }
   const found: SkillRecord[] = [];
   for (const root of homes.skillRoots) {
     const packId = `installed:${root.id}`;
-    const skills = discoverSkills(root.path, packId, INSTALLED_AUTHOR, true);
+    const harnesses = root.harnesses ?? harnessesForRoot(root.id);
+    const onDisk = discoverSkills(root.path, packId, INSTALLED_AUTHOR, true, undefined, {
+      rootId: root.id,
+      systemRoot: root.system,
+      harnesses,
+    });
+    const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
+    const quarantinedForRoot: SkillRecord[] = quarantine
+      .filter((entry) => entry.rootId === root.id && !seenRel.has(entry.relativePath))
+      .map((entry) => ({
+        packId,
+        name: entry.name,
+        author: INSTALLED_AUTHOR,
+        directory: entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : entry.quarantinePath,
+        rootId: entry.rootId,
+        relativePath: entry.relativePath,
+        folderName: path.basename(entry.relativePath),
+        isSymlink: entry.isSymlink,
+        ...(entry.symlinkTarget ? { symlinkTarget: entry.symlinkTarget } : {}),
+        harnesses,
+      }));
+    const skills = [...onDisk, ...quarantinedForRoot].sort(
+      (left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory),
+    );
     found.push(...skills);
-    if (skills.length === 0) continue;
+    if (skills.length === 0 && !referenced.has(packId)) {
+      const dir = packDir(home, packId);
+      if (fs.existsSync(dir)) removeTree(dir, true);
+      continue;
+    }
     const pack: PackRecord = {
       id: packId,
       source: root.path,
@@ -497,14 +625,14 @@ export function profileSkills(profile: Profile, packs: PackRecord[], within?: (p
     if (!pack) throw new PackdeckError(`unknown pack ${member.packId}`);
     if (pack.libraryOnly) throw new PackdeckError(`${pack.id} is library-only and cannot be switched on`);
     // A named skill keeps one copy when the pack has two folders with that name.
-    const skills = member.skillName ? copiesOf(pack, member.skillName, within) : pack.skills;
+    const skills = member.skillName ? copiesOf(pack, member.skillName, within, member.relativePath) : pack.skills;
     chosen.push(...skills);
   }
   return chosen;
 }
 
-function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string) => string): SkillRecord[] {
-  const matches = pack.skills.filter((skill) => skill.name === skillName);
+function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string) => string, relativePath?: string): SkillRecord[] {
+  const matches = pack.skills.filter((skill) => skill.name === skillName && (!relativePath || skill.relativePath === relativePath));
   if (matches.length === 0) throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
   if (matches.length === 1 || sameSkillText(matches, within?.(pack.id))) return [matches[0]];
   const folders = matches.map((skill) => skill.directory.split(path.sep).slice(-3).join("/"));

@@ -1,7 +1,8 @@
-import { execFile, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { insideSource, packDir, skillLinkName } from "./paths.ts";
 import { describePack, loadPacks, PackdeckError } from "./store.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
@@ -11,6 +12,10 @@ import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, t
 import { compatibilityFor } from "./compatibility.ts";
 import { promptVersions } from "./prompts.ts";
 import { shareFiles } from "./draft-requests.ts";
+import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS, resolvePublic, stopReason, type NetworkOptions } from "./net-guard.ts";
+import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
+import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
+import { frontmatter, frontmatterBlock } from "./skills.ts";
 
 export interface ImportDraft {
   kind: "import";
@@ -35,17 +40,24 @@ export interface ImportDraft {
   selection: string[] | null;
   prompts: Record<string, number>;
   checks: CheckReport | null;
+  sourceKind?: string;
+  version?: string | null;
+  provenance?: string;
+  hidden?: string[];
   // Set on a build preview: Save keeps every file, so a blocker in any file stops saving.
   keepsAll?: true;
   // Set on a build preview: the draft's folder holding this preview's files. Each validated reply gets its own.
   filesFolder?: string;
 }
 
-function scanDraft(home: string, draft: ImportDraft) {
+function scanDraft(home: string, draft: ImportDraft, step?: () => void) {
   const files = path.join(directory(home, draft.id), draft.filesFolder ?? "files");
-  const skills = draft.choices.map((choice) => ({ key: choice.code, folder: choice.folder, folderName: choice.folder ? path.posix.basename(choice.folder) : null }));
+  // Skills a source@skill choice hid keep their own keys, never chosen: their findings stay theirs instead of
+  // landing on a chosen skill whose folder holds them, and a reference into them still blocks as one into a skill left out.
+  const skills = [...draft.choices.map((choice) => ({ key: choice.code, folder: choice.folder })), ...(draft.hidden ?? []).map((folder, index) => ({ key: `hidden-${index + 1}`, folder }))]
+    .map((skill) => ({ ...skill, folderName: skill.folder ? path.posix.basename(skill.folder) : null }));
   const manifests = draft.manifests.map((manifest) => manifest.replaceAll("\\", "/"));
-  return { files, manifests, scan: scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests } }) };
+  return { files, manifests, scan: scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests }, step }) };
 }
 
 // The files the checks read as plugin parts, by the same rules, so a request can leave them out before reading any.
@@ -53,8 +65,8 @@ export function partFilesOf(home: string, draft: ImportDraft): Set<string> {
   return new Set(scanDraft(home, draft).scan.partFiles);
 }
 
-export function runChecks(home: string, draft: ImportDraft): CheckReport {
-  const { files, manifests, scan } = scanDraft(home, draft);
+export function runChecks(home: string, draft: ImportDraft, step?: () => void): CheckReport {
+  const { files, manifests, scan } = scanDraft(home, draft, step);
   const library = loadPacks(home).flatMap((pack) => pack.skills.map((skill) => ({ name: skill.name, packId: pack.id })));
   // Confirm always copies the license, and copies the manifests when the source has no skills.
   const kept = draft.keepsAll
@@ -105,10 +117,11 @@ export function listTree(root: string): string[] {
   return found;
 }
 
-function findManifests(root: string, selected: string): string[] {
+function findManifests(root: string, selected: string, totals?: SourceTotals): string[] {
   const found: string[] = [];
   function visit(folder: string) {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      if (totals) inTime(totals);
       if (entry.name === ".git") continue;
       const file = path.join(folder, entry.name);
       if (entry.isDirectory()) visit(file);
@@ -127,12 +140,13 @@ function findManifests(root: string, selected: string): string[] {
   return [...new Set(found)].sort();
 }
 
-export function treeHash(root: string): string {
+export function treeHash(root: string, totals?: SourceTotals): string {
   const hash = createHash("sha256");
   let size = 0;
   let count = 0;
   function walk(folder: string) {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (totals) inTime(totals);
       if (entry.name === ".git") continue;
       const file = path.join(folder, entry.name);
       if (entry.isSymbolicLink()) throw new PackdeckError("links are not allowed in an imported source");
@@ -151,18 +165,19 @@ export function treeHash(root: string): string {
   return hash.digest("hex");
 }
 
-export function describeTree(home: string, id: string, source: string, publicSource: boolean, originalHash: string | null, packId: string, fallback: string, commit: string | null, branch: string | null, defaultBranch: string | null, subpath: string, folder = "files"): ImportDraft {
+export function describeTree(home: string, id: string, source: string, publicSource: boolean, originalHash: string | null, packId: string, fallback: string, commit: string | null, branch: string | null, defaultBranch: string | null, subpath: string, totals?: SourceTotals, folder = "files"): ImportDraft {
   const files = path.join(directory(home, id), folder);
-  const hash = treeHash(files);
+  const hash = treeHash(files, totals);
   const selectedRoot = path.resolve(files, subpath);
   if (selectedRoot !== files && !selectedRoot.startsWith(files + path.sep)) throw new PackdeckError("source is outside the repository");
   if (!fs.existsSync(selectedRoot) || !fs.statSync(selectedRoot).isDirectory()) throw new PackdeckError("no such source folder");
-  const described = describePack(files, packId, source, fallback, commit, branch, defaultBranch, [], subpath || null);
+  const described = describePack(files, packId, source, fallback, commit, branch, defaultBranch, [], subpath || null, totals && (() => inTime(totals)));
   const skills = described.skills;
   if (skills.length > 500 || skills.some((skill) => !skill.name.trim() || /[\u0000-\u001f\u007f]/.test(skill.name))) throw new PackdeckError("source has invalid or too many skill names");
   const manifests: string[] = [];
   const ignored = new Set<string>();
-  for (const manifest of findManifests(files, selectedRoot)) {
+  for (const manifest of findManifests(files, selectedRoot, totals)) {
+    if (totals) inTime(totals);
     let parsed: Record<string, unknown>;
     try { parsed = JSON.parse(fs.readFileSync(path.join(files, manifest), "utf8")); } catch { continue; }
     if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") continue;
@@ -182,35 +197,583 @@ export function describeTree(home: string, id: string, source: string, publicSou
   return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + DRAFT_LIFETIME_MS, license, licenseExcerpt, ignored: [...ignored], manifests, links: [], hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null, prompts: promptVersions(["security-review", "compatibility-review"]), checks: null };
 }
 
-export async function stageImport(home: string, source: string, started?: (id: string) => void) {
-  const match = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/(tree|blob)\/(.+))?\/?$/.exec(source);
-  if (!match || match[1] === "." || match[1] === ".." || match[2] === "." || match[2] === "..") throw new PackdeckError("enter a public GitHub repository link");
+export interface StageOptions {
+  network?: NetworkOptions;
+  entry?: string;
+}
+
+export interface CatalogListing {
+  kind: "catalog";
+  source: string;
+  entries: { name: string; description: string; source: string; stageable: boolean; refused: string | null }[];
+}
+
+interface StageContext {
+  home: string;
+  id: string;
+  dir: string;
+  files: string;
+  source: string;
+  network: NetworkOptions;
+  signal: AbortSignal;
+  abort: (reason: PackdeckError) => void;
+  totals: SourceTotals;
+  // Bytes this source has downloaded so far, over every hop; all of them share one allowance.
+  received: number;
+  // With onLine, Git's output is handed over a line at a time as it arrives, and not kept.
+  git: (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv, onLine?: (line: string) => void) => Promise<string>;
+  cleanups: (() => void)[];
+}
+
+// Every download for one source, including each hop a marketplace entry takes, draws on one
+// 100 MB allowance.
+async function fetchFor(context: StageContext, link: string | URL, options: { maxBytes?: number; sameOrigin?: string; discardBody?: boolean } = {}) {
+  const left = FETCH_LIMIT_BYTES - context.received;
+  if (left <= 0) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+  const fetched = await fetchPublic(link, context.network, { ...options, signal: context.signal, maxBytes: Math.min(options.maxBytes ?? FETCH_LIMIT_BYTES, left) });
+  context.received += fetched.bytes.length;
+  return fetched;
+}
+
+const SMALL_FILE_BYTES = 1024 * 1024;
+
+function sha256(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function json(bytes: Buffer, what: string): unknown {
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    throw new PackdeckError(`${what} is not valid JSON`);
+  }
+}
+
+// The other skills' folders stay on the draft as hidden, so confirming leaves them out even
+// when one sits inside the chosen skill's folder.
+function keepOnlySkill(draft: ImportDraft, skill: string | undefined): ImportDraft {
+  if (!skill) return draft;
+  const chosen = draft.choices.filter((choice) => choice.name === skill || path.posix.basename(choice.folder) === skill);
+  if (chosen.length !== 1) throw new PackdeckError(chosen.length ? `${skill} names more than one skill in this source` : `no skill named ${skill} in this source`);
+  return { ...draft, choices: [{ ...chosen[0], code: "S1" }], hidden: draft.choices.filter((choice) => choice !== chosen[0]).map((choice) => choice.folder) };
+}
+
+function assertNewPack(home: string, packId: string): void {
+  if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("pack already exists");
+}
+
+// Every Git command runs with these settings. Git speaks only http, and only to Packdeck's
+// forwarder on this computer, which the remote's address is rewritten to; an address left
+// unrewritten is refused. The rewrite and the forwarder's random authorization reach Git through
+// its environment, out of the command line. Redirects and proxies are off, and so is everything that could run a program or reach
+// other places: hooks, credential helpers, LFS and other filters, submodules, file-system monitors
+// and the background maintenance Git may start after a fetch. Links are checked out as plain
+// files. Fetched packs are kept as received rather than unpacked into loose objects, so what Git
+// stores while fetching grows only with what the forwarder lets through.
+export function hardenedGit(noHooks: string): string[] {
+  const settings = [
+    "protocol.allow=never", "protocol.http.allow=always",
+    "http.followRedirects=false", "http.proxy=",
+    "fetch.unpackLimit=1", "transfer.unpackLimit=1",
+    "credential.helper=", "core.askPass=", `core.hooksPath=${noHooks}`,
+    "core.symlinks=false", "core.longpaths=true", "core.fsmonitor=false",
+    "filter.lfs.required=false", "filter.lfs.smudge=", "filter.lfs.clean=", "filter.lfs.process=",
+    "submodule.recurse=false", "fetch.recurseSubmodules=false", "protocol.version=2",
+    "maintenance.auto=false", "gc.auto=0",
+  ];
+  return settings.flatMap((setting) => ["-c", setting]);
+}
+
+function gitFailure(error: unknown): Error {
+  const text = `${(error as { stderr?: string }).stderr ?? ""} ${(error as Error).message ?? ""}`;
+  if (/Authentication failed|could not read Username|could not read Password|terminal prompts disabled|returned error: 40[13]/i.test(text)) {
+    return new PackdeckError("this link needs a sign-in; only public links are supported");
+  }
+  return error as Error;
+}
+
+// Git's own redirect following stays off. The guarded download asks the remote for its refs and
+// checks every redirect on the way; Git then talks only to the repository where that ended.
+async function publicRemote(context: StageContext, remote: string): Promise<URL> {
+  const probe = await fetchFor(context, `${remote.replace(/\/+$/, "")}/info/refs?service=git-upload-pack`, { discardBody: true });
+  const final = new URL(probe.url);
+  if (!final.pathname.endsWith("/info/refs")) throw new PackdeckError("the Git host redirected to something that is not a repository");
+  final.pathname = final.pathname.slice(0, -"/info/refs".length);
+  final.search = "";
+  final.hash = "";
+  return checkLink(final);
+}
+
+function folderBytes(folder: string): number {
+  let total = 0;
+  for (const entry of fs.readdirSync(folder, { withFileTypes: true, recursive: true })) {
+    // Git renames temporary pack files while it writes, so a file listed here may already be gone.
+    if (entry.isFile()) try { total += fs.statSync(path.join(entry.parentPath, entry.name)).size; } catch {}
+  }
+  return total;
+}
+
+// A depth-1 fetch within the 10,000-entry limit holds at most that many files and folders, plus
+// the commit, its top folder and an annotated tag. Git writes its index of what it fetched, at
+// most 36 bytes an object, only once the whole pack has arrived, and every object takes at least
+// 9 bytes of the pack, so a pack whose count is never checked could have an index four times its
+// size. A pack comes only in the answer to one of upload-pack's requests with a body, which
+// Packdeck's forwarder reads as Git sends it. Until Packdeck has read the count, the forwarder holds
+// what each such answer brings past a fifth of what was left when the fetch started: a pack within
+// that and an index for as many objects as it can hold fit together, however long the list of refs
+// before it and however late the count is read. Git reads the count from the pack's first bytes,
+// so a held fetch waits for Packdeck rather than failing. A count within GIT_MAX_OBJECTS releases
+// the rest, up to what is left less room for that many objects' index; a larger count stops Git.
+const GIT_MAX_OBJECTS = ARCHIVE_MAX_FILES + 3;
+const GIT_INDEX_RESERVE_BYTES = 64 * 1024 + 36 * GIT_MAX_OBJECTS;
+const gitCountAllowance = (left: number) => Math.floor((left - 64 * 1024) / 5);
+// The index checkout writes takes 62 bytes an entry before its path, padded to 8, with room
+// kept here for the cache of folder hashes Git may add.
+const GIT_INDEX_ENTRY_BYTES = 128;
+const GIT_INDEX_FIXED_BYTES = 64 * 1024;
+
+async function stageGit(context: StageContext, target: GitSource): Promise<ImportDraft> {
+  const remoteUrl = await publicRemote(context, target.remote);
+  const remote = remoteUrl.href;
+  const address = await resolvePublic(remoteUrl, context.network, context.signal);
+  const noHooks = path.join(context.dir, "no-hooks");
+  fs.mkdirSync(noHooks, { recursive: true });
+  const tunnel = await openTunnel(remoteUrl, address, FETCH_LIMIT_BYTES - context.received - GIT_INDEX_RESERVE_BYTES, () => context.abort(new PackdeckError(SOURCE_LIMIT_MESSAGE)), context.network.connect);
+  context.cleanups.push(() => tunnel.close());
+  context.signal.addEventListener("abort", () => tunnel.close(), { once: true });
+  const hardened = hardenedGit(noHooks);
+  const forward = {
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: `url.${tunnel.url}${remoteUrl.pathname.replace(/\/+$/, "")}.insteadOf`, GIT_CONFIG_VALUE_0: remote.replace(/\/+$/, ""),
+    GIT_CONFIG_KEY_1: "http.extraHeader", GIT_CONFIG_VALUE_1: `Authorization: ${tunnel.authorization}`,
+  };
+  const git = async (args: string[], cwd?: string, maxBuffer?: number, extraEnv?: NodeJS.ProcessEnv, onLine?: (line: string) => void) => {
+    // Commands without a checkout run in the draft folder, so Git never reads the configuration
+    // of whatever repository Packdeck was started in.
+    try { return await context.git([...hardened, ...args], cwd ?? context.dir, maxBuffer, { ...forward, ...extraEnv }, onLine); } catch (error) { throw gitFailure(error); }
+  };
+  // A name already qualified, as raw GitHub links can carry, must be listed exactly as given.
+  const candidatesFor = (name: string) => /^refs\/(heads|tags)\//.test(name) ? [name] : [`refs/heads/${name}`, `refs/tags/${name}`];
+  const commitId = /^[0-9a-f]{40}$/i;
+  const parts = target.refpath === undefined ? [] : target.refpath.replace(/\/+$/, "").split("/");
+  if (parts.some((part) => !part || part === "." || part === ".." || part.includes("\\") || part.includes("\0"))) throw new PackdeckError("invalid link path");
+  const named = target.ref ?? target.at;
+  // The branches and tags the link could mean: a leading part of a folder link, or the name it
+  // gives; a full commit needs none. A leading part is a candidate's name, qualified or short as
+  // candidatesFor gives it, that the link's path equals or continues past a slash. Only HEAD, the
+  // named ref and the folder link's best candidate so far are kept from the listing, each under its
+  // exact name, never one whose name merely ends in it: the longest leading part wins, and a branch
+  // before a tag of the same name.
+  const linkPath = parts.length > 0 && !commitId.test(parts[0]) ? parts.join("/") : null;
+  const namedRefs = named !== undefined && !commitId.test(named) ? candidatesFor(named) : [];
+  const leads = (part: string) => linkPath !== null && (linkPath === part || linkPath.startsWith(`${part}/`));
+  let pathRef: { name: string; id: string; length: number; rank: number } | null = null;
+  const consider = (name: string, id: string, part: string) => {
+    if (!leads(part) || !candidatesFor(part).includes(name)) return;
+    const length = part.split("/").length;
+    const rank = length * 2 + (name.startsWith("refs/heads/") ? 1 : 0);
+    if (!pathRef || rank > pathRef.rank) pathRef = { name, id, length, rank };
+  };
+  // One listing serves the whole lookup: a host speaking version 0 of Git's protocol sends every
+  // ref whatever Git asks for. It is read a line at a time as it arrives, up to the 100 MB a source
+  // may send, and the rest of each line is dropped.
+  let defaultBranch: string | null = null;
+  const ids = new Map<string, string>();
+  try {
+    await git(["ls-remote", "--symref", remote], undefined, FETCH_LIMIT_BYTES, undefined, (line) => {
+      const [id, name] = line.split("\t");
+      if (name === "HEAD") {
+        if (id.startsWith("ref: refs/heads/")) defaultBranch = id.slice("ref: refs/heads/".length);
+        else ids.set(name, id);
+      } else if (/^refs\/(heads|tags)\//.test(name) && !name.endsWith("^{}") && !id.startsWith("ref: ")) {
+        if (namedRefs.includes(name)) ids.set(name, id);
+        consider(name, id, name);
+        consider(name, id, name.replace(/^refs\/(heads|tags)\//, ""));
+      }
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+    throw error;
+  }
+  const fullRefFor = (name: string) => candidatesFor(name).find((full) => ids.has(full));
+  let ref = "HEAD";
+  let pathParts: string[] = [];
+  let catalogPath = "";
+  let skill = target.skill;
+  if (target.refpath !== undefined) {
+    // A full commit is taken as a commit before any branch or tag of the same spelling.
+    let length = 0;
+    if (commitId.test(parts[0])) {
+      ref = parts[0].toLowerCase();
+      length = 1;
+    } else {
+      const found = pathRef as { name: string; id: string; length: number } | null;
+      if (found) {
+        ref = found.name;
+        length = found.length;
+        ids.set(found.name, found.id);
+      }
+      if (length === 0 && /^[0-9a-f]{7,39}$/i.test(parts[0])) {
+        ref = parts[0];
+        length = 1;
+      }
+    }
+    if (length === 0 || ref.startsWith("-")) throw new PackdeckError("no such revision");
+    pathParts = parts.slice(length);
+    if (target.blob) {
+      if (pathParts.at(-1)?.toLowerCase() !== "skill.md") throw new PackdeckError("a file link must name SKILL.md");
+      pathParts = pathParts.slice(0, -1);
+    }
+    if (target.fileDepth !== undefined) {
+      if (pathParts.length < target.fileDepth) throw new PackdeckError("invalid link path");
+      catalogPath = pathParts.join("/");
+      pathParts = pathParts.slice(0, pathParts.length - target.fileDepth);
+    }
+  }
+  // A marketplace entry's folder is read from the marketplace file at the fetched commit, below.
+  if (target.subpath && !target.catalog) pathParts.push(...target.subpath.split("/"));
+  let subpath = pathParts.join("/");
+  const packIdFor = (folder: string) => folder ? `${target.packBase}/${folder}` : target.packBase;
+  if (named !== undefined) {
+    if (commitId.test(named)) ref = named.toLowerCase();
+    else {
+      const fullRef = fullRefFor(named);
+      if (fullRef) ref = fullRef;
+      else if (target.ref !== undefined) throw new PackdeckError("no such revision");
+      else skill = named;
+    }
+  }
+  if (ref.startsWith("-")) throw new PackdeckError("no such revision");
+  // An exact commit pin is what Git fetches; a ref given beside it only names the branch.
+  const wanted = target.sha ?? ids.get(ref) ?? ref;
+  if (!target.catalog) assertNewPack(context.home, packIdFor(subpath));
+  fs.mkdirSync(context.files);
+  await git(["init", "--quiet", "--template="], context.files);
+  // Git reads a pack's header, which holds its object count, as soon as the pack starts to arrive,
+  // and starts index-pack with that count as --pack_header. Git's event trace, whose every value
+  // is JSON-escaped so nothing the source sends can pose as an event, reports that start; the
+  // count is taken from it rather than from anything Git prints once it has worked through an
+  // object.
+  const events = path.join(context.dir, "fetch-events.json");
+  let objects: number | null = null;
+  let offset = 0;
+  let partial = "";
+  const readCount = () => {
+    if (objects !== null || !fs.existsSync(events)) return;
+    const added = fs.readFileSync(events).subarray(offset);
+    offset += added.length;
+    const lines = (partial + added.toString("utf8")).split("\n");
+    partial = lines.pop()!;
+    for (const line of lines) {
+      let event: { event?: string; argv?: unknown };
+      try { event = JSON.parse(line); } catch { continue; }
+      if (event.event !== "child_start" || !Array.isArray(event.argv)) continue;
+      const found = event.argv.map((arg) => /^--pack_header=(\d+),(\d+)$/.exec(String(arg))).find(Boolean);
+      if (!found) continue;
+      objects = Number(found[2]);
+      if (objects > GIT_MAX_OBJECTS) context.abort(new PackdeckError(`Git is sending ${objects} objects, more than a source within the 10,000-file limit holds`));
+      else tunnel.release();
+      return;
+    }
+  };
+  tunnel.holdAfter(gitCountAllowance(FETCH_LIMIT_BYTES - context.received - tunnel.received), FETCH_LIMIT_BYTES - context.received - GIT_INDEX_RESERVE_BYTES);
+  // A trace that cannot be read stops the stage through its own abort, which stops Git and
+  // removes the scratch, rather than escaping from the timer.
+  const watching = setInterval(() => {
+    try { readCount(); } catch (error) { context.abort(new PackdeckError(`could not read Git's trace: ${(error as Error).message}`)); }
+  }, 20);
+  try {
+    await git(["fetch", "--no-tags", "--no-recurse-submodules", "--depth", "1", remote, wanted], context.files, undefined, { GIT_TRACE2_EVENT: events });
+    readCount();
+  } finally {
+    clearInterval(watching);
+    fs.rmSync(events, { recursive: true, force: true });
+  }
+  if (objects === null) throw new PackdeckError("Git fetched no pack");
+  // The forwarder bounds what arrives over the network and Git keeps it as one pack; this measures
+  // what Git kept, with its index.
+  if (folderBytes(path.join(context.files, ".git")) > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+  // A pin names what was fetched, which for an annotated tag is the tag; the files checked out
+  // are its commit's, so that commit is what the draft records.
+  const fetched = (await git(["rev-parse", "FETCH_HEAD"], context.files)).trim();
+  if (commitId.test(wanted) && fetched !== wanted.toLowerCase()) throw new PackdeckError("the fetched commit is not the pinned one");
+  const commit = (await git(["rev-parse", "FETCH_HEAD^{commit}"], context.files)).trim();
+  if (target.catalog !== undefined) {
+    // The entry, its kind and its folder all come from the marketplace file in the commit just
+    // fetched, whatever a listing read earlier showed.
+    const { link, entry } = target.catalog;
+    const text = catalogPath ? await git(["cat-file", "blob", `FETCH_HEAD:${catalogPath}`], context.files).catch(() => null) : null;
+    let entries: ReturnType<typeof marketplaceEntries>;
+    try { entries = marketplaceEntries(new URL(link), JSON.parse(text ?? "")); } catch { throw new PackdeckError("the fetched commit has no valid marketplace file"); }
+    const found = entries.find((item) => item.name === entry);
+    if (!found) throw new PackdeckError(`the marketplace has no entry named ${entry}`);
+    if (!found.stage) throw new PackdeckError(`${found.name}: ${found.refused}`);
+    if (found.stage.kind !== "git" || !found.stage.catalog) {
+      // An entry kept elsewhere is staged from its own source with its own pins; nothing
+      // fetched here stays.
+      tunnel.close();
+      context.received += tunnel.received;
+      removeTree(context.files, true);
+      return resolveStage(context, found.stage, undefined);
+    }
+    if (found.stage.subpath) subpath = [...pathParts, ...found.stage.subpath.split("/")].join("/");
+    assertNewPack(context.home, packIdFor(subpath));
+  }
+  const packId = packIdFor(subpath);
+  // The tree's entry count and sizes are checked before anything is written out of Git's store.
+  let tree: string;
+  try {
+    tree = await git(["ls-tree", "-r", "-t", "-l", "-z", "FETCH_HEAD"], context.files, 16 * 1024 * 1024);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+    throw error;
+  }
+  const links: string[] = [];
+  let treeBytes = 0;
+  let indexBytes = GIT_INDEX_FIXED_BYTES;
+  for (const entry of tree.split("\0").filter(Boolean)) {
+    const tab = entry.indexOf("\t");
+    const [mode, type, , size] = entry.slice(0, tab).split(/ +/);
+    indexBytes += GIT_INDEX_ENTRY_BYTES + Buffer.byteLength(entry.slice(tab + 1));
+    // Folders and submodule placeholders, which Git lists as commits and checks out as empty
+    // folders, count toward the 10,000 entries, as an archive's folders do.
+    if (type !== "blob") {
+      countFile(context.totals, 0);
+      continue;
+    }
+    countFile(context.totals, Number(size));
+    treeBytes += Number(size);
+    if (mode === "120000") links.push(entry.slice(tab + 1));
+  }
+  // Checkout writes the files and Git's index while the pack is still kept, so all three share
+  // the 100 MB. The attributes file, which outranks any in the source, turns off every conversion
+  // that would write a file larger than its blob: line endings, $Id$ expansion, filters and
+  // re-encoding.
+  if (folderBytes(path.join(context.files, ".git")) + treeBytes + indexBytes > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+  fs.mkdirSync(path.join(context.files, ".git", "info"), { recursive: true });
+  fs.writeFileSync(path.join(context.files, ".git", "info", "attributes"), "* -text -eol -ident -filter -working-tree-encoding\n");
+  await git(["checkout", "--detach", "FETCH_HEAD"], context.files);
+  removeTree(path.join(context.files, ".git"), true);
+  const label = target.sha && !target.ref ? null : ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
+  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.author, commit, label, defaultBranch, subpath, context.totals);
+  draft.links = links;
+  draft.sourceKind = "git";
+  draft.version = commit;
+  return keepOnlySkill(draft, skill);
+}
+
+async function stageArchive(context: StageContext, target: Extract<LinkSource, { kind: "archive" }>): Promise<ImportDraft> {
+  const packId = archivePackId(target.url);
+  assertNewPack(context.home, packId);
+  const fetched = await fetchFor(context, target.url);
+  const digest = sha256(fetched.bytes);
+  if (target.sha256 && digest !== target.sha256) throw new PackdeckError(`archive SHA-256 is ${digest}, not the pinned ${target.sha256}`);
+  await extractArchive(fetched.bytes, context.files, context.totals);
+  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "", context.totals);
+  draft.sourceKind = "archive";
+  draft.version = `sha256:${digest}`;
+  return keepOnlySkill(draft, target.skill);
+}
+
+function skillText(bytes: Buffer): string {
+  let text: string;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { throw new PackdeckError("SKILL.md is not UTF-8 text"); }
+  text = text.replace(/^\uFEFF/, "");
+  if (frontmatterBlock(text) === null) throw new PackdeckError("SKILL.md must start with a --- frontmatter block that is closed by ---");
+  return text;
+}
+
+function skillFolderName(text: string, fallback: string): string {
+  const name = frontmatter(text, "name");
+  if (name && isSkillName(name)) return name;
+  return isSkillName(fallback) ? fallback : "skill";
+}
+
+async function stageSkillFile(context: StageContext, target: Extract<LinkSource, { kind: "skill-file" }>): Promise<ImportDraft> {
+  const packId = fileFolderPackId(target.url);
+  assertNewPack(context.home, packId);
+  const fetched = await fetchFor(context, target.url, { maxBytes: SMALL_FILE_BYTES });
+  const text = skillText(fetched.bytes);
+  countFile(context.totals, fetched.bytes.length);
+  const parts = target.url.pathname.split("/").filter(Boolean);
+  const folder = skillFolderName(text, decodeURIComponent(parts.at(-2) ?? "skill"));
+  fs.mkdirSync(path.join(context.files, folder), { recursive: true });
+  fs.writeFileSync(path.join(context.files, folder, "SKILL.md"), fetched.bytes);
+  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "", context.totals);
+  draft.sourceKind = "skill-file";
+  draft.version = `sha256:${sha256(fetched.bytes)}`;
+  return draft;
+}
+
+async function stageWellKnown(context: StageContext, target: Extract<LinkSource, { kind: "well-known" }>): Promise<ImportDraft> {
+  const prefix = target.url.pathname.replace(/\/\.well-known\/(agent-)?skills\/index\.json$/, "");
+  const packId = `${target.url.hostname.toLowerCase()}${prefix}`;
+  assertNewPack(context.home, packId);
+  const index = await fetchFor(context, target.url, { maxBytes: SMALL_FILE_BYTES });
+  const parsed = json(index.bytes, "the skills index") as { skills?: unknown };
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.skills) || parsed.skills.length > 500) throw new PackdeckError("invalid skills index");
+  // Files resolve against where the index was actually read, and every hop must stay on that site.
+  const site = index.url.origin;
+  const download = async (link: URL) => {
+    if (link.origin !== site) throw new PackdeckError("a skills index may only name files on its own site");
+    return (await fetchFor(context, link, { sameOrigin: site })).bytes;
+  };
+  const entries = (parsed.skills as Record<string, unknown>[]).filter((entry) => !target.skill || entry?.name === target.skill);
+  if (target.skill && entries.length === 0) throw new PackdeckError(`no skill named ${target.skill} in this index`);
+  fs.mkdirSync(context.files, { recursive: true });
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const name = entry && typeof entry === "object" && typeof entry.name === "string" ? entry.name : "";
+    if (!isSkillName(name) || seen.has(name.toLowerCase())) throw new PackdeckError(`invalid or repeated skill name in the index: ${JSON.stringify(name)}`);
+    seen.add(name.toLowerCase());
+    const folder = path.join(context.files, name);
+    // The skill's own folder counts toward the entry limit like any other folder.
+    countFile(context.totals, 0);
+    if (typeof entry.url === "string") {
+      const digest = typeof entry.digest === "string" ? /^sha256:([0-9a-f]{64})$/.exec(entry.digest)?.[1] : undefined;
+      if (!digest) throw new PackdeckError(`${name} has no sha256 digest in the index`);
+      const bytes = await download(checkLink(new URL(entry.url, index.url)));
+      if (sha256(bytes) !== digest) throw new PackdeckError(`${name} does not match its digest in the index`);
+      if (entry.type === "skill-md") {
+        skillText(bytes);
+        countFile(context.totals, bytes.length);
+        fs.mkdirSync(folder);
+        fs.writeFileSync(path.join(folder, "SKILL.md"), bytes);
+      } else if (entry.type === "archive") await extractArchive(bytes, folder, context.totals);
+      else throw new PackdeckError(`${name} has an unknown artifact type`);
+    } else if (Array.isArray(entry.files) && entry.files.length <= 10000 && entry.files.every((file) => typeof file === "string")) {
+      const files = entry.files as string[];
+      if (!files.includes("SKILL.md")) throw new PackdeckError(`${name} does not list SKILL.md`);
+      const base = new URL(`${encodeURIComponent(name)}/`, index.url);
+      // Names that differ only by case or Unicode normalization land on one file on Windows and
+      // macOS, so each folded path may have one spelling and one kind. Each folder counts once
+      // toward the entry limit when first seen; a known folder's parents are known too, so the
+      // walk up stops at the first one.
+      const paths = new Map<string, { spelling: string; folder: boolean }>();
+      const claim = (spelling: string, folder: boolean) => {
+        const key = spelling.normalize("NFC").toLowerCase();
+        const earlier = paths.get(key);
+        if (earlier && (earlier.spelling !== spelling || !earlier.folder || !folder)) throw new PackdeckError(`${name} lists duplicate or case-colliding names: ${spelling}`);
+        if (earlier) return false;
+        paths.set(key, { spelling, folder });
+        if (folder) countFile(context.totals, 0);
+        return true;
+      };
+      for (const file of files) {
+        const segments = safeSegments(file);
+        for (let depth = segments.length - 1; depth > 0; depth--) if (!claim(segments.slice(0, depth).join("/"), true)) break;
+        claim(segments.join("/"), false);
+        const bytes = await download(new URL(segments.map(encodeURIComponent).join("/"), base));
+        countFile(context.totals, bytes.length);
+        const destination = path.join(folder, ...segments);
+        fs.mkdirSync(path.dirname(destination), { recursive: true });
+        fs.writeFileSync(destination, bytes, { flag: "wx" });
+      }
+      skillText(fs.readFileSync(path.join(folder, "SKILL.md")));
+    } else throw new PackdeckError(`${name} has no files or artifact in the index`);
+  }
+  const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "", context.totals);
+  // A file-list index pins no file bytes, so the version is the reviewed snapshot's own hash and
+  // the index digest is kept beside it as where that snapshot came from.
+  draft.sourceKind = "well-known";
+  draft.version = `sha256:${draft.hash}`;
+  draft.provenance = `index sha256:${sha256(index.bytes)}`;
+  return keepOnlySkill(draft, target.skill);
+}
+
+function marketplace(url: URL, bytes: Buffer) {
+  return marketplaceEntries(url, json(bytes, "the marketplace file"));
+}
+
+async function resolveStage(context: StageContext, parsed: LinkSource, entry: string | undefined): Promise<ImportDraft> {
+  if (parsed.kind === "marketplace") {
+    // A marketplace file kept in a GitHub repository is read from the commit Git fetches, which
+    // then chooses the entry; any other marketplace file is read once and chosen from directly.
+    const repository = marketplaceRepository(parsed.url, entry ?? "");
+    let draft: ImportDraft;
+    if (repository) draft = await stageGit(context, repository);
+    else {
+      const found = marketplace(parsed.url, (await fetchFor(context, rawGithubFile(parsed.url), { maxBytes: SMALL_FILE_BYTES })).bytes).find((item) => item.name === entry);
+      if (!found) throw new PackdeckError(`the marketplace has no entry named ${entry}`);
+      if (!found.stage) throw new PackdeckError(`${found.name}: ${found.refused}`);
+      draft = await resolveStage(context, found.stage, undefined);
+    }
+    return { ...draft, sourceKind: `marketplace ${draft.sourceKind}` };
+  }
+  if (entry !== undefined) throw new PackdeckError("--entry is only for marketplace links");
+  if (parsed.kind === "skills-sh") {
+    const page = await fetchFor(context, parsed.url, { maxBytes: 4 * SMALL_FILE_BYTES });
+    const listed = skillsShRepository(page.bytes.toString("utf8"), parsed.owner, parsed.repo, parsed.skill);
+    const draft = await stageGit(context, githubRepo(listed.owner, listed.repo, { skill: listed.skill }));
+    return { ...draft, sourceKind: "skills.sh git" };
+  }
+  if (parsed.kind === "git") return stageGit(context, parsed);
+  if (parsed.kind === "archive") return stageArchive(context, parsed);
+  if (parsed.kind === "skill-file") return stageSkillFile(context, parsed);
+  return stageWellKnown(context, parsed);
+}
+
+export async function stageImport(home: string, source: string, started?: (id: string) => void, options: StageOptions = {}): Promise<ImportDraft | CatalogListing> {
+  const parsed = parseLink(source);
+  const network = options.network ?? {};
+  if (parsed.kind === "marketplace" && options.entry === undefined) {
+    const entries = marketplace(parsed.url, (await fetchPublic(rawGithubFile(parsed.url), network, { maxBytes: SMALL_FILE_BYTES })).bytes);
+    return { kind: "catalog", source, entries: entries.map(({ stage, ...entry }) => ({ ...entry, stageable: stage !== null })) };
+  }
   fs.mkdirSync(home, { recursive: true });
   withWriteLock(home, () => cleanExpiredDrafts(home));
-  const repository = `${match[1]}/${match[2]}`;
-  const remote = `https://github.com/${repository}.git`;
   const id = randomUUID();
   const dir = directory(home, id);
   const files = path.join(dir, "files");
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "running"), JSON.stringify({ pid: process.pid, started: Date.now() }));
   const controller = new AbortController();
+  const abort = (reason: PackdeckError) => { if (!controller.signal.aborted) controller.abort(reason); };
+  const cancelled = () => { if (fs.existsSync(path.join(dir, "cancel"))) abort(new PackdeckError("import cancelled")); };
+  // One deadline covers the whole stage: every lookup, download and Git command.
+  const begun = Date.now();
+  const cleanups: (() => void)[] = [];
+  const deadline = setTimeout(() => abort(new PackdeckError("import took too long")), FETCH_TIMEOUT_MS);
   let watcher: fs.FSWatcher | undefined;
   try {
-    watcher = fs.watch(dir, () => {
-      if (fs.existsSync(path.join(dir, "cancel"))) controller.abort();
-    });
+    watcher = fs.watch(dir, cancelled);
     started?.(id);
-    if (fs.existsSync(path.join(dir, "cancel"))) controller.abort();
-    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
-    const options = { encoding: "utf8" as const, env, timeout: 120000, maxBuffer: 1024 * 1024, windowsHide: true, detached: process.platform !== "win32" };
-    const git = (args: string[], cwd?: string, maxBuffer?: number) => new Promise<string>((resolve, reject) => {
-      if (controller.signal.aborted) return reject(new PackdeckError("import cancelled"));
-      const child = execFile("git", args, { ...options, cwd, maxBuffer: maxBuffer ?? options.maxBuffer }, (error, stdout) => {
+    cancelled();
+    // Git never reads the person's own configuration or credentials: HOME points at the draft
+    // folder, the system configuration is skipped, repository discovery stops at the draft
+    // folder, and nothing may prompt.
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "", GCM_INTERACTIVE: "never", GIT_LFS_SKIP_SMUDGE: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_PROTOCOL_FROM_USER: "0", GIT_CEILING_DIRECTORIES: path.dirname(dir), LC_ALL: "C" };
+    // Output past maxBuffer stops Git and fails the command with Node's own code for that.
+    const git = (args: string[], cwd?: string, maxBuffer = 1024 * 1024, extraEnv?: NodeJS.ProcessEnv, onLine?: (line: string) => void) => new Promise<string>((resolve, reject) => {
+      if (controller.signal.aborted) return reject(stopReason(controller.signal));
+      const child = spawn("git", args, { env: { ...env, ...extraEnv }, cwd, windowsHide: true, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
+      const kept: Buffer[] = [];
+      const text = new StringDecoder("utf8");
+      let size = 0;
+      let partial = "";
+      let stderr = "";
+      let failure: Error | null = null;
+      child.stdout.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > maxBuffer) {
+          failure ??= Object.assign(new Error(`git ${args.at(-1)}: output over ${maxBuffer} bytes`), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+          stop();
+          return;
+        }
+        if (!onLine) return void kept.push(chunk);
+        const lines = (partial + text.write(chunk)).split("\n");
+        partial = lines.pop()!;
+        for (const line of lines) onLine(line.replace(/\r$/, ""));
+      });
+      child.stderr.on("data", (chunk: Buffer) => { if (stderr.length < 65536) stderr += chunk.toString("utf8"); });
+      child.on("error", (error) => { failure ??= error; });
+      child.on("close", (code, signal) => {
         controller.signal.removeEventListener("abort", stop);
-        if (controller.signal.aborted) reject(new PackdeckError("import cancelled"));
-        else if (error) reject(error);
-        else resolve(stdout);
+        if (controller.signal.aborted) return reject(stopReason(controller.signal));
+        if (failure) return reject(Object.assign(failure, { stderr }));
+        if (code !== 0) return reject(Object.assign(new Error(`Command failed: git ${args.join(" ")}\n${stderr}`), { code, signal, stderr }));
+        if (onLine && (partial += text.end())) onLine(partial.replace(/\r$/, ""));
+        resolve(Buffer.concat(kept).toString("utf8"));
       });
       const stop = () => {
         if (!child.pid || child.exitCode !== null) return;
@@ -224,66 +787,25 @@ export async function stageImport(home: string, source: string, started?: (id: s
         }
       };
       controller.signal.addEventListener("abort", stop, { once: true });
-      child.stdin?.end();
     });
-    const head = await git(["-c", "credential.helper=", "ls-remote", "--symref", remote, "HEAD"]);
-    const defaultBranch = head.match(/ref: refs\/heads\/([^\s]+)\s+HEAD/)?.[1] ?? null;
-    let ref = "HEAD";
-    let subpath = "";
-    if (match[3]) {
-      let requested: string;
-      try { requested = decodeURIComponent(match[4]).replace(/\/+$/, ""); } catch { throw new PackdeckError("invalid GitHub link"); }
-      const parts = requested.split("/");
-      if (parts.some((part) => !part || part === "." || part === ".." || part.includes("\\") || part.includes("\0"))) throw new PackdeckError("invalid GitHub link path");
-      const refs = await git(["-c", "credential.helper=", "ls-remote", "--heads", "--tags", remote]);
-      const names = refs.split(/\r?\n/).map((line) => line.split("\t")[1]).filter((name): name is string => Boolean(name) && !name.endsWith("^{}"));
-      let found = false;
-      for (let length = parts.length; length > 0; length--) {
-        const candidate = parts.slice(0, length).join("/");
-        const fullRef = [`refs/heads/${candidate}`, `refs/tags/${candidate}`].find((name) => names.includes(name));
-        if (fullRef) {
-          ref = fullRef;
-          subpath = parts.slice(length).join("/");
-          found = true;
-          break;
-        }
-      }
-      if (!found && /^[0-9a-f]{7,40}$/i.test(parts[0])) {
-        ref = parts[0];
-        subpath = parts.slice(1).join("/");
-        found = true;
-      }
-      if (!found || ref.startsWith("-")) throw new PackdeckError("no such GitHub revision");
-      if (match[3] === "blob") {
-        if (path.posix.basename(subpath).toLowerCase() !== "skill.md") throw new PackdeckError("a file link must name SKILL.md");
-        subpath = path.posix.dirname(subpath);
-        if (subpath === ".") subpath = "";
-      }
-    }
-    const packId = subpath ? `${repository}/${subpath}` : repository;
-    if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("pack already exists");
-    fs.mkdirSync(files);
-    await git(["init", "--quiet"], files);
-    await git(["-c", "credential.helper=", "-c", "core.hooksPath=", "fetch", "--no-tags", "--depth", "1", remote, ref], files);
-    await git(["-c", "core.hooksPath=", "-c", "core.symlinks=false", "-c", "core.longpaths=true", "checkout", "--detach", "FETCH_HEAD"], files);
-    const commit = (await git(["rev-parse", "HEAD"], files)).trim();
-    const tree = await git(["ls-tree", "-r", "-z", "HEAD"], files, 16 * 1024 * 1024);
-    const links = tree.split("\0").filter((entry) => entry.startsWith("120000 ")).map((entry) => entry.slice(entry.indexOf("\t") + 1));
-    removeTree(path.join(files, ".git"), true);
-    const branch = ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
-    const draft = describeTree(home, id, source, true, null, packId, match[1], commit, branch, defaultBranch, subpath);
-    draft.links = links;
-    draft.checks = runChecks(home, draft);
-    if (controller.signal.aborted || fs.existsSync(path.join(dir, "cancel"))) throw new PackdeckError("import cancelled");
+    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile: path.join(dir, "cancel") }, received: 0, git, cleanups };
+    const draft = await resolveStage(context, parsed, options.entry);
+    draft.checks = runChecks(home, draft, () => inTime(context.totals));
+    cancelled();
+    // Hashing and skill discovery run without yielding, so the timer may not have fired yet.
+    if (Date.now() - begun > FETCH_TIMEOUT_MS) abort(new PackdeckError("import took too long"));
+    if (controller.signal.aborted) throw stopReason(controller.signal);
     save(home, draft);
     fs.rmSync(path.join(dir, "running"), { force: true });
     if (!fs.existsSync(dir) || fs.existsSync(path.join(dir, "cancel"))) throw new PackdeckError("import cancelled");
     return draft;
   } catch (error) {
     removeTree(dir, true);
-    if (controller.signal.aborted) throw new PackdeckError("import cancelled");
+    if (controller.signal.aborted) throw stopReason(controller.signal);
     throw error;
   } finally {
+    clearTimeout(deadline);
+    for (const cleanup of cleanups) cleanup();
     watcher?.close();
   }
 }
@@ -329,6 +851,11 @@ export function inspectImport(home: string, id: string) {
   return read(home, id);
 }
 
+// Validate and confirm share this list, so a link validate refuses is one confirm would save.
+function leftOut(draft: ImportDraft, selection: string[]): string[] {
+  return [...draft.choices.filter((choice) => !selection.includes(choice.code)).map((choice) => choice.folder), ...(draft.hidden ?? [])];
+}
+
 export function validateImport(home: string, id: string, value: unknown) {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
@@ -348,14 +875,16 @@ export function validateImport(home: string, id: string, value: unknown) {
   if (draft.choices.length > 0 && selection.length === 0) throw new PackdeckError("select at least one skill");
   const selected = draft.choices.filter((choice) => selection.includes(choice.code));
   const files = path.join(directory(home, id), "files");
-  const canonical = (relative: string) => {
-    const resolved = fs.realpathSync(path.join(files, relative));
-    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  };
+  // Each path as the disk spells it, compared exactly as confirm's copy filter compares the folders it walks: a
+  // folder that tells case apart may hold Nested beside nested, and folding case here would join them.
+  const canonical = (relative: string) => fs.realpathSync.native(path.join(files, relative));
   const links = draft.links.map(canonical);
+  const within = (child: string, parent: string) => child === parent || child.startsWith(parent + path.sep);
+  // Only links confirm would save are refused: confirm skips a skill left out that sits inside a chosen one.
+  const omitted = leftOut(draft, selection).map(canonical);
   if (selected.some((choice) => {
     const folder = canonical(choice.folder);
-    return links.some((link) => link === folder || link.startsWith(folder + path.sep));
+    return links.some((link) => within(link, folder) && !omitted.some((skipped) => skipped !== folder && within(skipped, folder) && within(link, skipped)));
   })) throw new PackdeckError("links are not allowed inside selected skills");
   const names = selected.map((choice) => skillLinkName(choice.name).toLowerCase());
   if (new Set(names).size !== names.length) throw new PackdeckError("selected skills have conflicting names");
@@ -435,24 +964,26 @@ export function confirmImport(home: string, id: string) {
   const dir = directory(home, id);
   const sourceFiles = path.join(dir, "files");
   const target = packDir(home, valid.packId);
+  // Pack IDs come from links, so the saved pack is checked to land directly inside the library.
+  if (path.dirname(target) !== path.join(home, "library")) throw new PackdeckError("invalid pack id");
   const files = path.join(target, "files");
   const selected = valid.choices.filter((choice) => valid.selection!.includes(choice.code));
   const selectedRoot = path.resolve(sourceFiles, valid.subpath);
   const folders = selected.map((choice) => path.relative(selectedRoot, path.resolve(sourceFiles, choice.folder)));
   const described = describePack(sourceFiles, valid.packId, valid.source, valid.publicSource ? valid.packId.split("/")[0] : valid.packId, valid.commit, valid.branch, valid.defaultBranch, folders, valid.subpath || null);
-  const pack = { ...described, skills: selected.map((choice) => ({ packId: valid.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: valid.choices.length === 0 };
+  const pack = { ...described, ...(valid.version && valid.version !== valid.commit ? { version: valid.version } : {}), ...(valid.provenance ? { provenance: valid.provenance } : {}), skills: selected.map((choice) => ({ packId: valid.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: valid.choices.length === 0 };
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
   try {
     const output = path.join(temporary, "files");
     fs.mkdirSync(output);
-    const unselected = new Set(valid.choices.filter((choice) => !valid.selection!.includes(choice.code)).map((choice) => path.resolve(sourceFiles, choice.folder)));
+    const unselected = new Set(leftOut(valid, valid.selection!).map((folder) => path.resolve(sourceFiles, folder)));
     for (const choice of selected) {
       const from = path.resolve(sourceFiles, choice.folder);
       if (from !== sourceFiles && !from.startsWith(sourceFiles + path.sep)) throw new PackdeckError("skill is outside the source");
       const to = path.resolve(output, choice.folder);
       if (to !== output && !to.startsWith(output + path.sep)) throw new PackdeckError("skill is outside the source");
       fs.mkdirSync(path.dirname(to), { recursive: true });
-      fs.cpSync(from, to, { recursive: true, filter: (entry) => entry === from || !unselected.has(path.resolve(entry)) });
+      fs.cpSync(from, to, { recursive: true, filter: (entry) => entry === from || (path.basename(entry).toLowerCase() !== ".git" && !unselected.has(path.resolve(entry))) });
     }
     if (valid.license) fs.copyFileSync(path.join(sourceFiles, valid.license), path.join(output, valid.license));
     if (valid.choices.length === 0) {

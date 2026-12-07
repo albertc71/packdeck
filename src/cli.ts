@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 import { PackdeckError } from "./store.ts";
 import { engineFromEnv } from "./engine.ts";
+import readline from "node:readline";
 import { pathLabel, visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
+import type { SignInEvent } from "./sign-in.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
 const asJson = process.argv.includes("--json");
@@ -11,7 +13,7 @@ async function main(): Promise<void> {
   const engine = engineFromEnv();
   const [command, ...rest] = args;
   if (command === "stage" && rest[0] === "import") {
-    const imported = await engine.stageImport(required(rest[1], "import needs a GitHub link"), (id) => console.error(`draft ${id} is running`));
+    const imported = await engine.stageImport(required(rest[1], "import needs a public https link or owner/repo"), (id) => console.error(`draft ${id} is running`), flag(rest, "--entry"));
     emit(imported);
     return;
   }
@@ -79,6 +81,73 @@ async function main(): Promise<void> {
     emit(prompt);
     return;
   }
+  if (command === "routes") {
+    emit(engine.routes());
+    return;
+  }
+  if (command === "account" && rest[0] === "list") {
+    emit(engine.accounts());
+    return;
+  }
+  if (command === "account" && rest[0] === "disconnect") {
+    emit(await engine.disconnect(required(rest[1], "account disconnect needs an account id: codex or grok")));
+    return;
+  }
+  if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") {
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    emit(await engine.connectAntigravity(controller.signal));
+    return;
+  }
+  if (command === "account" && rest[0] === "connect") {
+    const route = required(rest[1], "account connect needs codex, grok or antigravity");
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    const lines = readline.createInterface({ input: process.stdin, terminal: false });
+    let portBusy = false;
+    let inputEnded = false;
+    lines.once("close", () => { inputEnded = true; });
+    // A pasted address finishes the ChatGPT sign-in when the browser cannot reach the local return address.
+    // When the return port is taken, the pasted address is the only way to finish, so input that ends first
+    // ends the sign-in; with the port free, the browser can still finish it.
+    const pasted = (signal: AbortSignal) => new Promise<string>((resolve, reject) => {
+      const noAddress = () => { if (portBusy) reject(new PackdeckError("input ended before an address was pasted; run account connect codex again and paste the address")); };
+      if (inputEnded) return noAddress();
+      const take = (line: string) => {
+        if (!line.trim()) return;
+        lines.off("line", take);
+        lines.off("close", noAddress);
+        resolve(line);
+      };
+      lines.on("line", take);
+      lines.once("close", noAddress);
+      signal.addEventListener("abort", () => { lines.off("line", take); lines.off("close", noAddress); }, { once: true });
+    });
+    const emitEvent = (event: SignInEvent) => {
+      if (event.event === "port-busy") portBusy = true;
+      signInEvent(event);
+    };
+    try {
+      const account = await engine.connect(route, { signal: controller.signal, emit: emitEvent, pasted });
+      if (!asJson) emit({ connected: account.route, account: account.label ?? null });
+    } finally {
+      lines.close();
+    }
+    return;
+  }
+  if (command === "send") {
+    const id = required(rest[0], "send needs a draft id");
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    emit(await engine.send(id, {
+      agent: required(flag(rest, "--agent"), "send needs --agent codex, grok or antigravity"),
+      sha256: required(flag(rest, "--request"), "send needs --request with the sha256 that packdeck request showed"),
+      text: required(flag(rest, "--text"), "send needs the same --text as packdeck request"),
+      model: flag(rest, "--model"),
+      signal: controller.signal,
+    }));
+    return;
+  }
   if (command === "cancel") {
     emit(engine.cancelDraft(required(rest[0], "cancel needs a draft id")));
     return;
@@ -132,10 +201,43 @@ async function main(): Promise<void> {
     printReport(report);
     return;
   }
+  if (command === "installed") {
+    emit(engine.installed({ harness: flag(rest, "--harness"), status: flag(rest, "--status") }));
+    return;
+  }
   if (command === "skill") {
     const which = rest[0];
     if (which !== "on" && which !== "off") throw new PackdeckError("skill needs on or off");
-    const report = engine.skillSwitch(required(rest[1], "skill needs a name"), which === "on", flag(rest, "--pack"));
+    const pack = flag(rest, "--pack");
+    const harness = flag(rest, "--harness") as import("./types.ts").HarnessId | "all" | undefined;
+    const relPath = flag(rest, "--path");
+    const names = positionalArgs(rest.slice(1));
+    const first = required(names[0], "skill needs a name");
+    if (names.length === 1 && harness !== "all") {
+      const report = engine.skillSwitch(first, which === "on", pack, {
+        ...(harness ? { harness } : {}),
+        ...(relPath ? { path: relPath } : {}),
+      });
+      emit(report);
+      printReport(report);
+      return;
+    }
+    const inventory = engine.installed();
+    const matched = inventory.filter(
+      (item) =>
+        names.includes(item.name) &&
+        (!pack || item.packId === pack) &&
+        (!relPath || item.relativePath === relPath),
+    );
+    if (matched.length === 0) throw new PackdeckError(pack ? `no matching skill in ${pack}` : `no matching skill ${names.join(", ")}`);
+    const report = engine.toggleInstalledMany({
+      items: matched.map((item) => ({
+        packId: item.packId,
+        relativePath: item.relativePath,
+        ...(harness ? { harness } : {}),
+      })),
+      enabled: which === "on",
+    });
     emit(report);
     printReport(report);
     return;
@@ -174,7 +276,25 @@ async function main(): Promise<void> {
     emit({ restored: true });
     return;
   }
-  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, validate, confirm, cancel, list, scan, profile create, profile add, profile remove, on, off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+  if (command === "pack" && (rest[0] === "on" || rest[0] === "off")) {
+    const report = engine.packSwitch(required(rest[1], `pack ${rest[0]} needs a pack`), rest[0] === "on");
+    emit(report);
+    printReport(report);
+    return;
+  }
+  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+}
+
+// --json prints one JSON object per line as the sign-in moves, for the desktop app to follow.
+function signInEvent(event: SignInEvent): void {
+  if (asJson) {
+    console.log(JSON.stringify(event));
+    return;
+  }
+  if (event.event === "port-busy") console.error(`Port ${event.port} is in use, often by the Codex program. After signing in, paste the address the browser shows here.`);
+  if (event.event === "link") console.error(`Open this link to sign in to ChatGPT:\n${event.url}${event.paste ? "\nIf the browser cannot come back to Packdeck, paste the address it shows here." : ""}`);
+  if (event.event === "device-code") console.error(`Open ${event.url} and enter the code ${event.code} to sign in to Grok. The code works for ${Math.round(event.expiresIn / 60)} minutes.`);
+  if (event.event === "connected") console.error(`Connected ${event.route}${event.label ? ` as ${event.label}` : ""}.`);
 }
 
 function brief(skill: { name: string; author: string; packId: string }): { name: string; author: string; packId: string } {
@@ -192,6 +312,18 @@ function printReport(report: { effects: string[]; clashes: { name: string; profi
   for (const command of report.commands.filter((item) => item.code !== 0)) {
     console.error(`${command.command} failed: ${command.stderr || command.stdout}`);
   }
+}
+
+function positionalArgs(argv: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i].startsWith("--")) {
+      i += 1;
+      continue;
+    }
+    out.push(argv[i]);
+  }
+  return out;
 }
 
 function flag(argv: string[], name: string): string | undefined {

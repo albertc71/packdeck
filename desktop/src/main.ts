@@ -1,18 +1,58 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { app, BrowserWindow, ipcMain, session, utilityProcess, type UtilityProcess } from "electron";
-
-type Answer = { ok: true; value: unknown } | { ok: false; message: string };
+import { app, BrowserWindow, ipcMain, nativeTheme, session, utilityProcess } from "electron";
+import { createRequests, type EngineProcess } from "./requests.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
 const panelUrl = pathToFileURL(path.join(panelDir, "panel.html")).href;
+const windowIcon = path.join(import.meta.dirname, process.platform === "win32" ? "icon.ico" : "icon.png");
+
+const ZOOM_MIN = 0.75;
+const ZOOM_MAX = 1.5;
+const ZOOM_STEP = 0.1;
+
+function clampZoom(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.round(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, value)) * 100) / 100;
+}
+
+function stepZoom(current: number, delta: number): number {
+  const next = delta > 0
+    ? Math.ceil((current + 1e-9) * 10) / 10
+    : Math.floor((current - 1e-9) * 10) / 10;
+  return clampZoom(next);
+}
+
+function uiPrefsPath(): string {
+  return path.join(app.getPath("userData"), "ui-prefs.json");
+}
+
+function loadZoomFactor(): number {
+  try {
+    const raw = JSON.parse(fs.readFileSync(uiPrefsPath(), "utf8")) as { zoomFactor?: unknown };
+    return typeof raw.zoomFactor === "number" ? clampZoom(raw.zoomFactor) : 1;
+  } catch {
+    return 1;
+  }
+}
+
+function saveZoomFactor(zoomFactor: number): void {
+  try {
+    const file = uiPrefsPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ zoomFactor }, null, 2) + "\n", "utf8");
+    fs.renameSync(tmp, file);
+  } catch {
+    // Ignore preference write errors so zoom remains responsive.
+  }
+}
+
+let currentZoom = 1;
 
 let window: BrowserWindow | null = null;
-let worker: UtilityProcess | null = null;
-let quitting = false;
-let nextId = 1;
-const pending = new Map<number, (answer: Answer) => void>();
 
 // A window opened from the macOS Finder or a Linux menu gets a minimal PATH,
 // so git and the agents' commands would not be found. The login shell has the user's PATH.
@@ -34,35 +74,15 @@ const workerEnv = new Promise<NodeJS.ProcessEnv>((resolve) => {
   });
 });
 
-function settle(id: number, answer: Answer): void {
-  pending.get(id)?.(answer);
-  pending.delete(id);
-  if (quitting && !pending.size) app.quit();
-}
+const requests = createRequests({
+  env: workerEnv,
+  fork: (env) => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), [], { serviceName: "Packdeck engine", env }) as EngineProcess,
+  quit: () => app.quit(),
+});
 
-function startWorker(env: NodeJS.ProcessEnv): UtilityProcess {
-  const child = utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), [], { serviceName: "Packdeck engine", env });
-  child.on("message", (answer: Answer & { id: number }) => settle(answer.id, answer));
-  child.on("exit", (code) => {
-    if (worker === child) worker = null;
-    for (const id of [...pending.keys()]) settle(id, { ok: false, message: `The Packdeck engine stopped (exit code ${code}).` });
-  });
-  return child;
-}
-
-async function request(name: unknown, input: unknown): Promise<Answer> {
-  if (typeof name !== "string") return { ok: false, message: "Unknown Packdeck request" };
-  if (quitting) return { ok: false, message: "Packdeck is closing." };
-  const id = nextId++;
-  const answer = new Promise<Answer>((resolve) => pending.set(id, resolve));
-  try {
-    const env = await workerEnv;
-    worker ??= startWorker(env);
-    worker.postMessage({ id, name, input });
-  } catch (error) {
-    settle(id, { ok: false, message: `The Packdeck engine could not start: ${error instanceof Error ? error.message : String(error)}` });
-  }
-  return answer;
+function isFromPanel(event: Electron.IpcMainInvokeEvent): boolean {
+  const frame = event.senderFrame;
+  return event.sender === window?.webContents && frame !== null && frame.parent === null && frame.url === panelUrl;
 }
 
 function isPanelFile(url: string): boolean {
@@ -71,11 +91,26 @@ function isPanelFile(url: string): boolean {
   return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
+function applyZoom(next: number): number {
+  currentZoom = clampZoom(next);
+  saveZoomFactor(currentZoom);
+  if (window && !window.isDestroyed()) {
+    window.webContents.setZoomFactor(currentZoom);
+    window.webContents.send("packdeck:zoom-changed", currentZoom);
+  }
+  return currentZoom;
+}
+
 function createWindow(): void {
+  currentZoom = loadZoomFactor();
   window = new BrowserWindow({
-    width: 520,
-    height: 860,
-    minWidth: 360,
+    width: 1180,
+    height: 760,
+    minWidth: 760,
+    minHeight: 560,
+    // The panel's own window colour, so the window shows no other colour before the page paints.
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#111113" : "#ffffff",
+    icon: windowIcon,
     title: "Packdeck",
     autoHideMenuBar: true,
     webPreferences: {
@@ -83,10 +118,27 @@ function createWindow(): void {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
+      zoomFactor: currentZoom,
     },
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", (event) => event.preventDefault());
+  window.webContents.on("did-finish-load", () => {
+    window?.webContents.setZoomFactor(currentZoom);
+  });
+  window.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown" || input.alt || !(input.control || input.meta)) return;
+    if (input.key === "+" || input.key === "=" || input.code === "NumpadAdd") {
+      event.preventDefault();
+      applyZoom(stepZoom(currentZoom, ZOOM_STEP));
+    } else if (input.key === "-" || input.key === "_" || input.code === "NumpadSubtract") {
+      event.preventDefault();
+      applyZoom(stepZoom(currentZoom, -ZOOM_STEP));
+    } else if (input.key === "0" || input.code === "Numpad0") {
+      event.preventDefault();
+      applyZoom(1);
+    }
+  });
   window.on("closed", () => { window = null; });
   void window.loadURL(panelUrl);
 }
@@ -102,10 +154,16 @@ else {
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !isPanelFile(details.url) }));
     // The reader's Copy button is the panel's only use of a permission.
     session.defaultSession.setPermissionRequestHandler((_contents, permission, callback) => callback(permission === "clipboard-sanitized-write"));
-    ipcMain.handle("packdeck:request", (event, name: unknown, input: unknown) => {
-      const frame = event.senderFrame;
-      const fromPanel = event.sender === window?.webContents && frame !== null && frame.parent === null && frame.url === panelUrl;
-      return fromPanel ? request(name, input) : { ok: false, message: "Unknown sender" };
+    ipcMain.handle("packdeck:request", (event, name: unknown, input: unknown) =>
+      isFromPanel(event) ? requests.request(name, input) : { ok: false, message: "Unknown sender" },
+    );
+    ipcMain.handle("packdeck:zoom-get", (event) => (isFromPanel(event) ? currentZoom : 1));
+    ipcMain.handle("packdeck:zoom-set", (event, action: unknown) => {
+      if (!isFromPanel(event)) return currentZoom;
+      if (action === "in") return applyZoom(stepZoom(currentZoom, ZOOM_STEP));
+      if (action === "out") return applyZoom(stepZoom(currentZoom, -ZOOM_STEP));
+      if (action === "reset") return applyZoom(1);
+      return currentZoom;
     });
     createWindow();
     app.on("activate", () => { if (!window) createWindow(); });
@@ -113,12 +171,9 @@ else {
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
   });
-  // Stopping the engine mid-request could leave an agent's settings half changed,
-  // so quitting waits for requests already sent; settle() quits once they answer.
   // The engine bounds its git and agent commands, so a stuck command cannot hold the quit forever.
   app.on("before-quit", (event) => {
-    quitting = true;
-    if (pending.size) event.preventDefault();
+    if (requests.beginQuit()) event.preventDefault();
   });
-  app.on("will-quit", () => { worker?.kill(); });
+  app.on("will-quit", () => requests.stop());
 }

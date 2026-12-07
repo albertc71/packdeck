@@ -2,15 +2,12 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:">
 <title>Packdeck</title>
-<link rel="stylesheet" href="./panel.css">
+<link rel="stylesheet" href="./ui.css">
 </head>
 <body>
-<header class="header"><div class="brand"><h1>Packdeck</h1><span id="active-count" class="badge">All off</span></div><div class="actions"><button id="scan" aria-label="Scan installed agent skills" title="Scan installed agent skills">⌕</button><button id="refresh" aria-label="Refresh snapshot" title="Refresh snapshot">↻</button><button id="open-add" class="primary">+ Add pack</button></div></header>
-<nav id="tabs" role="tablist" aria-label="Packdeck sections"><button role="tab" data-tab="profiles">Profiles <span id="profile-count" class="count"></span></button><button role="tab" data-tab="library">Library <span id="pack-count" class="count"></span></button><button role="tab" data-tab="settings">Settings</button></nav>
-<div id="messages" aria-live="polite"></div>
-<main id="content"></main>
-<footer><span>Claude · Codex · Antigravity</span><span>Grok: scan only</span></footer>
+<div id="root"></div>
 <script src="./panel.js"></script>
 </body>
 </html>
