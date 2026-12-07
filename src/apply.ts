@@ -390,7 +390,6 @@ function writeAgentSettings(
   });
 
   editOwned(home, state, codex, options, (text) => {
-    if (!fs.existsSync(codex)) markCreated(state, codex);
     let next = rememberTomlTable(state, codex, text, "[marketplaces.packdeck]", {
       source_type: '"local"',
       source: JSON.stringify(path.resolve(marketplace).replaceAll("\\", "/")),
@@ -538,7 +537,10 @@ function editOwned(
   if (second !== first) {
     throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not written`);
   }
+  // Restore removes a file Packdeck created once nothing but Packdeck's entries was in it, so a file that was not
+  // there before is marked created rather than backed up.
   if (existed) backupFirst(home, state, file, first, options);
+  else markCreated(state, file);
   commitWrite(file, next, options);
   saveState(home, state);
 }
