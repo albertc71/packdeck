@@ -3,8 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { activeCopies, activeLine, apply, clashes, discoverTakeovers, restore, stillActive, unreadSettings, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
-import { assertCommandsStopped, newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
+import { activeCopies, activeLine, apply, clashes, discoverTakeovers, restore, stillActive, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
@@ -36,6 +36,7 @@ import {
   saveSwitches,
   scanInstalled,
   StopNotConfirmed,
+  type PackdeckSettings,
 } from "./store.ts";
 import type { AgentId, ApplyReport, HarnessId, Homes, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 import { withWriteLock } from "./transaction.ts";
@@ -66,6 +67,8 @@ export interface EngineOptions extends ApplyOptions {
   claude?: ClaudeProgram;
   // How imports reach the internet; tests hand in a local transport, everything else uses the real one.
   network?: NetworkOptions;
+  // Set when the homes come from Packdeck's settings: the homes and writable places those settings give.
+  settingsRoots?: (settings: PackdeckSettings) => Pick<ApplyOptions, "homes" | "allowRoots">;
 }
 
 export interface SendRecord {
@@ -920,12 +923,15 @@ export function openEngine(options: EngineOptions) {
     // Returns notices for agent copies that still hold a hook or tool server. Quarantined skill folders go back after
     // the settings and plugins; a failure in any step after the settings and plugins keeps their notices beside it.
     restore(): string[] {
-      const notices = restore(options.home, options);
+      // An engine opened from settings takes its homes and the places it may write from the settings Restore reads
+      // under the lock; one opened with its own homes keeps exactly those.
+      let current: ApplyOptions = options;
+      const notices = restore(options.home, (settings) => (current = options.settingsRoots ? { ...options, ...options.settingsRoots(settings) } : options));
       let failed: ReturnType<typeof restoreAllQuarantined>["failed"];
       try {
         saveProfiles(options.home, loadProfiles(options.home).map((profile) => ({ ...profile, on: false })));
         saveSwitches(options.home, []);
-        failed = restoreAllQuarantined(options.home, options.allowRoots).failed;
+        failed = restoreAllQuarantined(options.home, current.allowRoots).failed;
       } catch (error) {
         if (notices.length > 0 && error instanceof Error) error.message += `; ${notices.join("; ")}`;
         throw error;
@@ -1034,28 +1040,38 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: Ne
   } catch {
     return settingsUnread(env, baseHomes.packdeck);
   }
+  return openEngine(envOptions(env, baseHomes, settings, network));
+}
+
+// The engine options the environment and the settings give. settingsRoots keeps the homes before the settings' own
+// skill folders are added, so Restore can add the folders the settings name when it reads them under its lock.
+function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: PackdeckSettings, network?: NetworkOptions): EngineOptions {
+  const allowRootsOf = (homes: Homes) => [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...homes.skillRoots.map((root) => root.path)];
   const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
-  const allowRoots = [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...homes.skillRoots.map((root) => root.path)];
-  return openEngine({
+  return {
     home: homes.packdeck,
     accountsHome: accountsHomeFromEnv(env),
     agy: () => findAgy(env),
     // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
     claude: installedClaude(env, env.PACKDECK_CLAUDE_HOME ? path.resolve(homes.claude) : undefined),
     homes,
-    allowRoots,
+    allowRoots: allowRootsOf(homes),
+    settingsRoots: (current) => {
+      const now = withCustomSkillRoots(baseHomes, current.customSkillRoots ?? []);
+      return { homes: now, allowRoots: allowRootsOf(now) };
+    },
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
     agyOpensCheckedHome: !agyElsewhere(env),
     runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes),
     ...(network ? { network } : {}),
-  });
+  };
 }
 
 // Settings that cannot be read are never taken as defaults: without them Packdeck cannot know every folder it may
-// have changed. Each step stops on the read error, except Restore, which still takes back every yes for hooks and tool
-// servers, under the write lock and once no agent command Packdeck started is running, and then says what it did not do.
-// Each step reads the settings again, so once the file is repaired the next step opens Packdeck as usual without a
-// restart. A file that turns unreadable after this read is caught by Restore's own reads under the lock.
+// have changed. Each step stops on the read error, except Restore, which goes the one way every Restore goes: under
+// the write lock and once no agent command Packdeck started is running, it takes back every yes, then reads the
+// settings and either cleans within the folders they name or says what it did not do. Each other step reads the
+// settings again, so once the file is repaired the next step opens Packdeck as usual without a restart.
 function settingsUnread(env: NodeJS.ProcessEnv, home: string): ReturnType<typeof openEngine> {
   const opened = () => {
     try {
@@ -1065,15 +1081,8 @@ function settingsUnread(env: NodeJS.ProcessEnv, home: string): ReturnType<typeof
     }
     return { engine: engineFromEnv(env) };
   };
-  const restore = () => {
-    const found = opened();
-    if ("engine" in found) return found.engine.restore();
-    return withWriteLock(home, () => {
-      assertCommandsStopped(home);
-      saveApprovals(home, []);
-      throw unreadSettings("its settings", found.now);
-    });
-  };
+  // Opened with no skill folders of the settings' own: Restore takes the ones it may write from its own read.
+  const restore = () => openEngine(envOptions(env, homesFromEnv(env), { singleSkillSwitch: "off" })).restore();
   const step = (key: PropertyKey) => (...args: unknown[]) => {
     const found = opened();
     if (!("engine" in found)) throw found.now;

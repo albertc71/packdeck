@@ -7,7 +7,7 @@ import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./appr
 import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
+import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
 import { assignmentValue, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
@@ -270,13 +270,14 @@ const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: tr
 
 // A settings file Restore could not read is named apart from the yeses, which it took back before reading anything,
 // and so is all the cleanup it then left: without the file Restore cannot know which plugins and copies it may change.
-export const unreadSettings = (what: string, error: unknown) =>
+const unreadSettings = (what: string, error: unknown) =>
   new PackdeckError(`every yes for hooks and tool servers was taken back, but Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))}); Packdeck did not check or clean its generated plugins or the agents' copies and settings`);
 
 export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
 
-// Returns notices for agent copies that still hold a hook or tool server.
-export function restore(home: string, options: ApplyOptions): string[] {
+// Returns notices for agent copies that still hold a hook or tool server. optionsFor gives the homes and the places
+// Restore may write from the settings it reads under the lock, never from the ones read when Packdeck opened.
+export function restore(home: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions): string[] {
   assertCommandsStopped(home);
   // Packdeck's home as it resolves before the writer publishes anything: the plugin is written, read and handed to agy by
   // this route, and a home that leads elsewhere by then is no source.
@@ -295,8 +296,9 @@ export function restore(home: string, options: ApplyOptions): string[] {
       throw unreadSettings(what, error);
     }
   };
-  read("its settings", () => loadSettings(home));
-  read("its profiles", () => loadProfiles(home));
+  const options = optionsFor(read("its settings", () => loadSettings(home)));
+  // The profiles read here are the ones the rewrite and the audit work from, so neither reads them a second time.
+  const profiles = read("its profiles", () => loadProfiles(home));
   const state = read("its record of the agent settings it changed", () => loadState(home));
   const inventory: Inventory = new Map();
   const kept = new Map<string, Map<string, Buffer | string>>();
@@ -307,9 +309,12 @@ export function restore(home: string, options: ApplyOptions): string[] {
   const unrouted: string[] = [];
   // Filled by cleanAll as it goes, so a later failure still carries what it had already observed.
   const cleaned: string[] = [];
+  // Nothing is written through a link or a home that moved: the generated plugins would be changed where they are not.
+  const plugins = path.join(homePlace, "generated", "marketplace", "plugins");
+  // False until the rewrite has looked at every generated plugin: a failure before then leaves plugins it never checked,
+  // which are named as left, never with advice to remove them.
+  let rewritten = false;
   try {
-    // Nothing is written through a link or a home that moved: the generated plugins would be changed where they are not.
-    const plugins = path.join(homePlace, "generated", "marketplace", "plugins");
     // Each plugin folder, and each place in it or in Packdeck's record that Restore reads or changes, checked where it is
     // used. null when the route is plain; otherwise the cause restore names: a moved home, or a link or an unreadable route.
     // seen receives, for every place a walk that accepted the route passed, what it found there or that it found it missing.
@@ -329,7 +334,8 @@ export function restore(home: string, options: ApplyOptions): string[] {
     const absent = (slug: string) => resolvedPlace(home) === homePlace && missingPlainly(path.join(plugins, slug), homePlace);
     const skipped: string[] = [];
     try {
-      writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped, unverified, notices: unrouted });
+      writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped, unverified, notices: unrouted, profiles });
+      rewritten = true;
     } finally {
       // Kept through a failing rewrite too, so no exit says the generated plugins are clean after a skipped one. Each
       // plugin named says why Packdeck stopped and, for one it had begun to change, what it had changed and what not.
@@ -341,9 +347,9 @@ export function restore(home: string, options: ApplyOptions): string[] {
     // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind
     // a link that leads nowhere, is named by restore.
     assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
-    return [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, verified, cleaned, unverified)];
+    return [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, verified, cleaned, unverified, profiles)];
   } catch (error) {
-    const left = stillActive(home, options.homes, [], new Map(), undefined, verified, unverified);
+    const left = stillActive(home, options.homes, [], new Map(), profiles, verified, rewritten ? unverified : [...unverified, plugins]);
     const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
     if (said.length + left.length > 0 && error instanceof Error) error.message += `; ${[...said, ...left].join("; ")}`;
     // Every yes went before anything could fail, and a failure says so apart from the cleanup it stopped.
@@ -352,7 +358,7 @@ export function restore(home: string, options: ApplyOptions): string[] {
   }
 }
 
-function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, verified: Verified[], notices: string[], unverified: string[] = []): string[] {
+function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, verified: Verified[], notices: string[], unverified: string[] = [], profiles?: Profile[]): string[] {
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
   // wrote and not from the disk after; a copy holding exactly that is clean, and a copy holding anything else, a
   // changed or moved reference included, is not. No entry from the writer, or one that cannot be read, is no verified
@@ -651,7 +657,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     saveState(home, state);
   });
   // A copy named above also appears among the still active ones; each line is said once.
-  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, undefined, verified, unverified)])];
+  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, verified, unverified)])];
 }
 
 // Why restore writes nothing at the place Packdeck recorded for a settings file, or null when it can write there. A
@@ -1571,12 +1577,12 @@ class RouteChanged extends PackdeckError {
 // whose route is not plain, or that Packdeck cannot verify as the one it published, is skipped and its name put in
 // skipped, and the others are still changed. With notices given there, each plugin's notices go into it as that plugin is
 // done, so a later plugin's failure does not lose them.
-export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; notices?: string[] }): string[] {
+export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; notices?: string[]; profiles?: Profile[] }): string[] {
   const packs = loadPacks(home);
   // Under a route, only a plugin confirmed absent on a plain route is left out: a dangling link, an unreadable path or
   // a missing leaf below a link is checked, and skipped by name when it is not plain, never taken for a plugin that was
   // never written.
-  return loadProfiles(home)
+  return (route?.profiles ?? loadProfiles(home))
     .filter((profile) => {
       const slug = pluginSlug(profile.name);
       if (!route) return fs.existsSync(path.join(home, "generated", "marketplace", "plugins", slug));
