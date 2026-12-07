@@ -10,7 +10,7 @@ import { parseFilesReply, parseReplyText, REVIEW_REPLY_LIMITS } from "../src/rep
 import { renderPrompt } from "../src/prompts.ts";
 import { packDir, packFilesRoot, reachedThroughLink } from "../src/paths.ts";
 import { readFrontMatter } from "../src/front-matter.ts";
-import { LIMITS } from "../src/checks.ts";
+import { LIMITS, scanTree } from "../src/checks.ts";
 import { caseSensitive } from "./case-folders.ts";
 
 // Attack lines follow published malicious-skill patterns: fake prerequisites piping a download to a shell,
@@ -706,6 +706,26 @@ process.stdout.write(JSON.stringify({ first: servers.filter((finding) => finding
   assert.equal(result.shown, LIMITS.findings);
   assert.equal(result.blocked, configs * perConfig);
   assert.equal(result.files, configs);
+});
+
+// The plugin part files a manifest names are matched in one pass over the staged files, as its command and agent
+// paths are looked up for the parts list; a walk of every file for each named path does work that grows with both.
+test("a manifest naming many command paths lists its part files in one pass over the staged files", async (t) => {
+  const { dir } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "many-commands-plugin");
+  const files = 2000;
+  const named = 20_000;
+  for (let index = 0; index < files; index++) write(source, `commands/${index}.md`, "A command.\n");
+  write(source, "notes/readme.md", "Not a part.\n");
+  write(source, ".claude-plugin/plugin.json", JSON.stringify({ name: "many", commands: Array.from({ length: named }, (_, index) => `./commands/${index}.md`) }));
+  let steps = 0;
+  const result = scanTree(source, [], { step: () => { steps++; } });
+  assert.equal(result.partFiles.length, files + 1);
+  assert.ok(result.partFiles.includes(".claude-plugin/plugin.json"));
+  assert.ok(!result.partFiles.includes("notes/readme.md"));
+  // A walk per named path takes at least named x files = 40,000,000 steps; one pass takes a few per file and path.
+  assert.ok(steps < 1_000_000, `${steps} steps`);
 });
 
 test("a legacy library pack's linked folder is reported and never read by a mix check", async (t) => {
