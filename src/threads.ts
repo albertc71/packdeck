@@ -69,8 +69,15 @@ export function createThread(home: string, id: string, kind: ThreadKind, title: 
   return save(home, { v: 1, id, kind, title: title.slice(0, 200), createdAt: now, updatedAt: now, messages: [] });
 }
 
-// Adds to a thread when there is one; a draft staged from the packdeck command has none, and keeps none.
-// A request shown again unchanged is kept once.
+// A draft staged from the packdeck command has no thread until the app first acts on it; this starts one then, named
+// as the list names that draft, so the steps the app takes on it are kept like any other.
+export function ensureThread(home: string, id: string): void {
+  if (readThread(home, id)) return;
+  const draft = draftSummary(home, id);
+  if (draft) createThread(home, id, draft.kind, draft.title);
+}
+
+// Adds to a thread when there is one. A request shown again unchanged is kept once.
 type NewMessage = ThreadMessage extends infer M ? (M extends ThreadMessage ? Omit<M, "at"> : never) : never;
 export function addMessage(home: string, id: string, message: NewMessage): void {
   const thread = readThread(home, id);
