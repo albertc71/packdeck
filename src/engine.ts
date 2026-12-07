@@ -36,8 +36,8 @@ import {
 import type { AgentId, ApplyReport, HarnessId, Homes, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 import { withWriteLock } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
-import { cancelImport, checkImport, confirmImport, inspectImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
-import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, inspectBuild, reviewFilesOfBuild, stageBuild, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
+import { cancelImport, checkImport, confirmImport, inspectImport, listTree, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
+import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, inspectBuild, reviewFilesOfBuild, reviseRequest, stageBuild, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
 import { addBuiltinPack, isBuiltinSource } from "./builtin-packs.ts";
 import { agentLabels, assertNoCredential, filesText, findingsText, finishRequest, type DraftRequest } from "./draft-requests.ts";
 import { compatibilityFor } from "./compatibility.ts";
@@ -48,6 +48,8 @@ import { createRunner } from "./ai-runner.ts";
 import { antigravityLogin, antigravitySignedIn, findAgy, type AgyProgram } from "./antigravity.ts";
 import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
+import type { NetworkOptions } from "./net-guard.ts";
+import { addMessage, closeThread, createThread, deleteThread, listDrafts, readThread } from "./threads.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
@@ -58,6 +60,8 @@ export interface EngineOptions extends ApplyOptions {
   agy?: () => AgyProgram | null;
   // The installed Claude Code a Send runs; without it the Claude Code route is off.
   claude?: ClaudeProgram;
+  // How imports reach the internet; tests hand in a local transport, everything else uses the real one.
+  network?: NetworkOptions;
 }
 
 export interface SendRecord {
@@ -128,7 +132,7 @@ export function openEngine(options: EngineOptions) {
       return stageMix(options.home, options.homes.skillRoots, name, profiles);
     },
     stageImport(source: string, started?: (id: string) => void, entry?: string) {
-      return stageImport(options.home, source, started, entry === undefined ? {} : { entry });
+      return stageImport(options.home, source, started, { ...(entry === undefined ? {} : { entry }), ...(options.network ? { network: options.network } : {}) });
     },
     stageFolder(source: string, started?: (id: string) => void) {
       return stageFolder(options.home, source, started);
@@ -136,15 +140,29 @@ export function openEngine(options: EngineOptions) {
     stageBuild(text: string, agents: string[], kind: string, made: DraftMaker = {}) {
       return stageBuild(options.home, text, agents, kind, made);
     },
+    // The desktop app's threads, kept beside the drafts until the person deletes them.
+    threads: {
+      list: () => listDrafts(options.home),
+      get: (id: string) => readThread(options.home, id),
+      create: (id: string, kind: Parameters<typeof createThread>[2], title: string) => createThread(options.home, id, kind, title),
+      add: (id: string, message: Parameters<typeof addMessage>[2]) => addMessage(options.home, id, message),
+      close: (id: string, how: Parameters<typeof closeThread>[2], text: string) => closeThread(options.home, id, how, text),
+      remove: (id: string) => deleteThread(options.home, id),
+    },
     inspectDraft(id: string) {
       const kind = draftKind(options.home, id);
       return kind === "build" ? inspectBuild(options.home, id) : kind === "import" ? inspectImport(options.home, id) : inspectMix(options.home, id);
     },
-    // A build draft's request is its build prompt; fix and review ask for files back or findings about them.
+    // A build draft's request is its build prompt; fix, revise and review ask for files back or findings about them.
     // Every one is returned whole, so the person sees each byte before copying it.
-    draftRequest(id: string, text?: string, ask: { fix?: boolean; review?: "security" | "compatibility" } = {}): unknown {
+    draftRequest(id: string, text?: string, ask: { fix?: boolean; revise?: boolean; review?: "security" | "compatibility" } = {}): unknown {
       const kind = draftKind(options.home, id);
       if (ask.fix && ask.review) throw new PackdeckError("ask for fixes or a review, not both");
+      if (ask.revise) {
+        if (ask.fix || ask.review) throw new PackdeckError("a revise request asks for neither fixes nor a review");
+        if (kind !== "build") throw new PackdeckError("revise requests are for build drafts");
+        return reviseRequest(options.home, id, text ?? "");
+      }
       if (ask.review !== undefined && ask.review !== "security" && ask.review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
       if ((ask.fix || ask.review) && text !== undefined) throw new PackdeckError("fix and review requests take no --text");
       if (ask.review) return reviewRequest(options.home, id, kind, ask.review);
@@ -188,6 +206,21 @@ export function openEngine(options: EngineOptions) {
       const kind = draftKind(options.home, id);
       if (kind === "build") return confirmBuild(options.home, id, confirmation);
       return kind === "import" ? confirmImport(options.home, id) : confirmMix(options.home, options.homes.skillRoots, id);
+    },
+    // The reader's view of a staged draft: its files as staged, read as text. Only a listed file is read, so a name
+    // cannot reach outside the draft; links are never listed or followed.
+    readDraft(id: string, file?: string): { files: string[]; text?: string } {
+      const kind = draftKind(options.home, id);
+      if (kind === "mix") throw new PackdeckError("a mix draft's skills are already in the library");
+      const staged = kind === "build" ? inspectBuild(options.home, id).preview : inspectImport(options.home, id);
+      if (!staged || !("hash" in staged)) throw new PackdeckError(kind === "build" ? "check a reply first" : "import is still running");
+      const folder = staged.filesFolder ?? "files";
+      if (folder !== "files" && !/^rev-[0-9a-f-]{36}$/.test(folder)) throw new PackdeckError("preview changed; check the reply again");
+      const root = path.join(options.home, "drafts", id, folder);
+      const files = listTree(root);
+      if (file === undefined) return { files };
+      if (!files.includes(file)) throw new PackdeckError(`no file ${file}`);
+      return { files, text: readSkillFile(root, file) };
     },
     cancelDraft(id: string) {
       const kind = findDraftKind(options.home, id);
@@ -848,6 +881,7 @@ export function openEngine(options: EngineOptions) {
     stageFolder: (...args: Parameters<typeof engine.stageFolder>) => draftStep("stage the folder", () => engine.stageFolder(...args)),
     stageBuild: (...args: Parameters<typeof engine.stageBuild>) => draftStep("stage the build", () => engine.stageBuild(...args)),
     inspectDraft: (...args: Parameters<typeof engine.inspectDraft>) => draftStep("read the draft", () => engine.inspectDraft(...args)),
+    readDraft: (...args: Parameters<typeof engine.readDraft>) => fileStep("read the draft's files", () => engine.readDraft(...args)),
     draftRequest: (...args: Parameters<typeof engine.draftRequest>) => draftStep("make the request", () => engine.draftRequest(...args)),
     validateDraft: (...args: Parameters<typeof engine.validateDraft>) => draftStep("validate the reply", () => engine.validateDraft(...args)),
     confirmDraft: (...args: Parameters<typeof engine.confirmDraft>) => draftStep("save the draft as a pack", () => engine.confirmDraft(...args)),
@@ -900,7 +934,7 @@ function reviewRequest(home: string, id: string, kind: "import" | "build" | "mix
   return finishRequest(home, id, "compatibility", "compatibility-review", { agents: agentLabels(agents), compatibility, files: filesText(found.shared) }, found.shared, found.omitted, reply, folders);
 }
 
-export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
+export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: NetworkOptions) {
   commandLimit(env);
   const baseHomes = homesFromEnv(env);
   const settings = loadSettings(baseHomes.packdeck);
@@ -916,6 +950,7 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
     allowRoots,
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
     runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes),
+    ...(network ? { network } : {}),
   });
 }
 

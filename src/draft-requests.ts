@@ -564,10 +564,11 @@ export function filesText(files: SharedFile[]): string {
 
 export interface DraftRequest {
   id: string;
-  kind: "build" | "fix" | "security" | "compatibility";
+  kind: "build" | "fix" | "revise" | "security" | "compatibility";
   prompt: { id: PromptId; version: number; text: string };
   // Of prompt.text as UTF-8. packdeck send renders the request again and refuses any other text.
   sha256: string;
+  bytes: number;
   shared: { path: string; bytes: number }[];
   omitted: Omitted[];
   reply: string;
@@ -1358,6 +1359,7 @@ export function finishRequest(
     kind,
     prompt: { ...rendered, text },
     sha256: createHash("sha256").update(text, "utf8").digest("hex"),
+    bytes: Buffer.byteLength(text, "utf8"),
     shared: shared.map((file) => ({ path: clean(file.path), bytes: Buffer.byteLength(file.text, "utf8") })),
     omitted: omitted.map((item) => ({ path: clean(item.path), reason: item.reason })),
     reply,

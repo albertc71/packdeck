@@ -20,7 +20,7 @@ import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
 import { caseSensitive } from "./case-folders.ts";
-import { answer, fixture, fixtureGitEnv, githubAddress, githubCertificate, gitTrace, localGithubFixture, refList, runGit, stageLocalGithub, type FixtureServer } from "./local-git.ts";
+import { answer, fixture, fixtureGitEnv, githubAddress, githubCertificate, gitArchive, gitTrace, localGithubFixture, plainRepository, refList, runGit, stageLocalGithub, stubNetwork, type FixtureServer } from "./local-git.ts";
 
 function workspace() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-link-"));
@@ -67,39 +67,6 @@ async function until(ready: () => boolean, what: string) {
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const tddSkill = fs.readFileSync(path.join(fixture, "skills", "tdd", "SKILL.md"));
 const grillSkill = fs.readFileSync(path.join(fixture, "skills", "grill-with-docs", "SKILL.md"));
-
-type Served = { status?: number; headers?: Record<string, string>; body?: Buffer | string };
-
-// Serves fixed answers by URL in place of the internet. Each host resolves to the address given,
-// so the public-address check runs on real addresses: 10.0.0.5 is a private network address.
-function stubNetwork(pages: Record<string, Served>, addresses: Record<string, string> = {}) {
-  const requests: { url: string; address: string }[] = [];
-  const network: NetworkOptions = {
-    lookup: async (host) => [{ address: addresses[host] ?? "140.82.112.3", family: (addresses[host] ?? "").includes(":") ? 6 : 4 } as ResolvedAddress],
-    transport: async (url, address): Promise<TransportResponse> => {
-      requests.push({ url: url.href, address: address.address });
-      const page = pages[url.href] ?? { status: 404 };
-      const body = Buffer.from(page.body ?? "");
-      return { status: page.status ?? 200, headers: { "content-length": String(body.length), ...page.headers }, body: (async function* () { yield body; })(), close() {} };
-    },
-  };
-  return { network, requests };
-}
-
-function gitArchive(repo: string, format: "zip" | "tar.gz"): Buffer {
-  const result = spawnSync("git", ["-C", repo, "archive", `--format=${format}`, "--prefix=skills-main/", "HEAD"], { maxBuffer: 64 * 1024 * 1024, env: fixtureGitEnv });
-  assert.equal(result.status, 0, String(result.stderr));
-  return result.stdout as Buffer;
-}
-
-function plainRepository(dir: string): string {
-  const repo = path.join(dir, "plain");
-  fs.cpSync(fixture, repo, { recursive: true });
-  runGit(repo, ["init", "--quiet"]);
-  runGit(repo, ["add", "."]);
-  runGit(repo, ["commit", "--quiet", "-m", "Fixture"]);
-  return repo;
-}
 
 function tarHeader(name: string, size: number, type: string, link = ""): Buffer {
   const block = Buffer.alloc(512);

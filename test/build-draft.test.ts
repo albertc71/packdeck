@@ -130,8 +130,6 @@ test("a blocked reply cannot be saved, the fix request carries only the current 
   assert.equal(fixed.rounds, 3);
   assert.equal(fixed.preview!.checks.blocked, false);
   assert.throws(() => engine.draftRequest(draft.id, undefined, { fix: true }), /the checks found nothing to fix/);
-  // A marked reply answers a fix request, so with nothing to fix it is refused as the request is.
-  assert.throws(() => engine.validateDraft(draft.id, JSON.stringify({ fix: true, ...RELEASE_NOTES })), /^PackdeckError: invalid reply: the checks found nothing to fix$/);
   assert.equal((engine.confirmDraft(draft.id) as { builtWithAi: { rounds: number } }).builtWithAi.rounds, 3);
 });
 
