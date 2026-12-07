@@ -73,8 +73,8 @@ Tell the person, in your own words:
 
 ## What this skill does not do
 
-- Never run \`packdeck confirm\`, \`packdeck send\` or \`packdeck cancel\`, and never turn profiles or packs on or off.
-- Never add, import or stage skills or plugins from a link or a download, and never review files that came from the internet. When the person wants a downloaded skill reviewed, tell them to run \`packdeck request <id> --review security\` themselves and paste it into an AI chat, or use a Packdeck connection with tools off, so the files are read as text and nothing in them can run.
+- The only Packdeck commands you run are \`packdeck stage build\`, \`packdeck request <id>\`, \`packdeck validate\`, \`packdeck check\` and \`packdeck inspect\`. Never run any other: not \`packdeck confirm\`, \`send\`, \`cancel\`, \`add\`, \`stage folder\`, \`stage import\` or \`stage mix\`, and never turn profiles, packs or skills on or off.
+- Never add, import or stage skills or plugins from a folder, a link or a download, and never review files that came from the internet. When the person wants a downloaded skill reviewed, tell them to run \`packdeck request <id> --review security\` themselves and paste it into an AI chat, or use a Packdeck connection with tools off, so the files are read as text and nothing in them can run.
 - Never install software, run package managers or fetch anything from the network to build the files.
 `;
 

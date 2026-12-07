@@ -315,7 +315,7 @@ function interactive(): boolean {
 async function personConfirms(draft: BuildDraft): Promise<{ person: true; hash: string } | Record<string, never>> {
   if (!interactive()) throw new PackdeckError(`${AGENT_MADE_REFUSAL}; this shell has no terminal`);
   const preview = draft.preview;
-  // Without a checked preview the engine refuses with its own reason; no person is asked about nothing.
+  // Without a checked preview nobody is asked: the engine refuses with "validate a reply first".
   if (!preview) return {};
   const findings = preview.checks?.findings ?? [];
   const blockers = findings.filter((finding) => finding.blocking).length;
