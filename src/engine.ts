@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { activeCopies, activeLine, apply, clashes, discoverTakeovers, restore, stillActive, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
-import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
+import { assertCommandsStopped, newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
@@ -1028,7 +1028,12 @@ function reviewRequest(home: string, id: string, kind: "import" | "build" | "mix
 export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: NetworkOptions) {
   commandLimit(env);
   const baseHomes = homesFromEnv(env);
-  const settings = loadSettings(baseHomes.packdeck);
+  let settings: ReturnType<typeof loadSettings>;
+  try {
+    settings = loadSettings(baseHomes.packdeck);
+  } catch (error) {
+    return settingsUnread(baseHomes.packdeck, error);
+  }
   const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
   const allowRoots = [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...homes.skillRoots.map((root) => root.path)];
   return openEngine({
@@ -1044,6 +1049,24 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: Ne
     runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes),
     ...(network ? { network } : {}),
   });
+}
+
+// Settings that cannot be read are never taken as defaults: without them Packdeck cannot know every folder it may
+// have changed. Each step stops on the read error, except Restore, which still takes back every yes for hooks and tool
+// servers, under the write lock and once no agent command Packdeck started is running, and then says what it did not do.
+function settingsUnread(home: string, error: unknown): ReturnType<typeof openEngine> {
+  const fail = () => {
+    throw error;
+  };
+  const restore = () =>
+    withWriteLock(home, () => {
+      assertCommandsStopped(home);
+      saveApprovals(home, []);
+      const why = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error));
+      throw new PackdeckError(`every yes for hooks and tool servers was taken back, but Packdeck could not read its settings (${why}); Packdeck did not check or clean its generated plugins or the agents' copies and settings`);
+    });
+  // "then" stays unset so the engine is never taken for a promise.
+  return new Proxy({} as ReturnType<typeof openEngine>, { get: (_target, key) => (key === "restore" ? restore : key === "then" ? undefined : fail) });
 }
 
 function pause(ms: number): void {
