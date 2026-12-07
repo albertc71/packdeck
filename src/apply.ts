@@ -1842,10 +1842,11 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
   const instance: Instance | null = "instance" in folder ? folder.instance : folderStat && folderStat.isDirectory() && folderStat.birthtimeNs !== 0n ? { dev: String(folderStat.dev), ino: String(folderStat.ino), birth: String(folderStat.birthtimeNs) } : null;
   const next = `${place}.${randomBytes(8).toString("hex")}.next`;
   inParent(next);
-  // The record is Packdeck's own and private to its account. Its permissions are set on the handle rather than left to the
-  // create, since a folder's inherited default access list can take the place of the process's mask there; owner-only
-  // under the mask grants no more than either would. The record is held to these, not to what a look at it shows, which a
-  // change before that look would already carry.
+  // On POSIX the record's mode is owner-only within the process's mask, set on the handle rather than left to the create,
+  // since a folder's inherited default access list can take the place of the mask there; it grants no more than either
+  // would. On Windows the mode sets only whether the file may be written, and who may read it follows the folder's own
+  // access rules. The record is held to this mode, not to what a look at it shows, which a change before that look would
+  // already carry.
   const perm = 0o600 & ~process.umask();
   const fd = fs.openSync(next, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), perm);
   // The fresh record as its handle last saw it once the whole record was written to it, and those bytes. Only that version
