@@ -1,7 +1,7 @@
 // Small pieces the panel's screens share, all drawn from the design system.
 import * as React from "react"
 
-import { LayersIcon, LibraryIcon, LockIcon, PlusIcon, ScanLineIcon } from "@/components/icons"
+import { LayersIcon, LibraryIcon, PlusIcon, ScanLineIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
@@ -9,7 +9,7 @@ import { Item } from "@/components/ui/item"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
-import { grokOnly, type Pack } from "./model"
+import { type Pack } from "./model"
 import { usePanel } from "./panel-state"
 
 // A section's small upper-case heading, such as "Whole packs".
@@ -18,9 +18,8 @@ export function Cap({ children, className = "" }: { children: React.ReactNode; c
 }
 
 export function PackBadge({ pack }: { pack: Pack }) {
-  if (grokOnly(pack)) return <Badge variant="warning"><LockIcon />Grok · read-only</Badge>
+  if (pack.id.startsWith("installed:")) return null
   if (pack.libraryOnly) return <Badge variant="secondary">Library-only</Badge>
-  if (pack.id.startsWith("installed:")) return <Badge variant="brand">Installed</Badge>
   if (pack.commit) return <Badge variant="secondary" className="font-mono text-[10.5px]">@{pack.commit.slice(0, 7)}</Badge>
   return <Badge variant="secondary">Local</Badge>
 }
@@ -62,24 +61,27 @@ export function Rows({ label, shows, children }: { label: string; shows: string;
   return <ul key={shows} aria-label={label} className="rows m-0 flex min-h-0 flex-1 list-none flex-col gap-0.5 overflow-auto p-1.5">{children}</ul>
 }
 
-export function Row({ selected, title, sub, focusKey, disabled, onSelect, children }: {
-  selected: boolean; title: string; sub: string; focusKey: string; disabled: boolean; onSelect: () => void; children?: React.ReactNode
+export function Row({ selected, title, sub, icon, focusKey, disabled, onSelect, children }: {
+  selected: boolean; title: string; sub: string; icon?: React.ReactNode; focusKey: string; disabled: boolean; onSelect: () => void; children?: React.ReactNode
 }) {
   return (
     <Item
       render={<li />}
       size="xs"
-      className={`flex-nowrap gap-2 py-0 pr-2.5 pl-0 hover:bg-muted ${selected ? "selected border-input bg-card shadow-[inset_2px_0_0_var(--brand)] hover:bg-card" : ""}`}
+      className={`flex-nowrap gap-2 py-0 pr-2.5 pl-0 hover:bg-muted ${selected ? "selected border-border bg-card hover:bg-card" : ""}`}
     >
       <button
         type="button"
-        className="row-main flex min-w-0 flex-1 flex-col items-start rounded-lg py-2 pl-2.5 text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed"
+        className="row-main flex min-w-0 flex-1 flex-col items-start rounded-lg py-2 pl-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-foreground/25 disabled:cursor-not-allowed"
         aria-current={selected ? "true" : undefined}
         data-focus-key={focusKey}
         disabled={disabled}
         onClick={onSelect}
       >
-        <b className="max-w-full truncate font-semibold">{title}</b>
+        <span className="flex max-w-full min-w-0 items-center gap-1.5">
+          {icon}
+          <b className="max-w-full truncate font-semibold">{title}</b>
+        </span>
         <span className="sub max-w-full truncate text-xs text-muted-foreground">{sub}</span>
       </button>
       {children}

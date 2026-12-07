@@ -1,6 +1,7 @@
 // The frame around the screens: sidebar, top bar and the Add pack form.
 import * as React from "react"
 
+import { HarnessIcon, type HarnessIconKey } from "@/components/harness-icons"
 import { ChevronLeftIcon, LayersIcon, LibraryIcon, PlusIcon, RefreshCwIcon, ScanLineIcon, SlidersHorizontalIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Badge } from "@/components/ui/badge"
@@ -18,7 +19,7 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
 
-import { count, RELOAD_AGENTS, request, shortStep } from "./model"
+import { count, packTitle, RELOAD_AGENTS, request, shortStep } from "./model"
 import { usePanel, type View } from "./panel-state"
 import { Cap, IconButton } from "./parts"
 
@@ -32,9 +33,12 @@ export function PanelSidebar() {
     ["settings", "Settings", SlidersHorizontalIcon, ""],
   ]
   const hint = (name: string) => state.reload.find((r) => r.agent === name)
+  const agentIcon = (name: string): HarnessIconKey =>
+    name === "Claude Code" ? "claude" : name === "Codex" ? "codex" : name === "Antigravity" ? "gemini" : "grok"
   const agent = (name: string, warn: boolean, label?: string, title?: string, rowTitle = name) => (
     <div key={name} title={rowTitle} className="flex flex-wrap items-center gap-x-[7px] gap-y-[3px] px-1.5 text-xs group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
       <i className={`size-[7px] shrink-0 rounded-full ${warn ? "bg-warning" : "bg-success"}`} />
+      <HarnessIcon harness={agentIcon(name)} className="size-3.5 shrink-0 text-sidebar-foreground" />
       <span className="whitespace-nowrap group-data-[collapsible=icon]:hidden">{name}</span>
       {/* Wider fonts cannot fit a name and a long reload hint on one line; the hint then moves under the name. */}
       {label ? <Badge variant={warn ? "warning" : "brand"} title={title} className="ml-auto h-auto px-1.5 py-0 text-[10.5px] font-normal group-data-[collapsible=icon]:hidden">{label}</Badge> : null}
@@ -72,14 +76,14 @@ export function PanelSidebar() {
       <SidebarFooter className="gap-1.5 border-t border-sidebar-border">
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Agents</Cap>
         {RELOAD_AGENTS.map((name) => { const h = hint(name); return agent(name, false, h && shortStep(h.step), h?.step) })}
-        {agent("Grok Build", true, "Installed", undefined, "Grok Build: profiles and settings stay untouched; toggle skills in Installed")}
+        {agent("Grok Build", false, "Quarantine", undefined, "Grok Build: installed skills toggle via lossless quarantine; profiles and settings stay untouched")}
       </SidebarFooter>
     </Sidebar>
   )
 }
 
 export function TopBar() {
-  const { state, set, packs, installed, actions } = usePanel()
+  const { state, set, packs, packFor, installed, actions } = usePanel()
   const busy = state.busy
   const tools = (
     <>
@@ -102,7 +106,7 @@ export function TopBar() {
         <Button variant="ghost" size="sm" aria-label={`Back to ${back}`} disabled={busy} onClick={() => set({ reader: null })}>
           <ChevronLeftIcon data-icon="inline-start" />{back}
         </Button>
-        {sub(`/ ${state.reader.pack} /`)}
+        {sub(`/ ${packFor(state.reader.pack) ? packTitle(packFor(state.reader.pack)!) : state.reader.pack} /`)}
         {title(state.reader.skill)}
       </>
     )

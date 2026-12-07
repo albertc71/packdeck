@@ -271,6 +271,71 @@ export function openEngine(options: EngineOptions) {
     off(name: string): ApplyReport {
       return setProfile(options, name, false);
     },
+    allProfilesOff(): ApplyReport {
+      const profiles = loadProfiles(options.home);
+      const previousProfiles = structuredClone(profiles);
+      for (const profile of profiles) profile.on = false;
+      const report = apply(options.home, options, { profiles, previousProfiles });
+      saveProfiles(options.home, profiles);
+      return report;
+    },
+    packSwitch(packId: string, enabled: boolean): ApplyReport {
+      const pack = loadPacks(options.home).find((item) => item.id === packId);
+      if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
+      if (pack.id.startsWith("installed:")) {
+        const inventory = engine.installed().filter((item) => item.packId === packId);
+        const targets = inventory.filter((item) => {
+          if (!enabled && item.system) return false;
+          return item.states.some((s) =>
+            s.canToggle && (enabled
+              ? s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined"
+              : s.status === "on" || s.status === "custom-external"),
+          );
+        });
+        if (targets.length === 0) return { clashes: clashes(options.home), effects: [], commands: [] };
+        return engine.toggleInstalledMany({
+          items: targets.map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" })),
+          enabled,
+        });
+      }
+      if (pack.libraryOnly) throw new PackdeckError(`${packId} is available in the library only`);
+      const remaining = loadSwitches(options.home).filter((item) => item.packId !== packId);
+      const changed = pack.skills
+        .filter((s) => enabled || !s.system)
+        .map((s) => ({ name: s.name, packId, enabled }));
+      const pending = [...remaining, ...changed];
+      const report = apply(options.home, options, { switches: pending });
+      saveSwitches(options.home, enabled ? remaining : pending);
+      return report;
+    },
+    allPacksOff(): ApplyReport {
+      const packs = loadPacks(options.home);
+      const inventory = engine.installed();
+      const installedItems = inventory
+        .filter((item) => !item.system && item.states.some((s) => s.canToggle && (s.status === "on" || s.status === "custom-external")))
+        .map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" as const }));
+      const installedReport = installedItems.length > 0
+        ? engine.toggleInstalledMany({ items: installedItems, enabled: false })
+        : null;
+      const libraryPacks = packs.filter((p) => !p.id.startsWith("installed:") && !p.libraryOnly);
+      const libraryPackIds = new Set(libraryPacks.map((p) => p.id));
+      const remaining = loadSwitches(options.home).filter((item) => !libraryPackIds.has(item.packId));
+      const libraryOff = libraryPacks.flatMap((p) =>
+        p.skills.filter((s) => !s.system).map((s) => ({ name: s.name, packId: p.id, enabled: false })),
+      );
+      if (libraryOff.length === 0) {
+        return installedReport ?? { clashes: clashes(options.home), effects: [], commands: [] };
+      }
+      const pending = [...remaining, ...libraryOff];
+      const libraryReport = apply(options.home, options, { switches: pending });
+      saveSwitches(options.home, pending);
+      if (!installedReport) return libraryReport;
+      return {
+        clashes: libraryReport.clashes,
+        effects: [...new Set([...installedReport.effects, ...libraryReport.effects])],
+        commands: [...installedReport.commands, ...libraryReport.commands],
+      };
+    },
     skillSwitch(name: string, enabled: boolean, packId?: string, opts?: { harness?: HarnessId; path?: string }): ApplyReport {
       const skills = loadPacks(options.home)
         .flatMap((pack) => pack.skills)
@@ -615,6 +680,9 @@ export function openEngine(options: EngineOptions) {
     removePack: (...args: Parameters<typeof engine.removePack>) => withWriteLock(options.home, () => engine.removePack(...args)),
     on: (...args: Parameters<typeof engine.on>) => withWriteLock(options.home, () => engine.on(...args)),
     off: (...args: Parameters<typeof engine.off>) => withWriteLock(options.home, () => engine.off(...args)),
+    allProfilesOff: () => withWriteLock(options.home, () => engine.allProfilesOff()),
+    packSwitch: (...args: Parameters<typeof engine.packSwitch>) => withWriteLock(options.home, () => engine.packSwitch(...args)),
+    allPacksOff: () => withWriteLock(options.home, () => engine.allPacksOff()),
     skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => withWriteLock(options.home, () => engine.skillSwitch(...args)),
     skillSwitchMany: (...args: Parameters<typeof engine.skillSwitchMany>) => withWriteLock(options.home, () => engine.skillSwitchMany(...args)),
     installed: (...args: Parameters<typeof engine.installed>) => withWriteLock(options.home, () => engine.installed(...args)),
