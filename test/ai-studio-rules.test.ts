@@ -55,17 +55,18 @@ test("a revise reply writes a file only inside a skill folder the request showed
     { path: "skills/release-notes/reference/format.md", text: "# Format\n" },
     { path: "skills/changelog/SKILL.md", text: skillText("changelog", "Keep a changelog.\n") },
   ] };
-  const candidates = [
-    ".claude-plugin/plugin.json", "commands/notes.md", "commands/new.md", "hooks/hooks.json", "agents/helper.md", ".mcp.json", "README.md",
-    "skills/release-notes/reference/format.md", "skills/release-notes/reference/new.md", "skills/changelog/SKILL.md", "skills/changelog/notes.md",
+  // Each path and whether the rule accepts it: the request shows both skill folders, so only files inside them are.
+  const candidates: [string, boolean][] = [
+    [".claude-plugin/plugin.json", false], ["commands/notes.md", false], ["commands/new.md", false], ["hooks/hooks.json", false],
+    ["agents/helper.md", false], [".mcp.json", false], ["README.md", false],
+    ["skills/release-notes/reference/format.md", true], ["skills/release-notes/reference/new.md", true],
+    ["skills/changelog/SKILL.md", true], ["skills/changelog/notes.md", true],
   ];
-  for (const candidate of candidates) {
+  for (const [candidate, expected] of candidates) {
     const draft = engine.stageBuild("Release tools", [], "plugin") as { id: string };
     engine.validateDraft(draft.id, JSON.stringify(plugin));
-    const request = engine.draftRequest(draft.id, "Mention the tag", { revise: true }) as { shared: { path: string }[]; omitted: { path: string }[] };
-    // The folders whose skill files the request showed, read from what it shared.
-    const shownFolders = request.shared.filter((file) => file.path.endsWith("/SKILL.md")).map((file) => file.path.slice(0, -"SKILL.md".length));
-    const expected = shownFolders.some((folder) => candidate.startsWith(folder)) && !request.omitted.some((file) => file.path === candidate);
+    const request = engine.draftRequest(draft.id, "Mention the tag", { revise: true }) as { shared: { path: string }[] };
+    assert.deepEqual(request.shared.map((file) => file.path).sort(), ["skills/changelog/SKILL.md", "skills/release-notes/SKILL.md", "skills/release-notes/reference/format.md"]);
     const text = candidate.endsWith("SKILL.md") ? skillText("changelog", "Name the tag.\n") : candidate.endsWith(".json") ? "{}\n" : "Name the tag first.\n";
     const reply = { fix: true, name: "release-tools", description: "Release helpers.", files: [
       { path: "skills/release-notes/SKILL.md", text: skillText("release-notes", "Name the tag first.\n") },
