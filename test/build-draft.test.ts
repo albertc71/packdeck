@@ -491,6 +491,15 @@ test("a refused draft step keeps its own reason when the write lock, its candida
     fs.rmSync = remove;
   }
   assert.ok(fs.existsSync(candidate));
+  // An AI request refused as busy prints its message as it stands. The ask: requests never carry paths outside the
+  // draft, so the refusal names the lock within the Packdeck folder and keeps its retry guidance.
+  for (const ask of [{}, { review: "security" as const }]) {
+    assert.throws(() => engine.draftRequest(draft.id, undefined, ask), (error: Error) => {
+      assert.equal(error.message, "Packdeck is writing this library; try again. If no Packdeck process is running, inspect .write-lock in the Packdeck folder");
+      assert.ok(!error.message.includes(home) && !error.message.includes(env.PACKDECK_HOME));
+      return true;
+    });
+  }
   // The claim this write makes to recover the lock cannot be closed: the step is still refused as busy, and the claim
   // is removed, so the live writer's lock is not left looking claimed.
   const open = fs.openSync;

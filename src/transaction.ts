@@ -3,8 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { removeTree } from "./remove-tree.ts";
 
-function busy(lock: string): never {
-  throw new Error(`Packdeck is writing this library; try again. If no Packdeck process is running, inspect ${lock}`);
+// The lock is named within the Packdeck folder, never by its full path: a refused AI request prints this message as
+// it stands, and requests never carry the person's own folders.
+function busy(): never {
+  throw new Error("Packdeck is writing this library; try again. If no Packdeck process is running, inspect .write-lock in the Packdeck folder");
 }
 
 // How many writes this process is running. A lock this process owns while it runs none is one a finished write
@@ -28,7 +30,7 @@ function recoverDeadWriter(home: string, lock: string): boolean {
   try {
     fd = fs.openSync(claim, "wx");
   } catch {
-    return busy(lock);
+    return busy();
   }
   let moved = false;
   let closed = false;
@@ -41,8 +43,8 @@ function recoverDeadWriter(home: string, lock: string): boolean {
   };
   try {
     const owner = JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")) as { pid: number };
-    if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return busy(lock);
-    if ((owner.pid !== process.pid || held > 0) && alive(owner.pid)) return busy(lock);
+    if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return busy();
+    if ((owner.pid !== process.pid || held > 0) && alive(owner.pid)) return busy();
     const retired = path.join(home, `.retired-lock-${randomUUID()}`);
     close();
     fs.renameSync(lock, retired);
@@ -80,7 +82,7 @@ export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrou
       try {
         fs.renameSync(candidate, lock);
       } catch (next) {
-        if (fs.existsSync(lock)) return busy(lock);
+        if (fs.existsSync(lock)) return busy();
         throw next;
       }
     }
