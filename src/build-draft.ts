@@ -288,7 +288,7 @@ export function validateBuild(home: string, id: string, raw: unknown): BuildDraf
     const written = buildInventory(files);
     const wanted = merged.map((file) => file.path).sort();
     if (written.length !== wanted.length || written.some((name, index) => name !== wanted[index])) throw new PackdeckError("invalid reply: this computer cannot keep every file name as written");
-    const preview = describeTree(home, id, BUILT_SOURCE, false, null, packId, BUILT_AUTHOR, null, null, null, "", folder);
+    const preview = describeTree(home, id, BUILT_SOURCE, false, null, packId, BUILT_AUTHOR, null, null, null, "", undefined, folder);
     checkKind(preview, reply, draft.buildKind);
     preview.filesFolder = folder;
     preview.keepsAll = true;

@@ -3,6 +3,8 @@ import { fileStep, PackdeckError } from "./store.ts";
 import type { AgentId } from "./types.ts";
 
 export const FILES_REPLY_LIMITS = { files: 40, fileBytes: 128 * 1024, totalBytes: 512 * 1024, replyBytes: 1024 * 1024 };
+// A reply pasted to validate a draft, or the reply a Send hands to that same step.
+export const PASTED_DRAFT_BYTES = 65536;
 export const REVIEW_REPLY_LIMITS = { findings: 200, messageChars: 1000, replyBytes: 256 * 1024 };
 
 export interface FilesReply {

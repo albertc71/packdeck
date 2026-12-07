@@ -1,10 +1,12 @@
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
-import { homesFromEnv, packDir, pluginSlug } from "./paths.ts";
+import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
+import { configHarnessesForRoot, homesFromEnv, packDir, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { quarantineSkill, restoreQuarantinedSkill } from "./quarantine.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
   commandLimit,
@@ -16,33 +18,77 @@ import {
   fileStep,
   loadPacks,
   loadProfiles,
+  loadQuarantine,
   loadSettings,
+  loadState,
   loadSwitches,
+  loadTags,
+  normalizeTags,
   saveSettings,
+  saveTags,
   profileSkills,
   removeTree,
   saveProfiles,
   saveSwitches,
   scanInstalled,
 } from "./store.ts";
-import type { AgentId, ApplyOptions, ApplyReport, Homes, Profile, SkillRecord } from "./types.ts";
+import type { AgentId, ApplyReport, HarnessId, Homes, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 import { withWriteLock } from "./transaction.ts";
-import { cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
+import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, inspectBuild, reviewFilesOfBuild, stageBuild, validateBuild } from "./build-draft.ts";
 import { agentLabels, assertNoCredential, filesText, findingsText, finishRequest, type DraftRequest } from "./draft-requests.ts";
-import { parseReplyText } from "./replies.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
+import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from "./accounts.ts";
+import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
+import { createRunner } from "./ai-runner.ts";
+import { antigravityLogin, antigravitySignedIn, findAgy, type AgyProgram } from "./antigravity.ts";
+import { parseReplyText, PASTED_DRAFT_BYTES } from "./replies.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
+  // Packdeck's own sign-ins; without it every AI route is off.
+  accountsHome?: string;
+  endpoints?: Endpoints;
+  // The installed Antigravity program; without it the Antigravity route is off.
+  agy?: () => AgyProgram | null;
+}
+
+export interface SendRecord {
+  route: string;
+  model: string;
+  prompt: { id: "send"; version: number; sha256: string };
+  request: { prompt: { id: string; version: number }; sha256: string };
+  replySha256: string;
+  usage: Record<string, number> | null;
+  sentAt: number;
+}
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+// The JSON file a draft lives in: a mix is one file, a staged import has a folder.
+function draftFile(home: string, id: string): string | null {
+  if (!/^[0-9a-f-]{36}$/.test(id)) throw new PackdeckError("invalid draft id");
+  for (const file of [path.join(home, "drafts", `${id}.json`), path.join(home, "drafts", id, "draft.json")]) {
+    if (fs.existsSync(file)) return file;
+  }
+  return null;
 }
 
 export function openEngine(options: EngineOptions) {
   // The CLI and the desktop app both open the engine here, before any draft step: a failure names the step and its
   // system code, never the home folder's path.
   fileStep("set up the Packdeck folder", () => ensureHome(options.home));
+  let accounts: AccountStore | undefined;
+  const accountStore = (): AccountStore => {
+    if (!options.accountsHome) throw new PackdeckError("no Packdeck accounts folder is set");
+    accounts ??= openAccounts(options.accountsHome, options.home);
+    return accounts;
+  };
+  const runner = () => createRunner({ accounts: options.accountsHome ? accountStore() : null, endpoints: options.endpoints, agy: options.agy });
   const engine = {
     add(source: string, skillFolders: string[] = []) {
       return addPackAtomic(options.home, source, skillFolders);
@@ -50,8 +96,8 @@ export function openEngine(options: EngineOptions) {
     stageMix(name: string, profiles: string[]) {
       return stageMix(options.home, options.homes.skillRoots, name, profiles);
     },
-    stageImport(source: string, started?: (id: string) => void) {
-      return stageImport(options.home, source, started);
+    stageImport(source: string, started?: (id: string) => void, entry?: string) {
+      return stageImport(options.home, source, started, entry === undefined ? {} : { entry });
     },
     stageFolder(source: string, started?: (id: string) => void) {
       return stageFolder(options.home, source, started);
@@ -94,8 +140,9 @@ export function openEngine(options: EngineOptions) {
         const label = choice.member.skillName ? "Single skill" : "Whole pack";
         return { code: choice.code, label: github ? `${label} ${choice.member.skillName ? `${choice.member.skillName} (${pack.id})` : pack.id}` : `${label} ${choice.code}` };
       });
-      const prompt = draft.kind === "mix" ? { prompt: renderPrompt("mix", { request: text, choices: choices.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }) } : {};
-      return { request: text, choices, response: { selection: ["selection codes"] }, ...prompt };
+      // The sha256 binds a Send to exactly this text: send renders it again and refuses any other.
+      const prompt = draft.kind === "mix" ? renderPrompt("mix", { request: text, choices: choices.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }) : null;
+      return { request: text, choices, response: { selection: ["selection codes"] }, ...(prompt ? { prompt, sha256: sha256(prompt.text) } : {}) };
     },
     check(id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
       if (review !== undefined && (review === null || typeof review !== "object" || (review.kind !== "security" && review.kind !== "compatibility"))) throw new PackdeckError("--review needs security or compatibility");
@@ -111,8 +158,8 @@ export function openEngine(options: EngineOptions) {
       const kind = draftKind(options.home, id);
       if (kind === "build") return validateBuild(options.home, id, draft);
       const raw = typeof draft === "string" || Buffer.isBuffer(draft) ? draft : undefined;
-      if (raw !== undefined && Buffer.byteLength(raw) > 65536) throw new PackdeckError("draft is too large");
-      const value = raw !== undefined ? parseReplyText(raw, 65536) : draft;
+      if (raw !== undefined && Buffer.byteLength(raw) > PASTED_DRAFT_BYTES) throw new PackdeckError("draft is too large");
+      const value = raw !== undefined ? parseReplyText(raw, PASTED_DRAFT_BYTES) : draft;
       return kind === "import" ? validateImport(options.home, id, value) : validateMix(options.home, options.homes.skillRoots, id, value);
     },
     confirmDraft(id: string) {
@@ -125,6 +172,89 @@ export function openEngine(options: EngineOptions) {
       if (kind === null) return { cancelled: true };
       if (kind === "build") return cancelBuild(options.home, id);
       return kind === "import" ? cancelImport(options.home, id) : cancelMix(options.home, id);
+    },
+    routes() {
+      return runner().routes();
+    },
+    accounts() {
+      return accountStore().list();
+    },
+    async disconnect(id: string) {
+      return accountStore().remove(id);
+    },
+    connect(route: string, signIn: SignInOptions) {
+      if (!isRoute(route)) throw new PackdeckError("account connect needs codex, grok or antigravity");
+      const store = accountStore();
+      store.check();
+      const withEndpoints = { ...signIn, endpoints: signIn.endpoints ?? options.endpoints };
+      return route === "codex" ? connectCodex(store, withEndpoints) : connectGrok(store, withEndpoints);
+    },
+    // Antigravity keeps its own sign-in, one for the whole user; Packdeck only asks the program whether it is
+    // signed in, and runs the program's own Google sign-in when it is not.
+    async connectAntigravity(signal: AbortSignal): Promise<{ connected: "antigravity"; alreadySignedIn: boolean }> {
+      const program = options.agy?.() ?? null;
+      if (!program) throw new PackdeckError("the installed Antigravity program (agy) was not found; install Antigravity first");
+      if (signal.aborted) throw new PackdeckError("sign-in cancelled");
+      const folder = accountStore().antigravityFolder();
+      if (await antigravitySignedIn(program, folder, { signal })) return { connected: "antigravity", alreadySignedIn: true };
+      await antigravityLogin(program, folder, signal);
+      if (!(await antigravitySignedIn(program, folder, { signal }))) throw new PackdeckError("Antigravity is still not signed in");
+      return { connected: "antigravity", alreadySignedIn: false };
+    },
+    // A Send replaces only the copy and paste: the text sent is the one request showed for this sha256, and the
+    // reply goes through the same validate step as a pasted reply. The library lock is held only to read the
+    // request and to apply the reply, never across the call, so cancel can remove the draft while it runs.
+    async send(id: string, input: { agent: string; sha256: string; text: string; model?: string; signal?: AbortSignal; timeoutMs?: number }) {
+      const backend = runner().backend(input.agent);
+      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
+      const shown = () => {
+        // Send takes mix drafts only; a build draft's request goes through the person's own AI app.
+        if (draftKind(options.home, id) === "build") throw new PackdeckError("packdeck send takes only mix drafts; copy a build draft's request into your own AI app");
+        const request = engine.draftRequest(id, input.text) as { prompt?: { id: string; version: number; text: string }; sha256?: string };
+        if (!request.prompt) throw new PackdeckError("this draft's request has no prompt to send; copy its choices instead");
+        if (request.sha256 !== input.sha256) throw new PackdeckError("the request differs from the one shown for that sha256; run packdeck request again, read it, and send its sha256");
+        return request.prompt;
+      };
+      // An expired, changed or cancelled preview would refuse the reply, so it is refused before any allowance
+      // is spent: when the Send starts and again just before the call, after any wait for the sign-in.
+      const current = () => withWriteLock(options.home, () => {
+        const request = shown();
+        assertMixCurrent(options.home, options.homes.skillRoots, id);
+        return request;
+      });
+      const prompt = current();
+      const system = getPrompt("send");
+      const controller = new AbortController();
+      const forward = () => controller.abort();
+      input.signal?.addEventListener("abort", forward, { once: true });
+      if (input.signal?.aborted) controller.abort();
+      const watch = setInterval(() => { if (!draftFile(options.home, id)) controller.abort(); }, 200);
+      let result;
+      try {
+        // A mix reply is held to the same size as a pasted one, while it streams.
+        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes: PASTED_DRAFT_BYTES, purpose: { prompt: prompt.id, draft: "mix" }, beforeCall: () => { current(); } });
+      } catch (error) {
+        if (!draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
+        throw error;
+      } finally {
+        clearInterval(watch);
+        input.signal?.removeEventListener("abort", forward);
+      }
+      const reply = parseReplyText(result.text, PASTED_DRAFT_BYTES);
+      return withWriteLock(options.home, () => {
+        if (!draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
+        shown();
+        const record: SendRecord = {
+          route: result.route,
+          model: result.model,
+          prompt: { id: "send", version: system.version, sha256: sha256(system.text) },
+          request: { prompt: { id: prompt.id, version: prompt.version }, sha256: input.sha256 },
+          replySha256: sha256(result.text),
+          usage: result.usage,
+          sentAt: Date.now(),
+        };
+        return { draft: validateMix(options.home, options.homes.skillRoots, id, reply, record), send: record };
+      });
     },
     list() {
       const packs = loadPacks(options.home);
@@ -143,11 +273,25 @@ export function openEngine(options: EngineOptions) {
       saveProfiles(options.home, profiles);
       return profile;
     },
-    addToProfile(name: string, packId: string, skillName?: string): { profile: Profile; report: ApplyReport | null } {
+    addToProfile(name: string, packId: string, skillName?: string, relativePath?: string): { profile: Profile; report: ApplyReport | null } {
       const profiles = loadProfiles(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
-      profile.members.push(skillName === undefined ? { packId } : { packId, skillName });
+      appendProfileMember(profile, { packId, skillName, relativePath });
+      assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
+      const report = profile.on ? apply(options.home, options, { profiles }) : null;
+      saveProfiles(options.home, profiles);
+      return { profile, report };
+    },
+    addManyToProfile(name: string, items: Array<{ packId: string; skillName?: string; relativePath?: string }>): { profile: Profile; report: ApplyReport | null } {
+      const profiles = loadProfiles(options.home);
+      const profile = profiles.find((item) => item.name === name);
+      if (!profile) throw new PackdeckError(`no profile ${name}`);
+      for (const item of items) {
+        if (!hasProfileMember(profile, item)) {
+          appendProfileMember(profile, item);
+        }
+      }
       assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
       const report = profile.on ? apply(options.home, options, { profiles }) : null;
       saveProfiles(options.home, profiles);
@@ -181,43 +325,432 @@ export function openEngine(options: EngineOptions) {
     off(name: string): ApplyReport {
       return setProfile(options, name, false);
     },
-    skillSwitch(name: string, enabled: boolean, packId?: string): ApplyReport {
+    allProfilesOff(): ApplyReport {
+      const profiles = loadProfiles(options.home);
+      const previousProfiles = structuredClone(profiles);
+      for (const profile of profiles) profile.on = false;
+      const report = apply(options.home, options, { profiles, previousProfiles });
+      saveProfiles(options.home, profiles);
+      return report;
+    },
+    packSwitch(packId: string, enabled: boolean): ApplyReport {
+      const pack = loadPacks(options.home).find((item) => item.id === packId);
+      if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
+      if (pack.id.startsWith("installed:")) {
+        const inventory = engine.installed().filter((item) => item.packId === packId);
+        const targets = inventory.filter((item) => {
+          if (!enabled && item.system) return false;
+          return item.states.some((s) =>
+            s.canToggle && (enabled
+              ? s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined"
+              : s.status === "on" || s.status === "custom-external"),
+          );
+        });
+        if (targets.length === 0) return { clashes: clashes(options.home), effects: [], commands: [] };
+        return engine.toggleInstalledMany({
+          items: targets.map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" })),
+          enabled,
+        });
+      }
+      if (pack.libraryOnly) throw new PackdeckError(`${packId} is available in the library only`);
+      const remaining = loadSwitches(options.home).filter((item) => item.packId !== packId);
+      const changed = pack.skills
+        .filter((s) => enabled || !s.system)
+        .map((s) => ({ name: s.name, packId, enabled }));
+      const pending = [...remaining, ...changed];
+      const report = apply(options.home, options, { switches: pending });
+      saveSwitches(options.home, enabled ? remaining : pending);
+      return report;
+    },
+    allPacksOff(): ApplyReport {
+      const packs = loadPacks(options.home);
+      const inventory = engine.installed();
+      const installedItems = inventory
+        .filter((item) => !item.system && item.states.some((s) => s.canToggle && (s.status === "on" || s.status === "custom-external")))
+        .map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" as const }));
+      const installedReport = installedItems.length > 0
+        ? engine.toggleInstalledMany({ items: installedItems, enabled: false })
+        : null;
+      const libraryPacks = packs.filter((p) => !p.id.startsWith("installed:") && !p.libraryOnly);
+      const libraryPackIds = new Set(libraryPacks.map((p) => p.id));
+      const remaining = loadSwitches(options.home).filter((item) => !libraryPackIds.has(item.packId));
+      const libraryOff = libraryPacks.flatMap((p) =>
+        p.skills.filter((s) => !s.system).map((s) => ({ name: s.name, packId: p.id, enabled: false })),
+      );
+      if (libraryOff.length === 0) {
+        return installedReport ?? { clashes: clashes(options.home), effects: [], commands: [] };
+      }
+      const pending = [...remaining, ...libraryOff];
+      const libraryReport = apply(options.home, options, { switches: pending });
+      saveSwitches(options.home, pending);
+      if (!installedReport) return libraryReport;
+      return {
+        clashes: libraryReport.clashes,
+        effects: [...new Set([...installedReport.effects, ...libraryReport.effects])],
+        commands: [...installedReport.commands, ...libraryReport.commands],
+      };
+    },
+    skillSwitch(name: string, enabled: boolean, packId?: string, opts?: { harness?: HarnessId; path?: string }): ApplyReport {
       const skills = loadPacks(options.home)
         .flatMap((pack) => pack.skills)
-        .filter((skill) => skill.name === name && (!packId || skill.packId === packId));
+        .filter((skill) => {
+          if (skill.name !== name) return false;
+          if (packId && skill.packId !== packId) return false;
+          if (opts?.path && skill.relativePath !== opts.path) return false;
+          if (opts?.harness && !skillRootMeta(skill).harnesses.includes(opts.harness)) return false;
+          return true;
+        });
       if (skills.length === 0) throw new PackdeckError(packId ? `no skill ${name} in ${packId}` : `no skill ${name}`);
       if (!packId && new Set(skills.map((skill) => skill.directory)).size > 1 && new Set(skills.map((skill) => fileHash(skill))).size > 1) {
         throw new PackdeckError(`${name} names more than one skill; pass --pack`);
       }
       const chosen = new Set(skills.map((skill) => skill.packId));
-      if (chosen.has("installed:grok")) {
+      if (!opts?.harness && chosen.has("installed:grok")) {
         const guidance = !packId && chosen.size > 1 ? "; use --pack to select a supported copy" : "";
         throw new PackdeckError(`Grok skill switching is unavailable to protect existing settings${guidance}`);
       }
-      const switches = loadSwitches(options.home).filter((item) => item.name !== name || !chosen.has(item.packId));
-      for (const id of chosen) switches.push({ name, packId: id, enabled });
-      const report = apply(options.home, options, { switches });
-      saveSwitches(options.home, switches);
+      if (opts?.harness) {
+        return engine.skillSwitchMany(
+          skills.map((skill) => ({
+            packId: skill.packId,
+            relativePath: skill.relativePath,
+            name: skill.name,
+            harness: opts.harness,
+            enabled,
+          })),
+        );
+      }
+      const installedTargets = skills.filter((skill) => skill.packId.startsWith("installed:"));
+      const libraryTargets = skills.filter((skill) => !skill.packId.startsWith("installed:"));
+      const installedReport = installedTargets.length > 0
+        ? engine.toggleInstalledMany({
+            items: installedTargets.map((skill) => ({
+              packId: skill.packId,
+              relativePath: skill.relativePath ?? path.basename(skill.directory),
+              harness: "all",
+            })),
+            enabled,
+          })
+        : null;
+      if (libraryTargets.length === 0 && installedReport) return installedReport;
+      const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
+      const remaining = loadSwitches(options.home).filter((item) => item.name !== name || !libraryPackIds.has(item.packId));
+      const pending = [...remaining];
+      for (const id of libraryPackIds) pending.push({ name, packId: id, enabled });
+      const report = apply(options.home, options, { switches: pending });
+      saveSwitches(options.home, enabled ? remaining : pending);
+      if (!installedReport) return report;
+      return {
+        clashes: report.clashes,
+        effects: [...new Set([...installedReport.effects, ...report.effects])],
+        commands: [...installedReport.commands, ...report.commands],
+      };
+    },
+    skillSwitchMany(targets: Array<{ packId: string; relativePath?: string; name: string; harness?: HarnessId; enabled: boolean }>): ApplyReport {
+      const allSkills = scanInstalled(options.homes, options.home);
+      const packs = loadPacks(options.home);
+      const allPackSkills = packs.flatMap((pack) => pack.skills);
+      const quarantineEntries = loadQuarantine(options.home);
+
+      const configOps: SkillSwitch[] = [];
+      const quarantineOps: Array<{ skill: SkillRecord; enabled: boolean }> = [];
+
+      for (const target of targets) {
+        const matches = allPackSkills.filter(
+          (skill) => skill.packId === target.packId && skill.name === target.name && (!target.relativePath || skill.relativePath === target.relativePath),
+        );
+        if (matches.length === 0) throw new PackdeckError(`no skill ${target.name} in ${target.packId}`);
+        for (const skill of matches) {
+          const harness = target.harness;
+          const rel = skill.relativePath ?? path.basename(skill.directory);
+          const { harnesses, configHarnesses: allowedConfig } = skillRootMeta(skill);
+          if (harness && !harnesses.includes(harness)) {
+            throw new PackdeckError(`${skill.name} in ${skill.packId} is not loaded by ${harness}`);
+          }
+          const isQuarantined = quarantineEntries.some((e) => e.packId === skill.packId && e.relativePath === rel);
+          if (target.enabled && isQuarantined) {
+            quarantineOps.push({ skill, enabled: true });
+            const toEnableConfig = harness
+              ? (allowedConfig.includes(harness) ? [harness] : [])
+              : allowedConfig;
+            for (const cfgHarness of toEnableConfig) {
+              configOps.push({
+                packId: skill.packId,
+                name: skill.name,
+                ...(skill.relativePath ? { relativePath: skill.relativePath } : {}),
+                harness: cfgHarness,
+                enabled: true,
+              });
+            }
+            continue;
+          }
+          const usesConfig = harness ? allowedConfig.includes(harness) : allowedConfig.length > 0;
+          if (usesConfig) {
+            configOps.push({
+              packId: skill.packId,
+              name: skill.name,
+              ...(skill.relativePath ? { relativePath: skill.relativePath } : {}),
+              ...(harness ? { harness } : {}),
+              enabled: target.enabled,
+            });
+          } else {
+            quarantineOps.push({ skill, enabled: target.enabled });
+          }
+        }
+      }
+
+      const appliedQuarantine: Array<{ entry: QuarantineEntry; action: "quarantine" | "restore" }> = [];
+      let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
+      try {
+        for (const op of quarantineOps) {
+          const rel = op.skill.relativePath ?? path.basename(op.skill.directory);
+          if (!op.enabled) {
+            const existing = loadQuarantine(options.home).find((e) => e.packId === op.skill.packId && e.relativePath === rel);
+            if (!existing) {
+              const entry = quarantineSkill(options.home, op.skill, allSkills, options.allowRoots);
+              appliedQuarantine.push({ entry, action: "quarantine" });
+            }
+          } else {
+            const existing = loadQuarantine(options.home).find((e) => e.packId === op.skill.packId && e.relativePath === rel);
+            if (existing) {
+              restoreQuarantinedSkill(options.home, existing, options.allowRoots);
+              appliedQuarantine.push({ entry: existing, action: "restore" });
+            }
+          }
+        }
+
+        if (quarantineOps.some((op) => op.enabled)) {
+          scanInstalled(options.homes, options.home);
+        }
+
+        if (configOps.length > 0) {
+          const existingSwitches = loadSwitches(options.home);
+          const matchesOp = (item: SkillSwitch, op: SkillSwitch) => {
+            if (item.packId !== op.packId || item.name !== op.name) return false;
+            if (op.enabled) {
+              return (!item.relativePath || !op.relativePath || item.relativePath === op.relativePath) &&
+                (!item.harness || !op.harness || item.harness === op.harness);
+            }
+            return (item.relativePath ?? "") === (op.relativePath ?? "") && (item.harness ?? "") === (op.harness ?? "");
+          };
+          const remaining: SkillSwitch[] = [];
+          for (const item of existingSwitches) {
+            const matched = configOps.filter((op) => matchesOp(item, op));
+            if (matched.length === 0) {
+              remaining.push(item);
+              continue;
+            }
+            if (!item.harness && !item.enabled && matched.some((op) => op.enabled && op.harness)) {
+              const enabledHarnesses = new Set(matched.filter((op) => op.enabled && op.harness).map((op) => op.harness!));
+              for (const other of configHarnessesForRoot(item.packId)) {
+                if (!enabledHarnesses.has(other)) remaining.push({ ...item, harness: other });
+              }
+            }
+          }
+          const pending = [...remaining, ...configOps];
+          report = apply(options.home, options, { switches: pending });
+          const saved = pending.filter((item) => !item.enabled);
+          saveSwitches(options.home, saved);
+        }
+      } catch (error) {
+        const rollbackErrors: unknown[] = [];
+        for (const done of [...appliedQuarantine].reverse()) {
+          try {
+            if (done.action === "quarantine") {
+              restoreQuarantinedSkill(options.home, done.entry, options.allowRoots);
+            } else {
+              quarantineSkill(options.home, {
+                packId: done.entry.packId,
+                name: done.entry.name,
+                author: "already on this computer",
+                directory: done.entry.originalPath,
+                rootId: done.entry.rootId,
+                relativePath: done.entry.relativePath,
+                isSymlink: done.entry.isSymlink,
+                symlinkTarget: done.entry.symlinkTarget,
+              }, allSkills, options.allowRoots);
+            }
+          } catch (rollbackError) {
+            rollbackErrors.push(rollbackError);
+          }
+        }
+        if (rollbackErrors.length > 0) {
+          throw new AggregateError([error, ...rollbackErrors], `Toggle failed and quarantine rollback had errors: ${[error, ...rollbackErrors].map((e) => (e instanceof Error ? e.message : String(e))).join("; ")}`);
+        }
+        throw error;
+      }
+
+      if (quarantineOps.length > 0) {
+        scanInstalled(options.homes, options.home);
+      }
       return report;
     },
-    read(packId: string, skillName: string, file?: string): { files: string[]; text?: string } {
-      const skill = findSkill(options.home, packId, skillName);
+    installed(filters?: { harness?: string; status?: string }): InstalledSkillView[] {
+      const skills = scanInstalled(options.homes, options.home);
+      let items = buildInstalledInventory(options.homes, options.home, skills);
+      if (filters?.harness && filters.harness !== "all") {
+        items = items.filter((item) => item.harnesses.includes(filters.harness as HarnessId));
+      }
+      if (filters?.status && filters.status !== "all") {
+        items = items.filter((item) => {
+          const relevant = filters.harness && filters.harness !== "all"
+            ? item.states.filter((s) => s.harness === filters.harness)
+            : item.states;
+          if (filters.status === "on") return relevant.some((s) => s.status === "on");
+          if (filters.status === "off") return relevant.some((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined");
+          if (filters.status === "external-off") return relevant.some((s) => s.status === "off-external");
+          return true;
+        });
+      }
+      return items;
+    },
+    toggleInstalledSkill(input: { packId: string; relativePath: string; harness?: HarnessId | "all"; enabled: boolean }): ApplyReport {
+      const items = engine.installed();
+      const item = items.find((entry) => entry.packId === input.packId && entry.relativePath === input.relativePath);
+      if (!item) throw new PackdeckError(`no installed skill at ${input.packId}:${input.relativePath}`);
+      if (input.harness && input.harness !== "all") {
+        const state = item.states.find((s) => s.harness === input.harness);
+        if (!state) throw new PackdeckError(`${item.name} is not loaded by ${input.harness}`);
+        if (!state.canToggle) throw new PackdeckError(state.detail ?? `${item.name} is read-only for ${input.harness}`);
+        return engine.skillSwitchMany([{ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: input.harness, enabled: input.enabled }]);
+      }
+      const toggleable = item.states.filter((s) => s.canToggle);
+      if (toggleable.length === 0) {
+        throw new PackdeckError(item.states[0]?.detail ?? `${item.name} is read-only`);
+      }
+      return engine.skillSwitchMany(
+        toggleable.map((s) => ({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled })),
+      );
+    },
+    toggleInstalledMany(input: { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean }): ApplyReport {
+      const inventory = engine.installed();
+      const ops: Array<{ packId: string; relativePath: string; name: string; harness: HarnessId; enabled: boolean }> = [];
+      for (const req of input.items) {
+        const item = inventory.find((entry) => entry.packId === req.packId && entry.relativePath === req.relativePath);
+        if (!item) continue;
+        if (!input.enabled && item.system && !req.harness) continue;
+        const states = req.harness && req.harness !== "all"
+          ? item.states.filter((s) => s.harness === req.harness && s.canToggle)
+          : item.states.filter((s) => s.canToggle);
+        for (const s of states) {
+          ops.push({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled });
+        }
+      }
+      if (ops.length === 0) {
+        if (input.items.length === 1 && input.items[0].harness === "all") {
+          const single = inventory.find((entry) => entry.packId === input.items[0].packId && entry.relativePath === input.items[0].relativePath);
+          if (single) throw new PackdeckError(single.states[0]?.detail ?? `${single.name} is read-only`);
+        }
+        return { clashes: clashes(options.home), effects: [], commands: [] };
+      }
+      return engine.skillSwitchMany(ops);
+    },
+    addCustomSkillRoot(folderPath: string) {
+      const resolved = path.resolve(folderPath);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+        throw new PackdeckError(`Folder does not exist: ${folderPath}`);
+      }
+      const existingRoots = [
+        options.home,
+        options.homes.claude,
+        options.homes.codex,
+        options.homes.gemini,
+        options.homes.grok,
+        ...options.homes.skillRoots.map((r) => path.resolve(r.path)),
+      ];
+      if (existingRoots.some((root) => pathsOverlap(resolved, root))) {
+        throw new PackdeckError(`Custom folder overlaps an existing Packdeck or agent folder: ${resolved}`);
+      }
+      const current = loadSettings(options.home);
+      const existing = current.customSkillRoots ?? [];
+      const slug = path.basename(resolved).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "folder";
+      let id = `custom-${slug}`;
+      let n = 2;
+      while (options.homes.skillRoots.some((r) => r.id === id) || existing.some((r) => r.id === id)) {
+        id = `custom-${slug}-${n++}`;
+      }
+      const next = [...existing, { id, path: resolved }];
+      saveSettings(options.home, { ...current, customSkillRoots: next });
+      options.homes.skillRoots.push({ id, path: resolved, harnesses: ["custom"], configHarnesses: [], custom: true });
+      if (!options.allowRoots.includes(resolved)) options.allowRoots.push(resolved);
+      return engine.scan();
+    },
+    removeCustomSkillRoot(id: string) {
+      if (loadQuarantine(options.home).some((entry) => entry.rootId === id)) {
+        throw new PackdeckError(`Restore quarantined skills in ${id} before removing the folder`);
+      }
+      const current = loadSettings(options.home);
+      const existing = current.customSkillRoots ?? [];
+      const next = existing.filter((r) => r.id !== id);
+      saveSettings(options.home, { ...current, customSkillRoots: next });
+      options.homes.skillRoots = options.homes.skillRoots.filter((r) => r.id !== id);
+      return engine.scan();
+    },
+    read(packId: string, skillName: string, file?: string, relativePath?: string): { files: string[]; text?: string } {
+      const skill = findSkill(options.home, packId, skillName, relativePath);
       const files = listSkillFiles(skill.directory);
       if (!file) return { files };
       return { files, text: readSkillFile(skill.directory, file) };
     },
     status() {
+      const settings = loadSettings(options.home);
       return {
         profiles: loadProfiles(options.home),
         clashes: clashes(options.home),
         switches: loadSwitches(options.home),
-        singleSkillSwitch: loadSettings(options.home).singleSkillSwitch,
+        tags: loadTags(options.home),
+        singleSkillSwitch: settings.singleSkillSwitch,
+        batchLibrarySwitch: settings.batchLibrarySwitch ?? "on",
+        customSkillRoots: settings.customSkillRoots ?? [],
       };
+    },
+    setBatchLibrarySwitch(enabled: boolean): { batchLibrarySwitch: "on" | "off" } {
+      const before = loadSettings(options.home);
+      const next = enabled ? "on" : "off";
+      saveSettings(options.home, { ...before, batchLibrarySwitch: next });
+      return { batchLibrarySwitch: next };
+    },
+    setTags(key: string, tags: string[]) {
+      const k = key.trim();
+      if (!k) throw new PackdeckError("invalid skill key");
+      if (!Array.isArray(tags)) throw new PackdeckError("tags must be a list");
+      const current = loadTags(options.home);
+      const normalized = normalizeTags(tags);
+      if (normalized.length > 0) current[k] = normalized;
+      else delete current[k];
+      saveTags(options.home, current);
+      const allTags = loadTags(options.home);
+      return { key: k, tags: allTags[k] ?? [], allTags };
+    },
+    batchTags(keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) {
+      if (!Array.isArray(keys)) throw new PackdeckError("keys must be a list");
+      const uniqueKeys = [...new Set(keys.map((item) => (typeof item === "string" ? item.trim() : "")).filter(Boolean))];
+      if (uniqueKeys.length === 0) throw new PackdeckError("select at least one skill");
+      const current = loadTags(options.home);
+      if (ops.set !== undefined) {
+        if (!Array.isArray(ops.set)) throw new PackdeckError("tags must be a list");
+        const normalized = normalizeTags(ops.set);
+        for (const k of uniqueKeys) {
+          if (normalized.length > 0) current[k] = normalized;
+          else delete current[k];
+        }
+      } else {
+        const toAdd = normalizeTags(ops.add ?? []);
+        const toRemove = new Set(normalizeTags(ops.remove ?? []).map((item) => item.toLowerCase()));
+        for (const k of uniqueKeys) {
+          const existing = (current[k] ?? []).filter((item) => !toRemove.has(item.toLowerCase()));
+          const next = normalizeTags([...existing, ...toAdd]);
+          if (next.length > 0) current[k] = next;
+          else delete current[k];
+        }
+      }
+      saveTags(options.home, current);
+      return { updated: uniqueKeys.length, allTags: loadTags(options.home) };
     },
     setSingleSkillSwitch(enabled: boolean): ApplyReport {
       const before = loadSettings(options.home);
       const next = enabled ? "on" : "off";
-      saveSettings(options.home, { singleSkillSwitch: next });
+      saveSettings(options.home, { ...before, singleSkillSwitch: next });
       try {
         return apply(options.home, options, { previousSingleSkillSwitch: before.singleSkillSwitch === "on" });
       } catch (error) {
@@ -229,9 +762,12 @@ export function openEngine(options: EngineOptions) {
       return fingerprint(options.homes.skillRoots.map((root) => root.path));
     },
     restore() {
-      restore(options.home, options);
+      const failed = restore(options.home, options);
       saveProfiles(options.home, loadProfiles(options.home).map((profile) => ({ ...profile, on: false })));
       saveSwitches(options.home, []);
+      if (failed.length > 0) {
+        throw new PackdeckError(`Restored settings, but ${failed.length} quarantined folder(s) stayed in disabled: ${failed.map((f) => `${f.entry.name} (${f.error})`).join("; ")}`);
+      }
     },
   };
   // A draft step's file system failure is named by the step and the system's error code, never by a path: a draft's
@@ -244,12 +780,25 @@ export function openEngine(options: EngineOptions) {
     scan: () => withWriteLock(options.home, () => engine.scan()),
     createProfile: (...args: Parameters<typeof engine.createProfile>) => withWriteLock(options.home, () => engine.createProfile(...args)),
     addToProfile: (...args: Parameters<typeof engine.addToProfile>) => withWriteLock(options.home, () => engine.addToProfile(...args)),
+    addManyToProfile: (...args: Parameters<typeof engine.addManyToProfile>) => withWriteLock(options.home, () => engine.addManyToProfile(...args)),
+    setTags: (...args: Parameters<typeof engine.setTags>) => withWriteLock(options.home, () => engine.setTags(...args)),
+    batchTags: (...args: Parameters<typeof engine.batchTags>) => withWriteLock(options.home, () => engine.batchTags(...args)),
     removeFromProfile: (...args: Parameters<typeof engine.removeFromProfile>) => withWriteLock(options.home, () => engine.removeFromProfile(...args)),
     removePack: (...args: Parameters<typeof engine.removePack>) => withWriteLock(options.home, () => engine.removePack(...args)),
     on: (...args: Parameters<typeof engine.on>) => withWriteLock(options.home, () => engine.on(...args)),
     off: (...args: Parameters<typeof engine.off>) => withWriteLock(options.home, () => engine.off(...args)),
+    allProfilesOff: () => withWriteLock(options.home, () => engine.allProfilesOff()),
+    packSwitch: (...args: Parameters<typeof engine.packSwitch>) => withWriteLock(options.home, () => engine.packSwitch(...args)),
+    allPacksOff: () => withWriteLock(options.home, () => engine.allPacksOff()),
     skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => withWriteLock(options.home, () => engine.skillSwitch(...args)),
+    skillSwitchMany: (...args: Parameters<typeof engine.skillSwitchMany>) => withWriteLock(options.home, () => engine.skillSwitchMany(...args)),
+    installed: (...args: Parameters<typeof engine.installed>) => withWriteLock(options.home, () => engine.installed(...args)),
+    toggleInstalledSkill: (...args: Parameters<typeof engine.toggleInstalledSkill>) => withWriteLock(options.home, () => engine.toggleInstalledSkill(...args)),
+    toggleInstalledMany: (...args: Parameters<typeof engine.toggleInstalledMany>) => withWriteLock(options.home, () => engine.toggleInstalledMany(...args)),
+    addCustomSkillRoot: (...args: Parameters<typeof engine.addCustomSkillRoot>) => withWriteLock(options.home, () => engine.addCustomSkillRoot(...args)),
+    removeCustomSkillRoot: (...args: Parameters<typeof engine.removeCustomSkillRoot>) => withWriteLock(options.home, () => engine.removeCustomSkillRoot(...args)),
     setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => withWriteLock(options.home, () => engine.setSingleSkillSwitch(...args)),
+    setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => withWriteLock(options.home, () => engine.setBatchLibrarySwitch(...args)),
     restore: () => withWriteLock(options.home, () => engine.restore()),
     stageMix: (...args: Parameters<typeof engine.stageMix>) => draftStep("stage the mix", () => engine.stageMix(...args)),
     stageFolder: (...args: Parameters<typeof engine.stageFolder>) => draftStep("stage the folder", () => engine.stageFolder(...args)),
@@ -309,10 +858,14 @@ function reviewRequest(home: string, id: string, kind: "import" | "build" | "mix
 
 export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
   commandLimit(env);
-  const homes = homesFromEnv(env);
+  const baseHomes = homesFromEnv(env);
+  const settings = loadSettings(baseHomes.packdeck);
+  const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
   const allowRoots = [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...homes.skillRoots.map((root) => root.path)];
   return openEngine({
     home: homes.packdeck,
+    accountsHome: accountsHomeFromEnv(env),
+    agy: () => findAgy(env),
     homes,
     allowRoots,
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
@@ -711,10 +1264,10 @@ function setProfile(options: EngineOptions, name: string, on: boolean): ApplyRep
   return report;
 }
 
-function findSkill(home: string, packId: string, skillName: string): SkillRecord {
+function findSkill(home: string, packId: string, skillName: string, relativePath?: string): SkillRecord {
   const pack = loadPacks(home).find((item) => item.id === packId);
   if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
-  const skill = pack.skills.find((item) => item.name === skillName);
+  const skill = pack.skills.find((item) => item.name === skillName && (!relativePath || item.relativePath === relativePath));
   if (!skill) throw new PackdeckError(`no skill ${skillName} in ${packId}`);
   return skill;
 }
@@ -722,6 +1275,23 @@ function findSkill(home: string, packId: string, skillName: string): SkillRecord
 function fileHash(skill: SkillRecord): string {
   const file = path.join(skill.directory, "SKILL.md");
   return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : skill.directory;
+}
+
+function hasProfileMember(profile: Profile, item: { packId: string; skillName?: string; relativePath?: string }): boolean {
+  if (item.skillName === undefined) {
+    return profile.members.some((m) => m.packId === item.packId && m.skillName === undefined);
+  }
+  return profile.members.some((m) => m.packId === item.packId && (m.skillName === undefined || m.skillName === item.skillName));
+}
+
+function appendProfileMember(profile: Profile, item: { packId: string; skillName?: string; relativePath?: string }): void {
+  profile.members.push(
+    item.skillName === undefined
+      ? { packId: item.packId }
+      : item.relativePath === undefined
+        ? { packId: item.packId, skillName: item.skillName }
+        : { packId: item.packId, skillName: item.skillName, relativePath: item.relativePath },
+  );
 }
 
 export type { Homes };

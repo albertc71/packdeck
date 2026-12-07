@@ -1,7 +1,68 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { Homes } from "./types.ts";
+import type { HarnessId, Homes, SkillRoot } from "./types.ts";
+
+interface SkillRootSpec {
+  id: string;
+  relPath: string[];
+  envVar: string;
+  harnesses: HarnessId[];
+  configHarnesses: HarnessId[];
+  system?: boolean;
+}
+
+const SKILL_ROOT_SPECS: SkillRootSpec[] = [
+  { id: "claude", relPath: [".claude", "skills"], envVar: "PACKDECK_CLAUDE_SKILLS", harnesses: ["claude", "grok"], configHarnesses: ["claude"] },
+  { id: "agents", relPath: [".agents", "skills"], envVar: "PACKDECK_AGENTS_SKILLS", harnesses: ["codex", "antigravity", "grok"], configHarnesses: ["codex"] },
+  { id: "grok", relPath: [".grok", "skills"], envVar: "PACKDECK_GROK_SKILLS", harnesses: ["grok"], configHarnesses: [] },
+  { id: "codex", relPath: [".codex", "skills"], envVar: "PACKDECK_CODEX_SKILLS", harnesses: ["codex"], configHarnesses: ["codex"] },
+  { id: "gemini", relPath: [".gemini", "config", "skills"], envVar: "PACKDECK_GEMINI_SKILLS", harnesses: ["antigravity"], configHarnesses: ["antigravity"] },
+  { id: "cursor", relPath: [".cursor", "skills"], envVar: "PACKDECK_CURSOR_SKILLS", harnesses: ["cursor", "grok"], configHarnesses: [] },
+  { id: "cursor-system", relPath: [".cursor", "skills-cursor"], envVar: "PACKDECK_CURSOR_SYSTEM_SKILLS", harnesses: ["cursor"], configHarnesses: [], system: true },
+  { id: "pi", relPath: [".pi", "agent", "skills"], envVar: "PACKDECK_PI_SKILLS", harnesses: ["pi"], configHarnesses: [] },
+];
+
+const SPEC_BY_ID = new Map(SKILL_ROOT_SPECS.map((spec) => [spec.id, spec]));
+
+export function harnessesForRoot(rootId: string): HarnessId[] {
+  return SPEC_BY_ID.get(rootId)?.harnesses ?? ["custom"];
+}
+
+export function configHarnessesForRoot(packId: string): HarnessId[] {
+  if (!packId.startsWith("installed:")) return ["claude", "codex", "antigravity"];
+  const rootId = packId.slice("installed:".length);
+  return SPEC_BY_ID.get(rootId)?.configHarnesses ?? [];
+}
+
+export function skillRootMeta(skill: { packId: string; rootId?: string; harnesses?: HarnessId[] }): {
+  rootId: string;
+  harnesses: HarnessId[];
+  configHarnesses: HarnessId[];
+} {
+  const rootId = skill.rootId ?? (skill.packId.startsWith("installed:") ? skill.packId.slice("installed:".length) : "library");
+  const harnesses = skill.harnesses ?? (skill.packId.startsWith("installed:") ? harnessesForRoot(rootId) : ["claude", "codex", "antigravity"]);
+  const configHarnesses = configHarnessesForRoot(skill.packId);
+  return { rootId, harnesses, configHarnesses };
+}
+
+export function pathsOverlap(a: string, b: string): boolean {
+  const fold = process.platform === "win32" || process.platform === "darwin";
+  const norm = (value: string) => {
+    const resolved = path.resolve(value);
+    return fold ? resolved.toLowerCase() : resolved;
+  };
+  const left = norm(a);
+  const right = norm(b);
+  if (insideSource(left, right) || insideSource(right, left)) return true;
+  try {
+    const realLeft = norm(fs.realpathSync(a));
+    const realRight = norm(fs.realpathSync(b));
+    return insideSource(realLeft, realRight) || insideSource(realRight, realLeft);
+  } catch {
+    return false;
+  }
+}
 
 export function defaultHomes(home = os.homedir()): Homes {
   return {
@@ -10,13 +71,13 @@ export function defaultHomes(home = os.homedir()): Homes {
     codex: path.join(home, ".codex"),
     gemini: path.join(home, ".gemini", "config"),
     grok: path.join(home, ".grok"),
-    skillRoots: [
-      { id: "claude", path: path.join(home, ".claude", "skills") },
-      { id: "agents", path: path.join(home, ".agents", "skills") },
-      { id: "grok", path: path.join(home, ".grok", "skills") },
-      { id: "codex", path: path.join(home, ".codex", "skills") },
-      { id: "gemini", path: path.join(home, ".gemini", "config", "skills") },
-    ],
+    skillRoots: SKILL_ROOT_SPECS.map((spec) => ({
+      id: spec.id,
+      path: path.join(home, ...spec.relPath),
+      harnesses: spec.harnesses,
+      configHarnesses: spec.configHarnesses,
+      ...(spec.system ? { system: true } : {}),
+    })),
   };
 }
 
@@ -25,20 +86,36 @@ export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): H
   const claude = env.PACKDECK_CLAUDE_HOME || env.CLAUDE_CONFIG_DIR || base.claude;
   const codex = env.PACKDECK_CODEX_HOME || env.CODEX_HOME || base.codex;
   const grok = env.PACKDECK_GROK_HOME || env.GROK_HOME || base.grok;
+  const derivedPath = (id: string, fallbackPath: string): string => {
+    if (id === "claude") return path.join(claude, "skills");
+    if (id === "codex") return path.join(codex, "skills");
+    if (id === "grok") return path.join(grok, "skills");
+    return fallbackPath;
+  };
   return {
     packdeck: env.PACKDECK_HOME ?? base.packdeck,
     claude,
     codex,
     gemini: env.PACKDECK_GEMINI_HOME ?? base.gemini,
     grok,
-    skillRoots: [
-      { id: "claude", path: env.PACKDECK_CLAUDE_SKILLS ?? path.join(claude, "skills") },
-      { id: "agents", path: env.PACKDECK_AGENTS_SKILLS ?? base.skillRoots[1].path },
-      { id: "grok", path: env.PACKDECK_GROK_SKILLS ?? path.join(grok, "skills") },
-      { id: "codex", path: env.PACKDECK_CODEX_SKILLS ?? path.join(codex, "skills") },
-      { id: "gemini", path: env.PACKDECK_GEMINI_SKILLS ?? base.skillRoots[4].path },
-    ],
+    skillRoots: SKILL_ROOT_SPECS.map((spec, index) => ({
+      id: spec.id,
+      path: env[spec.envVar] ?? derivedPath(spec.id, base.skillRoots[index].path),
+      harnesses: spec.harnesses,
+      configHarnesses: spec.configHarnesses,
+      ...(spec.system ? { system: true } : {}),
+    })),
   };
+}
+
+export function withCustomSkillRoots(homes: Homes, customRoots: Array<{ id: string; path: string }>): Homes {
+  if (!customRoots.length) return homes;
+  const existing = new Set(homes.skillRoots.map((root) => root.id));
+  const extra: SkillRoot[] = customRoots
+    .filter((root) => root.id && root.path && !existing.has(root.id))
+    .map((root) => ({ id: root.id, path: path.resolve(root.path), harnesses: ["custom"], configHarnesses: [], custom: true }));
+  if (!extra.length) return homes;
+  return { ...homes, skillRoots: [...homes.skillRoots, ...extra] };
 }
 
 export function packDir(home: string, packId: string): string {

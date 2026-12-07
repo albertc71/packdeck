@@ -1,8 +1,17 @@
+export type HarnessId = AgentId | "cursor" | "pi" | "custom";
+
 export interface SkillRecord {
   packId: string;
   name: string;
   author: string;
   directory: string;
+  rootId?: string;
+  relativePath?: string;
+  folderName?: string;
+  isSymlink?: boolean;
+  symlinkTarget?: string;
+  system?: boolean;
+  harnesses?: HarnessId[];
 }
 
 export interface PackRecord {
@@ -28,11 +37,14 @@ export interface PackRecord {
     rounds: number;
     built: string;
   };
+  version?: string;
+  provenance?: string;
 }
 
 export interface ProfileMember {
   packId: string;
   skillName?: string;
+  relativePath?: string;
 }
 
 export interface Profile {
@@ -45,6 +57,31 @@ export interface SkillSwitch {
   name: string;
   packId: string;
   enabled: boolean;
+  harness?: HarnessId;
+  relativePath?: string;
+}
+
+export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "read-only";
+
+export interface HarnessSkillState {
+  harness: HarnessId;
+  status: HarnessSkillStateKind;
+  detail?: string;
+  canToggle: boolean;
+  mode?: "config" | "quarantine";
+}
+
+export interface QuarantineEntry {
+  id: string;
+  rootId: string;
+  packId: string;
+  relativePath: string;
+  name: string;
+  originalPath: string;
+  quarantinePath: string;
+  isSymlink: boolean;
+  symlinkTarget?: string;
+  sha256: string;
 }
 
 export interface JournalEntry {
@@ -71,13 +108,22 @@ export interface StateFile {
 
 export type AgentId = "claude" | "codex" | "antigravity" | "grok";
 
+export interface SkillRoot {
+  id: string;
+  path: string;
+  harnesses?: HarnessId[];
+  configHarnesses?: HarnessId[];
+  custom?: boolean;
+  system?: boolean;
+}
+
 export interface Homes {
   packdeck: string;
   claude: string;
   codex: string;
   gemini: string;
   grok: string;
-  skillRoots: { id: string; path: string }[];
+  skillRoots: SkillRoot[];
 }
 
 export interface Clash {

@@ -1,6 +1,6 @@
 import { PackdeckError } from "./store.ts";
 
-export type PromptId = "build-skill" | "build-plugin" | "fix-findings" | "security-review" | "compatibility-review" | "mix";
+export type PromptId = "build-skill" | "build-plugin" | "fix-findings" | "security-review" | "compatibility-review" | "mix" | "send";
 
 export interface BuiltInPrompt {
   id: PromptId;
@@ -187,6 +187,19 @@ Choose only codes from the list. Do not pick two skills with the same name.
 
 ${JSON_ONLY}
 {"selection": ["<choice code>"], "name": "<optional new profile name, up to 100 characters>"}`,
+  },
+  {
+    id: "send",
+    version: 1,
+    title: "Send",
+    purpose: "The system prompt of every Send: it frames one request Packdeck sends to a connected AI as a single call with no tools.",
+    inputs: [],
+    reply: "Whatever the request's own reply section asks for: one JSON object and nothing else.",
+    text: `You are answering one request from Packdeck, an app that installs agent skills and plugins on the person's computer. This is a single call: there is no conversation before or after it, you have no tools, and nothing you write is run.
+
+The request names its task, the data it gives you between BEGIN DATA and END DATA, and the exact reply it needs. Do that task only. ${UNTRUSTED}
+
+Reply with exactly the one JSON object the request asks for and nothing else: no prose before or after it, no Markdown fences, no comments. Packdeck parses your whole reply as JSON and refuses anything else, including keys the request does not name and a reply over its size limit.`,
   },
 ];
 

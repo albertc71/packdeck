@@ -3,17 +3,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
-import { insideRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { insideRoot, configHarnessesForRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { listSkillFiles } from "./skills.ts";
+import { restoreAllQuarantined } from "./quarantine.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
 import { assignmentValue, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
-import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, Homes, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
+import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export const EFFECTS = [
   "Claude Code: run /reload-plugins",
   "Codex: start a new session",
   "Antigravity: start a new conversation",
-  "Grok Build: profile and skill switches are unavailable to protect existing settings",
+  "Grok Build: profiles and settings stay untouched; installed skills toggle by moving folders",
 ];
 
 const writes = Symbol("agent settings writes");
@@ -109,7 +110,7 @@ export function apply(
   return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices], commands };
 }
 
-export function restore(home: string, options: ApplyOptions): void {
+export function restore(home: string, options: ApplyOptions): Array<{ entry: QuarantineEntry; error: string }> {
   assertCommandsStopped(home);
   const state = loadState(home);
   if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
@@ -140,6 +141,7 @@ export function restore(home: string, options: ApplyOptions): void {
     state.files = {};
     saveState(home, state);
   });
+  return restoreAllQuarantined(home, options.allowRoots).failed;
 }
 
 function assertGrokSettingsProtected(options: ApplyOptions, files: string[]): void {
@@ -372,7 +374,7 @@ function writeAgentSettings(
   const codex = path.join(options.homes.codex, "config.toml");
   const gemini = path.join(options.homes.gemini, "config.json");
   const geminiSkills = path.join(options.homes.gemini, "skills.json");
-  const names = switchedNames(switches);
+  const routed = routeSwitches(switches, packs);
 
   editOwned(home, state, claudeSettings, options, (text) => {
     let next = text;
@@ -382,9 +384,8 @@ function writeAgentSettings(
     for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers, singleSkillSwitch)) {
       next = rememberJsonKey(state, claudeSettings, next, ["enabledPlugins"], id, enabled);
     }
-    // Claude's skillOverrides key is the skill name, so copies of one name switch together.
-    for (const name of names.off) next = rememberJsonKey(state, claudeSettings, next, ["skillOverrides"], name, "off");
-    for (const name of names.on) next = rememberJsonKey(state, claudeSettings, next, ["skillOverrides"], name, undefined);
+    for (const name of routed.claude.off) next = rememberJsonKey(state, claudeSettings, next, ["skillOverrides"], name, "off");
+    for (const name of routed.claude.on) next = restoreClaudeOverride(state, claudeSettings, next, name);
     return next;
   });
 
@@ -397,10 +398,11 @@ function writeAgentSettings(
     for (const [id, enabled] of desiredPlugins("codex", profiles, takeovers, singleSkillSwitch)) {
       next = rememberTomlTable(state, codex, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
     }
-    for (const skill of switches) {
-      const records = packs.flatMap((pack) => pack.skills).filter((item) => item.name === skill.name && item.packId === skill.packId);
-      for (const record of records) {
-        next = rememberSkillsConfig(state, codex, next, path.join(record.directory, "SKILL.md"), skill.enabled);
+    for (const { skillMd, enabled } of routed.codex) {
+      if (!enabled) {
+        next = rememberSkillsConfig(state, codex, next, skillMd, false);
+      } else {
+        next = restoreCodexSkillConfig(state, codex, next, skillMd);
       }
     }
     return next;
@@ -414,12 +416,28 @@ function writeAgentSettings(
     return next;
   });
 
-  editOwned(home, state, geminiSkills, options, (text) => {
-    if (names.off.length === 0 && names.on.length === 0) return text;
-    let next = text.trim() === "" ? "{}\n" : text;
-    if (text.trim() === "") markCreated(state, geminiSkills);
-    return rememberJsonArray(state, geminiSkills, next, [], "exclude", names.off, names.on);
-  });
+  if (routed.antigravity.off.length > 0 || routed.antigravity.on.length > 0) {
+    editOwned(home, state, geminiSkills, options, (text) => {
+      let next = text.trim() === "" ? "{}\n" : text;
+      if (text.trim() === "") markCreated(state, geminiSkills);
+      next = rememberJsonArray(state, geminiSkills, next, [], "exclude", routed.antigravity.off, routed.antigravity.on);
+      for (const folder of routed.antigravity.on) {
+        const book = state.files[geminiSkills];
+        if (book) {
+          book.entries = book.entries.filter((entry) => !(entry.pointer === `jarray:exclude/${folder}` && entry.before === "absent"));
+        }
+      }
+      if (routed.antigravity.off.length === 0 && jsonArray(next, [], "exclude").length === 0) {
+        const book = state.files[geminiSkills];
+        const excludeEntry = book?.entries.find((entry) => entry.pointer === "json:exclude");
+        if (excludeEntry?.before === "absent") {
+          next = setJsonKey(next, [], "exclude", undefined);
+          book!.entries = book!.entries.filter((entry) => entry !== excludeEntry);
+        }
+      }
+      return next;
+    });
+  }
 
 }
 
@@ -896,10 +914,104 @@ function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): 
   return result;
 }
 
-function switchedNames(switches: SkillSwitch[]): { off: string[]; on: string[] } {
-  const names = [...new Set(switches.map((item) => item.name))];
-  const off = names.filter((name) => switches.filter((item) => item.name === name).every((item) => !item.enabled));
-  return { off, on: names.filter((name) => !off.includes(name)) };
+function routeSwitches(switches: SkillSwitch[], packs: PackRecord[]): {
+  claude: { off: string[]; on: string[] };
+  codex: Array<{ skillMd: string; enabled: boolean }>;
+  antigravity: { off: string[]; on: string[] };
+} {
+  const claudeStates = new Map<string, boolean>();
+  const codexMap = new Map<string, boolean>();
+  const agyStates = new Map<string, boolean>();
+
+  for (const sw of switches) {
+    const allowed = configHarnessesForRoot(sw.packId);
+    const targets: HarnessId[] = sw.harness ? (allowed.includes(sw.harness) ? [sw.harness] : []) : allowed;
+    const records: SkillRecord[] = packs
+      .filter((pack) => pack.id === sw.packId)
+      .flatMap((pack) => pack.skills)
+      .filter((item) => item.name === sw.name && (!sw.relativePath || item.relativePath === sw.relativePath));
+
+    if (targets.includes("claude")) {
+      const prev = claudeStates.get(sw.name);
+      claudeStates.set(sw.name, prev === undefined ? sw.enabled : prev && sw.enabled);
+    }
+
+    if (targets.includes("codex")) {
+      for (const record of records) {
+        const skillMd = path.join(record.directory, "SKILL.md");
+        const prev = codexMap.get(skillMd);
+        codexMap.set(skillMd, prev === undefined ? sw.enabled : prev && sw.enabled);
+      }
+    }
+
+    if (targets.includes("antigravity")) {
+      for (const record of records) {
+        const folder = record.folderName ?? path.basename(record.directory);
+        const prev = agyStates.get(folder);
+        agyStates.set(folder, prev === undefined ? sw.enabled : prev && sw.enabled);
+      }
+    }
+  }
+
+  return {
+    claude: {
+      off: [...claudeStates.entries()].filter(([, enabled]) => !enabled).map(([name]) => name),
+      on: [...claudeStates.entries()].filter(([, enabled]) => enabled).map(([name]) => name),
+    },
+    codex: [...codexMap.entries()].map(([skillMd, enabled]) => ({ skillMd, enabled })),
+    antigravity: {
+      off: [...agyStates.entries()].filter(([, enabled]) => !enabled).map(([folder]) => folder),
+      on: [...agyStates.entries()].filter(([, enabled]) => enabled).map(([folder]) => folder),
+    },
+  };
+}
+
+function restoreClaudeOverride(state: StateFile, file: string, text: string, name: string): string {
+  const book = state.files[file];
+  const pointer = `json:skillOverrides/${name}`;
+  const entry = book?.entries.find((item) => item.pointer === pointer);
+  let next = text;
+  if (entry) {
+    if (entry.before === '"off"') {
+      return setJsonKey(next, ["skillOverrides"], name, undefined);
+    }
+    if (entry.before === "absent") {
+      next = undoAbsentJson(next, ["skillOverrides"], name, entry.wrote);
+    } else {
+      next = setJsonKey(next, ["skillOverrides"], name, JSON.parse(entry.before) as unknown);
+    }
+    book!.entries = book!.entries.filter((item) => item !== entry);
+    const parent = book!.entries.find((item) => item.pointer === "json:skillOverrides");
+    if (parent?.before === "absent" && jsonAbsentCanDelete(next, [], "skillOverrides")) {
+      next = setJsonKey(next, [], "skillOverrides", undefined);
+      book!.entries = book!.entries.filter((item) => item !== parent);
+    }
+    return next;
+  }
+  if (jsonValue(next, ["skillOverrides"], name) === "off") {
+    return rememberJsonKey(state, file, next, ["skillOverrides"], name, undefined);
+  }
+  return next;
+}
+
+function restoreCodexSkillConfig(state: StateFile, file: string, text: string, skillMd: string): string {
+  const book = state.files[file];
+  const pointer = `skill:${skillMd}`;
+  const entry = book?.entries.find((item) => item.pointer === pointer);
+  if (entry) {
+    if (entry.before === "false") {
+      return upsertSkillsConfig(text, skillMd, null);
+    }
+    const next = entry.before === "absent" ? upsertSkillsConfig(text, skillMd, null) : upsertSkillsConfig(text, skillMd, entry.before === "true");
+    book!.entries = book!.entries.filter((item) => item !== entry);
+    return next;
+  }
+  const current = skillsConfigValue(text, skillMd);
+  if (current !== "absent") {
+    remember(state, file, pointer, current);
+    return upsertSkillsConfig(text, skillMd, null);
+  }
+  return text;
 }
 
 function undoAbsentJson(text: string, keyPath: string[], key: string, wrote?: string): string {
