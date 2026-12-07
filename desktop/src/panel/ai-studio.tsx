@@ -31,8 +31,9 @@ const COMPOSE: Array<[Compose, string, React.ComponentType]> = [
   ["review", "Review link or folder", LinkIcon],
   ["mix", "Mix profile", ShuffleIcon],
 ]
-// A path on this computer is staged as a folder; anything else is a link the engine fetches.
-const LOCAL_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/]|\.{1,2}[\\/])/
+// A path on this computer is staged as a folder; anything else is a link the engine fetches. A path relative to the
+// current folder is not one: the engine's process has no folder the person chose.
+const LOCAL_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/])/
 
 type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; bytes: number; text: string; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
 type Message = RequestMessage
@@ -458,6 +459,17 @@ function ReviewCard({ id, kind, draft, checks: report, busy, onFiles, onAsk, onS
             <div><Button variant="outline" size="sm" disabled={busy} onClick={() => void run(() => request("packdeck.draft.validate", { id, reply: { selection: chosen } }))}>Check choices</Button></div>
           ) : null}
         </fieldset>
+      ) : null}
+
+      {kind === "build" && preview?.files?.length ? (
+        <section aria-label="Files in this build" className="flex flex-col gap-1.5 text-xs">
+          <Cap>Files in this build</Cap>
+          <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+            {preview.files.map((f: { path: string; bytes: number }) => (
+              <li key={f.path} className="flex gap-2"><span className="font-mono">{f.path}</span><span className="text-muted-foreground">{bytes(f.bytes)}</span></li>
+            ))}
+          </ul>
+        </section>
       ) : null}
 
       {kind === "build" ? (

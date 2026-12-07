@@ -23,6 +23,9 @@ export const REQUEST_CHARS = 4096;
 export interface BuildPreview extends ImportDraft {
   name: string;
   description: string;
+  // Every file of this preview with its size on disk, as the review shows them. A draft validated before this was
+  // kept has none.
+  files?: { path: string; bytes: number }[];
 }
 
 export interface BuildDraft {
@@ -346,7 +349,8 @@ export function validateBuild(home: string, id: string, raw: unknown, send?: unk
       const added = reply.files.findIndex((file) => newParts.has(file.path) && !keptPaths.has(file.path));
       if (added >= 0) throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${added}] is a part of the plugin`);
     }
-    result = { ...draft, preview: { ...preview, name: reply.name, description: reply.description }, rounds: draft.rounds + 1, ...withSend(draft, send), ...(draft.agentMade === true || made.agent === true ? { agentMade: true } : {}) };
+    const listed = written.map((name) => ({ path: name, bytes: fs.statSync(path.join(files, ...name.split("/"))).size }));
+    result = { ...draft, preview: { ...preview, name: reply.name, description: reply.description, files: listed }, rounds: draft.rounds + 1, ...withSend(draft, send), ...(draft.agentMade === true || made.agent === true ? { agentMade: true } : {}) };
     save(home, result);
     saved = true;
   } finally {

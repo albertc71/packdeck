@@ -129,6 +129,68 @@ test("a build thread keeps each request as shown and each reply, refused ones wi
   assert.equal(listed.thread, true);
 });
 
+// Intent: the plan's list shows drafts from every route, the packdeck command included, so the app's steps on such a
+// draft work as on its own: a request shows its card and Save leaves a saved thread offering Add to profile.
+test("a draft the packdeck command staged gets a thread when the app first acts on it, keeping its request and its save", (t) => {
+  const { engine, panel } = workspace(t);
+  const draft = engine.stageBuild("A skill that writes release notes from the git log", [], "skill") as { id: string };
+  engine.validateDraft(draft.id, JSON.stringify(RELEASE_NOTES));
+  const requests = panel();
+  assert.equal(requests["packdeck.draft.list"]().find((item: { id: string }) => item.id === draft.id).thread, false);
+
+  const shown = requests["packdeck.draft.request"]({ id: draft.id, text: "Put breaking changes first.", revise: true }) as Request;
+  const thread = requests["packdeck.thread.get"]({ id: draft.id });
+  assert.equal(thread.kind, "build");
+  assert.equal(thread.title, "A skill that writes release notes from the git log");
+  assert.deepEqual(thread.messages.map((message: { role: string; sha256?: string }) => [message.role, message.sha256]), [["request", shown.sha256]]);
+
+  assert.equal(requests["packdeck.draft.confirm"]({ id: draft.id }).id, "built:release-notes");
+  const listed = requests["packdeck.draft.list"]().find((item: { id: string }) => item.id === draft.id);
+  assert.deepEqual([listed.status, listed.thread], ["saved", true]);
+  assert.equal(requests["packdeck.thread.get"]({ id: draft.id }).closed.text, "Saved to the library as built:release-notes");
+});
+
+// Intent: a thread only records the steps taken on a draft, so a thread write that fails, as on a full disk, leaves
+// each step's own answer: a started import still answers with its id and a build still saves.
+test("when thread writes are refused, Add from link still answers and a build still saves", { timeout: 60_000 }, async (t) => {
+  const { dir, home, panel } = workspace(t);
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, "threads"), "a file where the threads folder goes");
+  const link = "https://example.com/skills.zip";
+  const { network } = stubNetwork({ [link]: { body: gitArchive(plainRepository(dir), "zip") } });
+  const requests = panel(network);
+
+  const started = await requests["packdeck.draft.import"]({ source: link });
+  assert.match(started.id, /^[0-9a-f-]{36}$/);
+  const staged = await requests["packdeck.draft.wait"]({ id: started.id });
+  assert.deepEqual(staged.choices.map((choice: { name: string }) => choice.name).sort(), ["grill-with-docs", "tdd"]);
+
+  const draft = requests["packdeck.draft.build"]({ text: "A skill that writes release notes", agents: [], kind: "skill" });
+  requests["packdeck.draft.request"]({ id: draft.id });
+  requests["packdeck.draft.validate"]({ id: draft.id, reply: JSON.stringify(RELEASE_NOTES) });
+  assert.equal(requests["packdeck.draft.confirm"]({ id: draft.id }).id, "built:release-notes");
+  assert.equal(requests["packdeck.thread.get"]({ id: draft.id }), null);
+});
+
+// Intent: Review link or folder takes a folder path typed into the app, and a typed path reaches no shell, so a path
+// starting with ~ means the person's home folder as it would in their terminal.
+test("a folder path starting with ~ is staged from the home folder", (t) => {
+  const { dir, panel } = workspace(t);
+  const home = path.join(dir, "person");
+  fs.cpSync(fixture, path.join(home, "skills", "review-me"), { recursive: true });
+  const earlier = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  t.after(() => { for (const [name, value] of Object.entries(earlier)) if (value === undefined) delete process.env[name]; else process.env[name] = value; });
+  const requests = panel();
+  for (const typed of ["~/skills/review-me", "~\\skills\\review-me"]) {
+    const draft = requests["packdeck.draft.folder"]({ path: typed });
+    assert.equal(draft.source, fs.realpathSync(path.join(home, "skills", "review-me")), typed);
+    assert.deepEqual(draft.choices.map((choice: { name: string }) => choice.name).sort(), ["grill-with-docs", "tdd"]);
+    requests["packdeck.draft.cancel"]({ id: draft.id });
+  }
+});
+
 test("the draft list shows drafts from every route with their state, an expired draft's thread stays readable, and delete removes both", (t) => {
   const { home, engine, panel } = workspace(t);
   const requests = panel();
