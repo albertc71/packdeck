@@ -23,7 +23,9 @@ test("Grok settings protection leaves settings untouched during profile and skil
     engine.createProfile("Daily mix");
     engine.addToProfile("Daily mix", pack.id, skill);
     const report = engine.on("Daily mix");
-    assert.match(report.effects.join("\n"), /Grok.*unavailable/i);
+    // The desktop panel hides this line by this exact prefix (report in desktop/src/panel/model.ts), so it is matched
+    // at the start of a line and with its case.
+    assert.match(report.effects.join("\n"), /^Grok Build: profiles and settings stay untouched/m);
     assert.equal(fs.readFileSync(config, "utf8"), original);
     engine.off("Daily mix");
     engine.skillSwitch(skill, false, pack.id);
