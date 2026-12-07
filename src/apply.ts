@@ -1236,9 +1236,11 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     // Every record this Restore may leave, should it be stopped at any point, is one the next Restore reads and checks: the
     // largest of them lists every fresh name and every changing name with both what it was and what it becomes, Codex's
     // manifest included, at the most a record's numbers can take. A Restore stopped after it made a file at a fresh name but
-    // before it recorded which file leaves that name to every later Restore, which makes one more beside it, so each changing
-    // file is given room for two fresh names, less those earlier Restores already left for it, and never less than its own:
-    // after one stopped Restore the next still fits. Past the reader's limits nothing is changed.
+    // before it recorded which file leaves that name to every later Restore, which makes one more beside it, and one stopped
+    // after it recorded the file but before it put it in place leaves a file this Restore removes, kept in the record until
+    // it is gone. So each changing file is given room for two fresh names, less those earlier Restores already left for it,
+    // recorded or not, and never less than its own: after one stopped Restore the next still fits. Past the reader's limits
+    // nothing is changed.
     if (remove.length > 0 || replace.size > 0 || codexTarget !== undefined) {
       const most = 10n ** 20n - 1n;
       const placeholder = (len: number): Wrote => ({ sum: "f".repeat(64), len, made: { dev: most, ino: most, birth: most } });
@@ -1247,7 +1249,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       // Codex's manifest differs from the one a dry write gives only in its version, which grows by at most a few letters.
       const lengths = new Map([...[...replace].map(([file, bytes]): [string, number] => [file, bytes.length]), ...(codexTarget === undefined ? [] : [[CODEX_MANIFEST, codexTarget.length + 64] as [string, number]])]);
       for (const [file, len] of lengths) {
-        const earlier = leftovers.filter((left) => left.startsWith(`${file}.`) && /^\.[0-9a-f]{16}\.restore$/.test(left.slice(file.length))).length;
+        const earlier = [...leftovers, ...actual.keys()].filter((left) => left.startsWith(`${file}.`) && /^\.[0-9a-f]{16}\.restore$/.test(left.slice(file.length))).length;
         for (let slot = 0; slot < Math.max(1, 2 - earlier); slot += 1) largest.files.set(`${file}.${String(slot).padStart(16, "f")}.restore`, [placeholder(len), null]);
         largest.files.set(file, [actual.get(file) ?? null, placeholder(len)]);
       }
@@ -1271,8 +1273,12 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
         for (const temp of names.values()) now.files.delete(temp);
         throw error;
       }
-      // Each fresh file with what Packdeck wrote to it and its handle's last look before it was closed, when it had one.
-      const temps = new Map<string, { temp: string; wrote: Wrote; closing?: string }>();
+      // Each fresh file from the moment it is created: the file the create made, once its handle saw it, and that handle's last
+      // look once every byte was written and its permissions set, before it was closed. A fresh file without both is one
+      // cleanup cannot show is the file Packdeck wrote, so it is left and named.
+      const temps = new Map<string, { temp: string; made?: Made; closing?: string }>();
+      // Each fresh file taken as the one written, with what Packdeck wrote to it.
+      const written = new Map<string, { temp: string; wrote: Wrote }>();
       try {
         for (const [file, bytes] of replacements) {
           const temp = names.get(file)!;
@@ -1282,27 +1288,31 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
           const mode = was === undefined ? 0o644 : Number(stillAt(placeOf(file), was.made).mode & 0o777n);
           inFolder(place);
           const fd = fs.openSync(place, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), mode);
-          const fresh: { temp: string; wrote: Wrote; closing?: string } = { temp, wrote: { sum: digest(bytes), len: bytes.length, made: madeOf(fs.fstatSync(fd, { bigint: true })) } };
+          const fresh: { temp: string; made?: Made; closing?: string } = { temp };
           temps.set(file, fresh);
           try {
+            fresh.made = madeOf(fs.fstatSync(fd, { bigint: true }));
             writeAll(fd, bytes);
             fs.fchmodSync(fd, mode);
+            fresh.closing = mark(fs.fstatSync(fd, { bigint: true }));
           } finally {
             try {
-              fresh.closing = mark(fs.fstatSync(fd, { bigint: true }));
-            } catch {
-              // A file with no last look is one cleanup cannot show is unchanged, so it is left and named.
+              fs.closeSync(fd);
+            } catch (error) {
+              // A file whose close failed may not hold what its handle saw.
+              fresh.closing = undefined;
+              throw error;
             }
-            fs.closeSync(fd);
           }
           // The fresh file is taken as the one written only when its name leads to the very file the create made, as the
           // handle last saw it after the write.
           inFolder(place);
           const stat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
-          if (stat === undefined || !stat.isFile() || !isMade(fresh.wrote.made, stat) || stat.size !== BigInt(bytes.length) || mark(stat) !== fresh.closing) throw new RouteChanged(name, "foreign");
+          if (fresh.made === undefined || fresh.closing === undefined || stat === undefined || !stat.isFile() || !isMade(fresh.made, stat) || stat.size !== BigInt(bytes.length) || mark(stat) !== fresh.closing) throw new RouteChanged(name, "foreign");
           observed.set(place, fresh.closing);
+          written.set(file, { temp, wrote: { sum: digest(bytes), len: bytes.length, made: fresh.made } });
         }
-        for (const [file, { temp, wrote }] of temps) {
+        for (const [file, { temp, wrote }] of written) {
           now.files.set(temp, [wrote, null]);
           now.files.set(file, [...(actual.has(file) ? [actual.get(file)!] : [null]), wrote]);
         }
@@ -1320,7 +1330,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
         // that could not be looked at, is left as an entry Packdeck cannot show is its own, apart from one it could not remove.
         const own: string[] = [];
         const unchecked: string[] = [];
-        for (const [file, { temp, wrote, closing }] of temps) {
+        for (const [file, { temp, made, closing }] of temps) {
           now.files.set(temp, ["maybe"]);
           if (now.files.get(file)?.length === 0) now.files.delete(file);
           const place = placeOf(temp);
@@ -1329,7 +1339,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
             inFolder(place);
             const stat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
             if (stat === undefined) continue;
-            verified = stat.isFile() && isMade(wrote.made, stat) && closing !== undefined && mark(stat) === closing;
+            verified = stat.isFile() && made !== undefined && isMade(made, stat) && closing !== undefined && mark(stat) === closing;
             if (!verified) unchecked.push(temp);
             else fs.unlinkSync(place);
           } catch {
@@ -1358,7 +1368,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
         actual.delete(file);
         observed.delete(place);
       }
-      for (const [file, { temp, wrote }] of temps) {
+      for (const [file, { temp, wrote }] of written) {
         const place = placeOf(file);
         // The file that is to take the name first, then what the name holds now.
         stillAt(placeOf(temp), wrote.made);
@@ -1410,11 +1420,13 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       }
     }
   } catch (error) {
-    // A stopped Restore says what it had already changed apart from what it had not, and still names the files it left. A
-    // later Restore can finish only a plugin whose record still lists what is there and which it can still verify, so that
-    // is promised only when this one stopped on a failure, not when it refused what it found.
+    // A stopped Restore says what it had already changed apart from what it had not, and still names the files it left. What
+    // it changed it knows; whether the record and the plugin still agree once it stopped, and so whether a later Restore can
+    // finish the plugin, only that later Restore's own check finds out, so that is said as not known, never promised.
     if (error instanceof Error) {
-      const record = !recordKept ? ", and Packdeck could not keep its record of what is there now" : error instanceof RouteChanged ? ", and its record lists what is there now" : ", and its record lists what is there now, so a later Restore can finish it";
+      const record = recordKept
+        ? "; the record Packdeck last saved lists those changes, and whether a later Restore can finish the plugin is not known until that Restore checks it"
+        : "; Packdeck could not save its record of those changes, so whether a later Restore can finish the plugin is not known until that Restore checks it";
       const said = [
         ...(changed ? [`Packdeck had already ${made.length > 0 ? made.join(", ") : "written its replacements beside the files they replace"} in it${todo.size > 0 ? ` and had not yet changed ${[...todo].join(", ")}` : ""}${record}`] : []),
         ...(leftNotice === undefined ? [] : [leftNotice]),
@@ -1790,7 +1802,8 @@ const folderId = (stat: fs.BigIntStats | undefined) => (stat !== undefined && st
 // name of its own, created only, and put in place by one rename, so a record is never read half written and nothing else
 // is written over. With seen given, the record is put in place only in the very folder, and over the very record, Packdeck
 // read or wrote last, and seen is then moved on to the record just written; a record changed by anything else since is
-// left as it is. A fresh record that cannot be put in place is removed again only while it is the file Packdeck created.
+// left as it is. A fresh record that cannot be put in place is removed again only while it is the file Packdeck created as
+// its handle last saw it once the whole record was written.
 function savePublished(home: string, slug: string, record: Omit<Published, "instance">, folder: { held: number | null } | { instance: Instance | null }, check: (place: string) => unknown, seen?: RecordSeen): void {
   const place = publishedRecord(home, slug);
   const parent = path.dirname(place);
@@ -1814,14 +1827,19 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
   const next = `${place}.${randomBytes(8).toString("hex")}.next`;
   inParent(next);
   const fd = fs.openSync(next, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o644);
-  const created = madeOf(fs.fstatSync(fd, { bigint: true }));
+  // The fresh record as its handle last saw it once the whole record was written to it, and those bytes. Only that version
+  // is put in place, taken as the record saved, or removed again; anything else at its name is left and named.
+  let created: Made | undefined;
+  let closing: fs.BigIntStats | undefined;
+  let written = Buffer.alloc(0);
   let committed = false;
   try {
-    let mine: fs.BigIntStats;
     try {
+      created = madeOf(fs.fstatSync(fd, { bigint: true }));
       const writeWhole = (bytes: Buffer) => {
         fs.ftruncateSync(fd, 0);
         writeAll(fd, bytes);
+        written = bytes;
       };
       const bytes = Buffer.from(recordText(record, instance));
       writeWhole(bytes);
@@ -1838,22 +1856,31 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
         }
         if (stamped.dev !== folderStat.dev || stamped.mtimeNs <= folderStat.birthtimeNs) writeWhole(Buffer.from(recordText(record, null)));
       }
-      mine = fs.fstatSync(fd, { bigint: true });
+      closing = fs.fstatSync(fd, { bigint: true });
     } finally {
-      fs.closeSync(fd);
+      try {
+        fs.closeSync(fd);
+      } catch (error) {
+        // A record whose close failed may not hold what its handle saw, so it is not taken as written.
+        closing = undefined;
+        throw error;
+      }
     }
+    if (created === undefined || closing === undefined) throw new PackdeckError(`${next} is no longer the record Packdeck wrote`);
     inParent(next);
     const ready = fs.lstatSync(next, { bigint: true, throwIfNoEntry: false });
-    if (ready === undefined || !ready.isFile() || !isMade(created, ready) || ready.size !== mine.size || ready.mtimeNs !== mine.mtimeNs) throw new PackdeckError(`${next} is no longer the record Packdeck wrote`);
+    if (ready === undefined || !ready.isFile() || !isMade(created, ready) || mark(ready) !== mark(closing)) throw new PackdeckError(`${next} is no longer the record Packdeck wrote`);
     inParent(place);
     const there = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
     if (seen !== undefined ? there === undefined || mark(there) !== seen.record : there !== undefined && !there.isFile()) throw new PackdeckError(`${place} is not the record Packdeck read`);
     fs.renameSync(next, place);
     committed = true;
-    inParent(place);
-    const put = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
-    if (put === undefined || !isMade(created, put)) throw new PackdeckError(`${place} is not the record Packdeck wrote`);
-    if (seen !== undefined) seen.record = mark(put);
+    // Some volumes change a file's change time as it is renamed, so the record is read back under its own name: it is taken
+    // as saved, and the next save held to it, only as the very file written, with the very bytes written, seen unchanged
+    // across the read and still at its name.
+    const kept = savedVersion(place, created, closing, written, inParent);
+    if (kept === null) throw new PackdeckError(`${place} is not the record Packdeck wrote`);
+    if (seen !== undefined) seen.record = kept;
   } catch (error) {
     if (!committed && error instanceof Error) {
       let removed = false;
@@ -1861,16 +1888,44 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
         inParent(next);
         const left = fs.lstatSync(next, { bigint: true, throwIfNoEntry: false });
         if (left === undefined) removed = true;
-        else if (left.isFile() && isMade(created, left)) {
+        else if (left.isFile() && created !== undefined && isMade(created, left) && closing !== undefined && mark(left) === mark(closing)) {
           fs.unlinkSync(next);
           removed = true;
         }
       } catch {
         // Named below.
       }
-      if (!removed) error.message += `; Packdeck left ${next}, the record it began there`;
+      if (!removed) error.message += `; Packdeck left ${next} as it is, the record it began there, which it could not show is still the one it wrote`;
     }
     throw error;
+  }
+}
+
+// The version of the record at place, read whole without following a link, when it is the file created with the bytes
+// written and the size and write time its handle last saw; null otherwise.
+function savedVersion(place: string, created: Made, closing: fs.BigIntStats, written: Buffer, check: (place: string) => unknown): string | null {
+  check(place);
+  let fd: number;
+  try {
+    fd = fs.openSync(place, OPEN_PLAIN);
+  } catch {
+    return null;
+  }
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || !isMade(created, opened) || opened.size !== closing.size || opened.mtimeNs !== closing.mtimeNs || opened.size !== BigInt(written.length)) return null;
+    check(place);
+    // One byte more than was written, so a record that grew is seen.
+    const bytes = Buffer.alloc(written.length + 1);
+    let got = 0;
+    for (let n = fs.readSync(fd, bytes, 0, bytes.length, 0); n > 0 && got + n <= written.length; n = got < bytes.length ? fs.readSync(fd, bytes, got, bytes.length - got, got) : 0) got += n;
+    if (got !== written.length || !bytes.subarray(0, got).equals(written)) return null;
+    if (mark(fs.fstatSync(fd, { bigint: true })) !== mark(opened)) return null;
+    check(place);
+    const named = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
+    return named !== undefined && named.isFile() && mark(named) === mark(opened) ? mark(opened) : null;
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
