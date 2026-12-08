@@ -43,8 +43,8 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
   },
   antigravity: {
     skills: { support: "loads" },
-    commands: { support: "as-skill", note: "Antigravity plugins have no commands; its plugin install turns each command into a skill." },
-    agents: { support: "loads" },
+    commands: { support: "as-skill", note: "Antigravity plugins have no commands; Packdeck gives it each command as a skill, as for Codex." },
+    agents: { support: "loads", note: "Antigravity skips a subagent whose tools are a comma list, so Packdeck writes that list as a YAML list, which Claude Code reads the same." },
     hooks: { support: "loads", runsCode: true, note: "Antigravity reads hooks only from hooks.json at the plugin root, with its own tool names." },
     mcpServers: { support: "loads", runsCode: true, note: "Antigravity reads tool servers only from mcp_config.json, and reaches a remote server only as streamable HTTP." },
     lspServers: { support: "no" },
