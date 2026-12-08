@@ -1,0 +1,422 @@
+#!/usr/bin/env node
+import { PackdeckError } from "./store.ts";
+import { engineFromEnv } from "./engine.ts";
+import readline from "node:readline";
+import { pathLabel, visible } from "./draft-requests.ts";
+import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
+import type { SignInEvent } from "./sign-in.ts";
+import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
+import { readReplyFolder } from "./reply-folder.ts";
+
+const args = process.argv.slice(2).filter((arg) => arg !== "--json");
+const asJson = process.argv.includes("--json");
+
+async function main(): Promise<void> {
+  const engine = engineFromEnv();
+  const [command, ...rest] = args;
+  if (command === "stage" && rest[0] === "import") {
+    const imported = await engine.stageImport(required(rest[1], "import needs a public https link or owner/repo"), (id) => console.error(`draft ${id} is running`), flag(rest, "--entry"));
+    emit(imported);
+    return;
+  }
+  if (command === "stage" && rest[0] === "folder") {
+    emit(engine.stageFolder(required(rest[1], "folder import needs a folder"), (id) => console.error(`draft ${id} is running`)));
+    return;
+  }
+  if (command === "stage" && rest[0] === "build") {
+    const agents = (flag(rest, "--for") ?? "").split(",").map((agent) => agent.trim()).filter(Boolean);
+    emit(engine.stageBuild(required(flag(rest, "--text"), "build needs --text"), agents, flag(rest, "--kind") ?? "skill", { agent: true }));
+    return;
+  }
+  if (command === "stage" && rest[0] === "mix") {
+    emit(engine.stageMix(required(flag(rest, "--name"), "mix needs --name"), flags(rest, "--profile")));
+    return;
+  }
+  if (command === "inspect") {
+    emit(engine.inspectDraft(required(rest[0], "inspect needs a draft id")));
+    return;
+  }
+  if (command === "request") {
+    const id = required(rest[0], "request needs a draft id");
+    const { text, fix, review } = requestOptions(rest);
+    const request = engine.draftRequest(id, text, { fix, review });
+    // Build, fix and review requests print the prompt itself, whole, so it can be read before it is copied.
+    if (!asJson && request && typeof request === "object" && "prompt" in request && "shared" in request) {
+      const { prompt, sha256, omitted, reply, cleanupWarning } = request as { prompt: { text: string }; sha256: string; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
+      process.stdout.write(prompt.text + "\n");
+      for (const item of omitted) console.error(`left out ${pathLabel(item.path)}: ${item.reason}`);
+      console.error(reply);
+      // Antigravity takes no review, so a review's line names only the routes that do.
+      console.error(`Or send it through a connected AI: packdeck send ${id} --agent ${review ? "codex|grok|claude" : "codex|grok|claude|antigravity"} --request ${sha256}${review ? ` --review ${review}` : fix ? " --fix" : ""}`);
+      if (cleanupWarning) console.error(cleanupWarning);
+      return;
+    }
+    emit(request);
+    return;
+  }
+  if (command === "validate") {
+    const id = required(rest[0], "validate needs a draft id");
+    const draft = flag(rest, "--draft");
+    const folder = flag(rest, "--folder");
+    if (Boolean(draft) === Boolean(folder)) throw new PackdeckError("validate needs --draft <json-file> or --folder <folder>");
+    const made = { agent: true };
+    if (folder) {
+      const build = engine.inspectDraft(id) as { kind: string; buildKind?: "skill" | "plugin" };
+      if (build.kind !== "build" || !build.buildKind) throw new PackdeckError("--folder is for build drafts");
+      emit(engine.validateDraft(id, readReplyFolder(folder, build.buildKind), made));
+      return;
+    }
+    emit(engine.validateDraft(id, readReplyFile(draft as string, FILES_REPLY_LIMITS.replyBytes), made));
+    return;
+  }
+  if (command === "confirm") {
+    const id = required(rest[0], "confirm needs a draft id");
+    const draft = engine.inspectDraft(id) as { kind: string };
+    if (draft.kind === "build" && (draft as BuildDraft).agentMade === true) {
+      // With saving from a terminal off, nobody is asked: the engine refuses and says to use the app.
+      const confirmation = engine.agentDraftSave() === "typed-name" ? await personConfirms(draft as BuildDraft) : { via: "typed-name" as const };
+      emit(engine.confirmDraft(id, confirmation));
+      return;
+    }
+    emit(engine.confirmDraft(id));
+    return;
+  }
+  if (command === "check") {
+    const id = required(rest[0], "check needs a draft id");
+    const kind = flag(rest, "--review");
+    const reply = flag(rest, "--reply");
+    if (kind !== undefined && kind !== "security" && kind !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
+    if (Boolean(kind) !== Boolean(reply)) throw new PackdeckError("--review and --reply go together");
+    let review: { kind: "security" | "compatibility"; reply: unknown } | undefined;
+    if (kind && reply) review = { kind, reply: readReplyFile(reply, REVIEW_REPLY_LIMITS.replyBytes) };
+    emit(engine.check(id, review));
+    return;
+  }
+  if (command === "prompts") {
+    const prompt = engine.prompts(rest[0]);
+    if (rest[0] && !asJson && "text" in prompt) {
+      process.stdout.write(prompt.text + "\n");
+      return;
+    }
+    emit(prompt);
+    return;
+  }
+  if (command === "routes") {
+    // Ctrl+C ends the Claude Code check, and what it started in its job or process group, before Packdeck exits;
+    // when Packdeck cannot confirm that, it says so and exits.
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    emit(await engine.routes(controller.signal));
+    return;
+  }
+  if (command === "account" && rest[0] === "list") {
+    emit(engine.accounts());
+    return;
+  }
+  if (command === "account" && rest[0] === "disconnect") {
+    emit(await engine.disconnect(required(rest[1], "account disconnect needs an account id: codex or grok")));
+    return;
+  }
+  if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") {
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    emit(await engine.connectAntigravity(controller.signal));
+    return;
+  }
+  if (command === "account" && rest[0] === "connect") {
+    const route = required(rest[1], "account connect needs codex, grok or antigravity");
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    const lines = readline.createInterface({ input: process.stdin, terminal: false });
+    let portBusy = false;
+    let inputEnded = false;
+    lines.once("close", () => { inputEnded = true; });
+    // A pasted address finishes the ChatGPT sign-in when the browser cannot reach the local return address.
+    // When the return port is taken, the pasted address is the only way to finish, so input that ends first
+    // ends the sign-in; with the port free, the browser can still finish it.
+    const pasted = (signal: AbortSignal) => new Promise<string>((resolve, reject) => {
+      const noAddress = () => { if (portBusy) reject(new PackdeckError("input ended before an address was pasted; run account connect codex again and paste the address")); };
+      if (inputEnded) return noAddress();
+      const take = (line: string) => {
+        if (!line.trim()) return;
+        lines.off("line", take);
+        lines.off("close", noAddress);
+        resolve(line);
+      };
+      lines.on("line", take);
+      lines.once("close", noAddress);
+      signal.addEventListener("abort", () => { lines.off("line", take); lines.off("close", noAddress); }, { once: true });
+    });
+    const emitEvent = (event: SignInEvent) => {
+      if (event.event === "port-busy") portBusy = true;
+      signInEvent(event);
+    };
+    try {
+      const account = await engine.connect(route, { signal: controller.signal, emit: emitEvent, pasted });
+      if (!asJson) emit({ connected: account.route, account: account.label ?? null });
+    } finally {
+      lines.close();
+    }
+    return;
+  }
+  if (command === "send") {
+    const id = required(rest[0], "send needs a draft id");
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    emit(await engine.send(id, {
+      agent: required(flag(rest, "--agent"), "send needs --agent codex, grok, claude or antigravity"),
+      sha256: required(flag(rest, "--request"), "send needs --request with the sha256 that packdeck request showed"),
+      // The same --text, --fix or --review as packdeck request, which render the request again for the sha256.
+      ...requestOptions(rest),
+      model: flag(rest, "--model"),
+      signal: controller.signal,
+      // A build reply this command validates counts as an agent's, as validate's does.
+      made: { agent: true },
+    }));
+    return;
+  }
+  if (command === "cancel") {
+    emit(engine.cancelDraft(required(rest[0], "cancel needs a draft id")));
+    return;
+  }
+  if (command === "add") {
+    const pack = engine.add(required(rest[0], "add needs a GitHub link or a folder"), flags(rest, "--skills"));
+    emit({ id: pack.id, author: pack.author, skills: pack.skills.map(brief) });
+    return;
+  }
+  if (command === "remove") {
+    engine.removePack(required(rest[0], "remove needs a pack"));
+    emit({ removed: rest[0] });
+    return;
+  }
+  if (command === "list") {
+    emit(engine.list().skills.map(brief));
+    return;
+  }
+  if (command === "scan") {
+    emit(engine.scan().map(brief));
+    return;
+  }
+  if (command === "profile" && rest[0] === "create") {
+    emit(engine.createProfile(required(rest[1], "profile create needs a name")));
+    return;
+  }
+  if (command === "profile" && rest[0] === "add") {
+    const name = required(rest[1], "profile add needs a profile name");
+    const pack = flag(rest, "--pack");
+    const skill = flag(rest, "--skill");
+    if (!pack) throw new PackdeckError("profile add needs --pack");
+    const added = engine.addToProfile(name, pack, skill);
+    emit(added.profile);
+    if (added.report) printReport(added.report);
+    return;
+  }
+  if (command === "profile" && rest[0] === "remove") {
+    const name = required(rest[1], "profile remove needs a profile name");
+    const pack = flag(rest, "--pack");
+    if (!pack) throw new PackdeckError("profile remove needs --pack");
+    const removed = engine.removeFromProfile(name, pack, flag(rest, "--skill"));
+    emit(removed.profile);
+    if (removed.report) printReport(removed.report);
+    return;
+  }
+  if (command === "on" || command === "off") {
+    const report = command === "on"
+      ? engine.on(required(rest[0], "on needs a profile name"))
+      : engine.off(required(rest[0], "off needs a profile name"));
+    emit(report);
+    printReport(report);
+    return;
+  }
+  if (command === "installed") {
+    emit(engine.installed({ harness: flag(rest, "--harness"), status: flag(rest, "--status") }));
+    return;
+  }
+  if (command === "skill") {
+    const which = rest[0];
+    if (which !== "on" && which !== "off") throw new PackdeckError("skill needs on or off");
+    const pack = flag(rest, "--pack");
+    const harness = flag(rest, "--harness") as import("./types.ts").HarnessId | "all" | undefined;
+    const relPath = flag(rest, "--path");
+    const names = positionalArgs(rest.slice(1));
+    const first = required(names[0], "skill needs a name");
+    if (names.length === 1 && harness !== "all") {
+      const report = engine.skillSwitch(first, which === "on", pack, {
+        ...(harness ? { harness } : {}),
+        ...(relPath ? { path: relPath } : {}),
+      });
+      emit(report);
+      printReport(report);
+      return;
+    }
+    const inventory = engine.installed();
+    const matched = inventory.filter(
+      (item) =>
+        names.includes(item.name) &&
+        (!pack || item.packId === pack) &&
+        (!relPath || item.relativePath === relPath),
+    );
+    if (matched.length === 0) throw new PackdeckError(pack ? `no matching skill in ${pack}` : `no matching skill ${names.join(", ")}`);
+    const report = engine.toggleInstalledMany({
+      items: matched.map((item) => ({
+        packId: item.packId,
+        relativePath: item.relativePath,
+        ...(harness ? { harness } : {}),
+      })),
+      enabled: which === "on",
+    });
+    emit(report);
+    printReport(report);
+    return;
+  }
+  if (command === "read") {
+    const pack = flag(rest, "--pack") ?? rest[0]?.split(":")[0];
+    const skill = flag(rest, "--skill") ?? rest[0]?.split(":")[1];
+    const file = flag(rest, "--file");
+    if (!pack || !skill) throw new PackdeckError("read needs a pack and a skill");
+    const result = engine.read(pack, skill, file);
+    if (file && result.text !== undefined) {
+      process.stdout.write(result.text);
+      return;
+    }
+    emit(result.files);
+    return;
+  }
+  if (command === "status") {
+    emit(engine.status());
+    return;
+  }
+  if (command === "setting" && rest[0] === "single-skill-switch") {
+    const value = rest[1];
+    if (value !== "on" && value !== "off") throw new PackdeckError("single-skill-switch needs on or off");
+    const report = engine.setSingleSkillSwitch(value === "on");
+    emit({ singleSkillSwitch: value });
+    printReport(report);
+    return;
+  }
+  if (command === "fingerprint") {
+    emit(engine.fingerprint());
+    return;
+  }
+  if (command === "restore") {
+    engine.restore();
+    emit({ restored: true });
+    return;
+  }
+  if (command === "pack" && (rest[0] === "on" || rest[0] === "off")) {
+    const report = engine.packSwitch(required(rest[1], `pack ${rest[0]} needs a pack`), rest[0] === "on");
+    emit(report);
+    printReport(report);
+    return;
+  }
+  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+}
+
+// Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
+// pipes cannot. An agent whose commands run inside a terminal can, so typed names are off unless the app allows them.
+function interactive(): boolean {
+  return process.stdin.isTTY === true && process.stderr.isTTY === true;
+}
+
+// Saving an agent-made build asks the person, in their own terminal, to type the draft's name after seeing what it
+// holds. The yes is bound to the preview shown, so files validated meanwhile are not saved under it.
+async function personConfirms(draft: BuildDraft): Promise<{ person: true; via: "typed-name"; hash: string } | { via: "typed-name" }> {
+  if (!interactive()) throw new PackdeckError(`${agentMadeRefusal("typed-name")}; this shell has no terminal`);
+  const preview = draft.preview;
+  // Without a checked preview nobody is asked: the engine refuses with "validate a reply first".
+  if (!preview) return { via: "typed-name" };
+  const findings = preview.checks?.findings ?? [];
+  const blockers = findings.filter((finding) => finding.blocking).length;
+  console.error(visible(`An agent made draft ${draft.id}: ${preview.name}, a ${draft.buildKind} for ${draft.agents.join(", ")}.`));
+  console.error(visible(preview.description));
+  console.error(`${blockers} blocking finding${blockers === 1 ? "" : "s"} and ${findings.length - blockers} other finding${findings.length - blockers === 1 ? "" : "s"}. Run packdeck check ${draft.id} to read them.`);
+  const typed = await askLine(visible(`Type ${preview.name} to save it as a pack, or anything else to stop: `));
+  if (typed.trim() !== preview.name) throw new PackdeckError("nothing saved: the name typed did not match");
+  return { person: true, via: "typed-name", hash: preview.hash };
+}
+
+function askLine(question: string): Promise<string> {
+  const reader = readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true });
+  return new Promise((resolve) => {
+    let answered = false;
+    reader.question(question, (answer) => {
+      answered = true;
+      reader.close();
+      resolve(answer);
+    });
+    // Input that ends without a line, such as Ctrl+D or Ctrl+C, answers nothing.
+    reader.on("SIGINT", () => reader.close());
+    reader.on("close", () => { if (!answered) resolve(""); });
+  });
+}
+
+// --json prints one JSON object per line as the sign-in moves, for the desktop app to follow.
+function signInEvent(event: SignInEvent): void {
+  if (asJson) {
+    console.log(JSON.stringify(event));
+    return;
+  }
+  if (event.event === "port-busy") console.error(`Port ${event.port} is in use, often by the Codex program. After signing in, paste the address the browser shows here.`);
+  if (event.event === "link") console.error(`Open this link to sign in to ChatGPT:\n${event.url}${event.paste ? "\nIf the browser cannot come back to Packdeck, paste the address it shows here." : ""}`);
+  if (event.event === "device-code") console.error(`Open ${event.url} and enter the code ${event.code} to sign in to Grok. The code works for ${Math.round(event.expiresIn / 60)} minutes.`);
+  if (event.event === "connected") console.error(`Connected ${event.route}${event.label ? ` as ${event.label}` : ""}.`);
+}
+
+function brief(skill: { name: string; author: string; packId: string }): { name: string; author: string; packId: string } {
+  return { name: skill.name, author: skill.author, packId: skill.packId };
+}
+
+function required(value: string | undefined, message: string): string {
+  if (!value) throw new PackdeckError(message);
+  return value;
+}
+
+function printReport(report: { effects: string[]; clashes: { name: string; profiles: string[] }[]; commands: { code: number; command: string; stderr: string; stdout: string }[] }): void {
+  for (const line of report.effects) console.error(line);
+  for (const clash of report.clashes) console.error(`same name ${clash.name} is in ${clash.profiles.join(" and ")}`);
+  for (const command of report.commands.filter((item) => item.code !== 0)) {
+    console.error(`${command.command} failed: ${command.stderr || command.stdout}`);
+  }
+}
+
+function positionalArgs(argv: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i].startsWith("--")) {
+      i += 1;
+      continue;
+    }
+    out.push(argv[i]);
+  }
+  return out;
+}
+
+function flag(argv: string[], name: string): string | undefined {
+  const index = argv.indexOf(name);
+  return index >= 0 ? argv[index + 1] : undefined;
+}
+
+function requestOptions(argv: string[]): { text?: string; fix: boolean; review?: "security" | "compatibility" } {
+  const review = flag(argv, "--review");
+  if (argv.includes("--review") && review !== "security" && review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
+  return { text: flag(argv, "--text"), fix: argv.includes("--fix"), review: review as "security" | "compatibility" | undefined };
+}
+
+function flags(argv: string[], name: string): string[] {
+  const values: string[] = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    if (argv[index] === name && argv[index + 1]) values.push(argv[index + 1]);
+  }
+  return values;
+}
+
+function emit(value: unknown): void {
+  if (asJson) console.log(visible(JSON.stringify(value, null, 2)));
+  else console.log(visible(typeof value === "string" ? value : JSON.stringify(value, null, 2)));
+}
+
+main().catch((error) => {
+  const message = error instanceof PackdeckError ? error.message : error instanceof Error ? error.message : String(error);
+  console.error(visible(message));
+  process.exitCode = 1;
+});

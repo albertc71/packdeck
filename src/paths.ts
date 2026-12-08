@@ -1,0 +1,223 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { HarnessId, Homes, SkillRoot } from "./types.ts";
+
+interface SkillRootSpec {
+  id: string;
+  relPath: string[];
+  envVar: string;
+  harnesses: HarnessId[];
+  configHarnesses: HarnessId[];
+  system?: boolean;
+}
+
+const SKILL_ROOT_SPECS: SkillRootSpec[] = [
+  { id: "claude", relPath: [".claude", "skills"], envVar: "PACKDECK_CLAUDE_SKILLS", harnesses: ["claude", "grok"], configHarnesses: ["claude"] },
+  { id: "agents", relPath: [".agents", "skills"], envVar: "PACKDECK_AGENTS_SKILLS", harnesses: ["codex", "antigravity", "grok"], configHarnesses: ["codex"] },
+  { id: "grok", relPath: [".grok", "skills"], envVar: "PACKDECK_GROK_SKILLS", harnesses: ["grok"], configHarnesses: [] },
+  { id: "codex", relPath: [".codex", "skills"], envVar: "PACKDECK_CODEX_SKILLS", harnesses: ["codex"], configHarnesses: ["codex"] },
+  { id: "gemini", relPath: [".gemini", "config", "skills"], envVar: "PACKDECK_GEMINI_SKILLS", harnesses: ["antigravity"], configHarnesses: ["antigravity"] },
+  { id: "cursor", relPath: [".cursor", "skills"], envVar: "PACKDECK_CURSOR_SKILLS", harnesses: ["cursor", "grok"], configHarnesses: [] },
+  { id: "cursor-system", relPath: [".cursor", "skills-cursor"], envVar: "PACKDECK_CURSOR_SYSTEM_SKILLS", harnesses: ["cursor"], configHarnesses: [], system: true },
+  { id: "pi", relPath: [".pi", "agent", "skills"], envVar: "PACKDECK_PI_SKILLS", harnesses: ["pi"], configHarnesses: [] },
+];
+
+const SPEC_BY_ID = new Map(SKILL_ROOT_SPECS.map((spec) => [spec.id, spec]));
+
+export function harnessesForRoot(rootId: string): HarnessId[] {
+  return SPEC_BY_ID.get(rootId)?.harnesses ?? ["custom"];
+}
+
+export function configHarnessesForRoot(packId: string): HarnessId[] {
+  if (!packId.startsWith("installed:")) return ["claude", "codex", "antigravity"];
+  const rootId = packId.slice("installed:".length);
+  return SPEC_BY_ID.get(rootId)?.configHarnesses ?? [];
+}
+
+export function skillRootMeta(skill: { packId: string; rootId?: string; harnesses?: HarnessId[] }): {
+  rootId: string;
+  harnesses: HarnessId[];
+  configHarnesses: HarnessId[];
+} {
+  const rootId = skill.rootId ?? (skill.packId.startsWith("installed:") ? skill.packId.slice("installed:".length) : "library");
+  const harnesses = skill.harnesses ?? (skill.packId.startsWith("installed:") ? harnessesForRoot(rootId) : ["claude", "codex", "antigravity"]);
+  const configHarnesses = configHarnessesForRoot(skill.packId);
+  return { rootId, harnesses, configHarnesses };
+}
+
+export function pathsOverlap(a: string, b: string): boolean {
+  const fold = process.platform === "win32" || process.platform === "darwin";
+  const norm = (value: string) => {
+    const resolved = path.resolve(value);
+    return fold ? resolved.toLowerCase() : resolved;
+  };
+  const left = norm(a);
+  const right = norm(b);
+  if (insideSource(left, right) || insideSource(right, left)) return true;
+  try {
+    const realLeft = norm(fs.realpathSync(a));
+    const realRight = norm(fs.realpathSync(b));
+    return insideSource(realLeft, realRight) || insideSource(realRight, realLeft);
+  } catch {
+    return false;
+  }
+}
+
+export function defaultHomes(home = os.homedir()): Homes {
+  return {
+    packdeck: path.join(home, ".packdeck"),
+    claude: path.join(home, ".claude"),
+    codex: path.join(home, ".codex"),
+    gemini: path.join(home, ".gemini", "config"),
+    grok: path.join(home, ".grok"),
+    skillRoots: SKILL_ROOT_SPECS.map((spec) => ({
+      id: spec.id,
+      path: path.join(home, ...spec.relPath),
+      harnesses: spec.harnesses,
+      configHarnesses: spec.configHarnesses,
+      ...(spec.system ? { system: true } : {}),
+    })),
+  };
+}
+
+export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): Homes {
+  const base = defaultHomes(fallback);
+  const claude = env.PACKDECK_CLAUDE_HOME || env.CLAUDE_CONFIG_DIR || base.claude;
+  const codex = env.PACKDECK_CODEX_HOME || env.CODEX_HOME || base.codex;
+  const grok = env.PACKDECK_GROK_HOME || env.GROK_HOME || base.grok;
+  const derivedPath = (id: string, fallbackPath: string): string => {
+    if (id === "claude") return path.join(claude, "skills");
+    if (id === "codex") return path.join(codex, "skills");
+    if (id === "grok") return path.join(grok, "skills");
+    return fallbackPath;
+  };
+  return {
+    packdeck: env.PACKDECK_HOME ?? base.packdeck,
+    claude,
+    codex,
+    gemini: env.PACKDECK_GEMINI_HOME ?? base.gemini,
+    grok,
+    skillRoots: SKILL_ROOT_SPECS.map((spec, index) => ({
+      id: spec.id,
+      path: env[spec.envVar] ?? derivedPath(spec.id, base.skillRoots[index].path),
+      harnesses: spec.harnesses,
+      configHarnesses: spec.configHarnesses,
+      ...(spec.system ? { system: true } : {}),
+    })),
+  };
+}
+
+export function withCustomSkillRoots(homes: Homes, customRoots: Array<{ id: string; path: string }>): Homes {
+  if (!customRoots.length) return homes;
+  const existing = new Set(homes.skillRoots.map((root) => root.id));
+  const extra: SkillRoot[] = customRoots
+    .filter((root) => root.id && root.path && !existing.has(root.id))
+    .map((root) => ({ id: root.id, path: path.resolve(root.path), harnesses: ["custom"], configHarnesses: [], custom: true }));
+  if (!extra.length) return homes;
+  return { ...homes, skillRoots: [...homes.skillRoots, ...extra] };
+}
+
+export function packDir(home: string, packId: string): string {
+  return path.join(home, "library", encodePackId(packId));
+}
+
+// The folder every saved pack lives in. Reads for a mix of library packs stay inside it and never pass through a
+// link; skills already on this computer are held to their configured skill root instead.
+export function libraryRoot(home: string): string {
+  return path.join(home, "library");
+}
+
+export function packFilesRoot(home: string, packId: string): string {
+  return path.join(packDir(home, packId), "files");
+}
+
+// True when target is a link, sits outside within, or is reached from within (itself included) through a link.
+// It uses lstat only, so it never reads what a link points to.
+export function reachedThroughLink(target: string, within: string): boolean {
+  const base = path.resolve(within);
+  const full = path.resolve(target);
+  // path.relative folds case on Windows even in a folder that tells case apart, and keeps it on a macOS volume
+  // that does not, so neither its answer nor a string comparison says which folder target names. The chain is
+  // walked as target spells it: its leading part must be within itself or, spelled another way, the same plain
+  // folder on disk, never one beside it.
+  const start = full.slice(0, base.length);
+  const rest = full.slice(base.length);
+  if (rest && !rest.startsWith(path.sep) && !base.endsWith(path.sep)) return true;
+  if (start !== base && !sameFolderSpelledPlainly(start, base)) return true;
+  const steps = rest.split(path.sep).filter(Boolean);
+  let current = start;
+  for (const step of ["", ...steps]) {
+    current = step ? path.join(current, step) : current;
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Two spellings of one plain folder: the file system gives both the same identity, and every folder the other
+// spelling names from where it first differs is a plain folder, not a link, since lstat on the last folder alone
+// would not see a link earlier on the way. lstat only, as above.
+export function sameFolderSpelledPlainly(alias: string, folder: string): boolean {
+  try {
+    const [a, b] = [fs.lstatSync(alias, { bigint: true }), fs.lstatSync(folder, { bigint: true })];
+    if (!a.isDirectory() || !b.isDirectory() || a.dev !== b.dev || a.ino !== b.ino) return false;
+    const parts = alias.split(path.sep);
+    const known = folder.split(path.sep);
+    let at = 0;
+    while (at < parts.length && parts[at] === known[at]) at++;
+    for (let end = Math.max(at, 1); end <= parts.length; end++) {
+      // A drive or root alone ("C:" or "") names the current folder there, so it is read with its separator.
+      const prefix = parts.slice(0, end).join(path.sep);
+      const step = fs.lstatSync(end === 1 ? prefix + path.sep : prefix);
+      if (step.isSymbolicLink() || !step.isDirectory()) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function skillLinkName(name: string): string {
+  // Windows rejects a colon in a folder name, and some installed skills use one.
+  const safe = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").replace(/[. ]+$/g, "");
+  return safe || "skill";
+}
+
+export function encodePackId(packId: string): string {
+  return packId.replaceAll(":", "--").replaceAll("/", "__");
+}
+
+export function pluginSlug(profileName: string): string {
+  const slug = profileName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+  return `pd-${slug || "profile"}`;
+}
+
+export function insideRoot(target: string, roots: string[]): boolean {
+  const resolved = path.resolve(target);
+  return roots.some((root) => {
+    const allowed = path.resolve(root);
+    return resolved === allowed || resolved.startsWith(allowed + path.sep);
+  });
+}
+
+// For a source folder only, never a settings boundary: the source may be a file system root, which already ends in
+// its separator, and Windows names one drive or share in either case while Node's realpathSync keeps the spelling
+// it was given ("c:\" beside "C:\Users"). Only the root is compared without case; folders under it keep their
+// exact spelling.
+export function insideSource(target: string, source: string): boolean {
+  const full = path.resolve(target);
+  const base = path.resolve(source);
+  const fullRoot = path.parse(full).root;
+  const baseRoot = path.parse(base).root;
+  if (process.platform === "win32" ? fullRoot.toLowerCase() !== baseRoot.toLowerCase() : fullRoot !== baseRoot) return false;
+  const rest = full.slice(fullRoot.length);
+  const within = base.slice(baseRoot.length);
+  return within === "" || rest === within || rest.startsWith(within + path.sep);
+}
