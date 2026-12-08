@@ -166,68 +166,77 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
   try {
     const items = activeCopies(home, homes, approvals, inventory, profiles);
     if (verified === undefined) return items.map(activeLine);
-    // Restore passes the copies it verified a plugin for. Each is checked again here, after the audit, and only a copy
-    // the audit found still holding a part, with its plugin still the clean one, is told to be reinstalled; a location
-    // the audit could not check is only said to be unchecked, and any other copy is only said to be left.
-    const inside = (item: { where: string; copy?: string }, folder: string) => (item.copy !== undefined && path.resolve(item.copy) === path.resolve(folder)) || path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep);
-    // The same folder under another spelling, such as another letter case or a short name on a volume that accepts both:
-    // the place or a folder it is in is that very folder on disk, reached without a link, so a sibling that only differs
-    // in case on a volume that tells case apart is not taken for it. unchecked when no folder on the way is that folder
-    // but at least one could not be told apart from it.
-    const underAlias = (item: { where: string; copy?: string }, folder: string): "same" | "different" | "unchecked" => {
-      let answer: "same" | "different" | "unchecked" = "different";
-      for (const place of [item.copy, item.where]) {
-        if (place === undefined) continue;
-        for (let at = path.resolve(place); ; at = path.dirname(at)) {
-          const one = folderSpelling(at, path.resolve(folder));
-          if (one === "same") return "same";
-          if (one === "unchecked") answer = "unchecked";
-          if (path.dirname(at) === at) break;
-        }
-      }
-      return answer;
-    };
-    // Each copy is placed against the folders Restore left or did not finish once, and that one answer decides both its
-    // line and any advice: looked up twice, a folder that could not be looked at the first time and could the second
-    // would leave a copy in neither and send it to advice.
-    const placeIn = (item: { where: string; copy?: string }, folders: string[]): "in" | "maybe" | "out" => {
-      let answer: "in" | "maybe" | "out" = "out";
-      for (const folder of folders) {
-        if (inside(item, folder)) return "in";
-        const one = underAlias(item, folder);
-        if (one === "same") return "in";
-        if (one === "unchecked") answer = "maybe";
-      }
-      return answer;
-    };
-    const placed = new Map(items.map((item) => [item, { unfinished: placeIn(item, unfinished), left: placeIn(item, unverified) }]));
-    const settled = (item: (typeof items)[number]) => placed.get(item)!.unfinished === "out" && placed.get(item)!.left === "out";
-    // A copy is told to be reinstalled, by the command or in general, only when its plugin and home still check out and
-    // every row the audit found for it was read; for any other the rows are only named.
-    const ready = verified.filter((entry) => entry.ok());
-    const whole = ready.filter((entry) => entry.native).filter((entry) => items.filter((item) => inside(item, entry.copy)).every((item) => !item.unverified && settled(item)));
-    const advice = whole.flatMap((entry) => (entry.advice !== undefined && items.some((item) => inside(item, entry.copy)) ? [entry.advice] : []));
-    // A copy with a row that could not be read is not told to be removed on the strength of its readable rows; rows
-    // belong to the copy the audit found them in.
-    const groupOf = (item: { where: string; copy?: string }) => item.copy ?? item.where;
-    const unreadable = new Set(items.filter((item) => item.unverified).map(groupOf));
-    const lines = items.map((item) => {
-      if (item.unverified) return `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds`;
-      if (item.kept) return keptLine(item);
-      const { unfinished: partly, left } = placed.get(item)!;
-      if (partly === "in" && left !== "in") return `${item.id} is still in ${item.where}; Packdeck did not finish rewriting the generated plugin it is in, so it gives no advice for it`;
-      if (partly === "maybe" && left !== "in") return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is in a generated plugin it did not finish rewriting, so it gives no advice for it`;
-      if (left === "in") return `${item.id} is still in ${item.where}; Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there`;
-      if (left === "maybe") return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is a generated plugin it left as it is, so it gives no advice for it`;
-      if (whole.some((entry) => inside(item, entry.copy))) return activeLine(item);
-      if (verified.some((entry) => inside(item, entry.copy))) return `${item.id} is still in ${item.where}`;
-      return unreadable.has(groupOf(item)) ? `${item.id} is still in ${item.where}` : bareLine(item);
-    });
-    return [...advice, ...lines, ...unfinishedLines];
+    return [...restoreLines(items, verified, unverified, unfinished), ...unfinishedLines];
   } catch (error) {
     // The generated plugins Restore left are named without the audit, which is what failed.
     return [`the agents' copies could not be checked: ${errorMessage(error)}`, ...unverified.map((folder) => `Packdeck left ${folder} as it is, since it could not verify it as what Packdeck published there; it may still hold hooks or tool servers`), ...unfinishedLines];
   }
+}
+
+// What Restore says about each copy the audit found, given the plugins it verified, the generated plugins it left and
+// those it did not finish.
+export function restoreLines(items: ReturnType<typeof activeCopies>, verified: Verified[], unverified: string[], unfinished: string[]): string[] {
+  // Restore passes the copies it verified a plugin for. Each is checked again here, after the audit, and only a copy
+  // the audit found still holding a part, with its plugin still the clean one, is told to be reinstalled; a location
+  // the audit could not check is only said to be unchecked, and any other copy is only said to be left.
+  const inside = (item: { where: string; copy?: string }, folder: string) => (item.copy !== undefined && path.resolve(item.copy) === path.resolve(folder)) || path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep);
+  // The same folder under another spelling, such as another letter case or a short name on a volume that accepts both:
+  // the place or a folder it is in is that very folder on disk, reached without a link, so a sibling that only differs
+  // in case on a volume that tells case apart is not taken for it. unchecked when no folder on the way is that folder
+  // but at least one could not be told apart from it.
+  const underAlias = (item: { where: string; copy?: string }, folder: string): "same" | "different" | "unchecked" => {
+    let answer: "same" | "different" | "unchecked" = "different";
+    for (const place of [item.copy, item.where]) {
+      if (place === undefined) continue;
+      for (let at = path.resolve(place); ; at = path.dirname(at)) {
+        const one = folderSpelling(at, path.resolve(folder));
+        if (one === "same") return "same";
+        if (one === "unchecked") answer = "unchecked";
+        if (path.dirname(at) === at) break;
+      }
+    }
+    return answer;
+  };
+  // Each copy is placed against the folders Restore left or did not finish once, and that one answer decides both its
+  // line and any advice: looked up twice, a folder that could not be looked at the first time and could the second
+  // would leave a copy in neither and send it to advice.
+  const placeIn = (item: { where: string; copy?: string }, folders: string[]): "in" | "maybe" | "out" => {
+    let answer: "in" | "maybe" | "out" = "out";
+    for (const folder of folders) {
+      if (inside(item, folder)) return "in";
+      const one = underAlias(item, folder);
+      if (one === "same") return "in";
+      if (one === "unchecked") answer = "maybe";
+    }
+    return answer;
+  };
+  const placed = new Map(items.map((item) => [item, { unfinished: placeIn(item, unfinished), left: placeIn(item, unverified) }]));
+  const settled = (item: (typeof items)[number]) => placed.get(item)!.unfinished === "out" && placed.get(item)!.left === "out";
+  // A copy is told to be reinstalled, by the command or in general, only when its plugin and home still check out and
+  // every row the audit found for it was read; for any other the rows are only named.
+  const ready = verified.filter((entry) => entry.ok());
+  const whole = ready.filter((entry) => entry.native).filter((entry) => items.filter((item) => inside(item, entry.copy)).every((item) => !item.unverified && settled(item)));
+  const advice = whole.flatMap((entry) => (entry.advice !== undefined && items.some((item) => inside(item, entry.copy)) ? [entry.advice] : []));
+  // A copy with a row that could not be read is not told to be removed on the strength of its readable rows; rows
+  // belong to the copy the audit found them in.
+  const groupOf = (item: { where: string; copy?: string }) => item.copy ?? item.where;
+  const unreadable = new Set(items.filter((item) => item.unverified).map(groupOf));
+  // Likewise a copy with a row in, or perhaps in, a generated plugin Restore left or did not finish gets no removal
+  // advice on any row: each row is placed on its own, so one look that failed can place a copy's rows apart.
+  const held = new Set(items.filter((item) => !settled(item)).map(groupOf));
+  const lines = items.map((item) => {
+    if (item.unverified) return `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds`;
+    if (item.kept) return keptLine(item);
+    const { unfinished: partly, left } = placed.get(item)!;
+    if (partly === "in" && left !== "in") return `${item.id} is still in ${item.where}; Packdeck did not finish rewriting the generated plugin it is in, so it gives no advice for it`;
+    if (partly === "maybe" && left !== "in") return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is in a generated plugin it did not finish rewriting, so it gives no advice for it`;
+    if (left === "in") return `${item.id} is still in ${item.where}; Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there`;
+    if (left === "maybe") return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is a generated plugin it left as it is, so it gives no advice for it`;
+    if (whole.some((entry) => inside(item, entry.copy))) return activeLine(item);
+    if (verified.some((entry) => inside(item, entry.copy))) return `${item.id} is still in ${item.where}`;
+    return unreadable.has(groupOf(item)) || held.has(groupOf(item)) ? `${item.id} is still in ${item.where}` : bareLine(item);
+  });
+  return [...advice, ...lines];
 }
 
 const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
@@ -275,7 +284,7 @@ export function copyDigest(from: string, to: string, budget: { bytes: number }, 
 }
 
 // A copy restore verified a plugin for, and whether that plugin is still the clean one Packdeck wrote.
-type Verified = { copy: string; ok: () => boolean; native: boolean; advice?: string };
+export type Verified = { copy: string; ok: () => boolean; native: boolean; advice?: string };
 
 // A copy restore verified no plugin to replace it with is not told to be reinstalled.
 // What is at the name a write builds a generated plugin under is no copy agents load, so no one is told to remove it;
