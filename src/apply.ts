@@ -197,9 +197,10 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, verified: V
     }
     return answer;
   };
-  // Each copy is placed against the folders Restore left or did not finish once, and that one answer decides both its
-  // line and any advice: looked up twice, a folder that could not be looked at the first time and could the second
-  // would leave a copy in neither and send it to advice.
+  // Each row is placed once against the folders Restore left or did not finish, and that one answer decides both its
+  // line and its part in the advice: looked up twice, a folder that could not be looked at the first time and could the
+  // second would leave a row in neither. A copy's advice then takes all of its rows, since rows placed on their own can
+  // still come apart when one look fails.
   const placeIn = (item: { where: string; copy?: string }, folders: string[]): "in" | "maybe" | "out" => {
     let answer: "in" | "maybe" | "out" = "out";
     for (const folder of folders) {
