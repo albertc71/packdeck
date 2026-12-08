@@ -39,7 +39,9 @@ The `packdeck` command needs no packages at run time: it runs on Node.js alone. 
 | [tailwindcss](https://github.com/tailwindlabs/tailwindcss) (its base styles in `ui.css`) | 4.3.5 | MIT | Copyright (c) Tailwind Labs, Inc. |
 | [tw-animate-css](https://github.com/Wombosvideo/tw-animate-css) (its styles in `ui.css`) | 1.4.0 | MIT | Copyright (c) 2025 Wombosvideo |
 
-The installers also carry [Electron](https://github.com/electron/electron) (MIT, Copyright (c) Electron contributors and Copyright (c) 2013-2020 GitHub Inc.) and the Chromium it runs on. Electron places its own `LICENSE` and `LICENSES.chromium.html`, which list Chromium's parts and their licenses, beside the installed app.
+The installers also carry [Electron](https://github.com/electron/electron) (MIT, Copyright (c) Electron contributors and Copyright (c) 2013-2020 GitHub Inc.) and the Chromium it runs on. Electron's license is installed as `LICENSE.electron.txt`, beside `LICENSES.chromium.html`, which lists Chromium's parts and their licenses.
+
+The installers carry Packdeck's `LICENSE` as `LICENSE.txt` and this file as `THIRD_PARTY_NOTICES.md`. On Windows and Linux these four files sit next to the app's program. On macOS Packdeck's two files sit in the app's `Contents` folder and Electron's two in `Contents/Resources`.
 
 ## Trademarks
 
