@@ -5,7 +5,7 @@
   "description": "Build and switch skill profiles for Claude Code, Codex and Antigravity, and scan Grok Build skills.",
   "author": "Packdeck",
   "homepage": "https://github.com/albertc71/packdeck",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "main": "dist/main.mjs",
