@@ -160,7 +160,9 @@ test("a whole pack brings its commands and subagents, and Codex gets each comman
   // Antigravity reads the root manifest, and its installer then converts no commands itself.
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(plugin, "plugin.json"), "utf8")).skills, ["./skills/", "./command-skills/"]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(plugin, ".claude-plugin", "plugin.json"), "utf8")).skills, "./skills/");
-  assert.ok(report.effects.includes("Codex and Antigravity: left out the command release_notes.md from toolkit; its name cannot be a skill name"));
+  // Codex 26.1201 lists this command as its own skill source-command-release-notes, so the Codex notice says so.
+  assert.ok(report.effects.includes("Antigravity: left out the command release_notes.md from toolkit; its name cannot be a skill name"));
+  assert.ok(report.effects.includes("Codex: Packdeck wrote no skill for the command release_notes.md from toolkit, as its name cannot be a skill name; Codex turns it into a skill of its own"));
   // Hooks and tool servers wait for a yes.
   assert.ok(!fs.existsSync(path.join(plugin, "hooks")));
   assert.ok(!fs.existsSync(path.join(plugin, ".mcp.json")));

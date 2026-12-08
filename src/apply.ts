@@ -1080,7 +1080,12 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           if (claim("command", found.name, `the command ${found.name}`)) write(`commands/${found.name}`, bytes);
           // Codex reads no hooks or tool servers from a skill's front matter, so its command skill has none.
           const offered = commandSkill({ ...found, bytes: found.written! });
-          if (!offered) notices.push(`Codex and Antigravity: left out the command ${found.name} from ${pack.id}; its name cannot be a skill name`);
+          // Codex itself turns a plugin command that no skill covers into a skill named source-command-<name>, so only
+          // Antigravity goes without it (seen with Codex 26.1201 and agy 1.5.25).
+          if (!offered) {
+            notices.push(`Antigravity: left out the command ${found.name} from ${pack.id}; its name cannot be a skill name`);
+            notices.push(`Codex: Packdeck wrote no skill for the command ${found.name} from ${pack.id}, as its name cannot be a skill name; Codex turns it into a skill of its own`);
+          }
           else if (skillNames.has(offered.name)) notices.push(`Codex and Antigravity: left out the command ${found.name} from ${pack.id}; a skill in ${profile.name} has the name ${offered.name}`);
           else if (claim("commandSkill", offered.name, `the command skill ${offered.name}`)) write(`command-skills/${offered.name}/SKILL.md`, offered.text);
         }
