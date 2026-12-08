@@ -53,10 +53,14 @@ interface Scenario {
 
 function setUp(t: import("node:test").TestContext, scenario: Scenario = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-agy-test-"));
-  // Helpers the stand-in started are stopped while its log still names them, before the folder goes.
+  // Helpers the stand-in started are stopped while its log still names them, before the folder goes. The folder goes
+  // even when the log cannot be read: a line cut short, or setup that failed before its reader below was made.
   t.after(() => {
-    for (const entry of entries()) if (entry.helper) try { process.kill(entry.helper); } catch { /* already gone */ }
-    fs.rmSync(root, { recursive: true, force: true });
+    try {
+      for (const entry of entries()) if (entry.helper) try { process.kill(entry.helper); } catch { /* already gone */ }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
   const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] };
   const accountsHome = path.join(root, "accounts");

@@ -115,7 +115,30 @@ async function freePort(): Promise<number> {
 
 type App = { page: Page; process: ChildProcess; exited: Promise<unknown>; userData: string };
 
-async function launch(t: import("node:test").TestContext, root: string, env: NodeJS.ProcessEnv): Promise<App> {
+// How to stop each app launched on a scratch folder, in launch order. The folder's one cleanup stops them all before it
+// removes the folder: an app still running holds its profile there, so removing the folder first fails on Windows, and a
+// cleanup that throws skips every later one, which would leave a restarted test's second app running.
+const launched = new Map<string, Array<() => Promise<void>>>();
+
+// Makes a test's scratch folder and registers its cleanup before anything that can fail, so a test that fails while it
+// sets up its folders or launches the app still removes the folder.
+function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desktop-"): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const stops: Array<() => Promise<void>> = [];
+  launched.set(root, stops);
+  t.after(async () => {
+    launched.delete(root);
+    // A stuck git or stalled login shell ignores SIGTERM; without its marker it ends by itself, even when the test failed.
+    for (const marker of ["hang", "stall-shell"]) fs.rmSync(path.join(root, marker), { force: true });
+    for (const stop of stops) await stop();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+  });
+  return root;
+}
+
+async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
+  const stops = launched.get(root);
+  if (!stops) throw new Error("launch the app only on a folder scratchRoot made, whose cleanup stops it");
   const exe = process.env.PACKDECK_DESKTOP_EXE ?? (createRequire(import.meta.url)("electron") as string);
   const args = process.env.PACKDECK_DESKTOP_EXE ? [] : [desktop];
   const port = await freePort();
@@ -129,16 +152,13 @@ async function launch(t: import("node:test").TestContext, root: string, env: Nod
   });
   const exited = child.exitCode === null ? once(child, "exit") : Promise.resolve();
   let browser: Browser | undefined;
-  t.after(async () => {
-    // A stuck git or stalled login shell ignores SIGTERM; without its marker it ends by itself, even when the test failed.
-    for (const marker of ["hang", "stall-shell"]) fs.rmSync(path.join(root, marker), { force: true });
+  stops.push(async () => {
     await browser?.close().catch(() => undefined);
     if (child.exitCode === null && child.signalCode === null) {
       if (windows) child.kill();
       else process.kill(-child.pid!);
     }
     await exited;
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
   });
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; ; tries++) {
@@ -215,11 +235,11 @@ async function on(page: Page, name: string): Promise<boolean> {
 }
 
 test("desktop window drives every panel action through the shared engine", { timeout: 180_000 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const root = scratchRoot(t);
   const env = scratch(root);
   const claude = path.join(root, "claude", "settings.json");
   const original = fs.readFileSync(claude, "utf8");
-  const { page, userData } = await launch(t, root, env);
+  const { page, userData } = await launch(root, env);
   assert.ok(fs.existsSync(userData), "the app uses the test's own Electron profile");
   // The empty notice area is a live region; it stays in the page so assistive technology announces the first notice.
   assert.equal(await page.locator("#messages").innerHTML(), "");
@@ -360,9 +380,9 @@ test("desktop window drives every panel action through the shared engine", { tim
 // macOS from writing to the person's real clipboard.
 const testDisplay = process.platform === "linux" ? process.env.PACKDECK_TEST_DISPLAY : undefined;
 test("the reader shows a file rendered and raw, and Copy copies its exact text", { timeout: 90_000 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const root = scratchRoot(t);
   const env = { ...scratch(root), ...(testDisplay ? { DISPLAY: testDisplay, WAYLAND_DISPLAY: "" } : {}) };
-  const { page } = await launch(t, root, env);
+  const { page } = await launch(root, env);
   const file = fs.readFileSync(path.join(root, "matt", "skills", "tdd", "SKILL.md"), "utf8");
   await addPack(page, path.join(root, "matt"));
   await tab(page, "Library");
@@ -392,13 +412,15 @@ test("the reader shows a file rendered and raw, and Copy copies its exact text",
 });
 
 test("the window loads only the panel's own files and refuses navigation", { timeout: 60_000 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  // The server's close is registered before the folder's cleanup, so it runs first: a cleanup that throws skips every
+  // later one, and a server left listening keeps the test process from exiting.
   let hits = 0;
   const server = http.createServer((_request, response) => { hits++; response.end("<title>elsewhere</title>"); }).listen(0, "127.0.0.1");
   t.after(() => server.close());
   await once(server, "listening");
   const elsewhere = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/`;
-  const { page } = await launch(t, root, scratch(root));
+  const root = scratchRoot(t);
+  const { page } = await launch(root, scratch(root));
 
   await assert.rejects(page.evaluate((url) => fetch(url), elsewhere));
   // The panel's own content security policy refuses that fetch before it leaves the page. With the policy bypassed
@@ -455,8 +477,8 @@ async function mainPid(app: App): Promise<number> {
 // Starts a GitHub-backed add with git in the given mode, then asks the app to quit while git runs.
 // SIGTERM asks Electron to quit the same way the app menu's Quit does, so it runs the before-quit wait.
 async function quitDuringGit(t: import("node:test").TestContext, mode: "slow" | "hang", env: NodeJS.ProcessEnv = {}): Promise<string> {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
-  const app = await launch(t, root, { ...scratch(root), ...env });
+  const root = scratchRoot(t);
+  const app = await launch(root, { ...scratch(root), ...env });
   const main = await mainPid(app);
   fs.writeFileSync(path.join(root, mode), "");
   const added = app.page.evaluate(() => (window as any).packdeckRequest("packdeck.add", { source: "https://github.com/example/ponytail", folders: [] })).catch(() => undefined);
@@ -488,10 +510,10 @@ test("quitting during a stuck git command ends at the command's time limit", { s
 
 // Requests wait for the login-shell PATH lookup, so a shell whose startup stalls must not hold the panel or the quit.
 test("a stalled login shell gives way at its deadline and the app still quits", { skip: windows && "the login shell is for macOS and Linux", timeout: 60_000 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const root = scratchRoot(t);
   const env = scratch(root);
   fs.writeFileSync(path.join(root, "stall-shell"), "");
-  const app = await launch(t, root, env);
+  const app = await launch(root, env);
   await addPack(app.page, path.join(root, "matt"));
   assert.equal(await app.page.locator("#messages .error").count(), 0, await app.page.locator("#messages").innerText());
   assert.ok((await rows(app.page)).includes("matt"));
@@ -503,9 +525,9 @@ test("a stalled login shell gives way at its deadline and the app still quits", 
 
 // A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
 test("with a short inherited PATH the app finds git and agent commands through the login shell", { skip: windows && "the login shell is for macOS and Linux", timeout: 120_000 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const root = scratchRoot(t);
   const env = { ...scratch(root), PATH: "/usr/bin:/bin", PACKDECK_REGISTER_CLI: undefined };
-  const { page } = await launch(t, root, env);
+  const { page } = await launch(root, env);
   await addPack(page, "https://github.com/example/ponytail");
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   await tab(page, "Profiles");
@@ -533,9 +555,9 @@ test("with a short inherited PATH the app finds git and agent commands through t
 
 // The approved plan's AI build part puts its steps in the shared request table, so the window's bridge reaches them.
 test("the window's bridge builds, reviews and saves a pack built with AI", { timeout: 60_000 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const root = scratchRoot(t);
   const env = scratch(root);
-  const { page } = await launch(t, root, env);
+  const { page } = await launch(root, env);
   const reply = JSON.stringify({
     name: "release-notes",
     description: "Writes release notes from the git log.",
@@ -1064,10 +1086,10 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
 });
 
 test("a Packdeck folder that cannot be set up is named by step and code in the panel and the bridge", { timeout: 60_000 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const root = scratchRoot(t);
   const blocker = path.join(root, "blocker");
   fs.writeFileSync(blocker, "");
-  const { page } = await launch(t, root, { ...scratch(root), PACKDECK_HOME: path.join(blocker, "packdeck") });
+  const { page } = await launch(root, { ...scratch(root), PACKDECK_HOME: path.join(blocker, "packdeck") });
   const refusal = await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.build", { text: "Keep notes", agents: ["claude"], kind: "skill" }).then(() => "accepted", (error: { message?: string }) => String(error?.message ?? error)));
   for (const text of [await errorText(page), refusal]) {
     assert.match(text, /^this computer cannot set up the Packdeck folder \([A-Z]+\)$/);
@@ -1076,8 +1098,8 @@ test("a Packdeck folder that cannot be set up is named by step and code in the p
 });
 
 test("a refused command time limit shows its reason in the panel", { timeout: 60_000 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
-  const { page } = await launch(t, root, { ...scratch(root), PACKDECK_COMMAND_TIMEOUT_MS: "5m" });
+  const root = scratchRoot(t);
+  const { page } = await launch(root, { ...scratch(root), PACKDECK_COMMAND_TIMEOUT_MS: "5m" });
   assert.equal(await errorText(page), "PACKDECK_COMMAND_TIMEOUT_MS must be a whole number of milliseconds above zero");
 });
 
@@ -1086,7 +1108,7 @@ test("a refused command time limit shows its reason in the panel", { timeout: 60
 // the quit would wait for the lock's own one-minute limit. Its claim on the lock is gone after the quit, so the
 // engine finished its own cleanup before it was stopped.
 test("quitting during a running Send stops it at once and applies nothing", { timeout: 120_000 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const root = scratchRoot(t);
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const engine = engineFromEnv({ ...inherited, ...env });
   const imported = engine.stageFolder(path.join(root, "matt"));
@@ -1101,7 +1123,7 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
   const lock = path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.lock");
   fs.mkdirSync(lock);
   fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.pid, token: "held-by-the-test" }));
-  const app = await launch(t, root, env);
+  const app = await launch(root, env);
   const main = await mainPid(app);
   const sending = app.page.evaluate(([id, sha256]) => (window as any).packdeckRequest("packdeck.send", { id, agent: "codex", request: sha256, text: "Only testing skills" }), [mix.id, shown.sha256!]).catch(() => undefined);
   // The Send's own claim on the lock, waiting beside the test's, shows it reached the refresh.
@@ -1121,9 +1143,9 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
 // owned by test/desktop-requests.test.ts.
 test("quitting during a sign-in the panel is not waiting on stops it at once, closes its return address and saves nothing", { timeout: 120_000 }, async (t) => {
   if (await answers(1455)) return t.skip("another program holds the ChatGPT return port 1455");
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-"));
+  const root = scratchRoot(t);
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
-  const app = await launch(t, root, env);
+  const app = await launch(root, env);
   const main = await mainPid(app);
   const started = await app.page.evaluate(() => (window as any).packdeckRequest("packdeck.account.connect", { route: "codex" }));
   assert.match(started.event.url, /^https:\/\/auth\.openai\.com\/oauth\/authorize\?/);
@@ -1170,9 +1192,9 @@ test("the packaged app carries every configured fuse", { skip: (!packaged || pac
 
 // Intent: PACK-81 Part 1 — Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, show HUD pill, and persist across restart.
 test("Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, and persist across restart", { timeout: 60_000 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-zoom-"));
+  const root = scratchRoot(t, "packdeck-desktop-zoom-");
   const env = scratch(root);
-  const app1 = await launch(t, root, env);
+  const app1 = await launch(root, env);
   const { page } = app1;
   const waitZoom = async (expected: number) => {
     await page.waitForFunction(
@@ -1215,7 +1237,7 @@ test("Settings Display zoom controls clamp between 75% and 150%, step on 10% gri
 
   await quitWithin(app1, await mainPid(app1), 30_000);
 
-  const app2 = await launch(t, root, env);
+  const app2 = await launch(root, env);
   assert.equal(await app2.page.evaluate(() => (window as any).packdeckZoom.get()), 1.1);
   await tab(app2.page, "Settings");
   await app2.page.getByRole("button", { name: "Reset zoom" }).click();
@@ -1224,9 +1246,9 @@ test("Settings Display zoom controls clamp between 75% and 150%, step on 10% gri
 });
 
 test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 120_000 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-desktop-hub-"));
+  const root = scratchRoot(t, "packdeck-desktop-hub-");
   const env = scratch(root);
-  const app1 = await launch(t, root, env);
+  const app1 = await launch(root, env);
   const { page } = app1;
 
   await addPack(page, path.join(root, "matt"));
@@ -1338,7 +1360,7 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await quitWithin(app1, await mainPid(app1), 30_000);
 
   // Restart and confirm tags survived
-  const app2 = await launch(t, root, env);
+  const app2 = await launch(root, env);
   await tab(app2.page, "Installed");
   assert.ok(await app2.page.locator('[data-focus-key="skills-tag:workflow"]').isVisible());
   await app2.page.locator('[data-focus-key="skills-tag:workflow"]').click();

@@ -387,29 +387,35 @@ if ($launcher -and -not $launcher.HasExited) { [LauncherHold]::Resume(); $launch
 // yet let run. A later Packdeck takes over the lock and goes ahead once no job runs; the command never runs.
 test("a Windows command whose Packdeck was stopped before its launcher let it run never runs", { skip: !windows && "the job launcher runs only on Windows" }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-prelaunch-"));
-  const { env, homes, settings } = slowCodex(root);
-  const claude = libraryWithProfileOn(root, homes);
-  const before = claude();
-  const records = path.join(homes.packdeck, "commands");
-  const hold = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", launcherHold], { env: { ...process.env, PACKDECK_TEST_RECORDS: records }, stdio: ["pipe", "pipe", "inherit"] });
-  const holdEnded = once(hold, "exit");
+  let launched: { hold: ChildProcess; holdEnded: Promise<unknown> } | undefined;
   let packdeck: ChildProcess | undefined;
   let exited: Promise<unknown> = Promise.resolve();
-  // On every way out of the test: Packdeck is stopped, and the hold, once its input closes, gives up its search within
-  // 20 seconds and stops a launcher left behind. Both must have ended before their scratch folder is removed.
+  // On every way out of the test, setup that fails before the hold or Packdeck starts included: Packdeck is stopped,
+  // and the hold, once its input closes, gives up its search within 20 seconds and stops a launcher left behind. Both
+  // must have ended before their scratch folder is removed.
   t.after(async () => {
     const ended = (child: ChildProcess, exit: Promise<unknown>, seconds: number) =>
       Promise.race([exit.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(child.exitCode !== null || child.signalCode !== null), seconds * 1000).unref())]);
     packdeck?.kill();
     const packdeckEnded = !packdeck || (await ended(packdeck, exited, 10));
-    hold.stdin!.end();
-    if (!(await ended(hold, holdEnded, 40))) {
-      hold.kill();
-      await ended(hold, holdEnded, 10);
+    let holdEnded = true;
+    if (launched) {
+      launched.hold.stdin!.end();
+      if (!(await ended(launched.hold, launched.holdEnded, 40))) {
+        launched.hold.kill();
+        await ended(launched.hold, launched.holdEnded, 10);
+      }
+      holdEnded = launched.hold.exitCode !== null || launched.hold.signalCode !== null;
     }
-    assert.ok(packdeckEnded && (hold.exitCode !== null || hold.signalCode !== null), "Packdeck and the launcher hold ended before the scratch folder was removed");
+    assert.ok(packdeckEnded && holdEnded, "Packdeck and the launcher hold ended before the scratch folder was removed");
     fs.rmSync(root, { recursive: true, force: true });
   });
+  const { env, homes, settings } = slowCodex(root);
+  const claude = libraryWithProfileOn(root, homes);
+  const before = claude();
+  const records = path.join(homes.packdeck, "commands");
+  const hold = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", launcherHold], { env: { ...process.env, PACKDECK_TEST_RECORDS: records }, stdio: ["pipe", "pipe", "inherit"] });
+  launched = { hold, holdEnded: once(hold, "exit") };
   const lines: string[] = [];
   let buffered = "";
   hold.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
@@ -614,12 +620,13 @@ function libraryWithProfileOn(root: string, homes: Homes): () => string | null {
 // The job ends with its launcher, but only the launcher can confirm the job emptied; its exit status alone does not.
 test("a Windows launcher that ends before it confirms its command stopped leaves the command unconfirmed", { skip: !windows && "the job launcher runs only on Windows" }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-launcher-"));
+  const stopAndRemove = stopBeforeRemoving(t, root);
   // The program runs far longer than finding and stopping the launcher can take on a busy computer, so the launcher
   // cannot end by itself first. Packdeck's run returns only once the program has stopped, so had the job outlived its
   // launcher, the program would have written by then.
   const { env, settings } = slowCodex(root, "waits", 60_000);
   const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "120000" }, true);
-  stopBeforeRemoving(t, packdeck, root, settings);
+  stopAndRemove(packdeck, settings);
   let output = "";
   packdeck.stdout!.on("data", (chunk) => (output += chunk));
   const exited = once(packdeck, "exit");
@@ -647,27 +654,36 @@ test("a Windows launcher that ends before it confirms its command stopped leaves
 // its watcher, which needs the command's record. The scratch folder holding that record is removed only once Packdeck's
 // own record check has retired every record, which a command that has not started yet can then no longer do, and the
 // command's program named in settings.started has stopped; otherwise the test fails and its folder stays.
-function stopBeforeRemoving(t: import("node:test").TestContext, packdeck: ChildProcess, root: string, settings: string): void {
-  const exited = once(packdeck, "exit");
+// It is called as soon as the folder is made, so setup that fails before Packdeck starts still removes the folder; the
+// function it returns hands it that Packdeck once started. Only that Packdeck runs commands, so without one there is
+// nothing to stop.
+function stopBeforeRemoving(t: import("node:test").TestContext, root: string): (packdeck: ChildProcess, settings: string) => void {
+  let watched: { packdeck: ChildProcess; exited: Promise<unknown>; settings: string } | undefined;
   const within = (wait: Promise<unknown>, ms: number) => Promise.race([wait.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms).unref())]);
   t.after(async () => {
-    if (packdeck.exitCode === null && packdeck.signalCode === null) packdeck.kill("SIGINT");
-    if (!(await within(exited, 30_000))) {
-      packdeck.kill("SIGKILL");
-      assert.ok(await within(exited, 10_000), "Packdeck ended");
-    }
-    await until(() => {
-      try {
-        assertCommandsStopped(defaultHomes(root).packdeck);
-        return true;
-      } catch {
-        return false;
+    if (watched) {
+      const { packdeck, exited, settings } = watched;
+      if (packdeck.exitCode === null && packdeck.signalCode === null) packdeck.kill("SIGINT");
+      if (!(await within(exited, 30_000))) {
+        packdeck.kill("SIGKILL");
+        assert.ok(await within(exited, 10_000), "Packdeck ended");
       }
-    }, "Packdeck's records showed the command stopped or unable to start before its scratch folder was removed");
-    const writer = Number(fs.existsSync(`${settings}.started`) ? fs.readFileSync(`${settings}.started`, "utf8") : 0);
-    if (writer > 0) await until(() => !alive(writer), "the command's program stopped before its scratch folder was removed");
+      await until(() => {
+        try {
+          assertCommandsStopped(defaultHomes(root).packdeck);
+          return true;
+        } catch {
+          return false;
+        }
+      }, "Packdeck's records showed the command stopped or unable to start before its scratch folder was removed");
+      const writer = Number(fs.existsSync(`${settings}.started`) ? fs.readFileSync(`${settings}.started`, "utf8") : 0);
+      if (writer > 0) await until(() => !alive(writer), "the command's program stopped before its scratch folder was removed");
+    }
     fs.rmSync(root, { recursive: true, force: true });
   });
+  return (packdeck, settings) => {
+    watched = { packdeck, exited: once(packdeck, "exit"), settings };
+  };
 }
 
 function alive(pid: number): boolean {
@@ -685,11 +701,12 @@ function alive(pid: number): boolean {
 // command runner alone takes none, so the restore reaches its check of the command records.
 test("a command-line restore refuses while an agent command runs, and goes ahead once it has stopped", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-cli-live-"));
+  const stopAndRemove = stopBeforeRemoving(t, root);
   const { env, homes, settings } = slowCodex(root, "waits", 60_000);
   const claude = libraryWithProfileOn(root, homes);
   const before = claude();
   const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "120000" });
-  stopBeforeRemoving(t, packdeck, root, settings);
+  stopAndRemove(packdeck, settings);
   const exited = once(packdeck, "exit");
   const writer = Number(await started(settings));
   const cli: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("PACKDECK_") && key !== "CLAUDE_CONFIG_DIR" && key !== "GROK_HOME"));
