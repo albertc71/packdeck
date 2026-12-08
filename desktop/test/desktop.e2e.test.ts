@@ -2,7 +2,7 @@
 // every panel action, driven through the desktop window, its bridge and its engine process.
 // Set PACKDECK_DESKTOP_EXE to drive a packaged app; otherwise it runs the built dist folder.
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -158,7 +158,9 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   stops.push(async () => {
     await browser?.close().catch(() => undefined);
     if (child.exitCode === null && child.signalCode === null) {
-      if (windows) child.kill();
+      // On Windows, stopping only the main process leaves the processes it started (the engine's utility process and the
+      // commands the engine runs) able to write into the scratch folder after it is removed, so taskkill /T stops them too.
+      if (windows) spawnSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" });
       else process.kill(-child.pid!);
     }
     await exited;
