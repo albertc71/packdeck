@@ -986,7 +986,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // A command, subagent or skill file is written without the hooks and tool servers its front matter declares, and
     // with each of them that has a current yes put back in the same file; a file Packdeck cannot read that way is left
     // out whole, since it could declare parts Packdeck cannot see.
-    const textFor = (text: TextFile | null, root: string | null, bytes: Buffer, what: string, from: string): Buffer | null => {
+    // Antigravity skips a whole subagent whose front matter names a tool server declared elsewhere, and Claude Code
+    // ignores the tool servers a plugin's subagent names, so a subagent is written without those names.
+    const textFor = (text: TextFile | null, root: string | null, bytes: Buffer, what: string, from: string, keepReferences = true): Buffer | null => {
       const checked = text ?? (() => {
         const gated = gateFrontMatter(bytes);
         if (gated && gated.removed.length > 0) notices.push(`${profile.name}: left out the ${gated.removed.join(" and ")} that ${what} from ${from} declares in its front matter; they come only with the whole pack`);
@@ -1000,8 +1002,10 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const held = text && root ? inText.get(path.resolve(root, text.file)) : undefined;
       const declarations: Record<string, unknown> = {};
       if (held && held.hooks.size > 0) declarations.hooks = Object.fromEntries(held.hooks);
-      if (checked.serverList && (checked.references.length > 0 || (held && held.servers.size > 0))) {
-        declarations.mcpServers = [...checked.references, ...[...(held?.servers ?? new Map<string, unknown>())].map(([key, entry]) => ({ [key]: entry }))];
+      const references = keepReferences ? checked.references : [];
+      if (!keepReferences && checked.references.length > 0) notices.push(`${profile.name}: left out the tool server names ${what} from ${from} lists in its front matter; Claude Code ignores a plugin subagent's tool servers and Antigravity skips a subagent that names one`);
+      if (checked.serverList && (references.length > 0 || (held && held.servers.size > 0))) {
+        declarations.mcpServers = [...references, ...[...(held?.servers ?? new Map<string, unknown>())].map(([key, entry]) => ({ [key]: entry }))];
       } else if (held && held.servers.size > 0) declarations.mcpServers = Object.fromEntries(held.servers);
       const result = declareIn(checked.written, declarations);
       if (!result) {
@@ -1081,7 +1085,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           else if (claim("commandSkill", offered.name, `the command skill ${offered.name}`)) write(`command-skills/${offered.name}/SKILL.md`, offered.text);
         }
         for (const part of parts.agents) {
-          const bytes = textFor(part, parts.root, part.bytes, `the subagent ${part.name}`, pack.id);
+          const bytes = textFor(part, parts.root, part.bytes, `the subagent ${part.name}`, pack.id, false);
           if (bytes && claim("agent", part.name, `the subagent ${part.name}`)) write(`agents/${part.name}`, toolsAsList(bytes));
         }
       }

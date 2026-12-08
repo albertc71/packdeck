@@ -721,16 +721,18 @@ test("hooks and tool servers declared in front matter each wait for their own ye
   const pack = engine.add(source);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
-  engine.on("Work");
+  const effects = engine.on("Work").effects;
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   // A checkout with core.autocrlf gives the fixture Windows line endings, which the written file keeps.
   const read = (relative: string) => namedText(fs.readFileSync(path.join(plugin, relative), "utf8").replaceAll("\r\n", "\n"));
   const parts = () => named((engine.parts() as Part[]).filter((part) => part.id));
   const part = (label: string) => parts().find((item) => item.label === label)! as Part & { id: string; hash: string };
-  // Typed from the fixture files with their hooks and mcpServers blocks taken out; a subagent's server named only by
-  // name starts nothing of its own and stays.
+  // Typed from the fixture files with their hooks and mcpServers blocks taken out. The subagent also loses the server it
+  // names only by name: agy plugin validate 1.5 skips a subagent whose mcpServers holds a name, and Claude Code ignores
+  // a plugin subagent's servers.
   const deployBare = "---\ndescription: Deploy the current branch to staging\n---\n\nBuild the branch, deploy it to staging and report the address.\n";
-  const managerBare = "---\nname: release-manager\ndescription: Prepares a release and checks the changelog.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases. Check the changelog, bump the version and list what ships.\n";
+  const managerBare = "---\nname: release-manager\ndescription: Prepares a release and checks the changelog.\n---\n\nYou prepare releases. Check the changelog, bump the version and list what ships.\n";
+  assert.ok(effects.includes(`Work: left out the tool server names the subagent release-manager.md from ${pack.id} lists in its front matter; Claude Code ignores a plugin subagent's tool servers and Antigravity skips a subagent that names one`), effects.join("\n"));
   const watchBare = "---\nname: watch-tests\ndescription: Re-run the test file after every edit while you work on it.\n---\n\nAfter each edit, read the test output and fix the first failure.\n";
   assert.equal(read("commands/deploy.md"), deployBare);
   assert.equal(read("agents/release-manager.md"), managerBare);
@@ -3066,8 +3068,10 @@ test("restore leaves an Antigravity copy that holds only the reference Packdeck 
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
-  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
-  fs.writeFileSync(path.join(kit, "agents", "second.md"), "---\nname: second\ndescription: Another subagent.\n---\n\nYou help.\n");
+  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
+  fs.mkdirSync(path.join(kit, "skills", "second"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "second", "SKILL.md"), "---\nname: second\ndescription: Another skill.\n---\n\nYou help.\n");
   const homes = defaultHomes(root);
   const installs: string[] = [];
   let tamper: "" | "other" | "moved" = "";
@@ -3078,13 +3082,13 @@ test("restore leaves an Antigravity copy that holds only the reference Packdeck 
         const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
         fs.rmSync(copy, { recursive: true, force: true });
         fs.cpSync(args[2], copy, { recursive: true });
-        const agent = path.join(copy, "agents", "release-manager.md");
+        const agent = path.join(copy, "skills", "releasing", "SKILL.md");
         const text = fs.readFileSync(agent, "utf8");
         if (tamper === "other") fs.writeFileSync(agent, text.replace('"github"', '"other"'));
-        // The reference moved to another subagent of the same copy.
+        // The reference moved to another skill of the same copy.
         if (tamper === "moved") {
           fs.writeFileSync(agent, text.replace(/mcpServers: .*\n/, ""));
-          fs.writeFileSync(path.join(copy, "agents", "second.md"), "---\nname: second\ndescription: Another subagent.\nmcpServers: [\"github\"]\n---\n\nYou help.\n");
+          fs.writeFileSync(path.join(copy, "skills", "second", "SKILL.md"), "---\nname: second\ndescription: Another skill.\nmcpServers: [\"github\"]\n---\n\nYou help.\n");
         }
       }
       return success;
@@ -3109,15 +3113,15 @@ test("restore leaves an Antigravity copy that holds only the reference Packdeck 
   installs.length = 0;
   const notices = engine.restore();
   assert.equal(installs.length, 1);
-  assert.ok(notices.includes(`Antigravity did not replace its copy at ${copy}: it still holds agents/release-manager.md`));
+  assert.ok(notices.includes(`Antigravity did not replace its copy at ${copy}: it still holds skills/releasing/SKILL.md`));
   assert.ok(notices.some((line) => line.startsWith("tool server reference other that Packdeck does not write there")));
 
-  // The same reference in another subagent is another scope, not the one Packdeck keeps.
+  // The same reference in another skill is another scope, not the one Packdeck keeps.
   tamper = "moved";
   engine.on("Work");
-  assert.deepEqual(readPayload(folderSource(copy)).declarations.map((item) => item.file), ["agents/second.md"]);
+  assert.deepEqual(readPayload(folderSource(copy)).declarations.map((item) => item.file), ["skills/second/SKILL.md"]);
   installs.length = 0;
-  assert.ok(engine.restore().includes(`Antigravity did not replace its copy at ${copy}: it still holds agents/second.md`));
+  assert.ok(engine.restore().includes(`Antigravity did not replace its copy at ${copy}: it still holds skills/second/SKILL.md`));
   assert.equal(installs.length, 1);
 
   // With no plugin written to install from, the copy is still checked and named, and Antigravity is not sent to install.
@@ -3125,7 +3129,7 @@ test("restore leaves an Antigravity copy that holds only the reference Packdeck 
   engine.on("Work");
   fs.rmSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work"), { recursive: true, force: true });
   installs.length = 0;
-  assert.ok(engine.restore().includes(`Antigravity's copy at ${copy} still holds agents/release-manager.md, and was not replaced: Packdeck wrote no plugin pd-work to replace it with`));
+  assert.ok(engine.restore().includes(`Antigravity's copy at ${copy} still holds skills/releasing/SKILL.md, and was not replaced: Packdeck wrote no plugin pd-work to replace it with`));
   assert.deepEqual(installs, []);
   const final = engine.restore();
   assert.ok(final.some((line) => line.includes(`${copy}`) && line.includes("Packdeck has no verified plugin to replace that copy with, so remove it to take it out")), final.join("\n"));
@@ -3139,7 +3143,8 @@ test("restore sends Antigravity nothing when the plugin it would install is not 
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
-  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
+  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
   const homes = defaultHomes(root);
   const installs: string[] = [];
   let tamper = false;
@@ -3150,7 +3155,7 @@ test("restore sends Antigravity nothing when the plugin it would install is not 
         const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
         fs.rmSync(copy, { recursive: true, force: true });
         fs.cpSync(args[2], copy, { recursive: true });
-        const agentFile = path.join(copy, "agents", "release-manager.md");
+        const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
         if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
       }
       return success;
@@ -3197,7 +3202,7 @@ test("restore sends Antigravity nothing when the plugin it would install is not 
       },
       // The reference Packdeck keeps is missing from the plugin, which excess-only comparison does not see.
       (target: string) => {
-        const file = path.join(target, "agents", "release-manager.md");
+        const file = path.join(target, "skills", "releasing", "SKILL.md");
         fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/mcpServers: .*\n/, ""));
       },
     ]) {
@@ -3209,7 +3214,7 @@ test("restore sends Antigravity nothing when the plugin it would install is not 
       const notices = engine.restore();
       fs.closeSync = close;
       assert.deepEqual(installs, []);
-      assert.ok(notices.some((line) => line.includes(`Antigravity's copy at ${copy} still holds agents/release-manager.md, and was not replaced: Packdeck's plugin pd-work is not the clean plugin Packdeck wrote`)), notices.join("\n"));
+      assert.ok(notices.some((line) => line.includes(`Antigravity's copy at ${copy} still holds skills/releasing/SKILL.md, and was not replaced: Packdeck's plugin pd-work is not the clean plugin Packdeck wrote`)), notices.join("\n"));
       assert.ok(notices.some((line) => line.includes(copy) && line.includes("Packdeck has no verified plugin to replace that copy with, so remove it to take it out")), notices.join("\n"));
       assert.ok(!notices.some((line) => line.includes("reinstall the plugin there")), notices.join("\n"));
     }
@@ -3286,7 +3291,8 @@ test("restore sends Antigravity no install when either side changes at any look 
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
-  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
+  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
   fs.writeFileSync(path.join(kit, "skills", "review-pr", "checklist.md"), "- tests pass\n");
   const homes = defaultHomes(root);
   const installs: string[] = [];
@@ -3298,7 +3304,7 @@ test("restore sends Antigravity no install when either side changes at any look 
         const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
         fs.rmSync(copy, { recursive: true, force: true });
         fs.cpSync(args[2], copy, { recursive: true });
-        const agentFile = path.join(copy, "agents", "release-manager.md");
+        const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
         if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
       }
       return success;
@@ -3372,7 +3378,7 @@ test("restore sends Antigravity no install when either side changes at any look 
     "a reference is missing": {
       sees: "plugin",
       change: (target) => {
-        const file = path.join(target, "agents", "release-manager.md");
+        const file = path.join(target, "skills", "releasing", "SKILL.md");
         fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/mcpServers: .*\n/, ""));
       },
     },
@@ -3383,7 +3389,7 @@ test("restore sends Antigravity no install when either side changes at any look 
     "a file in the copy is edited in place": {
       sees: "copy",
       change: () => {
-        const file = path.join(copy, "agents", "release-manager.md");
+        const file = path.join(copy, "skills", "releasing", "SKILL.md");
         fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace('"other"', '"after"'));
       },
     },
@@ -3398,8 +3404,8 @@ test("restore sends Antigravity no install when either side changes at any look 
       sees: "copy",
       change: () => {
         fs.rmSync(copy, { recursive: true, force: true });
-        fs.mkdirSync(path.join(copy, "agents"), { recursive: true });
-        fs.writeFileSync(path.join(copy, "agents", "release-manager.md"), "mine\n");
+        fs.mkdirSync(path.join(copy, "skills", "releasing"), { recursive: true });
+        fs.writeFileSync(path.join(copy, "skills", "releasing", "SKILL.md"), "mine\n");
       },
     },
   };
@@ -3495,7 +3501,8 @@ for (const above of [[], ["plugins"]]) test(`restore sends Antigravity no instal
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
-  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
+  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
   const homes = defaultHomes(root);
   const installs: string[] = [];
   let tamper = false;
@@ -3506,7 +3513,7 @@ for (const above of [[], ["plugins"]]) test(`restore sends Antigravity no instal
         const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
         fs.rmSync(copy, { recursive: true, force: true });
         fs.cpSync(args[2], copy, { recursive: true });
-        const agentFile = path.join(copy, "agents", "release-manager.md");
+        const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
         if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
       }
       return success;
@@ -3543,7 +3550,8 @@ test("restore only names a copy that its own install failed to replace", (t) => 
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
-  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
+  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
   const homes = defaultHomes(root);
   let failing = false;
   const runner: CommandRunner = {
@@ -3553,7 +3561,7 @@ test("restore only names a copy that its own install failed to replace", (t) => 
         const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
         fs.rmSync(copy, { recursive: true, force: true });
         fs.cpSync(args[2], copy, { recursive: true });
-        const agentFile = path.join(copy, "agents", "release-manager.md");
+        const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
         fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
       }
       return success;
@@ -3567,11 +3575,11 @@ test("restore only names a copy that its own install failed to replace", (t) => 
   failing = true;
   const lines = engine.restore();
   assert.ok(lines.some((line) => line.includes("Antigravity did not replace its copy")), lines.join("\n"));
-  assert.ok(lines.some((line) => line.includes("release-manager.md")), lines.join("\n"));
+  assert.ok(lines.some((line) => line.includes(path.join("skills", "releasing", "SKILL.md"))), lines.join("\n"));
   assert.ok(!lines.some((line) => line.includes("reinstall the plugin there")), lines.join("\n"));
 });
 
-const releaseAgent = "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n";
+const releaseSkill = "---\nname: releasing\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n";
 
 // A copy is told to be changed through agy only when agy would change the Antigravity home Packdeck checked; with
 // another home, restore names the copy and gives no command.
@@ -3580,7 +3588,8 @@ test("restore gives no install command when agy would open another Antigravity h
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
-  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), releaseAgent);
+  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
   const homes = defaultHomes(root);
   const runner: CommandRunner = {
     run: (agent, args) => {
@@ -3588,7 +3597,7 @@ test("restore gives no install command when agy would open another Antigravity h
         const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
         fs.rmSync(copy, { recursive: true, force: true });
         fs.cpSync(args[2], copy, { recursive: true });
-        const agentFile = path.join(copy, "agents", "release-manager.md");
+        const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
         fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
       }
       return success;
@@ -3614,7 +3623,8 @@ test("restore does not record or advise on a copy that changes while it is check
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
-  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), releaseAgent);
+  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
   const homes = defaultHomes(root);
   const copy = path.join(homes.gemini, "plugins", "pd-work");
   let restoring = false;
@@ -3624,7 +3634,7 @@ test("restore does not record or advise on a copy that changes while it is check
       if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
         fs.rmSync(copy, { recursive: true, force: true });
         fs.cpSync(args[2], copy, { recursive: true });
-        const agentFile = path.join(copy, "agents", "release-manager.md");
+        const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
         fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
         if (restoring) installed = true;
       }
@@ -3736,7 +3746,8 @@ test("restore does not tell anyone to remove a copy that has a row it could not 
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
-  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), releaseAgent);
+  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
   const homes = defaultHomes(root);
   const runner: CommandRunner = {
     run: (agent, args) => {
@@ -3744,7 +3755,7 @@ test("restore does not tell anyone to remove a copy that has a row it could not 
         const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
         fs.rmSync(copy, { recursive: true, force: true });
         fs.cpSync(args[2], copy, { recursive: true });
-        const agentFile = path.join(copy, "agents", "release-manager.md");
+        const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
         fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
       }
       return success;
@@ -3764,7 +3775,7 @@ test("restore does not tell anyone to remove a copy that has a row it could not 
   const lines = engine.restore();
   const all = lines.join("\n");
   assert.ok(lines.some((line) => line.includes("could not be checked, so Packdeck does not know what it holds")), all);
-  assert.ok(lines.some((line) => line.includes("release-manager.md")), all);
+  assert.ok(lines.some((line) => line.includes(path.join("skills", "releasing", "SKILL.md"))), all);
   assert.ok(!lines.some((line) => line.includes("remove it to take it out") || line.includes("remove that copy") || line.includes("reinstall the plugin there")), all);
 });
 
@@ -3775,7 +3786,8 @@ test("restore advises installing the plugin only while the plugin is still the c
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
-  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), "---\nname: release-manager\ndescription: Prepares a release.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases.\n");
+  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
   const homes = defaultHomes(root);
   let tamper = true;
   let unreadable = false;
@@ -3785,7 +3797,7 @@ test("restore advises installing the plugin only while the plugin is still the c
         const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
         fs.rmSync(copy, { recursive: true, force: true });
         fs.cpSync(args[2], copy, { recursive: true });
-        const agentFile = path.join(copy, "agents", "release-manager.md");
+        const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
         if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
         if (unreadable) fs.writeFileSync(path.join(copy, "hooks.json"), "{ not json");
       }
@@ -3847,7 +3859,7 @@ test("restore advises installing the plugin only while the plugin is still the c
       fs.rmSync(`${published}-old`, { recursive: true, force: true });
     },
     () => {
-      const file = path.join(copy, "agents", "release-manager.md");
+      const file = path.join(copy, "skills", "releasing", "SKILL.md");
       fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace('"other"', '"after"'));
     },
   ]) {
@@ -5956,7 +5968,8 @@ test("restore sends Antigravity nothing when the plugin's closing route look fin
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const kit = path.join(root, "kit");
     fs.cpSync(toolkit, kit, { recursive: true });
-    fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), releaseAgent);
+    fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+    fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
     const homes = defaultHomes(root);
     const installs: string[] = [];
     let tamper = false;
@@ -5967,7 +5980,7 @@ test("restore sends Antigravity nothing when the plugin's closing route look fin
           const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
           fs.rmSync(copy, { recursive: true, force: true });
           fs.cpSync(args[2], copy, { recursive: true });
-          const agentFile = path.join(copy, "agents", "release-manager.md");
+          const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
           if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
         }
         return success;
@@ -6018,7 +6031,8 @@ test("restore reads nothing from an installed copy its first closing look refuse
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
-  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), releaseAgent);
+  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
   const homes = defaultHomes(root);
   let tamper = false;
   const installs: string[] = [];
@@ -6029,7 +6043,7 @@ test("restore reads nothing from an installed copy its first closing look refuse
         const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
         fs.rmSync(copy, { recursive: true, force: true });
         fs.cpSync(args[2], copy, { recursive: true });
-        const agentFile = path.join(copy, "agents", "release-manager.md");
+        const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
         if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
       }
       return success;
@@ -6083,7 +6097,8 @@ test("restore withholds reinstall advice when the plugin's closing look finds a 
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const kit = path.join(root, "kit");
     fs.cpSync(toolkit, kit, { recursive: true });
-    fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), releaseAgent);
+    fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+    fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
     const homes = defaultHomes(root);
     const runner: CommandRunner = {
       run: (agent, args) => {
@@ -6091,7 +6106,7 @@ test("restore withholds reinstall advice when the plugin's closing look finds a 
           const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
           fs.rmSync(copy, { recursive: true, force: true });
           fs.cpSync(args[2], copy, { recursive: true });
-          const agentFile = path.join(copy, "agents", "release-manager.md");
+          const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
           fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
         }
         return success;
@@ -6141,7 +6156,8 @@ test("restore reports a failed install beside the copy it finds missing afterwar
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
-  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), releaseAgent);
+  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
   const homes = defaultHomes(root);
   const copy = path.join(homes.gemini, "plugins", "pd-work");
   let restoring = false;
@@ -6151,7 +6167,7 @@ test("restore reports a failed install beside the copy it finds missing afterwar
         fs.rmSync(copy, { recursive: true, force: true });
         if (restoring) return { code: 1, stdout: "", stderr: "agy could not install" };
         fs.cpSync(args[2], copy, { recursive: true });
-        const agentFile = path.join(copy, "agents", "release-manager.md");
+        const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
         fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
       }
       return success;
@@ -6175,7 +6191,8 @@ test("restore keeps a failed install notice beside a later error", (t) => {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
-  fs.writeFileSync(path.join(kit, "agents", "release-manager.md"), releaseAgent);
+  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
   const homes = defaultHomes(root);
   const copy = path.join(homes.gemini, "plugins", "pd-work");
   let restoring = false;
@@ -6185,7 +6202,7 @@ test("restore keeps a failed install notice beside a later error", (t) => {
         fs.rmSync(copy, { recursive: true, force: true });
         if (restoring) return { code: 1, stdout: "", stderr: "agy could not install" };
         fs.cpSync(args[2], copy, { recursive: true });
-        const agentFile = path.join(copy, "agents", "release-manager.md");
+        const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
         fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
       }
       return success;
