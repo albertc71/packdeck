@@ -19,7 +19,8 @@ if (!process.argv[2]) throw new Error("Usage: node scripts/media/capture.mjs <ou
 if (!fs.existsSync(path.join(desktop, "dist", "main.mjs"))) throw new Error("Build the app first: node build.mjs");
 const timing = JSON.parse(fs.readFileSync(path.join(desktop, "..", "docs", "media", "timing.json"), "utf8"));
 const scene = Object.fromEntries(timing.scenes.map((item) => [item.id, item]));
-const logo = fs.readFileSync(path.join(desktop, "assets", "icon.svg"), "utf8").replace(/ width="512" height="512"/, "");
+// The icon's inner drawing, placed in each card's own svg element with the icon's 96-unit viewBox.
+const logo = fs.readFileSync(path.join(desktop, "assets", "icon.svg"), "utf8").replace(/^\s*<svg[^>]*>|<\/svg>\s*$/g, "");
 const repositoryUrl = "github.com/albertc71/packdeck";
 
 // The folder is emptied before recording, so only an empty folder or an earlier capture (which holds seed.log) is accepted.
@@ -171,10 +172,10 @@ async function record(page) {
     .rise { opacity:0; animation: rise .9s cubic-bezier(.2,.7,.2,1) forwards; }
     @keyframes rise { from { opacity:0; transform: translateY(18px) scale(.97); } to { opacity:1; transform:none; } }
   `;
-  const titleCard = `<div class="card"><svg class="logo rise" viewBox="0 0 96 96">${logo.replace(/^<svg[^>]*>|<\/svg>\s*$/g, "")}</svg>
+  const titleCard = `<div class="card"><svg class="logo rise" viewBox="0 0 96 96">${logo}</svg>
     <h1 class="rise" style="animation-delay:.25s">Packdeck</h1>
     <p class="rise" style="animation-delay:.5s">One deck for your coding agents' skills</p></div>`;
-  const endCard = `<div class="card"><svg class="logo rise" viewBox="0 0 96 96">${logo.replace(/^<svg[^>]*>|<\/svg>\s*$/g, "")}</svg>
+  const endCard = `<div class="card"><svg class="logo rise" viewBox="0 0 96 96">${logo}</svg>
     <h1 class="rise" style="animation-delay:.2s">Packdeck</h1>
     <p class="rise" style="animation-delay:.4s">Free and open source</p>
     <div class="url rise" style="animation-delay:.6s">${repositoryUrl}</div>
@@ -399,7 +400,7 @@ async function record(page) {
     .brand .url { font: 19px ui-monospace, "Cascadia Mono", Consolas, monospace; color:#a5b4fc; }
     .brand img { align-self:flex-start; margin-top:44px; width:880px; border-radius:14px; border:1px solid #33375a; box-shadow:0 30px 80px rgba(0,0,0,.5); transform: perspective(1600px) rotateY(-12deg) rotateX(4deg); transform-origin:left center; }
   `;
-  const brand = (tall) => `<div class="brand"><div class="text"><div class="name"><svg viewBox="0 0 96 96">${logo.replace(/^<svg[^>]*>|<\/svg>\s*$/g, "")}</svg><h1>Packdeck</h1></div>
+  const brand = (tall) => `<div class="brand"><div class="text"><div class="name"><svg viewBox="0 0 96 96">${logo}</svg><h1>Packdeck</h1></div>
     <p>Switch your coding agents' skills on and off in profiles, from one desktop app or the command line.</p>
     ${tall ? `<div class="url">${repositoryUrl}</div>` : ""}</div><img src="${shotData}" alt=""></div>`;
   await view(1280, 400, 1);

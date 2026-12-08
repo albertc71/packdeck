@@ -6,6 +6,7 @@
 // Each spec below is checked after the build, and a file that breaks one stops the run with an error.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -15,9 +16,10 @@ const [capture, narration, music, videoOut] = process.argv.slice(2).map((arg) =>
 if (!capture || !narration || !videoOut) throw new Error("Usage: node scripts/media/assemble.mjs <capture folder> <narration.wav> <music.wav or -> <video output folder>");
 const timing = JSON.parse(fs.readFileSync(path.join(media, "timing.json"), "utf8"));
 const fps = 30;
-const work = path.join(videoOut, "work");
-fs.rmSync(work, { recursive: true, force: true });
-fs.mkdirSync(work, { recursive: true });
+// Intermediate clips go to a fresh folder of the script's own, never into a folder the caller named.
+const work = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-media-"));
+process.on("exit", () => fs.rmSync(work, { recursive: true, force: true }));
+fs.mkdirSync(videoOut, { recursive: true });
 
 const ffmpeg = (...args) => execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", ...args], { stdio: "inherit" });
 const probe = (file) => JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_format", "-show_streams", "-of", "json", file], { encoding: "utf8" }));
@@ -37,7 +39,7 @@ for (const item of timing.scenes) {
 const list = path.join(work, "scenes.txt");
 fs.writeFileSync(list, clips.map((clip) => `file '${clip.replace(/\\/g, "/")}'`).join("\n"));
 
-// Narration at full level over the music bed, which Neon mastered about 10 LU quieter; a limiter guards the peaks.
+// The music bed is mastered about 10 LU under the narration (music.targetLufs in timing.json), so both mix at full level under a limiter.
 const video = path.join(videoOut, "packdeck-intro.mp4");
 const audioInputs = music ? ["-i", narration, "-i", music] : ["-i", narration];
 const audioFilter = music
@@ -102,7 +104,6 @@ check(size(teaser) === "960x600", "teaser is 960x600");
 check(Number(gif.format.duration) <= 12.05, "teaser lasts at most 12 s");
 check(fs.statSync(teaser).size <= 5 * 1024 * 1024, "teaser is at most 5 MB");
 check(!gif.streams.some((stream) => stream.codec_type === "audio"), "teaser is silent");
-fs.rmSync(work, { recursive: true, force: true });
 console.log(JSON.stringify({
   video: { file: video, bytes: Number(info.format.size), duration: Number(info.format.duration), codec: v.codec_name, size: `${v.width}x${v.height}`, fps: v.r_frame_rate, pix: v.pix_fmt, audio: `${a.codec_name} ${a.sample_rate} Hz ${a.channels} ch` },
   poster,
