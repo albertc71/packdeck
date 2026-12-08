@@ -125,8 +125,8 @@ test("a subagent's quoted comma list of tools is written as a list of the same n
   assert.equal(fs.readFileSync(path.join(agents, "planner.md"), "utf8"), planner.replace("tools: 'Read, Bash(git log:*)'", 'tools: ["Read", "Bash(git log:*)"]'));
 });
 
-// Review finding: the Codex notice about a command that cannot be a skill name promised Codex would make a skill of a
-// command Packdeck did not publish, because another pack's command already had its name.
+// A command left out because another pack's command has its name is not in the plugin, so Codex has nothing to make
+// a skill of: only the command Packdeck published gets the Codex note.
 test("a command left out for another pack's of the same name gets no notice about Codex making a skill of it", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -187,7 +187,8 @@ test("a whole pack brings its commands and subagents, and Codex gets each comman
   // Antigravity reads the root manifest, and its installer then converts no commands itself.
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(plugin, "plugin.json"), "utf8")).skills, ["./skills/", "./command-skills/"]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(plugin, ".claude-plugin", "plugin.json"), "utf8")).skills, "./skills/");
-  // Codex 26.1201 lists this command as its own skill source-command-release-notes, so the Codex notice says so.
+  // Codex 26.1201 was seen listing such a command as a skill it made, source-command-release-notes; the notice names no
+  // skill and promises none, only that Codex may offer one.
   assert.ok(report.effects.includes("Antigravity: left out the command release_notes.md from toolkit; its name cannot be a skill name"));
   assert.ok(report.effects.includes("Codex: Packdeck wrote no skill for the command release_notes.md from toolkit, as its name cannot be a skill name; Codex may offer it as a skill it makes itself"));
   // Hooks and tool servers wait for a yes.
