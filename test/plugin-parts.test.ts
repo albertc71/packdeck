@@ -620,6 +620,22 @@ test("parts allow records the yes a person types in a terminal", { skip: !hasScr
   assert.deepEqual(loadApprovals(env.PACKDECK_HOME).map((item) => [item.id, item.hash]), [[part.id, part.hash]]);
 });
 
+// A yes counts only as a whole line the person finished: here yes is followed by more than the 64 bytes parts allow
+// reads before its newline, so the reader stops before the line ends and nothing is recorded, though the cut text,
+// trimmed, reads yes.
+test("parts allow records nothing from an answer longer than the line it reads", { skip: !hasScript && "needs script(1) for a terminal" }, (t) => {
+  const { root, byLabel } = setup(t);
+  const home = path.join(root, "cli");
+  const env = { ...process.env, PACKDECK_HOME: path.join(home, "packdeck"), PACKDECK_CLAUDE_HOME: path.join(home, "claude"), PACKDECK_CODEX_HOME: path.join(home, "codex"), PACKDECK_GEMINI_HOME: path.join(home, "gemini"), PACKDECK_GROK_HOME: path.join(home, "grok"), PACKDECK_AGENTS_SKILLS: path.join(home, "agents"), PACKDECK_GEMINI_SKILLS: path.join(home, "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
+  const cli = (...args: string[]) => [process.execPath, "--experimental-strip-types", path.join(repo, "src", "cli.ts"), ...args];
+  assert.equal(spawnSync(cli("add", toolkit)[0], cli("add", toolkit).slice(1), { env, encoding: "utf8" }).status, 0);
+  const part = byLabel("tool server notes");
+  const typed = spawnSync("script", scriptArgs(cli("parts", "allow", part.id))!, { env, encoding: "utf8", input: `yes${" ".repeat(80)}\n` });
+  assert.notEqual(typed.status, 0, typed.stdout + typed.stderr);
+  assert.match(typed.stdout, /nothing was switched on/);
+  assert.deepEqual(loadApprovals(env.PACKDECK_HOME), []);
+});
+
 // Formal verification, bounded check. Rule: a hook or tool server reaches a profile's generated plugin only when its
 // pack is in the profile whole, a yes is recorded for its exact current hash, and it is not refused; restore removes
 // every one. What this check reads is narrower than the rule: the Claude Code hook and server files of Packdeck's own
