@@ -47,7 +47,7 @@ async function main(): Promise<void> {
       for (const item of omitted) console.error(`left out ${pathLabel(item.path)}: ${item.reason}`);
       console.error(reply);
       // Antigravity takes no review, so a review's line names only the routes that do.
-      console.error(`Or send it through a connected AI: packdeck send ${id} --agent ${review ? "codex|grok" : "codex|grok|antigravity"} --request ${sha256}${review ? ` --review ${review}` : fix ? " --fix" : ""}`);
+      console.error(`Or send it through a connected AI: packdeck send ${id} --agent ${review ? "codex|grok|claude" : "codex|grok|claude|antigravity"} --request ${sha256}${review ? ` --review ${review}` : fix ? " --fix" : ""}`);
       if (cleanupWarning) console.error(cleanupWarning);
       return;
     }
@@ -102,7 +102,11 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "routes") {
-    emit(engine.routes());
+    // Ctrl+C ends the Claude Code check, and what it started in its job or process group, before Packdeck exits;
+    // when Packdeck cannot confirm that, it says so and exits.
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    emit(await engine.routes(controller.signal));
     return;
   }
   if (command === "account" && rest[0] === "list") {
@@ -160,7 +164,7 @@ async function main(): Promise<void> {
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
     emit(await engine.send(id, {
-      agent: required(flag(rest, "--agent"), "send needs --agent codex, grok or antigravity"),
+      agent: required(flag(rest, "--agent"), "send needs --agent codex, grok, claude or antigravity"),
       sha256: required(flag(rest, "--request"), "send needs --request with the sha256 that packdeck request showed"),
       // The same --text, --fix or --review as packdeck request, which render the request again for the sha256.
       ...requestOptions(rest),

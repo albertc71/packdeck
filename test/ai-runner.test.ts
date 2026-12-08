@@ -703,15 +703,24 @@ test("with no Packdeck sign-in the routes are off and Send refuses before any ca
     PACKDECK_REGISTER_CLI: "0", OPENAI_API_KEY: "sk-test-openai", XAI_API_KEY: "xai-test-key", CODEX_API_KEY: "sk-test-codex",
   };
   delete (env as Record<string, string | undefined>).PACKDECK_ACCOUNTS_HOME;
+  // A search path with no claude on it, so the gate never starts the tester's own Claude Code.
+  for (const name of Object.keys(env)) if (name.toUpperCase() === "PATH") delete (env as Record<string, string | undefined>)[name];
+  (env as Record<string, string>).PATH = path.join(root, "no-programs");
   const run = (...args: string[]) => spawnSync(process.execPath, ["--experimental-strip-types", cli, ...args, "--json"], { encoding: "utf8", env });
-  const routes = JSON.parse(run("routes").stdout) as { agent: string; state: string }[];
+  const routes = JSON.parse(run("routes").stdout) as { agent: string; state: string; note: string }[];
   // The Antigravity route follows the installed program, not a Packdeck sign-in; its own tests find it.
-  assert.deepEqual(routes.filter((route) => route.agent !== "antigravity").map((route) => [route.agent, route.state]), [["codex", "off"], ["grok", "off"], ["claude", "not set up"]]);
+  assert.deepEqual(routes.filter((route) => route.agent !== "antigravity").map((route) => [route.agent, route.state]), [["codex", "off"], ["grok", "off"], ["claude", "off"]]);
+  assert.equal(routes.find((route) => route.agent === "claude")!.note, "Claude Code was not found on this computer; install it, or copy the request instead");
   const refused = run("send", "00000000-0000-4000-8000-000000000000", "--agent", "codex", "--request", "0".repeat(64), "--text", "x");
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /the codex route is off: no Packdeck sign-in/);
   assert.doesNotMatch(refused.stderr + refused.stdout, /sk-test|xai-test|pi-refresh|codex-refresh|grok-program-token/);
-  assert.match(run("send", "00000000-0000-4000-8000-000000000000", "--agent", "claude", "--request", "0".repeat(64), "--text", "x").stderr, /Send through Claude Code is not set up yet/);
+  // The Claude Code route is asked when its Send starts, after the draft and its request are read.
+  const library = openEngine({ home: env.PACKDECK_HOME, homes: { packdeck: env.PACKDECK_HOME, claude: env.PACKDECK_CLAUDE_HOME, codex: env.PACKDECK_CODEX_HOME, gemini: env.PACKDECK_GEMINI_HOME, grok: env.PACKDECK_GROK_HOME, skillRoots: [] }, allowRoots: [], registerWithCli: false });
+  const mix = mixDraft(library);
+  const shown = library.draftRequest(mix.id, "x");
+  assert.match(run("send", mix.id, "--agent", "claude", "--request", shown.sha256!, "--text", "x").stderr, /the Claude Code route is off: Claude Code was not found on this computer/);
+  assert.equal((library.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
 test("the ChatGPT sign-in sends the Codex program's PKCE request and saves the account its token names", async (t) => {
@@ -959,8 +968,8 @@ test("an accounts folder or account file that another account may open is refuse
     const found = access(target);
     const store = openAccounts(accountsHome, homes.packdeck);
     assert.throws(() => store.list(), /can be opened by other/, target);
-    assert.equal(engine.routes().find((route) => route.agent === "grok")!.state, "off");
-    assert.match(engine.routes().find((route) => route.agent === "grok")!.note, /can be opened by other/);
+    assert.equal((await engine.routes()).find((route) => route.agent === "grok")!.state, "off");
+    assert.match((await engine.routes()).find((route) => route.agent === "grok")!.note, /can be opened by other/);
     await assert.rejects(freshAccount(store, "grok", { endpoints: provider.endpoints }), /can be opened by other/);
     await assert.rejects(engine.send(mix.id, { agent: "grok", sha256: shown.sha256!, text: "Only testing skills" }), /can be opened by other/);
     assert.throws(() => store.save({ route: "grok", access: "a", refresh: "r", expires: 1, connectedAt: 1 }), /can be opened by other/);
@@ -971,7 +980,7 @@ test("an accounts folder or account file that another account may open is refuse
   fs.rmSync(path.join(accountsHome, "grok.json"));
   open(accountsHome);
   const found = access(accountsHome);
-  for (const route of engine.routes().filter((route) => route.agent === "codex" || route.agent === "grok")) {
+  for (const route of (await engine.routes()).filter((route) => route.agent === "codex" || route.agent === "grok")) {
     assert.equal(route.state, "off");
     assert.match(route.note, /the accounts folder .* can be opened by other/, route.agent);
   }
@@ -1226,17 +1235,17 @@ test("the panel request table lists routes and accounts and disconnects an accou
   const { homes, accountsHome } = scratch(t);
   const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome }));
   connected(accountsHome, homes.packdeck, "codex");
-  assert.deepEqual(requests["packdeck.routes"]().map((route) => [route.agent, route.state, route.model, route.account]), [
+  assert.deepEqual((await requests["packdeck.routes"]()).map((route) => [route.agent, route.state, route.model, route.account]), [
     ["codex", "ready", "gpt-6.1-terra", "person@example.com"],
     ["grok", "off", "grok-4.7", null],
-    ["claude", "not set up", null, null],
+    ["claude", "off", "sonnet", null],
     ["antigravity", "off", null, null],
   ]);
   assert.deepEqual(requests["packdeck.account.list"]().map((account) => account.id), ["codex"]);
   assert.deepEqual(await requests["packdeck.account.disconnect"]({ id: "codex" }), { disconnected: "codex" });
   await assert.rejects(requests["packdeck.account.disconnect"]({ id: "codex" }), /no codex account is connected/);
   await assert.rejects(requests["packdeck.account.disconnect"]({ id: "claude" }), /no account claude/);
-  assert.equal(requests["packdeck.routes"]()[0].state, "off");
+  assert.equal((await requests["packdeck.routes"]())[0].state, "off");
 });
 
 async function freePort(): Promise<number> {
@@ -1265,12 +1274,12 @@ test("the panel signs in to Grok as a session: start answers with the device cod
   await new Promise((resolve) => setTimeout(resolve, 2500));
   assert.equal(polls, 0);
   await assert.rejects(requests["packdeck.account.connect.wait"]({ session: cancelled.session }), /sign-in cancelled/);
-  assert.equal(requests["packdeck.routes"]()[1].state, "off");
+  assert.equal((await requests["packdeck.routes"]())[1].state, "off");
   const started = await requests["packdeck.account.connect"]({ route: "grok" });
   assert.deepEqual(started.event, { event: "device-code", route: "grok", url: "https://accounts.x.ai/device?user_code=QXRT-PLMN", code: "QXRT-PLMN", expiresIn: 600 });
   approve = true;
   assert.deepEqual(await requests["packdeck.account.connect.wait"]({ session: started.session }), { connected: "grok", account: null });
-  assert.equal(requests["packdeck.routes"]()[1].state, "ready");
+  assert.equal((await requests["packdeck.routes"]())[1].state, "ready");
 });
 
 test("a disconnect waits for a running refresh, so the refresh cannot write the account back", async (t) => {

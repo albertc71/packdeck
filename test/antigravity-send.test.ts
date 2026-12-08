@@ -143,7 +143,7 @@ test("an Antigravity Send runs agy acp once in Packdeck's own folder, with its t
 // Antigravity takes exactly the four allowed pairs, and refuses every other before the program starts.
 test("Antigravity takes only build-skill, build-plugin and fix-findings of a build draft and mix of a mix draft", async (t) => {
   const { accountsHome, homes, program, entries, write } = setUp(t);
-  const runner = createRunner({ accounts: openAccounts(accountsHome, homes.packdeck), agy: () => program });
+  const runner = createRunner({ accounts: () => openAccounts(accountsHome, homes.packdeck), agy: () => program });
   const allowed = new Set(["build-skill/build", "build-plugin/build", "fix-findings/build", "mix/mix"]);
   const prompts = [...listPrompts().map((prompt) => prompt.id), "unknown"];
   const drafts = ["build", "mix", "import", "unknown"];
@@ -194,14 +194,14 @@ test("an Antigravity Send takes a build draft's build and fix requests and refus
   await assert.rejects(engine.send(build.id, { agent: "antigravity", sha256: security.sha256, review: "security" }), /a security-review request of a build draft is refused/);
   const imported = engine.stageFolder(path.join(fixtures, "matt"));
   const compatibility = engine.draftRequest(imported.id, undefined, { review: "compatibility" }) as { sha256: string };
-  await assert.rejects(engine.send(imported.id, { agent: "antigravity", sha256: compatibility.sha256, review: "compatibility" }), /a compatibility-review request of an import draft is refused\. Send it through Codex or Grok Build/);
+  await assert.rejects(engine.send(imported.id, { agent: "antigravity", sha256: compatibility.sha256, review: "compatibility" }), /a compatibility-review request of an import draft is refused\. Send it through Codex, Grok Build or Claude Code/);
   assert.equal(entries().filter((entry) => entry.started).length, started);
   assert.equal((engine.inspectDraft(build.id) as unknown as { sends: unknown[] }).sends.length, 2);
 });
 
 test("each review and a fix of an imported draft is refused before the program starts", async (t) => {
   const { accountsHome, homes, program, entries } = setUp(t);
-  const runner = createRunner({ accounts: openAccounts(accountsHome, homes.packdeck), agy: () => program });
+  const runner = createRunner({ accounts: () => openAccounts(accountsHome, homes.packdeck), agy: () => program });
   for (const purpose of [{ prompt: "security-review", draft: "import" }, { prompt: "compatibility-review", draft: "import" }, { prompt: "fix-findings", draft: "import" }]) {
     await assert.rejects(runner.backend("antigravity").send({ system: "s", request: "Review these files", purpose }), new RegExp(`a ${purpose.prompt} request of an import draft is refused`));
   }
@@ -240,7 +240,7 @@ test("a tool report or a permission question while the session opens sends no pr
   write({ openAsk: "permission" });
   await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity tried to use a tool/);
   write({});
-  const runner = createRunner({ accounts: openAccounts(accountsHome, homes.packdeck), agy: () => program });
+  const runner = createRunner({ accounts: () => openAccounts(accountsHome, homes.packdeck), agy: () => program });
   const cancelling = new AbortController();
   await assert.rejects(runner.backend("antigravity").send({ system: "s", request: "r", purpose: { prompt: "mix", draft: "mix" }, signal: cancelling.signal, beforeCall: () => cancelling.abort() }), /^PackdeckError: Send cancelled$/);
   assert.ok(!reads().some((message) => message.method === "session/prompt"), "no prompt is written");
@@ -305,21 +305,21 @@ test("cancelling the draft or the time limit stops a running Antigravity Send an
   assert.equal((engine.inspectDraft(second.id) as { selection: unknown }).selection, null);
 });
 
-test("routes show Antigravity ready when its program is installed and off when it is not", (t) => {
+test("routes show Antigravity ready when its program is installed and off when it is not", async (t) => {
   const { homes, accountsHome, program } = setUp(t);
   const found = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, agy: () => program });
-  const row = found.routes().find((route) => route.agent === "antigravity")!;
+  const row = (await found.routes()).find((route) => route.agent === "antigravity")!;
   assert.equal(row.state, "ready");
   assert.equal(row.route, "antigravity");
   const missing = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, agy: () => null });
-  const off = missing.routes().find((route) => route.agent === "antigravity")!;
+  const off = (await missing.routes()).find((route) => route.agent === "antigravity")!;
   assert.equal(off.state, "off");
   assert.match(off.note, /agy\) was not found/);
 });
 
 // Intent: part 1's rule that an accounts folder another account may open is refused, which the Antigravity
 // folder inside it keeps: the route says so instead of reading ready, and nothing is changed.
-test("routes show Antigravity off when the accounts folder or its Antigravity folder may be opened by other accounts", (t) => {
+test("routes show Antigravity off when the accounts folder or its Antigravity folder may be opened by other accounts", async (t) => {
   const { homes, accountsHome, program } = setUp(t);
   const icacls = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
   const open = (target: string) => {
@@ -327,13 +327,13 @@ test("routes show Antigravity off when the accounts folder or its Antigravity fo
     else fs.chmodSync(target, 0o755);
   };
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, agy: () => program });
-  const row = () => engine.routes().find((route) => route.agent === "antigravity")!;
+  const row = async () => (await engine.routes()).find((route) => route.agent === "antigravity")!;
   const folder = openAccounts(accountsHome, homes.packdeck).antigravityFolder();
-  assert.equal(row().state, "ready");
+  assert.equal((await row()).state, "ready");
   for (const target of [folder, accountsHome]) {
     open(target);
-    assert.equal(row().state, "off", target);
-    assert.match(row().note, /can be opened by other/, target);
+    assert.equal((await row()).state, "off", target);
+    assert.match((await row()).note, /can be opened by other/, target);
   }
 });
 
@@ -436,7 +436,7 @@ test("the program's own words are never shown: only its version's numbers, and w
 
 test("a Send or a sign-in cancelled before or while it checks starts no program or Google sign-in", async (t) => {
   const { accountsHome, homes, program, engine, entries, write } = setUp(t);
-  const runner = createRunner({ accounts: openAccounts(accountsHome, homes.packdeck), agy: () => program });
+  const runner = createRunner({ accounts: () => openAccounts(accountsHome, homes.packdeck), agy: () => program });
   const cancelled = new AbortController();
   cancelled.abort();
   await assert.rejects(runner.backend("antigravity").send({ system: "s", request: "r", purpose: { prompt: "mix", draft: "mix" }, signal: cancelled.signal }), /^PackdeckError: Send cancelled$/);

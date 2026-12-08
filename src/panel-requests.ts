@@ -1,6 +1,6 @@
 import { engineFromEnv } from "./engine.ts";
 import { EFFECTS } from "./apply.ts";
-import { PackdeckError } from "./store.ts";
+import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import type { HarnessId } from "./types.ts";
 
@@ -62,6 +62,20 @@ function signInSessions(engine: Engine) {
 export function createPanelRequests(engine = engineFromEnv()) {
   const signIns = signInSessions(engine);
   const sends = new Map<AbortController, Promise<unknown>>();
+  // Kept for the quit whenever it comes, even after its Send has already answered: a program may still run.
+  let unconfirmed: StopNotConfirmed | null = null;
+  async function tracked<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    const running = work(controller.signal);
+    sends.set(controller, running.catch((error) => {
+      if (error instanceof StopNotConfirmed) unconfirmed ??= error;
+    }));
+    try {
+      return await running;
+    } finally {
+      sends.delete(controller);
+    }
+  }
   return {
     "packdeck.snapshot": () => {
       const installed = engine.installed();
@@ -109,7 +123,8 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.draft.confirm": ({ id, hash }: { id: string; hash?: string }) => engine.confirmDraft(id, { person: true, via: "app", ...(hash === undefined ? {} : { hash }) }),
     "packdeck.draft.cancel": ({ id }: { id: string }) => engine.cancelDraft(id),
     "packdeck.prompts": ({ id }: { id?: string } = {}) => engine.prompts(id),
-    "packdeck.routes": () => engine.routes(),
+    // Asks the installed Claude Code, so a quit stops it as it stops a Send.
+    "packdeck.routes": () => tracked((signal) => engine.routes(signal)),
     "packdeck.account.list": () => engine.accounts(),
     "packdeck.account.disconnect": ({ id }: { id: string }) => engine.disconnect(id),
     // Starts a sign-in and answers with its first event: the ChatGPT link or the Grok device code.
@@ -118,22 +133,16 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.account.connect.wait": ({ session }: { session: string }) => signIns.wait(session),
     "packdeck.account.connect.cancel": ({ session }: { session: string }) => signIns.cancel(session),
     // The same text, fix or review as packdeck.draft.request, which render the request again for its sha256.
-    "packdeck.send": async ({ id, agent, request, text, fix, review, model }: { id: string; agent: string; request: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string }) => {
-      const controller = new AbortController();
-      const running = engine.send(id, { agent, sha256: request, text, fix, review, model, signal: controller.signal });
-      sends.set(controller, running.catch(() => undefined));
-      try {
-        return await running;
-      } finally {
-        sends.delete(controller);
-      }
-    },
+    "packdeck.send": ({ id, agent, request, text, fix, review, model }: { id: string; agent: string; request: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string }) =>
+      tracked((signal) => engine.send(id, { agent, sha256: request, text, fix, review, model, signal })),
     // Asked when the app quits: a Send or sign-in stops at once and applies nothing. The answer comes only
     // after each has finished stopping, so the quit never ends one halfway through writing an account or
-    // draft; settings changes, which must not be cut off, keep the quit waiting on their own.
+    // draft; settings changes, which must not be cut off, keep the quit waiting on their own. When Packdeck
+    // could not confirm that a program one of them started has stopped, now or earlier, the answer is that error.
     "packdeck.stop-ai": async () => {
       for (const controller of sends.keys()) controller.abort();
       await Promise.allSettled([...sends.values(), signIns.stopAll()]);
+      if (unconfirmed) throw unconfirmed;
       return { stopped: true };
     },
   };

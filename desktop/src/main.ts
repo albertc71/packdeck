@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { app, BrowserWindow, ipcMain, nativeTheme, session, utilityProcess } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, session, utilityProcess } from "electron";
 import { createRequests, type EngineProcess } from "./requests.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
@@ -78,6 +78,7 @@ const requests = createRequests({
   env: workerEnv,
   fork: (env) => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), [], { serviceName: "Packdeck engine", env }) as EngineProcess,
   quit: () => app.quit(),
+  stopFailed: (message) => dialog.showErrorBox("Packdeck could not confirm that its AI work stopped", message),
 });
 
 function isFromPanel(event: Electron.IpcMainInvokeEvent): boolean {

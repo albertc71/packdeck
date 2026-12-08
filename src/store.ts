@@ -28,6 +28,10 @@ export function fileStep<T>(operation: string, run: () => T): T {
   }
 }
 
+// A program Packdeck started may still be running: it was asked to stop and Packdeck could not confirm it did.
+// A cancel or a time limit never reports itself in place of this error.
+export class StopNotConfirmed extends PackdeckError {}
+
 // An agent command Packdeck could not confirm stopped. It may still write files in its agent's home.
 export class CommandStillRunning extends PackdeckError {
   readonly home: string;
