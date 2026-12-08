@@ -911,8 +911,8 @@ test('Mix with AI beside New profile stages a mix, shows the mix request and sav
   assert.equal(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Combined').members.length, 1);
 });
 
-// Review finding: the routes check now runs the installed Claude Code and can take up to its time limit, so until it
-// answers Settings must say the subscription routes are still being checked rather than look like a complete list.
+// Intent: the routes check runs the installed Claude Code and can take up to its time limit, so until it answers
+// Settings says the subscription routes are still being checked rather than looking like a complete list.
 test('Settings says the subscription routes are being checked until the routes check answers', async t => {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
