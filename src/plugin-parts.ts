@@ -1597,7 +1597,7 @@ export function commandSkill(part: TextPart): { name: string; text: string } | n
 
 // Antigravity's loader takes a subagent's tools only as a YAML list and skips the whole subagent when they are the
 // comma list Claude Code also takes; Claude Code gives a subagent the same tools from either form. So a one-line comma
-// list of plain tool names is written as a list of the same names. Any other form is left as it is.
+// list of plain tool names, quoted or not, is written as a list of the same names. Any other form is left as it is.
 export function toolsAsList(bytes: Buffer): Buffer {
   const text = bytes.toString("utf8");
   const lines = text.split(/(?<=\n)/);
@@ -1609,7 +1609,10 @@ export function toolsAsList(bytes: Buffer): Buffer {
   // A value carried on indented lines below is not a one-line list.
   if (at + 1 < end && /^[ \t]|^-(?:[ \t]|\r?\n?$)/.test(lines[at + 1])) return bytes;
   const match = /^tools([ \t]*:[ \t]*)(.*?)[ \t]*(\r?\n)?$/.exec(lines[at])!;
-  const names = match[2].split(",").map((name) => name.trim());
+  // A quoted list is the same names: the front matter reader takes the quotes off as Claude Code's YAML reader does.
+  const value = /^["']/.test(match[2]) ? frontMatterText(text, "tools") : match[2];
+  if (value === null) return bytes;
+  const names = value.split(",").map((name) => name.trim());
   if (names.length === 0 || names.some((name) => !/^[A-Za-z0-9_*.-]+(?:\([^(),\r\n"'#]*\))?$/.test(name))) return bytes;
   lines[at] = `tools${match[1]}${JSON.stringify(names).replaceAll('","', '", "')}${match[3] ?? ""}`;
   return Buffer.from(lines.join(""), "utf8");
