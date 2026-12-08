@@ -269,6 +269,52 @@ test("a worker opened while settings.json cannot be read runs Restore, then keep
   assert.deepEqual(staged.choices.map((choice: { name: string }) => choice.name).sort(), ["grill-with-docs", "tdd"]);
 });
 
+// Once the repaired worker has opened Packdeck, imports it started finish, cancel and stop on that same Packdeck if
+// settings.json becomes unreadable again during the download, while a step that needs the settings still stops.
+test("imports a repaired worker started finish, cancel and stop on a quit when settings.json breaks again mid-download", { timeout: 60_000 }, async (t) => {
+  const { dir, home, panel } = workspace(t);
+  fs.mkdirSync(home, { recursive: true });
+  const settings = path.join(home, "settings.json");
+  fs.writeFileSync(settings, '{"singleSkil');
+  const link = "https://example.com/skills.zip";
+  const { network } = stubNetwork({ [link]: { body: gitArchive(plainRepository(dir), "zip") } });
+  // Each download waits until it is released, or rejects when it is stopped.
+  const held: Array<() => void> = [];
+  const paused: NetworkOptions = {
+    lookup: network.lookup,
+    transport: (url, address, signal) => new Promise<TransportResponse>((resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      held.push(() => resolve(network.transport(url, address, signal)));
+    }),
+  };
+  const requests = panel(paused);
+  const downloading = async (count: number) => { while (held.length < count) await new Promise((next) => setTimeout(next, 10)); };
+  fs.writeFileSync(settings, JSON.stringify({ singleSkillSwitch: "off" }));
+  const finishing = await requests["packdeck.draft.import"]({ source: link });
+  await downloading(1);
+  const cancelling = await requests["packdeck.draft.import"]({ source: link });
+  await downloading(2);
+  const quitting = await requests["packdeck.draft.import"]({ source: link });
+  await downloading(3);
+
+  fs.writeFileSync(settings, '{"singleSkil');
+  assert.throws(() => requests["packdeck.setting.agentDraftSave"]({ mode: "typed-name" }), SyntaxError);
+  assert.equal(fs.readFileSync(settings, "utf8"), '{"singleSkil');
+
+  held[0]();
+  const staged = await requests["packdeck.draft.wait"]({ id: finishing.id });
+  assert.deepEqual(staged.choices.map((choice: { name: string }) => choice.name).sort(), ["grill-with-docs", "tdd"]);
+  await new Promise((next) => setImmediate(next));
+  assert.equal(requests["packdeck.thread.get"]({ id: finishing.id }).messages.at(-1).text, "Staged; ready to review");
+
+  requests["packdeck.draft.cancel"]({ id: cancelling.id });
+  await assert.rejects(requests["packdeck.draft.wait"]({ id: cancelling.id }), /no such draft/);
+  assert.equal(requests["packdeck.thread.get"]({ id: cancelling.id }).closed.how, "cancelled");
+
+  assert.deepEqual(await requests["packdeck.stop-ai"](), { stopped: true });
+  assert.equal(fs.existsSync(path.join(home, "drafts", quitting.id)), false);
+});
+
 test("Add from link answers with the draft at once, wait answers with the staged draft, and Cancel or a quit stops a running import", async (t) => {
   const { dir, home, panel } = workspace(t);
   const bytes = gitArchive(plainRepository(dir), "zip");
