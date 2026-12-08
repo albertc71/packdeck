@@ -163,12 +163,15 @@ async function record(page) {
     lines.push(`file '${path.basename(frames.at(-1).file)}'`);
     fs.writeFileSync(path.join(folder, "frames.ffconcat"), `${lines.join("\n")}\n`);
     console.log(`${id}: ${frames.length} frames over ${(end - frames[0].time).toFixed(2)} s (scene ${scene[id]?.duration ?? "teaser"} s)`);
-    // Each scene holds 0.3 s past its narration. Running a second past that means a busy computer slowed the steps,
-    // and the cut would drop the scene's last action, so the take is refused rather than kept.
-    if (scene[id] && end - frames[0].time > scene[id].duration + 1.3) throw new Error(`${id} ran past its narration and would lose its end; record again on a less busy computer`);
   };
-  // Holds a scene until its narration ends; the assembly trims or extends each clip to the exact cut.
-  const holdUntil = async (started, seconds) => { const left = seconds * 1000 - (Date.now() - started); if (left > 0) await wait(left); };
+  // Holds a scene until `cut` seconds after it started, then `tail` more; the assembly trims each clip at its cut.
+  // Steps still running at the cut (a busy computer slows them) would land after it and be dropped from the video,
+  // so the take is refused rather than kept.
+  const holdUntil = async (started, cut, tail = 0) => {
+    const elapsed = (Date.now() - started) / 1000;
+    if (elapsed > cut) throw new Error(`a step ended ${elapsed.toFixed(2)} s into a scene cut at ${cut.toFixed(2)} s, so the video would lose it; record again on a less busy computer`);
+    await wait((cut + tail - elapsed) * 1000);
+  };
 
   const cardCss = `
     .card { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:28px;
@@ -199,7 +202,7 @@ async function record(page) {
   await recordScene("title", async () => {
     const started = Date.now();
     await overlay(titleCard, cardCss);
-    await holdUntil(started, scene.title.duration + 0.3);
+    await holdUntil(started, scene.title.duration, 0.3);
   });
 
   const folders = [
@@ -228,7 +231,7 @@ async function record(page) {
   await recordScene("the-problem", async () => {
     const started = Date.now();
     await overlay(problem, problemCss);
-    await holdUntil(started, scene["the-problem"].duration + 0.3);
+    await holdUntil(started, scene["the-problem"].duration, 0.3);
   });
   await clearOverlay();
 
@@ -255,7 +258,7 @@ async function record(page) {
       await press(claude);
       await idle();
     }
-    await holdUntil(started, scene["skills-hub-and-toggle"].duration + 0.3);
+    await holdUntil(started, scene["skills-hub-and-toggle"].duration, 0.3);
   });
 
   await recordScene("stack-profiles", async () => {
@@ -271,7 +274,7 @@ async function record(page) {
     await wait(1000);
     await press(page.locator(".list").getByRole("switch", { name: "Switch Review" }));
     await idle();
-    await holdUntil(started, scene["stack-profiles"].duration + 0.3);
+    await holdUntil(started, scene["stack-profiles"].duration, 0.3);
   });
 
   await recordScene("add-a-pack", async () => {
@@ -296,7 +299,7 @@ async function record(page) {
     await wait(500);
     await press(save);
     await page.locator('[aria-label="Saved"]').waitFor();
-    await holdUntil(started, scene["add-a-pack"].duration + 0.3);
+    await holdUntil(started, scene["add-a-pack"].duration, 0.3);
   });
 
   // The terminal shows the packdeck command's real output in the same scratch home the app uses.
@@ -326,7 +329,7 @@ async function record(page) {
     }
     await wait(450);
     await page.evaluate((text) => { document.getElementById("printed").innerHTML = text; }, escape(printed));
-    await holdUntil(started, scene.cli.duration + 0.3);
+    await holdUntil(started, scene.cli.duration, 0.3);
   });
   await clearOverlay();
   fs.writeFileSync(path.join(out, "cli.txt"), `$ ${command}\n${printed}\n`);
@@ -346,7 +349,7 @@ async function record(page) {
     // The end card comes up in the narration's pause before "Packdeck is free and open source".
     await holdUntil(started, timing.endCardAt - scene["restore-and-end"].start);
     await overlay(endCard, cardCss);
-    await holdUntil(started, scene["restore-and-end"].duration + 0.3);
+    await holdUntil(started, scene["restore-and-end"].duration, 0.3);
   });
   await clearOverlay();
   await page.evaluate(() => { document.getElementById("media-pointer").style.opacity = "0"; });
