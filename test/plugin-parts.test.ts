@@ -311,10 +311,10 @@ for (const failing of ["once", "always"] as const) test(`restore that stops befo
     if (failing === "once") {
       const said = [...error.message.matchAll(/ is still in ([^;]+); ([^;]+)/g)].filter((match) => match[1].startsWith(plugin));
       assert.ok(said.some((match) => match[1] === plugin), error.message);
-      for (const match of said) assert.equal(match[2], "Packdeck did not finish rewriting its generated plugins, so it gives no advice for it");
+      for (const match of said) assert.equal(match[2], "Packdeck did not finish rewriting the generated plugin it is in, so it gives no advice for it");
     } else {
       assert.ok(error.message.includes("; the agents' copies could not be checked: i/o error; "), error.message);
-      assert.ok(error.message.endsWith(`; Packdeck did not finish rewriting or checking its generated plugins in ${path.dirname(plugin)}; some may have been changed and they may still hold hooks or tool servers`), error.message);
+      assert.ok(error.message.endsWith(`; Packdeck did not finish rewriting or checking ${path.dirname(plugin)}; parts of it may have been changed and it may still hold hooks or tool servers`), error.message);
     }
     assert.doesNotMatch(error.message, /remove it|remove that copy/);
     return true;
@@ -356,8 +356,9 @@ test("restore cleans from the profiles it checked and leaves them switched on, s
 
 // Source: the README's promise that Restore leaves the profiles as they are when they changed by the time it switches
 // them off. A valid edit that lands after the switched-off profiles are prepared, just before they replace the file,
-// is kept and Restore says the profiles were not switched off.
-test("restore keeps a profiles edit made while it prepares the switched-off profiles and says it did not switch them off", (t) => {
+// is kept, a profiles file removed then stays removed, and Restore says the profiles were not switched off. When the
+// copy it wrote aside cannot be removed either, that refusal is still what Restore says, with the copy named beside it.
+for (const change of ["edited", "removed", "edited, and the copy aside cannot be removed"] as const) test(`restore keeps profiles ${change} while it prepares the switched-off profiles and says it did not switch them off`, (t) => {
   const { homes, engine, pack, hookCommands, byLabel } = setup(t);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
@@ -365,22 +366,36 @@ test("restore keeps a profiles edit made while it prepares the switched-off prof
   const format = byLabel("hook on PostToolUse matching Edit|Write");
   engine.allowPart(format.id, format.hash);
   const profilesFile = path.join(homes.packdeck, "profiles.json");
-  const edited = JSON.stringify([...loadProfiles(homes.packdeck), { name: "Edited meanwhile", on: false, skills: [] }], null, 2) + "\n";
+  // An empty list read as the same profiles as no file at all, so the removal is checked from one.
+  if (change === "removed") fs.writeFileSync(profilesFile, "[]\n");
+  const edited = JSON.stringify([...loadProfiles(homes.packdeck), { name: "Edited meanwhile", on: false, members: [] }], null, 2) + "\n";
   const write = fs.writeFileSync;
-  let edits = 0;
+  const remove = fs.rmSync;
+  let aside: string | null = null;
   t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof fs.writeFileSync>) => {
     write(...args);
-    if (path.basename(String(args[0])).startsWith(".profiles.json.") && edits++ === 0) write(profilesFile, edited);
+    if (aside === null && path.basename(String(args[0])).startsWith(".profiles.json.")) {
+      aside = String(args[0]);
+      if (change === "removed") fs.unlinkSync(profilesFile);
+      else write(profilesFile, edited);
+    }
+  });
+  t.mock.method(fs, "rmSync", (...args: Parameters<typeof fs.rmSync>) => {
+    if (change === "edited, and the copy aside cannot be removed" && String(args[0]) === aside) throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+    return remove(...args);
   });
   assert.throws(() => engine.restore(), (error: Error) => {
     assert.match(error.message, /^every yes for hooks and tool servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: its profiles changed while Restore ran/);
+    if (change === "edited, and the copy aside cannot be removed") assert.ok(error.message.includes(`; ${path.basename(aside!)} was left beside profiles.json: operation not permitted`), error.message);
     return true;
   });
   t.mock.restoreAll();
-  assert.equal(edits, 1);
-  assert.equal(fs.readFileSync(profilesFile, "utf8"), edited);
+  assert.ok(aside !== null);
+  if (change === "removed") assert.equal(fs.existsSync(profilesFile), false);
+  else assert.equal(fs.readFileSync(profilesFile, "utf8"), edited);
+  assert.equal(fs.existsSync(aside!), change === "edited, and the copy aside cannot be removed");
   assert.deepEqual(loadApprovals(homes.packdeck), []);
-  assert.deepEqual(hookCommands(), []);
+  if (change !== "removed") assert.deepEqual(hookCommands(), []);
 });
 
 // Source: Restore saying apart what it changed and what it did not check. A rewrite that changes one generated plugin
@@ -416,7 +431,7 @@ test("restore that stops part way through the generated plugins and cannot audit
   assert.throws(() => engine.restore(), (error: Error) => {
     assert.match(error.message, /^every yes for hooks and tool servers was taken back, but Restore stopped before it finished: i\/o error; /);
     assert.ok(error.message.includes("; the agents' copies could not be checked: pack record gone; "), error.message);
-    assert.ok(error.message.endsWith(`; Packdeck did not finish rewriting or checking its generated plugins in ${plugins}; some may have been changed and they may still hold hooks or tool servers`), error.message);
+    assert.ok(error.message.endsWith(`; Packdeck did not finish rewriting or checking ${plugins}; parts of it may have been changed and it may still hold hooks or tool servers`), error.message);
     assert.doesNotMatch(error.message, /as it is|remove it|remove that copy/);
     return true;
   });
@@ -2711,7 +2726,9 @@ test("a restore retried after a settings edit stopped it still knows the Antigra
   assert.ok(!fs.existsSync(path.join(copy, "mcp_config.json")), "the copy was replaced");
   const notices = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner }).restore();
   assert.ok(!notices.some((line) => line.startsWith("Antigravity's copy at ")), notices.join("\n"));
-  assert.equal(JSON.parse(fs.readFileSync(path.join(homes.gemini, "config.json"), "utf8")).plugins?.["pd-work"], undefined);
+  // Restore removes a settings file Packdeck created once nothing but its own entries is in it (README).
+  const config = path.join(homes.gemini, "config.json");
+  if (fs.existsSync(config)) assert.equal(JSON.parse(fs.readFileSync(config, "utf8")).plugins?.["pd-work"], undefined);
 });
 
 // A name a manifest spells in another letter case and the file it names are one place against the reading limit.
@@ -4632,6 +4649,9 @@ test("restore leaves Codex's manifest when a file it reads for its version is re
   assert.ok(rewritten());
   assert.ok(fs.readFileSync(manifest).equals(manifestBefore), "Codex's manifest was not replaced");
   assert.ok(lines.some((line) => line.includes("pd-work (the folder at its name does not match Packdeck's record of the plugin it published there") && line.includes("Packdeck had already removed")), lines.join(String.fromCharCode(10)));
+  // A plugin Restore had changed before it refused is named as not finished, never as left as it was.
+  assert.ok(lines.includes(`Packdeck did not finish rewriting or checking ${plugin}; parts of it may have been changed and it may still hold hooks or tool servers`), lines.join(String.fromCharCode(10)));
+  assert.ok(!lines.some((line) => line.includes("Packdeck left that generated plugin as it is") || line.includes(`Packdeck left ${plugin} as it is`)), lines.join(String.fromCharCode(10)));
 });
 
 // Source: the round 86 review of Restore's records. Restore's record is read as one version: a record rewritten in place
