@@ -125,6 +125,33 @@ test("a subagent's quoted comma list of tools is written as a list of the same n
   assert.equal(fs.readFileSync(path.join(agents, "planner.md"), "utf8"), planner.replace("tools: 'Read, Bash(git log:*)'", 'tools: ["Read", "Bash(git log:*)"]'));
 });
 
+// Review finding: the Codex notice about a command that cannot be a skill name promised Codex would make a skill of a
+// command Packdeck did not publish, because another pack's command already had its name.
+test("a command left out for another pack's of the same name gets no notice about Codex making a skill of it", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const other = path.join(root, "otherkit");
+  fs.cpSync(toolkit, other, { recursive: true });
+  // Without its skills, so the profile can hold both packs whole.
+  fs.rmSync(path.join(other, "skills"), { recursive: true });
+  const manifest = path.join(other, ".claude-plugin", "plugin.json");
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), name: "otherkit" }, null, 2));
+  const homes = defaultHomes(path.join(root, "user"));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const first = engine.add(toolkit);
+  const second = engine.add(other);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", first.id);
+  engine.addToProfile("Work", second.id);
+  const report = engine.on("Work") as { effects: string[] };
+  const about = report.effects.filter((line) => line.includes("release_notes.md"));
+  assert.deepEqual(about, [
+    `Antigravity: left out the command release_notes.md from ${first.id}; its name cannot be a skill name`,
+    `Codex: Packdeck wrote no skill for the command release_notes.md from ${first.id}, as its name cannot be a skill name; Codex may offer it as a skill it makes itself`,
+    `Work: left out the command release_notes.md from ${second.id}; ${first.id} already has that name`,
+  ]);
+});
+
 test("a whole pack brings its commands and subagents, and Codex gets each command as a skill", (t) => {
   const { engine, pack, plugin, files } = setup(t);
   engine.createProfile("Work");
@@ -162,7 +189,7 @@ test("a whole pack brings its commands and subagents, and Codex gets each comman
   assert.equal(JSON.parse(fs.readFileSync(path.join(plugin, ".claude-plugin", "plugin.json"), "utf8")).skills, "./skills/");
   // Codex 26.1201 lists this command as its own skill source-command-release-notes, so the Codex notice says so.
   assert.ok(report.effects.includes("Antigravity: left out the command release_notes.md from toolkit; its name cannot be a skill name"));
-  assert.ok(report.effects.includes("Codex: Packdeck wrote no skill for the command release_notes.md from toolkit, as its name cannot be a skill name; Codex turns it into a skill of its own"));
+  assert.ok(report.effects.includes("Codex: Packdeck wrote no skill for the command release_notes.md from toolkit, as its name cannot be a skill name; Codex may offer it as a skill it makes itself"));
   // Hooks and tool servers wait for a yes.
   assert.ok(!fs.existsSync(path.join(plugin, "hooks")));
   assert.ok(!fs.existsSync(path.join(plugin, ".mcp.json")));
