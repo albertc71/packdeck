@@ -47,6 +47,11 @@ function AiRoutes() {
               <TableCell className="px-3"><Badge variant="success">ready</Badge></TableCell>
               <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground">Every agent, no sign-in: you read each request, copy it and paste the reply back.</TableCell>
             </TableRow>
+            {routes === null && !error ? (
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={3} className="px-3 text-xs text-muted-foreground" role="status">Checking subscription routes…</TableCell>
+              </TableRow>
+            ) : null}
             {(routes ?? []).map((r) => (
               <TableRow key={r.agent} className="hover:bg-transparent">
                 <TableCell className="px-3"><b className="font-semibold">{r.label}</b></TableCell>
