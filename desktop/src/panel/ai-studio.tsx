@@ -18,7 +18,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { count, OPEN_DRAFT, request, timeLeft, type DraftSummary } from "./model"
 import { usePanel, type Compose, type Sending } from "./panel-state"
 import { saveAllowed } from "./save-rule"
-import { sendRoutes, type SendRoute } from "./send-rule"
+import { routeLabel, sendMenu, sendRoutes, type MenuRoute, type SendRoute } from "./send-rule"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
 
 export const AGENT_CHOICES = [["claude", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"], ["grok", "Grok Build"]] as const
@@ -52,7 +52,7 @@ type Checks = {
   aiCompatibility: Array<{ agent: string; works: "yes" | "partial" | "no"; notes: string }>
 }
 
-export const statusLine = (d: DraftSummary) => [KIND_LABEL[d.kind], STATUS_LABEL[d.status], d.route, OPEN_DRAFT.has(d.status) ? timeLeft(d.expires) : ""].filter(Boolean).join(" · ")
+export const statusLine = (d: DraftSummary) => [KIND_LABEL[d.kind], STATUS_LABEL[d.status], routeLabel(d.route), OPEN_DRAFT.has(d.status) ? timeLeft(d.expires) : ""].filter(Boolean).join(" · ")
 const bytes = (n: number) => (n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(1)} KB`)
 const WORKS = { yes: "Works", partial: "Partly", no: "Does not work" } as const
 
@@ -325,9 +325,11 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
   const [reply, setReply] = React.useState("")
   const sendable = Boolean(message.ask && message.sendable?.length)
   React.useEffect(() => { if (sendable) void actions.loadRoutes() }, [sendable])
-  // The split button names the route the newest Send took, else the first ready one.
-  const lastRoute = [...state.drafts].sort((a, b) => b.updatedAt - a.updatedAt).find((d) => d.route !== "Copy and paste")?.route
+  // The split button names the route the newest Send took, which its thread keeps after the draft is gone, else the
+  // first ready one.
+  const lastRoute = state.drafts.reduce<DraftSummary | null>((last, d) => (d.sentAt !== null && (last === null || d.sentAt > last.sentAt!) ? d : last), null)?.route
   const offered = sendRoutes(message, state.routes, lastRoute)
+  const menu = sendMenu(message, state.routes, lastRoute)
   const sending = state.sending[id]
   const send = (route: SendRoute) => void actions.send(id, message, route).then((checked) => { if (checked) onChecked() })
   const copy = async () => {
@@ -355,11 +357,11 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
               <Button size="sm" data-focus-key="send" onClick={() => send(offered[0])}><SendIcon data-icon="inline-start" />{`Send to ${offered[0].label}`}</Button>
               <DropdownMenu>
                 <DropdownMenuTrigger render={<Button size="sm" aria-label="Other ways to send" className="px-1.5" />}><ChevronDownIcon /></DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-60">
-                  {offered.map((r) => (
-                    <DropdownMenuItem key={r.agent} onClick={() => send(r)} className="flex-col items-start gap-0">
+                <DropdownMenuContent align="end" className="w-64">
+                  {menu.map((r) => (
+                    <DropdownMenuItem key={r.agent} disabled={r.status !== "ready"} onClick={() => send(r)} className="flex-col items-start gap-0">
                       <span>{`Send to ${r.label}`}</span>
-                      <span className="text-xs text-muted-foreground">{r.model ?? `${r.label} chooses the model`}</span>
+                      <span className="text-xs text-muted-foreground">{menuState(r)}</span>
                     </DropdownMenuItem>
                   ))}
                   <DropdownMenuSeparator />
@@ -393,8 +395,21 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
   )
 }
 
-// A running Send: where it went, the model, how long it has waited and its one stage, as the engine reports no
-// steps between handing the request over and checking the reply.
+// A Send menu row's state: ready routes name their model, and the last one used says so; the rest say why they
+// cannot be picked.
+function menuState(r: MenuRoute): string {
+  if (r.status === "off") return "Off: see AI connections in Settings"
+  if (r.status === "not offered") return "Not offered for this request"
+  return [r.last ? "Ready, used last" : "Ready", r.model ?? `${r.label} chooses the model`].join(" · ")
+}
+
+const STAGES: Record<NonNullable<Sending["stage"]>, string> = {
+  starting: "Checking the route and sign-in",
+  waiting: "Request sent, waiting for the reply",
+  checking: "Checking the reply as a pasted one would be",
+}
+
+// A running Send: where it went, the model, how long it has run and the stage the engine reports.
 function SendProgress({ sending, onCancel }: { sending: Sending; onCancel: () => void }) {
   const [now, setNow] = React.useState(Date.now())
   React.useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer) }, [])
@@ -404,7 +419,7 @@ function SendProgress({ sending, onCancel }: { sending: Sending; onCancel: () =>
       <Spinner className="size-4" />
       <span className="min-w-0 flex-1">
         <b className="font-semibold">{`Sending to ${sending.label}`}</b>
-        {` · ${sending.model ?? `${sending.label} chooses the model`} · ${seconds} s · ${sending.cancelling ? "Cancelling…" : "Waiting for the reply; it is checked as a pasted one would be"}`}
+        {` · ${sending.model ?? `${sending.label} chooses the model`} · ${seconds} s · ${sending.cancelling ? "Cancelling…" : STAGES[sending.stage ?? "starting"]}`}
       </span>
       <Button variant="outline" size="sm" data-focus-key="cancel-send" disabled={sending.cancelling} onClick={onCancel}>Cancel</Button>
     </div>
@@ -500,7 +515,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, onFiles, onAsk, onS
 
       {kind !== "mix" ? (
         <div className="flex flex-wrap items-center gap-1.5">
-          <Cap className="mr-1">Ask an AI to review, by copy and paste</Cap>
+          <Cap className="mr-1">Ask an AI to review</Cap>
           <Button variant="outline" size="sm" disabled={busy} onClick={() => onAsk({ review: "security" }, "security")}>AI security review</Button>
           <Button variant="outline" size="sm" disabled={busy} onClick={() => onAsk({ review: "compatibility" }, "compatibility")}>AI compatibility review</Button>
         </div>

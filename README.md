@@ -166,12 +166,12 @@ Save keeps only the build on screen: if another reply was checked into the draft
 
 A thread stays until you delete it; its draft expires after 24 hours.
 
-Beside Copy prompt, Send takes the request on screen to an agent whose route is ready, shows its progress with Cancel, and checks the reply as a pasted one. Revise requests are copied only, and Antigravity is never offered for a review.
+Beside Copy prompt, Send takes the request on screen to an agent whose route is ready; its button names the route used last, and its menu lists every route with its state. While it runs it shows the route, model, elapsed time, stage and Cancel, and the reply is kept on the thread and checked as a pasted one. Revise requests are copied only, and Antigravity is never offered for a review.
 
 Settings lists each agent's route under AI connections:
 
 - Codex and Grok Build: Connect and Disconnect, showing the sign-in link or device code to open in your own browser;
-- Claude Code and Antigravity: whether the installed program is found and signed in, and where to sign in.
+- Claude Code and Antigravity: whether the installed program is found and signed in, checked again each time Settings opens, and where to sign in. Antigravity's sign-in is asked only when you press Check sign-in, as asking starts the program.
 
 See [AI routes and Send](#ai-routes-and-send).
 

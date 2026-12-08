@@ -60,6 +60,7 @@ export type DraftSummary = {
   title: string
   status: "staging" | "cancelling" | "failed" | "waiting" | "ready" | "blocked" | "saved" | "cancelled" | "expired"
   route: string
+  sentAt: number | null
   expires: number | null
   createdAt: number
   updatedAt: number

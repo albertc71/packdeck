@@ -8,7 +8,7 @@ import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { request } from "./model"
-import { usePanel, type Route } from "./panel-state"
+import { usePanel, type Route, type SignIn } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
 
 const AGENTS = [["Claude Code", "Full", "Run /reload-plugins"], ["Codex", "Full", "Start a new session"], ["Antigravity", "Full", "Start a new conversation"], ["Grok Build", "Installed", "Profiles and settings stay untouched; installed skills toggle by moving folders"]]
@@ -25,22 +25,24 @@ function Setting({ title, detail, children }: { title: string; detail: string; c
   )
 }
 
-type SignIn = { route: string; label: string; session: string; event: { event: "link"; url: string; paste: boolean } | { event: "device-code"; url: string; code: string; expiresIn: number }; portBusy: boolean }
 // Not asked yet, being asked, or its answer: whether the installed Antigravity program is signed in.
 type Antigravity = null | "checking" | { signedIn: boolean } | { error: string }
 
 const message = (error: unknown) => (error as Error)?.message || String(error)
+// The engine's route note tells a terminal user which command signs in; here the row's own Connect button does.
+const connectNote = (note: string) => note.replace(/; run packdeck account connect \w+$/, "; press Connect")
 
 // Which way each agent's AI work can go and the sign-in behind it. Codex and Grok Build sign in to Packdeck here: the
 // link or device code is shown as text to open in your own browser, as the panel opens no page itself. Claude Code
-// and Antigravity use their installed program's own sign-in, made in that program.
+// and Antigravity use their installed program's own sign-in, made in that program. The routes are checked again each
+// time Settings opens, so a sign-in made elsewhere shows.
 function AiConnections() {
   const { state, set, run, actions } = usePanel()
-  const [signIn, setSignIn] = React.useState<SignIn | null>(null)
+  const signIn = state.signIn
   const [address, setAddress] = React.useState("")
   const [antigravity, setAntigravity] = React.useState<Antigravity>(null)
-  const cancelled = React.useRef(new Set<string>())
-  React.useEffect(() => { void actions.loadRoutes() }, [])
+  React.useEffect(() => { void actions.loadRoutes(true) }, [])
+  React.useEffect(() => { setAddress("") }, [signIn?.session])
   // Asking starts the Antigravity program, so it runs only when Check sign-in is pressed, as listing routes never
   // starts it.
   const checkAntigravity = () => {
@@ -50,34 +52,6 @@ function AiConnections() {
 
   const copy = async (text: string, said: string) => {
     try { await navigator.clipboard.writeText(text); set({ notice: said }) } catch (error) { set({ error: message(error) }) }
-  }
-  // Connect answers with the link or code at once; the wait answers when the browser sign-in finishes, fails or is
-  // cancelled, and the routes are read again either way.
-  const connect = async (route: string, label: string) => {
-    set({ error: "", notice: "" })
-    let started: SignIn
-    try { started = { route, label, ...(await request("packdeck.account.connect", { route })) } } catch (error) { set({ error: message(error) }); return }
-    setAddress(""); setSignIn(started)
-    try {
-      const result = await request("packdeck.account.connect.wait", { session: started.session })
-      set({ notice: `Connected ${label}${result?.account ? ` as ${result.account}` : ""}.` })
-    } catch (error) {
-      if (cancelled.current.has(started.session)) set({ notice: `${label} sign-in cancelled. No account was saved.` })
-      else set({ error: message(error) })
-    } finally {
-      cancelled.current.delete(started.session)
-      setSignIn((current) => (current?.session === started.session ? null : current))
-      void actions.loadRoutes(true)
-    }
-  }
-  const cancel = () => {
-    if (!signIn) return
-    cancelled.current.add(signIn.session)
-    void request("packdeck.account.connect.cancel", { session: signIn.session }).catch(() => undefined)
-  }
-  const paste = () => {
-    if (!signIn) return
-    void request("packdeck.account.connect.paste", { session: signIn.session, address: address.trim() }).catch((error) => set({ error: message(error) }))
   }
   const disconnect = (route: string) => void run(async () => {
     await request("packdeck.account.disconnect", { id: route })
@@ -122,12 +96,12 @@ function AiConnections() {
                   <TableCell className="px-3 align-top"><Badge variant={r.state === "ready" ? "success" : "secondary"}>{r.state}</Badge></TableCell>
                   <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground">
                     {found ? <div className="font-medium text-foreground">{found}</div> : null}
-                    <div>{[packdeckSignIn ? r.account : null, r.model, r.note].filter(Boolean).join(" · ")}</div>
+                    <div>{[packdeckSignIn ? r.account : null, r.model, packdeckSignIn ? connectNote(r.note) : r.note].filter(Boolean).join(" · ")}</div>
                   </TableCell>
                   <TableCell className="px-3 text-right align-top">
                     {packdeckSignIn ? (r.state === "ready"
                       ? <Button variant="outline" size="xs" disabled={busy} onClick={() => disconnect(r.route)}>Disconnect</Button>
-                      : <Button variant="outline" size="xs" disabled={busy} onClick={() => void connect(r.route, r.label)}>Connect</Button>) : null}
+                      : <Button variant="outline" size="xs" disabled={busy} onClick={() => void actions.connect(r.route, r.label)}>Connect</Button>) : null}
                     {r.route === "antigravity" && r.state === "ready" ? <Button variant="outline" size="xs" disabled={antigravity === "checking"} onClick={checkAntigravity}>Check sign-in</Button> : null}
                   </TableCell>
                 </TableRow>
@@ -135,7 +109,7 @@ function AiConnections() {
             })}
           </TableBody>
         </Table>
-        {signIn ? <SignInSteps signIn={signIn} address={address} onAddress={setAddress} onPaste={paste} onCopy={copy} onCancel={cancel} /> : null}
+        {signIn ? <SignInSteps signIn={signIn} address={address} onAddress={setAddress} onPaste={() => actions.pasteSignIn(address)} onCopy={copy} onCancel={actions.cancelSignIn} /> : null}
         {state.routesError ? <p className="px-3 pb-2.5 text-xs text-destructive-foreground">{state.routesError}</p> : null}
       </Card>
     </section>
@@ -148,6 +122,7 @@ function SignInSteps({ signIn, address, onAddress, onPaste, onCopy, onCancel }: 
   signIn: SignIn; address: string; onAddress: (value: string) => void; onPaste: () => void; onCopy: (text: string, said: string) => void; onCancel: () => void
 }) {
   const event = signIn.event
+  if (!event) return <div role="group" aria-label={`${signIn.label} sign-in`} className="border-t px-3.5 py-3 text-xs text-muted-foreground">{`Starting the ${signIn.label} sign-in…`}</div>
   return (
     <div role="group" aria-label={`${signIn.label} sign-in`} className="flex flex-col gap-2 border-t px-3.5 py-3 text-xs">
       {event.event === "device-code" ? (
@@ -160,7 +135,7 @@ function SignInSteps({ signIn, address, onAddress, onPaste, onCopy, onCancel }: 
       <div className="flex flex-wrap gap-2">
         {event.event === "device-code" ? <Button size="xs" onClick={() => onCopy(event.code, "Copied the code.")}>Copy code</Button> : null}
         <Button size="xs" variant="outline" onClick={() => onCopy(event.url, "Copied the sign-in address. Open it in your browser.")}>Copy link</Button>
-        <Button size="xs" variant="outline" onClick={onCancel}>Cancel</Button>
+        <Button size="xs" variant="outline" disabled={signIn.cancelling} onClick={onCancel}>{signIn.cancelling ? "Cancelling…" : "Cancel"}</Button>
       </div>
       {event.event === "link" && (event.paste || signIn.portBusy) ? (
         <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); onPaste() }}>

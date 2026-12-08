@@ -116,7 +116,7 @@ export function TopBar() {
   } else if (state.view === "skills") {
     head = <>{title("Skills")}{sub(`${count(packs.length, "pack")} · ${count(packs.reduce((n, p) => n + p.skills.length, 0), "skill")}`)}</>
   } else if (state.view === "studio") {
-    head = <>{title("AI Studio")}{sub("Build, review and mix with AI by copy and paste")}</>
+    head = <>{title("AI Studio")}{sub("Build, review and mix with AI: send a request or copy and paste it")}</>
   } else head = title("Settings")
   return (
     <header id="top" className="flex min-w-0 items-center gap-2 px-[18px] pt-3.5 pb-2.5">
