@@ -22,6 +22,7 @@ import {
   fileStep,
   loadPacks,
   loadProfiles,
+  profilesVersion,
   loadQuarantine,
   loadSettings,
   loadState,
@@ -926,7 +927,7 @@ export function openEngine(options: EngineOptions) {
       // An engine opened from settings takes its homes and the places it may write from the settings Restore reads
       // under the lock; one opened with its own homes keeps exactly those.
       let current: ApplyOptions = options;
-      const { notices, profiles } = restore(options.home, (settings) => (current = options.settingsRoots ? { ...options, ...options.settingsRoots(settings) } : options));
+      const { notices, profiles, version } = restore(options.home, (settings) => (current = options.settingsRoots ? { ...options, ...options.settingsRoots(settings) } : options));
       let failed: ReturnType<typeof restoreAllQuarantined>["failed"];
       try {
         // The profiles are switched off only while the file still holds the very profiles Restore checked and cleaned
@@ -935,13 +936,14 @@ export function openEngine(options: EngineOptions) {
         // the replacement itself can still be lost.
         const partial = (why: string) => new PackdeckError(`every yes for hooks and tool servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: ${why}`);
         saveProfiles(options.home, profiles.map((profile) => ({ ...profile, on: false })), () => {
-          let now: typeof profiles;
+          // The file itself is compared, not what it reads as, so a profiles file removed since is not written back.
+          let now: string | null;
           try {
-            now = loadProfiles(options.home);
+            now = profilesVersion(options.home);
           } catch (error) {
             throw partial(`Packdeck could not read its profiles again (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))})`);
           }
-          if (JSON.stringify(now) !== JSON.stringify(profiles)) throw partial("its profiles changed while Restore ran");
+          if (now !== version) throw partial("its profiles changed while Restore ran");
         });
         saveSwitches(options.home, []);
         failed = restoreAllQuarantined(options.home, current.allowRoots).failed;
