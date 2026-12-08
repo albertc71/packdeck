@@ -10,7 +10,7 @@ import { packDir } from "./paths.ts";
 import { getPrompt, promptVersions } from "./prompts.ts";
 import { checkReplyPaths, FILES_REPLY_LIMITS, parseFilesReply, parseReplyText, type FilesReply } from "./replies.ts";
 import { removeTree } from "./remove-tree.ts";
-import { describePack, fileStep, loadPacks, PackdeckError } from "./store.ts";
+import { describePack, fileStep, loadPacks, loadSettings, PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { AgentId, PackRecord } from "./types.ts";
 
@@ -38,6 +38,32 @@ export interface BuildDraft {
   preview: BuildPreview | null;
   // One record per Send whose reply this draft took, kept in the same write as the reply.
   sends?: unknown[];
+  // True once the draft was staged or a reply validated through the packdeck command, which Packdeck cannot tell
+  // apart from an agent even inside a terminal. It never goes back to false, so files an agent wrote are always saved
+  // by a person.
+  agentMade?: boolean;
+}
+
+// Who started a step: agent true when it may have come from an agent, as every step through the packdeck command may.
+export interface DraftMaker {
+  agent?: boolean;
+}
+
+// Saving an agent-made build draft needs a person: the desktop app's Save, or, when the app's Settings allow it, a
+// name typed into an interactive terminal. Every caller says so explicitly; leaving it out refuses.
+export interface PersonConfirmation {
+  person?: boolean;
+  // How the person said yes; a typed name counts only while agentDraftSave is "typed-name".
+  via?: "app" | "typed-name";
+  // The preview hash the person was shown; given, confirm saves only that preview, so files validated after it
+  // was shown are never saved under the person's yes.
+  hash?: string;
+}
+
+export function agentMadeRefusal(mode: "app" | "typed-name"): string {
+  return mode === "typed-name"
+    ? "an agent made this draft, so a person saves it: review it in the Packdeck desktop app, or run packdeck confirm in your own terminal and type the draft's name"
+    : "an agent made this draft, so a person saves it with Save in the Packdeck desktop app; to save from your own terminal instead, allow it in the app's Settings";
 }
 
 export type BuiltWithAi = NonNullable<PackRecord["builtWithAi"]>;
@@ -73,7 +99,7 @@ function save(home: string, draft: BuildDraft): void {
   fileStep("save the draft", () => atomicWrite(path.join(directory(home, draft.id), "draft.json"), JSON.stringify(draft)));
 }
 
-export function stageBuild(home: string, text: string, agents: string[], kind: string): BuildDraft {
+export function stageBuild(home: string, text: string, agents: string[], kind: string, made: DraftMaker = {}): BuildDraft {
   if (typeof text !== "string" || !text.trim()) throw new PackdeckError("say what the skill or plugin should do");
   if (text.length > REQUEST_CHARS) throw new PackdeckError("request is too long");
   assertNoCredential(text, "the request");
@@ -96,6 +122,7 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
     prompts: promptVersions([promptFor(kind), "fix-findings", "security-review", "compatibility-review"]),
     rounds: 0,
     preview: null,
+    ...(made.agent === true ? { agentMade: true } : {}),
   };
   fileStep("make the draft folder", () => fs.mkdirSync(directory(home, id), { recursive: true }));
   save(home, draft);
@@ -259,7 +286,7 @@ function removeLeftovers(dir: string, keep: string | null): boolean {
 // Each reply is written into a new revision folder and checked there. Saving draft.json is the one step that makes
 // it the preview, so until then the earlier preview, its files and findings stay as they were: a refused reply,
 // a failed save or a stopped validate leaves the draft as it stood.
-export function validateBuild(home: string, id: string, raw: unknown, send?: unknown): BuildDraft {
+export function validateBuild(home: string, id: string, raw: unknown, send?: unknown, made: DraftMaker = {}): BuildDraft {
   const draft = readCurrent(home, id);
   const reply = parseFilesReply(replyValue(raw));
   checkReply(reply, draft.buildKind);
@@ -304,7 +331,7 @@ export function validateBuild(home: string, id: string, raw: unknown, send?: unk
       const added = reply.files.findIndex((file) => newParts.has(file.path) && !keptPaths.has(file.path));
       if (added >= 0) throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${added}] is a part of the plugin`);
     }
-    result = { ...draft, preview: { ...preview, name: reply.name, description: reply.description }, rounds: draft.rounds + 1, ...withSend(draft, send) };
+    result = { ...draft, preview: { ...preview, name: reply.name, description: reply.description }, rounds: draft.rounds + 1, ...withSend(draft, send), ...(draft.agentMade === true || made.agent === true ? { agentMade: true } : {}) };
     save(home, result);
     saved = true;
   } finally {
@@ -376,9 +403,15 @@ export function reviewFilesOfBuild(home: string, id: string) {
   return { draft, preview, ...shareFiles(files, shareable) };
 }
 
-export function confirmBuild(home: string, id: string): PackRecord & { builtWithAi: BuiltWithAi } {
+export function confirmBuild(home: string, id: string, confirmation: PersonConfirmation = {}): PackRecord & { builtWithAi: BuiltWithAi } {
   const draft = readCurrent(home, id);
+  // The preview comes first, so a draft with nothing validated yet says so to everyone, a person included.
   const preview = currentPreview(home, draft);
+  if (draft.agentMade === true) {
+    const mode = loadSettings(home).agentDraftSave ?? "app";
+    if (confirmation.person !== true || (confirmation.via === "typed-name" && mode !== "typed-name")) throw new PackdeckError(agentMadeRefusal(mode));
+  }
+  if (confirmation.hash !== undefined && confirmation.hash !== preview.hash) throw new PackdeckError("the draft changed after it was shown; review it again");
   const checks = runChecks(home, preview);
   if (checks.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(checks)}`);
   if (loadPacks(home).some((pack) => pack.id === preview.packId)) throw new PackdeckError(`the library already has a pack built with AI named ${preview.name}`);
@@ -394,6 +427,7 @@ export function confirmBuild(home: string, id: string): PackRecord & { builtWith
     promptVersion: draft.prompts[prompt.id] ?? prompt.version,
     rounds: draft.rounds,
     built: new Date().toISOString(),
+    ...(draft.agentMade === true ? { agentMade: true } : {}),
   };
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
   let pack: PackRecord & { builtWithAi: BuiltWithAi };

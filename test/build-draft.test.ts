@@ -1575,9 +1575,9 @@ test("the build prompt and request steps work from the packdeck command", (t) =>
   const review = run(env, "request", id, "--review", "security");
   const reviewSha = (JSON.parse(run(env, "request", id, "--review", "security", "--json").stdout) as { sha256: string }).sha256;
   assert.match(review.stderr, new RegExp(`\\nOr send it through a connected AI: packdeck send ${id} --agent codex\\|grok --request ${reviewSha} --review security\\n`));
-  const confirmed = run(env, "confirm", id, "--json");
-  assert.equal(confirmed.status, 0, confirmed.stderr);
-  assert.equal(JSON.parse(confirmed.stdout).builtWithAi.kind, "plugin");
+  // A build draft made through the packdeck command counts as agent-made, so a person saves it in the app.
+  const confirmed = createPanelRequests(engineFromEnv(env))["packdeck.draft.confirm"]({ id }) as { builtWithAi: { kind: string } };
+  assert.equal(confirmed.builtWithAi.kind, "plugin");
   assert.equal(fs.readFileSync(path.join(env.PACKDECK_HOME, "library", "built--release-tools", "files", "commands", "notes.md"), "utf8"), plugin.files[2].text);
 });
 
