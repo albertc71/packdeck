@@ -407,7 +407,8 @@ test("a hook whose script Save leaves out spends none of the limit a kept hook's
 });
 
 // The built-in checks warn about each hook and tool server Save keeps by its exact command, a command's, subagent's or
-// skill's front matter included, and say only Claude Code runs those, while the file is in use.
+// skill's front matter included, and say only Claude Code runs a skill's hooks, while it is in use, and that no agent
+// runs a tool server a skill declares there.
 test("the built-in checks name a chosen skill's front matter hook and tool server and where they run", (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -421,14 +422,15 @@ test("the built-in checks name a chosen skill's front matter hook and tool serve
   fs.mkdirSync(home, { recursive: true });
   const staged = stageFolder(home, source);
   const where = "In the front matter of skills/check/SKILL.md, which only Claude Code reads and only while it is in use, ";
+  const nowhere = "In the front matter of skills/check/SKILL.md, where no agent runs it, ";
   const warnings = staged.checks!.findings.filter((finding) => finding.rule === "hook" || finding.rule === "tool-server").map((finding) => [finding.rule, finding.file, finding.message]);
   assert.deepEqual(warnings, [
     ["hook", "skills/check/SKILL.md", `${where}a hook on PreToolUse runs this command on its own: node \${CLAUDE_PLUGIN_ROOT}/tools/run.js`],
-    ["tool-server", "skills/check/SKILL.md", `${where}the tool server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/run.js`],
+    ["tool-server", "skills/check/SKILL.md", `${nowhere}the tool server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/run.js`],
   ]);
   const fit = (agent: string) => staged.checks!.compatibility!.agents.find((row) => row.agent === agent)!.parts.filter((row) => row.part !== "skills").map((row) => [row.part, row.support]);
-  assert.deepEqual(fit("claude"), [["hooks", "loads"], ["mcpServers", "loads"]]);
-  assert.deepEqual(fit("codex"), [["hooks", "no"], ["mcpServers", "no"]]);
+  assert.deepEqual(fit("claude"), [["hooks", "loads"]]);
+  assert.deepEqual(fit("codex"), [["hooks", "no"]]);
 });
 
 // Of two plugin manifests at one root, one Save leaves out is not in the saved pack, so the other is the root's
@@ -474,12 +476,13 @@ test("the built-in checks warn about every front matter hook and tool server, wh
   fs.mkdirSync(home, { recursive: true });
   const staged = stageFolder(home, source);
   const where = "In the front matter of skills/check/SKILL.md, which only Claude Code reads and only while it is in use, ";
+  const nowhere = "In the front matter of skills/check/SKILL.md, where no agent runs it, ";
   const warnings = staged.checks!.findings.filter((finding) => finding.rule === "hook" || finding.rule === "tool-server").map((finding) => finding.message).sort();
   assert.deepEqual(warnings, [
+    `${nowhere}the tool server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/one.js`,
+    `${nowhere}the tool server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/two.js`,
     `${where}a hook on PreToolUse runs this command on its own: node \${CLAUDE_PLUGIN_ROOT}/tools/pre.js`,
     `${where}a hook on toString runs this command on its own: node \${CLAUDE_PLUGIN_ROOT}/tools/odd.js`,
-    `${where}the tool server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/one.js`,
-    `${where}the tool server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/two.js`,
   ]);
 });
 
@@ -499,7 +502,7 @@ test("compatibility notes front matter hooks beside a config's hooks of the same
   fs.mkdirSync(home, { recursive: true });
   const staged = stageFolder(home, source);
   const row = (agent: string) => staged.checks!.compatibility!.agents.find((fit) => fit.agent === agent)!.parts.find((fit) => fit.part === "hooks")!;
-  assert.deepEqual(row("claude"), { part: "hooks", support: "loads", runsCode: true, throughPackdeck: true, note: "Some are declared in a command's, subagent's or skill's front matter, so they run only while that file is in use." });
+  assert.deepEqual(row("claude"), { part: "hooks", support: "loads", runsCode: true, throughPackdeck: true, note: "Some are declared in a skill's front matter, so they run only while that skill is in use." });
   assert.equal(row("codex").support, "loads");
   assert.equal(row("codex").note, "Codex runs a plugin hook, in its app and its command line, only after you review and trust it in Codex as well. Codex loads those a config declares, but reads no hooks or tool servers from a command's, subagent's or skill's front matter.");
 });
@@ -529,8 +532,8 @@ test("compatibility counts front matter hooks apart from a config's in each agen
   assert.deepEqual(fit("codex"), ["partial", "partial"]);
 });
 
-// Compatibility describes what Save keeps: a tool server config in a skill left out is not saved, so a chosen skill's
-// front matter tool server is still shown as loaded by Claude Code alone.
+// Compatibility describes what Save keeps: a tool server config in a skill left out is not saved, and no agent starts a
+// tool server a chosen skill declares in its front matter, so no agent is shown loading tool servers.
 test("compatibility counts no config from a skill left out", (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -548,9 +551,8 @@ test("compatibility counts no config from a skill left out", (t) => {
   const check = staged.choices.find((choice) => choice.name === "check")!;
   const engine = engineFromEnv(env);
   const validated = engine.validateDraft(staged.id, { selection: [check.code] });
-  const row = (agent: string) => validated.checks!.compatibility!.agents.find((fit) => fit.agent === agent)!.parts.find((fit) => fit.part === "mcpServers")!;
-  assert.equal(row("codex").support, "no");
-  assert.equal(row("claude").note, "Declared in a command's, subagent's or skill's front matter, so it runs only while that file is in use.");
+  assert.deepEqual(validated.checks!.compatibility!.parts, ["skills"]);
+  for (const fit of validated.checks!.compatibility!.agents) assert.equal(fit.parts.some((row) => row.part === "mcpServers"), false, fit.agent);
 });
 
 test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {

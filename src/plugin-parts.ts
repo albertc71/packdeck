@@ -118,6 +118,8 @@ export interface ExecPart {
   refused: string | null;
   // Set when the part is declared in a command, subagent or skill's front matter, which config names.
   inText?: true;
+  // Set when it is declared in front matter no agent reads it from; refused then says why.
+  ignored?: true;
   // Which of the tool servers sharing its name in one file it is, counting from 1; key is still the name it was given.
   occurrence?: number;
 }
@@ -785,13 +787,27 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
   return parts;
 }
 
+// Why no agent runs a hook or tool server declared in this kind of file's front matter, or null when Claude Code does.
+// Claude Code, the only agent that reads such declarations, runs the hooks a plugin skill declares while the skill is
+// in use. It ignores the hooks and tool servers a plugin subagent declares, as its documentation says of plugin
+// subagents, and it ran no hook a plugin command declared and started no tool server a skill declared when tried with
+// Claude Code 2.1.336. Those are refused, so no yes is asked for a part nothing would run.
+export function frontMatterIgnored(holder: "command" | "agent" | "skill", kind: ExecPart["kind"]): string | null {
+  if (holder === "agent") return "Claude Code ignores the hooks and tool servers a plugin's subagent declares in its front matter, and no other agent reads them";
+  if (holder === "command") return "Claude Code runs no hooks or tool servers a plugin's command declares in its front matter, and no other agent reads them";
+  return kind === "server" ? "Claude Code starts no tool servers a skill declares in its front matter, and no other agent reads them" : null;
+}
+
 // The hooks and tool servers a file's front matter declares, as parts of their own, and what is written back as is.
-function textFile(context: RootContext, file: string, bytes: Buffer, found: ExecPart[]): TextFile {
+function textFile(context: RootContext, file: string, bytes: Buffer, found: ExecPart[], holder: "command" | "agent" | "skill"): TextFile {
   const gated = gateFrontMatter(bytes, () => context.reader.checkpoint());
   const unreadable: string[] = [];
   const references: string[] = [];
   let serverList = false;
-  const mark = (part: ExecPart): ExecPart => ({ ...part, inText: true, label: `${part.label} in ${file}` });
+  const mark = (part: ExecPart): ExecPart => {
+    const ignored = frontMatterIgnored(holder, part.kind);
+    return { ...part, inText: true, label: `${part.label} in ${file}`, ...(ignored ? { refused: part.refused ?? ignored, ignored: true as const } : {}) };
+  };
   if (gated) {
     if (gated.values.has("hooks")) {
       const value = gated.values.get("hooks");
@@ -867,7 +883,7 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
     for (const { name, file } of found) {
       const bytes = context.reader.read(path.join(context.root, file));
       if (!bytes || parts.has(file)) continue;
-      parts.set(file, { kind, packId: context.packId, name, bytes, ...textFile(context, file, bytes, inText) });
+      parts.set(file, { kind, packId: context.packId, name, bytes, ...textFile(context, file, bytes, inText, kind) });
     }
   }
   return [...parts.values()];
@@ -891,7 +907,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
   const inText: ExecPart[] = [];
   const skills = skillFiles.flatMap((file) => {
     const bytes = reader.read(path.join(root, file));
-    return bytes ? [textFile(context, file, bytes, inText)] : [];
+    return bytes ? [textFile(context, file, bytes, inText, "skill")] : [];
   });
   if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [] };
   const manifestFile = MANIFESTS.find((file) => readConfig(file) !== null) ?? null;
