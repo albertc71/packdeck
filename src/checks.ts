@@ -533,8 +533,8 @@ export interface ScanResult {
 // One hook or tool server a command's, subagent's or skill's front matter declares, by the file's path. Each stays its
 // own record, so two with one name or event are both judged and no name is read as a property every object inherits.
 export type EmbeddedDeclaration =
-  | { file: string; kind: "hook"; event: string; matcher?: unknown; entry: unknown }
-  | { file: string; kind: "server"; name: string; entry: unknown };
+  | { file: string; kind: "hook"; event: string; matcher?: unknown; entry: unknown; ignored?: true }
+  | { file: string; kind: "server"; name: string; entry: unknown; ignored?: true };
 
 export interface ScanOptions {
   // Paths Git recorded as links, which a checkout writes as plain files.
@@ -860,12 +860,14 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
   // Set while a command's, subagent's or skill's front matter is read: its kinds are not counted as a config's, its
   // findings say where the part runs, and their lines are not looked for, since the file is not JSON.
   let declaredIn: string | null = null;
+  let ignoredThere = false;
   const counts = (kind: PartKind) => {
     if (declaredIn === null) out.parts.add(kind);
   };
   const emit = (finding: Finding, at: string[]) => {
     if (declaredIn !== null) {
-      sink.add({ ...finding, message: `In the front matter of ${declaredIn}, which only Claude Code reads and only while it is in use, ${finding.message[0].toLowerCase()}${finding.message.slice(1)}` });
+      const where = ignoredThere ? "where no agent runs it" : "which only Claude Code reads and only while it is in use";
+      sink.add({ ...finding, message: `In the front matter of ${declaredIn}, ${where}, ${finding.message[0].toLowerCase()}${finding.message.slice(1)}` });
       return;
     }
     const kept = sink.add(finding);
@@ -1065,6 +1067,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
   for (const item of scope?.embedded ?? []) {
     step?.();
     declaredIn = item.file;
+    ignoredThere = item.ignored === true;
     // A computed key makes an own property even for a name such as __proto__.
     if (item.kind === "hook") hooksIn({ [item.event]: [{ ...(item.matcher !== undefined ? { matcher: item.matcher } : {}), hooks: [item.entry] }] }, item.file, ["hooks"]);
     else serversIn({ [item.name]: item.entry }, item.file, "mcpServers", ["mcpServers"]);
