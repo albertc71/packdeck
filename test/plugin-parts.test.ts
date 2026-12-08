@@ -437,6 +437,46 @@ test("a copy that cannot be told apart from a folder Restore did not finish is n
   assert.doesNotMatch(lines.join(String.fromCharCode(10)), /remove it|remove that copy|reinstall/);
 });
 
+// Source: the same rule when the folder can be looked at only some of the time. The unfinished folder is the generated
+// plugin under another letter case, so only a look on disk ties a copy to it. However many of those looks fail before
+// the rest succeed, each copy in the plugin is named as in a folder Restore did not finish or as uncertain, never given
+// advice to remove it.
+test("a copy in a folder Restore did not finish gets no removal advice when looking at that folder fails only at first", (t) => {
+  const { homes, engine, pack, plugin, byLabel } = setup(t);
+  const unfinished = plugin.toUpperCase() === plugin ? plugin.toLowerCase() : plugin.toUpperCase();
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const format = byLabel("hook on PostToolUse matching Edit|Write");
+  engine.allowPart(format.id, format.hash);
+  if (!fs.existsSync(unfinished)) return t.skip("this volume tells letter case apart");
+  const lstat = fs.lstatSync;
+  let looks = 0;
+  let failing = 0;
+  t.mock.method(fs, "lstatSync", (...args: Parameters<typeof fs.lstatSync>) => {
+    if (String(args[0]) === path.resolve(unfinished) && looks++ < failing) throw Object.assign(new Error("i/o error"), { code: "EIO" });
+    return lstat(...args);
+  });
+  const audit = () => {
+    looks = 0;
+    return stillActive(homes.packdeck, homes, [], new Map(), loadProfiles(homes.packdeck), [], [], [unfinished]);
+  };
+  const seen = new Set<string>();
+  // From no failed look to every look failing: the last round's audit made no look that succeeded.
+  for (failing = 0; ; failing++) {
+    const about = audit().filter((line) => line.includes(` is still in ${plugin}`));
+    assert.ok(about.length > 0, `${failing} failed looks`);
+    for (const line of about) {
+      const said = line.endsWith("; Packdeck did not finish rewriting the generated plugin it is in, so it gives no advice for it") ? "unfinished"
+        : line.endsWith("; Packdeck could not tell whether that is in a generated plugin it did not finish rewriting, so it gives no advice for it") ? "uncertain" : null;
+      assert.ok(said !== null, `${failing} failed looks: ${line}`);
+      seen.add(said);
+    }
+    if (looks <= failing) break;
+  }
+  assert.deepEqual([...seen].sort(), ["uncertain", "unfinished"], "both a look that ties a copy to the folder and one that cannot were made");
+});
+
 test("restore that stops part way through the generated plugins and cannot audit says it did not finish them", (t) => {
   const { homes, engine, pack, hookCommands, byLabel } = setup(t);
   engine.createProfile("Work");
