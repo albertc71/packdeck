@@ -119,7 +119,11 @@ test("a whole pack brings its commands and subagents, and Codex gets each comman
     "plugin.json",
     "skills/review-pr/SKILL.md",
   ]);
-  assert.deepEqual(fs.readFileSync(path.join(plugin, "agents", "code-reviewer.md")), fs.readFileSync(path.join(toolkit, "agents", "code-reviewer.md")));
+  // Antigravity skips a subagent whose tools are a comma list (agy plugin validate 1.5.25 on this fixture), so the one
+  // line naming them is written as a list of the same names; the rest of the file is the pack's.
+  const agentSource = fs.readFileSync(path.join(toolkit, "agents", "code-reviewer.md"), "utf8");
+  assert.match(agentSource, /^tools: Read, Grep, Glob$/m);
+  assert.equal(fs.readFileSync(path.join(plugin, "agents", "code-reviewer.md"), "utf8"), agentSource.replace("tools: Read, Grep, Glob", 'tools: ["Read", "Grep", "Glob"]'));
   assert.deepEqual(fs.readFileSync(path.join(plugin, "commands", "git", "push.md")), fs.readFileSync(path.join(toolkit, "commands", "git", "push.md")));
   assert.equal(
     fs.readFileSync(path.join(plugin, "command-skills", "commit", "SKILL.md"), "utf8"),
@@ -129,7 +133,10 @@ test("a whole pack brings its commands and subagents, and Codex gets each comman
   assert.match(fs.readFileSync(path.join(plugin, "command-skills", "git-push", "SKILL.md"), "utf8"), /^---\nname: git-push\ndescription: "Push the current branch"\n---\n/);
   const codex = JSON.parse(fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"));
   assert.deepEqual(codex.skills, ["./skills/", "./command-skills/"]);
-  assert.ok(report.effects.includes("Codex: left out the command release_notes.md from toolkit; its name cannot be a skill name"));
+  // Antigravity reads the root manifest, and its installer then converts no commands itself.
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(plugin, "plugin.json"), "utf8")).skills, ["./skills/", "./command-skills/"]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(plugin, ".claude-plugin", "plugin.json"), "utf8")).skills, "./skills/");
+  assert.ok(report.effects.includes("Codex and Antigravity: left out the command release_notes.md from toolkit; its name cannot be a skill name"));
   // Hooks and tool servers wait for a yes.
   assert.ok(!fs.existsSync(path.join(plugin, "hooks")));
   assert.ok(!fs.existsSync(path.join(plugin, ".mcp.json")));

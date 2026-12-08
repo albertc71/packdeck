@@ -1578,3 +1578,23 @@ export function commandSkill(part: TextPart): { name: string; text: string } | n
   const description = [...described].slice(0, LIMITS.descriptionChars).join("");
   return { name, text: `---\nname: ${name}\ndescription: ${JSON.stringify(description)}\n---\n${body.replace(/^\r?\n/, "")}` };
 }
+
+// Antigravity's loader takes a subagent's tools only as a YAML list and skips the whole subagent when they are the
+// comma list Claude Code also takes; Claude Code gives a subagent the same tools from either form. So a one-line comma
+// list of plain tool names is written as a list of the same names. Any other form is left as it is.
+export function toolsAsList(bytes: Buffer): Buffer {
+  const text = bytes.toString("utf8");
+  const lines = text.split(/(?<=\n)/);
+  if (lines[0]?.replace(/^﻿/, "").replace(/\r?\n$/, "").trim() !== "---") return bytes;
+  const end = lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)[ \t]*\r?\n?$/.test(line));
+  if (end < 0) return bytes;
+  const at = lines.findIndex((line, index) => index > 0 && index < end && /^tools[ \t]*:/.test(line));
+  if (at < 0) return bytes;
+  // A value carried on indented lines below is not a one-line list.
+  if (at + 1 < end && /^[ \t]|^-(?:[ \t]|\r?\n?$)/.test(lines[at + 1])) return bytes;
+  const match = /^tools([ \t]*:[ \t]*)(.*?)[ \t]*(\r?\n)?$/.exec(lines[at])!;
+  const names = match[2].split(",").map((name) => name.trim());
+  if (names.length === 0 || names.some((name) => !/^[A-Za-z0-9_*.-]+(?:\([^(),\r\n"'#]*\))?$/.test(name))) return bytes;
+  lines[at] = `tools${match[1]}${JSON.stringify(names).replaceAll('","', '", "')}${match[3] ?? ""}`;
+  return Buffer.from(lines.join(""), "utf8");
+}
