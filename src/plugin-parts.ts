@@ -621,12 +621,13 @@ function hashOf(context: RootContext, part: { kind: string; config: string; key:
   return hash.digest("hex");
 }
 
-function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program" | "runWith">, declared: unknown, judged: Judged): ExecPart {
+// words are the words its files are named by, when they are not just those it shows; they carry the root mark.
+function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program" | "runWith">, declared: unknown, judged: Judged, words?: string[]): ExecPart {
   const support = judged.refused ? null : context.keeps.declares(part.config) ? supportFiles(judged.named, context) : { files: new Map<string, Buffer>(), units: [] };
   const refused = typeof support === "string" ? support : judged.refused;
   const kept = support && typeof support !== "string" ? support : null;
   const settled: Judged = refused ? { ...judged, refused, entryPoints: [], program: null, interpreter: null, runWith: null } : judged;
-  return { ...part, program: settled.program, runWith: settled.runWith ?? null, support: kept?.files ?? new Map(), entryPoints: settled.entryPoints, named: part.launch ? namedUnderRoot(part.launch.map((token) => token.replaceAll(ROOT_WORD, ROOT_MARK))) : [], hash: hashOf(context, part, declared, settled, kept), refused };
+  return { ...part, program: settled.program, runWith: settled.runWith ?? null, support: kept?.files ?? new Map(), entryPoints: settled.entryPoints, named: namedUnderRoot(words ?? part.launch?.map((token) => token.replaceAll(ROOT_WORD, ROOT_MARK)) ?? []), hash: hashOf(context, part, declared, settled, kept), refused };
 }
 
 const refusedAs = (refused: string): Judged => ({ refused, named: [], entryPoints: [], program: null });
@@ -657,7 +658,12 @@ function serverPart(context: RootContext, config: string, name: string, server: 
   const nested = beyondLimits(server, () => context.reader.checkpoint());
   const declared = { name, server: nested ? NESTED : server };
   const conflict = occurrence === undefined ? null : refusedAs(`another tool server in ${config} is also named ${name}, and an agent runs only one tool server of a name`);
-  const done = (part: Parameters<typeof finish>[1], judged: Judged) => finish(context, part, declared, conflict ?? judged);
+  // Every word of its program and arguments that is text, up to as many arguments as Packdeck reads, names the files it
+  // runs, also when another argument or field keeps it from being shown or switched on.
+  const words = [server.command, ...(Array.isArray(server.args) ? server.args.slice(0, WIDEST) : [])]
+    .filter((word): word is string => typeof word === "string")
+    .map((word) => canonicalRoot(word.replaceAll(ROOT_WORD, ROOT_MARK)));
+  const done = (part: Parameters<typeof finish>[1], judged: Judged) => finish(context, part, declared, conflict ?? judged, words);
   const urls = URL_FIELDS.filter((field) => server[field] !== undefined);
   const url = urls.length > 0 && typeof server[urls[0]] === "string" ? (server[urls[0]] as string) : null;
   if (nested) {
