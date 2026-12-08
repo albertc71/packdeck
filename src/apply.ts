@@ -187,7 +187,8 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
       }
       return answer;
     };
-    const partly = (item: { where: string; copy?: string }) => unfinished.some((folder) => inside(item, folder) || underAlias(item, folder) !== "different");
+    const partly = (item: { where: string; copy?: string }) => unfinished.some((folder) => inside(item, folder) || underAlias(item, folder) === "same");
+    const maybePartly = (item: { where: string; copy?: string }) => unfinished.some((folder) => underAlias(item, folder) === "unchecked");
     const left = (item: { where: string; copy?: string }) => unverified.some((folder) => inside(item, folder) || underAlias(item, folder) === "same");
     const maybeLeft = (item: { where: string; copy?: string }) => unverified.some((folder) => underAlias(item, folder) === "unchecked");
     // A copy is told to be reinstalled, by the command or in general, only when its plugin and home still check out and
@@ -203,6 +204,7 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
       if (item.unverified) return `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds`;
       if (item.kept) return keptLine(item);
       if (partly(item) && !left(item)) return `${item.id} is still in ${item.where}; Packdeck did not finish rewriting the generated plugin it is in, so it gives no advice for it`;
+      if (maybePartly(item) && !left(item)) return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is in a generated plugin it did not finish rewriting, so it gives no advice for it`;
       if (left(item)) return `${item.id} is still in ${item.where}; Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there`;
       if (maybeLeft(item)) return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is a generated plugin it left as it is, so it gives no advice for it`;
       if (whole.some((entry) => inside(item, entry.copy))) return activeLine(item);

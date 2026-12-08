@@ -11,7 +11,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
-import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, writeProfilePlugins } from "../src/apply.ts";
+import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, stillActive, writeProfilePlugins } from "../src/apply.ts";
 import { commandRunner, engineFromEnv, openEngine } from "../src/engine.ts";
 import { defaultHomes, folderSpelling, missingPlainly, pluginSlug } from "../src/paths.ts";
 import { loadProfiles, loadState } from "../src/store.ts";
@@ -401,6 +401,42 @@ for (const change of ["edited", "removed", "edited, and the copy aside cannot be
 // Source: Restore saying apart what it changed and what it did not check. A rewrite that changes one generated plugin
 // and then stops on the next, followed by an audit that cannot be done, keeps the change it made and says the generated
 // plugins were not finished, never that they were left as they were.
+// Source: Restore reads its profiles the way every other step does. A profiles file holding JSON null is read as no
+// profiles there too, so Restore finishes, and switches the profiles off, as it does from an empty list.
+test("restore reads a profiles file holding null as no profiles and finishes", (t) => {
+  const { homes, engine } = setup(t);
+  const profilesFile = path.join(homes.packdeck, "profiles.json");
+  fs.writeFileSync(profilesFile, "null\n");
+  assert.deepEqual(engine.restore(), []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(profilesFile, "utf8")), []);
+});
+
+// Source: Restore saying apart what it changed and what it did not check. A copy Packdeck cannot tell apart from a folder
+// Restore did not finish rewriting, because that folder cannot be looked at, is said to be uncertain, not to be in that
+// folder, and is given no advice; the folder itself is still named as not finished.
+test("a copy that cannot be told apart from a folder Restore did not finish is named as uncertain, without advice", (t) => {
+  const { root, homes, engine, pack, plugin, byLabel } = setup(t);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const format = byLabel("hook on PostToolUse matching Edit|Write");
+  engine.allowPart(format.id, format.hash);
+  const unfinished = path.join(root, "unfinished");
+  fs.mkdirSync(unfinished);
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (...args: Parameters<typeof fs.lstatSync>) => {
+    if (path.resolve(String(args[0])) === unfinished) throw Object.assign(new Error("i/o error"), { code: "EIO" });
+    return lstat(...args);
+  });
+  const lines = stillActive(homes.packdeck, homes, [], new Map(), loadProfiles(homes.packdeck), [], [], [unfinished]);
+  t.mock.restoreAll();
+  const about = lines.filter((line) => line.includes(` is still in ${plugin}`));
+  assert.ok(about.length > 0, lines.join(String.fromCharCode(10)));
+  for (const line of about) assert.ok(line.endsWith("; Packdeck could not tell whether that is in a generated plugin it did not finish rewriting, so it gives no advice for it"), line);
+  assert.ok(lines.includes(`Packdeck did not finish rewriting or checking ${unfinished}; parts of it may have been changed and it may still hold hooks or tool servers`), lines.join(String.fromCharCode(10)));
+  assert.doesNotMatch(lines.join(String.fromCharCode(10)), /remove it|remove that copy|reinstall/);
+});
+
 test("restore that stops part way through the generated plugins and cannot audit says it did not finish them", (t) => {
   const { homes, engine, pack, hookCommands, byLabel } = setup(t);
   engine.createProfile("Work");
@@ -2724,11 +2760,12 @@ test("a restore retried after a settings edit stopped it still knows the Antigra
   });
   assert.throws(() => hooked.restore(), /settings\.json changed while Packdeck was reading it/);
   assert.ok(!fs.existsSync(path.join(copy, "mcp_config.json")), "the copy was replaced");
+  assert.ok(fs.existsSync(path.join(homes.gemini, "config.json")), "the stopped restore left Antigravity's settings file");
   const notices = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner }).restore();
   assert.ok(!notices.some((line) => line.startsWith("Antigravity's copy at ")), notices.join("\n"));
-  // Restore removes a settings file Packdeck created once nothing but its own entries is in it (README).
-  const config = path.join(homes.gemini, "config.json");
-  if (fs.existsSync(config)) assert.equal(JSON.parse(fs.readFileSync(config, "utf8")).plugins?.["pd-work"], undefined);
+  // Antigravity had no settings file before Packdeck, and nothing but Packdeck's entries was put in the one it created, so
+  // the retry removes it (README).
+  assert.equal(fs.existsSync(path.join(homes.gemini, "config.json")), false);
 });
 
 // A name a manifest spells in another letter case and the file it names are one place against the reading limit.
