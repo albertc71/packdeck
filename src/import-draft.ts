@@ -144,10 +144,12 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
     for (const part of [...parts.hooks, ...parts.servers]) {
       for (const item of part.named) namedPaths.add(relative(item));
       if (!declares(part.config)) continue;
-      (part.inText ? inText : standalone).add(part.kind === "hook" ? "hooks" : "mcpServers");
+      // A declaration no agent reads is no kind any agent loads, but the checks still name it.
+      if (!part.ignored) (part.inText ? inText : standalone).add(part.kind === "hook" ? "hooks" : "mcpServers");
       if (part.inText) {
         const file = relative(part.config);
-        embedded.push(part.kind === "server" ? { file, kind: "server", name: part.key, entry: part.entry } : { file, kind: "hook", event: part.event!, ...(part.matcher !== undefined ? { matcher: part.matcher } : {}), entry: part.entry });
+        const ignored = part.ignored ? { ignored: true as const } : {};
+        embedded.push(part.kind === "server" ? { file, kind: "server", name: part.key, entry: part.entry, ...ignored } : { file, kind: "hook", event: part.event!, ...(part.matcher !== undefined ? { matcher: part.matcher } : {}), entry: part.entry, ...ignored });
       }
       if (visited.has(part.support)) continue;
       visited.add(part.support);

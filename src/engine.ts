@@ -1582,7 +1582,7 @@ function describePart(part: ExecPart, approvals: Approval[], active: { id: strin
     ...(activeIn.length > 0 ? { activeIn } : {}),
     ...(native.length > 0 ? { nativePlugins: native } : {}),
     ...(part.inText ? { declaredIn: part.config } : {}),
-    loadedBy: part.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES[part.kind],
+    loadedBy: part.ignored ? [] : part.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES[part.kind],
   };
 }
 

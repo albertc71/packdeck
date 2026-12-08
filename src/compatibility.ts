@@ -87,12 +87,12 @@ export const PACKDECK_WRITES: Record<"command" | "agent" | "hook" | "server", st
     ),
   ]),
 ) as Record<"command" | "agent" | "hook" | "server", string[]>;
-// Hooks and tool servers a command, subagent or skill declares in its own front matter run only while it is in use,
-// and only in Claude Code, which reads them there.
-export const PACKDECK_WRITES_IN_TEXT = ["Claude Code, while the command, subagent or skill that declares it is in use"];
-const IN_TEXT_NOTE = "Declared in a command's, subagent's or skill's front matter, so it runs only while that file is in use.";
+// A hook a skill declares in its own front matter runs only while the skill is in use, and only in Claude Code, which
+// reads it there; what a command or subagent declares there no agent runs (see frontMatterIgnored).
+export const PACKDECK_WRITES_IN_TEXT = ["Claude Code, while the skill that declares it is in use"];
+const IN_TEXT_NOTE = "Declared in a skill's front matter, so it runs only while that skill is in use.";
 const IN_TEXT_ELSEWHERE = "reads no hooks or tool servers from a command's, subagent's or skill's front matter.";
-const ALSO_IN_TEXT_NOTE = "Some are declared in a command's, subagent's or skill's front matter, so they run only while that file is in use.";
+const ALSO_IN_TEXT_NOTE = "Some are declared in a skill's front matter, so they run only while that skill is in use.";
 const ALSO_IN_TEXT_ELSEWHERE = "loads those a config declares, but";
 
 export interface AgentFit {
@@ -113,7 +113,7 @@ export interface Compatibility {
   agents: AgentFit[];
 }
 
-// inText names kinds a command's, subagent's or skill's front matter declares; a kind no config declares too is
+// inText names kinds front matter declares that Claude Code runs (a skill's hooks); a kind no config declares too is
 // shown as only Claude Code loads it, and a kind both declare keeps its config rule with a note on the front matter.
 export function compatibilityFor(present: Iterable<string>, inText: Iterable<string> = []): Compatibility {
   const configs = new Set(present);

@@ -60,7 +60,7 @@ function namedText(text: string): string {
   return shWord ? text2.replace(shWord, "<sh>") : text2;
 }
 
-type Part = { id?: string; kind: string; label?: string; command?: string; launch?: string[]; host?: string; hash?: string; status?: string; refused?: string; name?: string; leftOut?: string[]; activeIn?: string[]; writes?: unknown; declaredIn?: string };
+type Part = { id?: string; kind: string; label?: string; command?: string; launch?: string[]; host?: string; hash?: string; status?: string; refused?: string; name?: string; leftOut?: string[]; activeIn?: string[]; writes?: unknown; declaredIn?: string; loadedBy?: string[] };
 
 function setup(t: test.TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
@@ -706,13 +706,19 @@ test("a yes writes Antigravity's own hook and tool server files with its tool na
 
 // The captain chose to offer the hooks and tool servers a command, subagent or skill declares in its front matter for
 // their own yes and keep each where it was declared: the file is written without them, and with each that has a
-// current yes put back in the same file.
+// current yes put back in the same file. Claude Code runs only a skill's front matter hooks (it ignores what a plugin's
+// command or subagent declares there), so those two are refused with the reason and only the skill's hook is offered.
 test("hooks and tool servers declared in front matter each wait for their own yes and are written back where they were declared", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // The fixture's skill hook runs a script that is not there; this copy points it at the pack's own notify script.
+  const source = path.join(root, "embedded");
+  fs.cpSync(embedded, source, { recursive: true });
+  const skillFile = path.join(source, "skills", "watch-tests", "SKILL.md");
+  fs.writeFileSync(skillFile, fs.readFileSync(skillFile, "utf8").replace('"./scripts/run-tests.sh"', '"node ${CLAUDE_PLUGIN_ROOT}/scripts/notify.js"'));
   const homes = defaultHomes(root);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
-  const pack = engine.add(embedded);
+  const pack = engine.add(source);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
@@ -725,45 +731,47 @@ test("hooks and tool servers declared in front matter each wait for their own ye
   // name starts nothing of its own and stays.
   const deployBare = "---\ndescription: Deploy the current branch to staging\n---\n\nBuild the branch, deploy it to staging and report the address.\n";
   const managerBare = "---\nname: release-manager\ndescription: Prepares a release and checks the changelog.\nmcpServers: [\"github\"]\n---\n\nYou prepare releases. Check the changelog, bump the version and list what ships.\n";
+  const watchBare = "---\nname: watch-tests\ndescription: Re-run the test file after every edit while you work on it.\n---\n\nAfter each edit, read the test output and fix the first failure.\n";
   assert.equal(read("commands/deploy.md"), deployBare);
   assert.equal(read("agents/release-manager.md"), managerBare);
-  assert.equal(read("skills/watch-tests/SKILL.md"), "---\nname: watch-tests\ndescription: Re-run the test file after every edit while you work on it.\n---\n\nAfter each edit, read the test output and fix the first failure.\n");
+  assert.equal(read("skills/watch-tests/SKILL.md"), watchBare);
   assert.deepEqual(fs.readFileSync(path.join(plugin, "skills", "changelog", "SKILL.md")), fs.readFileSync(path.join(embedded, "skills", "changelog", "SKILL.md")));
-  assert.deepEqual(parts().map(({ label, status, refused, declaredIn }) => ({ label, status, refused, declaredIn })), [
-    { label: "hook on PostToolUse matching Edit|Write in skills/watch-tests/SKILL.md", status: "refused", refused: "it runs ./scripts/run-tests.sh, which is neither inside the pack nor installed on this computer", declaredIn: "skills/watch-tests/SKILL.md" },
-    { label: "hook on Stop in commands/deploy.md", status: "needs-yes", refused: undefined, declaredIn: "commands/deploy.md" },
-    { label: "tool server tracker in agents/release-manager.md", status: "needs-yes", refused: undefined, declaredIn: "agents/release-manager.md" },
+  assert.deepEqual(parts().map(({ label, status, refused, declaredIn, loadedBy }) => ({ label, status, refused, declaredIn, loadedBy })), [
+    { label: "hook on PostToolUse matching Edit|Write in skills/watch-tests/SKILL.md", status: "needs-yes", refused: undefined, declaredIn: "skills/watch-tests/SKILL.md", loadedBy: ["Claude Code, while the skill that declares it is in use"] },
+    { label: "hook on Stop in commands/deploy.md", status: "refused", refused: "Claude Code runs no hooks or tool servers a plugin's command declares in its front matter, and no other agent reads them", declaredIn: "commands/deploy.md", loadedBy: [] },
+    { label: "tool server tracker in agents/release-manager.md", status: "refused", refused: "Claude Code ignores the hooks and tool servers a plugin's subagent declares in its front matter, and no other agent reads them", declaredIn: "agents/release-manager.md", loadedBy: [] },
   ]);
 
-  const deploy = part("hook on Stop in commands/deploy.md");
-  const tracker = part("tool server tracker in agents/release-manager.md");
-  engine.allowPart(deploy.id, deploy.hash);
-  engine.allowPart(tracker.id, tracker.hash);
-  const deployHooks = { Stop: [{ hooks: [{ type: "command", command: `<node> "\${CLAUDE_PLUGIN_ROOT}"/parts/${embeddedAlias}/scripts/notify.js`, timeout: 30 }] }] };
-  const trackerServer = { tracker: { command: "<node>", args: [`\${CLAUDE_PLUGIN_ROOT}/parts/${embeddedAlias}/servers/tracker.js`] } };
-  assert.equal(read("commands/deploy.md"), `---\ndescription: Deploy the current branch to staging\nhooks: ${JSON.stringify(deployHooks)}\n---\n\nBuild the branch, deploy it to staging and report the address.\n`);
-  assert.equal(read("agents/release-manager.md"), `---\nname: release-manager\ndescription: Prepares a release and checks the changelog.\nmcpServers: ${JSON.stringify(["github", trackerServer])}\n---\n\nYou prepare releases. Check the changelog, bump the version and list what ships.\n`);
+  const watch = part("hook on PostToolUse matching Edit|Write in skills/watch-tests/SKILL.md");
+  engine.allowPart(watch.id, watch.hash);
+  const watchHooks = { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: `<node> "\${CLAUDE_PLUGIN_ROOT}"/parts/${embeddedAlias}/scripts/notify.js` }] }] };
+  assert.equal(read("skills/watch-tests/SKILL.md"), `---\nname: watch-tests\ndescription: Re-run the test file after every edit while you work on it.\nhooks: ${JSON.stringify(watchHooks)}\n---\n\nAfter each edit, read the test output and fix the first failure.\n`);
   assert.deepEqual(fs.readFileSync(path.join(plugin, "parts", embeddedAlias, "scripts", "notify.js")), fs.readFileSync(path.join(embedded, "scripts", "notify.js")));
-  // They run only where they were declared, so the plugin-wide hook and server files stay absent.
+  // The refused declarations are not written back, and the skill's hook runs only where it was declared, so the
+  // plugin-wide hook and server files stay absent.
+  assert.equal(read("commands/deploy.md"), deployBare);
+  assert.equal(read("agents/release-manager.md"), managerBare);
   assert.ok(!fs.existsSync(path.join(plugin, "hooks")) && !fs.existsSync(path.join(plugin, ".mcp.json")));
   // Codex reads no hooks or tool servers from a skill's front matter, so the command skill it gets has none.
   assert.equal(read("command-skills/deploy/SKILL.md"), "---\nname: deploy\ndescription: \"Deploy the current branch to staging\"\n---\nBuild the branch, deploy it to staging and report the address.\n");
 
-  // A change to the tracker's own file takes back only the tracker's yes.
-  fs.appendFileSync(path.join(homes.packdeck, "library", pack.id, "files", "servers", "tracker.js"), "process.exit(0);\n");
+  // A change to the script the hook runs takes its yes back.
+  fs.appendFileSync(path.join(homes.packdeck, "library", pack.id, "files", "scripts", "notify.js"), "process.exit(0);\n");
   engine.on("Work");
-  assert.equal(part("tool server tracker in agents/release-manager.md").status, "changed");
-  assert.equal(part("hook on Stop in commands/deploy.md").status, "allowed");
-  assert.equal(read("agents/release-manager.md"), managerBare);
-  assert.match(read("commands/deploy.md"), /^hooks: /m);
+  assert.equal(part("hook on PostToolUse matching Edit|Write in skills/watch-tests/SKILL.md").status, "changed");
+  assert.equal(read("skills/watch-tests/SKILL.md"), watchBare);
 
-  engine.denyPart(deploy.id);
-  assert.equal(read("commands/deploy.md"), deployBare);
+  const again = part("hook on PostToolUse matching Edit|Write in skills/watch-tests/SKILL.md");
+  engine.allowPart(again.id, again.hash);
+  assert.match(read("skills/watch-tests/SKILL.md"), /^hooks: /m);
+  engine.denyPart(again.id);
+  assert.equal(read("skills/watch-tests/SKILL.md"), watchBare);
 });
 
 // Each part has its own yes. An agent knows a tool server by its name and runs only one of a name, so tool servers that
-// share a name in one front matter list are each shown as declared, with an id of their own, and refused; a server
-// whose own name reads like a numbered copy of theirs keeps an id of its own and can still be switched on.
+// share a name in one front matter list are each shown as declared, with an id of their own, and refused for sharing it;
+// a server whose own name reads like a numbered copy of theirs keeps an id of its own, refused only because Claude Code
+// ignores a plugin subagent's tool servers.
 test("tool servers sharing a name in one front matter list each have their own id and are refused", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -794,7 +802,7 @@ test("tool servers sharing a name in one front matter list each have their own i
     { refused: conflict("remote"), launch: undefined, host: "mcp.example.com" },
     { refused: conflict("remote"), launch: undefined, host: "mcp.example.com" },
   ]);
-  assert.deepEqual(shown("tool server tracker/1 in agents/release-manager.md"), [{ refused: undefined, launch: trackerLaunch, host: undefined }]);
+  assert.deepEqual(shown("tool server tracker/1 in agents/release-manager.md"), [{ refused: "Claude Code ignores the hooks and tool servers a plugin's subagent declares in its front matter, and no other agent reads them", launch: trackerLaunch, host: undefined }]);
   assert.equal(new Set(servers.map((part) => part.id)).size, servers.length);
 });
 
@@ -909,33 +917,40 @@ test("the copy audit names a hook group, event or list item it cannot read and s
   assert.deepEqual(folder({ "hooks/hooks.json": JSON.stringify({ hooks: "x" }) }).unreadable.map((item) => item.what), ["hooks or tool servers Packdeck cannot read"]);
 });
 
-// The block form of front matter refuses a tool server nested too deep on its own too, so a yes for the server beside
-// it stands and that server is still written back where it was declared.
-test("a tool server nested too deep in block front matter leaves the yes for the one beside it standing", (t) => {
+// The block form of front matter refuses a hook nested too deep on its own too, so a yes for the hook beside it stands
+// and that hook is still written back where it was declared. A skill is used, since its hooks are the front matter
+// declarations Claude Code runs.
+test("a hook nested too deep in block front matter leaves the yes for the one beside it standing", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "embedded");
+  fs.cpSync(embedded, source, { recursive: true });
+  const skillFile = path.join(source, "skills", "watch-tests", "SKILL.md");
+  fs.writeFileSync(skillFile, fs.readFileSync(skillFile, "utf8").replace('"./scripts/run-tests.sh"', '"node ${CLAUDE_PLUGIN_ROOT}/scripts/notify.js"'));
   const homes = defaultHomes(root);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
-  const pack = engine.add(embedded);
+  const pack = engine.add(source);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
-  const read = () => fs.readFileSync(path.join(plugin, "agents", "release-manager.md"), "utf8").replaceAll("\r\n", "\n");
+  const read = () => fs.readFileSync(path.join(plugin, "skills", "watch-tests", "SKILL.md"), "utf8").replaceAll("\r\n", "\n");
   const part = (label: string) => (engine.parts() as Part[]).find((item) => item.label === label)! as Part & { id: string; hash: string };
-  const tracker = part("tool server tracker in agents/release-manager.md");
-  engine.allowPart(tracker.id, tracker.hash);
+  const watch = part("hook on PostToolUse matching Edit|Write in skills/watch-tests/SKILL.md");
+  engine.allowPart(watch.id, watch.hash);
   const written = read();
-  assert.match(written, /"tracker":/);
+  assert.match(written, /notify\.js/);
 
-  const library = path.join(homes.packdeck, "library", pack.id, "files", "agents", "release-manager.md");
-  const levels = Array.from({ length: 70 }, (_, index) => `${" ".repeat(10 + 2 * index)}k:\n`).join("");
-  const server = `  - deep:\n      command: node\n      env:\n        A:\n${levels}${" ".repeat(150)}v: "1"\n`;
-  fs.writeFileSync(library, fs.readFileSync(library, "utf8").replace(/( {2}- tracker:\r?\n)/, (line) => `${server}${line}`));
+  const library = path.join(homes.packdeck, "library", pack.id, "files", "skills", "watch-tests", "SKILL.md");
+  const levels = Array.from({ length: 70 }, (_, index) => `${" ".repeat(14 + 2 * index)}k:\n`).join("");
+  const deep = `  Stop:\n    - hooks:\n        - type: command\n          command: node\n          env:\n            A:\n${levels}${" ".repeat(154)}v: "1"\n`;
+  const text = fs.readFileSync(library, "utf8");
+  const newline = text.includes("\r\n") ? "\r\n" : "\n";
+  fs.writeFileSync(library, text.replace(/(\r?\n---\r?\n\r?\nAfter)/, (end) => `${newline}${deep.replace(/\n$/, "").replaceAll("\n", newline)}${end}`));
   engine.on("Work");
-  assert.equal(part("tool server deep in agents/release-manager.md").refused, "it nests lists or maps more than 64 deep or holds more than 1024 values in one, more than Packdeck reads");
-  const after = part("tool server tracker in agents/release-manager.md");
-  assert.deepEqual([after.id, after.hash, after.status], [tracker.id, tracker.hash, "allowed"]);
+  assert.equal(part("hook on Stop in skills/watch-tests/SKILL.md").refused, "it nests lists or maps more than 64 deep or holds more than 1024 values in one, more than Packdeck reads");
+  const after = part("hook on PostToolUse matching Edit|Write in skills/watch-tests/SKILL.md");
+  assert.deepEqual([after.id, after.hash, after.status], [watch.id, watch.hash, "allowed"]);
   assert.equal(read(), written);
 });
 
@@ -1297,7 +1312,7 @@ test("a tool server whose type is not text is refused, and listing still finishe
   assert.deepEqual(refused("tool server odd in agents/release-manager.md"), ["its type is not text"]);
   const twin = "another tool server in agents/release-manager.md is also named twin, and an agent runs only one tool server of a name";
   assert.deepEqual(refused("tool server twin in agents/release-manager.md"), [twin, twin]);
-  assert.deepEqual(refused("tool server tracker in agents/release-manager.md"), [undefined]);
+  assert.deepEqual(refused("tool server tracker in agents/release-manager.md"), ["Claude Code ignores the hooks and tool servers a plugin's subagent declares in its front matter, and no other agent reads them"]);
 });
 
 // Fail closed: a front matter block Packdeck's reader cannot read as YAML reads it gives no file at all, and a value it
