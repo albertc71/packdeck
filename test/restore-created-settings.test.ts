@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import type { Homes } from "../src/types.ts";
+import { scratchFolder } from "./scratch-folder.ts";
 
 // Intent: when Claude Code's settings.json did not exist before Packdeck wrote it, packdeck restore removes it instead
 // of leaving {} behind. Antigravity's config.json was left behind the same way and follows the same rule.
@@ -14,8 +14,8 @@ const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtur
 
 type Engine = ReturnType<typeof openEngine>;
 
-function library(start: { claude: string | null; antigravity: string | null }) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-created-"));
+function library(t: TestContext, start: { claude: string | null; antigravity: string | null }) {
+  const root = scratchFolder(t, "packdeck-created-");
   const homes: Homes = {
     packdeck: path.join(root, ".packdeck"),
     claude: path.join(root, ".claude"),
@@ -37,7 +37,7 @@ function library(start: { claude: string | null; antigravity: string | null }) {
   engine.createProfile("Whole");
   engine.addToProfile("Whole", "matt");
   const read = (agent: "claude" | "antigravity") => (fs.existsSync(files[agent]) ? fs.readFileSync(files[agent], "utf8") : null);
-  return { root, engine, files, read };
+  return { engine, files, read };
 }
 
 // Each switch writes every agent's settings, so the first one creates the files and the second leaves them holding a
@@ -62,38 +62,30 @@ const starts: Array<{ label: string; claude: string | null; antigravity: string 
 ];
 
 for (const start of starts) {
-  test(`after every sequence of one or two switches, restore ${start.label}`, () => {
+  test(`after every sequence of one or two switches, restore ${start.label}`, (t) => {
     for (const sequence of sequences) {
-      const { root, engine, read } = library(start);
-      try {
-        for (const name of sequence) operations.find(([item]) => item === name)![1](engine);
-        engine.restore();
-        for (const agent of ["claude", "antigravity"] as const) {
-          const after = read(agent);
-          const where = `${agent} after ${sequence.join(", ")}, then restore`;
-          if (start[agent] === null) assert.equal(after, null, `${where}: the file Packdeck created is gone`);
-          else assert.deepEqual(after === null ? null : JSON.parse(after), {}, `${where}: the file that held only {} stays`);
-        }
-      } finally {
-        fs.rmSync(root, { recursive: true, force: true });
+      const { engine, read } = library(t, start);
+      for (const name of sequence) operations.find(([item]) => item === name)![1](engine);
+      engine.restore();
+      for (const agent of ["claude", "antigravity"] as const) {
+        const after = read(agent);
+        const where = `${agent} after ${sequence.join(", ")}, then restore`;
+        if (start[agent] === null) assert.equal(after, null, `${where}: the file Packdeck created is gone`);
+        else assert.deepEqual(after === null ? null : JSON.parse(after), {}, `${where}: the file that held only {} stays`);
       }
     }
   });
 }
 
-test("restore keeps a settings file Packdeck created once someone else wrote to it, holding only what they wrote", () => {
-  const { root, engine, files, read } = library({ claude: null, antigravity: null });
-  try {
-    engine.on("Daily");
-    for (const agent of ["claude", "antigravity"] as const) {
-      const settings = JSON.parse(read(agent)!) as Record<string, unknown>;
-      settings.theme = "dark";
-      fs.writeFileSync(files[agent], JSON.stringify(settings, null, 2) + "\n");
-    }
-    engine.restore();
-    assert.deepEqual(JSON.parse(read("claude") ?? "null"), { theme: "dark" });
-    assert.deepEqual(JSON.parse(read("antigravity") ?? "null"), { theme: "dark" });
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+test("restore keeps a settings file Packdeck created once someone else wrote to it, holding only what they wrote", (t) => {
+  const { engine, files, read } = library(t, { claude: null, antigravity: null });
+  engine.on("Daily");
+  for (const agent of ["claude", "antigravity"] as const) {
+    const settings = JSON.parse(read(agent)!) as Record<string, unknown>;
+    settings.theme = "dark";
+    fs.writeFileSync(files[agent], JSON.stringify(settings, null, 2) + "\n");
   }
+  engine.restore();
+  assert.deepEqual(JSON.parse(read("claude") ?? "null"), { theme: "dark" });
+  assert.deepEqual(JSON.parse(read("antigravity") ?? "null"), { theme: "dark" });
 });

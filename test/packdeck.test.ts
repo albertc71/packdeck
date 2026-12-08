@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { parseSource } from "../src/store.ts";
 import type { Homes } from "../src/types.ts";
 import { localGitTransport } from "./local-git-transport.ts";
+import { scratchFolder } from "./scratch-folder.ts";
 
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
 
-function layout(): { root: string; homes: Homes; allowRoots: string[] } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-"));
+function layout(t: TestContext): { root: string; homes: Homes; allowRoots: string[] } {
+  const root = scratchFolder(t, "packdeck-");
   const homes: Homes = {
     packdeck: path.join(root, ".packdeck"),
     claude: path.join(root, ".claude"),
@@ -40,8 +40,8 @@ function layout(): { root: string; homes: Homes; allowRoots: string[] } {
   return { root, homes, allowRoots: [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, path.join(root, ".agents")] };
 }
 
-function engineFor(extra?: { beforeWrite?: (file: string) => void; calls?: string[] }) {
-  const laid = layout();
+function engineFor(t: TestContext, extra?: { beforeWrite?: (file: string) => void; calls?: string[] }) {
+  const laid = layout(t);
   const engine = openEngine({
     home: laid.homes.packdeck,
     homes: laid.homes,
@@ -91,8 +91,8 @@ function withGitHub(repo: string, url: string, run: () => void): void {
   }
 }
 
-test("add lists each skill with its author and does not copy the pack again", () => {
-  const { engine, homes } = engineFor();
+test("add lists each skill with its author and does not copy the pack again", (t) => {
+  const { engine, homes } = engineFor(t);
   const first = engine.add(path.join(fixtures, "matt"));
   assert.equal(first.author, "Matt Pocock");
   assert.deepEqual(
@@ -105,8 +105,8 @@ test("add lists each skill with its author and does not copy the pack again", ()
   assert.equal(fs.readFileSync(librarySkill, "utf8"), "SENTINEL\n");
 });
 
-test("a profile can mix skills from different authors or hold a whole pack, and refuses a second same name", () => {
-  const { engine } = engineFor();
+test("a profile can mix skills from different authors or hold a whole pack, and refuses a second same name", (t) => {
+  const { engine } = engineFor(t);
   engine.add(path.join(fixtures, "matt"));
   engine.add(path.join(fixtures, "pstack"));
   engine.add(path.join(fixtures, "ponytail"));
@@ -125,9 +125,9 @@ test("a profile can mix skills from different authors or hold a whole pack, and 
   assert.equal(saved?.members.some((member) => member.skillName === "tdd" && member.packId === "pstack"), false);
 });
 
-test("two on profiles write both plugins and leave an off profile and unmanaged plugins alone", () => {
+test("two on profiles write both plugins and leave an off profile and unmanaged plugins alone", (t) => {
   const calls: string[] = [];
-  const { engine, homes } = engineFor({ calls });
+  const { engine, homes } = engineFor(t, { calls });
   engine.add(path.join(fixtures, "matt"));
   engine.add(path.join(fixtures, "pstack"));
   engine.add(path.join(fixtures, "ponytail"));
@@ -175,9 +175,9 @@ test("two on profiles write both plugins and leave an off profile and unmanaged 
   assert.doesNotMatch(calls.join("\n"), /grok plugin/);
 });
 
-test("a whole-pack profile switches the existing plugin on and off", () => {
+test("a whole-pack profile switches the existing plugin on and off", (t) => {
   const calls: string[] = [];
-  const { engine, homes } = engineFor({ calls });
+  const { engine, homes } = engineFor(t, { calls });
   engine.add(path.join(fixtures, "pstack"));
   engine.createProfile("Lauren Tan");
   engine.addToProfile("Lauren Tan", "pstack");
@@ -201,9 +201,9 @@ test("a whole-pack profile switches the existing plugin on and off", () => {
   assert.equal(engine.status().profiles.find((profile) => profile.name === "Lauren Tan")?.on, false);
 });
 
-test("a marketplace pack does not steal the switch from the plugin's own pack", () => {
-  const { engine, homes } = engineFor();
-  const marketplace = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-market-"));
+test("a marketplace pack does not steal the switch from the plugin's own pack", (t) => {
+  const { engine, homes } = engineFor(t);
+  const marketplace = scratchFolder(t, "packdeck-market-");
   fs.mkdirSync(path.join(marketplace, "pstack"), { recursive: true });
   fs.copyFileSync(path.join(fixtures, "pstack", "plugin.json"), path.join(marketplace, "pstack", "plugin.json"));
   fs.cpSync(path.join(fixtures, "pstack", "skills"), path.join(marketplace, "pstack", "skills"), { recursive: true });
@@ -226,8 +226,8 @@ test("a marketplace pack does not steal the switch from the plugin's own pack", 
   assert.equal(on.enabledPlugins["pd-pstack@packdeck"], false);
 });
 
-test("turning one profile off leaves the other on and does not fetch the pack again", () => {
-  const { engine, homes } = engineFor();
+test("turning one profile off leaves the other on and does not fetch the pack again", (t) => {
+  const { engine, homes } = engineFor(t);
   engine.add(path.join(fixtures, "matt"));
   engine.createProfile("Matt Pocock");
   engine.addToProfile("Matt Pocock", "matt");
@@ -251,8 +251,8 @@ test("turning one profile off leaves the other on and does not fetch the pack ag
 });
 
 // README: Claude Code skill toggles update skillOverrides, and Packdeck does not edit skill files you already have.
-test("an existing skill can be switched off for Claude Code without changing its files", () => {
-  const { engine, homes } = engineFor();
+test("an existing skill can be switched off for Claude Code without changing its files", (t) => {
+  const { engine, homes } = engineFor(t);
   const skillDir = path.join(homes.skillRoots[0].path, "notes");
   fs.mkdirSync(skillDir, { recursive: true });
   fs.writeFileSync(
@@ -278,8 +278,8 @@ test("an existing skill can be switched off for Claude Code without changing its
   assert.doesNotMatch(grok, /disabled = \["notes"\]/);
 });
 
-test("restore returns only Packdeck entries and leaves unrelated settings", () => {
-  const { engine, homes } = engineFor();
+test("restore returns only Packdeck entries and leaves unrelated settings", (t) => {
+  const { engine, homes } = engineFor(t);
   const claudeBefore = fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8");
   const codexBefore = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
   const geminiBefore = fs.readFileSync(path.join(homes.gemini, "config.json"), "utf8");
@@ -308,8 +308,8 @@ test("restore returns only Packdeck entries and leaves unrelated settings", () =
   assert.deepEqual(skills.exclude, ["kept-out"]);
 });
 
-test("a settings file changed before the write is left untouched", () => {
-  const { engine, homes } = engineFor({
+test("a settings file changed before the write is left untouched", (t) => {
+  const { engine, homes } = engineFor(t, {
     beforeWrite(file) {
       if (file.endsWith(`${path.sep}.claude${path.sep}settings.json`)) fs.appendFileSync(file, "\n");
     },
@@ -324,8 +324,8 @@ test("a settings file changed before the write is left untouched", () => {
   assert.equal(engine.status().profiles.find((profile) => profile.name === "Matt Pocock")?.on, false);
 });
 
-test("same-name skills in two on profiles are flagged", () => {
-  const { engine } = engineFor();
+test("same-name skills in two on profiles are flagged", (t) => {
+  const { engine } = engineFor(t);
   engine.add(path.join(fixtures, "matt"));
   engine.add(path.join(fixtures, "pstack"));
   engine.createProfile("Matt Pocock");
@@ -337,8 +337,8 @@ test("same-name skills in two on profiles are flagged", () => {
   assert.deepEqual(report.clashes, [{ name: "tdd", profiles: ["Matt Pocock", "Lauren Tan"] }]);
 });
 
-test("read lists a skill's files and shows the text without writing", () => {
-  const { engine, homes } = engineFor();
+test("read lists a skill's files and shows the text without writing", (t) => {
+  const { engine, homes } = engineFor(t);
   engine.add(path.join(fixtures, "ub"));
   const before = fs.readFileSync(path.join(homes.packdeck, "library", "ub", "files", "skills", "ub-mode", "SKILL.md"), "utf8");
   const listed = engine.read("ub", "ub-mode");
@@ -349,8 +349,8 @@ test("read lists a skill's files and shows the text without writing", () => {
   assert.throws(() => engine.read("ub", "ub-mode", "../plugin.json"), /outside the skill/);
 });
 
-test("the command line add prints the author", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-cli-"));
+test("the command line add prints the author", (t) => {
+  const root = scratchFolder(t, "packdeck-cli-");
   const home = path.join(root, ".packdeck");
   const output = execFileSync(process.execPath, ["--experimental-strip-types", "src/cli.ts", "add", path.join(fixtures, "ub"), "--json"], {
     cwd: path.join(fixtures, "..", ".."),
@@ -374,7 +374,7 @@ test("the command line add prints the author", () => {
   assert.deepEqual(parsed.skills.map((skill) => skill.name), ["ub-mode"]);
 });
 
-test("add accepts a GitHub link and reads only the named skill folder", () => {
+test("add accepts a GitHub link and reads only the named skill folder", (t) => {
   const link = parseSource("https://github.com/cursor/plugins/tree/main/pstack");
   assert.equal(link.id, "cursor/plugins/pstack");
   assert.equal(link.subpath, "pstack");
@@ -385,7 +385,7 @@ test("add accepts a GitHub link and reads only the named skill folder", () => {
   assert.equal(parseSource("https://github.com/cursor/plugins/tree/main").branch, "main");
   assert.equal(parseSource("https://github.com/cursor/plugins/tree/main").subpath, null);
   assert.equal(parseSource("git@github.com:mattpocock/skills.git").id, "mattpocock/skills");
-  const { engine } = engineFor();
+  const { engine } = engineFor(t);
   const root = path.join(fixtures, "lauren");
   const wide = engine.add(root);
   assert.ok(wide.installedPluginNames.includes("github"));
@@ -401,8 +401,8 @@ test("add accepts a GitHub link and reads only the named skill folder", () => {
   assert.throws(() => engine.add(path.join(fixtures, "ub"), ["../outside"]), /outside the pack/);
 });
 
-test("a link to a folder reads that folder and not the rest of the repository", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-link-"));
+test("a link to a folder reads that folder and not the rest of the repository", (t) => {
+  const root = scratchFolder(t, "packdeck-link-");
   const repo = path.join(root, "repo");
   fs.mkdirSync(path.join(repo, "pstack", "skills", "blast-radius"), { recursive: true });
   fs.mkdirSync(path.join(repo, "other"), { recursive: true });
@@ -414,7 +414,7 @@ test("a link to a folder reads that folder and not the rest of the repository", 
   execFileSync("git", ["add", "."], { cwd: repo, stdio: "pipe" });
   execFileSync("git", ["-c", "user.email=packdeck@example.com", "-c", "user.name=Packdeck", "commit", "-m", "init"], { cwd: repo, stdio: "pipe" });
   withGitHub(repo, "https://github.com/cursor/plugins.git", () => {
-    const { engine } = engineFor();
+    const { engine } = engineFor(t);
     const pack = engine.add("https://github.com/cursor/plugins/tree/main/pstack");
     assert.equal(pack.author, "Lauren Tan");
     assert.deepEqual(pack.installedPluginNames, ["pstack"]);
@@ -422,8 +422,8 @@ test("a link to a folder reads that folder and not the rest of the repository", 
   });
 });
 
-test("a skill file link, a commit, and a slashed branch read that version", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-ref-"));
+test("a skill file link, a commit, and a slashed branch read that version", (t) => {
+  const root = scratchFolder(t, "packdeck-ref-");
   const repo = path.join(root, "repo");
   fs.mkdirSync(path.join(repo, "skills", "pdf"), { recursive: true });
   fs.mkdirSync(path.join(repo, "skills", "other"), { recursive: true });
@@ -444,7 +444,7 @@ test("a skill file link, a commit, and a slashed branch read that version", () =
   commitRepo(repo, "branch");
   execFileSync("git", ["checkout", "main"], { cwd: repo, stdio: "pipe" });
   withGitHub(repo, "https://github.com/acme/pack.git", () => {
-    const { engine, homes } = engineFor();
+    const { engine, homes } = engineFor(t);
     const file = engine.add("https://github.com/acme/pack/blob/main/skills/other/SKILL.md");
     assert.deepEqual(file.skills.map((skill) => skill.name), ["other"]);
     assert.throws(() => engine.add("https://github.com/acme/pack/blob/main/README.md"), /is a file, not a skill/);
@@ -458,8 +458,8 @@ test("a skill file link, a commit, and a slashed branch read that version", () =
   });
 });
 
-test("a plain link and the default branch are the same pack", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-same-"));
+test("a plain link and the default branch are the same pack", (t) => {
+  const root = scratchFolder(t, "packdeck-same-");
   const repo = path.join(root, "repo");
   fs.mkdirSync(path.join(repo, "skills", "pdf"), { recursive: true });
   fs.mkdirSync(path.join(repo, "skills", "other"), { recursive: true });
@@ -468,7 +468,7 @@ test("a plain link and the default branch are the same pack", () => {
   execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "pipe" });
   commitRepo(repo, "init");
   withGitHub(repo, "https://github.com/acme/same.git", () => {
-    const { engine } = engineFor();
+    const { engine } = engineFor(t);
     engine.add("https://github.com/acme/same");
     const narrowed = engine.add("https://github.com/acme/same/tree/main", ["skills"]);
     assert.deepEqual(narrowed.skills.map((skill) => skill.name), ["other", "pdf"]);
@@ -479,7 +479,7 @@ test("a plain link and the default branch are the same pack", () => {
     assert.equal(again.id, "acme/same");
   });
   withGitHub(repo, "https://github.com/acme/same.git", () => {
-    const { engine } = engineFor();
+    const { engine } = engineFor(t);
     engine.add("https://github.com/acme/same/tree/main");
     const plain = engine.add("https://github.com/acme/same", ["skills"]);
     assert.deepEqual(plain.skills.map((skill) => skill.name), ["other", "pdf"]);
@@ -487,8 +487,7 @@ test("a plain link and the default branch are the same pack", () => {
 });
 
 test("a named skill with identical copies is packaged once", (t) => {
-  const { engine, homes, root } = engineFor();
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { engine, homes, root } = engineFor(t);
   const source = path.join(root, "ponytail-pack");
   const fixture = path.join(fixtures, "ponytail", "skills", "ponytail", "SKILL.md");
   for (const folder of ["skills/ponytail", ".claude/skills/ponytail"]) {
@@ -505,16 +504,16 @@ test("a named skill with identical copies is packaged once", (t) => {
   assert.deepEqual(fs.readFileSync(path.join(skills, "ponytail", "SKILL.md")), fs.readFileSync(fixture));
 });
 
-test("a dot-folder manifest names the plugin and the file author wins", () => {
-  const { engine } = engineFor();
+test("a dot-folder manifest names the plugin and the file author wins", (t) => {
+  const { engine } = engineFor(t);
   const pack = engine.add(path.join(fixtures, "dotplugin"));
   assert.deepEqual(pack.installedPluginNames, ["pstack"]);
   assert.equal(pack.skills.find((skill) => skill.name === "from-file")?.author, "File Author");
   assert.equal(pack.skills.find((skill) => skill.name === "from-manifest")?.author, "Parent Author");
 });
 
-test("a folder link reads the named branch and a skill folder inside that folder", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-branch-"));
+test("a folder link reads the named branch and a skill folder inside that folder", (t) => {
+  const root = scratchFolder(t, "packdeck-branch-");
   const repo = path.join(root, "repo");
   fs.mkdirSync(path.join(repo, "pstack", "skills", "blast-radius"), { recursive: true });
   fs.writeFileSync(path.join(repo, "pstack", "plugin.json"), JSON.stringify({ name: "pstack", author: { name: "Lauren Tan" } }));
@@ -531,7 +530,7 @@ test("a folder link reads the named branch and a skill folder inside that folder
   execFileSync("git", ["-c", "user.email=packdeck@example.com", "-c", "user.name=Packdeck", "commit", "-m", "other"], { cwd: repo, stdio: "pipe" });
   execFileSync("git", ["checkout", first], { cwd: repo, stdio: "pipe" });
   withGitHub(repo, "https://github.com/cursor/plugins.git", () => {
-    const { engine } = engineFor();
+    const { engine } = engineFor(t);
     const pack = engine.add("https://github.com/cursor/plugins/tree/other/pstack", ["skills"]);
     assert.equal(pack.author, "Lauren Tan");
     assert.deepEqual(pack.skills.map((skill) => skill.name), ["blast-radius"]);
@@ -539,9 +538,9 @@ test("a folder link reads the named branch and a skill folder inside that folder
   });
 });
 
-test("a named skill is refused when its copies differ", () => {
-  const { engine } = engineFor();
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-differ-"));
+test("a named skill is refused when its copies differ", (t) => {
+  const { engine } = engineFor(t);
+  const root = scratchFolder(t, "packdeck-differ-");
   fs.mkdirSync(path.join(root, "skills", "ponytail"), { recursive: true });
   fs.mkdirSync(path.join(root, ".openclaw", "skills", "ponytail"), { recursive: true });
   fs.writeFileSync(path.join(root, "skills", "ponytail", "SKILL.md"), "---\nname: ponytail\ndescription: generic\n---\n\n# Generic\n");
@@ -551,9 +550,9 @@ test("a named skill is refused when its copies differ", () => {
   assert.throws(() => engine.addToProfile("Daily mix", pack.id, "ponytail"), /skills\/ponytail/);
 });
 
-test("a skill name with a colon can be linked on Windows", () => {
-  const { engine, homes } = engineFor();
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-colon-"));
+test("a skill name with a colon can be linked on Windows", (t) => {
+  const { engine, homes } = engineFor(t);
+  const root = scratchFolder(t, "packdeck-colon-");
   fs.mkdirSync(path.join(root, "skills", "ak-advise"), { recursive: true });
   fs.writeFileSync(path.join(root, "skills", "ak-advise", "SKILL.md"), "---\nname: ak:advise\ndescription: colon\n---\n\n# Advise\n");
   const pack = engine.add(root);
@@ -565,9 +564,9 @@ test("a skill name with a colon can be linked on Windows", () => {
   engine.off("Existing");
 });
 
-test("two skills that link to the same folder cannot share a profile", () => {
-  const { engine } = engineFor();
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-linkname-"));
+test("two skills that link to the same folder cannot share a profile", (t) => {
+  const { engine } = engineFor(t);
+  const root = scratchFolder(t, "packdeck-linkname-");
   for (const name of ["ak:advise", "ak-advise"]) {
     const folder = path.join(root, "skills", name.replace(":", "-") + (name.includes(":") ? "-colon" : ""));
     fs.mkdirSync(folder, { recursive: true });
@@ -578,8 +577,8 @@ test("two skills that link to the same folder cannot share a profile", () => {
   assert.throws(() => engine.addToProfile("Existing", pack.id), /ak-advise/);
 });
 
-test("restore removes a settings file Packdeck created", () => {
-  const { engine, homes } = engineFor();
+test("restore removes a settings file Packdeck created", (t) => {
+  const { engine, homes } = engineFor(t);
   const skills = path.join(homes.gemini, "skills.json");
   fs.rmSync(skills);
   engine.add(path.join(fixtures, "matt"));
@@ -589,8 +588,8 @@ test("restore removes a settings file Packdeck created", () => {
   assert.equal(fs.existsSync(skills), false);
 });
 
-test("a profile that holds a whole pack beside another member switches the installed plugin", () => {
-  const { engine, homes } = engineFor({ calls: [] });
+test("a profile that holds a whole pack beside another member switches the installed plugin", (t) => {
+  const { engine, homes } = engineFor(t, { calls: [] });
   engine.add(path.join(fixtures, "pstack"));
   engine.add(path.join(fixtures, "matt"));
   engine.createProfile("Both");
@@ -610,8 +609,8 @@ test("a profile that holds a whole pack beside another member switches the insta
   assert.equal(off.enabledPlugins["pd-both@packdeck"], false);
 });
 
-test("single-skill-switch off leaves an installed plugin as it was", () => {
-  const { engine, homes } = engineFor();
+test("single-skill-switch off leaves an installed plugin as it was", (t) => {
+  const { engine, homes } = engineFor(t);
   engine.add(path.join(fixtures, "pstack"));
   engine.createProfile("Daily mix");
   engine.addToProfile("Daily mix", "pstack", "blast-radius");
@@ -623,8 +622,8 @@ test("single-skill-switch off leaves an installed plugin as it was", () => {
   assert.equal(claude.enabledPlugins["pstack@cursor-plugins"], true);
 });
 
-test("single-skill-switch on turns an installed plugin off unless a whole-pack profile is on", () => {
-  const { engine, homes } = engineFor();
+test("single-skill-switch on turns an installed plugin off unless a whole-pack profile is on", (t) => {
+  const { engine, homes } = engineFor(t);
   engine.add(path.join(fixtures, "pstack"));
   engine.createProfile("Daily mix");
   engine.addToProfile("Daily mix", "pstack", "blast-radius");
@@ -649,9 +648,9 @@ test("single-skill-switch on turns an installed plugin off unless a whole-pack p
   assert.equal(off.enabledPlugins["pstack@cursor-plugins"], false);
 });
 
-test("turning single-skill-switch off restores the installed plugin's original state", () => {
+test("turning single-skill-switch off restores the installed plugin's original state", (t) => {
   const calls: string[] = [];
-  const { engine, homes } = engineFor({ calls });
+  const { engine, homes } = engineFor(t, { calls });
   const geminiPath = path.join(homes.gemini, "config.json");
   const geminiBefore = JSON.parse(fs.readFileSync(geminiPath, "utf8"));
   geminiBefore.plugins.pstack = { enabled: true, note: "kept" };
@@ -674,8 +673,8 @@ test("turning single-skill-switch off restores the installed plugin's original s
   assert.match(calls.join("\n"), /agy plugin enable pstack/);
 });
 
-test("restore keeps a blank line at the end of a settings file", () => {
-  const { engine, homes } = engineFor();
+test("restore keeps a blank line at the end of a settings file", (t) => {
+  const { engine, homes } = engineFor(t);
   const file = path.join(homes.codex, "config.toml");
   const before = fs.readFileSync(file, "utf8") + "\n";
   fs.writeFileSync(file, before);
@@ -688,8 +687,8 @@ test("restore keeps a blank line at the end of a settings file", () => {
   assert.equal(fs.readFileSync(file, "utf8"), before);
 });
 
-test("Claude settings use a directory marketplace and do not rewrite the plugin registry", () => {
-  const { engine, homes } = engineFor();
+test("Claude settings use a directory marketplace and do not rewrite the plugin registry", (t) => {
+  const { engine, homes } = engineFor(t);
   engine.add(path.join(fixtures, "ub"));
   engine.createProfile("Uncle Bob");
   engine.addToProfile("Uncle Bob", "ub");
@@ -706,8 +705,8 @@ test("Claude settings use a directory marketplace and do not rewrite the plugin 
   assert.equal(state.files[path.join(homes.grok, "config.toml")], undefined);
 });
 
-test("restore keeps a later entry in a section Packdeck created and a plugin note that was already there", () => {
-  const { engine, homes } = engineFor();
+test("restore keeps a later entry in a section Packdeck created and a plugin note that was already there", (t) => {
+  const { engine, homes } = engineFor(t);
   const codexPath = path.join(homes.codex, "config.toml");
   fs.writeFileSync(codexPath, "# keep this comment\nmodel = \"kept\"\n\n[plugins.\"pstack@pstack-claude\"]\nnote = \"kept\"\n");
   engine.add(path.join(fixtures, "pstack"));
@@ -735,8 +734,8 @@ test("restore keeps a later entry in a section Packdeck created and a plugin not
   assert.equal(codex.includes("[marketplaces.packdeck]"), false);
 });
 
-test("scan and fingerprint follow a linked skill folder", () => {
-  const { engine, homes, root } = engineFor();
+test("scan and fingerprint follow a linked skill folder", (t) => {
+  const { engine, homes, root } = engineFor(t);
   const real = path.join(root, "real-notes");
   fs.mkdirSync(path.join(homes.skillRoots[0].path), { recursive: true });
   fs.mkdirSync(real, { recursive: true });
@@ -746,8 +745,8 @@ test("scan and fingerprint follow a linked skill folder", () => {
   assert.equal(engine.fingerprint().files, 1);
 });
 
-test("skill off can name the pack, and identical copies each get a Codex entry", () => {
-  const { engine, homes } = engineFor();
+test("skill off can name the pack, and identical copies each get a Codex entry", (t) => {
+  const { engine, homes } = engineFor(t);
   engine.add(path.join(fixtures, "matt"));
   engine.add(path.join(fixtures, "pstack"));
   assert.throws(() => engine.skillSwitch("tdd", false), /--pack/);
@@ -767,14 +766,14 @@ test("skill off can name the pack, and identical copies each get a Codex entry",
   assert.equal(after.split("[[skills.config]]").length - 1, 2);
 });
 
-test("two profile names that share a plugin slug are refused", () => {
-  const { engine } = engineFor();
+test("two profile names that share a plugin slug are refused", (t) => {
+  const { engine } = engineFor(t);
   engine.createProfile("Daily mix");
   assert.throws(() => engine.createProfile("daily-mix"), /same plugin as Daily mix/);
 });
 
-test("adding a skill to a profile that is on writes that skill into the plugin", () => {
-  const { engine, homes } = engineFor();
+test("adding a skill to a profile that is on writes that skill into the plugin", (t) => {
+  const { engine, homes } = engineFor(t);
   engine.add(path.join(fixtures, "matt"));
   engine.add(path.join(fixtures, "ponytail"));
   engine.createProfile("Daily mix");
