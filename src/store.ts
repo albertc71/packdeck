@@ -71,8 +71,8 @@ export function loadProfiles(home: string): Profile[] {
   return readJson<Profile[]>(path.join(home, "profiles.json")) ?? [];
 }
 
-export function saveProfiles(home: string, profiles: Profile[]): void {
-  atomicWrite(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n");
+export function saveProfiles(home: string, profiles: Profile[], confirm?: () => void): void {
+  atomicWrite(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n", confirm);
 }
 
 export function loadSwitches(home: string): SkillSwitch[] {
