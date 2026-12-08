@@ -590,6 +590,29 @@ test("parts allow asks a person in a terminal and records nothing from a script"
   assert.ok(!fs.existsSync(path.join(env.PACKDECK_HOME, "approvals.json")));
 });
 
+// The yes for a hook or tool server is typed by a person, so this runs `parts allow` in a pseudo-terminal that script(1)
+// opens. Windows has no such program without an added package, so the test runs where script(1) does.
+const scriptArgs = (argv: string[]): string[] | undefined => {
+  const quoted = argv.map((word) => `'${word.replaceAll("'", `'\\''`)}'`).join(" ");
+  if (process.platform === "linux") return ["-qec", quoted, "/dev/null"];
+  if (process.platform === "darwin") return ["-q", "/dev/null", ...argv];
+  return undefined;
+};
+const hasScript = process.platform !== "win32" && spawnSync("sh", ["-c", "command -v script"], { encoding: "utf8" }).status === 0;
+
+test("parts allow records the yes a person types in a terminal", { skip: !hasScript && "needs script(1) for a terminal" }, (t) => {
+  const { root, byLabel } = setup(t);
+  const home = path.join(root, "cli");
+  const env = { ...process.env, PACKDECK_HOME: path.join(home, "packdeck"), PACKDECK_CLAUDE_HOME: path.join(home, "claude"), PACKDECK_CODEX_HOME: path.join(home, "codex"), PACKDECK_GEMINI_HOME: path.join(home, "gemini"), PACKDECK_GROK_HOME: path.join(home, "grok"), PACKDECK_AGENTS_SKILLS: path.join(home, "agents"), PACKDECK_GEMINI_SKILLS: path.join(home, "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
+  const cli = (...args: string[]) => [process.execPath, "--experimental-strip-types", path.join(repo, "src", "cli.ts"), ...args];
+  assert.equal(spawnSync(cli("add", toolkit)[0], cli("add", toolkit).slice(1), { env, encoding: "utf8" }).status, 0);
+  const part = byLabel("tool server notes");
+  const typed = spawnSync("script", scriptArgs(cli("parts", "allow", part.id))!, { env, encoding: "utf8", input: "yes\n" });
+  assert.equal(typed.status, 0, typed.stdout + typed.stderr);
+  assert.match(typed.stdout, /Type yes to switch it on/);
+  assert.deepEqual(loadApprovals(env.PACKDECK_HOME).map((item) => [item.id, item.hash]), [[part.id, part.hash]]);
+});
+
 // Formal verification, bounded check. Rule: a hook or tool server reaches a profile's generated plugin only when its
 // pack is in the profile whole, a yes is recorded for its exact current hash, and it is not refused; restore removes
 // every one. What this check reads is narrower than the rule: the Claude Code hook and server files of Packdeck's own

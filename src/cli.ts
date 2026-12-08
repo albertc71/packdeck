@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { PackdeckError } from "./store.ts";
 import { engineFromEnv } from "./engine.ts";
+import fs from "node:fs";
 import readline from "node:readline";
 import { pathLabel, visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
