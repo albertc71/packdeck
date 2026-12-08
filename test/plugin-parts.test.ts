@@ -2392,7 +2392,7 @@ test("a switch or restore leaves Antigravity's setting when the copy is replaced
 });
 
 // Packdeck keeps what it installed for each Antigravity home's own copy, so installing the profile in a second home
-// leaves the first home's copy known as Packdeck's, and restore there still puts its setting back.
+// leaves the first home's copy known as Packdeck's, and restore there still puts its settings back as they were.
 test("installing in a second Antigravity home keeps the first home's copy as Packdeck's", (t) => {
   const install = (gemini: string, agent: string, args: string[]) => {
     if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
@@ -2412,7 +2412,8 @@ test("installing in a second Antigravity home keeps the first home's copy as Pac
   const copy = path.join(homes.gemini, "plugins", "pd-work");
   const effects = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: false }).restore();
   assert.ok(!effects.some((line) => line.startsWith(`Antigravity's copy at ${copy} `)), effects.join("\n"));
-  assert.equal(JSON.parse(fs.readFileSync(settings, "utf8")).plugins?.["pd-work"], undefined);
+  // Packdeck created this settings file, so putting its setting back removes the file once nothing else is in it.
+  assert.equal(fs.existsSync(settings), false, "Antigravity's settings are back to having no file");
 });
 
 // Packdeck's install is known by every file and folder it left, so a copy changed in place, or holding a link whose
