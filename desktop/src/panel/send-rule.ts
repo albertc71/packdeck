@@ -11,3 +11,19 @@ export function sendRoutes(request: { ask?: object; sendable?: readonly string[]
   const last = offered.findIndex((r) => r.route === lastRoute)
   return last > 0 ? [offered[last], ...offered.slice(0, last), ...offered.slice(last + 1)] : offered
 }
+
+// The Send menu lists every route with its state once a request offers Send at all: the offered ones first, in the
+// button's order, then a route that is off, then one the request may not go to, as Antigravity on a review. Only a
+// ready one can be picked.
+export type MenuRoute = SendRoute & { status: "ready" | "off" | "not offered"; last: boolean }
+
+export function sendMenu(request: { ask?: object; sendable?: readonly string[] }, routes: readonly SendRoute[] | null, lastRoute?: string): MenuRoute[] {
+  const offered = sendRoutes(request, routes, lastRoute)
+  if (!offered.length) return []
+  const others = routes!.filter((r) => !offered.includes(r)).map((r): MenuRoute => ({ ...r, status: request.sendable!.includes(r.agent) ? "off" : "not offered", last: false }))
+  return [...offered.map((r): MenuRoute => ({ ...r, status: "ready", last: r.route === lastRoute })), ...others.filter((r) => r.status === "off"), ...others.filter((r) => r.status === "not offered")]
+}
+
+// The draft list names a Send's route by its id; people read the agent's name.
+const ROUTE_LABELS: Record<string, string> = { codex: "Codex", grok: "Grok Build", "claude-code": "Claude Code", antigravity: "Antigravity" }
+export const routeLabel = (route: string) => ROUTE_LABELS[route] ?? route

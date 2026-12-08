@@ -1,5 +1,5 @@
 import os from "node:os";
-import { engineFromEnv } from "./engine.ts";
+import { engineFromEnv, type SendStage } from "./engine.ts";
 import { EFFECTS } from "./apply.ts";
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
@@ -139,6 +139,8 @@ export function createPanelRequests(engine = engineFromEnv()) {
   const sends = new Map<AbortController, Promise<unknown>>();
   // A Send the panel named, so its Cancel stops that Send alone and leaves the draft for another try.
   const named = new Map<string, AbortController>();
+  // The stage each named Send has reached, for packdeck.send.status.
+  const stages = new Map<string, SendStage>();
   // Kept for the quit whenever it comes, even after its Send has already answered: a program may still run.
   let unconfirmed: StopNotConfirmed | null = null;
   async function tracked<T>(work: (signal: AbortSignal) => Promise<T>, name?: string): Promise<T> {
@@ -155,7 +157,7 @@ export function createPanelRequests(engine = engineFromEnv()) {
       if (name !== undefined && named.get(name) === controller) named.delete(name);
     }
   }
-  // Each pasted reply is kept on its thread whether the engine takes it or refuses it, with the reason.
+  // Each pasted or sent reply is kept on its thread whether the engine takes it or refuses it, with the reason.
   const keepReply = <T,>(id: string, kind: ReplyKind, reply: unknown, step: () => T): T => {
     engine.threads.ensure(id);
     try {
@@ -272,18 +274,29 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.account.connect.wait": ({ session }: { session: string }) => signIns.wait(session),
     "packdeck.account.connect.cancel": ({ session }: { session: string }) => signIns.cancel(session),
     // The same text, fix or review as packdeck.draft.request, which render the request again for its sha256. send
-    // names the Send for packdeck.send.cancel. The thread notes the Send and how it ended; the reply itself lands on
-    // the draft through the same validate or check step as a pasted one.
+    // names the Send for packdeck.send.cancel and packdeck.send.status. The reply is kept on the thread as a pasted
+    // one is, taken or refused, and an event notes the Send and how it ended; a checked Send's event names its route,
+    // which the draft list reads as the route used last.
     "packdeck.send": async ({ id, agent, request, text, fix, review, model, send }: { id: string; agent: string; request: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; send?: string }) => {
       engine.threads.ensure(id);
       const label = AGENT_LABELS[agent as AgentId] ?? agent;
+      const kind: ReplyKind = review ?? "reply";
+      let reply: string | null = null;
       try {
-        const result = await tracked((signal) => engine.send(id, { agent, sha256: request, text, fix, review, model, signal }), send);
-        engine.threads.add(id, { role: "event", text: `Sent to ${label} (${result.send.model}); the reply was checked` });
+        const result = await tracked((signal) => engine.send(id, {
+          agent, sha256: request, text, fix, review, model, signal,
+          onStage: (stage) => { if (send !== undefined) stages.set(send, stage); },
+          onReply: (text) => { reply = text; },
+        }), send);
+        engine.threads.add(id, { role: "reply", kind, text: reply ?? "", accepted: true });
+        engine.threads.add(id, { role: "event", text: `Sent to ${label} (${result.send.model}); the reply was checked`, route: result.send.route });
         return result;
       } catch (error) {
+        if (reply !== null) engine.threads.add(id, { role: "reply", kind, text: reply, accepted: false, error: failure(error) });
         engine.threads.add(id, { role: "event", text: `Send to ${label} stopped: ${failure(error)}` });
         throw error;
+      } finally {
+        if (send !== undefined) stages.delete(send);
       }
     },
     "packdeck.send.cancel": ({ send }: { send: string }) => {
@@ -291,6 +304,7 @@ export function createPanelRequests(engine = engineFromEnv()) {
       controller?.abort();
       return { cancelled: controller !== undefined };
     },
+    "packdeck.send.status": ({ send }: { send: string }) => ({ stage: stages.get(send) ?? null }),
     // Asks the installed Antigravity program whether it is signed in, so a quit stops it as it stops a Send.
     "packdeck.account.antigravity": () => tracked((signal) => engine.antigravityStatus(signal)),
     // Asked when the app quits: a Send, sign-in or import stops at once and applies nothing. The answer comes only
