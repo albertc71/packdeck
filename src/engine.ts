@@ -1087,24 +1087,23 @@ function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: Packdeck
 // the write lock and once no agent command Packdeck started is running, it takes back every yes, then reads the
 // settings and either cleans within the folders they name or says what it did not do. Each other step reads the
 // settings again, so once the file is repaired the next step opens Packdeck as usual without a restart.
+// Packdeck opened that way is kept: work it started, such as an import and its thread notes, Cancel and the quit's
+// stop, goes on with it even if the file becomes unreadable again, as it does in a worker that opened as usual,
+// whose own steps read the settings when they need them.
 function settingsUnread(env: NodeJS.ProcessEnv, home: string, network?: NetworkOptions): ReturnType<typeof openEngine> {
+  let engine: ReturnType<typeof openEngine> | undefined;
   const opened = () => {
-    try {
-      loadSettings(home);
-    } catch (now) {
-      return { now };
-    }
-    return { engine: engineFromEnv(env, network) };
+    if (engine) return engine;
+    const settings = loadSettings(home);
+    return (engine = openEngine(envOptions(env, homesFromEnv(env), settings, network)));
   };
   // Opened with no skill folders of the settings' own: Restore takes the ones it may write from its own read.
-  const restore = () => openEngine(envOptions(env, homesFromEnv(env), { singleSkillSwitch: "off" }, network)).restore();
-  // Each read of a member opens Packdeck again, so a step after the repair works without a restart. A member that is
-  // an object, such as threads, is the opened engine's own, so its methods keep their shape.
+  const restore = () => (engine ?? openEngine(envOptions(env, homesFromEnv(env), { singleSkillSwitch: "off" }, network))).restore();
+  // A member that is an object, such as threads, is the opened engine's own, so its methods keep their shape.
   const member = (key: PropertyKey) => {
     const found = opened();
-    if (!("engine" in found)) throw found.now;
-    const value = (found.engine as unknown as Record<PropertyKey, unknown>)[key];
-    return typeof value === "function" ? (...args: unknown[]) => (value as (...args: unknown[]) => unknown).apply(found.engine, args) : value;
+    const value = (found as unknown as Record<PropertyKey, unknown>)[key];
+    return typeof value === "function" ? (...args: unknown[]) => (value as (...args: unknown[]) => unknown).apply(found, args) : value;
   };
   // "then" stays unset so the engine is never taken for a promise.
   return new Proxy({} as ReturnType<typeof openEngine>, { get: (_target, key) => (key === "restore" ? restore : key === "then" ? undefined : member(key)) });
