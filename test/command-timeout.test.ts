@@ -70,7 +70,7 @@ function bystander(t: import("node:test").TestContext): ChildProcess {
 
 // In these two tests the writer is still running when the limit stops the command, and the runner returns only once
 // everything the command started has stopped. A writer that is gone then can no longer write, so they wait no longer.
-test("a timed-out codex command leaves no program behind that writes settings later", (t) => {
+test("a timed-out codex command leaves no program behind that writes settings later", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-timeout-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const { env, homes, settings } = slowCodex(root, "waits", 4 * timeLimit);
@@ -81,7 +81,10 @@ test("a timed-out codex command leaves no program behind that writes settings la
   assert.match(result.stderr, /ETIMEDOUT/);
   assert.equal(alive(Number(fs.readFileSync(`${settings}.started`, "utf8"))), false, "codex's settings writer was stopped with the command");
   assert.equal(fs.existsSync(settings), false, "nothing wrote Codex's settings");
-  assert.ok(alive(other.pid!), "a program the command did not start kept running");
+  // Node records a child's exit only when its event loop polls, which the synchronous run held up; on macOS and Linux
+  // a child it has not reaped still answers a signal-0 check. Two turns poll at least once, in whichever phase this began.
+  for (let turn = 0; turn < 2; turn++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(other.exitCode ?? other.signalCode, null, "a program the command did not start kept running");
 });
 
 test("a codex command that exits early is not finished until the program it left behind stops", (t) => {
