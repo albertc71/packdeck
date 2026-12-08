@@ -1,6 +1,22 @@
 # Packdeck
 
+![Packdeck: switch your coding agents' skills on and off in profiles](docs/media/banner.png)
+
 Packdeck manages the skills and plugins of AI coding agents, such as Claude Code, Codex and Antigravity, on your own computer. It gathers skills into profiles you switch on and off together, lists every skill you already have, and puts your agents' settings back with one command.
+
+## See it
+
+Watch the [70-second intro video](https://github.com/albertc71/packdeck/releases/tag/v0.1.0) on the v0.1.0 release page.
+
+![A skill switched off and on for one agent, the Review profile stacked onto Daily, and the Ctrl+K command palette](docs/media/teaser.gif)
+
+| Skills hub | Profiles |
+| --- | --- |
+| ![The Skills hub listing installed skills and pack skills as cards, each with a switch per agent](docs/media/screenshot-skills-hub.png) | ![The Profiles view with the Daily profile switched on and its pack listed](docs/media/screenshot-profiles.png) |
+| **Inspector drawer** | **Ctrl+K command palette** |
+| ![The Inspector drawer showing a skill file rendered beside the Skills hub](docs/media/screenshot-inspector.png) | ![The command palette searching for review across skills, profiles and actions](docs/media/screenshot-command-palette.png) |
+| **Skills hub, dark theme** | |
+| ![The Skills hub in the dark theme](docs/media/screenshot-skills-hub-dark.png) | |
 
 ## Requirements
 
