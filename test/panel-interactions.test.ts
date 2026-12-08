@@ -10,7 +10,7 @@ import { JSDOM } from 'jsdom';
 import { openEngine, type EngineOptions } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
 import { EFFECTS } from '../src/apply.ts';
-import { json, providerStandIn, token } from './provider-stand-in.ts';
+import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const fixtures = path.join(root, 'test', 'fixtures');
@@ -991,11 +991,16 @@ async function studioWith(t: import('node:test').TestContext, answer: Parameters
   const panel = await setup(t, answer, (dir) => ({ accountsHome: path.join(dir, 'accounts'), ...engine(dir) }));
   const { doc, button, until } = panel;
   const sendButtons = () => [...doc.querySelectorAll('[aria-label=Request] button')].map(node => node.textContent?.trim()).filter(text => text?.startsWith('Send to'));
-  // The split button's menu lists every route a Send may take, then Copy prompt instead; Escape closes it.
+  // The split button's menu lists every route with its state, then Copy prompt instead; Escape closes it. Each row
+  // reads "label: state", with "(off)" when it cannot be picked.
   const menu = async () => {
     button('Other ways to send').click();
     await until('the Send menu opens', () => doc.querySelector('[role=menu]'));
-    const items = [...doc.querySelectorAll('[role=menu] [role=menuitem]')].map(node => (node.querySelector('span') ?? node).textContent);
+    const items = [...doc.querySelectorAll('[role=menu] [role=menuitem]')].map(node => {
+      const [label, state] = [...node.querySelectorAll('span')].map(span => span.textContent);
+      const off = node.getAttribute('aria-disabled') === 'true' || node.hasAttribute('data-disabled') ? ' (off)' : '';
+      return state === undefined ? (label ?? node.textContent) : `${label}: ${state}${off}`;
+    });
     doc.querySelector('[role=menu]')!.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await until('the Send menu closes', () => !doc.querySelector('[role=menu]'));
     return items;
@@ -1029,12 +1034,19 @@ test('a mix request offers Send to Claude Code beside Copy prompt, shows its pro
   const text = doc.querySelector('[aria-label=Request] pre')!.textContent!;
   assert.deepEqual(sendButtons(), ['Send to Claude Code']);
   assert.ok(button('Copy prompt'));
-  // Codex and Grok Build have no Packdeck sign-in and no Antigravity program is found, so only Claude Code is offered.
-  assert.deepEqual(await menu(), ['Send to Claude Code', 'Copy prompt instead']);
+  // Codex and Grok Build have no Packdeck sign-in and no Antigravity program is found, so only Claude Code can be
+  // picked; the menu still lists each of them with its state.
+  assert.deepEqual(await menu(), [
+    'Send to Claude Code: Ready · sonnet',
+    'Send to Codex: Off: see AI connections in Settings (off)',
+    'Send to Grok Build: Off: see AI connections in Settings (off)',
+    'Send to Antigravity: Off: see AI connections in Settings (off)',
+    'Copy prompt instead',
+  ]);
 
   button('Send to Claude Code').click();
   await until('the Send shows its progress', () => doc.querySelector('[aria-label="Send progress"]'));
-  assert.match(doc.querySelector('[aria-label="Send progress"]')!.textContent!, /^Sending to Claude Code · sonnet · \d+ s · Waiting for the reply/);
+  assert.match(doc.querySelector('[aria-label="Send progress"]')!.textContent!, /^Sending to Claude Code · sonnet · \d+ s · /);
   assert.ok(button('Cancel'));
   assert.equal(button('Copy prompt').disabled, true, 'Copy prompt waits while the Send runs');
   release();
@@ -1049,17 +1061,50 @@ test('a mix request offers Send to Claude Code beside Copy prompt, shows its pro
   const id = requests['packdeck.draft.list']()[0].id;
   assert.deepEqual(requests['packdeck.draft.inspect']({ id }).selection, ['S1']);
   assert.equal(requests['packdeck.draft.list']()[0].route, 'claude-code');
-  // The recorded Claude Code answer names the model that replied, which the history keeps.
-  await until('the thread history says it was sent', () => /Request mix v1.*Sent to Claude Code \(claude-sonnet-5-5\); the reply was checked/s.test(doc.querySelector('[aria-label="Thread history"]')?.textContent ?? ''));
+  assert.match(doc.querySelector('.list .row-main')?.textContent ?? '', /Mix · Ready to save · Claude Code/, 'the list names the route as people read it');
+  // The reply is kept on the thread as a pasted one is, and the recorded Claude Code answer names the model that
+  // replied, which the history keeps.
+  await until('the thread history says it was sent', () => /Request mix v1.*Reply checked.*Sent to Claude Code \(claude-sonnet-5-5\); the reply was checked/s.test(doc.querySelector('[aria-label="Thread history"]')?.textContent ?? ''));
+  const kept = requests['packdeck.thread.get']({ id }).messages.find((m: { role: string }) => m.role === 'reply');
+  assert.equal(JSON.parse(kept.text).selection[0], 'S1', 'the thread keeps the reply text');
+
+  // The route used last outlives its draft: once the mix is saved, the list still names the Send's route.
+  button('Save profile').click();
+  await until('the mix is saved', () => requests['packdeck.draft.list']()[0].status === 'saved');
+  const [saved] = requests['packdeck.draft.list']();
+  assert.equal(saved.route, 'claude-code');
+  assert.equal(typeof saved.sentAt, 'number');
 });
 
-test('Cancel stops a running Send without cancelling the draft, and Send and Copy prompt are offered again', async t => {
+// Intent: a Send's reply is kept on the thread whether the draft takes it or refuses it, as a pasted reply is (the
+// approved plan keeps each thread until it is deleted, with every request and reply). The recorded Claude Code answer
+// is a mix reply, which a build draft refuses.
+test('a sent reply the draft refuses is kept on the thread with the reason, as a pasted one is', async t => {
+  const { requests, doc, button, until, type, nav, sendButtons } = await studioWith(t, undefined, claudeIn('signed-in'));
+  nav('studio');
+  type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
+  button('Make request').click();
+  await until('Send is offered for the build request', () => sendButtons().length);
+  button('Send to Claude Code').click();
+  await until('the refusal shows', () => doc.querySelector('#messages .error'));
+  const [draft] = requests['packdeck.draft.list']();
+  const reply = requests['packdeck.thread.get']({ id: draft.id }).messages.find((m: { role: string }) => m.role === 'reply');
+  assert.equal(reply.accepted, false);
+  assert.equal(JSON.parse(reply.text).selection[0], 'S1', 'the refused reply text is kept');
+  assert.ok(reply.error, 'with the reason it was refused');
+  await until('the history shows the refused reply', () => /Reply refused: .*Send to Claude Code stopped: /s.test(doc.querySelector('[aria-label="Thread history"]')?.textContent ?? ''));
+});
+
+// Intent: part 4 of the approved plan, "Sending shows route, model, elapsed time, stages and Cancel". The stage is the
+// one the engine reports: Claude Code has been started with the request, which it never answers.
+test('Cancel stops a running Send at the stage the engine reports without cancelling the draft, and Send and Copy prompt are offered again', async t => {
   const { requests, doc, dir, button, until, sendButtons, stageMix } = await studioWith(t, undefined, claudeIn('hang'));
   await stageMix();
   await until('Send is offered', () => sendButtons().length);
   button('Send to Claude Code').click();
   const record = path.join(dir, 'claude-run.json');
   await until('Claude Code was started', () => fs.existsSync(record));
+  await until('the progress shows the request was sent', () => /^Sending to Claude Code · sonnet · \d+ s · Request sent, waiting for the reply$/.test(doc.querySelector('[aria-label="Send progress"]')?.textContent?.replace(/Cancel$/, '') ?? ''));
   button('Cancel').click();
   await until('the Send is cancelled', () => /Send to Claude Code cancelled\. Nothing was applied\./.test(doc.querySelector('#messages')?.textContent ?? ''));
   assert.equal(doc.querySelector('#messages .error'), null);
@@ -1074,6 +1119,25 @@ test('Cancel stops a running Send without cancelling the draft, and Send and Cop
   await until('the thread history says the Send stopped', () => /Send to Claude Code stopped: /.test(doc.querySelector('[aria-label="Thread history"]')?.textContent ?? ''));
 });
 
+// Intent: a cancelled Send whose stop Packdeck could not confirm says so instead of "Nothing was applied", as a program
+// may still run. The engine's own unconfirmed stop needs a process group it cannot end (macOS and Linux only), so the
+// Send answers here with the engine's StopNotConfirmed words after Cancel.
+test('after Cancel, a stop Packdeck could not confirm shows as an error, not as a clean cancel', async t => {
+  const unconfirmed = 'Packdeck could not confirm that Claude Code and the programs it started have stopped';
+  const { doc, dir, button, until, sendButtons, stageMix } = await studioWith(t, (name, result) => {
+    if (name !== 'packdeck.send') return result;
+    return Promise.resolve(result).then(() => result, () => { throw new Error(unconfirmed); });
+  }, claudeIn('hang'));
+  await stageMix();
+  await until('Send is offered', () => sendButtons().length);
+  button('Send to Claude Code').click();
+  await until('Claude Code was started', () => fs.existsSync(path.join(dir, 'claude-run.json')));
+  button('Cancel').click();
+  await until('the Send ends', () => !doc.querySelector('[aria-label="Send progress"]'));
+  assert.equal(doc.querySelector('#messages .error')?.textContent, unconfirmed);
+  assert.doesNotMatch(doc.querySelector('#messages')!.textContent!, /Nothing was applied/);
+});
+
 test('Antigravity is offered for a build request but never for its AI reviews, and a revise request has no Send', async t => {
   const { doc, dir, button, until, type, nav, sendButtons, menu } = await studioWith(t, undefined, (dir) => {
     const { program } = agyIn(dir, true);
@@ -1084,7 +1148,8 @@ test('Antigravity is offered for a build request but never for its AI reviews, a
   button('Make request').click();
   await until('Send is offered for the build request', () => sendButtons().length);
   assert.deepEqual(sendButtons(), ['Send to Claude Code']);
-  assert.deepEqual(await menu(), ['Send to Claude Code', 'Send to Antigravity', 'Copy prompt instead']);
+  const off = ['Send to Codex: Off: see AI connections in Settings (off)', 'Send to Grok Build: Off: see AI connections in Settings (off)'];
+  assert.deepEqual(await menu(), ['Send to Claude Code: Ready · sonnet', 'Send to Antigravity: Ready · Antigravity chooses the model', ...off, 'Copy prompt instead']);
 
   type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify(RELEASE_NOTES));
   button('Check reply').click();
@@ -1092,7 +1157,7 @@ test('Antigravity is offered for a build request but never for its AI reviews, a
   for (const [ask, prompt] of [['AI security review', 'security-review'], ['AI compatibility review', 'compatibility-review']]) {
     button(ask).click();
     await until(`the ${prompt} request shows`, () => new RegExp(`${prompt} v\\d`).test(doc.querySelector('[aria-label=Request]')?.textContent ?? '') && sendButtons().length);
-    assert.deepEqual(await menu(), ['Send to Claude Code', 'Copy prompt instead'], `${prompt} offers no Antigravity Send`);
+    assert.deepEqual(await menu(), ['Send to Claude Code: Ready · sonnet', ...off, 'Send to Antigravity: Not offered for this request (off)', 'Copy prompt instead'], `${prompt} offers no Antigravity Send`);
     assert.ok(button('Copy prompt'));
   }
   type(doc.querySelector<HTMLInputElement>('input[aria-label="What to change"]')!, 'Add a step that runs the tests');
@@ -1107,14 +1172,15 @@ test('Antigravity is offered for a build request but never for its AI reviews, a
 // Intent: part 4's Settings lists each agent's route, with Connect and Disconnect for Codex and Grok Build showing the
 // sign-in link or device code, and for Claude Code and Antigravity whether the program is found and signed in and
 // where to sign in. The xAI and ChatGPT answers come from the recorded provider stand-in; the panel opens no page.
-test('Settings connects Grok Build with its device code, cancels a Codex sign-in, disconnects, and says Claude Code is signed in and Antigravity not found', async t => {
+test('Settings connects Grok Build with its device code, keeps a Codex sign-in across leaving Settings, cancels it, disconnects, finishes a Codex sign-in from a pasted address, and says Claude Code is signed in and Antigravity not found', async t => {
   let polls = 0;
   const provider = await providerStandIn({
     'POST /oauth2/device/code': json(200, { device_code: 'dev-123', user_code: 'WDJB-MJHT', verification_uri: 'https://accounts.x.ai/device', verification_uri_complete: 'https://accounts.x.ai/device?user_code=WDJB-MJHT', expires_in: 600, interval: 1 }),
     'POST /oauth2/token': (seen, response) => (++polls === 1 ? json(400, { error: 'authorization_pending' }) : json(200, { access_token: 'xai-access', refresh_token: 'xai-refresh', id_token: token({ email: 'grok@example.com' }), expires_in: 7200 }))(seen, response),
+    'POST /oauth/token': json(200, { access_token: codexAccess(), refresh_token: 'rt_first', id_token: token({ email: 'person@example.com' }), expires_in: 864000, token_type: 'Bearer' }),
   });
   t.after(provider.close);
-  const { requests, doc, button, nav, until } = await setup(t, undefined, (dir) => ({ ...claudeIn('signed-in')(dir), accountsHome: path.join(dir, 'accounts'), endpoints: provider.endpoints, agy: () => null }));
+  const { requests, doc, button, nav, until, type } = await setup(t, undefined, (dir) => ({ ...claudeIn('signed-in')(dir), accountsHome: path.join(dir, 'accounts'), endpoints: provider.endpoints, agy: () => null }));
   nav('settings');
   const row = (label: string) => doc.querySelector(`[aria-label="AI connections"] tr[aria-label="${label}"]`);
   const rowButtons = (label: string) => [...row(label)?.querySelectorAll('button') ?? []].map(node => node.textContent);
@@ -1123,8 +1189,15 @@ test('Settings connects Grok Build with its device code, cancels a Codex sign-in
   assert.match(row('Antigravity')!.textContent!, /offThe Antigravity program \(agy\) was not found/);
   assert.deepEqual([rowButtons('Codex'), rowButtons('Grok Build'), rowButtons('Claude Code'), rowButtons('Antigravity')], [['Connect'], ['Connect'], [], []]);
 
+  assert.match(row('Codex')!.querySelectorAll('td')[2].textContent!, /No Packdeck sign-in; press Connect$/, 'the row points at its own Connect button');
   row('Codex')!.querySelector('button')!.click();
-  await until('the Codex sign-in shows its link', () => doc.querySelector('[aria-label="Codex sign-in"]'));
+  assert.ok(doc.querySelector('[aria-label="Codex sign-in"]'), 'the sign-in shows as soon as Connect is pressed');
+  assert.equal(row('Codex')!.querySelector('button')!.disabled, true, 'Connect cannot start a second sign-in');
+  await until('the Codex sign-in shows its link', () => doc.querySelector('[aria-label="Codex sign-in"] [aria-label="Sign-in address"]'));
+  // Leaving Settings keeps the sign-in, its link and its Cancel.
+  nav('profiles');
+  nav('settings');
+  await until('the Codex sign-in is still shown and the routes are read again', () => doc.querySelector('[aria-label="Codex sign-in"] [aria-label="Sign-in address"]') && row('Grok Build'));
   const link = new URL(doc.querySelector('[aria-label="Codex sign-in"] [aria-label="Sign-in address"]')!.textContent!);
   assert.equal(`${link.origin}${link.pathname}`, `${provider.endpoints.openaiAuth}/oauth/authorize`);
   assert.equal(doc.defaultView!.location.href, 'https://packdeck.invalid/', 'the panel did not open the link');
@@ -1137,7 +1210,7 @@ test('Settings connects Grok Build with its device code, cancels a Codex sign-in
   await until('the routes are read again', () => row('Grok Build'));
 
   row('Grok Build')!.querySelector('button')!.click();
-  await until('the Grok Build sign-in shows its device code', () => doc.querySelector('[aria-label="Grok Build sign-in"]'));
+  await until('the Grok Build sign-in shows its device code', () => doc.querySelector('[aria-label="Grok Build sign-in"] [aria-label="Device code"]'));
   assert.equal(doc.querySelector('[aria-label="Device code"]')!.textContent, 'WDJB-MJHT');
   assert.equal(doc.querySelector('[aria-label="Grok Build sign-in"] [aria-label="Sign-in address"]')!.textContent, 'https://accounts.x.ai/device?user_code=WDJB-MJHT');
   assert.match(doc.querySelector('[aria-label="Grok Build sign-in"]')!.textContent!, /The code works for 10 minutes/);
@@ -1150,15 +1223,27 @@ test('Settings connects Grok Build with its device code, cancels a Codex sign-in
   await until('Grok Build reads off again', () => row('Grok Build') && /off/.test(row('Grok Build')!.textContent!));
   assert.deepEqual(rowButtons('Grok Build'), ['Connect']);
   assert.deepEqual(requests['packdeck.account.list'](), []);
+
+  // A Codex sign-in also finishes when the address the browser ended on is pasted back with the link's own state.
+  row('Codex')!.querySelector('button')!.click();
+  await until('the Codex sign-in shows its link', () => doc.querySelector('[aria-label="Codex sign-in"] [aria-label="Sign-in address"]'));
+  const state = new URL(doc.querySelector('[aria-label="Codex sign-in"] [aria-label="Sign-in address"]')!.textContent!).searchParams.get('state');
+  type(doc.querySelector<HTMLInputElement>('input[aria-label="Address the browser ended on"]')!, `http://localhost:1455/auth/callback?code=auth-code-1&state=${state}`);
+  button('Finish sign-in').click();
+  await until('Codex reads connected', () => /Connected Codex as person@example\.com\./.test(doc.querySelector('#messages')?.textContent ?? '') && row('Codex') && /ready/.test(row('Codex')!.textContent!));
+  assert.equal(new URLSearchParams(provider.seen.find(seen => seen.path === '/oauth/token')!.body).get('code'), 'auth-code-1', 'the pasted code was exchanged');
+  assert.deepEqual(requests['packdeck.account.list']().map((account: { route: string }) => account.route), ['codex']);
 });
 
 test('Settings says where to sign in when Claude Code is signed out, and asks a found Antigravity whether it is signed in only on Check sign-in', async t => {
   let signedInFile = '', log = '';
+  let claude!: Partial<EngineOptions>;
   const { doc, nav, button, until } = await setup(t, undefined, (dir) => {
     const agy = agyIn(dir, false);
     signedInFile = agy.signedInFile;
     log = path.join(dir, 'agy.log');
-    return { ...claudeIn('signed-out')(dir), accountsHome: path.join(dir, 'accounts'), agy: () => agy.program };
+    claude = claudeIn('signed-out')(dir);
+    return { ...claude, accountsHome: path.join(dir, 'accounts'), agy: () => agy.program };
   });
   const row = (label: string) => doc.querySelector(`[aria-label="AI connections"] tr[aria-label="${label}"]`);
   const antigravity = () => row('Antigravity')!.textContent!;
@@ -1175,4 +1260,10 @@ test('Settings says where to sign in when Claude Code is signed out, and asks a 
   fs.writeFileSync(signedInFile, 'yes');
   button('Check sign-in').click();
   await until('Antigravity answers again', () => /Found and signed in/.test(antigravity()));
+
+  // Signing in inside Claude Code while the app runs shows the next time Settings opens, which checks the routes again.
+  claude.claude!.env!.CLAUDE_STAND_IN = 'signed-in';
+  nav('profiles');
+  nav('settings');
+  await until('Claude Code reads signed in', () => row('Claude Code') && /readyFound and signed in as person@example\.com/.test(row('Claude Code')!.textContent!));
 });

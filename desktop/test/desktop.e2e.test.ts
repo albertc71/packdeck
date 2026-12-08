@@ -1441,12 +1441,17 @@ function programStandIns(root: string, env: NodeJS.ProcessEnv) {
   };
 }
 
-// The split Send button's menu: the first line of each item, which names its route, then Escape to close it.
+// The split Send button's menu, each route row as "label: state" with "(off)" when it cannot be picked, then Escape
+// to close it.
 async function sendMenu(page: Page): Promise<string[]> {
   await page.getByRole("button", { name: "Other ways to send" }).click();
   const menu = page.getByRole("menu");
   await menu.waitFor();
-  const items = await menu.getByRole("menuitem").evaluateAll((nodes) => nodes.map((node) => (node.querySelector("span") ?? node).textContent ?? ""));
+  const items = await menu.getByRole("menuitem").evaluateAll((nodes) => nodes.map((node) => {
+    const [label, state] = [...node.querySelectorAll("span")].map((span) => span.textContent ?? "");
+    const off = node.getAttribute("aria-disabled") === "true" || node.hasAttribute("data-disabled") ? " (off)" : "";
+    return state === undefined ? (label ?? node.textContent ?? "") : `${label}: ${state}${off}`;
+  }));
   await page.keyboard.press("Escape");
   await menu.waitFor({ state: "detached" });
   return items;
@@ -1487,7 +1492,8 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   assert.match((await card.textContent())!, new RegExp(`sha256 ${sha256}`));
   // Codex has a saved sign-in, so it comes first; Claude Code is signed in; Grok Build has none and Antigravity takes mixes.
   await card.getByRole("button", { name: "Send to Codex" }).waitFor();
-  assert.deepEqual(await sendMenu(page), ["Send to Codex", "Send to Claude Code", "Send to Antigravity", "Copy prompt instead"]);
+  const grokOff = "Send to Grok Build: Off: see AI connections in Settings (off)";
+  assert.deepEqual(await sendMenu(page), ["Send to Codex: Ready · gpt-6.1-terra", "Send to Claude Code: Ready · sonnet", "Send to Antigravity: Ready · Antigravity chooses the model", grokOff, "Copy prompt instead"]);
   await shot(page, "send-split-button");
 
   // A Send to a Claude Code that never answers shows its progress and stops on Cancel, applying nothing.
@@ -1495,8 +1501,10 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await page.getByRole("menuitem").filter({ hasText: "Send to Claude Code" }).click();
   const progress = page.locator('[aria-label="Send progress"]');
   await progress.waitFor();
-  assert.match((await progress.textContent())!, /^Sending to Claude Code · sonnet · \d+ s · Waiting for the reply/);
+  assert.match((await progress.textContent())!, /^Sending to Claude Code · sonnet · \d+ s · /);
   await until("Claude Code to be started", Date.now() + 30_000, () => fs.existsSync(programs.record));
+  // The engine reports the stage: Claude Code was started with the request.
+  await progress.getByText(/Request sent, waiting for the reply/).waitFor({ timeout: 30_000 });
   await shot(page, "send-progress");
   await progress.getByRole("button", { name: "Cancel" }).click();
   await messages.getByText("Send to Claude Code cancelled. Nothing was applied.").waitFor({ timeout: 30_000 });
@@ -1522,7 +1530,12 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   assert.deepEqual(sent.selection, ["S1"]);
   assert.deepEqual(sent.sends.map((send: { route: string; request: { sha256: string } }) => [send.route, send.request.sha256]), [["claude-code", sha256]]);
   await page.locator('[aria-label="Thread history"]').getByText("Sent to Claude Code (claude-sonnet-5-5); the reply was checked").waitFor();
+  assert.match((await page.locator('[aria-label="Thread history"]').textContent())!, /Reply checked.*Sent to Claude Code/s, "the sent reply is kept on the thread");
+  assert.match((await page.locator(".list .row-main", { hasText: "Mix: Combined" }).textContent())!, /Ready to save · Claude Code/);
   await shot(page, "send-landed");
+  // Saving ends the draft; the route used last is kept with its thread.
+  await click(page, "Save profile");
+  await page.locator(".list .row-main", { hasText: "Mix: Combined" }).getByText(/Saved/).waitFor({ timeout: 30_000 });
 
   // A build request offers Antigravity; its AI security review request does not.
   await tab(page, "AI Studio");
@@ -1531,9 +1544,10 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await page.locator('form[aria-label="New thread"] textarea').fill("A skill that writes release notes from the git log");
   await click(page, "Make request");
   await card.getByText(/build-skill v\d/).waitFor();
-  // The last Send went to Claude Code, so the split button names it now.
+  // The last Send went to Claude Code, and its draft is saved and gone, so the split button names it now.
   await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
-  assert.deepEqual(await sendMenu(page), ["Send to Claude Code", "Send to Codex", "Send to Antigravity", "Copy prompt instead"]);
+  const claudeLast = "Send to Claude Code: Ready, used last · sonnet";
+  assert.deepEqual(await sendMenu(page), [claudeLast, "Send to Codex: Ready · gpt-6.1-terra", "Send to Antigravity: Ready · Antigravity chooses the model", grokOff, "Copy prompt instead"]);
   const skill = "---\nname: release-notes\ndescription: Writes release notes from the git log. Use when preparing a release.\n---\n\n# release-notes\n\nGroup the git log by change type.\n";
   await card.locator("textarea").fill(JSON.stringify({ name: "release-notes", description: "Writes release notes from the git log.", files: [{ path: "release-notes/SKILL.md", text: skill }] }));
   await click(page, "Check reply");
@@ -1541,7 +1555,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await click(page, "AI security review");
   await card.getByText(/security-review v\d/).waitFor();
   await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
-  assert.deepEqual(await sendMenu(page), ["Send to Claude Code", "Send to Codex", "Copy prompt instead"]);
+  assert.deepEqual(await sendMenu(page), [claudeLast, "Send to Codex: Ready · gpt-6.1-terra", grokOff, "Send to Antigravity: Not offered for this request (off)", "Copy prompt instead"]);
   await page.getByRole("button", { name: "Other ways to send" }).click();
   await page.getByRole("menu").waitFor();
   await shot(page, "send-review-menu");
@@ -1577,11 +1591,10 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false, "the cancelled sign-in saved no account");
   await row("Codex").getByRole("button", { name: "Connect", exact: true }).waitFor();
 
-  // With Codex disconnected, a new mix request no longer offers it.
+  // With Codex disconnected, the security review request no longer offers it.
   await tab(page, "AI Studio");
-  await page.locator(".list .row-main", { hasText: "Mix: Combined" }).click();
-  await page.locator('input[aria-label="What the profile is for"]').fill("Writing tests");
-  await click(page, "Ask AI to pick");
+  await page.locator(".list .row-main", { hasText: "A skill that writes release notes" }).click();
   await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
-  assert.deepEqual(await sendMenu(page), ["Send to Claude Code", "Send to Antigravity", "Copy prompt instead"]);
+  const codexOff = "Send to Codex: Off: see AI connections in Settings (off)";
+  assert.deepEqual(await sendMenu(page), [claudeLast, codexOff, grokOff, "Send to Antigravity: Not offered for this request (off)", "Copy prompt instead"]);
 });
