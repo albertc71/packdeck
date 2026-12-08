@@ -911,6 +911,22 @@ test('Mix with AI beside New profile stages a mix, shows the mix request and sav
   assert.equal(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Combined').members.length, 1);
 });
 
+// Review finding: the routes check now runs the installed Claude Code and can take up to its time limit, so until it
+// answers Settings must say the subscription routes are still being checked rather than look like a complete list.
+test('Settings says the subscription routes are being checked until the routes check answers', async t => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { doc, nav, until } = await setup(t, (name, result) => name === 'packdeck.routes' ? gate.then(() => result) : result);
+  nav('settings');
+  await until('the AI routes section shows', () => doc.querySelector('[aria-label="AI routes"]'));
+  const section = doc.querySelector('[aria-label="AI routes"]')!;
+  assert.equal(section.querySelector('[role=status]')?.textContent, 'Checking subscription routes…');
+  assert.deepEqual([...section.querySelectorAll('tr b')].map(node => node.textContent), ['Copy and paste']);
+  release();
+  await until('the routes arrive', () => section.querySelectorAll('tr b').length > 1);
+  assert.equal(section.querySelector('[role=status]'), null, 'the checking row is gone once the routes answer');
+});
+
 test('Ctrl+K offers the AI Studio entries, each opening its composer, and Settings lists AI routes read-only', async t => {
   const { requests, doc, button, nav, type, until } = await setup(t);
   for (const [title, pressed] of [['Ask AI: build a skill', 'Build skill'], ['Ask AI: build a plugin', 'Build plugin'], ['Add from link', 'Review link or folder'], ['Mix profile with AI', 'Mix profile']]) {
@@ -923,7 +939,7 @@ test('Ctrl+K offers the AI Studio entries, each opening its composer, and Settin
     assert.equal(button(pressed).getAttribute('aria-pressed'), 'true', `${title} opens ${pressed}`);
   }
   nav('settings');
-  await until('the routes are read', () => doc.querySelectorAll('[aria-label="AI routes"] tr').length > 1);
+  await until('the routes are read', () => doc.querySelectorAll('[aria-label="AI routes"] tr').length > 1 && !doc.querySelector('[aria-label="AI routes"] [role=status]'));
   const routes = doc.querySelector('[aria-label="AI routes"]')!;
   assert.match(routes.querySelector('tr')!.textContent!, /Copy and paste.*ready/);
   assert.deepEqual([...routes.querySelectorAll('tr')].slice(1).map(node => node.querySelector('b')!.textContent), (await requests['packdeck.routes']()).map((route: { label: string }) => route.label));
