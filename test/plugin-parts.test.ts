@@ -11,7 +11,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
-import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, stillActive, writeProfilePlugins } from "../src/apply.ts";
+import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, restoreLines, stillActive, writeProfilePlugins } from "../src/apply.ts";
 import { commandRunner, engineFromEnv, openEngine } from "../src/engine.ts";
 import { defaultHomes, folderSpelling, missingPlainly, pluginSlug } from "../src/paths.ts";
 import { loadProfiles, loadState } from "../src/store.ts";
@@ -437,44 +437,63 @@ test("a copy that cannot be told apart from a folder Restore did not finish is n
   assert.doesNotMatch(lines.join(String.fromCharCode(10)), /remove it|remove that copy|reinstall/);
 });
 
-// Source: the same rule when the folder can be looked at only some of the time. The unfinished folder is the generated
-// plugin under another letter case, so only a look on disk ties a copy to it. However many of those looks fail before
-// the rest succeed, each copy in the plugin is named as in a folder Restore did not finish or as uncertain, never given
-// advice to remove it.
-test("a copy in a folder Restore did not finish gets no removal advice when looking at that folder fails only at first", (t) => {
-  const { homes, engine, pack, plugin, byLabel } = setup(t);
-  const unfinished = plugin.toUpperCase() === plugin ? plugin.toLowerCase() : plugin.toUpperCase();
-  engine.createProfile("Work");
-  engine.addToProfile("Work", pack.id);
-  engine.on("Work");
-  const format = byLabel("hook on PostToolUse matching Edit|Write");
-  engine.allowPart(format.id, format.hash);
-  if (!fs.existsSync(unfinished)) return t.skip("this volume tells letter case apart");
-  const lstat = fs.lstatSync;
-  let looks = 0;
-  let failing = 0;
-  t.mock.method(fs, "lstatSync", (...args: Parameters<typeof fs.lstatSync>) => {
-    if (String(args[0]) === path.resolve(unfinished) && looks++ < failing) throw Object.assign(new Error("i/o error"), { code: "EIO" });
-    return lstat(...args);
-  });
-  const audit = () => {
-    looks = 0;
-    return stillActive(homes.packdeck, homes, [], new Map(), loadProfiles(homes.packdeck), [], [], [unfinished]);
+// A small folder tree for what Restore says about copies once the audit has found them: an agent's copy of a plugin
+// with a hook file and a tool server file in it, and a generated plugin folder elsewhere that Restore left or did not
+// finish. Only a look on disk tells the copy apart from that folder, so making the first looks at it fail places the
+// copy's rows apart from each other.
+function auditTree(t: TestContext) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pd-lines-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const copy = path.join(root, "agent", "plugins", "toolkit");
+  const generated = path.join(root, "packdeck", "generated", "marketplace", "plugins", "toolkit");
+  for (const folder of [path.join(copy, "hooks"), generated]) fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(copy, "hooks", "hooks.json"), "{}");
+  fs.writeFileSync(path.join(copy, ".mcp.json"), "{}");
+  const items = [
+    { id: "hook on PostToolUse matching Edit|Write", where: path.join(copy, "hooks", "hooks.json"), copy },
+    { id: "tool server docs", where: path.join(copy, ".mcp.json"), copy },
+  ];
+  // failing: how many looks at the generated folder fail before the rest succeed; Infinity for every look.
+  const failLooks = (failing: number) => {
+    const lstat = fs.lstatSync;
+    let looks = 0;
+    t.mock.method(fs, "lstatSync", (...args: Parameters<typeof fs.lstatSync>) => {
+      if (path.resolve(String(args[0])) === generated && looks++ < failing) throw Object.assign(new Error("i/o error"), { code: "EIO" });
+      return lstat(...args);
+    });
   };
-  const seen = new Set<string>();
-  // From no failed look to every look failing: the last round's audit made no look that succeeded.
-  for (failing = 0; ; failing++) {
-    const about = audit().filter((line) => line.includes(` is still in ${plugin}`));
-    assert.ok(about.length > 0, `${failing} failed looks`);
-    for (const line of about) {
-      const said = line.endsWith("; Packdeck did not finish rewriting the generated plugin it is in, so it gives no advice for it") ? "unfinished"
-        : line.endsWith("; Packdeck could not tell whether that is in a generated plugin it did not finish rewriting, so it gives no advice for it") ? "uncertain" : null;
-      assert.ok(said !== null, `${failing} failed looks: ${line}`);
-      seen.add(said);
-    }
-    if (looks <= failing) break;
+  return { copy, generated, items, failLooks };
+}
+
+// Source: the approved Restore behaviour gives no advice to remove a copy that is, or may be, in a generated plugin
+// Restore left or did not finish, and a copy plainly outside them keeps its advice. A copy has several rows; whether one
+// look fails, every look fails or none does, every row of the copy follows the same rule.
+for (const blocked of ["unfinished", "unverified"] as const) for (const failing of [0, 1, Infinity]) test(`a copy beside a generated plugin Restore ${blocked === "unfinished" ? "did not finish" : "left"} gets removal advice on every row or none when ${failing === 0 ? "no look fails" : failing === 1 ? "the first look fails" : "every look fails"}`, (t) => {
+  const { generated, items, failLooks } = auditTree(t);
+  failLooks(failing);
+  const lines = restoreLines(items, [], blocked === "unverified" ? [generated] : [], blocked === "unfinished" ? [generated] : []);
+  t.mock.restoreAll();
+  assert.equal(lines.length, items.length, lines.join(String.fromCharCode(10)));
+  const advised = lines.filter((line) => line.endsWith("; Packdeck has no verified plugin to replace that copy with, so remove it to take it out"));
+  if (failing === 0) assert.equal(advised.length, items.length, lines.join(String.fromCharCode(10)));
+  else assert.deepEqual(advised, [], lines.join(String.fromCharCode(10)));
+});
+
+// Source: the same rule for a copy Restore verified a plugin for. Its install command and the advice to reinstall are
+// given only when every row of the copy is plainly outside the generated plugins Restore left or did not finish.
+for (const place of ["outside", "uncertain", "inside"] as const) test(`a verified copy ${place === "outside" ? "outside" : place === "uncertain" ? "that may be in" : "in"} a generated plugin Restore did not finish is ${place === "outside" ? "" : "not "}told to be reinstalled`, (t) => {
+  const { copy, generated, items, failLooks } = auditTree(t);
+  const command = `Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install toolkit to replace it`;
+  if (place === "uncertain") failLooks(1);
+  const lines = restoreLines(items, [{ copy, native: true, ok: () => true, advice: command }], [], [place === "inside" ? path.dirname(copy) : generated]);
+  t.mock.restoreAll();
+  const text = lines.join(String.fromCharCode(10));
+  if (place === "outside") {
+    assert.deepEqual(lines, [command, ...items.map(activeLine)]);
+  } else {
+    assert.ok(!lines.includes(command), text);
+    assert.doesNotMatch(text, /reinstall|remove it|remove that copy/);
   }
-  assert.deepEqual([...seen].sort(), ["uncertain", "unfinished"], "both a look that ties a copy to the folder and one that cannot were made");
 });
 
 test("restore that stops part way through the generated plugins and cannot audit says it did not finish them", (t) => {
