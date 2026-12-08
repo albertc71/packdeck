@@ -25,7 +25,7 @@ Set `PACKDECK_DESKTOP_EXE` to a packaged app's executable to run the end-to-end 
 
 ## Design system
 
-Packdeck's design system is built from [shadcn/ui](https://ui.shadcn.com/docs): its components are copied into `src/ui` and styled with Packdeck's own colours. `components.json` sets the Base UI style (`base-nova`), the zinc base colour, CSS variables, lucide icons and the `@/` alias for `src/ui`. Everything it needs (React, Base UI, Tailwind and the `shadcn` command, pinned at 4.24.1) is a devDependency: esbuild and the Tailwind CLI bundle it into plain files, so the installer still packs only `dist`.
+Packdeck's design system is built from [shadcn/ui](https://ui.shadcn.com/docs): its components are copied into `src/ui` and styled with Packdeck's own colours. `components.json` sets the Base UI style (`base-nova`), the zinc base colour, CSS variables, lucide icons and the `@/` alias for `src/ui`. Everything it needs (React, Base UI, Tailwind and the `shadcn` command, pinned at 4.24.1) is a devDependency: esbuild and the Tailwind CLI bundle it into plain files, so the installer packs no packages: only `dist`, plus the repository's `LICENSE` and `THIRD_PARTY_NOTICES.md` beside the app.
 
 - `src/ui/components/ui` holds the copied components. They are changed for Packdeck: Alert has `warning` and `info` variants; Badge has `brand`, `success` and `warning`; Switch is green when on; Input and Textarea keep 14 px text at every width; and the Sidebar never turns into a phone sheet. It stays in the window at the 760 px minimum and collapses to an icon rail (<kbd>Ctrl</kbd>+<kbd>B</kbd> in the gallery).
 - `src/ui/components` holds Packdeck's own pieces built from them, such as `PackdeckBrand`, the sidebar header that shows only the logo in the icon rail.
@@ -37,7 +37,7 @@ Packdeck's design system is built from [shadcn/ui](https://ui.shadcn.com/docs): 
 
 From this folder, run `npx shadcn add <component>`, for example `npx shadcn add accordion`. Then:
 
-1. Check `package.json`. The command can add packages under `dependencies`; move each one to `devDependencies` with `npm install -D <package>`, because the installer packs only `dist`.
+1. Check `package.json`. The command can add packages under `dependencies`; move each one to `devDependencies` with `npm install -D <package>`, because the installer packs no packages.
 2. Look for classes that change at a web breakpoint (`md:`, `lg:`). Packdeck's window is 760 px wide at least, so a phone layout below 768 px must not apply.
 3. Use Packdeck's colour names in place of fixed colours.
 4. Add the component to `src/ui/gallery/gallery.tsx` and check it with `npm run gallery` in both themes.
