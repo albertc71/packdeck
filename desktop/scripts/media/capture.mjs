@@ -11,7 +11,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { createDemoHome, packdeck, seedLibrary } from "./demo-library.mjs";
+import { createDemoHome, packdeck, seedLibrary, writeFolderPack } from "./demo-library.mjs";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const out = path.resolve(process.argv[2] ?? "");
@@ -30,6 +30,11 @@ fs.mkdirSync(out, { recursive: true });
 const root = path.join(out, "scratch");
 const env = createDemoHome(root);
 fs.writeFileSync(path.join(out, "seed.log"), seedLibrary(env));
+// AI Studio's review shows a folder's full path, so the pack the video adds sits at a short path that names no one.
+const demoFolders = process.platform === "win32" ? path.join(path.parse(desktop).root, "packdeck-demo") : "/tmp/packdeck-demo";
+if (fs.existsSync(demoFolders)) throw new Error(`${demoFolders} already exists; remove it before recording`);
+const folderPack = path.join(demoFolders, "docs-pack");
+writeFolderPack(folderPack);
 
 async function freePort() {
   const server = net.createServer().listen(0, "127.0.0.1");
@@ -60,6 +65,7 @@ try {
   if (app.exitCode === null) app.kill();
   await exited;
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+  fs.rmSync(demoFolders, { recursive: true, force: true, maxRetries: 10 });
 }
 
 async function record(page) {
@@ -267,19 +273,26 @@ async function record(page) {
 
   await recordScene("add-a-pack", async () => {
     const started = Date.now();
-    await press(section("Skills"));
-    await press(page.getByRole("button", { name: "By Harness / Pack", exact: true }));
+    // Add from link opens AI Studio's review composer: the folder is staged and checked, then saved to the library.
     await press(page.locator("#open-add"));
-    const field = page.getByLabel("GitHub link or local folder");
+    const field = page.locator("#input-source");
     await field.waitFor();
     await field.focus();
-    await page.keyboard.type("https://github.com/example-studio/docs-pack", { delay: 16 });
+    await page.keyboard.type(folderPack, { delay: 22 });
     await wait(150);
-    await press(page.getByRole("button", { name: "Add to library", exact: true }));
+    await press(page.getByRole("button", { name: "Stage for review", exact: true }));
+    const review = page.locator('[aria-label="Review"]');
+    await review.waitFor({ timeout: 60_000 });
     await idle();
-    await wait(400);
-    // The new pack's skills show with what each one does; the pointer rests on one before any is switched on.
-    await moveTo(page.locator(".detail").getByRole("button", { name: "readme-polish", exact: true }));
+    await moveTo(review.getByText("readme-polish", { exact: true }));
+    await wait(1200);
+    const checkChoices = review.getByRole("button", { name: "Check choices", exact: true });
+    if (await checkChoices.isVisible()) { await press(checkChoices); await idle(); }
+    const save = review.getByRole("button", { name: "Save to library", exact: true });
+    await save.evaluate((node) => node.scrollIntoView({ block: "center", behavior: "smooth" }));
+    await wait(500);
+    await press(save);
+    await page.locator('[aria-label="Saved"]').waitFor();
     await holdUntil(started, scene["add-a-pack"].duration + 0.3);
   });
 
@@ -301,6 +314,8 @@ async function record(page) {
   await recordScene("cli", async () => {
     const started = Date.now();
     await overlay(terminal, terminalCss);
+    // Settings opens under the terminal so its AI routes check, which waits on Claude Code, is done before the next scene.
+    await section("Settings").evaluate((button) => button.click());
     await wait(700);
     for (let index = 1; index <= command.length; index++) {
       await page.evaluate((text) => { document.getElementById("typed").textContent = text; }, command.slice(0, index));
@@ -315,7 +330,8 @@ async function record(page) {
 
   await recordScene("restore-and-end", async () => {
     const started = Date.now();
-    await press(section("Settings"));
+    // The AI routes table fills in once Claude Code answers, which moves everything below it; scroll after that.
+    await page.locator('[aria-label="AI routes"] [role="status"]').waitFor({ state: "detached", timeout: 60_000 });
     const restore = page.getByRole("button", { name: "Restore settings", exact: true });
     await restore.evaluate((button) => button.scrollIntoView({ block: "center", behavior: "instant" }));
     await wait(400);
@@ -323,6 +339,7 @@ async function record(page) {
     await wait(300);
     await press(page.getByRole("button", { name: "Confirm restore", exact: true }));
     await idle();
+    await page.getByRole("complementary").getByText("All off", { exact: true }).waitFor({ timeout: 5_000 });
     // The end card comes up in the narration's pause before "Packdeck is free and open source".
     await holdUntil(started, timing.endCardAt - scene["restore-and-end"].start);
     await overlay(endCard, cardCss);
@@ -359,6 +376,8 @@ async function record(page) {
   await page.screenshot({ path: path.join(stills, "command-palette.png") });
   await page.keyboard.press("Escape");
   await page.evaluate(() => document.activeElement?.blur());
+  // Opening the inspector scrolled the grid to its skill; the dark shot shows the hub from the top, as the light one does.
+  await page.evaluate(() => document.querySelectorAll("#content *").forEach((node) => { if (node.scrollTop) node.scrollTop = 0; }));
   await theme("dark");
   await wait(500);
   await page.screenshot({ path: path.join(stills, "skills-hub-dark.png") });

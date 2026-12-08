@@ -28,7 +28,8 @@ const installed = {
   },
 };
 
-// Packs served from local repositories in place of GitHub through git's insteadOf rewrite.
+// Packs served from local repositories in place of GitHub through git's insteadOf rewrite, added before recording.
+// AI Studio's link review downloads from the real GitHub, so the pack the video adds comes from a folder (folderPack).
 // test-first sits in two packs on purpose: with both profiles on, Packdeck shows the clash.
 export const packs = {
   "example-team/everyday-skills": {
@@ -47,12 +48,13 @@ export const packs = {
       "test-first": "Asks for a failing test that shows the bug before any fix.",
     },
   },
-  "example-studio/docs-pack": {
-    author: "Example Studio",
-    skills: {
-      "changelog-keeper": "Keeps CHANGELOG.md in step with each merged change.",
-      "readme-polish": "Tightens a README: what it does, how to start, where to read more.",
-    },
+};
+
+const folderPack = {
+  author: "Example Studio",
+  skills: {
+    "changelog-keeper": "Keeps CHANGELOG.md in step with each merged change.",
+    "readme-polish": "Tightens a README so it says what the project does, how to start and where to read more.",
   },
 };
 
@@ -61,9 +63,25 @@ function skillFile(name, description) {
   return `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${title}\n\n${description}\n\n## Steps\n\n1. Read the task and the files it names.\n2. Say what you will do in one or two sentences.\n3. Do it, then show the result and what you checked.\n`;
 }
 
+function mitLicense(holder) {
+  return `MIT License\n\nCopyright (c) 2026 ${holder}\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n`;
+}
+
 function writeSkill(folder, name, description) {
   fs.mkdirSync(path.join(folder, name), { recursive: true });
   fs.writeFileSync(path.join(folder, name, "SKILL.md"), skillFile(name, description));
+}
+
+function writePackFiles(folder, name, pack) {
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, "plugin.json"), `${JSON.stringify({ name, author: { name: pack.author } }, null, 2)}\n`);
+  fs.writeFileSync(path.join(folder, "LICENSE"), mitLicense(pack.author));
+  for (const [skill, description] of Object.entries(pack.skills)) writeSkill(path.join(folder, "skills"), skill, description);
+}
+
+// The folder's name becomes the pack's name.
+export function writeFolderPack(folder) {
+  writePackFiles(folder, path.basename(folder), folderPack);
 }
 
 // Git runs with an empty global configuration, no system configuration and no hooks, so nothing of the person's own applies.
@@ -120,9 +138,7 @@ export function createDemoHome(root) {
   const rewrites = [];
   for (const [id, pack] of Object.entries(packs)) {
     const repo = path.join(root, "repos", id.replace("/", "--"));
-    fs.mkdirSync(repo, { recursive: true });
-    fs.writeFileSync(path.join(repo, "plugin.json"), `${JSON.stringify({ name: id.split("/")[1], author: { name: pack.author } }, null, 2)}\n`);
-    for (const [name, description] of Object.entries(pack.skills)) writeSkill(path.join(repo, "skills"), name, description);
+    writePackFiles(repo, id.split("/")[1], pack);
     git(root, repo, "init", "-q", "-b", "main");
     git(root, repo, "add", ".");
     git(root, repo, "commit", "-q", "-m", id);
