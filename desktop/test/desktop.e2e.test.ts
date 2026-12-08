@@ -1457,6 +1457,48 @@ async function sendMenu(page: Page): Promise<string[]> {
   return items;
 }
 
+// A mix named Combined from the first profile, with the words the request carries, staged in the window; it waits for
+// the request card.
+async function stageMixInWindow(page: Page): Promise<void> {
+  await tab(page, "Profiles");
+  await click(page, "Mix with AI");
+  await page.getByLabel("New profile name").fill("Combined");
+  await page.locator('form[aria-label="New thread"] fieldset [role=checkbox]').first().click();
+  await page.locator('form[aria-label="New thread"] textarea').fill("Reviewing pull requests");
+  await click(page, "Stage mix");
+  await page.locator("[aria-label=Request]").getByText(/mix v1/).waitFor();
+}
+
+// Intent: the AI Studio plan's "quitting stops AI work", for a Send started from the request card: quitting while
+// Claude Code is working on the request ends it and every program it started, and applies nothing.
+test("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 180_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
+  const programs = programStandIns(root, env);
+  programs.claude("hang");
+  const engine = engineFromEnv({ ...inherited, ...env });
+  const imported = engine.stageFolder(path.join(root, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
+  engine.confirmDraft(imported.id);
+  engine.createProfile("Source");
+  engine.addToProfile("Source", "matt");
+  const app = await launch(root, env);
+  const main = await mainPid(app);
+  const { page } = app;
+  await stageMixInWindow(page);
+  const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
+  // Codex and Grok Build have no sign-in, so the split button's own action is Claude Code.
+  await page.locator("[aria-label=Request]").getByRole("button", { name: "Send to Claude Code" }).click();
+  await page.locator('[aria-label="Send progress"]').getByText(/Request sent, waiting for the reply/).waitFor({ timeout: 30_000 });
+  await until("Claude Code to record its process and the one it started", Date.now() + 30_000, () => fs.existsSync(programs.record) && Boolean(JSON.parse(fs.readFileSync(programs.record, "utf8") || "{}").descendant));
+  const hung = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number };
+  t.after(() => { for (const pid of [hung.pid, hung.descendant]) if (alive(pid)) process.kill(pid); });
+  assert.equal(alive(hung.pid), true, "Claude Code was running when the app was asked to quit");
+  await quitWithin(app, main, 30_000);
+  for (const pid of [hung.pid, hung.descendant]) assert.equal(alive(pid), false, `the stand-in's process ${pid} was stopped by the quit`);
+  assert.equal(engine.inspectDraft(mix.id).selection, null, "the quit applied nothing");
+});
+
 // Intent: part 4 of the approved AI routes plan, in the real window: Send sits beside Copy prompt for each agent whose
 // route is ready, takes the full request on screen bound to its sha256, shows progress and Cancel, and lands the
 // reply in the same check view as a paste; Antigravity is never offered on a review and an off route never; Settings
@@ -1479,14 +1521,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   const card = page.locator("[aria-label=Request]");
   const messages = page.locator("#messages");
 
-  // A mix from the Source profile, with the words the request carries.
-  await tab(page, "Profiles");
-  await click(page, "Mix with AI");
-  await page.getByLabel("New profile name").fill("Combined");
-  await page.locator('form[aria-label="New thread"] fieldset [role=checkbox]').first().click();
-  await page.locator('form[aria-label="New thread"] textarea').fill("Reviewing pull requests");
-  await click(page, "Stage mix");
-  await card.getByText(/mix v1/).waitFor();
+  await stageMixInWindow(page);
   const text = (await card.locator("pre").textContent())!;
   const sha256 = createHash("sha256").update(text, "utf8").digest("hex");
   assert.match((await card.textContent())!, new RegExp(`sha256 ${sha256}`));

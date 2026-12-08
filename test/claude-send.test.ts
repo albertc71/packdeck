@@ -179,6 +179,32 @@ test("cancelling a Claude Code Send, by its signal or by cancelling the draft, e
   }
 });
 
+// Intent: the AI Studio plan's "Sending shows route, model, elapsed time, stages and Cancel": the engine reports
+// checking the route and sign-in, then waiting once claude has the request, then checking the reply, in that order,
+// and a cancelled Send never reaches checking.
+test("a Claude Code Send reports starting, waiting and checking in order, and a cancelled Send stops before checking", { timeout: 60_000 }, async (t) => {
+  const { engine } = scratch(t);
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const stages: string[] = [];
+  await engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", onStage: (stage) => stages.push(stage) });
+  assert.deepEqual(stages, ["starting", "waiting", "checking"]);
+
+  const hung = scratch(t, "hang");
+  const other = mixDraft(hung.engine);
+  const request = hung.engine.draftRequest(other.id, "Only testing skills");
+  const controller = new AbortController();
+  const cancelled: string[] = [];
+  const sending = hung.engine.send(other.id, { agent: "claude", sha256: request.sha256!, text: "Only testing skills", signal: controller.signal, onStage: (stage) => cancelled.push(stage) });
+  while (!fs.existsSync(hung.record) || !fs.readFileSync(hung.record, "utf8")) await new Promise((resolve) => setTimeout(resolve, 20));
+  const run = JSON.parse(fs.readFileSync(hung.record, "utf8")) as { pid: number; descendant: number };
+  endAfter(t, run.pid);
+  endAfter(t, run.descendant);
+  controller.abort();
+  await assert.rejects(sending, /Send cancelled$/);
+  assert.deepEqual(cancelled, ["starting", "waiting"]);
+});
+
 // Intent: Cancel ends the child, and a cancelled Send never applies a reply, even one claude wrote in full.
 test("cancelling a Claude Code Send after claude wrote its whole reply ends the program and applies nothing", { timeout: 60_000 }, async (t) => {
   const { engine, record } = scratch(t, "reply-then-hang");
