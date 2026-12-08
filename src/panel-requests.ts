@@ -9,9 +9,48 @@ import type { HarnessId } from "./types.ts";
 
 type Engine = ReturnType<typeof engineFromEnv>;
 
+// Counts the AI work the quit's stop must stop or report: each Send, routes check, sign-in and link import, from
+// before it can start a program until it has finished stopping. changed hears each time whether any runs, or a stop
+// that could not be confirmed is kept, changes. The desktop engine process passes that on as it happens, so the main
+// process still knows whether a program may run after the engine process itself is gone.
+function aiWorkCount(kept: () => boolean, changed: (running: boolean) => void) {
+  let count = 0;
+  let last = false;
+  const report = () => {
+    const now = count > 0 || kept();
+    if (now !== last) changed((last = now));
+  };
+  const begin = (): (() => void) => {
+    count++;
+    report();
+    return () => {
+      count--;
+      report();
+    };
+  };
+  return {
+    begin,
+    // Counts start's work until the promise it returns settles; an error start throws at once ends it at once.
+    counted<T>(start: () => Promise<T>): Promise<T> {
+      const finished = begin();
+      let running: Promise<T>;
+      try {
+        running = start();
+      } catch (error) {
+        finished();
+        throw error;
+      }
+      running.then(finished, finished);
+      return running;
+    },
+  };
+}
+
+type Counted = ReturnType<typeof aiWorkCount>["counted"];
+
 // The panel asks in single requests, so a sign-in is a session: start answers with the link or device code,
 // paste hands over an address from the browser, wait answers once the account is saved, cancel stops it.
-function signInSessions(engine: Engine) {
+function signInSessions(engine: Engine, counted: Counted) {
   const sessions = new Map<string, { controller: AbortController; done: Promise<unknown>; paste: (address: string) => void }>();
   const find = (id: string) => {
     const session = sessions.get(id);
@@ -27,7 +66,7 @@ function signInSessions(engine: Engine) {
       return new Promise((resolve, reject) => {
         let first = true;
         let portBusy = false;
-        const done = engine.connect(route, {
+        const done = counted(() => engine.connect(route, {
           signal: controller.signal,
           emit: (event) => {
             if (event.event === "port-busy") portBusy = true;
@@ -37,7 +76,7 @@ function signInSessions(engine: Engine) {
             }
           },
           pasted: () => new Promise<string>((give) => { paste = give; }),
-        }).then((account) => ({ connected: account.route, account: account.label ?? null }));
+        })).then((account) => ({ connected: account.route, account: account.label ?? null }));
         // A finished session stays a minute for a late wait; the timer never holds the process open.
         done.catch(reject).finally(() => setTimeout(() => sessions.delete(session), 60_000).unref());
         sessions.set(session, { controller, done, paste: (address) => paste(address) });
@@ -95,7 +134,7 @@ function requestMessage(request: unknown, ask: RequestAsk, draft: string | undef
 // The panel asks in single requests, so staging an import is a session too: start answers with the draft id as soon
 // as the folder exists, wait answers with the staged draft. A quit cancels each import still running and waits for
 // it to stop, so a wait never holds the quit for the length of a download.
-function importSessions(engine: Engine) {
+function importSessions(engine: Engine, counted: Counted) {
   const running = new Map<string, Promise<unknown>>();
   return {
     start(source: string, entry?: string): Promise<unknown> {
@@ -103,13 +142,13 @@ function importSessions(engine: Engine) {
         let id: string | null = null;
         let settled: Promise<unknown> | undefined;
         // The engine names the draft before its first wait, so this can run before stageImport has returned.
-        const done = engine.stageImport(source, (started) => {
+        const done = counted(() => engine.stageImport(source, (started) => {
           id = started;
           if (settled) running.set(started, settled);
           resolve({ id: started });
           engine.threads.create(started, "import", entry ? `${source} (${entry})` : source);
           engine.threads.add(started, { role: "event", text: "Staging started" });
-        }, entry);
+        }, entry));
         settled = done.catch(() => undefined);
         if (id !== null) running.set(id, settled);
         done.then((draft) => {
@@ -133,28 +172,33 @@ function importSessions(engine: Engine) {
   };
 }
 
-export function createPanelRequests(engine = engineFromEnv()) {
-  const signIns = signInSessions(engine);
-  const imports = importSessions(engine);
+// aiWork hears whether AI work may still run, as aiWorkCount says, before any program of that work starts.
+export function createPanelRequests(engine = engineFromEnv(), options: { aiWork?: (running: boolean) => void } = {}) {
+  // Kept for the quit whenever it comes, even after its Send has already answered: a program may still run.
+  let unconfirmed: StopNotConfirmed | null = null;
+  const aiWork = aiWorkCount(() => unconfirmed !== null, options.aiWork ?? (() => undefined));
+  const signIns = signInSessions(engine, aiWork.counted);
+  const imports = importSessions(engine, aiWork.counted);
   const sends = new Map<AbortController, Promise<unknown>>();
   // A Send the panel named, so its Cancel stops that Send alone and leaves the draft for another try.
   const named = new Map<string, AbortController>();
   // The stage each named Send has reached, for packdeck.send.status.
   const stages = new Map<string, SendStage>();
-  // Kept for the quit whenever it comes, even after its Send has already answered: a program may still run.
-  let unconfirmed: StopNotConfirmed | null = null;
   async function tracked<T>(work: (signal: AbortSignal) => Promise<T>, name?: string): Promise<T> {
     const controller = new AbortController();
     if (name !== undefined) named.set(name, controller);
-    const running = work(controller.signal);
-    sends.set(controller, running.catch((error) => {
-      if (error instanceof StopNotConfirmed) unconfirmed ??= error;
-    }));
+    const finished = aiWork.begin();
     try {
+      const running = work(controller.signal);
+      // Attached before the await below, so a stop that could not be confirmed is kept before finished reports.
+      sends.set(controller, running.catch((error) => {
+        if (error instanceof StopNotConfirmed) unconfirmed ??= error;
+      }));
       return await running;
     } finally {
       sends.delete(controller);
       if (name !== undefined && named.get(name) === controller) named.delete(name);
+      finished();
     }
   }
   // Each pasted or sent reply is kept on its thread whether the engine takes it or refuses it, with the reason.
