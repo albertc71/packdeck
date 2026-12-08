@@ -8,7 +8,7 @@ Packdeck manages the skills and plugins of AI coding agents, such as Claude Code
 
 Watch the [70-second intro video](https://github.com/albertc71/packdeck/releases/tag/v0.1.0) on the v0.1.0 release page.
 
-![A skill switched off and on for one agent, the Review profile stacked onto Daily, and the Ctrl+K command palette](docs/media/teaser.gif)
+![A skill switched off for one agent, the Review profile stacked onto Daily, and the Ctrl+K command palette](docs/media/teaser.gif)
 
 | Skills hub | Profiles |
 | --- | --- |
