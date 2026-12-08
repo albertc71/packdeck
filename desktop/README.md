@@ -23,6 +23,19 @@ npm run dist       # build installers for this system
 
 Set `PACKDECK_DESKTOP_EXE` to a packaged app's executable to run the end-to-end test against it, and `PACKDECK_DESKTOP_SHOTS` to a folder to save its screenshots there. The test starts the app with its own scratch Packdeck library, agent settings, empty Git configuration and Electron profile, and with agent commands off. On macOS and Linux every launch uses a scratch login shell that puts a logging `git` and stand-in `claude`, `codex` and `agy` commands first on `PATH`. There the test also checks that a request already sent finishes before the app quits when asked to (it sends the app SIGTERM, which quits like the app menu's Quit), and that with a short inherited `PATH` the app still finds `git` and the agent commands. Against an unpacked packaged executable (not an AppImage) it also checks each fuse set in `package.json`. The reader test checks the text Copy puts on the clipboard only on Linux when `PACKDECK_TEST_DISPLAY` names an X display of the test's own, such as a scratch Xvfb, so it never uses the clipboard of the desktop you are working on; on Windows and macOS the variable is ignored. When the check runs, the test log says it passed on that display.
 
+## Release media
+
+The intro video, the README images, the teaser GIF and the repository's link image are recorded from this app with the scripts in `scripts/media`. `capture.mjs` builds a scratch home holding a made-up demo library (`demo-library.mjs`: example packs, authors and installed skills), starts the built app with that home, its own Electron profile and agent commands off, and records the seven scenes of the narration in `../docs/media/narration.md` as screencast frames, then the screenshots and stills. `assemble.mjs` cuts each scene to the narration timing in `../docs/media/timing.json` (`endCardAt` is when the end card comes up), mixes the narration over the music bed, writes the video and its poster to a folder you name, and writes the images to `../docs/media`. It stops with an error when a file misses its spec: an H.264 1920x1080 30 fps yuv420p MP4 with AAC audio and faststart, under 20 MB; 1280x800 screenshots, a 1280x400 banner, a 1280x640 link image, and a silent 960x600 teaser of at most 12 seconds and 5 MB. Both need ffmpeg and ImageMagick's `magick` on `PATH`. The narration and music are audio files kept with each release, not in the repository.
+
+```text
+npm install
+node build.mjs
+node scripts/media/capture.mjs <capture folder>
+node scripts/media/assemble.mjs <capture folder> <narration.wav> <music.wav, or - for none> <video folder>
+```
+
+The app window opens on screen while it records. Keep it visible, because the recording takes its frames from what the window draws.
+
 ## Design system
 
 Packdeck's design system is built from [shadcn/ui](https://ui.shadcn.com/docs): its components are copied into `src/ui` and styled with Packdeck's own colours. `components.json` sets the Base UI style (`base-nova`), the zinc base colour, CSS variables, lucide icons and the `@/` alias for `src/ui`. Everything it needs (React, Base UI, Tailwind and the `shadcn` command, pinned at 4.24.1) is a devDependency: esbuild and the Tailwind CLI bundle it into plain files, so the installer packs no packages: only `dist`, plus the repository's `LICENSE` and `THIRD_PARTY_NOTICES.md` beside the app.
