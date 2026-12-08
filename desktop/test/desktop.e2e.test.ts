@@ -2,7 +2,7 @@
 // every panel action, driven through the desktop window, its bridge and its engine process.
 // Set PACKDECK_DESKTOP_EXE to drive a packaged app; otherwise it runs the built dist folder.
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -131,7 +131,10 @@ function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desk
     // A stuck git or stalled login shell ignores SIGTERM; without its marker it ends by itself, even when the test failed.
     for (const marker of ["hang", "stall-shell"]) fs.rmSync(path.join(root, marker), { force: true });
     for (const stop of stops) await stop();
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+    // On Windows, files in Electron's profile can stay locked for a few seconds after the app exits, even with no Electron process left.
+    // fs.rmSync's retries do not wait there (Node 25 sleeps a thousandth of the intended delay between them), so it gives up at once;
+    // fs.promises.rm waits 100 ms longer before each retry, about 5.5 s in all.
+    await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10 });
   });
   return root;
 }
@@ -155,8 +158,13 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   stops.push(async () => {
     await browser?.close().catch(() => undefined);
     if (child.exitCode === null && child.signalCode === null) {
-      if (windows) child.kill();
-      else process.kill(-child.pid!);
+      // On Windows, stopping only the main process leaves the processes it started (the engine's utility process and the
+      // commands the engine runs) able to write into the scratch folder after it is removed, so taskkill /T stops them too.
+      // child.kill() runs only if taskkill could not run, so `exited` still comes. After taskkill it is not called: while the
+      // main process is still terminating, killing it again can fail with EPERM, which rejects `exited`.
+      if (windows) {
+        if (spawnSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" }).error) child.kill();
+      } else process.kill(-child.pid!);
     }
     await exited;
   });
