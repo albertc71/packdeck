@@ -187,14 +187,25 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
       }
       return answer;
     };
-    const partly = (item: { where: string; copy?: string }) => unfinished.some((folder) => inside(item, folder) || underAlias(item, folder) === "same");
-    const maybePartly = (item: { where: string; copy?: string }) => unfinished.some((folder) => underAlias(item, folder) === "unchecked");
-    const left = (item: { where: string; copy?: string }) => unverified.some((folder) => inside(item, folder) || underAlias(item, folder) === "same");
-    const maybeLeft = (item: { where: string; copy?: string }) => unverified.some((folder) => underAlias(item, folder) === "unchecked");
+    // Each copy is placed against the folders Restore left or did not finish once, and that one answer decides both its
+    // line and any advice: looked up twice, a folder that could not be looked at the first time and could the second
+    // would leave a copy in neither and send it to advice.
+    const placeIn = (item: { where: string; copy?: string }, folders: string[]): "in" | "maybe" | "out" => {
+      let answer: "in" | "maybe" | "out" = "out";
+      for (const folder of folders) {
+        if (inside(item, folder)) return "in";
+        const one = underAlias(item, folder);
+        if (one === "same") return "in";
+        if (one === "unchecked") answer = "maybe";
+      }
+      return answer;
+    };
+    const placed = new Map(items.map((item) => [item, { unfinished: placeIn(item, unfinished), left: placeIn(item, unverified) }]));
+    const settled = (item: (typeof items)[number]) => placed.get(item)!.unfinished === "out" && placed.get(item)!.left === "out";
     // A copy is told to be reinstalled, by the command or in general, only when its plugin and home still check out and
     // every row the audit found for it was read; for any other the rows are only named.
     const ready = verified.filter((entry) => entry.ok());
-    const whole = ready.filter((entry) => entry.native).filter((entry) => items.filter((item) => inside(item, entry.copy)).every((item) => !item.unverified));
+    const whole = ready.filter((entry) => entry.native).filter((entry) => items.filter((item) => inside(item, entry.copy)).every((item) => !item.unverified && settled(item)));
     const advice = whole.flatMap((entry) => (entry.advice !== undefined && items.some((item) => inside(item, entry.copy)) ? [entry.advice] : []));
     // A copy with a row that could not be read is not told to be removed on the strength of its readable rows; rows
     // belong to the copy the audit found them in.
@@ -203,10 +214,11 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
     const lines = items.map((item) => {
       if (item.unverified) return `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds`;
       if (item.kept) return keptLine(item);
-      if (partly(item) && !left(item)) return `${item.id} is still in ${item.where}; Packdeck did not finish rewriting the generated plugin it is in, so it gives no advice for it`;
-      if (maybePartly(item) && !left(item)) return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is in a generated plugin it did not finish rewriting, so it gives no advice for it`;
-      if (left(item)) return `${item.id} is still in ${item.where}; Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there`;
-      if (maybeLeft(item)) return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is a generated plugin it left as it is, so it gives no advice for it`;
+      const { unfinished: partly, left } = placed.get(item)!;
+      if (partly === "in" && left !== "in") return `${item.id} is still in ${item.where}; Packdeck did not finish rewriting the generated plugin it is in, so it gives no advice for it`;
+      if (partly === "maybe" && left !== "in") return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is in a generated plugin it did not finish rewriting, so it gives no advice for it`;
+      if (left === "in") return `${item.id} is still in ${item.where}; Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there`;
+      if (left === "maybe") return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is a generated plugin it left as it is, so it gives no advice for it`;
       if (whole.some((entry) => inside(item, entry.copy))) return activeLine(item);
       if (verified.some((entry) => inside(item, entry.copy))) return `${item.id} is still in ${item.where}`;
       return unreadable.has(groupOf(item)) ? `${item.id} is still in ${item.where}` : bareLine(item);
