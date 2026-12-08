@@ -247,6 +247,28 @@ test("a mix thread keeps the mix request and a refused selection, and saving nam
   assert.equal(thread.messages.at(-1).text, "Saved as profile Focused");
 });
 
+// A desktop worker opens Packdeck once. When its settings could not be read then, Restore still runs, and once the
+// file is repaired the same handlers keep each draft's thread and the import transport they were opened with.
+test("a worker opened while settings.json cannot be read runs Restore, then keeps threads and its import transport once the file is repaired", async (t) => {
+  const { dir, home, panel } = workspace(t);
+  fs.mkdirSync(home, { recursive: true });
+  const settings = path.join(home, "settings.json");
+  fs.writeFileSync(settings, '{"singleSkil');
+  const link = "https://example.com/skills.zip";
+  const { network } = stubNetwork({ [link]: { body: gitArchive(plainRepository(dir), "zip") } });
+  const requests = panel(network);
+  assert.throws(() => requests["packdeck.draft.list"](), SyntaxError);
+  assert.throws(() => requests["packdeck.restore"](), /could not read its settings/);
+
+  fs.writeFileSync(settings, JSON.stringify({ singleSkillSwitch: "off" }));
+  const draft = requests["packdeck.draft.build"]({ text: "A skill that writes release notes", agents: [], kind: "skill" });
+  assert.equal(requests["packdeck.thread.get"]({ id: draft.id }).messages.length, 0);
+  assert.equal(requests["packdeck.draft.list"]().find((item: { id: string }) => item.id === draft.id).thread, true);
+  const started = await requests["packdeck.draft.import"]({ source: link });
+  const staged = await requests["packdeck.draft.wait"]({ id: started.id });
+  assert.deepEqual(staged.choices.map((choice: { name: string }) => choice.name).sort(), ["grill-with-docs", "tdd"]);
+});
+
 test("Add from link answers with the draft at once, wait answers with the staged draft, and Cancel or a quit stops a running import", async (t) => {
   const { dir, home, panel } = workspace(t);
   const bytes = gitArchive(plainRepository(dir), "zip");
