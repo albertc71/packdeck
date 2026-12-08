@@ -1,0 +1,1431 @@
+import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
+import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
+import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
+import { configHarnessesForRoot, homesFromEnv, packDir, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { quarantineSkill, restoreQuarantinedSkill } from "./quarantine.ts";
+import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
+import {
+  commandLimit,
+  CommandStillRunning,
+  PackdeckError,
+  addPackAtomic,
+  assertUniqueNames,
+  ensureHome,
+  fileStep,
+  loadPacks,
+  loadProfiles,
+  loadQuarantine,
+  loadSettings,
+  loadState,
+  loadSwitches,
+  loadTags,
+  normalizeTags,
+  saveSettings,
+  saveTags,
+  profileSkills,
+  removeTree,
+  saveProfiles,
+  saveSwitches,
+  scanInstalled,
+  StopNotConfirmed,
+} from "./store.ts";
+import type { AgentId, ApplyReport, HarnessId, Homes, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
+import { withWriteLock } from "./transaction.ts";
+import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
+import { cancelImport, checkImport, confirmImport, inspectImport, listTree, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
+import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, inspectBuild, reviewFilesOfBuild, reviseRequest, stageBuild, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
+import { addBuiltinPack, isBuiltinSource } from "./builtin-packs.ts";
+import { agentLabels, assertNoCredential, filesText, findingsText, finishRequest, type DraftRequest } from "./draft-requests.ts";
+import { compatibilityFor } from "./compatibility.ts";
+import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
+import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from "./accounts.ts";
+import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
+import { createRunner } from "./ai-runner.ts";
+import { antigravityLogin, antigravitySignedIn, findAgy, type AgyProgram } from "./antigravity.ts";
+import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
+import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
+import type { NetworkOptions } from "./net-guard.ts";
+import { addMessage, closeThread, createThread, deleteThread, ensureThread, listDrafts, readThread } from "./threads.ts";
+
+export interface EngineOptions extends ApplyOptions {
+  home: string;
+  // Packdeck's own sign-ins; without it the Codex and Grok Build routes are off.
+  accountsHome?: string;
+  endpoints?: Endpoints;
+  // The installed Antigravity program; without it the Antigravity route is off.
+  agy?: () => AgyProgram | null;
+  // The installed Claude Code a Send runs; without it the Claude Code route is off.
+  claude?: ClaudeProgram;
+  // How imports reach the internet; tests hand in a local transport, everything else uses the real one.
+  network?: NetworkOptions;
+}
+
+export interface SendRecord {
+  route: string;
+  model: string;
+  prompt: { id: "send"; version: number; sha256: string };
+  request: { prompt: { id: string; version: number }; sha256: string };
+  replySha256: string;
+  usage: Record<string, number> | null;
+  sentAt: number;
+}
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+// The JSON file a draft lives in: a mix is one file, a staged import has a folder.
+function draftFile(home: string, id: string): string | null {
+  if (!/^[0-9a-f-]{36}$/.test(id)) throw new PackdeckError("invalid draft id");
+  for (const file of [path.join(home, "drafts", `${id}.json`), path.join(home, "drafts", id, "draft.json")]) {
+    if (fs.existsSync(file)) return file;
+  }
+  return null;
+}
+
+export function openEngine(options: EngineOptions) {
+  // The CLI and the desktop app both open the engine here, before any draft step: a failure names the step and its
+  // system code, never the home folder's path.
+  fileStep("set up the Packdeck folder", () => ensureHome(options.home));
+  let accounts: AccountStore | undefined;
+  const accountStore = (): AccountStore => {
+    if (!options.accountsHome) throw new PackdeckError("no Packdeck accounts folder is set");
+    accounts ??= openAccounts(options.accountsHome, options.home);
+    return accounts;
+  };
+  // Opened only by the routes that keep a Packdeck sign-in or folder: Claude Code answers on its own sign-in,
+  // whatever the state of Packdeck's accounts folder.
+  const runner = () => createRunner({ accounts: () => (options.accountsHome ? accountStore() : null), endpoints: options.endpoints, agy: options.agy, claude: options.claude });
+  // A draft step's file system failure is named by the step and the system's error code, never by a path: a draft's
+  // paths and the library's may hold names a request never shows. A step that finished keeps its result when
+  // releasing the write lock fails afterwards, with the trouble reported beside it.
+  const draftStep = <T>(operation: string, run: () => T): T => fileStep(operation, () => withWriteLock(options.home, run, (result) => withLockWarning(result)));
+  // A pasted reply and a sent one meet these same steps; only a Send passes the record the draft keeps of it.
+  const checkDraft = (id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: SendRecord) => {
+    if (review !== undefined && (review === null || typeof review !== "object" || (review.kind !== "security" && review.kind !== "compatibility"))) throw new PackdeckError("--review needs security or compatibility");
+    const kind = draftKind(options.home, id);
+    if (kind === "build") return checkBuild(options.home, id, review, send);
+    return kind === "import" ? checkImport(options.home, id, review, send) : checkMix(options.home, options.homes.skillRoots, id, review);
+  };
+  // A build reply arrives as text or bytes and is parsed strictly within its own cap; a selection reply is small.
+  const validateReply = (id: string, draft: unknown, send?: SendRecord, made: DraftMaker = {}) => {
+    const kind = draftKind(options.home, id);
+    if (kind === "build") return validateBuild(options.home, id, draft, send, made);
+    const raw = typeof draft === "string" || Buffer.isBuffer(draft) ? draft : undefined;
+    if (raw !== undefined && Buffer.byteLength(raw) > PASTED_DRAFT_BYTES) throw new PackdeckError("draft is too large");
+    const value = raw !== undefined ? parseReplyText(raw, PASTED_DRAFT_BYTES) : draft;
+    return kind === "import" ? validateImport(options.home, id, value) : validateMix(options.home, options.homes.skillRoots, id, value, send);
+  };
+  const engine = {
+    add(source: string, skillFolders: string[] = []) {
+      if (isBuiltinSource(source)) {
+        if (skillFolders.length > 0) throw new PackdeckError("a built-in pack is added whole; it takes no --skills");
+        return addBuiltinPack(options.home, source);
+      }
+      return addPackAtomic(options.home, source, skillFolders);
+    },
+    stageMix(name: string, profiles: string[]) {
+      return stageMix(options.home, options.homes.skillRoots, name, profiles);
+    },
+    stageImport(source: string, started?: (id: string) => void, entry?: string) {
+      return stageImport(options.home, source, started, { ...(entry === undefined ? {} : { entry }), ...(options.network ? { network: options.network } : {}) });
+    },
+    stageFolder(source: string, started?: (id: string) => void) {
+      return stageFolder(options.home, source, started);
+    },
+    stageBuild(text: string, agents: string[], kind: string, made: DraftMaker = {}) {
+      return stageBuild(options.home, text, agents, kind, made);
+    },
+    // The desktop app's threads, kept beside the drafts until the person deletes them. A thread records the steps
+    // taken on its draft, so its writes never throw: a full disk or a refused write loses that line of the record
+    // but leaves the step's own result, and a started import still answers with its id.
+    threads: {
+      list: () => listDrafts(options.home),
+      get: (id: string) => readThread(options.home, id),
+      create: (id: string, kind: Parameters<typeof createThread>[2], title: string) => record(() => createThread(options.home, id, kind, title)),
+      ensure: (id: string) => record(() => ensureThread(options.home, id)),
+      add: (id: string, message: Parameters<typeof addMessage>[2]) => record(() => addMessage(options.home, id, message)),
+      close: (id: string, how: Parameters<typeof closeThread>[2], text: string) => record(() => closeThread(options.home, id, how, text)),
+      remove: (id: string) => deleteThread(options.home, id),
+    },
+    inspectDraft(id: string) {
+      const kind = draftKind(options.home, id);
+      return kind === "build" ? inspectBuild(options.home, id) : kind === "import" ? inspectImport(options.home, id) : inspectMix(options.home, id);
+    },
+    // A build draft's request is its build prompt; fix, revise and review ask for files back or findings about them.
+    // Every one is returned whole, so the person sees each byte before copying it.
+    draftRequest(id: string, text?: string, ask: { fix?: boolean; revise?: boolean; review?: "security" | "compatibility" } = {}): unknown {
+      const kind = draftKind(options.home, id);
+      if (ask.fix && ask.review) throw new PackdeckError("ask for fixes or a review, not both");
+      if (ask.revise) {
+        if (ask.fix || ask.review) throw new PackdeckError("a revise request asks for neither fixes nor a review");
+        if (kind !== "build") throw new PackdeckError("revise requests are for build drafts");
+        return reviseRequest(options.home, id, text ?? "");
+      }
+      if (ask.review !== undefined && ask.review !== "security" && ask.review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
+      if ((ask.fix || ask.review) && text !== undefined) throw new PackdeckError("fix and review requests take no --text");
+      if (ask.review) return reviewRequest(options.home, id, kind, ask.review);
+      if (ask.fix) {
+        if (kind !== "build") throw new PackdeckError("fix requests are for build drafts");
+        return fixRequest(options.home, id);
+      }
+      if (kind === "build") {
+        if (text !== undefined) throw new PackdeckError("a build draft keeps the text given when it was staged");
+        return buildRequest(options.home, id);
+      }
+      if (text === undefined || text === "") throw new PackdeckError("request needs --text");
+      if (text.length > 4096) throw new PackdeckError("request is too long");
+      assertNoCredential(text, "the request");
+      const draft = kind === "import" ? inspectImport(options.home, id) : inspectMix(options.home, id);
+      if (!("choices" in draft)) throw new PackdeckError("import is still running");
+      const publicSource = draft.kind === "import" && "publicSource" in draft && draft.publicSource;
+      const packs = new Map(loadPacks(options.home).map((pack) => [pack.id, pack]));
+      const choices = draft.choices.map((choice) => {
+        if ("name" in choice) return { code: choice.code, label: publicSource ? choice.name : `Skill ${choice.code}` };
+        const pack = packs.get(choice.member.packId);
+        const source = pack?.source.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "") ?? "";
+        const github = pack && typeof pack.commit === "string" && pack.commit.length > 0 && (/github\.com[:/][^/]+\/[^/]+(?:\/(?:tree|blob)\/.+)?$/i.test(source) || /^[^/\\]+\/[^/\\]+$/.test(source));
+        const label = choice.member.skillName ? "Single skill" : "Whole pack";
+        return { code: choice.code, label: github ? `${label} ${choice.member.skillName ? `${choice.member.skillName} (${pack.id})` : pack.id}` : `${label} ${choice.code}` };
+      });
+      // The sha256 binds a Send to exactly this text: send renders it again and refuses any other.
+      const prompt = draft.kind === "mix" ? renderPrompt("mix", { request: text, choices: choices.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }) : null;
+      return { request: text, choices, response: { selection: ["selection codes"] }, ...(prompt ? { prompt, sha256: sha256(prompt.text) } : {}) };
+    },
+    check(id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
+      return checkDraft(id, review);
+    },
+    prompts(id?: string) {
+      return id ? getPrompt(id) : listPrompts();
+    },
+    validateDraft(id: string, draft: unknown, made: DraftMaker = {}) {
+      return validateReply(id, draft, undefined, made);
+    },
+    confirmDraft(id: string, confirmation: PersonConfirmation = {}) {
+      const kind = draftKind(options.home, id);
+      if (kind === "build") return confirmBuild(options.home, id, confirmation);
+      return kind === "import" ? confirmImport(options.home, id) : confirmMix(options.home, options.homes.skillRoots, id);
+    },
+    // The reader's view of a staged draft: its files as staged, read as text. Only a listed file is read, so a name
+    // cannot reach outside the draft; links are never listed or followed.
+    readDraft(id: string, file?: string): { files: string[]; text?: string } {
+      const kind = draftKind(options.home, id);
+      if (kind === "mix") throw new PackdeckError("a mix draft's skills are already in the library");
+      const staged = kind === "build" ? inspectBuild(options.home, id).preview : inspectImport(options.home, id);
+      if (!staged || !("hash" in staged)) throw new PackdeckError(kind === "build" ? "check a reply first" : "import is still running");
+      const folder = staged.filesFolder ?? "files";
+      if (folder !== "files" && !/^rev-[0-9a-f-]{36}$/.test(folder)) throw new PackdeckError("preview changed; check the reply again");
+      const root = path.join(options.home, "drafts", id, folder);
+      const files = listTree(root);
+      if (file === undefined) return { files };
+      if (!files.includes(file)) throw new PackdeckError(`no file ${file}`);
+      return { files, text: readSkillFile(root, file) };
+    },
+    cancelDraft(id: string) {
+      const kind = findDraftKind(options.home, id);
+      if (kind === null) return { cancelled: true };
+      if (kind === "build") return cancelBuild(options.home, id);
+      return kind === "import" ? cancelImport(options.home, id) : cancelMix(options.home, id);
+    },
+    routes(signal?: AbortSignal) {
+      return runner().routes(signal);
+    },
+    accounts() {
+      return accountStore().list();
+    },
+    async disconnect(id: string) {
+      return accountStore().remove(id);
+    },
+    connect(route: string, signIn: SignInOptions) {
+      if (!isRoute(route)) throw new PackdeckError("account connect needs codex, grok or antigravity");
+      const store = accountStore();
+      store.check();
+      const withEndpoints = { ...signIn, endpoints: signIn.endpoints ?? options.endpoints };
+      return route === "codex" ? connectCodex(store, withEndpoints) : connectGrok(store, withEndpoints);
+    },
+    // Antigravity keeps its own sign-in, one for the whole user; Packdeck only asks the program whether it is
+    // signed in, and runs the program's own Google sign-in when it is not.
+    async connectAntigravity(signal: AbortSignal): Promise<{ connected: "antigravity"; alreadySignedIn: boolean }> {
+      const program = options.agy?.() ?? null;
+      if (!program) throw new PackdeckError("the installed Antigravity program (agy) was not found; install Antigravity first");
+      if (signal.aborted) throw new PackdeckError("sign-in cancelled");
+      const folder = accountStore().antigravityFolder();
+      if (await antigravitySignedIn(program, folder, { signal })) return { connected: "antigravity", alreadySignedIn: true };
+      await antigravityLogin(program, folder, signal);
+      if (!(await antigravitySignedIn(program, folder, { signal }))) throw new PackdeckError("Antigravity is still not signed in");
+      return { connected: "antigravity", alreadySignedIn: false };
+    },
+    // A Send replaces only the copy and paste: the text sent is the one packdeck request showed for this sha256 and
+    // these request options, and the reply goes through the same validate or check step as a pasted reply. The
+    // library lock is held only to read the request and to apply the reply, never across the call, so cancel can
+    // remove the draft while it runs.
+    async send(id: string, input: { agent: string; sha256: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker }) {
+      const backend = runner().backend(input.agent);
+      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
+      const ask = { fix: input.fix, review: input.review };
+      const shown = () => {
+        const kind = draftKind(options.home, id);
+        const request = engine.draftRequest(id, input.text, ask) as { prompt?: { id: string; version: number; text: string }; sha256?: string };
+        if (!request.prompt) throw new PackdeckError("this draft's request has no prompt to send; copy its choices instead");
+        if (request.sha256 !== input.sha256) throw new PackdeckError("the request differs from the one shown for that sha256; run packdeck request again with the same options, read it, and send its sha256");
+        return { kind, prompt: request.prompt };
+      };
+      // A draft that would refuse any reply is refused before any allowance is spent: when the Send starts and again
+      // just before the call, after any wait for the sign-in. Making a build or import draft's request refuses it
+      // once the draft expired or was cancelled, and a fix or review request also once the preview it was made from
+      // changed; a mix is held to its library here.
+      const current = () => draftStep("make the request", () => {
+        const request = shown();
+        if (request.kind === "mix") assertMixCurrent(options.home, options.homes.skillRoots, id);
+        return request;
+      });
+      const { kind, prompt } = current();
+      // Each reply is held to its paste step's own size while it streams.
+      const maxOutputBytes = input.review ? REVIEW_REPLY_LIMITS.replyBytes : kind === "build" ? FILES_REPLY_LIMITS.replyBytes : PASTED_DRAFT_BYTES;
+      const system = getPrompt("send");
+      const controller = new AbortController();
+      const forward = () => controller.abort();
+      input.signal?.addEventListener("abort", forward, { once: true });
+      if (input.signal?.aborted) controller.abort();
+      const watch = setInterval(() => { if (!draftFile(options.home, id)) controller.abort(); }, 200);
+      let result;
+      try {
+        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, purpose: { prompt: prompt.id, draft: kind }, beforeCall: () => { current(); } });
+      } catch (error) {
+        if (!(error instanceof StopNotConfirmed) && !draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
+        throw error;
+      } finally {
+        clearInterval(watch);
+        input.signal?.removeEventListener("abort", forward);
+      }
+      const reply = result.text;
+      const record = (): SendRecord => ({
+        route: result.route,
+        model: result.model,
+        prompt: { id: "send", version: system.version, sha256: sha256(system.text) },
+        request: { prompt: { id: prompt.id, version: prompt.version }, sha256: input.sha256 },
+        replySha256: sha256(reply),
+        usage: result.usage,
+        sentAt: Date.now(),
+      });
+      // The request is shown again first, so a reply only lands on the draft as it stood when it was asked for.
+      const applying = () => {
+        if (!draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
+        shown();
+      };
+      if (input.review) {
+        const review = input.review;
+        return draftStep("check the draft", () => {
+          applying();
+          const send = record();
+          return { check: checkDraft(id, { kind: review, reply }, send), send };
+        });
+      }
+      return draftStep("validate the reply", () => {
+        applying();
+        const send = record();
+        return { draft: validateReply(id, reply, send, input.made), send };
+      });
+    },
+    list() {
+      const packs = loadPacks(options.home);
+      return { packs, skills: packs.flatMap((pack) => pack.skills) };
+    },
+    scan() {
+      return scanInstalled(options.homes, options.home);
+    },
+    createProfile(name: string): Profile {
+      const profiles = loadProfiles(options.home);
+      if (profiles.some((profile) => profile.name === name)) throw new PackdeckError(`${name} already exists`);
+      const taken = profiles.find((profile) => pluginSlug(profile.name) === pluginSlug(name));
+      if (taken) throw new PackdeckError(`${name} uses the same plugin as ${taken.name}`);
+      const profile = { name, members: [], on: false };
+      profiles.push(profile);
+      saveProfiles(options.home, profiles);
+      return profile;
+    },
+    addToProfile(name: string, packId: string, skillName?: string, relativePath?: string): { profile: Profile; report: ApplyReport | null } {
+      const profiles = loadProfiles(options.home);
+      const profile = profiles.find((item) => item.name === name);
+      if (!profile) throw new PackdeckError(`no profile ${name}`);
+      appendProfileMember(profile, { packId, skillName, relativePath });
+      assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
+      const report = profile.on ? apply(options.home, options, { profiles }) : null;
+      saveProfiles(options.home, profiles);
+      return { profile, report };
+    },
+    addManyToProfile(name: string, items: Array<{ packId: string; skillName?: string; relativePath?: string }>): { profile: Profile; report: ApplyReport | null } {
+      const profiles = loadProfiles(options.home);
+      const profile = profiles.find((item) => item.name === name);
+      if (!profile) throw new PackdeckError(`no profile ${name}`);
+      for (const item of items) {
+        if (!hasProfileMember(profile, item)) {
+          appendProfileMember(profile, item);
+        }
+      }
+      assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
+      const report = profile.on ? apply(options.home, options, { profiles }) : null;
+      saveProfiles(options.home, profiles);
+      return { profile, report };
+    },
+    removeFromProfile(name: string, packId: string, skillName?: string): { profile: Profile; report: ApplyReport | null } {
+      const profiles = loadProfiles(options.home);
+      const profile = profiles.find((item) => item.name === name);
+      if (!profile) throw new PackdeckError(`no profile ${name}`);
+      const index = profile.members.findIndex((member) => member.packId === packId && member.skillName === skillName);
+      if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
+      const previousProfiles = structuredClone(profiles);
+      profile.members.splice(index, 1);
+      const report = apply(options.home, options, { profiles, previousProfiles });
+      saveProfiles(options.home, profiles);
+      return { profile, report };
+    },
+    removePack(packId: string): void {
+      const pack = loadPacks(options.home).find((item) => item.id === packId);
+      if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
+      const used = loadProfiles(options.home).find((profile) => profile.members.some((member) => member.packId === packId));
+      if (used) throw new PackdeckError(`remove ${packId} from profile ${used.name} first`);
+      if (loadSwitches(options.home).some((item) => item.packId === packId)) throw new PackdeckError(`restore settings before removing ${packId}`);
+      const target = path.resolve(packDir(options.home, packId));
+      if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
+      removeTree(target);
+    },
+    on(name: string): ApplyReport {
+      return setProfile(options, name, true);
+    },
+    off(name: string): ApplyReport {
+      return setProfile(options, name, false);
+    },
+    allProfilesOff(): ApplyReport {
+      const profiles = loadProfiles(options.home);
+      const previousProfiles = structuredClone(profiles);
+      for (const profile of profiles) profile.on = false;
+      const report = apply(options.home, options, { profiles, previousProfiles });
+      saveProfiles(options.home, profiles);
+      return report;
+    },
+    packSwitch(packId: string, enabled: boolean): ApplyReport {
+      const pack = loadPacks(options.home).find((item) => item.id === packId);
+      if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
+      if (pack.id.startsWith("installed:")) {
+        const inventory = engine.installed().filter((item) => item.packId === packId);
+        const targets = inventory.filter((item) => {
+          if (!enabled && item.system) return false;
+          return item.states.some((s) =>
+            s.canToggle && (enabled
+              ? s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined"
+              : s.status === "on" || s.status === "custom-external"),
+          );
+        });
+        if (targets.length === 0) return { clashes: clashes(options.home), effects: [], commands: [] };
+        return engine.toggleInstalledMany({
+          items: targets.map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" })),
+          enabled,
+        });
+      }
+      if (pack.libraryOnly) throw new PackdeckError(`${packId} is available in the library only`);
+      const remaining = loadSwitches(options.home).filter((item) => item.packId !== packId);
+      const changed = pack.skills
+        .filter((s) => enabled || !s.system)
+        .map((s) => ({ name: s.name, packId, enabled }));
+      const pending = [...remaining, ...changed];
+      const report = apply(options.home, options, { switches: pending });
+      saveSwitches(options.home, enabled ? remaining : pending);
+      return report;
+    },
+    allPacksOff(): ApplyReport {
+      const packs = loadPacks(options.home);
+      const inventory = engine.installed();
+      const installedItems = inventory
+        .filter((item) => !item.system && item.states.some((s) => s.canToggle && (s.status === "on" || s.status === "custom-external")))
+        .map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" as const }));
+      const installedReport = installedItems.length > 0
+        ? engine.toggleInstalledMany({ items: installedItems, enabled: false })
+        : null;
+      const libraryPacks = packs.filter((p) => !p.id.startsWith("installed:") && !p.libraryOnly);
+      const libraryPackIds = new Set(libraryPacks.map((p) => p.id));
+      const remaining = loadSwitches(options.home).filter((item) => !libraryPackIds.has(item.packId));
+      const libraryOff = libraryPacks.flatMap((p) =>
+        p.skills.filter((s) => !s.system).map((s) => ({ name: s.name, packId: p.id, enabled: false })),
+      );
+      if (libraryOff.length === 0) {
+        return installedReport ?? { clashes: clashes(options.home), effects: [], commands: [] };
+      }
+      const pending = [...remaining, ...libraryOff];
+      const libraryReport = apply(options.home, options, { switches: pending });
+      saveSwitches(options.home, pending);
+      if (!installedReport) return libraryReport;
+      return {
+        clashes: libraryReport.clashes,
+        effects: [...new Set([...installedReport.effects, ...libraryReport.effects])],
+        commands: [...installedReport.commands, ...libraryReport.commands],
+      };
+    },
+    skillSwitch(name: string, enabled: boolean, packId?: string, opts?: { harness?: HarnessId; path?: string }): ApplyReport {
+      const skills = loadPacks(options.home)
+        .flatMap((pack) => pack.skills)
+        .filter((skill) => {
+          if (skill.name !== name) return false;
+          if (packId && skill.packId !== packId) return false;
+          if (opts?.path && skill.relativePath !== opts.path) return false;
+          if (opts?.harness && !skillRootMeta(skill).harnesses.includes(opts.harness)) return false;
+          return true;
+        });
+      if (skills.length === 0) throw new PackdeckError(packId ? `no skill ${name} in ${packId}` : `no skill ${name}`);
+      if (!packId && new Set(skills.map((skill) => skill.directory)).size > 1 && new Set(skills.map((skill) => fileHash(skill))).size > 1) {
+        throw new PackdeckError(`${name} names more than one skill; pass --pack`);
+      }
+      const chosen = new Set(skills.map((skill) => skill.packId));
+      if (!opts?.harness && chosen.has("installed:grok")) {
+        const guidance = !packId && chosen.size > 1 ? "; use --pack to select a supported copy" : "";
+        throw new PackdeckError(`Grok skill switching is unavailable to protect existing settings${guidance}`);
+      }
+      if (opts?.harness) {
+        return engine.skillSwitchMany(
+          skills.map((skill) => ({
+            packId: skill.packId,
+            relativePath: skill.relativePath,
+            name: skill.name,
+            harness: opts.harness,
+            enabled,
+          })),
+        );
+      }
+      const installedTargets = skills.filter((skill) => skill.packId.startsWith("installed:"));
+      const libraryTargets = skills.filter((skill) => !skill.packId.startsWith("installed:"));
+      const installedReport = installedTargets.length > 0
+        ? engine.toggleInstalledMany({
+            items: installedTargets.map((skill) => ({
+              packId: skill.packId,
+              relativePath: skill.relativePath ?? path.basename(skill.directory),
+              harness: "all",
+            })),
+            enabled,
+          })
+        : null;
+      if (libraryTargets.length === 0 && installedReport) return installedReport;
+      const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
+      const remaining = loadSwitches(options.home).filter((item) => item.name !== name || !libraryPackIds.has(item.packId));
+      const pending = [...remaining];
+      for (const id of libraryPackIds) pending.push({ name, packId: id, enabled });
+      const report = apply(options.home, options, { switches: pending });
+      saveSwitches(options.home, enabled ? remaining : pending);
+      if (!installedReport) return report;
+      return {
+        clashes: report.clashes,
+        effects: [...new Set([...installedReport.effects, ...report.effects])],
+        commands: [...installedReport.commands, ...report.commands],
+      };
+    },
+    skillSwitchMany(targets: Array<{ packId: string; relativePath?: string; name: string; harness?: HarnessId; enabled: boolean }>): ApplyReport {
+      const allSkills = scanInstalled(options.homes, options.home);
+      const packs = loadPacks(options.home);
+      const allPackSkills = packs.flatMap((pack) => pack.skills);
+      const quarantineEntries = loadQuarantine(options.home);
+
+      const configOps: SkillSwitch[] = [];
+      const quarantineOps: Array<{ skill: SkillRecord; enabled: boolean }> = [];
+
+      for (const target of targets) {
+        const matches = allPackSkills.filter(
+          (skill) => skill.packId === target.packId && skill.name === target.name && (!target.relativePath || skill.relativePath === target.relativePath),
+        );
+        if (matches.length === 0) throw new PackdeckError(`no skill ${target.name} in ${target.packId}`);
+        for (const skill of matches) {
+          const harness = target.harness;
+          const rel = skill.relativePath ?? path.basename(skill.directory);
+          const { harnesses, configHarnesses: allowedConfig } = skillRootMeta(skill);
+          if (harness && !harnesses.includes(harness)) {
+            throw new PackdeckError(`${skill.name} in ${skill.packId} is not loaded by ${harness}`);
+          }
+          const isQuarantined = quarantineEntries.some((e) => e.packId === skill.packId && e.relativePath === rel);
+          if (target.enabled && isQuarantined) {
+            quarantineOps.push({ skill, enabled: true });
+            const toEnableConfig = harness
+              ? (allowedConfig.includes(harness) ? [harness] : [])
+              : allowedConfig;
+            for (const cfgHarness of toEnableConfig) {
+              configOps.push({
+                packId: skill.packId,
+                name: skill.name,
+                ...(skill.relativePath ? { relativePath: skill.relativePath } : {}),
+                harness: cfgHarness,
+                enabled: true,
+              });
+            }
+            continue;
+          }
+          const usesConfig = harness ? allowedConfig.includes(harness) : allowedConfig.length > 0;
+          if (usesConfig) {
+            configOps.push({
+              packId: skill.packId,
+              name: skill.name,
+              ...(skill.relativePath ? { relativePath: skill.relativePath } : {}),
+              ...(harness ? { harness } : {}),
+              enabled: target.enabled,
+            });
+          } else {
+            quarantineOps.push({ skill, enabled: target.enabled });
+          }
+        }
+      }
+
+      const appliedQuarantine: Array<{ entry: QuarantineEntry; action: "quarantine" | "restore" }> = [];
+      let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
+      try {
+        for (const op of quarantineOps) {
+          const rel = op.skill.relativePath ?? path.basename(op.skill.directory);
+          if (!op.enabled) {
+            const existing = loadQuarantine(options.home).find((e) => e.packId === op.skill.packId && e.relativePath === rel);
+            if (!existing) {
+              const entry = quarantineSkill(options.home, op.skill, allSkills, options.allowRoots);
+              appliedQuarantine.push({ entry, action: "quarantine" });
+            }
+          } else {
+            const existing = loadQuarantine(options.home).find((e) => e.packId === op.skill.packId && e.relativePath === rel);
+            if (existing) {
+              restoreQuarantinedSkill(options.home, existing, options.allowRoots);
+              appliedQuarantine.push({ entry: existing, action: "restore" });
+            }
+          }
+        }
+
+        if (quarantineOps.some((op) => op.enabled)) {
+          scanInstalled(options.homes, options.home);
+        }
+
+        if (configOps.length > 0) {
+          const existingSwitches = loadSwitches(options.home);
+          const matchesOp = (item: SkillSwitch, op: SkillSwitch) => {
+            if (item.packId !== op.packId || item.name !== op.name) return false;
+            if (op.enabled) {
+              return (!item.relativePath || !op.relativePath || item.relativePath === op.relativePath) &&
+                (!item.harness || !op.harness || item.harness === op.harness);
+            }
+            return (item.relativePath ?? "") === (op.relativePath ?? "") && (item.harness ?? "") === (op.harness ?? "");
+          };
+          const remaining: SkillSwitch[] = [];
+          for (const item of existingSwitches) {
+            const matched = configOps.filter((op) => matchesOp(item, op));
+            if (matched.length === 0) {
+              remaining.push(item);
+              continue;
+            }
+            if (!item.harness && !item.enabled && matched.some((op) => op.enabled && op.harness)) {
+              const enabledHarnesses = new Set(matched.filter((op) => op.enabled && op.harness).map((op) => op.harness!));
+              for (const other of configHarnessesForRoot(item.packId)) {
+                if (!enabledHarnesses.has(other)) remaining.push({ ...item, harness: other });
+              }
+            }
+          }
+          const pending = [...remaining, ...configOps];
+          report = apply(options.home, options, { switches: pending });
+          const saved = pending.filter((item) => !item.enabled);
+          saveSwitches(options.home, saved);
+        }
+      } catch (error) {
+        const rollbackErrors: unknown[] = [];
+        for (const done of [...appliedQuarantine].reverse()) {
+          try {
+            if (done.action === "quarantine") {
+              restoreQuarantinedSkill(options.home, done.entry, options.allowRoots);
+            } else {
+              quarantineSkill(options.home, {
+                packId: done.entry.packId,
+                name: done.entry.name,
+                author: "already on this computer",
+                directory: done.entry.originalPath,
+                rootId: done.entry.rootId,
+                relativePath: done.entry.relativePath,
+                isSymlink: done.entry.isSymlink,
+                symlinkTarget: done.entry.symlinkTarget,
+              }, allSkills, options.allowRoots);
+            }
+          } catch (rollbackError) {
+            rollbackErrors.push(rollbackError);
+          }
+        }
+        if (rollbackErrors.length > 0) {
+          throw new AggregateError([error, ...rollbackErrors], `Toggle failed and quarantine rollback had errors: ${[error, ...rollbackErrors].map((e) => (e instanceof Error ? e.message : String(e))).join("; ")}`);
+        }
+        throw error;
+      }
+
+      if (quarantineOps.length > 0) {
+        scanInstalled(options.homes, options.home);
+      }
+      return report;
+    },
+    installed(filters?: { harness?: string; status?: string }): InstalledSkillView[] {
+      const skills = scanInstalled(options.homes, options.home);
+      let items = buildInstalledInventory(options.homes, options.home, skills);
+      if (filters?.harness && filters.harness !== "all") {
+        items = items.filter((item) => item.harnesses.includes(filters.harness as HarnessId));
+      }
+      if (filters?.status && filters.status !== "all") {
+        items = items.filter((item) => {
+          const relevant = filters.harness && filters.harness !== "all"
+            ? item.states.filter((s) => s.harness === filters.harness)
+            : item.states;
+          if (filters.status === "on") return relevant.some((s) => s.status === "on");
+          if (filters.status === "off") return relevant.some((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined");
+          if (filters.status === "external-off") return relevant.some((s) => s.status === "off-external");
+          return true;
+        });
+      }
+      return items;
+    },
+    toggleInstalledSkill(input: { packId: string; relativePath: string; harness?: HarnessId | "all"; enabled: boolean }): ApplyReport {
+      const items = engine.installed();
+      const item = items.find((entry) => entry.packId === input.packId && entry.relativePath === input.relativePath);
+      if (!item) throw new PackdeckError(`no installed skill at ${input.packId}:${input.relativePath}`);
+      if (input.harness && input.harness !== "all") {
+        const state = item.states.find((s) => s.harness === input.harness);
+        if (!state) throw new PackdeckError(`${item.name} is not loaded by ${input.harness}`);
+        if (!state.canToggle) throw new PackdeckError(state.detail ?? `${item.name} is read-only for ${input.harness}`);
+        return engine.skillSwitchMany([{ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: input.harness, enabled: input.enabled }]);
+      }
+      const toggleable = item.states.filter((s) => s.canToggle);
+      if (toggleable.length === 0) {
+        throw new PackdeckError(item.states[0]?.detail ?? `${item.name} is read-only`);
+      }
+      return engine.skillSwitchMany(
+        toggleable.map((s) => ({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled })),
+      );
+    },
+    toggleInstalledMany(input: { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean }): ApplyReport {
+      const inventory = engine.installed();
+      const ops: Array<{ packId: string; relativePath: string; name: string; harness: HarnessId; enabled: boolean }> = [];
+      for (const req of input.items) {
+        const item = inventory.find((entry) => entry.packId === req.packId && entry.relativePath === req.relativePath);
+        if (!item) continue;
+        if (!input.enabled && item.system && !req.harness) continue;
+        const states = req.harness && req.harness !== "all"
+          ? item.states.filter((s) => s.harness === req.harness && s.canToggle)
+          : item.states.filter((s) => s.canToggle);
+        for (const s of states) {
+          ops.push({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled });
+        }
+      }
+      if (ops.length === 0) {
+        if (input.items.length === 1 && input.items[0].harness === "all") {
+          const single = inventory.find((entry) => entry.packId === input.items[0].packId && entry.relativePath === input.items[0].relativePath);
+          if (single) throw new PackdeckError(single.states[0]?.detail ?? `${single.name} is read-only`);
+        }
+        return { clashes: clashes(options.home), effects: [], commands: [] };
+      }
+      return engine.skillSwitchMany(ops);
+    },
+    addCustomSkillRoot(folderPath: string) {
+      const resolved = path.resolve(folderPath);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+        throw new PackdeckError(`Folder does not exist: ${folderPath}`);
+      }
+      const existingRoots = [
+        options.home,
+        options.homes.claude,
+        options.homes.codex,
+        options.homes.gemini,
+        options.homes.grok,
+        ...options.homes.skillRoots.map((r) => path.resolve(r.path)),
+      ];
+      if (existingRoots.some((root) => pathsOverlap(resolved, root))) {
+        throw new PackdeckError(`Custom folder overlaps an existing Packdeck or agent folder: ${resolved}`);
+      }
+      const current = loadSettings(options.home);
+      const existing = current.customSkillRoots ?? [];
+      const slug = path.basename(resolved).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "folder";
+      let id = `custom-${slug}`;
+      let n = 2;
+      while (options.homes.skillRoots.some((r) => r.id === id) || existing.some((r) => r.id === id)) {
+        id = `custom-${slug}-${n++}`;
+      }
+      const next = [...existing, { id, path: resolved }];
+      saveSettings(options.home, { ...current, customSkillRoots: next });
+      options.homes.skillRoots.push({ id, path: resolved, harnesses: ["custom"], configHarnesses: [], custom: true });
+      if (!options.allowRoots.includes(resolved)) options.allowRoots.push(resolved);
+      return engine.scan();
+    },
+    removeCustomSkillRoot(id: string) {
+      if (loadQuarantine(options.home).some((entry) => entry.rootId === id)) {
+        throw new PackdeckError(`Restore quarantined skills in ${id} before removing the folder`);
+      }
+      const current = loadSettings(options.home);
+      const existing = current.customSkillRoots ?? [];
+      const next = existing.filter((r) => r.id !== id);
+      saveSettings(options.home, { ...current, customSkillRoots: next });
+      options.homes.skillRoots = options.homes.skillRoots.filter((r) => r.id !== id);
+      return engine.scan();
+    },
+    read(packId: string, skillName: string, file?: string, relativePath?: string): { files: string[]; text?: string } {
+      const skill = findSkill(options.home, packId, skillName, relativePath);
+      const files = listSkillFiles(skill.directory);
+      if (!file) return { files };
+      return { files, text: readSkillFile(skill.directory, file) };
+    },
+    status() {
+      const settings = loadSettings(options.home);
+      return {
+        profiles: loadProfiles(options.home),
+        clashes: clashes(options.home),
+        switches: loadSwitches(options.home),
+        tags: loadTags(options.home),
+        singleSkillSwitch: settings.singleSkillSwitch,
+        batchLibrarySwitch: settings.batchLibrarySwitch ?? "on",
+        customSkillRoots: settings.customSkillRoots ?? [],
+        agentDraftSave: settings.agentDraftSave ?? "app",
+      };
+    },
+    agentDraftSave(): "app" | "typed-name" {
+      return loadSettings(options.home).agentDraftSave ?? "app";
+    },
+    setAgentDraftSave(mode: "app" | "typed-name"): { agentDraftSave: "app" | "typed-name" } {
+      if (mode !== "app" && mode !== "typed-name") throw new PackdeckError("agent draft saving needs app or typed-name");
+      saveSettings(options.home, { ...loadSettings(options.home), agentDraftSave: mode });
+      return { agentDraftSave: mode };
+    },
+    setBatchLibrarySwitch(enabled: boolean): { batchLibrarySwitch: "on" | "off" } {
+      const before = loadSettings(options.home);
+      const next = enabled ? "on" : "off";
+      saveSettings(options.home, { ...before, batchLibrarySwitch: next });
+      return { batchLibrarySwitch: next };
+    },
+    setTags(key: string, tags: string[]) {
+      const k = key.trim();
+      if (!k) throw new PackdeckError("invalid skill key");
+      if (!Array.isArray(tags)) throw new PackdeckError("tags must be a list");
+      const current = loadTags(options.home);
+      const normalized = normalizeTags(tags);
+      if (normalized.length > 0) current[k] = normalized;
+      else delete current[k];
+      saveTags(options.home, current);
+      const allTags = loadTags(options.home);
+      return { key: k, tags: allTags[k] ?? [], allTags };
+    },
+    batchTags(keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) {
+      if (!Array.isArray(keys)) throw new PackdeckError("keys must be a list");
+      const uniqueKeys = [...new Set(keys.map((item) => (typeof item === "string" ? item.trim() : "")).filter(Boolean))];
+      if (uniqueKeys.length === 0) throw new PackdeckError("select at least one skill");
+      const current = loadTags(options.home);
+      if (ops.set !== undefined) {
+        if (!Array.isArray(ops.set)) throw new PackdeckError("tags must be a list");
+        const normalized = normalizeTags(ops.set);
+        for (const k of uniqueKeys) {
+          if (normalized.length > 0) current[k] = normalized;
+          else delete current[k];
+        }
+      } else {
+        const toAdd = normalizeTags(ops.add ?? []);
+        const toRemove = new Set(normalizeTags(ops.remove ?? []).map((item) => item.toLowerCase()));
+        for (const k of uniqueKeys) {
+          const existing = (current[k] ?? []).filter((item) => !toRemove.has(item.toLowerCase()));
+          const next = normalizeTags([...existing, ...toAdd]);
+          if (next.length > 0) current[k] = next;
+          else delete current[k];
+        }
+      }
+      saveTags(options.home, current);
+      return { updated: uniqueKeys.length, allTags: loadTags(options.home) };
+    },
+    setSingleSkillSwitch(enabled: boolean): ApplyReport {
+      const before = loadSettings(options.home);
+      const next = enabled ? "on" : "off";
+      saveSettings(options.home, { ...before, singleSkillSwitch: next });
+      try {
+        return apply(options.home, options, { previousSingleSkillSwitch: before.singleSkillSwitch === "on" });
+      } catch (error) {
+        saveSettings(options.home, before);
+        throw error;
+      }
+    },
+    fingerprint() {
+      return fingerprint(options.homes.skillRoots.map((root) => root.path));
+    },
+    restore() {
+      const failed = restore(options.home, options);
+      saveProfiles(options.home, loadProfiles(options.home).map((profile) => ({ ...profile, on: false })));
+      saveSwitches(options.home, []);
+      if (failed.length > 0) {
+        throw new PackdeckError(`Restored settings, but ${failed.length} quarantined folder(s) stayed in disabled: ${failed.map((f) => `${f.entry.name} (${f.error})`).join("; ")}`);
+      }
+    },
+  };
+  return {
+    ...engine,
+    add: (...args: Parameters<typeof engine.add>) => withWriteLock(options.home, () => engine.add(...args)),
+    scan: () => withWriteLock(options.home, () => engine.scan()),
+    createProfile: (...args: Parameters<typeof engine.createProfile>) => withWriteLock(options.home, () => engine.createProfile(...args)),
+    addToProfile: (...args: Parameters<typeof engine.addToProfile>) => withWriteLock(options.home, () => engine.addToProfile(...args)),
+    addManyToProfile: (...args: Parameters<typeof engine.addManyToProfile>) => withWriteLock(options.home, () => engine.addManyToProfile(...args)),
+    setTags: (...args: Parameters<typeof engine.setTags>) => withWriteLock(options.home, () => engine.setTags(...args)),
+    batchTags: (...args: Parameters<typeof engine.batchTags>) => withWriteLock(options.home, () => engine.batchTags(...args)),
+    removeFromProfile: (...args: Parameters<typeof engine.removeFromProfile>) => withWriteLock(options.home, () => engine.removeFromProfile(...args)),
+    removePack: (...args: Parameters<typeof engine.removePack>) => withWriteLock(options.home, () => engine.removePack(...args)),
+    on: (...args: Parameters<typeof engine.on>) => withWriteLock(options.home, () => engine.on(...args)),
+    off: (...args: Parameters<typeof engine.off>) => withWriteLock(options.home, () => engine.off(...args)),
+    allProfilesOff: () => withWriteLock(options.home, () => engine.allProfilesOff()),
+    packSwitch: (...args: Parameters<typeof engine.packSwitch>) => withWriteLock(options.home, () => engine.packSwitch(...args)),
+    allPacksOff: () => withWriteLock(options.home, () => engine.allPacksOff()),
+    skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => withWriteLock(options.home, () => engine.skillSwitch(...args)),
+    skillSwitchMany: (...args: Parameters<typeof engine.skillSwitchMany>) => withWriteLock(options.home, () => engine.skillSwitchMany(...args)),
+    installed: (...args: Parameters<typeof engine.installed>) => withWriteLock(options.home, () => engine.installed(...args)),
+    toggleInstalledSkill: (...args: Parameters<typeof engine.toggleInstalledSkill>) => withWriteLock(options.home, () => engine.toggleInstalledSkill(...args)),
+    toggleInstalledMany: (...args: Parameters<typeof engine.toggleInstalledMany>) => withWriteLock(options.home, () => engine.toggleInstalledMany(...args)),
+    addCustomSkillRoot: (...args: Parameters<typeof engine.addCustomSkillRoot>) => withWriteLock(options.home, () => engine.addCustomSkillRoot(...args)),
+    removeCustomSkillRoot: (...args: Parameters<typeof engine.removeCustomSkillRoot>) => withWriteLock(options.home, () => engine.removeCustomSkillRoot(...args)),
+    setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => withWriteLock(options.home, () => engine.setSingleSkillSwitch(...args)),
+    setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => withWriteLock(options.home, () => engine.setBatchLibrarySwitch(...args)),
+    restore: () => withWriteLock(options.home, () => engine.restore()),
+    stageMix: (...args: Parameters<typeof engine.stageMix>) => draftStep("stage the mix", () => engine.stageMix(...args)),
+    stageFolder: (...args: Parameters<typeof engine.stageFolder>) => draftStep("stage the folder", () => engine.stageFolder(...args)),
+    stageBuild: (...args: Parameters<typeof engine.stageBuild>) => draftStep("stage the build", () => engine.stageBuild(...args)),
+    inspectDraft: (...args: Parameters<typeof engine.inspectDraft>) => draftStep("read the draft", () => engine.inspectDraft(...args)),
+    readDraft: (...args: Parameters<typeof engine.readDraft>) => fileStep("read the draft's files", () => engine.readDraft(...args)),
+    draftRequest: (...args: Parameters<typeof engine.draftRequest>) => draftStep("make the request", () => engine.draftRequest(...args)),
+    validateDraft: (...args: Parameters<typeof engine.validateDraft>) => draftStep("validate the reply", () => engine.validateDraft(...args)),
+    confirmDraft: (...args: Parameters<typeof engine.confirmDraft>) => draftStep("save the draft as a pack", () => engine.confirmDraft(...args)),
+    cancelDraft: (...args: Parameters<typeof engine.cancelDraft>) => draftStep("cancel the draft", () => engine.cancelDraft(...args)),
+    check: (...args: Parameters<typeof engine.check>) => draftStep("check the draft", () => engine.check(...args)),
+  };
+}
+
+function record(write: () => unknown): void {
+  try { write(); } catch { /* see engine.threads: a thread write never changes a step's result */ }
+}
+
+const LOCK_WARNING = "Packdeck could not finish releasing its write lock; the next Packdeck write tries again";
+
+function withLockWarning<T>(result: T): T {
+  if (result === null || typeof result !== "object" || Array.isArray(result)) return result;
+  const earlier = (result as { cleanupWarning?: unknown }).cleanupWarning;
+  return { ...result, cleanupWarning: typeof earlier === "string" ? `${earlier}. ${LOCK_WARNING}` : LOCK_WARNING };
+}
+
+// Imports and builds keep a folder with draft.json (an import also while it is fetching); a mix keeps one file.
+// Null when there is no such draft, such as one cancelled, saved or expired.
+function findDraftKind(home: string, id: string): "import" | "build" | "mix" | null {
+  if (!/^[0-9a-f-]{36}$/.test(id)) throw new PackdeckError("invalid draft id");
+  const folder = path.join(home, "drafts", id);
+  if (fs.existsSync(path.join(folder, "running"))) return "import";
+  try {
+    return JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8")).kind === "build" ? "build" : "import";
+  } catch {
+    if (fs.existsSync(path.join(folder, "draft.json"))) return "import";
+    return fs.existsSync(path.join(home, "drafts", `${id}.json`)) ? "mix" : null;
+  }
+}
+
+function draftKind(home: string, id: string): "import" | "build" | "mix" {
+  const kind = findDraftKind(home, id);
+  if (kind === null) throw new PackdeckError("no such draft");
+  return kind;
+}
+
+// Reviews share only the chosen skills' files, shown whole, with Packdeck's current findings about those files
+// and nothing earlier. Other plugin parts stay on this computer, so the compatibility table sent covers skills only.
+function reviewRequest(home: string, id: string, kind: "import" | "build" | "mix", review: "security" | "compatibility"): DraftRequest {
+  if (kind === "mix") throw new PackdeckError("review requests are for imports and builds");
+  const found = kind === "build" ? reviewFilesOfBuild(home, id) : reviewFilesOfImport(home, id);
+  const checks = "preview" in found ? found.preview.checks : found.draft.checks;
+  const agents: AgentId[] = "preview" in found ? found.draft.agents : ["claude", "codex", "antigravity", "grok"];
+  if (found.shared.length === 0) throw new PackdeckError("no skill file in this draft can be shared for review");
+  const reply = `Save the reply, unchanged, as a JSON file and run packdeck check ${id} --review ${review} --reply <file>.`;
+  // A folder import's source is a folder on this computer, which its files may name.
+  const folders = "preview" in found || found.draft.publicSource ? [] : [found.draft.source];
+  if (review === "security") return finishRequest(home, id, "security", "security-review", { findings: findingsText(checks, found.shared.map((file) => file.path)), files: filesText(found.shared) }, found.shared, found.omitted, reply, folders);
+  const compatibility = JSON.stringify(compatibilityFor(["skills"]), null, 2);
+  return finishRequest(home, id, "compatibility", "compatibility-review", { agents: agentLabels(agents), compatibility, files: filesText(found.shared) }, found.shared, found.omitted, reply, folders);
+}
+
+export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: NetworkOptions) {
+  commandLimit(env);
+  const baseHomes = homesFromEnv(env);
+  const settings = loadSettings(baseHomes.packdeck);
+  const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
+  const allowRoots = [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...homes.skillRoots.map((root) => root.path)];
+  return openEngine({
+    home: homes.packdeck,
+    accountsHome: accountsHomeFromEnv(env),
+    agy: () => findAgy(env),
+    // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
+    claude: installedClaude(env, env.PACKDECK_CLAUDE_HOME ? path.resolve(homes.claude) : undefined),
+    homes,
+    allowRoots,
+    registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
+    runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes),
+    ...(network ? { network } : {}),
+  });
+}
+
+function pause(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+type Limit = ReturnType<typeof commandLimit>;
+type Result = { code: number; stdout: string; stderr: string };
+
+function resultOf(command: string, run: SpawnSyncReturns<string>): Result {
+  const code = (run.error as NodeJS.ErrnoException | undefined)?.code;
+  return {
+    code: typeof run.status === "number" ? run.status : 1,
+    stdout: run.stdout ?? "",
+    stderr: run.stderr || (run.error ? `spawnSync ${command} ${code ?? run.error.message}` : ""),
+  };
+}
+
+function timedOut(command: string, stdout: string): Result {
+  return { code: 1, stdout, stderr: `spawnSync ${command} ETIMEDOUT` };
+}
+
+// On macOS and Linux the command leads its own process group, so it can be stopped with everything it started.
+// A terminal's Ctrl+C reaches only Packdeck's process group. So while Packdeck holds the command, including
+// while it waits for programs the command left running, a watcher outside that group sends the group the same
+// interrupt if Packdeck stops. The watcher starts first, so the command records its group in a file for it.
+// A program can ignore the interrupt - a noninteractive shell starts background programs that way - so after a
+// grace period the watcher kills the group. Once the group is empty it removes the command's record, if the record
+// still holds only what Packdeck wrote. It acts only on a record that
+// still shows it is the one Packdeck gave it, a folder reached through no link, and on a group file Packdeck's
+// command wrote.
+const watchParent = [
+  'parent=$1; record=$2; origin=$3',
+  'mine() { [ -d "$record" ] && [ ! -h "$record" ] && [ ! -h "${record%/*}" ] && [ -f "$record/origin" ] && [ ! -h "$record/origin" ] && [ "$(cat "$record/origin")" = "$origin" ]; }',
+  // ours LIST: the record holds exactly LIST, then "origin", and is mine.
+  'ours() { [ "$(ls -A "$record" | tr "\\n" ,)" = "$1origin," ] && mine; }',
+  'while kill -0 "$parent" 2>/dev/null; do sleep 0.2; done',
+  'mine || exit',
+  // Packdeck may have stopped before the command published its group. The command starts only once it has, so
+  // moving the record away claims it: if no group file is in it then, the command never starts.
+  '[ -s "$record/group" ] || sleep 1',
+  'if [ ! -s "$record/group" ]; then',
+  '  mv "$record" "$record-claimed" 2>/dev/null || exit',
+  '  record=$record-claimed',
+  '  [ -e "$record/group" ] || { ours "" && rm -f "$record/origin" && rmdir "$record"; exit; }',
+  '  n=0; while [ ! -s "$record/group" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done',
+  '  [ -s "$record/group" ] || exit',
+  'fi',
+  // A group the watcher cannot read or recognise cannot be stopped or checked, so its record stays.
+  'mine && [ -f "$record/group" ] && [ ! -h "$record/group" ] || exit',
+  'leader=$(cat "$record/group") || exit',
+  // Group 1 would reach every process the watcher may signal.
+  'case $leader in ""|0*|*[!0-9]*|1|???????????*) exit;; esac',
+  '[ "$leader" -le 2147483647 ] || exit',
+  'group=-$leader',
+  // dash's kill reads "-INT --" as a number, so signals are named with -s.
+  'kill -s INT -- "$group" 2>/dev/null',
+  'waited=0',
+  'while kill -s 0 -- "$group" 2>/dev/null; do',
+  // Five seconds after the interrupt the group is killed; ten seconds after that the record stays, unconfirmed.
+  '  [ $waited -eq 25 ] && kill -s KILL -- "$group" 2>/dev/null',
+  '  [ $waited -eq 75 ] && exit',
+  '  sleep 0.2; waited=$((waited + 1))',
+  'done',
+  // kill also fails for a group it may not signal, so only a process list without the group shows it is gone.
+  'groups=$(ps -A -o pgid=) || exit',
+  'for each in $groups; do [ "$each" = "$leader" ] && exit; done',
+  'ours group, && [ -f "$record/group" ] && [ ! -h "$record/group" ] || exit',
+  'rm -f "$record/group" "$record/origin" && rmdir "$record"',
+].join("\n");
+const recordGroup = 'printf %s "$$" > "$0" && exec "$@"';
+
+function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string, records: string): Result {
+  const deadline = Date.now() + limit.timeout;
+  const record = newCommandRecord(records);
+  const watcher = spawn("/bin/sh", ["-c", watchParent, "packdeck", String(process.pid), record, recordOrigin(record)], { detached: true, stdio: "ignore" });
+  // A watcher that fails to start reports it here, after Packdeck has already refused to run the command.
+  watcher.on("error", () => {});
+  watcher.unref();
+  const stopped = () => {
+    watcher.kill();
+    removeCommandRecord(record);
+  };
+  if (!watcher.pid) {
+    stopped();
+    throw new PackdeckError(`Could not start ${command}: /bin/sh did not start`);
+  }
+  const run = spawnSync("/bin/sh", ["-c", recordGroup, path.join(record, "group"), command, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env,
+    detached: true,
+    ...limit,
+  });
+  // However the run ended - the command finished, hit the time limit or wrote too much output - programs it
+  // started may still be in its group and could write the agent's settings. They get what is left of the limit.
+  // If emptyGroup cannot confirm the group stopped it throws, and the watcher and record stay for a later Packdeck.
+  const finished = run.pid > 1 ? emptyGroup(run.pid, deadline, command, home) : true;
+  stopped();
+  return finished ? resultOf(command, run) : timedOut(command, run.stdout ?? "");
+}
+
+// Waits until the group is empty and says whether it emptied by the deadline; at the deadline it kills the group.
+function emptyGroup(leader: number, deadline: number, command: string, home: string): boolean {
+  // Only ESRCH shows the group is gone; a group Packdeck may not signal, or any other failure, is not confirmed.
+  const exists = () => {
+    try {
+      process.kill(-leader, 0);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+      if ((error as NodeJS.ErrnoException).code === "EPERM") return true;
+      throw new CommandStillRunning(command, home);
+    }
+  };
+  let killedAt = 0;
+  while (exists()) {
+    if (!killedAt && Date.now() >= deadline) {
+      try {
+        process.kill(-leader, "SIGKILL");
+      } catch (error) {
+        // ESRCH: the group emptied just now. Anything else leaves it unconfirmed.
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw new CommandStillRunning(command, home);
+      }
+      killedAt = Date.now();
+    }
+    if (killedAt && Date.now() - killedAt >= 10_000) throw new CommandStillRunning(command, home);
+    pause(50);
+  }
+  return !killedAt;
+}
+
+// Windows has no process groups, so the command runs in a job object. It starts suspended and joins the job
+// before it runs; every program it starts joins the job too and cannot leave it. The launcher waits until the job
+// holds no process, and at the time limit ends the whole job and waits for that. The job also ends if the launcher
+// itself is stopped. Packdeck tracks nothing by process id. The job is named, so a later Packdeck can tell whether
+// it still holds a program, and the launcher writes how the command ended to a file only once that is confirmed:
+// "exited", "stopped" at the time limit or on a cancel, or "not-started", also when the cancel marker was already
+// there at the check just before the command would be let run. A launcher that ends any other way confirms nothing.
+export const jobLauncher = `$ErrorActionPreference = 'Stop'
+# Progress records would reach the command's error output, which Packdeck reads.
+$ProgressPreference = 'SilentlyContinue'
+$line = $env:PACKDECK_JOB_LINE
+$limit = [uint32]$env:PACKDECK_JOB_LIMIT
+$name = $env:PACKDECK_JOB_NAME
+$result = $env:PACKDECK_JOB_RESULT
+$cancel = $env:PACKDECK_JOB_CANCEL
+$endWithCommand = $env:PACKDECK_JOB_END_WITH_COMMAND -eq '1'
+$record = [IO.Path]::GetDirectoryName($result)
+foreach ($key in 'PACKDECK_JOB_LINE', 'PACKDECK_JOB_LIMIT', 'PACKDECK_JOB_NAME', 'PACKDECK_JOB_RESULT', 'PACKDECK_JOB_CANCEL', 'PACKDECK_JOB_END_WITH_COMMAND') {
+  [Environment]::SetEnvironmentVariable($key, $null)
+}
+try {
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+public static class PackdeckJob {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct StartupInfo {
+    public int cb; public string reserved, desktop, title;
+    public int x, y, width, height, columns, rows, fill, flags;
+    public short show, reserved2; public IntPtr reserved3, input, output, error;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct ProcessInfo { public IntPtr process, thread; public int processId, threadId; }
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool CreateProcess(string application, StringBuilder line, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, int flags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInfo info);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool TerminateJobObject(IntPtr job, uint code);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool TerminateProcess(IntPtr process, uint code);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
+  [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr thread);
+  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+  [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+  [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int which);
+
+  // 0 when the job emptied by itself, 1 when it was ended at the time limit and emptied, 2 when it did not empty.
+  public static int Outcome;
+  // True from the command's start until the launcher confirms it and everything it started have stopped.
+  public static bool Running;
+  // True when a cancel came before the command ran any of its own code.
+  public static bool NeverRan;
+
+  static bool Empty(IntPtr job, IntPtr accounting) {
+    // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1) holds ActiveProcesses at byte 40.
+    if (!QueryInformationJobObject(job, 1, accounting, 48, IntPtr.Zero)) throw new Win32Exception();
+    return Marshal.ReadInt32(accounting, 40) == 0;
+  }
+
+  // cancel, when set, names a file whose appearance ends the whole job; endWithCommand ends whatever the command
+  // left running as soon as the command itself exits. Settings commands set neither.
+  public static int Run(string line, uint limit, string name, string record, string cancel, bool endWithCommand) {
+    if (string.IsNullOrEmpty(cancel)) cancel = null;
+    Stopwatch clock = Stopwatch.StartNew();
+    IntPtr job = CreateJobObject(IntPtr.Zero, name);
+    if (job == IntPtr.Zero) throw new Win32Exception();
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9): LimitFlags at byte 16, KILL_ON_JOB_CLOSE, so a stopped
+    // launcher takes the job with it.
+    int size = IntPtr.Size == 8 ? 144 : 112;
+    IntPtr limits = Marshal.AllocHGlobal(size);
+    for (int offset = 0; offset < size; offset += 4) Marshal.WriteInt32(limits, offset, 0);
+    Marshal.WriteInt32(limits, 16, 0x2000);
+    if (!SetInformationJobObject(job, 9, limits, size)) throw new Win32Exception();
+    StartupInfo startup = new StartupInfo();
+    startup.cb = Marshal.SizeOf(startup);
+    startup.flags = 0x100; // STARTF_USESTDHANDLES: the command writes to the pipes Packdeck reads.
+    startup.input = GetStdHandle(-10);
+    startup.output = GetStdHandle(-11);
+    startup.error = GetStdHandle(-12);
+    ProcessInfo info;
+    // CREATE_SUSPENDED, so the command cannot start a program before it is in the job.
+    if (!CreateProcess(null, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, true, 0x4, IntPtr.Zero, null, ref startup, out info)) throw new Win32Exception();
+    Running = true;
+    if (!AssignProcessToJobObject(job, info.process)) {
+      int error = Marshal.GetLastWin32Error();
+      // Still suspended, so it started nothing; it has stopped once its exit is seen.
+      if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
+      throw new Win32Exception(error);
+    }
+    // "started" tells a later Packdeck the command ran. A later Packdeck moves the record of a launcher whose job
+    // it does not find, and then "started" cannot be written, so the command never runs; once the job exists, a
+    // later Packdeck refuses.
+    try {
+      // With the launcher's session, the only one where a later Packdeck can find its job.
+      File.WriteAllText(Path.Combine(record, "started"), Process.GetCurrentProcess().SessionId.ToString());
+    } catch {
+      if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
+      throw;
+    }
+    // This check acts only on a cancel marker present when it runs. Packdeck's cancel is a file it never removes,
+    // so a marker written earlier, even while PowerShell was still starting, is still here, and the command stays
+    // suspended without running any of its own code; the wait below then ends the job. A marker written after
+    // this check, even before ResumeThread, does not stop the command from running; the wait below acts on it and
+    // ends the job.
+    if (cancel != null && File.Exists(cancel)) NeverRan = true;
+    else ResumeThread(info.thread);
+    IntPtr accounting = Marshal.AllocHGlobal(48);
+    uint code = 1;
+    bool exited;
+    if (cancel == null) {
+      exited = WaitForSingleObject(info.process, limit) == 0;
+    } else {
+      exited = false;
+      while (clock.ElapsedMilliseconds < limit && !File.Exists(cancel)) {
+        if (WaitForSingleObject(info.process, 50) == 0) { exited = true; break; }
+      }
+    }
+    if (exited && endWithCommand) {
+      GetExitCodeProcess(info.process, out code);
+      TerminateJobObject(job, 1);
+      for (int waited = 0; waited <= 10000; waited += 50) {
+        if (Empty(job, accounting)) {
+          Running = false;
+          return unchecked((int)code);
+        }
+        Thread.Sleep(50);
+      }
+      Outcome = 2;
+      return 1;
+    }
+    // The command's own exit does not end the wait: a program it started may still write settings.
+    if (exited) {
+      GetExitCodeProcess(info.process, out code);
+      while (clock.ElapsedMilliseconds < limit) {
+        if (Empty(job, accounting)) {
+          Running = false;
+          return unchecked((int)code);
+        }
+        Thread.Sleep(50);
+      }
+    }
+    TerminateJobObject(job, 1);
+    for (int waited = 0; waited <= 10000; waited += 50) {
+      if (Empty(job, accounting)) {
+        Running = false;
+        Outcome = 1;
+        return 1;
+      }
+      Thread.Sleep(50);
+    }
+    Outcome = 2;
+    return 1;
+  }
+}
+'@
+  $code = [PackdeckJob]::Run($line, $limit, $name, $record, $cancel, $endWithCommand)
+} catch {
+  # PowerShell would write the error as XML, since its error output is a pipe.
+  $message = $_.Exception.GetBaseException().Message
+  # Add-Type itself may have failed, before the class exists.
+  if (([Management.Automation.PSTypeName]'PackdeckJob').Type -and [PackdeckJob]::Running) {
+    [Console]::Error.WriteLine("Could not confirm that $line stopped: $message")
+    exit 1
+  }
+  [Console]::Error.WriteLine("Could not start $line" + ': ' + $message)
+  [IO.File]::WriteAllText($result, 'not-started')
+  exit 1
+}
+if ([PackdeckJob]::Running -or [PackdeckJob]::Outcome -eq 2) { exit 1 }
+if ([PackdeckJob]::Outcome -eq 1 -and [PackdeckJob]::NeverRan) {
+  [IO.File]::WriteAllText($result, 'not-started')
+  exit 1
+}
+if ([PackdeckJob]::Outcome -eq 1) {
+  [IO.File]::WriteAllText($result, 'stopped')
+  exit 1
+}
+[IO.File]::WriteAllText($result, 'exited')
+exit $code
+`;
+
+export function quoteWindowsArgument(argument: string): string {
+  if (argument !== "" && !/[\s"]/.test(argument)) return argument;
+  return `"${argument.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+function isFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// The environment for the job launcher: none of its own controls is inherited in any spelling, so each caller's
+// launcher waits as that caller sets it, whatever Packdeck itself was started with.
+export function launcherEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return windowsEnv(Object.fromEntries(Object.entries(env).filter(([name]) => !name.toUpperCase().startsWith("PACKDECK_JOB_"))));
+}
+
+// Windows variable names ignore case. When two names differ only in case, Node passes a child the first in
+// sorted order, so the launcher, its command and the PATH lookup below all use that one.
+function windowsEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const seen = new Set<string>();
+  const kept: NodeJS.ProcessEnv = {};
+  for (const key of Object.keys(env).sort()) {
+    if (seen.has(key.toUpperCase()) || env[key] === undefined) continue;
+    seen.add(key.toUpperCase());
+    kept[key] = env[key];
+  }
+  return kept;
+}
+
+// Finds the command on PATH as Windows starts programs, and gives the command line that starts it.
+function windowsCommandLine(command: string, args: string[], env: NodeJS.ProcessEnv): string {
+  const pathKey = Object.keys(env).find((key) => key.toUpperCase() === "PATH");
+  for (const dir of (pathKey ? env[pathKey] ?? "" : "").split(";").filter(Boolean)) {
+    for (const extension of [".com", ".exe"]) {
+      const file = path.join(dir, command + extension);
+      if (isFile(file)) return [file, ...args].map(quoteWindowsArgument).join(" ");
+    }
+  }
+  // The npm Windows launcher is a command script, not an executable. Only fixed plugin arguments reach it.
+  if (command === "codex" && args.every((arg) => /^[a-z0-9@-]+$/.test(arg))) {
+    const cmd = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
+    return [cmd, "/d", "/c", "codex.cmd", ...args].map(quoteWindowsArgument).join(" ");
+  }
+  // Not on PATH: Windows searches its own folders too, and the launcher reports a command it cannot find.
+  return [command, ...args].map(quoteWindowsArgument).join(" ");
+}
+
+function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string, records: string): Result {
+  const childEnv = launcherEnv(env);
+  const line = windowsCommandLine(command, args, childEnv);
+  const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const record = newCommandRecord(records);
+  const name = `Local\\packdeck-${randomUUID()}`;
+  try {
+    fs.writeFileSync(path.join(record, "job"), name);
+  } catch (error) {
+    removeCommandRecord(record);
+    throw error;
+  }
+  const result = path.join(record, "result");
+  const run = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    // The job's wait takes milliseconds up to 0xFFFFFFFE; 0xFFFFFFFF would mean no limit.
+    env: { ...childEnv, PACKDECK_JOB_LINE: line, PACKDECK_JOB_LIMIT: String(Math.min(limit.timeout, 0xfffffffe)), PACKDECK_JOB_NAME: name, PACKDECK_JOB_RESULT: result },
+    // The launcher keeps the time limit; this one only ends a launcher that never answers.
+    timeout: limit.timeout + 60_000,
+    killSignal: limit.killSignal,
+  });
+  let outcome = "not-started";
+  // A launcher that never started ran nothing. Otherwise only the launcher's written result confirms the job
+  // emptied: a launcher that was stopped, for running too long or writing too much output, or that ended abruptly,
+  // can leave an exit status without confirming it.
+  if (run.pid) {
+    try {
+      outcome = fs.readFileSync(result, "utf8");
+    } catch {
+      outcome = "";
+    }
+  }
+  if (!["exited", "stopped", "not-started"].includes(outcome)) throw new CommandStillRunning(command, home);
+  removeCommandRecord(record);
+  return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
+}
+
+export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
+  const homeEnv = (override: string, native: string, home: string) =>
+    env[override] ? { ...env, [native]: path.resolve(home) } : env;
+  const agentEnvs = new Map([
+    ["claude", homeEnv("PACKDECK_CLAUDE_HOME", "CLAUDE_CONFIG_DIR", homes.claude)],
+    ["codex", homeEnv("PACKDECK_CODEX_HOME", "CODEX_HOME", homes.codex)],
+  ]);
+  // The folder each agent's command writes its settings in.
+  const agentHomes = new Map([["claude", homes.claude], ["codex", homes.codex]]);
+  return {
+    run(command: string, args: string[]): Result {
+      const run = process.platform === "win32" ? runInJob : runInGroup;
+      return run(command, args, agentEnvs.get(command) ?? process.env, commandLimit(env), agentHomes.get(command) ?? homes.gemini, homes.packdeck);
+    },
+  };
+}
+
+function setProfile(options: EngineOptions, name: string, on: boolean): ApplyReport {
+  const profiles = loadProfiles(options.home);
+  const profile = profiles.find((item) => item.name === name);
+  if (!profile) throw new PackdeckError(`no profile ${name}`);
+  profile.on = on;
+  const report = apply(options.home, options, { profiles });
+  saveProfiles(options.home, profiles);
+  return report;
+}
+
+function findSkill(home: string, packId: string, skillName: string, relativePath?: string): SkillRecord {
+  const pack = loadPacks(home).find((item) => item.id === packId);
+  if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
+  const skill = pack.skills.find((item) => item.name === skillName && (!relativePath || item.relativePath === relativePath));
+  if (!skill) throw new PackdeckError(`no skill ${skillName} in ${packId}`);
+  return skill;
+}
+
+function fileHash(skill: SkillRecord): string {
+  const file = path.join(skill.directory, "SKILL.md");
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : skill.directory;
+}
+
+function hasProfileMember(profile: Profile, item: { packId: string; skillName?: string; relativePath?: string }): boolean {
+  if (item.skillName === undefined) {
+    return profile.members.some((m) => m.packId === item.packId && m.skillName === undefined);
+  }
+  return profile.members.some((m) => m.packId === item.packId && (m.skillName === undefined || m.skillName === item.skillName));
+}
+
+function appendProfileMember(profile: Profile, item: { packId: string; skillName?: string; relativePath?: string }): void {
+  profile.members.push(
+    item.skillName === undefined
+      ? { packId: item.packId }
+      : item.relativePath === undefined
+        ? { packId: item.packId, skillName: item.skillName }
+        : { packId: item.packId, skillName: item.skillName, relativePath: item.relativePath },
+  );
+}
+
+export type { Homes };

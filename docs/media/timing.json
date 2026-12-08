@@ -1,0 +1,143 @@
+{
+  "version": 1,
+  "totalDurationSec": 70,
+  "endCardAt": 64.5,
+  "sampleRateHz": 48000,
+  "narration": {
+    "model": "gemini-2.5-pro-preview-tts",
+    "voice": "Charon",
+    "wordCount": 150
+  },
+  "music": {
+    "included": true,
+    "model": "lyria-realtime-exp",
+    "route": "bidi-ws-v1alpha",
+    "mode": "single-continuous-span",
+    "rawDurationSec": 76,
+    "startTrimSec": 1.5,
+    "fadeInSec": 2,
+    "fadeOutSec": 3.5,
+    "targetLufs": -26
+  },
+  "scenes": [
+    {
+      "index": 1,
+      "id": "title",
+      "name": "Title",
+      "start": 0,
+      "end": 4.919,
+      "duration": 4.919,
+      "speechStart": 0.67,
+      "speechEnd": 4.536,
+      "speechDuration": 3.866,
+      "storyboardTarget": {
+        "start": 0,
+        "end": 6
+      },
+      "wordCount": 13,
+      "text": "Your coding agents are only as good as the skills you give them."
+    },
+    {
+      "index": 2,
+      "id": "the-problem",
+      "name": "The problem",
+      "start": 4.919,
+      "end": 17.018,
+      "duration": 12.099,
+      "speechStart": 5.303,
+      "speechEnd": 16.733,
+      "speechDuration": 11.43,
+      "storyboardTarget": {
+        "start": 6,
+        "end": 16
+      },
+      "wordCount": 25,
+      "text": "But skills pile up in different folders for Claude Code, Codex, Antigravity, Grok Build, and more, and switching them by hand means editing settings files."
+    },
+    {
+      "index": 3,
+      "id": "skills-hub-and-toggle",
+      "name": "Skills hub and toggle",
+      "start": 17.018,
+      "end": 30.602,
+      "duration": 13.584,
+      "speechStart": 17.304,
+      "speechEnd": 30.198,
+      "speechDuration": 12.894,
+      "storyboardTarget": {
+        "start": 16,
+        "end": 30
+      },
+      "wordCount": 32,
+      "text": "Packdeck scans the skills installed on your computer and shows them in one place. Filter by agent, read a skill, and switch it on or off for each agent with one click."
+    },
+    {
+      "index": 4,
+      "id": "stack-profiles",
+      "name": "Stack profiles",
+      "start": 30.602,
+      "end": 43.026,
+      "duration": 12.424,
+      "speechStart": 31.005,
+      "speechEnd": 42.603,
+      "speechDuration": 11.598,
+      "storyboardTarget": {
+        "start": 30,
+        "end": 42
+      },
+      "wordCount": 27,
+      "text": "Group skills into profiles and stack them. Turn on Daily for everyday work, add Review when you need it, and Packdeck warns you when two profiles clash."
+    },
+    {
+      "index": 5,
+      "id": "add-a-pack",
+      "name": "Add a pack",
+      "start": 43.026,
+      "end": 52.383,
+      "duration": 9.357,
+      "speechStart": 43.45,
+      "speechEnd": 50.822,
+      "speechDuration": 7.372,
+      "storyboardTarget": {
+        "start": 42,
+        "end": 52
+      },
+      "wordCount": 20,
+      "text": "Add a pack from a link or a folder. Packdeck checks it and shows each skill before you save it."
+    },
+    {
+      "index": 6,
+      "id": "cli",
+      "name": "CLI",
+      "start": 52.383,
+      "end": 58.582,
+      "duration": 6.199,
+      "speechStart": 52.797,
+      "speechEnd": 58.196,
+      "speechDuration": 5.399,
+      "storyboardTarget": {
+        "start": 52,
+        "end": 60
+      },
+      "wordCount": 13,
+      "text": "Prefer the terminal? The packdeck command runs the same engine as the app."
+    },
+    {
+      "index": 7,
+      "id": "restore-and-end",
+      "name": "Restore and end",
+      "start": 58.582,
+      "end": 70,
+      "duration": 11.418,
+      "speechStart": 58.969,
+      "speechEnd": 68.274,
+      "speechDuration": 9.305,
+      "storyboardTarget": {
+        "start": 60,
+        "end": 70
+      },
+      "wordCount": 20,
+      "text": "And restore puts every setting Packdeck changed back the way it was. Packdeck is free and open source on GitHub."
+    }
+  ]
+}

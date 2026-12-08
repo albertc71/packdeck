@@ -1,0 +1,947 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { createHash } from 'node:crypto';
+import { JSDOM } from 'jsdom';
+import { openEngine } from '../src/engine.ts';
+import { createPanelRequests } from '../src/panel-requests.ts';
+import { EFFECTS } from '../src/apply.ts';
+
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const fixtures = path.join(root, 'test', 'fixtures');
+// The tests drive the panel the app ships, built once for this file by the build step that writes dist/panel, into a
+// scratch folder so a desktop build or end-to-end run going on at the same time keeps its own dist.
+const panel = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-build-'));
+process.on('exit', () => fs.rmSync(panel, { recursive: true, force: true }));
+execFileSync(process.execPath, [path.join(root, 'desktop', 'build.mjs'), '--panel', panel], { stdio: ['ignore', 'ignore', 'inherit'] });
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+async function setup(t: import('node:test').TestContext, answer: (name: string, result: any, input: any) => any = (_name, result) => result) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-dom-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
+  for (const [home, file, fixture] of [[homes.claude, 'settings.json', 'claude-settings.json'], [homes.codex, 'config.toml', 'codex-config.toml'], [homes.gemini, 'config.json', 'gemini-config.json'], [homes.gemini, 'skills.json', 'gemini-skills.json'], [homes.grok, 'config.toml', 'grok-config.toml']]) {
+    fs.mkdirSync(home, { recursive: true }); fs.copyFileSync(path.join(fixtures, 'settings', fixture), path.join(home, file));
+  }
+  const pack = path.join(dir, 'matt'); fs.cpSync(path.join(fixtures, 'matt'), pack, { recursive: true });
+  fs.copyFileSync(path.join(fixtures, 'settings', 'claude-settings.json'), path.join(pack, 'skills', 'tdd', 'settings.json'));
+  const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }));
+  requests['packdeck.add']({ source: pack, folders: [] });
+  requests['packdeck.add']({ source: path.join(fixtures, 'pstack'), folders: [] });
+  const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
+  if (!dom.window.requestAnimationFrame) {
+    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+    dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
+  }
+  t.after(() => dom.window.close());
+  let snapshotGate: Promise<void> | undefined;
+  dom.window.packdeckRequest = async (name: keyof typeof requests, input: never) => {
+    const result = answer(name, requests[name](input), input);
+    if (name === 'packdeck.snapshot' && snapshotGate) await snapshotGate;
+    return result;
+  };
+  const holdSnapshot = () => { let release!: () => void; snapshotGate = new Promise<void>(resolve => { release = resolve; }); return () => { snapshotGate = undefined; release(); }; };
+  dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
+  const doc = dom.window.document;
+  // React draws the first screen on a timer, then asks for the first snapshot.
+  for (let i = 0; !doc.querySelector('#app[aria-busy=false] #content button'); i++) {
+    assert.ok(i < 500, 'The panel draws its first screen');
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+  // Buttons are found by their visible text, or by their accessible name when they show only an icon.
+  const button = (text: string) => { const found = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === text || node.getAttribute('aria-label') === text); assert.ok(found, `Button ${text} exists`); return found; };
+  const nav = (view: string) => {
+    const target = view === 'library' || view === 'installed' ? 'skills' : view;
+    const found = doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${target}"]`);
+    assert.ok(found, `Section ${view} exists`);
+    found.click();
+    if (view === 'library') {
+      const packsBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'By Harness / Pack');
+      packsBtn?.click();
+    } else if (view === 'installed') {
+      const allBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'All Skills');
+      allBtn?.click();
+    }
+  };
+  const row = (name: string) => { const found = [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main')].find(node => node.querySelector('b')?.textContent === name); assert.ok(found, `Row ${name} exists`); return found; };
+  // React wraps each input's value setter to track changes, so a test types through the prototype's setter, as the
+  // browser does for a keypress; setting input.value directly would look like no change to React.
+  const type = (input: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    const proto = input instanceof dom.window.HTMLTextAreaElement ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  };
+  // AI Studio reads a thread and its draft after each answer, outside the busy request; this waits for what it draws.
+  const until = async (what: string, ready: () => unknown) => {
+    for (let i = 0; !ready(); i++) { assert.ok(i < 500, what); await new Promise(resolve => setTimeout(resolve, 2)); }
+  };
+  // Add from link with a folder: the Review composer stages it, and its checks are ready once Save is drawn.
+  const stage = async (source: string) => {
+    button('Add from link').click();
+    type(doc.querySelector<HTMLInputElement>('#input-source')!, source);
+    button('Stage for review').click();
+    await until('the staged folder shows its review', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Save to library'));
+  };
+  return { dir, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until, stage };
+}
+
+test('sidebar groups collisions from multiple shared skills', async t => {
+  const { requests, doc, button, tick } = await setup(t);
+  for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
+  button('Refresh').click(); await tick();
+  const warnings = doc.querySelectorAll('#messages .warn');
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0].textContent!, /blast-radius/); assert.match(warnings[0].textContent!, /tdd/);
+  assert.ok(button('Inspect Daily')); assert.equal(doc.querySelectorAll('#nav button').length, 4);
+});
+
+// The approved revamp plan found the clash notice's Inspect stuck disabled after a request that cleared another notice:
+// the notices were redrawn while the request ran and kept that drawing once it finished.
+test('clash Inspect stays available after another request and opens the first clashing profile', async t => {
+  const { requests, doc, button, nav, tick } = await setup(t);
+  for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
+  button('Refresh').click(); await tick();
+  button('New profile').click(); button('Create').click(); await tick();
+  assert.match(doc.querySelector('#messages .error')!.textContent!, /Enter a profile name/);
+  nav('library'); button('Refresh').click(); await tick();
+  assert.ok(!doc.querySelector('#messages .error'), 'no error notice');
+  const inspect = button('Inspect Daily');
+  assert.equal(inspect.disabled, false);
+  inspect.click();
+  assert.equal(doc.querySelector('#nav [aria-current=page]')?.getAttribute('data-focus-key'), 'nav:profiles');
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'Daily');
+});
+
+test('reader preserves non-Markdown file text in raw mode', async t => {
+  const { doc, button, nav, row, tick } = await setup(t);
+  nav('library'); row('matt').click(); button('tdd').click(); await tick();
+  button('Files').click();
+  button('settings.json').click(); await tick();
+  const expected = fs.readFileSync(path.join(fixtures, 'settings', 'claude-settings.json'), 'utf8');
+  assert.equal(doc.querySelector('.document pre')?.textContent, expected);
+});
+
+test('sidebar retains keyboard focus and does not reannounce unchanged clashes during search', async t => {
+  const { requests, doc, button, nav, tick, type } = await setup(t);
+  for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
+  button('Refresh').click(); await tick(); nav('library');
+  const filter = button('Installed'); filter.focus(); filter.click();
+  assert.equal(doc.activeElement?.textContent, 'Installed');
+  const message = doc.querySelector('#messages .warn'); assert.ok(message);
+  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.focus(); type(search, 'tdd');
+  assert.equal(doc.activeElement?.getAttribute('aria-label'), 'Search packs and skills');
+  // Comparing DOM nodes by identity keeps a failure short: assert.equal would print both jsdom trees and run out of memory.
+  assert.ok(doc.querySelector('#messages .warn') === message, 'the clash notice keeps its element');
+  assert.ok(doc.querySelector('nav[aria-label="Packdeck sections"]'));
+});
+
+test('search and profile selection retain focus while a request is pending', async t => {
+  const { requests, doc, button, nav, tick, holdSnapshot, type } = await setup(t);
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  requests['packdeck.profile.create']({ name: 'Review' });
+  button('Refresh').click(); await tick(); nav('library');
+  const release = holdSnapshot();
+  button('Refresh').click(); await tick();
+  try {
+    let search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
+    search.focus();
+    for (const value of ['t', 'td', 'tdd']) {
+      type(search, value);
+      search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
+      assert.ok(doc.activeElement === search, `focus stays on the search box after typing ${value}`);
+      assert.equal(search.value, value);
+    }
+    let select = doc.querySelector<HTMLSelectElement>('select[aria-label="Profile to add to"]')!;
+    select.focus(); select.value = 'Review'; select.dispatchEvent(new doc.defaultView!.Event('change', { bubbles: true }));
+    select = doc.querySelector<HTMLSelectElement>('select[aria-label="Profile to add to"]')!;
+    assert.ok(doc.activeElement === select, 'focus stays on the profile select');
+    assert.equal(select.value, 'Review');
+  } finally { release(); await tick(); }
+});
+
+test('profile and pack summaries count skills and whole packs in the singular and plural', async t => {
+  const { requests, doc, button, nav, row, tick } = await setup(t);
+  const ponytail = requests['packdeck.add']({ source: path.join(fixtures, 'ponytail'), folders: [] }).id;
+  requests['packdeck.profile.create']({ name: 'Daily' }); requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
+  requests['packdeck.profile.create']({ name: 'Review' }); requests['packdeck.profile.add']({ name: 'Review', pack: 'pstack' });
+  button('Refresh').click(); await tick();
+  const summary = () => doc.querySelector('.detail-head .sub')?.textContent;
+  row('Daily').click(); assert.equal(summary(), '1 skill · 0 whole packs');
+  row('Review').click(); assert.equal(summary(), '2 skills · 1 whole pack');
+  nav('library');
+  const pack = (id: string) => row(id).querySelector('.sub')?.textContent;
+  assert.match(pack(ponytail)!, / · 1 skill$/);
+  assert.match(pack('matt')!, / · 2 skills$/);
+});
+
+// The approved panel tells people which agents to reload after a restore: one chip per agent Packdeck switches.
+test('restore shows the reload guidance', async t => {
+  const { doc, button, nav, tick } = await setup(t);
+  nav('settings'); button('Restore settings').click(); button('Confirm restore').click(); await tick();
+  const chips = [...doc.querySelectorAll('#messages .info .chip')].map(chip => `${chip.firstChild?.textContent}: ${chip.getAttribute('title')}`);
+  assert.deepEqual(chips, EFFECTS.filter(effect => !effect.startsWith('Grok Build: ')));
+  button('Dismiss reload notice').click();
+  assert.ok(!doc.querySelector('#messages .info'), 'no reload notice');
+});
+
+// Copy must not replace the clipboard with nothing after a file failed to load.
+test('reader Copy is off after a failed read and on for a loaded file', async t => {
+  const { dir, doc, button, nav, row, tick } = await setup(t);
+  nav('library'); row('matt').click(); button('tdd').click(); await tick();
+  assert.equal(button('Copy').disabled, false);
+  const copy = fs.readdirSync(path.join(dir, 'packdeck', 'library'), { recursive: true, encoding: 'utf8' }).find(file => file.endsWith('settings.json'))!;
+  fs.rmSync(path.join(dir, 'packdeck', 'library', copy));
+  button('Files').click();
+  button('settings.json').click(); await tick();
+  assert.match(doc.querySelector('#messages .error')!.textContent!, /no file settings\.json/);
+  assert.equal(button('Copy').disabled, true);
+});
+
+// The engine appends long warnings that start with an agent's name to the same effects list as the reload steps
+// (registerCodex in src/apply.ts). A warning is not a reload step: it must reach the plain notice whole and add no chip.
+test('switching keeps agent warnings out of the reload chips', async t => {
+  const warning = 'Codex: reported installing matt, but Packdeck found no copy of it in the Codex home /home/me/.codex, so Packdeck does not manage it and packdeck restore will not uninstall it';
+  const addWarning = (report: { effects: string[] }) => ({ ...report, effects: [...report.effects, warning] });
+  const { requests, doc, row, tick } = await setup(t, (name, result) => name !== 'packdeck.profile.switch' ? result : result.report ? { ...result, report: addWarning(result.report) } : addWarning(result));
+  requests['packdeck.profile.create']({ name: 'Daily' }); requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt' });
+  doc.querySelector<HTMLButtonElement>('[aria-label="Refresh"]')!.click(); await tick();
+  row('Daily').closest('li')!.querySelector<HTMLButtonElement>('[role=switch]')!.click(); await tick();
+  const chips = [...doc.querySelectorAll('#messages .info .chip')].map(chip => `${chip.firstChild?.textContent}: ${chip.getAttribute('title')}`);
+  assert.deepEqual(chips, EFFECTS.filter(effect => !effect.startsWith('Grok Build: ')));
+  assert.equal(doc.querySelector('#messages .notice:not(.info):not(.warn):not(.error) .text')?.textContent, warning);
+});
+
+// Library rows show each skill's description from its SKILL.md front matter, as the approved preview does.
+test('library skill rows show the description from each SKILL.md', async t => {
+  const { doc, nav, row, tick } = await setup(t);
+  nav('library'); row('matt').click(); await tick(); await tick();
+  const expected = fs.readFileSync(path.join(fixtures, 'matt', 'skills', 'tdd', 'SKILL.md'), 'utf8').match(/^description: (.*)$/m)![1];
+  const tdd = [...doc.querySelectorAll('.detail tr')].find(tr => tr.querySelector('.link')?.textContent === 'tdd');
+  assert.equal(tdd?.querySelector('.sub')?.textContent, expected);
+});
+
+// The library copy of a skill file, which the panel reads, rather than the source folder it was added from.
+const libraryFile = (dir: string, pack: string, file: string) => {
+  const found = fs.readdirSync(path.join(dir, 'packdeck', 'library'), { recursive: true, encoding: 'utf8' }).filter(item => item.split(path.sep).includes(pack) && item.endsWith(file));
+  assert.equal(found.length, 1, `One library copy of ${pack} ${file}`);
+  return path.join(dir, 'packdeck', 'library', found[0]);
+};
+const descriptionOf = (doc: Document, skill: string) => [...doc.querySelectorAll('.detail tr')].find(tr => tr.querySelector('.link')?.textContent === skill)?.querySelector('.sub')?.textContent;
+
+// Skill authors write long descriptions as YAML > or | blocks; the row shows the text, never the block marker.
+test('library rows read folded and literal descriptions', async t => {
+  const { dir, doc, nav, row, tick } = await setup(t);
+  const set = (pack: string, skill: string, description: string) => { const file = libraryFile(dir, pack, path.join(skill, 'SKILL.md')); fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^description: .*$/m, description)); };
+  set('matt', 'tdd', 'description: >-\n  Test-driven development.\n  Use when the user wants to build features test-first.');
+  set('matt', 'grill-with-docs', 'description: |\n  Grill a plan against the docs.\n  Then write code.');
+  set('pstack', 'blast-radius', 'description: > # what a change reaches\n  Map what a change reaches.');
+  nav('library'); row('matt').click(); await tick(); await tick(); await tick();
+  assert.equal(descriptionOf(doc, 'tdd'), 'Test-driven development. Use when the user wants to build features test-first.');
+  assert.equal(descriptionOf(doc, 'grill-with-docs'), 'Grill a plan against the docs.\nThen write code.');
+  row('pstack').click(); for (let i = 0; i < 8; i++) await tick();
+  assert.equal(descriptionOf(doc, 'blast-radius'), 'Map what a change reaches.');
+});
+
+// Refresh must show what SKILL.md says now, as the reader does.
+test('refresh shows a changed skill description', async t => {
+  const { dir, doc, button, nav, row, tick } = await setup(t);
+  nav('library'); row('matt').click(); await tick(); await tick();
+  assert.equal(descriptionOf(doc, 'tdd'), 'Test-driven development. Use when the user wants to build features or fix bugs test-first.');
+  const file = libraryFile(dir, 'matt', path.join('tdd', 'SKILL.md'));
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^description: .*$/m, 'description: Write the failing test first.'));
+  button('Refresh').click(); await tick(); await tick(); await tick();
+  assert.equal(descriptionOf(doc, 'tdd'), 'Write the failing test first.');
+});
+
+// Description reads share the engine with foreground requests, so only rows on screen are read, and an arriving
+// description fills in its row without rebuilding the controls around it.
+test('library reads descriptions only for rows on screen and keeps the search box', async t => {
+  const reads: string[] = [];
+  const { doc, nav, tick, type } = await setup(t, (name, result, input) => { if (name === 'packdeck.read' && input.file === 'SKILL.md') reads.push(`${input.pack}/${input.skill}`); return result; });
+  nav('library');
+  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.focus(); type(search, 'blast');
+  const box = doc.querySelector('input[type=search]');
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(reads.filter(read => read.startsWith('pstack/')), ['pstack/blast-radius']);
+  assert.ok(reads.filter(read => read.startsWith('matt/')).length <= 1, 'Leaving matt stops its reads');
+  assert.equal(descriptionOf(doc, 'blast-radius'), fs.readFileSync(path.join(fixtures, 'pstack', 'skills', 'blast-radius', 'SKILL.md'), 'utf8').match(/^description: (.*)$/m)![1]);
+  assert.ok(doc.querySelector('input[type=search]') === box, 'the search box keeps its element');
+  assert.ok(doc.activeElement === box, 'focus stays on the search box');
+});
+
+// The reader's switch is Packdeck's own override; whether agents load the skill also depends on the profiles.
+test('reader labels the skill switch as Packdeck override', async t => {
+  const { doc, button, nav, row, tick } = await setup(t);
+  nav('library'); row('matt').click(); button('tdd').click(); await tick();
+  button('Agents & Security').click();
+  const label = () => doc.querySelector('.inspector-override-status')?.textContent;
+  assert.equal(label(), 'No Packdeck switch: profiles decide');
+  button('Switch tdd').click(); await tick(); await tick();
+  assert.equal(label(), 'Packdeck switched it off');
+});
+
+// Selecting a row low in a long list, or opening a confirmation, redraws the panes; they stay where they were.
+test('panes keep their scroll position across redraws of the same view', async t => {
+  const { doc, button, nav, row, type } = await setup(t);
+  nav('library');
+  doc.querySelector('.rows')!.scrollTop = 140; doc.querySelector('.detail')!.scrollTop = 90;
+  row('pstack').click();
+  assert.equal(doc.querySelector('.rows')!.scrollTop, 140);
+  assert.equal(doc.querySelector('.detail')!.scrollTop, 0);
+  nav('settings'); doc.querySelector('.settings')!.scrollTop = 200;
+  button('Restore settings').click();
+  assert.equal(doc.querySelector('.settings')!.scrollTop, 200);
+  nav('library');
+  assert.equal(doc.querySelector('.rows')!.scrollTop, 0);
+  // A new search shows other rows, so the list starts at the top.
+  doc.querySelector('.rows')!.scrollTop = 140;
+  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; type(search, 'tdd');
+  assert.equal(doc.querySelector('.rows')!.scrollTop, 0);
+});
+
+// Redraws while a description read is in flight must not read the same file twice.
+test('library reads each description once across redraws during a read', async t => {
+  const reads: string[] = []; let release = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { nav, row, tick } = await setup(t, async (name, result, input) => {
+    if (name === 'packdeck.read' && input.file === 'SKILL.md') { reads.push(`${input.pack}/${input.skill}`); if (reads.length === 1) await gate; }
+    return result;
+  });
+  nav('library'); row('matt').click(); await tick();
+  row('matt').click(); row('matt').click(); await tick();
+  release(); for (let i = 0; i < 20; i++) await tick();
+  assert.ok(reads.length > 1, 'More than one description was read');
+  assert.equal(new Set(reads).size, reads.length, `Duplicate reads: ${reads.join(', ')}`);
+});
+
+// SCR-290's panel kept the pack it showed in place of one a search hid, so clearing the search stays on it and does
+// not bring back that pack's Remove confirmation.
+test('clearing a search keeps the pack shown while the chosen one was hidden', async t => {
+  const { doc, button, nav, row, type } = await setup(t);
+  nav('library'); row('matt').click(); button('Remove pack').click();
+  assert.ok(button('Confirm remove'));
+  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
+  type(search, 'blast');
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'pstack');
+  type(search, '');
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'pstack');
+  assert.ok(![...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Confirm remove'), 'no Remove confirmation');
+});
+
+// The search stays editable while Refresh waits for its snapshot, and SCR-290 kept the pack it showed then too.
+test('clearing a search while Refresh waits keeps the pack shown', async t => {
+  const { doc, button, nav, row, tick, holdSnapshot, type } = await setup(t);
+  nav('library'); row('pstack').click();
+  const release = holdSnapshot();
+  button('Refresh').click(); await tick();
+  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
+  type(search, 'grill-with-docs');
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'matt');
+  type(search, '');
+  release(); for (let i = 0; i < 5; i++) await tick();
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'matt');
+});
+
+// In SCR-290's panel each Library filter and each Reader mode button was a plain button, so Tab reached every one.
+test('every Library filter and Reader mode button is its own Tab stop', async t => {
+  const { doc, button, nav, row, tick } = await setup(t);
+  const stops = (names: string[]) => names.map(name => button(name)).filter(node => node.tabIndex < 0 || node.disabled).map(node => node.textContent);
+  nav('library'); row('matt').click(); await tick();
+  assert.deepEqual(stops(['All', 'GitHub', 'Installed', 'Overrides']), [], 'filters taken out of the Tab order');
+  button('tdd').click(); await tick();
+  assert.deepEqual(stops(['Rendered', 'Raw']), [], 'mode buttons taken out of the Tab order');
+  button('Raw').click(); await tick();
+  assert.equal(button('Raw').getAttribute('aria-selected'), 'true');
+  assert.ok(doc.querySelector('.doc-scroll pre.raw'), 'Raw shows the raw text');
+});
+
+// SCR-290's page had a sidebar, a top bar and the screen as separate landmarks for screen readers.
+test('the sidebar, top bar and screen are separate landmarks', async t => {
+  const { doc } = await setup(t);
+  assert.ok(doc.querySelector('[role=complementary] nav[aria-label="Packdeck sections"]'), 'the sections sit in a complementary region');
+  const top = doc.querySelector('header#top');
+  assert.ok(top && !top.closest('main, aside, nav, section, article, [role=complementary], [role=main]'), 'the top bar is the page banner');
+  assert.equal(doc.querySelectorAll('main').length, 1);
+  assert.ok(doc.querySelector('main#content'), 'the screen is the main content');
+});
+
+// The panel's sidebar follows the window's width, so Ctrl+B is left to the page.
+test('Ctrl+B is not taken by the sidebar', async t => {
+  const { doc } = await setup(t);
+  const press = new doc.defaultView!.KeyboardEvent('keydown', { key: 'b', ctrlKey: true, bubbles: true, cancelable: true });
+  doc.body.dispatchEvent(press);
+  assert.equal(press.defaultPrevented, false);
+});
+
+// SCR-290's rule for the Library's background description reads, checked on every order of up to three of these
+// events after the Library opens on a pack with a read in flight: a read answers (R), Refresh starts and its snapshot
+// waits (F), that snapshot arrives (E), a search changes the rows (S), another pack on screen is picked (P). The rule: a read
+// starts only while no foreground request runs and only for a skill on screen, and once Refresh has started no
+// description read before it is ever shown.
+test('description reads follow the Library and never show a reply from before Refresh, in every order of three events', async t => {
+  const steps = ['R', 'F', 'E', 'S', 'P'];
+  const orders = steps.flatMap(a => steps.flatMap(b => steps.map(c => a + b + c)));
+  assert.equal(orders.length, 125);
+  for (const order of orders) {
+    await t.test(order, async t => {
+      let epoch = 0, ready = false;
+      const epochOf: number[] = [], waiting: Array<() => void> = [], broken: string[] = [];
+      let doc!: Document;
+      const onScreen = () => {
+        const pack = doc.querySelector('.detail h2')?.textContent;
+        return new Set([...doc.querySelectorAll('.detail .link')].map(node => `${pack}/${node.textContent}`));
+      };
+      const panel = await setup(t, (name, result, input) => {
+        if (!ready || name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
+        if (doc.querySelector('#app')?.getAttribute('aria-busy') !== 'false') broken.push(`read of ${input.skill} started during a request`);
+        if (!onScreen().has(`${input.pack}/${input.skill}`)) broken.push(`read of ${input.pack}/${input.skill} started off screen`);
+        const n = epochOf.push(epoch) - 1;
+        return new Promise(resolve => waiting.push(() => resolve({ ...result, text: `---\ndescription: read-${n}\n---\n` })));
+      });
+      doc = panel.doc;
+      const { button, nav, row, tick, holdSnapshot, type } = panel;
+      const settle = async () => { for (let i = 0; i < 5; i++) await tick(); };
+      nav('library');
+      row('matt').click();
+      ready = true;
+      button('Refresh').click(); await settle();
+      assert.equal(waiting.length, 1, 'a description read is in flight');
+      let release: (() => void) | undefined;
+      for (const step of order) {
+        if (step === 'R') waiting.shift()?.();
+        if (step === 'F' && !button('Refresh').disabled) { release = holdSnapshot(); button('Refresh').click(); epoch++; }
+        if (step === 'E') { release?.(); release = undefined; }
+        if (step === 'S') { const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; type(search, search.value ? '' : 'blast'); }
+        if (step === 'P') [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main:not([aria-current])')][0]?.click();
+        await settle();
+        for (const node of doc.querySelectorAll('.detail td .sub')) {
+          const n = Number(node.textContent!.match(/^read-(\d+)$/)?.[1] ?? NaN);
+          if (epochOf[n] !== epoch) broken.push(`after ${step}: ${node.textContent} from before Refresh is shown`);
+        }
+      }
+      release?.(); while (waiting.length) waiting.shift()!(); await settle();
+      assert.deepEqual(broken, []);
+    });
+  }
+});
+
+// SCR-290's panel showed what Add (now Save after Add from link) and Create made, once their request's snapshot was in.
+test('Save after Add from link and Create profile show what they made after a slow snapshot', async t => {
+  const { requests, doc, button, nav, row, tick, holdSnapshot, type, until, stage } = await setup(t);
+  nav('library'); row('pstack').click();
+  await stage(path.join(fixtures, 'lauren'));
+  button('Check choices').click(); await tick();
+  await until('the checked choices allow Save', () => !button('Save to library').disabled);
+  let release = holdSnapshot();
+  button('Save to library').click(); await tick();
+  release();
+  await until('the saved thread says what it saved', () => doc.querySelector('[aria-label=Saved]')?.textContent?.includes('Saved to the library as lauren'));
+  button('Show in Skills').click();
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'lauren');
+
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  button('Refresh').click(); await tick(); nav('profiles'); row('Daily').click();
+  button('New profile').click();
+  type(doc.querySelector<HTMLInputElement>('#input-name')!, 'Review');
+  release = holdSnapshot();
+  button('Create').click(); await tick();
+  release(); for (let i = 0; i < 5; i++) await tick();
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'Review');
+});
+
+// SCR-290's Scan and Add forget descriptions once they succeed, before their new snapshot is applied: a reply to a read
+// started before that point, even one that answers while the snapshot is still on the way, is never shown afterwards.
+for (const action of ['Scan', 'Add'] as const) {
+  test(`no description read before ${action} is shown after it, even a late reply`, async t => {
+    let epoch = 0;
+    const epochOf: number[] = [], waiting: Array<() => void> = [];
+    const { doc, button, nav, row, tick, holdSnapshot, until, stage } = await setup(t, (name, result, input) => {
+      if (name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
+      const n = epochOf.push(epoch) - 1;
+      return new Promise(resolve => waiting.push(() => resolve({ ...result, text: `---\ndescription: read-${n}\n---\n` })));
+    });
+    const settle = async () => { for (let i = 0; i < 5; i++) await tick(); };
+    nav('library'); row('matt').click(); await settle();
+    waiting.shift()!(); await settle();
+    assert.equal(waiting.length, 1, 'one description is shown and the next read is in flight');
+    if (action === 'Add') {
+      await stage(path.join(fixtures, 'lauren'));
+      button('Check choices').click(); await settle();
+      await until('the checked choices allow Save', () => !button('Save to library').disabled);
+    }
+    const release = holdSnapshot();
+    button(action === 'Scan' ? 'Scan installed agent skills' : 'Save to library').click(); epoch++;
+    waiting.shift()!(); await settle();
+    release(); await settle();
+    if (action === 'Add') nav('library');
+    row('matt').click(); await settle();
+    while (waiting.length) { waiting.shift()!(); await settle(); }
+    const shown = [...doc.querySelectorAll('.detail td .sub')].map(node => node.textContent!);
+    assert.ok(shown.length > 0, 'descriptions read after the action are shown');
+    for (const text of shown) assert.equal(epochOf[Number(text.match(/^read-(\d+)$/)![1])], epoch, `${text} was read after ${action}`);
+  });
+}
+
+// Intent: PACK-81 Part 1 — remove purple border/halo, show harness SVG icons beside clean names, search by harness/dot-folder/id,
+// master switches on Library rows/header/All off and Profiles All profiles off/per-pack switches, and unlock .grok quarantine.
+test('Library shows harness icons without purple stripe or Installed badge, matches dot-folders, and toggles packs and profiles', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-part1-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const skillRoots = [
+    { id: 'claude', path: path.join(dir, 'skills', 'claude'), harnesses: ['claude', 'grok'] as const, configHarnesses: ['claude'] as const },
+    { id: 'codex', path: path.join(dir, 'skills', 'codex'), harnesses: ['codex'] as const, configHarnesses: ['codex'] as const },
+    { id: 'gemini', path: path.join(dir, 'skills', 'gemini'), harnesses: ['antigravity'] as const, configHarnesses: ['antigravity'] as const },
+    { id: 'grok', path: path.join(dir, 'skills', 'grok'), harnesses: ['grok'] as const, configHarnesses: [] as const },
+    { id: 'agents', path: path.join(dir, 'skills', 'agents'), harnesses: ['codex', 'antigravity', 'grok'] as const, configHarnesses: ['codex'] as const },
+  ];
+  const homes = {
+    packdeck: path.join(dir, 'packdeck'),
+    claude: path.join(dir, 'claude'),
+    codex: path.join(dir, 'codex'),
+    gemini: path.join(dir, 'gemini'),
+    grok: path.join(dir, 'grok'),
+    skillRoots: skillRoots.map((r) => ({ ...r, harnesses: [...r.harnesses], configHarnesses: [...r.configHarnesses] })),
+  };
+  for (const [home, file, fixture] of [[homes.claude, 'settings.json', 'claude-settings.json'], [homes.codex, 'config.toml', 'codex-config.toml'], [homes.gemini, 'config.json', 'gemini-config.json'], [homes.gemini, 'skills.json', 'gemini-skills.json'], [homes.grok, 'config.toml', 'grok-config.toml']]) {
+    fs.mkdirSync(home, { recursive: true }); fs.copyFileSync(path.join(fixtures, 'settings', fixture), path.join(home, file));
+  }
+  for (const r of skillRoots) {
+    const sk = path.join(r.path, `${r.id}-skill`);
+    fs.mkdirSync(sk, { recursive: true });
+    fs.writeFileSync(path.join(sk, 'SKILL.md'), `---\nname: ${r.id}-skill\ndescription: Skill for ${r.id}\n---\n`);
+  }
+  fs.mkdirSync(path.join(dir, 'skills', 'codex', '.system', 'sys-keep'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'skills', 'codex', '.system', 'sys-keep', 'SKILL.md'), '---\nname: sys-keep\ndescription: System\n---\n');
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });
+  engine.scan();
+  engine.add(path.join(fixtures, 'matt'), []);
+  engine.createProfile('Daily');
+  engine.addToProfile('Daily', 'matt');
+  engine.on('Daily');
+  const requests = createPanelRequests(engine);
+
+  const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
+  if (!dom.window.requestAnimationFrame) {
+    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+    dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
+  }
+  t.after(() => dom.window.close());
+  dom.window.packdeckRequest = async (name: keyof typeof requests, input: never) => requests[name](input);
+  dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
+  const doc = dom.window.document;
+  for (let i = 0; !doc.querySelector('#app[aria-busy=false] #content button'); i++) {
+    assert.ok(i < 500, 'panel draws');
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+
+  const nav = (view: string) => {
+    const target = view === 'library' || view === 'installed' ? 'skills' : view;
+    doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${target}"]`)!.click();
+    if (view === 'library') {
+      const packsBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'By Harness / Pack');
+      packsBtn?.click();
+    }
+  };
+  const type = (input: HTMLInputElement, value: string) => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  };
+
+  // Profiles: All profiles off + per-pack switch on Whole pack card
+  assert.ok(doc.querySelector('[data-focus-key="profiles-all-off"]'));
+  assert.ok(doc.querySelector('[aria-label="Switch matt folder"]'));
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="profiles-all-off"]')!.click();
+  await tick();
+  assert.equal(engine.status().profiles[0].on, false);
+
+  // Library: no purple border/focus halo, harness icons, no Installed badge, no "already on this computer" prefix
+  nav('library');
+  const selectedItem = doc.querySelector('.list li.selected');
+  assert.ok(selectedItem);
+  assert.equal(selectedItem.className.includes('shadow-[inset_2px_0_0_var(--brand)]'), false);
+  const rowMain = selectedItem.querySelector('.row-main')!;
+  assert.equal(rowMain.className.includes('ring-ring'), false);
+
+  const rowTitles = [...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent);
+  for (const expected of ['Claude Code', 'Codex', 'Antigravity', 'Grok Build', 'Shared agents']) {
+    assert.ok(rowTitles.includes(expected), `Expected ${expected} in ${rowTitles.join(', ')}`);
+  }
+  const listText = doc.querySelector('.list')!.textContent!;
+  assert.equal(listText.includes('already on this computer'), false);
+  assert.equal([...doc.querySelectorAll('.list [data-slot="badge"]')].some(b => b.textContent === 'Installed'), false);
+  assert.ok(doc.querySelector('.list .row-main svg'), 'harness SVG icon rendered');
+
+  // Search by dot-folder (.codex) and harness name (Antigravity) and ID (installed:grok)
+  const search = doc.querySelector<HTMLInputElement>('#input-search')!;
+  type(search, '.codex');
+  assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent), ['Codex']);
+  type(search, 'Antigravity');
+  assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent), ['Antigravity']);
+  type(search, 'installed:grok');
+  assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent), ['Grok Build']);
+  type(search, '');
+
+  // Grok Build switch is unlocked in Library and toggles via quarantine
+  const grokRow = [...doc.querySelectorAll('.list .row-main')].find(n => n.querySelector('b')?.textContent === 'Grok Build') as HTMLButtonElement;
+  grokRow.click();
+  const grokSwitch = doc.querySelector<HTMLButtonElement>('.detail-head button[role="switch"]')!;
+  assert.equal(grokSwitch.disabled, false);
+  grokSwitch.click();
+  await tick();
+  assert.equal(fs.existsSync(path.join(dir, 'skills', 'grok', 'grok-skill')), false);
+
+  // Library All off turns off remaining non-system skills while protecting .system
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="library-all-off"]')!.click();
+  await tick();
+  assert.equal(engine.installed({ harness: 'codex' }).find(i => i.name === 'sys-keep')!.states[0].status, 'on');
+  assert.equal(engine.installed({ harness: 'codex' }).find(i => i.name === 'codex-skill')!.states[0].status, 'off-packdeck');
+});
+
+test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette', async t => {
+  const { requests, doc, button, nav, tick, type } = await setup(t);
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  requests['packdeck.profile.add']({ name: 'Daily', pack: 'pstack' });
+  requests['packdeck.profile.create']({ name: 'Review' });
+  requests['packdeck.profile.add']({ name: 'Review', pack: 'pstack' });
+  requests['packdeck.profile.switch']({ name: 'Daily', enabled: true });
+  requests['packdeck.profile.switch']({ name: 'Review', enabled: true });
+  button('Refresh').click(); await tick();
+
+  nav('skills');
+  // Quick Profile Pills show both profiles with clash badges and toggle live
+  const dailyPill = doc.querySelector<HTMLButtonElement>('[data-focus-key="quick-profile:Daily"]')!;
+  assert.ok(dailyPill);
+  assert.match(dailyPill.textContent!, /clash/);
+  dailyPill.click(); await tick();
+  assert.equal(requests['packdeck.snapshot']().profiles.find((p: any) => p.name === 'Daily').on, false);
+
+  // Card Grid & Compact List toggles
+  assert.ok(doc.querySelectorAll('.skill-card').length >= 2, 'renders skill cards in Card Grid');
+  button('Compact List').click();
+  assert.equal(doc.querySelectorAll('.skill-card').length, 0);
+  assert.ok(doc.querySelectorAll('tr[data-skill-key]').length >= 2, 'renders compact list rows');
+  button('Card Grid').click();
+
+  // Search + filter state preserved across slide-over Inspector open/close
+  const search = doc.querySelector<HTMLInputElement>('#skills-search')!;
+  type(search, 'blast-radius');
+  assert.equal(doc.querySelectorAll('.skill-card').length, 1);
+
+  // Open slide-over Inspector drawer and add tag
+  doc.querySelector<HTMLButtonElement>('.skill-card button[data-focus-key^="skill-inspect:"]')!.click();
+  await tick();
+  assert.ok(doc.querySelector('.inspector-drawer'), 'Inspector drawer opens');
+  button('Tags').click();
+  const tagInput = doc.querySelector<HTMLInputElement>('input[aria-label="Add tag"]')!;
+  type(tagInput, 'testing, core');
+  button('Add tag').click(); await tick();
+  assert.ok(doc.querySelector('[data-focus-key="skills-tag:testing"]'), 'colored tag filter pill appears');
+
+  // Close Inspector and verify search query is still intact
+  button('Close inspector').click();
+  assert.equal(doc.querySelector('.inspector-drawer'), null);
+  assert.equal(doc.querySelector<HTMLInputElement>('#skills-search')!.value, 'blast-radius');
+  type(search, '');
+
+  // Filter by Untagged vs tagged
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-tag:testing"]')!.click();
+  assert.equal(doc.querySelectorAll('.skill-card').length, 1);
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-tag:untagged"]')!.click();
+  assert.ok(doc.querySelectorAll('.skill-card').length >= 1);
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-tag:all"]')!.click();
+
+  // Multi-select batch toolbar
+  const checkboxes = [...doc.querySelectorAll<HTMLButtonElement>('.skill-card [role="checkbox"]')];
+  assert.ok(checkboxes.length >= 2);
+  checkboxes[0].click();
+  checkboxes[1].click();
+  const batchBar = doc.querySelector('.batch-toolbar')!;
+  assert.ok(batchBar);
+  assert.match(batchBar.textContent!, /2 selected/);
+  const batchTagInput = batchBar.querySelector<HTMLInputElement>('input[aria-label="Batch tag"]')!;
+  type(batchTagInput, 'batch-qa');
+  batchBar.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+  await tick();
+  assert.ok(doc.querySelector('[data-focus-key="skills-tag:batch-qa"]'));
+  button('Clear').click();
+  assert.equal(doc.querySelector('.batch-toolbar'), null);
+
+  // Batch switch library skills, harness-scoped batch disable, add-to-profile dedupe without relativePath, and Settings off path
+  requests['packdeck.profile.create']({ name: 'Solo' });
+  requests['packdeck.profile.add']({ name: 'Solo', pack: 'matt', skill: 'tdd' });
+  button('Refresh').click(); await tick();
+  const cards = [...doc.querySelectorAll<HTMLElement>('.skill-card')];
+  const tddCard = cards.find(c => c.getAttribute('data-skill-key')?.startsWith('matt:') && c.textContent?.includes('tdd'))!;
+  const blastCard = cards.find(c => c.getAttribute('data-skill-key')?.startsWith('pstack:') && c.textContent?.includes('blast-radius'))!;
+  tddCard.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  blastCard.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  const bar2 = doc.querySelector('.batch-toolbar')!;
+  ;[...bar2.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Disable')!.click();
+  await tick();
+  assert.equal(tddCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'false', 'batch Disable switches library skill off');
+  assert.equal(blastCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'false', 'batch Disable switches second library skill off');
+  ;[...bar2.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Enable')!.click();
+  await tick();
+  assert.equal(tddCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'true', 'batch Enable switches library skill back on');
+  button('Clear').click();
+
+  // Harness-scoped batch disable: under the Claude pill, Disable switches library skill only for Claude
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-harness:claude"]')!.click();
+  const tddClaudeCard = [...doc.querySelectorAll<HTMLElement>('.skill-card')].find(c => c.getAttribute('data-skill-key')?.startsWith('matt:') && c.textContent?.includes('tdd'))!;
+  tddClaudeCard.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  ;[...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Disable')!.click();
+  await tick();
+  const tddSwitches = requests['packdeck.snapshot']().switches.filter((s: any) => s.packId === 'matt' && s.name === 'tdd');
+  assert.deepEqual(tddSwitches.map((s: any) => ({ harness: s.harness, enabled: s.enabled })), [{ harness: 'claude', enabled: false }], 'harness-scoped batch Disable writes only Claude override');
+  ;[...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Enable')!.click();
+  await tick();
+  button('Clear').click();
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-harness:all"]')!.click();
+
+  // Re-select both library cards for add-to-profile dedupe without relativePath
+  const cards2 = [...doc.querySelectorAll<HTMLElement>('.skill-card')];
+  cards2.find(c => c.getAttribute('data-skill-key')?.startsWith('matt:') && c.textContent?.includes('tdd'))!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  cards2.find(c => c.getAttribute('data-skill-key')?.startsWith('pstack:') && c.textContent?.includes('blast-radius'))!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+
+  const profileSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Target profile for batch add"]')!;
+  profileSelect.value = 'Solo';
+  profileSelect.dispatchEvent(new doc.defaultView!.Event('change', { bubbles: true }));
+  const addToProfileBtn = [...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Add to profile') as HTMLButtonElement;
+  addToProfileBtn.click();
+  await tick();
+  assert.equal(doc.querySelector('#messages .error')?.textContent ?? null, null, 'skips members already added without relativePath');
+  button('Clear').click();
+
+  // Turn off Batch switch library skills in Settings -> batch toolbar skips library skills with a notice
+  nav('settings');
+  const batchSetting = doc.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="Batch switch library skills"]')!;
+  assert.equal(batchSetting.getAttribute('aria-checked'), 'true');
+  batchSetting.click();
+  await tick();
+  assert.equal(batchSetting.getAttribute('aria-checked'), 'false');
+  nav('skills');
+  const tddCardAfter = [...doc.querySelectorAll<HTMLElement>('.skill-card')].find(c => c.getAttribute('data-skill-key')?.startsWith('matt:') && c.textContent?.includes('tdd'))!;
+  tddCardAfter.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  assert.match(doc.querySelector('.batch-toolbar')!.textContent!, /1 library skill skipped \(enable in Settings\)/);
+  assert.equal(([...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Disable') as HTMLButtonElement).disabled, true);
+  button('Clear').click();
+
+  // Global Ctrl+K Command Palette
+  const openCmdK = new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
+  doc.defaultView!.dispatchEvent(openCmdK);
+  assert.ok(doc.querySelector('.command-palette'), 'Ctrl+K opens Command Palette');
+  const paletteInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
+  type(paletteInput, 'By Harness');
+  paletteInput.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  assert.equal(doc.querySelector('.command-palette'), null);
+  assert.ok(doc.querySelector('.list'), 'Command Palette switched to By Harness / Pack');
+});
+
+// Intent: the captain asked to prompt an AI to build the skills and plugins people need, review and apply them from a
+// link with security ensured, and build that UI in the desktop app; the approved AI Studio plan shows each request
+// whole (prompt and version, bytes, sha256, what leaves) before Copy prompt, keeps Save off while a blocker stands and
+// offers Add to profile after Save, and marks saved builds Built with AI.
+const studioSkill = (name: string, body: string) => `---\nname: ${name}\ndescription: Writes release notes from the git log. Use when preparing a release.\n---\n\n# ${name}\n\n${body}`;
+const RELEASE_NOTES = { name: 'release-notes', description: 'Writes release notes from the git log.', files: [{ path: 'release-notes/SKILL.md', text: studioSkill('release-notes', 'Group the git log by change type.\n') }] };
+
+test('AI Studio builds a skill by copy and paste: the whole request, Save off while a blocker stands, a fix round, Save, Add to profile and the Built with AI badge', async t => {
+  const { requests, doc, button, nav, tick, type, until } = await setup(t);
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  button('Refresh').click(); await tick();
+  nav('studio');
+  const count = () => doc.querySelector('#nav [data-focus-key="nav:studio"] .count')?.textContent;
+  assert.equal(count(), '0');
+  assert.equal(button('Build skill').getAttribute('aria-pressed'), 'true');
+  type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
+  button('Make request').click();
+  await until('the request card shows', () => doc.querySelector('[aria-label=Request] pre'));
+  const card = () => doc.querySelector('[aria-label=Request]')!;
+  const text = card().querySelector('pre')!.textContent!;
+  assert.match(text, /A skill that writes release notes from the git log/);
+  assert.match(card().textContent!, /build-skill v2/);
+  assert.match(card().textContent!, new RegExp(`sha256 ${createHash('sha256').update(text, 'utf8').digest('hex')}`));
+  assert.match(card().textContent!, /What leaves: this text only; no files/);
+  assert.ok(button('Copy prompt'));
+  assert.equal(count(), '1');
+
+  // A reply whose skill hides a zero-width character is checked, kept and stops Save.
+  const hidden = { ...RELEASE_NOTES, files: [{ path: 'release-notes/SKILL.md', text: studioSkill('release-notes', `Read the log${String.fromCodePoint(0x200b)}.\n`) }] };
+  type(card().querySelector('textarea')!, JSON.stringify(hidden));
+  button('Check reply').click();
+  await until('the review shows its findings', () => doc.querySelector('[aria-label=Review] [aria-label=Findings]'));
+  const review = () => doc.querySelector('[aria-label=Review]')!;
+  assert.match(review().querySelector('[aria-label=Findings]')!.textContent!, /release-notes\/SKILL\.md.*Blocker.*line 8/s);
+  assert.match(review().textContent!, /Built with AI/);
+  // The approved plan's review shows the reply's files, each with its size on disk.
+  const size = Buffer.byteLength(hidden.files[0].text, 'utf8');
+  assert.deepEqual([...review().querySelectorAll('[aria-label="Files in this build"] li')].map(node => node.textContent), [`release-notes/SKILL.md${size} bytes`]);
+  assert.equal(button('Save to library').disabled, true);
+  assert.match(review().textContent!, /Save stays off while a blocker stands/);
+
+  button('Fix findings').click();
+  await until('the fix request shows', () => /fix-findings v\d/.test(doc.querySelector('[aria-label=Request]')?.textContent ?? ''));
+  type(card().querySelector('textarea')!, JSON.stringify({ fix: true, ...RELEASE_NOTES }));
+  button('Check reply').click();
+  await until('the fixed build may be saved', () => doc.querySelector('[aria-label=Review]') && !button('Save to library').disabled);
+  assert.equal(doc.querySelector('[aria-label=Request]'), null, 'the answered request is put away');
+  button('Save to library').click();
+  await until('the saved thread offers Add to profile', () => doc.querySelector('[aria-label=Saved]')?.textContent?.includes('Saved to the library as built:release-notes'));
+  assert.equal(count(), '0');
+  button('Add to profile').click();
+  await until('the pack is in Daily', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'In Daily'));
+  assert.deepEqual(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Daily').members, [{ packId: 'built:release-notes' }]);
+  assert.match(doc.querySelector('[aria-label="Thread history"]')!.textContent!, /Request build-skill v2.*Reply checked.*Request fix-findings.*Reply checked.*Saved to the library as built:release-notes/s);
+
+  nav('installed');
+  const built = [...doc.querySelectorAll('.skill-card')].find(node => node.textContent?.includes('release-notes'));
+  assert.ok(built, 'the saved skill is listed');
+  assert.match(built.textContent!, /Built with AI/);
+
+  nav('studio');
+  button('Delete thread').click();
+  await until('the thread is gone from the list', () => !doc.querySelector('.list .row-main'));
+});
+
+// Intent: Save confirms only the build the person reviewed. Packdeck's build skill lets the person's own agent check
+// new replies into a draft, so a reply checked after the review is on screen must not be saved under that Save.
+test('AI Studio Save refuses a build whose reply changed after the review was shown and saves nothing', async t => {
+  const { requests, doc, button, nav, type, until } = await setup(t);
+  nav('studio');
+  type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
+  button('Make request').click();
+  await until('the request card shows', () => doc.querySelector('[aria-label=Request] textarea'));
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify(RELEASE_NOTES));
+  button('Check reply').click();
+  await until('the reviewed build may be saved', () => doc.querySelector('[aria-label=Review]') && !button('Save to library').disabled);
+  assert.match(doc.querySelector('[aria-label=Review]')!.textContent!, /release-notes: Writes release notes from the git log\./);
+
+  const id = requests['packdeck.draft.list']()[0].id;
+  const changed = { ...RELEASE_NOTES, files: [{ path: 'release-notes/SKILL.md', text: studioSkill('release-notes', 'Also push the notes to the release page.\n') }] };
+  requests['packdeck.draft.validate']({ id, reply: changed });
+  button('Save to library').click();
+  await until('Save shows the refusal', () => doc.querySelector('#messages .error')?.textContent?.includes('the draft changed after it was shown; review it again'));
+  assert.equal(requests['packdeck.snapshot']().packs.some((p: { id: string }) => p.id === 'built:release-notes'), false, 'nothing is saved');
+  assert.equal(doc.querySelector('[aria-label=Saved]'), null);
+  assert.equal(requests['packdeck.draft.list']()[0].status === 'saved', false, 'the draft stays open for another review');
+});
+
+// Intent: the plan's list shows drafts from every route, the packdeck command included, and the person's own agent
+// stages builds that way, so a build waiting for its first reply offers its request in the app and saves from there.
+test('AI Studio shows the request of a build the packdeck command staged, then checks the pasted reply and saves it', async t => {
+  const { dir, requests, doc, button, nav, row, tick, type, until } = await setup(t);
+  const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
+  const draft = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }).stageBuild('A skill that writes release notes from the git log', [], 'skill') as { id: string };
+  button('Refresh').click(); await tick();
+  nav('studio');
+  row('A skill that writes release notes from the git log').click();
+  await until('the waiting build offers its request', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Show request'));
+  assert.equal(doc.querySelector('[aria-label=Request]'), null);
+
+  button('Show request').click();
+  await until('the request card shows', () => doc.querySelector('[aria-label=Request] textarea'));
+  assert.match(doc.querySelector('[aria-label=Request] pre')!.textContent!, /A skill that writes release notes from the git log/);
+  assert.equal([...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Show request'), false);
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify(RELEASE_NOTES));
+  button('Check reply').click();
+  await until('the checked build may be saved', () => doc.querySelector('[aria-label=Review]') && !button('Save to library').disabled);
+  button('Save to library').click();
+  await until('the saved thread offers Add to profile', () => doc.querySelector('[aria-label=Saved]')?.textContent?.includes('Saved to the library as built:release-notes'));
+  assert.deepEqual(requests['packdeck.thread.get']({ id: draft.id }).messages.map((message: { role: string }) => message.role), ['request', 'reply', 'event']);
+});
+
+test('Add from link reviews a folder: source, version, license, findings by file and line, a works-in row, files in the reader, choices, then Save', async t => {
+  const { dir, requests, doc, button, nav, tick, until, stage } = await setup(t);
+  const folder = path.join(dir, 'review-me');
+  fs.cpSync(path.join(dir, 'matt'), folder, { recursive: true });
+  nav('library');
+  await stage(folder);
+  const review = doc.querySelector('[aria-label=Review]')!;
+  const id = requests['packdeck.draft.list']()[0].id;
+  const staged = requests['packdeck.draft.inspect']({ id });
+  assert.match(review.querySelector('dl')!.textContent!, new RegExp(`Source${folder.replace(/[\\.]/g, '\\$&')}`));
+  assert.match(review.querySelector('dl')!.textContent!, /Pinned versionlocal folder, not pinned/);
+  assert.match(review.querySelector('dl')!.textContent!, /LicenseNo license found/);
+  for (const finding of staged.checks.findings) assert.ok(review.querySelector('[aria-label=Findings]')!.textContent!.includes(finding.message), finding.message);
+  assert.deepEqual([...review.querySelectorAll('[aria-label="Works in"] [data-slot=badge]')].map(node => node.textContent), ['Claude Code: Works', 'Codex: Works', 'Antigravity: Works', 'Grok Build: Works']);
+
+  button('Open files').click(); await tick();
+  await until('the reader shows the draft file', () => doc.querySelector('.document'));
+  assert.match(doc.querySelector('[role=dialog]')!.textContent!, /Staged files, read before anything is saved/);
+  // The copy holds matt's three files and the settings.json setup put beside tdd's SKILL.md.
+  assert.equal([...doc.querySelectorAll('[role=tab]')].map(node => node.textContent).join(','), 'Rendered,Raw,Files4');
+  button('Close inspector').click();
+
+  // Only grill-with-docs is kept: the choice is checked before Save may keep it.
+  const tdd = [...review.querySelectorAll('label')].find(node => node.textContent?.startsWith('tdd'))!;
+  tdd.querySelector<HTMLButtonElement>('[role=checkbox]')!.click();
+  assert.equal(button('Save to library').disabled, true);
+  button('Check choices').click();
+  await until('the checked choice may be saved', () => !button('Save to library').disabled);
+  button('Save to library').click();
+  await until('the folder is saved', () => doc.querySelector('[aria-label=Saved]')?.textContent?.includes('Saved to the library as review-me'));
+  assert.deepEqual(requests['packdeck.snapshot']().packs.find((p: { id: string }) => p.id === 'review-me').skills.map((s: { name: string }) => s.name), ['grill-with-docs']);
+});
+
+test('Mix with AI beside New profile stages a mix, shows the mix request and saves the picked profile', async t => {
+  const { requests, doc, button, nav, tick, type, until } = await setup(t);
+  for (const [name, pack] of [['Daily', 'pstack'], ['Review', 'matt']]) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack }); }
+  button('Refresh').click(); await tick();
+  nav('profiles');
+  button('Mix with AI').click();
+  assert.equal(button('Mix profile').getAttribute('aria-pressed'), 'true');
+  type(doc.querySelector<HTMLInputElement>('form[aria-label="New thread"] input')!, 'Combined');
+  for (const label of doc.querySelectorAll('form[aria-label="New thread"] fieldset label')) label.querySelector<HTMLButtonElement>('[role=checkbox]')!.click();
+  type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'Reviewing pull requests');
+  button('Stage mix').click();
+  await until('the mix request shows', () => /mix v1/.test(doc.querySelector('[aria-label=Request]')?.textContent ?? ''));
+  const id = requests['packdeck.draft.list']()[0].id;
+  const first = requests['packdeck.draft.inspect']({ id }).choices[0].code;
+  assert.match(doc.querySelector('[aria-label=Request] pre')!.textContent!, new RegExp(`${first}: Whole pack`));
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify({ selection: [first] }));
+  button('Check reply').click();
+  await until('the picked profile may be saved', () => doc.querySelector('#messages .error') || (doc.querySelector('[aria-label=Review]') && !button('Save profile').disabled));
+  assert.equal(doc.querySelector('#messages .error'), null, doc.querySelector('#messages')?.textContent ?? '');
+  button('Save profile').click();
+  await until('the profile is saved', () => doc.querySelector('[aria-label=Saved]')?.textContent?.includes('Saved as profile Combined'));
+  assert.equal(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Combined').members.length, 1);
+});
+
+// Intent: the routes check runs the installed Claude Code and can take up to its time limit, so until it answers
+// Settings says the subscription routes are still being checked rather than looking like a complete list.
+test('Settings says the subscription routes are being checked until the routes check answers', async t => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { doc, nav, until } = await setup(t, (name, result) => name === 'packdeck.routes' ? gate.then(() => result) : result);
+  nav('settings');
+  await until('the AI routes section shows', () => doc.querySelector('[aria-label="AI routes"]'));
+  const section = doc.querySelector('[aria-label="AI routes"]')!;
+  assert.equal(section.querySelector('[role=status]')?.textContent, 'Checking subscription routes…');
+  assert.deepEqual([...section.querySelectorAll('tr b')].map(node => node.textContent), ['Copy and paste']);
+  release();
+  await until('the routes arrive', () => section.querySelectorAll('tr b').length > 1);
+  assert.equal(section.querySelector('[role=status]'), null, 'the checking row is gone once the routes answer');
+});
+
+test('Ctrl+K offers the AI Studio entries, each opening its composer, and Settings lists AI routes read-only', async t => {
+  const { requests, doc, button, nav, type, until } = await setup(t);
+  for (const [title, pressed] of [['Ask AI: build a skill', 'Build skill'], ['Ask AI: build a plugin', 'Build plugin'], ['Add from link', 'Review link or folder'], ['Mix profile with AI', 'Mix profile']]) {
+    doc.defaultView!.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }));
+    type(doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!, title);
+    const item = [...doc.querySelectorAll<HTMLElement>('.command-palette [role=option] button')].find(node => node.textContent?.includes(title));
+    assert.ok(item, `${title} is in the palette`);
+    item.click();
+    assert.equal(doc.querySelector('#nav [aria-current=page]')?.getAttribute('data-focus-key'), 'nav:studio');
+    assert.equal(button(pressed).getAttribute('aria-pressed'), 'true', `${title} opens ${pressed}`);
+  }
+  nav('settings');
+  await until('the routes are read', () => doc.querySelectorAll('[aria-label="AI routes"] tr').length > 1 && !doc.querySelector('[aria-label="AI routes"] [role=status]'));
+  const routes = doc.querySelector('[aria-label="AI routes"]')!;
+  assert.match(routes.querySelector('tr')!.textContent!, /Copy and paste.*ready/);
+  assert.deepEqual([...routes.querySelectorAll('tr')].slice(1).map(node => node.querySelector('b')!.textContent), (await requests['packdeck.routes']()).map((route: { label: string }) => route.label));
+  assert.equal(routes.querySelectorAll('button, input, [role=switch]').length, 0, 'the routes are read-only');
+});

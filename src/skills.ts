@@ -1,0 +1,192 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { frontMatterText, SKILL_MD_BYTES } from "./front-matter.ts";
+import type { HarnessId, SkillRecord } from "./types.ts";
+
+const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
+
+export interface DiscoverOptions {
+  rootId?: string;
+  systemRoot?: boolean;
+  harnesses?: HarnessId[];
+}
+
+// check runs before each folder entry and each file is looked at; staging passes its time limit.
+export function discoverSkills(
+  root: string,
+  packId: string,
+  author: string,
+  followLinks = false,
+  check?: () => void,
+  options?: DiscoverOptions,
+): SkillRecord[] {
+  const skills: SkillRecord[] = [];
+  if (!fs.existsSync(root)) return skills;
+  for (const file of walk(root, followLinks, check)) {
+    check?.();
+    if (path.basename(file) !== "SKILL.md") continue;
+    const directory = path.dirname(file);
+    const text = readHead(file, SKILL_MD_BYTES);
+    const folderName = path.basename(directory);
+    const name = frontmatter(text, "name") ?? folderName;
+    const skillAuthor = frontmatter(text, "author") ?? author;
+    const relativePath = path.relative(root, directory).replaceAll("\\", "/") || ".";
+    const link = linkInfo(root, directory);
+    const system = Boolean(options?.systemRoot) || relativePath === ".system" || relativePath.startsWith(".system/");
+    skills.push({
+      packId,
+      name,
+      author: skillAuthor,
+      directory,
+      ...(options?.rootId ? { rootId: options.rootId } : {}),
+      relativePath,
+      folderName,
+      isSymlink: link.isSymlink,
+      ...(link.symlinkTarget ? { symlinkTarget: link.symlinkTarget } : {}),
+      ...(system ? { system: true } : {}),
+      ...(options?.harnesses ? { harnesses: options.harnesses } : {}),
+    });
+  }
+  skills.sort((left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory));
+  return skills;
+}
+
+function linkInfo(root: string, directory: string): { isSymlink: boolean; symlinkTarget?: string } {
+  const base = path.resolve(root);
+  const full = path.resolve(directory);
+  const rel = path.relative(base, full);
+  const steps = rel ? rel.split(path.sep).filter(Boolean) : [];
+  let current = base;
+  let linked = false;
+  for (const step of steps) {
+    current = path.join(current, step);
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) {
+        linked = true;
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+  if (!linked) return { isSymlink: false };
+  try {
+    return { isSymlink: true, symlinkTarget: fs.realpathSync(full) };
+  } catch {
+    return { isSymlink: true };
+  }
+}
+
+export function packAuthor(root: string, fallback: string): { author: string; pluginNames: string[] } {
+  const names: string[] = [];
+  let author = fallback;
+  for (const file of walk(root)) {
+    if (path.basename(file) !== "plugin.json") continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { name?: string; author?: { name?: string } };
+      if (parsed.name) names.push(parsed.name);
+      if (parsed.author?.name && author === fallback) author = parsed.author.name;
+    } catch {
+      continue;
+    }
+  }
+  return { author, pluginNames: [...new Set(names)] };
+}
+
+export function listSkillFiles(directory: string): string[] {
+  return walk(directory).map((file) => path.relative(directory, file).replaceAll("\\", "/")).sort();
+}
+
+export function readSkillFile(directory: string, relative: string): string {
+  const target = path.resolve(directory, relative);
+  const root = path.resolve(directory);
+  if (target !== root && !target.startsWith(root + path.sep)) {
+    throw new Error("that file is outside the skill");
+  }
+  if (!fs.existsSync(target) || !fs.statSync(target).isFile()) throw new Error(`no file ${relative}`);
+  const bytes = fs.readFileSync(target);
+  if (bytes.includes(0)) throw new Error(`${relative} is not text`);
+  return bytes.toString("utf8");
+}
+
+export function fingerprint(roots: string[]): { hash: string; files: number } {
+  const lines: string[] = [];
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    for (const file of walk(root, true)) {
+      const hash = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+      lines.push(`${hash}  ${path.relative(root, file).replaceAll("\\", "/")}`);
+    }
+  }
+  lines.sort();
+  return {
+    hash: createHash("sha256").update(lines.join("\n")).digest("hex"),
+    files: lines.length,
+  };
+}
+
+// The text between a SKILL.md's opening and closing --- lines, or null when either is missing.
+// The closing line holds three dashes and nothing else but trailing spaces.
+export function frontmatterBlock(text: string): string | null {
+  if (!text.startsWith("---\n") && !text.startsWith("---\r\n")) return null;
+  const close = /\n---[ \t]*(?:\r?\n|\r?$)/.exec(text.slice(3));
+  return close ? text.slice(0, close.index + 3) : null;
+}
+
+export function frontmatter(text: string, key: string): string | null {
+  return frontMatterText(text, key);
+}
+
+// Reads at most maxBytes from the start of a file, so a huge SKILL.md costs no more than the front matter limit.
+function readHead(file: string, maxBytes: number): string {
+  const handle = fs.openSync(file, "r");
+  try {
+    const buffer = Buffer.alloc(maxBytes);
+    let length = 0;
+    for (let read = -1; read !== 0 && length < maxBytes; length += read) read = fs.readSync(handle, buffer, length, maxBytes - length, null);
+    return buffer.subarray(0, length).toString("utf8");
+  } finally {
+    fs.closeSync(handle);
+  }
+}
+
+function walk(root: string, followLinks = false, check?: () => void): string[] {
+  const files: string[] = [];
+  const visited = new Set<string>();
+  const visit = (directory: string) => {
+    let real = directory;
+    try {
+      real = fs.realpathSync(directory);
+    } catch {
+      return;
+    }
+    if (visited.has(real)) return;
+    visited.add(real);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(directory, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      check?.();
+      if (SKIP.has(entry.name)) continue;
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) visit(full);
+      else if (entry.isFile()) files.push(full);
+      else if (followLinks && entry.isSymbolicLink()) {
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(full);
+        } catch {
+          continue;
+        }
+        if (stat.isDirectory()) visit(full);
+        else if (stat.isFile()) files.push(full);
+      }
+    }
+  };
+  visit(root);
+  return files;
+}

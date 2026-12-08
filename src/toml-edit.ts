@@ -1,0 +1,252 @@
+/**
+ * Codex keeps comments in its TOML settings; a rewrite would drop them.
+ */
+
+export function upsertTable(text: string, header: string, assignments: Record<string, string> | null): string {
+  const newline = lineEnding(text);
+  const normalized = terminate(text, newline);
+  const block = findTable(normalized, header);
+  if (assignments === null) return block ? removeBlock(normalized, block) : text;
+  if (!block) {
+    return appendBlock(normalized, [header, ...Object.entries(assignments).map(([key, value]) => `${key} = ${value}`)], newline);
+  }
+  const blockNewline = lineEnding(normalized.slice(block.start, block.headerEnd));
+  let body = normalized.slice(block.headerEnd, block.end);
+  for (const [key, value] of Object.entries(assignments)) {
+    body = upsertAssignment(body, key, value, blockNewline);
+  }
+  return normalized.slice(0, block.headerEnd) + body + normalized.slice(block.end);
+}
+
+export function removeAssignment(text: string, header: string, key: string): string {
+  const block = findTable(text, header);
+  if (!block) return text;
+  const body = text.slice(block.headerEnd, block.end);
+  const assignment = findAssignment(body, key);
+  if (!assignment) return text;
+  const ending = /^[ \t]*\r?\n/.exec(body.slice(assignment.end))?.[0] ?? "";
+  const end = assignment.end + ending.length;
+  return text.slice(0, block.headerEnd) + body.slice(0, assignment.start) + body.slice(end) + text.slice(block.end);
+}
+
+export function tableExists(text: string, header: string): boolean {
+  return findTable(text, header) !== null;
+}
+
+export function* tomlTableHeaders(text: string): IterableIterator<string> {
+  for (const { header } of tableBlocks(text)) yield header;
+}
+
+export function assignmentValue(text: string, header: string, key: string): string {
+  const block = findTable(text, header);
+  if (!block) return "absent";
+  const assignment = findAssignment(text.slice(block.headerEnd, block.end), key);
+  return assignment ? assignment.raw.trim() : "absent";
+}
+
+export function tableIsEmpty(text: string, header: string): boolean {
+  const block = findTable(text, header);
+  if (!block) return true;
+  return !text
+    .slice(block.headerEnd, block.end)
+    .split("\n")
+    .some((line) => line.trim() !== "" && !line.trim().startsWith("#"));
+}
+
+type TomlStringStyle = "basic" | "literal";
+
+export function tomlStringArrayItemStyle(text: string, section: string, key: string, item: string): TomlStringStyle | undefined {
+  const raw = assignmentValue(text, `[${section}]`, key);
+  const match = parseStringArray(raw).find(({ value }) => value === item);
+  if (!match) return undefined;
+  return match.spelling.startsWith("'") ? "literal" : "basic";
+}
+
+type TomlStringAddition = { value: string; literal: boolean };
+
+export function editTomlStringArray(
+  text: string, section: string, key: string, add: TomlStringAddition[], remove: string[],
+): string {
+  const newline = lineEnding(text);
+  const header = `[${section}]`;
+  let working = terminate(text, newline);
+  let block = findTable(working, header);
+  if (!block) {
+    working = appendBlock(working, [header], newline);
+    block = findTable(working, header);
+  }
+  if (!block) throw new Error(`missing [${section}]`);
+  const body = working.slice(block.headerEnd, block.end);
+  const assignment = findAssignment(body, key);
+  const additions = add.map(({ value, literal }) => ({ value, spelling: literal ? quoteToml(value) : JSON.stringify(value) }));
+  if (!assignment) {
+    if (additions.length === 0) return working;
+    const inserted = `${key} = [${additions.map(({ spelling }) => spelling).join(", ")}]${lineEnding(working.slice(block.start, block.headerEnd))}`;
+    return working.slice(0, block.headerEnd) + inserted + working.slice(block.headerEnd);
+  }
+  const removeSet = new Set(remove);
+  const next = parseStringArray(assignment.raw).filter(({ value }) => !removeSet.has(value));
+  for (const addition of additions) {
+    if (!next.some(({ value }) => value === addition.value)) next.push(addition);
+  }
+  const rendered = `${assignment.indent}${key} = [${next.map(({ spelling }) => spelling).join(", ")}]`;
+  return working.slice(0, block.headerEnd + assignment.start) + rendered + working.slice(block.headerEnd + assignment.end);
+}
+
+export function skillsConfigValue(text: string, skillPath: string): string {
+  const match = findSkillConfig(text, skillPath);
+  if (!match) return "absent";
+  const assignment = findAssignment(text.slice(match.headerEnd, match.end), "enabled");
+  return assignment?.raw.match(/^(true|false)(?=[ \t#]|$)/)?.[1] ?? "true";
+}
+
+export function upsertSkillsConfig(text: string, skillPath: string, enabled: boolean | null): string {
+  const newline = lineEnding(text);
+  const normalized = terminate(text, newline);
+  const match = findSkillConfig(normalized, skillPath);
+  if (enabled === null) return match ? removeBlock(normalized, match) : text;
+  if (!match) {
+    return appendBlock(normalized, ["[[skills.config]]", `path = ${quoteToml(skillPath)}`, `enabled = ${enabled}`], newline);
+  }
+  const blockNewline = lineEnding(normalized.slice(match.start, match.headerEnd));
+  const body = upsertAssignment(normalized.slice(match.headerEnd, match.end), "enabled", String(enabled), blockNewline);
+  return normalized.slice(0, match.headerEnd) + body + normalized.slice(match.end);
+}
+
+function lineEnding(text: string): string {
+  return text.match(/\r?\n/)?.[0] ?? "\n";
+}
+
+function terminate(text: string, newline: string): string {
+  return text.endsWith("\n") || text === "" ? text : text + newline;
+}
+
+function appendBlock(text: string, lines: string[], newline: string): string {
+  // Give each appended block its own separator so undo does not consume a pre-existing blank line.
+  return text + (text === "" ? "" : newline) + lines.join(newline) + newline;
+}
+
+function removeBlock(text: string, block: { start: number; end: number }): string {
+  const prefix = text.slice(0, block.start).replace(/(\r?\n)\r?\n$/, "$1");
+  return prefix + text.slice(block.end);
+}
+
+function upsertAssignment(body: string, key: string, value: string, newline: string): string {
+  const assignment = findAssignment(body, key);
+  if (!assignment) return `${key} = ${value}${newline}` + body;
+  return body.slice(0, assignment.start) + `${assignment.indent}${key} = ${value}` + body.slice(assignment.end);
+}
+
+const headerKey = /(?:[A-Za-z0-9_-]+|"(?:\\.|[^"\\])*"|'[^']*')/g;
+const headerPath = String.raw`[ \t]*${headerKey.source}(?:[ \t]*\.[ \t]*${headerKey.source})*[ \t]*`;
+const headerLine = new RegExp(String.raw`^\uFEFF?[ \t]*(?:\[\[(${headerPath})\]\]|\[(${headerPath})\])[ \t]*(?:#[^\r]*)?\r?$`);
+
+function normalizedHeader(line: string): string | null {
+  const match = headerLine.exec(line);
+  if (!match) return null;
+  const keys = Array.from((match[1] ?? match[2]).matchAll(headerKey), ([key]) => key).join(".");
+  return match[1] ? `[[${keys}]]` : `[${keys}]`;
+}
+
+const multilineEnd = { '"""': /\\.|"{3,5}/, "'''": /'{3,5}/ };
+const lineQuoteToken = /#|"""|'''|"(?:\\.|[^"\\])*"|'[^']*'/;
+type MultilineQuote = keyof typeof multilineEnd | null;
+
+function multilineQuoteAfter(line: string, quote: MultilineQuote): MultilineQuote {
+  while (line.length > 0) {
+    const token = (quote ? multilineEnd[quote] : lineQuoteToken).exec(line);
+    if (!token || token[0] === "#") break;
+    line = line.slice(token.index + token[0].length);
+    if (quote) {
+      if (!token[0].startsWith("\\")) quote = null;
+    } else if (token[0] === '"""' || token[0] === "'''") {
+      quote = token[0];
+    }
+  }
+  return quote;
+}
+
+type TableBlock = { header: string; start: number; headerEnd: number; end: number };
+
+function* tableBlocks(text: string): IterableIterator<TableBlock> {
+  let block: Omit<TableBlock, "end"> | undefined;
+  let quote: MultilineQuote = null;
+  let start = 0;
+  for (const line of text.split("\n")) {
+    const headerEnd = Math.min(start + line.length + 1, text.length);
+    // Multiline settings such as Codex instructions can contain examples of these same headers.
+    const header = quote === null ? normalizedHeader(line) : null;
+    if (header !== null) {
+      if (block) yield { ...block, end: start };
+      block = { header, start, headerEnd };
+    } else {
+      quote = multilineQuoteAfter(line, quote);
+    }
+    start = headerEnd;
+  }
+  if (block) yield { ...block, end: text.length };
+}
+
+function findTable(text: string, header: string): TableBlock | null {
+  for (const block of tableBlocks(text)) {
+    if (block.header === header) return block;
+  }
+  return null;
+}
+
+function findAssignment(body: string, key: string): { start: number; end: number; indent: string; raw: string } | null {
+  const pattern = new RegExp(`(^|\\n)([ \\t]*)${key}[ \\t]*=[ \\t]*`);
+  const found = pattern.exec(body);
+  if (!found) return null;
+  const start = found.index + found[1].length;
+  const valueStart = start + found[0].length - found[1].length;
+  const raw = readTomlValue(body, valueStart);
+  return { start, end: valueStart + raw.length, indent: found[2], raw };
+}
+
+// The array boundary and item reader must agree on which brackets and quotes are data.
+const arrayToken = /"""|'''|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*|\[|\]/g;
+
+function readTomlValue(text: string, start: number): string {
+  const rest = text.slice(start);
+  if (rest.startsWith("[")) {
+    let depth = 0;
+    for (const { 0: token, index } of rest.matchAll(arrayToken)) {
+      if (token === '"""' || token === "'''") throw new Error("multiline TOML strings in arrays are not supported");
+      if (token === "[") depth += 1;
+      if (token === "]" && --depth === 0) return rest.slice(0, index + 1);
+    }
+    throw new Error("unclosed TOML array");
+  }
+  return rest.split("\n")[0].trimEnd();
+}
+
+function parseStringArray(raw: string): { value: string; spelling: string }[] {
+  return Array.from(raw.matchAll(arrayToken), ([token]) => token)
+    .filter((token) => token.startsWith('"') || token.startsWith("'"))
+    .map((spelling) => ({ value: unquote(spelling), spelling }));
+}
+
+function findSkillConfig(text: string, skillPath: string): TableBlock | null {
+  for (const block of tableBlocks(text)) {
+    if (block.header !== "[[skills.config]]") continue;
+    const assignment = findAssignment(text.slice(block.headerEnd, block.end), "path");
+    if (assignment && pathsEqual(unquote(assignment.raw), skillPath)) return block;
+  }
+  return null;
+}
+
+function unquote(literal: string): string {
+  if (literal.startsWith("'") && literal.endsWith("'")) return literal.slice(1, -1);
+  if (literal.startsWith('"') && literal.endsWith('"')) return JSON.parse(literal) as string;
+  return literal;
+}
+
+function quoteToml(value: string): string {
+  if (!value.includes("'")) return `'${value}'`;
+  return JSON.stringify(value);
+}
+
+function pathsEqual(left: string, right: string): boolean {
+  return left.replaceAll("\\", "/").toLowerCase() === right.replaceAll("\\", "/").toLowerCase();
+}

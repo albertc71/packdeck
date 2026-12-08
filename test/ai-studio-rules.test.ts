@@ -1,0 +1,83 @@
+// Intent: the captain asked that skills and plugins be built, reviewed and applied with security ensured, and the
+// approved AI Studio plan says Save stays disabled while a blocker stands and a follow-up reply replaces only the
+// skill files its request showed. Each rule here is checked on every case up to a named bound.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { saveAllowed, type SaveKind } from "../desktop/src/panel/save-rule.ts";
+import { engineFromEnv } from "../src/engine.ts";
+
+// Rule: Save is offered only when a checks report exists, holds no blocker and, for an import or a mix, covers exactly
+// the choices now ticked. Bound: every kind, every report state, every checked selection (or none) and every ticked
+// set over three choice codes.
+test("Save is offered only on a blocker-free report that covers the ticked choices, on every case over three choices", () => {
+  const codes = ["S1", "S2", "S3"];
+  const subsets: string[][] = [];
+  for (let mask = 0; mask < 1 << codes.length; mask++) subsets.push(codes.filter((_, i) => mask & (1 << i)));
+  // Each set also in reverse order, since the order things were ticked in is not part of what is saved.
+  const orders = subsets.flatMap((set) => (set.length > 1 ? [set, [...set].reverse()] : [set]));
+  let cases = 0;
+  for (const kind of ["build", "import", "mix"] as SaveKind[]) {
+    for (const report of [null, { blocked: true }, { blocked: false }]) {
+      for (const checked of [null, ...orders]) {
+        for (const chosen of orders) {
+          const sameChoices = checked !== null && new Set(checked).size === new Set(chosen).size && checked.every((code) => chosen.includes(code));
+          const expected = report !== null && !report.blocked && (kind === "build" || sameChoices);
+          assert.equal(saveAllowed(kind, report, checked, chosen), expected, JSON.stringify({ kind, report, checked, chosen }));
+          cases++;
+        }
+      }
+    }
+  }
+  assert.equal(cases, 3 * 3 * 13 * 12);
+});
+
+function skillText(name: string, body: string) {
+  return `---\nname: ${name}\ndescription: Writes release notes. Use when preparing a release.\n---\n\n# ${name}\n\n${body}`;
+}
+
+// Rule: a revise reply is accepted for a file only when that file lies in a skill folder whose files the revise
+// request showed, and never for a file the request left out. Bound: each of eleven paths covering every part kind a
+// plugin holds (manifest, command, hook, agent, MCP config, top-level file, the shown skill's own files, a new file
+// in it, and a second skill folder), each written alone beside the shown SKILL.md.
+test("a revise reply writes a file only inside a skill folder the request showed, on every path of a plugin", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-revise-rule-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const env = { ...process.env, PACKDECK_HOME: path.join(dir, "library"), PACKDECK_CLAUDE_HOME: path.join(dir, "claude"), PACKDECK_CODEX_HOME: path.join(dir, "codex"), PACKDECK_GEMINI_HOME: path.join(dir, "gemini"), PACKDECK_GROK_HOME: path.join(dir, "grok"), PACKDECK_AGENTS_SKILLS: path.join(dir, "agents"), PACKDECK_GEMINI_SKILLS: path.join(dir, "gemini-skills"), PACKDECK_CURSOR_SKILLS: path.join(dir, "cursor"), PACKDECK_CURSOR_SYSTEM_SKILLS: path.join(dir, "cursor-system"), PACKDECK_PI_SKILLS: path.join(dir, "pi"), PACKDECK_REGISTER_CLI: "0" };
+  const engine = engineFromEnv(env);
+  const plugin = { name: "release-tools", description: "Release helpers.", files: [
+    { path: ".claude-plugin/plugin.json", text: JSON.stringify({ name: "release-tools", description: "Release helpers.", version: "0.1.0" }) },
+    { path: "commands/notes.md", text: "Write release notes for the current branch.\n" },
+    { path: "README.md", text: "# Release tools\n" },
+    { path: "skills/release-notes/SKILL.md", text: skillText("release-notes", "Group the log by type.\n") },
+    { path: "skills/release-notes/reference/format.md", text: "# Format\n" },
+    { path: "skills/changelog/SKILL.md", text: skillText("changelog", "Keep a changelog.\n") },
+  ] };
+  // Each path and whether the rule accepts it: the request shows both skill folders, so only files inside them are.
+  const candidates: [string, boolean][] = [
+    [".claude-plugin/plugin.json", false], ["commands/notes.md", false], ["commands/new.md", false], ["hooks/hooks.json", false],
+    ["agents/helper.md", false], [".mcp.json", false], ["README.md", false],
+    ["skills/release-notes/reference/format.md", true], ["skills/release-notes/reference/new.md", true],
+    ["skills/changelog/SKILL.md", true], ["skills/changelog/notes.md", true],
+  ];
+  for (const [candidate, expected] of candidates) {
+    const draft = engine.stageBuild("Release tools", [], "plugin") as { id: string };
+    engine.validateDraft(draft.id, JSON.stringify(plugin));
+    const request = engine.draftRequest(draft.id, "Mention the tag", { revise: true }) as { shared: { path: string }[] };
+    assert.deepEqual(request.shared.map((file) => file.path).sort(), ["skills/changelog/SKILL.md", "skills/release-notes/SKILL.md", "skills/release-notes/reference/format.md"]);
+    const text = candidate.endsWith("SKILL.md") ? skillText("changelog", "Name the tag.\n") : candidate.endsWith(".json") ? "{}\n" : "Name the tag first.\n";
+    const reply = { fix: true, name: "release-tools", description: "Release helpers.", files: [
+      { path: "skills/release-notes/SKILL.md", text: skillText("release-notes", "Name the tag first.\n") },
+      { path: candidate, text },
+    ] };
+    let accepted = true;
+    try { engine.validateDraft(draft.id, JSON.stringify(reply)); } catch (error) {
+      assert.match(String((error as Error).message), /a fix reply writes only skill files, and files\[1\] is not one/, candidate);
+      accepted = false;
+    }
+    assert.equal(accepted, expected, candidate);
+    engine.cancelDraft(draft.id);
+  }
+});

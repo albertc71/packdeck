@@ -1,0 +1,1397 @@
+// End-to-end journey for the desktop app the approved Packdeck plan asks for:
+// every panel action, driven through the desktop window, its bridge and its engine process.
+// Set PACKDECK_DESKTOP_EXE to drive a packaged app; otherwise it runs the built dist folder.
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import fuses from "@electron/fuses";
+import fuseConstants from "@electron/fuses/dist/constants.js";
+import { chromium, type Browser, type Page } from "playwright-core";
+import { openAccounts } from "../../src/accounts.ts";
+import { engineFromEnv } from "../../src/engine.ts";
+
+const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const fixtures = path.resolve(desktop, "..", "test", "fixtures");
+const shots = process.env.PACKDECK_DESKTOP_SHOTS;
+const windows = process.platform === "win32";
+const packaged = process.env.PACKDECK_DESKTOP_EXE;
+
+// The person's own Git configuration (signing, hooks, URL rewrites) must not reach the fixture or the app:
+// every inherited GIT_ variable (a repository, inline -c settings, a template folder) is dropped,
+// and global and system configuration are replaced by an empty file.
+const inherited: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_")));
+
+function gitIsolation(root: string): NodeJS.ProcessEnv {
+  const config = path.join(root, "gitconfig");
+  if (!fs.existsSync(config)) fs.writeFileSync(config, "");
+  return { GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: "1" };
+}
+
+function git(root: string, cwd: string, ...args: string[]): void {
+  const hooks = path.join(root, "no-hooks");
+  fs.mkdirSync(hooks, { recursive: true });
+  const settings = ["user.name=Packdeck test", "user.email=test@packdeck.invalid", "commit.gpgsign=false", `core.hooksPath=${hooks}`];
+  execFileSync("git", [...settings.flatMap((setting) => ["-c", setting]), ...args], { cwd, stdio: "ignore", env: { ...inherited, ...gitIsolation(root) } });
+}
+
+// Scratch Packdeck and agent homes, an installed skill to scan, and a local repository
+// that stands in for a GitHub pack through git's insteadOf rewrite.
+// On macOS and Linux every launch also gets the scratch login shell, never the person's own.
+function scratch(root: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    PACKDECK_REGISTER_CLI: "0",
+    PACKDECK_HOME: path.join(root, "packdeck"),
+    ...gitIsolation(root),
+    ...(windows ? {} : loginShell(root)),
+  };
+  for (const [name, file, fixture] of [
+    ["CLAUDE", "settings.json", "claude-settings.json"],
+    ["CODEX", "config.toml", "codex-config.toml"],
+    ["GEMINI", "config.json", "gemini-config.json"],
+    ["GEMINI", "skills.json", "gemini-skills.json"],
+    ["GROK", "config.toml", "grok-config.toml"],
+  ]) {
+    const home = path.join(root, name.toLowerCase());
+    fs.mkdirSync(home, { recursive: true });
+    fs.copyFileSync(path.join(fixtures, "settings", fixture), path.join(home, file));
+    env[`PACKDECK_${name}_HOME`] = home;
+  }
+  for (const name of ["CLAUDE", "AGENTS", "GROK", "CODEX", "GEMINI", "CURSOR", "CURSOR_SYSTEM", "PI"]) {
+    env[`PACKDECK_${name}_SKILLS`] = path.join(root, "skills", name.toLowerCase());
+    fs.mkdirSync(env[`PACKDECK_${name}_SKILLS`]!, { recursive: true });
+  }
+  fs.cpSync(path.join(fixtures, "ub", "skills", "ub-mode"), path.join(root, "skills", "claude", "ub-mode"), { recursive: true });
+  fs.cpSync(path.join(fixtures, "matt"), path.join(root, "matt"), { recursive: true });
+  fs.writeFileSync(path.join(root, "matt", "skills", "tdd", "notes.md"), "Notes the reader loses\n");
+  const repo = path.join(root, "ponytail");
+  fs.cpSync(path.join(fixtures, "ponytail"), repo, { recursive: true });
+  git(root, repo, "init", "-q", "-b", "main");
+  git(root, repo, "add", ".");
+  git(root, repo, "commit", "-q", "-m", "ponytail");
+  Object.assign(env, { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${pathToFileURL(repo).href}.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/example/ponytail.git" });
+  return env;
+}
+
+// An app opened from the Finder or a menu gets a short PATH; the login shell has the user's.
+// This login shell prints a greeting, as startup files can, and puts a logging git and
+// disposable agent commands first on PATH. The git sleeps while the slow marker exists so the test can quit during a request.
+// While the hang marker exists it does not finish and ignores SIGTERM, as a stuck command can.
+// It ends by itself once the marker is gone, so the test's teardown stops it without signalling a recorded process id.
+function stuckWhile(marker: string, pidFile: string): string {
+  return `if [ -e '${marker}' ]; then echo $$ > '${pidFile}'; trap '' TERM; n=0; while [ -e '${marker}' ] && [ $n -lt 3000 ]; do sleep 0.2; n=$((n+1)); done; exit 1; fi`;
+}
+
+function loginShell(root: string): NodeJS.ProcessEnv {
+  const tools = path.join(root, "tools");
+  fs.mkdirSync(tools);
+  const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const stuckGit = stuckWhile(path.join(root, "hang"), path.join(root, "git.pid"));
+  fs.writeFileSync(path.join(tools, "git"), `#!/bin/sh\necho "$1" >> '${root}/git.log'\n${stuckGit}\n[ -e '${root}/slow' ] && sleep 3\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  for (const agent of ["claude", "codex", "agy"]) {
+    fs.writeFileSync(path.join(tools, agent), `#!/bin/sh\necho "${agent} $*" >> '${root}/agents.log'\n`, { mode: 0o755 });
+  }
+  const shell = path.join(root, "login-shell");
+  // While the stalled-shell marker exists, startup does not finish and ignores SIGTERM.
+  const stall = stuckWhile(path.join(root, "stall-shell"), path.join(root, "shell.pid"));
+  fs.writeFileSync(shell, `#!/bin/sh\n${stall}\necho "Welcome back"\nPATH='${tools}':"$PATH" exec /bin/sh -c "$2"\n`, { mode: 0o755 });
+  return { SHELL: shell };
+}
+
+async function freePort(): Promise<number> {
+  const server = net.createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as net.AddressInfo;
+  server.close();
+  return port;
+}
+
+type App = { page: Page; process: ChildProcess; exited: Promise<unknown>; userData: string };
+
+// How to stop each app launched on a scratch folder, in launch order. The folder's one cleanup stops them all before it
+// removes the folder: an app still running holds its profile there, so removing the folder first fails on Windows, and a
+// cleanup that throws skips every later one, which would leave a restarted test's second app running.
+const launched = new Map<string, Array<() => Promise<void>>>();
+
+// Makes a test's scratch folder and registers its cleanup before anything that can fail, so a test that fails while it
+// sets up its folders or launches the app still removes the folder.
+function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desktop-"): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const stops: Array<() => Promise<void>> = [];
+  launched.set(root, stops);
+  t.after(async () => {
+    launched.delete(root);
+    // A stuck git or stalled login shell ignores SIGTERM; without its marker it ends by itself, even when the test failed.
+    for (const marker of ["hang", "stall-shell"]) fs.rmSync(path.join(root, marker), { force: true });
+    for (const stop of stops) await stop();
+    // On Windows, files in Electron's profile can stay locked for a few seconds after the app exits, even with no Electron process left.
+    // fs.rmSync's retries do not wait there (Node 25 sleeps a thousandth of the intended delay between them), so it gives up at once;
+    // fs.promises.rm waits 100 ms longer before each retry, about 5.5 s in all.
+    await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10 });
+  });
+  return root;
+}
+
+async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
+  const stops = launched.get(root);
+  if (!stops) throw new Error("launch the app only on a folder scratchRoot made, whose cleanup stops it");
+  const exe = process.env.PACKDECK_DESKTOP_EXE ?? (createRequire(import.meta.url)("electron") as string);
+  const args = process.env.PACKDECK_DESKTOP_EXE ? [] : [desktop];
+  const port = await freePort();
+  // Its own Electron profile keeps the app's single-instance lock away from a Packdeck already open.
+  const userData = path.join(root, "user-data");
+  // An AppImage starts the app as a child of its own runtime, so the test stops the whole process group.
+  const child = spawn(exe, [...args, `--user-data-dir=${userData}`, `--remote-debugging-port=${port}`], {
+    env: { ...inherited, ...env },
+    stdio: "ignore",
+    detached: !windows,
+  });
+  const exited = child.exitCode === null ? once(child, "exit") : Promise.resolve();
+  let browser: Browser | undefined;
+  stops.push(async () => {
+    await browser?.close().catch(() => undefined);
+    if (child.exitCode === null && child.signalCode === null) {
+      // On Windows, stopping only the main process leaves the processes it started (the engine's utility process and the
+      // commands the engine runs) able to write into the scratch folder after it is removed, so taskkill /T stops them too.
+      // child.kill() runs only if taskkill could not run, so `exited` still comes. After taskkill it is not called: while the
+      // main process is still terminating, killing it again can fail with EPERM, which rejects `exited`.
+      if (windows) {
+        if (spawnSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" }).error) child.kill();
+      } else process.kill(-child.pid!);
+    }
+    await exited;
+  });
+  const endpoint = `http://127.0.0.1:${port}`;
+  for (let tries = 0; ; tries++) {
+    if (child.exitCode !== null) throw new Error(`Desktop app exited with ${child.exitCode}`);
+    if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) break;
+    if (tries === 300) throw new Error("Desktop app did not open its debugging port");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  browser = await chromium.connectOverCDP(endpoint);
+  const context = browser.contexts()[0];
+  // The debugger can answer before the window has created or loaded its page.
+  const page = context.pages()[0] ?? (await context.waitForEvent("page"));
+  await page.waitForURL(/panel\.html$/);
+  await page.waitForSelector("#content button");
+  return { page, process: child, exited, userData };
+}
+
+async function shot(page: Page, name: string): Promise<void> {
+  if (shots) await page.screenshot({ path: path.join(shots, `${name}.png`) });
+}
+
+// While a request runs the panel disables every button it draws; each view always draws one that is otherwise enabled.
+async function idle(page: Page): Promise<void> {
+  await page.waitForFunction(() => document.querySelector("#content button:not([disabled])") !== null);
+}
+
+async function errorText(page: Page): Promise<string> {
+  await idle(page);
+  return (await page.locator("#messages .error").innerText()).trim();
+}
+
+async function click(page: Page, name: string | RegExp): Promise<void> {
+  await page.getByRole("button", { name, exact: typeof name === "string" }).click();
+  await idle(page);
+}
+
+async function tab(page: Page, name: string): Promise<void> {
+  if (name === "Library" || name === "Installed") {
+    await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: /^Skills/ }).click();
+    const sub = name === "Library" ? "By Harness / Pack" : "All Skills";
+    await page.getByRole("button", { name: sub, exact: true }).click();
+    return;
+  }
+  await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: new RegExp(`^${name}`) }).click();
+}
+
+// A local folder goes through Add from link as a person would: stage, check the choices, save, back to the Library.
+// A link import first asks the network whether the host answers, so this offline test adds a GitHub link (rewritten
+// to a local repository by git's insteadOf) through the engine's direct add and the panel's Refresh instead.
+async function addPack(page: Page, source: string): Promise<void> {
+  if (/^https?:/.test(source)) {
+    await page.evaluate((link) => (window as any).packdeckRequest("packdeck.add", { source: link, folders: [] }), source);
+    await click(page, "Refresh");
+    await tab(page, "Library");
+    return;
+  }
+  // Add from link sits in the top bar of every view but AI Studio itself, where a failed staging leaves the panel.
+  await tab(page, "Library");
+  await page.click("#open-add");
+  await page.locator("#input-source").fill(source);
+  await click(page, "Stage for review");
+  const save = page.getByRole("button", { name: "Save to library", exact: true });
+  await page.waitForFunction(() => document.querySelector("#messages .error") || [...document.querySelectorAll("button")].some((node) => node.textContent?.trim() === "Save to library"));
+  if (await page.locator("#messages .error").count()) return;
+  const check = page.getByRole("button", { name: "Check choices", exact: true });
+  if (await check.count()) await click(page, "Check choices");
+  await save.click();
+  await page.locator("[aria-label=Saved]").waitFor();
+  await idle(page);
+  await tab(page, "Library");
+}
+
+// The names in the list pane of Profiles or Library, and selecting one to show it in the detail pane.
+async function rows(page: Page): Promise<string[]> {
+  return page.locator(".list .row-main b").allInnerTexts();
+}
+
+async function select(page: Page, name: string): Promise<void> {
+  await page.locator(".list .row-main", { has: page.locator("b", { hasText: new RegExp(`^${name.replace(/[/.]/g, "\\$&")}$`) }) }).click();
+}
+
+function plugins(settings: string): Record<string, boolean> {
+  const enabled: Record<string, boolean> = JSON.parse(fs.readFileSync(settings, "utf8")).enabledPlugins ?? {};
+  return Object.fromEntries(Object.entries(enabled).filter(([id]) => id.endsWith("@packdeck")));
+}
+
+// A profile's switch appears in its list row and, once selected, in the detail pane; the row's is read and pressed.
+function profileSwitch(page: Page, name: string) {
+  return page.locator(".list").getByRole("switch", { name: `Switch ${name}` });
+}
+
+async function on(page: Page, name: string): Promise<boolean> {
+  return (await page.locator(".list, .inspector-drawer, .settings").getByRole("switch", { name }).getAttribute("aria-checked")) === "true";
+}
+
+test("desktop window drives every panel action through the shared engine", { timeout: 180_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const claude = path.join(root, "claude", "settings.json");
+  const original = fs.readFileSync(claude, "utf8");
+  const { page, userData } = await launch(root, env);
+  assert.ok(fs.existsSync(userData), "the app uses the test's own Electron profile");
+  // The empty notice area is a live region; it stays in the page so assistive technology announces the first notice.
+  assert.equal(await page.locator("#messages").innerHTML(), "");
+  assert.notEqual(await page.locator("#messages").evaluate((node) => getComputedStyle(node).display), "none");
+
+  // The page gets the request bridge and nothing of Node.
+  assert.deepEqual(await page.evaluate(() => [typeof (globalThis as any).require, typeof (globalThis as any).process, typeof (window as any).packdeckRequest]), ["undefined", "undefined", "function"]);
+  assert.equal(await page.evaluate(() => window.open("https://example.com") === null), true);
+  await assert.rejects(page.evaluate(() => (window as any).packdeckRequest("packdeck.nothing")), /Unknown Packdeck request: packdeck\.nothing/);
+
+  // Errors reach the panel: the panel's own check, and the engine's message without Electron's wording.
+  await page.getByRole("button", { name: "Create first profile" }).click();
+  await click(page, "Create");
+  assert.equal(await errorText(page), "Enter a profile name.");
+  await addPack(page, path.join(root, "missing-folder"));
+  assert.doesNotMatch(await errorText(page), /^$|Error invoking remote method/);
+
+  // Library: a local folder, a GitHub pack, and installed skills from a scan.
+  await addPack(page, path.join(root, "matt"));
+  assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
+  await addPack(page, "https://github.com/example/ponytail");
+  assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
+  await click(page, "Scan installed agent skills");
+  const library = await rows(page);
+  for (const pack of ["matt", "example/ponytail", "Claude Code"]) assert.ok(library.includes(pack), `${pack} is in the library: ${library}`);
+  // Part 1: no purple left stripe on selected row, harness SVG icon present, no Installed badge, Ctrl zoom + Settings Display
+  const selectedBoxShadow = await page.locator(".list li.selected").evaluate((el) => getComputedStyle(el).boxShadow);
+  assert.equal(selectedBoxShadow, "none", "selected row has no purple inset border");
+  assert.equal(await page.locator('.list [data-focus-key="pack:installed:claude"] svg').count(), 1, "Claude Code row has harness SVG icon");
+  assert.equal(await page.locator('.list [data-slot="badge"]', { hasText: "Installed" }).count(), 0, "no redundant Installed badge");
+  assert.equal(await page.locator('#nav [data-focus-key="nav:skills"] .count').innerText(), "4");
+  await tab(page, "Installed");
+  assert.match(await page.locator("#content").innerText(), /ub-mode/);
+  await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude on" }).click();
+  await page.waitForFunction(() => !document.getElementById("app")?.getAttribute("aria-busy") || document.getElementById("app")?.getAttribute("aria-busy") === "false");
+  assert.ok(await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude off" }).isVisible());
+  await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude off" }).click();
+  await page.waitForFunction(() => !document.getElementById("app")?.getAttribute("aria-busy") || document.getElementById("app")?.getAttribute("aria-busy") === "false");
+  assert.ok(await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude on" }).isVisible());
+  await tab(page, "Library");
+  if (!windows) assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/, "the engine found git on the login shell's PATH");
+
+  // Profiles: a single skill in one, a whole pack in another, each with its own switch.
+  await tab(page, "Profiles");
+  for (const name of ["Daily", "Review"]) {
+    if (!(await page.getByLabel("New profile name").isVisible())) await page.getByRole("button", { name: "New profile", exact: true }).click();
+    await page.getByLabel("New profile name").fill(name);
+    await click(page, "Create");
+  }
+  await tab(page, "Library");
+  await select(page, "matt");
+  await page.getByLabel("Profile to add to").selectOption("Daily");
+  await click(page, "Add tdd to Daily");
+  await select(page, "example/ponytail");
+  await page.getByLabel("Profile to add to").selectOption("Review");
+  await click(page, "Add whole pack to Review");
+  await tab(page, "Profiles");
+  await select(page, "Daily");
+  assert.match(await page.locator(".detail").innerText(), /SINGLE SKILLS\ntdd\s*matt/i);
+  await select(page, "Review");
+  assert.match(await page.locator(".detail").innerText(), /WHOLE PACKS\nexample\/ponytail/i);
+
+  // Each profile is its own Claude Code plugin; its switch sets only its own entry.
+  assert.deepEqual(plugins(claude), {}, "the fixture starts with no Packdeck plugins");
+  await profileSwitch(page, "Daily").click();
+  await idle(page);
+  await profileSwitch(page, "Review").click();
+  await idle(page);
+  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "2 on");
+  assert.deepEqual(plugins(claude), { "pd-daily@packdeck": true, "pd-review@packdeck": true });
+  await profileSwitch(page, "Daily").click();
+  await idle(page);
+  assert.deepEqual([await on(page, "Switch Daily"), await on(page, "Switch Review")], [false, true]);
+  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "1 on");
+  assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": true }, "Review stays on with Daily off");
+  await shot(page, "profiles-review-on");
+
+  // Removing the whole pack from Review takes its skill out of Review's plugin and leaves Daily's alone.
+  const reviewSkills = path.join(root, "packdeck", "generated", "marketplace", "plugins", "pd-review", "skills");
+  const dailySkills = path.join(root, "packdeck", "generated", "marketplace", "plugins", "pd-daily", "skills");
+  assert.deepEqual(fs.readdirSync(reviewSkills), ["ponytail"]);
+  await click(page, "Remove example/ponytail from Review");
+  assert.match(await page.locator(".detail").innerText(), /No packs or skills in this profile yet/);
+  assert.deepEqual(fs.readdirSync(reviewSkills), []);
+  assert.deepEqual(fs.readdirSync(dailySkills), ["tdd"]);
+  assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": true });
+
+  // Reader: a skill's files, and the engine's error for a file gone from the library.
+  await tab(page, "Library");
+  await select(page, "matt");
+  await page.locator(".detail").getByRole("button", { name: "tdd", exact: true }).click();
+  await idle(page);
+  assert.equal(await page.locator(".document h1").innerText(), "Test-Driven Development");
+  await shot(page, "reader-skill");
+  const copied = fs.readdirSync(path.join(root, "packdeck", "library"), { recursive: true, encoding: "utf8" }).find((file) => file.endsWith("notes.md"))!;
+  fs.rmSync(path.join(root, "packdeck", "library", copied));
+  await page.getByRole("tab", { name: "Files" }).click();
+  await click(page, "notes.md");
+  assert.equal(await errorText(page), "no file notes.md");
+  await page.locator(".inspector-drawer").getByRole("switch", { name: "Switch tdd" }).click();
+  await idle(page);
+  assert.equal(await on(page, "Switch tdd"), false);
+  await page.getByRole("button", { name: "Close inspector" }).click();
+
+  // Settings: the single-skill setting, fingerprints, and restore.
+  await tab(page, "Settings");
+  await page.getByRole("switch", { name: "Single-skill plugin takeover" }).click();
+  await idle(page);
+  assert.equal(await on(page, "Single-skill plugin takeover"), true);
+  await click(page, "Inspect skill fingerprints");
+  assert.notEqual(await page.locator(".fingerprints").innerText(), "");
+  await tab(page, "Profiles");
+  await profileSwitch(page, "Daily").click();
+  await idle(page);
+  assert.notEqual(fs.readFileSync(claude, "utf8"), original);
+  await tab(page, "Settings");
+  await click(page, "Restore settings");
+  await click(page, "Confirm restore");
+  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "All off");
+  assert.match(await page.locator("#messages .info").innerText(), /Claude Code\s+\/reload-plugins/, "restore says which agents to reload");
+  assert.equal(fs.readFileSync(claude, "utf8"), original, "restore puts Claude Code's settings back");
+  await shot(page, "after-restore");
+
+  // A pack leaves the library once no profile holds it.
+  await tab(page, "Profiles");
+  await select(page, "Daily");
+  await click(page, "Remove tdd from Daily");
+  await tab(page, "Library");
+  await select(page, "matt");
+  await page.locator(".detail").getByRole("button", { name: "Remove pack" }).click();
+  await click(page, "Confirm remove");
+  assert.ok(!(await rows(page)).includes("matt"));
+});
+
+// The reader shows a Markdown file rendered or as its raw text, and Copy puts that exact text on the clipboard. The
+// clipboard is the system's, so its check runs only on Linux with an X display of the test's own named in
+// PACKDECK_TEST_DISPLAY (such as a scratch Xvfb). The platform guard keeps a display variable left over on Windows or
+// macOS from writing to the person's real clipboard.
+const testDisplay = process.platform === "linux" ? process.env.PACKDECK_TEST_DISPLAY : undefined;
+test("the reader shows a file rendered and raw, and Copy copies its exact text", { timeout: 90_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = { ...scratch(root), ...(testDisplay ? { DISPLAY: testDisplay, WAYLAND_DISPLAY: "" } : {}) };
+  const { page } = await launch(root, env);
+  const file = fs.readFileSync(path.join(root, "matt", "skills", "tdd", "SKILL.md"), "utf8");
+  await addPack(page, path.join(root, "matt"));
+  await tab(page, "Library");
+  await select(page, "matt");
+  await page.locator(".detail").getByRole("button", { name: "tdd", exact: true }).click();
+  await idle(page);
+  const document = page.locator(".doc-scroll .document");
+  await assert.doesNotReject(document.getByRole("heading", { name: "Test-Driven Development" }).waitFor());
+  assert.equal(await document.locator("pre").count(), 0, "rendered Markdown shows no raw text");
+  await page.getByRole("tab", { name: "Raw" }).click();
+  assert.equal(await document.locator("pre.raw").textContent(), file);
+  if (testDisplay) {
+    await page.bringToFront();
+    await click(page, "Copy");
+    assert.match(await page.locator("#messages").innerText(), /Copied/);
+    // A paste into a field of the test's own reads the clipboard back the way a person would.
+    await page.evaluate(() => { const box = document.createElement("textarea"); box.id = "paste-check"; document.body.append(box); box.focus(); });
+    await page.keyboard.press("Control+V");
+    assert.equal(await page.locator("#paste-check").inputValue(), file, "the pasted text is the file's exact text");
+    t.diagnostic(`Copy's clipboard check passed on X display ${testDisplay}`);
+  } else {
+    t.diagnostic("Copy's clipboard check skipped: it runs only on Linux with an X display of its own in PACKDECK_TEST_DISPLAY");
+  }
+  await page.getByRole("tab", { name: "Rendered" }).click();
+  await assert.doesNotReject(document.getByRole("heading", { name: "Test-Driven Development" }).waitFor());
+  assert.equal(await document.locator("pre").count(), 0, "Rendered after Raw shows no raw text");
+});
+
+test("the window loads only the panel's own files and refuses navigation", { timeout: 60_000 }, async (t) => {
+  // The server's close is registered before the folder's cleanup, so it runs first: a cleanup that throws skips every
+  // later one, and a server left listening keeps the test process from exiting.
+  let hits = 0;
+  const server = http.createServer((_request, response) => { hits++; response.end("<title>elsewhere</title>"); }).listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await once(server, "listening");
+  const elsewhere = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/`;
+  const root = scratchRoot(t);
+  const { page } = await launch(root, scratch(root));
+
+  await assert.rejects(page.evaluate((url) => fetch(url), elsewhere));
+  // The panel's own content security policy refuses that fetch before it leaves the page. With the policy bypassed
+  // the request is made, so only the window's page filter can refuse it, which Chromium reports as blocked by client.
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Page.setBypassCSP", { enabled: true });
+  await page.reload();
+  const refused = page.waitForEvent("requestfailed", { predicate: (request) => request.url() === elsewhere, timeout: 5000 });
+  await assert.rejects(page.evaluate((url) => fetch(url), elsewhere));
+  assert.match((await refused).failure()?.errorText ?? "", /ERR_BLOCKED_BY_CLIENT/);
+  await page.evaluate((url) => { location.href = url; }, elsewhere);
+  await assert.rejects(page.waitForURL(elsewhere, { timeout: 3000 }));
+  assert.match(page.url(), /panel\.html$/);
+  assert.equal(hits, 0);
+
+  // A frame inside the panel gets no request bridge, so it cannot reach the engine.
+  await page.evaluate(() => new Promise((resolve) => {
+    const frame = document.createElement("iframe");
+    frame.srcdoc = "<p>inner</p>";
+    frame.onload = resolve;
+    document.body.append(frame);
+  }));
+  const inner = page.frames().find((frame) => frame !== page.mainFrame());
+  assert.ok(inner, "the inner frame loaded");
+  assert.equal(await inner.evaluate(() => typeof (window as any).packdeckRequest), "undefined");
+  assert.equal(await page.evaluate(() => typeof (window as any).packdeckRequest), "function");
+});
+
+async function until(what: string, deadline: number, done: () => boolean): Promise<void> {
+  while (!done()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+// A fixture's process id, refused unless whole: process.kill treats 0 and negative numbers as process groups.
+function recordedPid(root: string, file: string): number {
+  const text = fs.readFileSync(path.join(root, file), "utf8").trim();
+  assert.match(text, /^[1-9][0-9]*$/, `${file} holds a process id`);
+  return Number(text);
+}
+
+function alive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+// The Electron main process, read from the debugger, since a packaged AppImage runs it as a child.
+async function mainPid(app: App): Promise<number> {
+  const cdp = await app.page.context().browser()!.newBrowserCDPSession();
+  const { processInfo } = (await cdp.send("SystemInfo.getProcessInfo")) as { processInfo: Array<{ type: string; id: number }> };
+  return processInfo.find((info) => info.type === "browser")!.id;
+}
+
+// Starts a GitHub-backed add with git in the given mode, then asks the app to quit while git runs.
+// SIGTERM asks Electron to quit the same way the app menu's Quit does, so it runs the before-quit wait.
+async function quitDuringGit(t: import("node:test").TestContext, mode: "slow" | "hang", env: NodeJS.ProcessEnv = {}): Promise<string> {
+  const root = scratchRoot(t);
+  const app = await launch(root, { ...scratch(root), ...env });
+  const main = await mainPid(app);
+  fs.writeFileSync(path.join(root, mode), "");
+  const added = app.page.evaluate(() => (window as any).packdeckRequest("packdeck.add", { source: "https://github.com/example/ponytail", folders: [] })).catch(() => undefined);
+  await until("the engine to start git", Date.now() + 20_000, () => fs.existsSync(path.join(root, "git.log")) || app.process.exitCode !== null);
+  assert.equal(app.process.exitCode, null, "the app was still open when git started");
+  process.kill(main, "SIGTERM");
+  await until("the app to quit", Date.now() + 30_000, () => !alive(main));
+  await added;
+  return root;
+}
+
+function savedPonytail(root: string): boolean {
+  const library = path.join(root, "packdeck", "library");
+  return fs.existsSync(library) && fs.readdirSync(library, { recursive: true, encoding: "utf8" }).some((file) => file.endsWith(path.join("ponytail", "SKILL.md")));
+}
+
+test("quitting waits for a request already sent", { skip: windows && "the slow git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
+  const root = await quitDuringGit(t, "slow");
+  assert.ok(savedPonytail(root), "the pack finished saving before the app quit");
+});
+
+// A stuck command must not keep the app open: the engine kills it at its time limit even though it ignores SIGTERM,
+// the request fails, and the app then quits.
+test("quitting during a stuck git command ends at the command's time limit", { skip: windows && "the stuck git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
+  const root = await quitDuringGit(t, "hang", { PACKDECK_COMMAND_TIMEOUT_MS: "3000" });
+  assert.equal(alive(recordedPid(root, "git.pid")), false, "the stuck git was killed");
+  assert.equal(savedPonytail(root), false, "the failed add saved nothing");
+});
+
+// Requests wait for the login-shell PATH lookup, so a shell whose startup stalls must not hold the panel or the quit.
+test("a stalled login shell gives way at its deadline and the app still quits", { skip: windows && "the login shell is for macOS and Linux", timeout: 60_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  fs.writeFileSync(path.join(root, "stall-shell"), "");
+  const app = await launch(root, env);
+  await addPack(app.page, path.join(root, "matt"));
+  assert.equal(await app.page.locator("#messages .error").count(), 0, await app.page.locator("#messages").innerText());
+  assert.ok((await rows(app.page)).includes("matt"));
+  assert.equal(alive(recordedPid(root, "shell.pid")), false, "the stalled shell was stopped at the deadline");
+  const main = await mainPid(app);
+  process.kill(main, "SIGTERM");
+  await until("the app to quit", Date.now() + 30_000, () => !alive(main));
+});
+
+// A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
+test("with a short inherited PATH the app finds git and agent commands through the login shell", { skip: windows && "the login shell is for macOS and Linux", timeout: 120_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = { ...scratch(root), PATH: "/usr/bin:/bin", PACKDECK_REGISTER_CLI: undefined };
+  const { page } = await launch(root, env);
+  await addPack(page, "https://github.com/example/ponytail");
+  assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
+  await tab(page, "Profiles");
+  await page.getByRole("button", { name: "Create first profile" }).click();
+  await page.getByLabel("New profile name").fill("Daily");
+  await click(page, "Create");
+  await tab(page, "Library");
+  await select(page, "example/ponytail");
+  await page.getByLabel("Profile to add to").selectOption("Daily");
+  await click(page, "Add whole pack to Daily");
+  assert.equal(await page.getByRole("button", { name: "Whole pack added to Daily" }).count(), 1, "the pack is in Daily before Daily is switched on");
+  await tab(page, "Profiles");
+  await profileSwitch(page, "Daily").click();
+  await idle(page);
+  assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
+  // The stand-in codex reports an install but leaves no copy, so the engine warns; that warning is not a reload step.
+  assert.equal(await page.locator("#messages .notice.info .chip").count(), 3, await page.locator("#messages").innerText());
+  assert.match(await page.locator("#messages .notice:not(.info):not(.warn):not(.error)").innerText(), /Codex: (installed|reported installing) pd-daily/);
+  assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/);
+  const agents = fs.readFileSync(path.join(root, "agents.log"), "utf8");
+  assert.match(agents, /^claude plugin marketplace add /m);
+  assert.match(agents, /^codex plugin add pd-daily@packdeck$/m);
+  assert.match(agents, /^agy plugin install /m);
+});
+
+// The approved plan's AI build part puts its steps in the shared request table, so the window's bridge reaches them.
+test("the window's bridge builds, reviews and saves a pack built with AI", { timeout: 60_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const { page } = await launch(root, env);
+  const reply = JSON.stringify({
+    name: "release-notes",
+    description: "Writes release notes from the git log.",
+    files: [
+      { path: "release-notes/SKILL.md", text: "---\nname: release-notes\ndescription: Writes release notes from the git log.\n---\n\nGroup changes by type.\n" },
+      // A credential field keeps its file out of every request; a local path is sent only as a placeholder.
+      { path: "release-notes/reference/publish.md", text: "api_key: rn-live-4f8a2c91\n" },
+      { path: "release-notes/reference/paths.md", text: "Drafts are kept in /home/morgan/release-drafts.md.\nNotes: ~/morgan-notes/ledger.md. Then file:///home/morgan/ledger.md.\nShort: /Morgan Archive/budget.md.\n" },
+      // A settings file is read as written, so a value that looks like code still counts as a credential, and so does
+      // a value written on the lines below its key.
+      { path: "release-notes/reference/settings.yaml", text: "auth:\n  token: session.token\n" },
+      { path: "release-notes/reference/block.yaml", text: "deploy:\n  password: |\n    hunter-two-9\n" },
+      // A credential held in a list or an object, or set by a space in a properties file, is a credential too.
+      { path: "release-notes/reference/nested.json", text: "{\"auth\": {\"token\":\n  {\"value\": \"nested-hunter2\"}}}\n" },
+      { path: "release-notes/reference/db.properties", text: "db.password   spaced-hunter2\n" },
+      // A JSON key spelled as a settings key, with dotted parts, is a credential key too.
+      { path: "release-notes/reference/qualified.json", text: "{\"spring.datasource.password\":\n  {\"value\": \"qualified-hunter2\"}}\n" },
+      // A file link whose end runs into more words, after a comma too, is left out whole.
+      { path: "release-notes/reference/link.md", text: "Open file:///home/morgan/Secret Plans for later.\n" },
+      { path: "release-notes/reference/comma.md", text: "Open file:///home/morgan/Secret, Plans for later.\n" },
+      // A settings excerpt in Markdown holds its value below the key as a settings file does.
+      { path: "release-notes/reference/excerpt.md", text: "```yaml\ndatabase:\n  password:\n    excerpt-hunter2\n```\n" },
+      // A fenced excerpt named as a properties file is read as one, a key parted from its value by spaces included.
+      { path: "release-notes/reference/fenced.md", text: "```properties\ndb.password   fenced-hunter2\n```\n" },
+      // The same excerpt inside a block quote or a list item.
+      { path: "release-notes/reference/html-fence.md", text: "<!--\n```\n-->\n```properties\ndb.password   html-after-hunter2\n```\n" },
+      { path: "release-notes/reference/html-owner.md", text: "<!--\n> q\n```\n-->\n```properties\ndb.password   html-owner-hunter2\n```\n" },
+      { path: "release-notes/reference/html-prefix.md", text: "<!--\n```properties\ndb.password   html-prefix-hunter2 -->\n" },
+      { path: "release-notes/reference/html-open.md", text: "<!--\n```text -->\n```properties\ndb.password   html-open-hunter2\n```\n" },
+      { path: "release-notes/reference/html-comment.md", text: "<!--\n> ```properties\n> db.password   html-hunter2\n> ```\n-->\n" },
+      { path: "release-notes/reference/quoted.md", text: "> ```properties\n> db.password   quoted-hunter2\n> ```\n" },
+      { path: "release-notes/reference/item.md", text: "- ```properties\n  db.password   item-hunter2\n  ```\n" },
+      // Several commas or semicolons after a link's text leave its end unknown too.
+      { path: "release-notes/reference/semicolons.md", text: "Open file:///home/morgan/Secret;, Plans for later.\n" },
+      // A word after the space may start with a dot, so the path's end is not known.
+      { path: "release-notes/reference/dotted.md", text: "Open /home/morgan/Secret .plans for later.\n" },
+      // A fence left open in a block quote ends with the quote, so a settings fence after it is read on its own.
+      { path: "release-notes/reference/after-quote.md", text: "> ```md\n> Notes.\n\n```properties\ndb.password   after-quote-hunter2\n```\n" },
+      // A Unix name may hold a colon, so a path running straight on after one has an unknown end.
+      { path: "release-notes/reference/colon.md", text: "Open /home/morgan/notes:Secret Plans.\n" },
+      // Markdown padding is optional, and a Unix path's first folder may hold a colon too.
+      { path: "release-notes/reference/padded.md", text: "> ```properties\n>db.password   padded-hunter2\n> ```\n" },
+      { path: "release-notes/reference/first-colon.md", text: "Open /team:alpha/notes for later.\n" },
+      // A fence on a list item's continuation line ends with the item.
+      { path: "release-notes/reference/continued.md", text: "- Notes:\n  ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   continued-hunter2\n```\n" },
+      { path: "release-notes/reference/quoted-list.md", text: "> - Notes:\n>   ```md\n>   Notes.\n> After the list.\n> ```properties\n> db.password   quoted-list-hunter2\n> ```\n" },
+      { path: "release-notes/reference/listed-quote.md", text: "- Notes:\n  > ```md\n  > Notes.\n> After the list.\n> ```properties\n> db.password   listed-quote-hunter2\n> ```\n" },
+      // A tab reaches the next fourth column, so a tab-indented continuation stays in its item.
+      { path: "release-notes/reference/tabbed.md", text: "- Notes:\n\n\t> ```properties\n\t> db.password   tabbed-hunter2\n\t> ```\n" },
+      // A fence marker indented four columns is indented code, which ends at the next line indented less.
+      { path: "release-notes/reference/indented-code.md", text: "Example:\n\n    ```md\n    Notes.\nAfter the example.\n```properties\ndb.password   indented-code-hunter2\n```\n" },
+      // A closing marker indented four columns is a line of the settings block, which runs on to the real close.
+      { path: "release-notes/reference/overindented-close.md", text: "```properties\nname   deploy\n    ```\ndb.password   overindented-hunter2\n```\n" },
+      // A backtick fence's info string cannot hold a backtick, so this line is inline code and opens no fence.
+      { path: "release-notes/reference/inline-backticks.md", text: "```inline``` is code, not a fence.\n```properties\ndb.password   inline-hunter2\n```\n" },
+      // YAML may write a list under a key at the key's own indent.
+      { path: "release-notes/reference/aligned.yaml", text: "token:\n- aligned-hunter2\n" },
+      // A comment line between a key and its list does not end the key's value.
+      { path: "release-notes/reference/commented.yaml", text: "token:\n# rotated weekly\n- commented-hunter2\n" },    ],
+  });
+  // A link to a local file outside the skill is a blocker, yet Validate keeps the checked preview, so a review reads
+  // both the file, whose link destination is cleaned, and the finding about it, which names the target as a local path.
+  const roots = JSON.stringify({
+    name: "roots",
+    description: "Keeps roots.",
+    files: [{ path: "roots/SKILL.md", text: "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](/PlainRoot.md) and [site](https://example.com/public), then run /review.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </ Wide Standalone>.\nKeep \"/ Quoted Lead.md\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\nKeep \"/ NbspLead\".\nKeep <!-- <svg:path> --> then </svg:path>.\nKeep <svg:rect\n  x=\"1\"></svg:rect > beside /usr/bin/env.\nKeep [raw](/RawClose.md \"Wrapped\n</pre> ok\").\nKeep `<svg:path>` then </svg:path>.\nKeep <svg:path d=\"/My Attr/x.md\"></svg:path>.\n```\n<svg:path>\n````\nKeep </svg:path> after a long fence.\nKeep [tagged](/TitleTag.md \"<svg:path>t</svg:path>\").\nKeep <svg:a>x [y](</svg:a>).\nKeep a list-looking code line:\n\n    - <svg:h>\n\nThen </svg:h>.\nKeep a span `x\n\nacross blocks <svg:g>y</svg:g> and `z`.\nKeep <svg:g>See /x</svg:g>/Folder/AdjacentFile.md.\nKeep [opened](/TitleOpen.md \"<svg:q>\") then </svg:q>.\n\n-      <svg:p>\n\nSpaced code: </svg:p>.\n-    <svg:r>\n\nSpaced text: </svg:r>.\nRule span `x\n***\nAfter rule: <svg:g>y</svg:g> and `z`.\nHtml span `x\n<div>\nAfter html: <svg:g>y</svg:g> and `z`.\n\nCrlf title: [c](/TitleCrlf.md\r\n \"<svg:t>\") then </svg:t>.\n> Quoted title: [q](/TitleQuote.md\n> \"<svg:u>\") then </svg:u>.\n\nDeep title: [d](/TitleDeep(a(b(c(d)))).md \"<svg:v>\") then </svg:v>.\nNo label: x](/TitleNone.md \"<svg:w>\") then </svg:w>.\nCode label: [a `]` b](/TitleCode.md \"<svg:c>\") then </svg:c>.\nLong dest: [l](/TitleLong" + "a".repeat(1100) + ".md \"<svg:l>\") then </svg:l>.\n1. First [a\n2. second ](/TitleOrd.md \"<svg:o>\") then </svg:o>.\n\n[a\n\n```\ncode\n```\n](/TitleFence.md \"<svg:f>\") then </svg:f>.\n\n- First [a\n- 2. second ](/TitleNest.md \"<svg:n>\") then </svg:n>.\n\n- First [a\n  2. second ](/TitleSame.md \"<svg:m>\") then </svg:m>.\n\n- First [a\n  2. mid\n  3. end ](/TitleRun.md \"<svg:r>\") then </svg:r>.\n\n<!-- c -->\n2. First [a\n3. second ](/TitleCom.md \"<svg:k>\") then </svg:k>.\n\n<!--\nc\n-->\n2. First [a\n3. second ](/TitleMul.md \"<svg:z>\") then </svg:z>.\n\n<!--\n<div>\n-->\n2. First [a\n3. second ](/TitleDiv.md \"<svg:y>\") then </svg:y>.\n\n<!--\n- a\n2. b\n> q\n-->\n2. First [a\n3. second ](/TitleLst.md \"<svg:x>\") then </svg:x>.\n\n> <!--\n> c\n\n<svg:j>See</svg:j> end -->\n\n<!--\n```\n-->\n2. First [a\n3. second ](/TitleFnc.md \"<svg:e>\") then </svg:e>.\n\n<pre>\n<svg:i>x</svg:i>\n</pre>\n\n<script>\n<svg:s>x</svg:s>\n</script>\n\n<script><svg:s>x</svg:s></script>\n\n<pre>\n\n    <svg:b>x</svg:b>\n</pre>\n\n> <pre>\n> Inline <script>x <svg:c3>y\n> </script\n> >\n> foo then </svg:c3>.\n> </pre>\n\n-\t> <pre>\n\t> <script>x <svg:d2>y\n\t> </script\n\t> foo then </svg:d2>.\n\t> </pre>\n\n<pre>\n> <script>x <svg:e1>y\n</script\n>\nfoo then </svg:e1>.\n</pre>\n\nR <svg:W a=\"`x> <svg:P>y</svg:P> `.\n\n> <pre>\n> <svg:Q\n> b=\"</svg:Q>\">z\n> <svg:K></svg:K\n> </svg:K>.\n> </pre>\n\nRC </svg:C `x> <svg:B>y</svg:B> `.\n\n> <pre>\n> <svg:J>y</svg:J\n> >z then </svg:J>.\n> </pre>\n\nF <svg:F>y</svg:F \f> then </svg:F>.\n" },
+      // Padding after an unclosed angle-bracket root does not hide it, and a non-breaking space after a path is a
+      // space like any other, so neither file's end is known and Review leaves both out.
+      { path: "roots/padded-open.md", text: "Notes: [notes](</                    Secret Padded.md) for later.\n" },
+      { path: "roots/wide-run.md", text: "Notes are in /home/morgan/Wide\u00a0Secret for later.\n" },
+      { path: "roots/tag-open.md", text: "Notes: [x](/TagOpen.md \"<svg:path>t</svg:path> for later.\n" }],
+  });
+  // A link into a nested skill's folder is reported naming that skill by kind, never by its folder.
+  const nested = JSON.stringify({
+    name: "release-kit",
+    description: "Release helpers.",
+    files: [
+      { path: ".claude-plugin/plugin.json", text: JSON.stringify({ name: "release-kit", description: "Release helpers.", version: "0.1.0" }) },
+      { path: "skills/release/SKILL.md", text: "---\nname: release\ndescription: Prepares a release.\n---\n\nWrite the notes as [notes](notes/SKILL.md) says.\n" },
+      { path: "skills/release/notes/SKILL.md", text: "---\nname: notes\ndescription: Writes release notes.\n---\n\nGroup changes.\n" },
+    ],
+  });
+  // A plugin's fix request carries only its skill files; its command stays on this computer.
+  const plugin = JSON.stringify({
+    name: "release-tools",
+    description: "Release helpers.",
+    files: [
+      { path: ".claude-plugin/plugin.json", text: JSON.stringify({ name: "release-tools", description: "Release helpers.", version: "0.1.0" }) },
+      { path: "commands/ship.md", text: "Tag the release and push the tag.\n" },
+      { path: "skills/release-notes/SKILL.md", text: "---\nname: release-notes\ndescription: Writes release notes.\n---\n\nRead the log\u200b.\n" },
+      // A skill inside the commands folder is a plugin part: it stays here, and so does the name clash it makes.
+      { path: "commands/private-notes/SKILL.md", text: "---\nname: release-notes\ndescription: Private copy.\n---\n\nPrivate helper steps.\n" },
+    ],
+  });
+  // A skill build holds one skill, so a skill named hooks is shared as a skill.
+  const hooks = JSON.stringify({
+    name: "hooks",
+    description: "Explains hooks.",
+    files: [{ path: "hooks/SKILL.md", text: "---\nname: hooks\ndescription: Explains hooks.\n---\n\nHooks run in order.\n" }],
+  });
+  // A local path whose end runs into more words is never sent: build text is refused, a review leaves its file out
+  // and a fix request that would need the file is refused.
+  const plans = JSON.stringify({
+    name: "plans",
+    description: "Keeps plans.",
+    files: [
+      { path: "plans/SKILL.md", text: "---\nname: plans\ndescription: Keeps plans.\n---\n\nKeep plans short.\n" },
+      { path: "plans/reference/where.md", text: "Plans live in /home/morgan/Secret Plans for later.\n" },
+      // A dotted word may end a folder name as well as a file's, so this path's end is not known either.
+      { path: "plans/reference/ledger.md", text: "The ledger is /home/morgan/ledger.md for now.\n" },
+    ],
+  });
+  // A fix reply that hands a whole file back as the request showed it keeps the file byte for byte, its byte-order
+  // mark included, even where two of its lines are shown the same way.
+  const echoReference = "\uFEFFDrafts: /home/morgan/drafts.md.\nDrafts: /srv/shared/drafts.md.\n";
+  const echo = JSON.stringify({
+    name: "echo-notes",
+    description: "Keeps notes.",
+    files: [
+      { path: "echo-notes/SKILL.md", text: "---\nname: echo-notes\ndescription: Keeps notes.\n---\n\nRead the log\u200b.\n" },
+      { path: "echo-notes/reference/drafts.md", text: echoReference },
+    ],
+  });
+  // A refusal names the reply's part by its place, never by the reply's own words.
+  const unsafeLabel = JSON.stringify({ name: "plans", description: "Keeps plans.", "/home/morgan/Secret Plans": true, files: [{ path: "plans/SKILL.md", text: "x" }] });
+  // A file system refuses a name longer than about 255 characters; the refusal names the file by place.
+  const longName = JSON.stringify({ name: "plans", description: "Keeps plans.", files: [{ path: "plans/SKILL.md", text: "---\nname: plans\ndescription: Keeps plans.\n---\n\nKeep plans short.\n" }, { path: `plans/${"n".repeat(260)}.md`, text: "x\n" }] });
+  // A reply marked as a fix answers a fix request, so it is refused while that request would be.
+  const markedFix = JSON.stringify({ fix: true, ...JSON.parse(plans) });
+  const result = await page.evaluate(async ([reply, plugin, plans, hooks, unsafeLabel, nested, echo, roots]) => {
+    const request = (window as any).packdeckRequest;
+    const draft = await request("packdeck.draft.build", { text: "Write release notes", agents: ["claude", "codex"], kind: "skill" });
+    const build = await request("packdeck.draft.request", { id: draft.id });
+    await request("packdeck.draft.validate", { id: draft.id, reply });
+    const review = await request("packdeck.draft.request", { id: draft.id, review: "security" });
+    const checked = await request("packdeck.draft.check", { id: draft.id, review: { kind: "security", reply: '{"findings":[{"severity":"warning","rule":"no-tests","message":"No example output."}]}' } });
+    await request("packdeck.draft.confirm", { id: draft.id });
+    const snapshot = await request("packdeck.snapshot");
+    const tools = await request("packdeck.draft.build", { text: "Release tools", agents: ["claude"], kind: "plugin" });
+    await request("packdeck.draft.validate", { id: tools.id, reply: plugin });
+    const fix = await request("packdeck.draft.request", { id: tools.id, fix: true });
+    const refuse = (promise: Promise<unknown>) => promise.then(() => "accepted", (error: { message?: string }) => String(error?.message ?? error));
+    const ambiguousBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes in /home/morgan/Secret Plans for later", agents: ["claude"], kind: "skill" }));
+    const commaBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes in file:///home/morgan/Secret, Plans for later", agents: ["claude"], kind: "skill" }));
+    const pastedBuild = await refuse(request("packdeck.draft.build", { text: "Use these settings:\ndatabase:\n  password:\n    pasted-hunter2", agents: ["claude"], kind: "skill" }));
+    const fencedBuild = await refuse(request("packdeck.draft.build", { text: "Use these settings:\n```properties\ndb.password   pasted-hunter2\n```", agents: ["claude"], kind: "skill" }));
+    const dottedBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes in /home/morgan/Secret .plans for later", agents: ["claude"], kind: "skill" }));
+    const nestedBuild = await refuse(request("packdeck.draft.build", { text: "Use these settings:\n> ```properties\n> db.password   pasted-hunter2\n> ```", agents: ["claude"], kind: "skill" }));
+    const punctuatedBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes in file:///home/morgan/Secret,, Plans for later", agents: ["claude"], kind: "skill" }));
+    const afterQuoteBuild = await refuse(request("packdeck.draft.build", { text: "> ```md\n> Notes.\n\n```properties\ndb.password   pasted-hunter2\n```", agents: ["claude"], kind: "skill" }));
+    const colonBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes in /home/morgan/notes:Secret", agents: ["claude"], kind: "skill" }));
+    const paddedBuild = await refuse(request("packdeck.draft.build", { text: "> ```properties\n>db.password   pasted-hunter2\n> ```", agents: ["claude"], kind: "skill" }));
+    const continuedBuild = await refuse(request("packdeck.draft.build", { text: "- Notes:\n  ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   pasted-hunter2\n```", agents: ["claude"], kind: "skill" }));
+    const quotedListBuild = await refuse(request("packdeck.draft.build", { text: "> - Notes:\n>   ```md\n>   Notes.\n> After the list.\n> ```properties\n> db.password   pasted-hunter2\n> ```", agents: ["claude"], kind: "skill" }));
+    const listedQuoteBuild = await refuse(request("packdeck.draft.build", { text: "- Notes:\n  > ```md\n  > Notes.\n> After the list.\n> ```properties\n> db.password   pasted-hunter2\n> ```", agents: ["claude"], kind: "skill" }));
+    const tabbedBuild = await refuse(request("packdeck.draft.build", { text: "- Notes:\n\n\t> ```properties\n\t> db.password   pasted-hunter2\n\t> ```", agents: ["claude"], kind: "skill" }));
+    const unclosedBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes like [notes](</srv/notes\\>Escaped Plans.md) for later.", agents: ["claude"], kind: "skill" }));
+    const unclosedShortBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes like [notes](</Short Plans.md) for later.", agents: ["claude"], kind: "skill" }));
+    const indentedCodeBuild = await refuse(request("packdeck.draft.build", { text: "Example:\n\n    ```md\n    Notes.\nAfter the example.\n```properties\ndb.password   pasted-hunter2\n```", agents: ["claude"], kind: "skill" }));
+    const overindentedBuild = await refuse(request("packdeck.draft.build", { text: "```properties\nname   deploy\n    ```\ndb.password   pasted-hunter2\n```", agents: ["claude"], kind: "skill" }));
+    const closedExcerptDraft = await request("packdeck.draft.build", { text: "```properties\nname   deploy\n   ```\ndb.password   rotates weekly.", agents: ["claude"], kind: "skill" });
+    const inlineBackticksBuild = await refuse(request("packdeck.draft.build", { text: "```inline``` is code, not a fence.\n```properties\ndb.password   pasted-hunter2\n```", agents: ["claude"], kind: "skill" }));
+    const quotedRootDraft = await request("packdeck.draft.build", { text: "Keep \"/Quoted Root.md\" and '\\Quoted Drive.md' as `/review` says.", agents: ["claude"], kind: "skill" });
+    const quotedRootBuild = (await request("packdeck.draft.request", { id: quotedRootDraft.id })).prompt.text as string;
+    const unclosedDriveBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes like [notes](<\\Drive Plans.md) for later.", agents: ["claude"], kind: "skill" }));
+    const alignedBuild = await refuse(request("packdeck.draft.build", { text: "Use these settings:\n```yaml\npassword:\n- pasted-hunter2\n```", agents: ["claude"], kind: "skill" }));
+    const commentedBuild = await refuse(request("packdeck.draft.build", { text: "Use these settings:\n```yaml\npassword:\n# rotated weekly\n- pasted-hunter2\n```", agents: ["claude"], kind: "skill" }));
+    // A title that does not close leaves the link unfinished, so its local destination has no known end.
+    const unfinishedBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](/Unfinished.md \"Secret plans for later.", agents: ["claude"], kind: "skill" }));
+    // A drive root written with its colon escaped is still a local root once the escape is read.
+    const escapedUnfinishedBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](C\\:\\EscapedUnfinished.md \"Secret plans for later.", agents: ["claude"], kind: "skill" }));
+    // A list item starts a new block, so the title and parenthesis on it cannot complete the link above it.
+    const crossedBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](/CrossedBlock.md \"Secret\n- plans\")", agents: ["claude"], kind: "skill" }));
+    // A backslash before the line break does not carry the title past the new block either.
+    const crossedEscapeBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](/CrossedEscape.md \"Secret\\\n- plans\")", agents: ["claude"], kind: "skill" }));
+    const crossedHtmlBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](/CrossedHtml.md \"Secret\n<!-- plans\")", agents: ["claude"], kind: "skill" }));
+    // Padding after an unclosed angle destination's root does not hide the root.
+    const paddedOpenBuild = await refuse(request("packdeck.draft.build", { text: "Keep [notes](</                    Unfinished Padded.md for later.", agents: ["claude"], kind: "skill" }));
+    const tagOpenBuild = await refuse(request("packdeck.draft.build", { text: "Keep [x](/TagOpen.md \"<svg:path>t</svg:path> for later.", agents: ["claude"], kind: "skill" }));
+    const wideRunBuild = await refuse(request("packdeck.draft.build", { text: "Keep /home/morgan/Unfinished\u00a0Secret for later.", agents: ["claude"], kind: "skill" }));
+    const plainLinkDraft = await request("packdeck.draft.build", { text: "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(2026(draft)).md \"Notes\"), [wrapped](/PlainWrapped.md\n\"Wrapped notes\"\n), [titled](/PlainTitled.md\n\"/Title Path.md\"\n) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md\nKeep \"/usr Private/SystemQuoted.md\" apart from /usr/bin/env.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </ Wide Standalone>.\nKeep \"/ Quoted Lead.md\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\nKeep [escaped](/EscapedWrap.md \"Wrapped\\\nnotes\").\nKeep [bang](/BangTitle.md \"Wrapped\n<! wow\").\nKeep \"/ NbspLead\".\nKeep <!-- <svg:path> --> then </svg:path>.\nKeep <svg:rect\n  x=\"1\"></svg:rect > beside /usr/bin/env.\nKeep [raw](/RawClose.md \"Wrapped\n</pre> ok\").\nKeep `<svg:path>` then </svg:path>.\nKeep <svg:path d=\"/My Attr/x.md\"></svg:path>.\n```\n<svg:path>\n````\nKeep </svg:path> after a long fence.\nKeep [tagged](/TitleTag.md \"<svg:path>t</svg:path>\").\nKeep <svg:a>x [y](</svg:a>).\nKeep a list-looking code line:\n\n    - <svg:h>\n\nThen </svg:h>.\nKeep a span `x\n\nacross blocks <svg:g>y</svg:g> and `z`.\nKeep <svg:g>See /x</svg:g>/Folder/AdjacentFile.md.\nKeep [opened](/TitleOpen.md \"<svg:q>\") then </svg:q>.\n\n-      <svg:p>\n\nSpaced code: </svg:p>.\n-    <svg:r>\n\nSpaced text: </svg:r>.\nRule span `x\n***\nAfter rule: <svg:g>y</svg:g> and `z`.\nHtml span `x\n<div>\nAfter html: <svg:g>y</svg:g> and `z`.\n\n> Quoted title: [q](/TitleQuote.md\n> \"<svg:u>\") then </svg:u>.\n\nDeep title: [d](/TitleDeep(a(b(c(d)))).md \"<svg:v>\") then </svg:v>.\nNo label: x](/TitleNone.md \"<svg:w>\") then </svg:w>.\nCode label: [a `]` b](/TitleCode.md \"<svg:c>\") then </svg:c>.\nLong dest: [l](/TitleLong" + "a".repeat(1100) + ".md \"<svg:l>\") then </svg:l>.\n1. First [a\n2. second ](/TitleOrd.md \"<svg:o>\") then </svg:o>.\n\n[a\n\n```\ncode\n```\n](/TitleFence.md \"<svg:f>\") then </svg:f>.\n\n- First [a\n- 2. second ](/TitleNest.md \"<svg:n>\") then </svg:n>.\n\n- First [a\n  2. second ](/TitleSame.md \"<svg:m>\") then </svg:m>.\n\n- First [a\n  2. mid\n  3. end ](/TitleRun.md \"<svg:r>\") then </svg:r>.\n\n<!-- c -->\n2. First [a\n3. second ](/TitleCom.md \"<svg:k>\") then </svg:k>.\n\n<!--\nc\n-->\n2. First [a\n3. second ](/TitleMul.md \"<svg:z>\") then </svg:z>.\n\n<!--\n<div>\n-->\n2. First [a\n3. second ](/TitleDiv.md \"<svg:y>\") then </svg:y>.\n\n<!--\n- a\n2. b\n> q\n-->\n2. First [a\n3. second ](/TitleLst.md \"<svg:x>\") then </svg:x>.\n\n> <!--\n> c\n\n<svg:j>See</svg:j> end -->\n\n<!--\n```\n-->\n2. First [a\n3. second ](/TitleFnc.md \"<svg:e>\") then </svg:e>.\n\n<pre>\n<svg:i>x</svg:i>\n</pre>\n\n<script>\n<svg:s>x</svg:s>\n</script>\n\n<script><svg:s>x</svg:s></script>\n\n<pre>\n\n    <svg:b>x</svg:b>\n</pre>\n\n> <pre>\n> Inline <script>x <svg:c3>y\n> </script\n> >\n> foo then </svg:c3>.\n> </pre>\n\n-\t> <pre>\n\t> <script>x <svg:d2>y\n\t> </script\n\t> foo then </svg:d2>.\n\t> </pre>\n\n<pre>\n> <script>x <svg:e1>y\n</script\n>\nfoo then </svg:e1>.\n</pre>\n\nR <svg:W a=\"`x> <svg:P>y</svg:P> `.\n\n> <pre>\n> <svg:Q\n> b=\"</svg:Q>\">z\n> <svg:K></svg:K\n> </svg:K>.\n> </pre>\n\nRC </svg:C `x> <svg:B>y</svg:B> `.", agents: ["claude"], kind: "skill" });
+    const plainLinkBuild = (await request("packdeck.draft.request", { id: plainLinkDraft.id })).prompt.text as string;
+    const wrapDraft = await request("packdeck.draft.build", { text: "W\n\n> <pre>\n> <svg:J>y</svg:J\n> >z then </svg:J>.\n> </pre>\n\nF <svg:F>y</svg:F \f> then </svg:F>.", agents: ["claude"], kind: "skill" });
+    const wrapBuild = (await request("packdeck.draft.request", { id: wrapDraft.id })).prompt.text as string;
+    const rootsDraft = await request("packdeck.draft.build", { text: "Keep roots", agents: ["claude"], kind: "skill" });
+    const rootsSaved = await request("packdeck.draft.validate", { id: rootsDraft.id, reply: roots });
+    const rootsReview = await request("packdeck.draft.request", { id: rootsDraft.id, review: "security" });
+    const rootsShown = JSON.parse(/\nFiles:\nBEGIN DATA\n([^]*?)\nEND DATA\n/.exec(rootsReview.prompt.text)![1]) as { path: string; text: string }[];
+    const rootsFile = rootsShown.find((file) => file.path === "roots/SKILL.md")?.text;
+    const rootsFindings = /\nPackdeck's own findings so far[^\n]*\nBEGIN DATA\n([^]*?)\nEND DATA\n/.exec(rootsReview.prompt.text)![1];
+    // A path in angle brackets, as a Markdown link writes one with spaces, with one folder, after spaces or a quoted
+    // line break, with an escaped bracket or from the current drive's root, is cleaned from build words; a closing tag
+    // and a web link are not local paths.
+    const angledDraft = await request("packdeck.draft.build", { text: "> Keep notes like [notes](</srv/acme/angle ledger.md>), [budget](</Angle Budget.md>) and [plan]( </Padded Budget.md>),\n> [quoted](\n> </Quoted Budget.md>), [escaped](</srv/notes\\>Escaped Budget.md>) and [root](<\\/Escaped Root.md>),\n> [drive](<\\Drive Root.md>) and [site](<https://example.com/Public Page>), in <b>bold</b>.", agents: ["claude"], kind: "skill" });
+    const angledBuild = (await request("packdeck.draft.request", { id: angledDraft.id })).prompt.text as string;
+    const firstColonBuild = await refuse(request("packdeck.draft.build", { text: "Keep notes in /team:alpha/notes for later", agents: ["claude"], kind: "skill" }));
+    const echoDraft = await request("packdeck.draft.build", { text: "Keep notes", agents: ["claude"], kind: "skill" });
+    await request("packdeck.draft.validate", { id: echoDraft.id, reply: echo });
+    const echoFix = await request("packdeck.draft.request", { id: echoDraft.id, fix: true });
+    const echoShown = JSON.parse(/\nFiles:\nBEGIN DATA\n([^]*?)\nEND DATA\n/.exec(echoFix.prompt.text)![1]) as { path: string; text: string }[];
+    await request("packdeck.draft.validate", { id: echoDraft.id, reply: JSON.stringify({ fix: true, name: "echo-notes", description: "Keeps notes.", files: echoShown.map((file) => ({ path: file.path, text: file.text.replaceAll("\u200b", "") })) }) });
+    const kept = await request("packdeck.draft.build", { text: "Keep plans", agents: ["claude"], kind: "skill" });
+    await request("packdeck.draft.validate", { id: kept.id, reply: plans });
+    const plansReview = await request("packdeck.draft.request", { id: kept.id, review: "security" });
+    const plansFix = await refuse(request("packdeck.draft.request", { id: kept.id, fix: true }));
+    const unsafeRefusal = await refuse(request("packdeck.draft.validate", { id: kept.id, reply: unsafeLabel }));
+    const kit = await request("packdeck.draft.build", { text: "Release kit", agents: ["claude"], kind: "plugin" });
+    await request("packdeck.draft.validate", { id: kit.id, reply: nested });
+    const kitReview = await request("packdeck.draft.request", { id: kit.id, review: "security" });
+    const hooksDraft = await request("packdeck.draft.build", { text: "Explain hooks", agents: ["claude"], kind: "skill" });
+    await request("packdeck.draft.validate", { id: hooksDraft.id, reply: hooks });
+    const hooksReview = await request("packdeck.draft.request", { id: hooksDraft.id, review: "compatibility" });
+    return {
+      unsafeRefusal,
+      keptId: kept.id,
+      commaBuild,
+      pastedBuild,
+      fencedBuild,
+      dottedBuild,
+      nestedBuild,
+      punctuatedBuild,
+      afterQuoteBuild,
+      colonBuild,
+      paddedBuild,
+      firstColonBuild,
+      continuedBuild,
+      quotedListBuild,
+      listedQuoteBuild,
+      tabbedBuild,
+      unclosedBuild,
+      unclosedShortBuild,
+      indentedCodeBuild,
+      overindentedBuild,
+      closedExcerptId: closedExcerptDraft.id,
+      inlineBackticksBuild,
+      quotedRootBuild,
+      unclosedDriveBuild,
+      alignedBuild,
+      commentedBuild,
+      unfinishedBuild,
+      escapedUnfinishedBuild,
+      crossedBuild,
+      crossedEscapeBuild,
+      crossedHtmlBuild,
+      paddedOpenBuild,
+      wideRunBuild,
+      tagOpenBuild,
+      plainLinkBuild,
+      wrapBuild,
+      rootsFile,
+      rootsFindings,
+      rootsLocal: JSON.stringify(rootsSaved.preview.checks.findings),
+      rootsOmitted: rootsReview.omitted.map((item: { path: string; reason: string }) => `${item.path}: ${item.reason}`),
+      rootsText: rootsReview.prompt.text,
+      angledBuild,
+      echoId: echoDraft.id,
+      echoShown: echoShown.find((file) => file.path === "echo-notes/reference/drafts.md")?.text,
+      kitText: kitReview.prompt.text,
+      hooksShared: hooksReview.shared.map((file: { path: string }) => file.path),
+      ambiguousBuild,
+      plansShared: plansReview.shared.map((file: { path: string }) => file.path),
+      plansOmitted: plansReview.omitted,
+      plansText: plansReview.prompt.text,
+      plansFix, build: build.prompt.text, review: review.shared, reviewOmitted: review.omitted.map((item: { path: string }) => item.path), reviewText: review.prompt.text, fixShared: fix.shared.map((file: { path: string }) => file.path), fixText: fix.prompt.text, checked: [checked.blocked, checked.aiFindings.map((finding: { rule: string }) => finding.rule)], packs: snapshot.packs.filter((pack: { origin?: string }) => pack.origin !== "installed").map((pack: { id: string; builtWithAi?: { agents: string[] } }) => [pack.id, pack.builtWithAi?.agents]), profiles: snapshot.profiles };
+  }, [reply, plugin, plans, hooks, unsafeLabel, nested, echo, roots]);
+  // A refused reply leaves every entry of the draft folder as it was: each file byte for byte, its record included,
+  // each folder, and what an interrupted earlier validate left behind, which only a reply that passes clears.
+  const draftFolder = path.join(env.PACKDECK_HOME!, "drafts", result.keptId);
+  const leftover = path.join(draftFolder, "rev-0b6a8a5e-5b44-4d1a-9f3e-2c1d7e9a4b10");
+  fs.mkdirSync(path.join(leftover, "plans", "empty"), { recursive: true });
+  fs.writeFileSync(path.join(leftover, "plans", "SKILL.md"), "Interrupted.\n");
+  fs.writeFileSync(path.join(draftFolder, ".draft.json.0b6a8a5e.tmp"), "{}");
+  const entries = (folder: string): Record<string, string> => Object.fromEntries(fs.readdirSync(folder, { recursive: true, withFileTypes: true }).map((entry) => {
+    const full = path.join(entry.parentPath, entry.name);
+    const kind = entry.isSymbolicLink() ? `link ${fs.readlinkSync(full)}` : entry.isDirectory() ? "folder" : entry.isFile() ? fs.readFileSync(full).toString("base64") : "other";
+    return [path.relative(folder, full).replaceAll("\\", "/"), kind];
+  }));
+  const refuse = (id: string, reply: string) => page.evaluate(async ([id, reply]) => {
+    const request = (window as any).packdeckRequest;
+    return request("packdeck.draft.validate", { id, reply }).then(() => "accepted", (error: { message?: string }) => String(error?.message ?? error));
+  }, [id, reply]);
+  const before = entries(draftFolder);
+  assert.equal(before["rev-0b6a8a5e-5b44-4d1a-9f3e-2c1d7e9a4b10/plans/empty"], "folder");
+  const refusals = { longRefusal: await refuse(result.keptId, longName), markedRefusal: "" };
+  assert.deepEqual(entries(draftFolder), before, "after the long-name reply");
+  refusals.markedRefusal = await refuse(result.keptId, markedFix);
+  assert.deepEqual(entries(draftFolder), before, "after the marked reply");
+  assert.match(result.build, /installs skills into these agents: Claude Code, Codex\./);
+  assert.deepEqual(result.review.map((file: { path: string }) => file.path), ["release-notes/SKILL.md", "release-notes/reference/paths.md"]);
+  assert.deepEqual(result.reviewOmitted.sort(), ["release-notes/reference/after-quote.md", "release-notes/reference/aligned.yaml", "release-notes/reference/block.yaml", "release-notes/reference/colon.md", "release-notes/reference/comma.md", "release-notes/reference/commented.yaml", "release-notes/reference/continued.md", "release-notes/reference/db.properties", "release-notes/reference/dotted.md", "release-notes/reference/excerpt.md", "release-notes/reference/fenced.md", "release-notes/reference/first-colon.md", "release-notes/reference/html-comment.md", "release-notes/reference/html-fence.md", "release-notes/reference/html-open.md", "release-notes/reference/html-owner.md", "release-notes/reference/html-prefix.md", "release-notes/reference/indented-code.md", "release-notes/reference/inline-backticks.md", "release-notes/reference/item.md", "release-notes/reference/link.md", "release-notes/reference/listed-quote.md", "release-notes/reference/nested.json", "release-notes/reference/overindented-close.md", "release-notes/reference/padded.md", "release-notes/reference/publish.md", "release-notes/reference/qualified.json", "release-notes/reference/quoted-list.md", "release-notes/reference/quoted.md", "release-notes/reference/semicolons.md", "release-notes/reference/settings.yaml", "release-notes/reference/tabbed.md"]);
+  assert.match(result.reviewText, /Drafts are kept in <local path>\.\\nNotes: <local path>\. Then <local path>\.\\nShort: <local path>\./);
+  assert.doesNotMatch(result.reviewText, /rn-live-4f8a2c91|morgan|session\.token|hunter-two-9|nested-hunter2|spaced-hunter2|qualified-hunter2|excerpt-hunter2|fenced-hunter2|quoted-hunter2|html-hunter2|html-after-hunter2|html-open-hunter2|html-owner-hunter2|html-prefix-hunter2|item-hunter2|after-quote-hunter2|padded-hunter2|team:alpha|continued-hunter2|quoted-list-hunter2|listed-quote-hunter2|tabbed-hunter2|indented-code-hunter2|overindented-hunter2|inline-hunter2|aligned-hunter2|commented-hunter2|\.plans|Secret|Plans for later|Archive|budget/);
+  assert.deepEqual(result.fixShared, ["skills/release-notes/SKILL.md"]);
+  assert.match(result.fixText, /"rule": "hidden-character"/);
+  assert.doesNotMatch(result.fixText, /Tag the release|plugin\.json|private-notes|Private/);
+  // The pack saved above clashes with the shared skill, so that clash is sent; the clash with the commands folder's
+  // skill is not.
+  assert.equal(result.fixText.match(/"rule": "name-clash"/g)?.length, 1);
+  assert.match(result.fixText, /The library already has another skill with this name/);
+  assert.deepEqual(result.hooksShared, ["hooks/SKILL.md"]);
+  assert.match(result.unsafeRefusal, /invalid reply: reply has a key other than fix, name, description, files/);
+  assert.doesNotMatch(result.unsafeRefusal, /morgan|Secret/);
+  assert.match(refusals.longRefusal, /invalid reply: this computer cannot write files\[1\](?: \([A-Z0-9_]+\))?$/);
+  assert.match(refusals.markedRefusal, /invalid reply: a fix request must carry every skill file; plans\/reference\/ledger\.md cannot be shared/);
+  assert.doesNotMatch(refusals.markedRefusal, /morgan|Secret/);
+  assert.match(result.kitText, /refers to [^,\n]+, which belongs to another skill and is saved only when that skill is chosen too\./);
+  assert.doesNotMatch(result.kitText, /belongs to the skill in/);
+  const ambiguous = "names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it";
+  assert.equal(result.ambiguousBuild.includes(`the request ${ambiguous}`), true, result.ambiguousBuild);
+  assert.equal(result.commaBuild.includes(`the request ${ambiguous}`), true, result.commaBuild);
+  assert.equal(result.dottedBuild.includes(`the request ${ambiguous}`), true, result.dottedBuild);
+  assert.match(result.pastedBuild, /the request looks like it holds a credential/);
+  assert.match(result.fencedBuild, /the request looks like it holds a credential/);
+  assert.match(result.nestedBuild, /the request looks like it holds a credential/);
+  assert.equal(result.punctuatedBuild.includes(`the request ${ambiguous}`), true, result.punctuatedBuild);
+  assert.match(result.afterQuoteBuild, /the request looks like it holds a credential/);
+  assert.equal(result.colonBuild.includes(`the request ${ambiguous}`), true, result.colonBuild);
+  assert.match(result.paddedBuild, /the request looks like it holds a credential/);
+  assert.match(result.continuedBuild, /the request looks like it holds a credential/);
+  assert.match(result.quotedListBuild, /the request looks like it holds a credential/);
+  assert.match(result.listedQuoteBuild, /the request looks like it holds a credential/);
+  assert.match(result.tabbedBuild, /the request looks like it holds a credential/);
+  assert.equal(result.unclosedBuild.includes(`the request ${ambiguous}`), true, result.unclosedBuild);
+  assert.equal(result.unclosedShortBuild.includes(`the request ${ambiguous}`), true, result.unclosedShortBuild);
+  assert.match(result.indentedCodeBuild, /the request looks like it holds a credential/);
+  assert.match(result.overindentedBuild, /the request looks like it holds a credential/);
+  assert.equal(typeof result.closedExcerptId, "string");
+  assert.match(result.inlineBackticksBuild, /the request looks like it holds a credential/);
+  assert.match(result.quotedRootBuild, /Keep "<local path>" and '<local path>' as `\/review` says\./);
+  assert.doesNotMatch(result.quotedRootBuild, /Quoted Root|Quoted Drive/);
+  assert.equal(result.unclosedDriveBuild.includes(`the request ${ambiguous}`), true, result.unclosedDriveBuild);
+  assert.match(result.alignedBuild, /the request looks like it holds a credential/);
+  assert.match(result.commentedBuild, /the request looks like it holds a credential/);
+  for (const text of [result.unfinishedBuild, result.escapedUnfinishedBuild, result.crossedBuild, result.crossedEscapeBuild, result.crossedHtmlBuild, result.paddedOpenBuild, result.wideRunBuild, result.tagOpenBuild]) {
+    assert.match(text, /names a local path without quotes whose end cannot be told apart/);
+    assert.doesNotMatch(text, /Unfinished|CrossedBlock|CrossedEscape|CrossedHtml|Secret|TagOpen/);
+  }
+  assert.match(result.plainLinkBuild, /Keep \[notes\]\(<local path>\), \[drive\]\(<local path>\), \[nested\]\(<local path> "Notes"\), \[wrapped\]\(<local path>\n"Wrapped notes"\n\), \[titled\]\(<local path>\n"<local path>"\n\) and \[site\]\(https:\/\/example\.com\/public\) as \/review says\.\n\[ref\]: <local path>\nKeep "<local path>" apart from \/usr\/bin\/env\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep <<local path>>\.\nKeep "<local path>"\.\nKeep <\/usr>, <\/b> and <svg:g><svg:path d="M0"><\/svg:path><\/svg:g> beside \/usr\/bin\/env\.\nKeep \[escaped\]\(<local path> "Wrapped\\\nnotes"\)\.\nKeep \[bang\]\(<local path> "Wrapped\n<! wow"\)\.\nKeep "<local path>"\.\nKeep <!-- <svg:path> --> then <<local path>>\.\nKeep <svg:rect\n  x="1"><\/svg:rect > beside \/usr\/bin\/env\.\nKeep \[raw\]\(<local path> "Wrapped\n<\/pre> ok"\)\.\nKeep `<svg:path>` then <<local path>>\.\nKeep <svg:path d="<local path>"><\/svg:path>\.\n```\n<svg:path>\n````\nKeep <<local path>> after a long fence\.\nKeep \[tagged\]\(<local path> "<svg:path>t<<local path>>"\)\.\nKeep <svg:a>x \[y\]\(<<local path>>\)\.\nKeep a list-looking code line:\n\n    - <svg:h>\n\nThen <<local path>>\.\nKeep a span `x\n\nacross blocks <svg:g>y<\/svg:g> and `z`\.\nKeep <svg:g>See \/x<\/svg:g><local path>\.\nKeep \[opened\]\(<local path> "<svg:q>"\) then <<local path>>\.\n\n-      <svg:p>\n\nSpaced code: <<local path>>\.\n-    <svg:r>\n\nSpaced text: <\/svg:r>\.\nRule span `x\n\*\*\*\nAfter rule: <svg:g>y<\/svg:g> and `z`\.\nHtml span `x\n<div>\nAfter html: <svg:g>y<\/svg:g> and `z`\.\n\n> Quoted title: \[q\]\(<local path>\n> "<svg:u>"\) then <<local path>>\.\n\nDeep title: \[d\]\(<local path> "<svg:v>"\) then <<local path>>\.\nNo label: x\]\(<local path> "<svg:w>"\) then <\/svg:w>\.\nCode label: \[a `\]` b\]\(<local path> "<svg:c>"\) then <<local path>>\.\nLong dest: \[l\]\(<local path> "<svg:l>"\) then <<local path>>\.\n1\. First \[a\n2\. second \]\(<local path> "<svg:o>"\) then <\/svg:o>\.\n\n\[a\n\n```\ncode\n```\n\]\(<local path> "<svg:f>"\) then <\/svg:f>\.\n\n- First \[a\n- 2\. second \]\(<local path> "<svg:n>"\) then <\/svg:n>\.\n\n- First \[a\n  2\. second \]\(<local path> "<svg:m>"\) then <<local path>>\.\n\n- First \[a\n  2\. mid\n  3\. end \]\(<local path> "<svg:r>"\) then <<local path>>\.\n\n<!-- c -->\n2\. First \[a\n3\. second \]\(<local path> "<svg:k>"\) then <\/svg:k>\.\n\n<!--\nc\n-->\n2\. First \[a\n3\. second \]\(<local path> "<svg:z>"\) then <\/svg:z>\.\n\n<!--\n<div>\n-->\n2\. First \[a\n3\. second \]\(<local path> "<svg:y>"\) then <\/svg:y>\.\n\n<!--\n- a\n2\. b\n> q\n-->\n2\. First \[a\n3\. second \]\(<local path> "<svg:x>"\) then <\/svg:x>\.\n\n> <!--\n> c\n\n<svg:j>See<\/svg:j> end -->\n\n<!--\n```\n-->\n2\. First \[a\n3\. second \]\(<local path> "<svg:e>"\) then <\/svg:e>\.\n\n<pre>\n<svg:i>x<\/svg:i>\n<\/pre>\n\n<script>\n<svg:s>x<<local path>>\n<\/script>\n\n<script><svg:s>x<<local path>><\/script>\n\n<pre>\n\n    <svg:b>x<\/svg:b>\n<\/pre>\n\n> <pre>\n> Inline <script>x <svg:c3>y\n> <\/script\n> >\n> foo then <<local path>>.\n> <\/pre>\n\n-\t> <pre>\n\t> <script>x <svg:d2>y\n\t> <\/script\n\t> foo then <\/svg:d2>.\n\t> <\/pre>\n\n<pre>\n> <script>x <svg:e1>y\n<\/script\n>\nfoo then <<local path>>.\n<\/pre>\n\nR <svg:W a="`x> <svg:P>y<<local path>> `\.\n\n> <pre>\n> <svg:Q\n> b="<<local path>>">z\n> <svg:K><\/svg:K\n> <\/svg:K>\.\n> <\/pre>\n\nRC <<local path>> <svg:B>y<<local path>> `\./);
+  // A complete quoted continuation closes its opener, so the later lone closer is cleaned; a form feed is not XML white
+  // space, so that closer closes nothing and the later one pairs.
+  assert.ok(result.wrapBuild.includes("W\n\n> <pre>\n> <svg:J>y</svg:J\n> >z then <<local path>>.\n> </pre>\n\nF <svg:F>y<<local path>> then </svg:F>."), result.wrapBuild);
+  assert.doesNotMatch(result.plainLinkBuild, /PlainRoot|PlainDrive|PlainRef|PlainNested|PlainWrapped|PlainTitled|Title Path|SystemQuoted|Private|Standalone|EscapedWrap|Quoted Lead|BangTitle|NbspLead|RawClose|My Attr|TitleTag|AdjacentFile|TitleOpen|TitleCrlf|TitleQuote|TitleDeep|TitleNone|TitleCode|TitleLong|TitleOrd|TitleFence|TitleNest|TitleSame|TitleRun|TitleCom|TitleMul|TitleDiv|TitleLst|TitleFnc|<\/svg:p>|<\/svg:u>|<\/svg:v>|<\/svg:q>|<\/svg:h>|<\/svg:a>|2026|draft\)/);
+  assert.equal(result.rootsFile, "---\nname: roots\ndescription: Keeps roots.\n---\n\nRead [notes](<local path>) and [site](https://example.com/public), then run /review.\nKeep <<local path>>.\nKeep <<local path>>.\nKeep <<local path>>.\nKeep \"<local path>\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\nKeep \"<local path>\".\nKeep <!-- <svg:path> --> then <<local path>>.\nKeep <svg:rect\n  x=\"1\"></svg:rect > beside /usr/bin/env.\nKeep [raw](<local path> \"Wrapped\n</pre> ok\").\nKeep `<svg:path>` then <<local path>>.\nKeep <svg:path d=\"<local path>\"></svg:path>.\n```\n<svg:path>\n````\nKeep <<local path>> after a long fence.\nKeep [tagged](<local path> \"<svg:path>t<<local path>>\").\nKeep <svg:a>x [y](<<local path>>).\nKeep a list-looking code line:\n\n    - <svg:h>\n\nThen <<local path>>.\nKeep a span `x\n\nacross blocks <svg:g>y</svg:g> and `z`.\nKeep <svg:g>See /x</svg:g><local path>.\nKeep [opened](<local path> \"<svg:q>\") then <<local path>>.\n\n-      <svg:p>\n\nSpaced code: <<local path>>.\n-    <svg:r>\n\nSpaced text: </svg:r>.\nRule span `x\n***\nAfter rule: <svg:g>y</svg:g> and `z`.\nHtml span `x\n<div>\nAfter html: <svg:g>y</svg:g> and `z`.\n\nCrlf title: [c](<local path>\r\n \"<svg:t>\") then <<local path>>.\n> Quoted title: [q](<local path>\n> \"<svg:u>\") then <<local path>>.\n\nDeep title: [d](<local path> \"<svg:v>\") then <<local path>>.\nNo label: x](<local path> \"<svg:w>\") then </svg:w>.\nCode label: [a `]` b](<local path> \"<svg:c>\") then <<local path>>.\nLong dest: [l](<local path> \"<svg:l>\") then <<local path>>.\n1. First [a\n2. second ](<local path> \"<svg:o>\") then </svg:o>.\n\n[a\n\n```\ncode\n```\n](<local path> \"<svg:f>\") then </svg:f>.\n\n- First [a\n- 2. second ](<local path> \"<svg:n>\") then </svg:n>.\n\n- First [a\n  2. second ](<local path> \"<svg:m>\") then <<local path>>.\n\n- First [a\n  2. mid\n  3. end ](<local path> \"<svg:r>\") then <<local path>>.\n\n<!-- c -->\n2. First [a\n3. second ](<local path> \"<svg:k>\") then </svg:k>.\n\n<!--\nc\n-->\n2. First [a\n3. second ](<local path> \"<svg:z>\") then </svg:z>.\n\n<!--\n<div>\n-->\n2. First [a\n3. second ](<local path> \"<svg:y>\") then </svg:y>.\n\n<!--\n- a\n2. b\n> q\n-->\n2. First [a\n3. second ](<local path> \"<svg:x>\") then </svg:x>.\n\n> <!--\n> c\n\n<svg:j>See</svg:j> end -->\n\n<!--\n```\n-->\n2. First [a\n3. second ](<local path> \"<svg:e>\") then </svg:e>.\n\n<pre>\n<svg:i>x</svg:i>\n</pre>\n\n<script>\n<svg:s>x<<local path>>\n</script>\n\n<script><svg:s>x<<local path>></script>\n\n<pre>\n\n    <svg:b>x</svg:b>\n</pre>\n\n> <pre>\n> Inline <script>x <svg:c3>y\n> </script\n> >\n> foo then <<local path>>.\n> </pre>\n\n-\t> <pre>\n\t> <script>x <svg:d2>y\n\t> </script\n\t> foo then </svg:d2>.\n\t> </pre>\n\n<pre>\n> <script>x <svg:e1>y\n</script\n>\nfoo then <<local path>>.\n</pre>\n\nR <svg:W a=\"`x> <svg:P>y<<local path>> `.\n\n> <pre>\n> <svg:Q\n> b=\"<<local path>>\">z\n> <svg:K></svg:K\n> </svg:K>.\n> </pre>\n\nRC <<local path>> <svg:B>y<<local path>> `.\n\n> <pre>\n> <svg:J>y</svg:J\n> >z then <<local path>>.\n> </pre>\n\nF <svg:F>y<<local path>> then </svg:F>.\n");
+  assert.match(result.rootsFindings, /Line \d+ refers to <local path>, which is outside the skill and is not saved with it\./);
+  // The check run on the machine still names the path it found; the same finding, by rule, file and line, reaches the
+  // AI without it.
+  type Found = { rule: string; file: string | null; line: number | null; message: string };
+  const sameFinding = (finding: Found) => (other: Found) => other.rule === finding.rule && other.file === finding.file && other.line === finding.line;
+  const localOutside = (JSON.parse(result.rootsLocal) as Found[]).find((finding) => finding.rule === "outside-skill" && /PlainRoot\.md/.test(finding.message))!;
+  assert.match(localOutside.message, /PlainRoot\.md/);
+  const sentOutside = (JSON.parse(result.rootsFindings) as Found[]).find(sameFinding(localOutside));
+  assert.ok(sentOutside, "the review request carries the same finding");
+  assert.doesNotMatch(sentOutside.message, /PlainRoot/);
+  assert.doesNotMatch(result.rootsFindings, /PlainRoot|Standalone|Quoted Lead|NbspLead|RawClose|My Attr|TitleTag|AdjacentFile|TitleOpen|TitleCrlf|TitleQuote|TitleDeep|TitleNone|TitleCode|TitleLong|TitleOrd|TitleFence|TitleNest|TitleSame|TitleRun|TitleCom|TitleMul|TitleDiv|TitleLst|TitleFnc|<\/svg:p>|<\/svg:u>|<\/svg:v>|<\/svg:q>|<\/svg:h>|<\/svg:a>/);
+  assert.deepEqual(result.rootsOmitted.sort(), ["roots/padded-open.md", "roots/tag-open.md", "roots/wide-run.md"].map((name) => `${name}: it names a local path without quotes whose end cannot be told apart from the words after it; quote the path or remove it`));
+  assert.doesNotMatch(result.rootsText, /Secret|Padded|Wide|TagOpen/);
+  assert.match(result.angledBuild, /Keep notes like \[notes\]\(<<local path>>\), \[budget\]\(<<local path>>\) and \[plan\]\( <<local path>>\),\n> \[quoted\]\(\n> <<local path>>\), \[escaped\]\(<<local path>>\) and \[root\]\(<<local path>>\),\n> \[drive\]\(<<local path>>\) and \[site\]\(<https:\/\/example\.com\/Public Page>\), in <b>bold<\/b>\./);
+  assert.doesNotMatch(result.angledBuild, /acme|angle ledger|Angle Budget|Padded Budget|Quoted Budget|Escaped Budget|Escaped Root|Drive Root/);
+  assert.equal(result.firstColonBuild.includes(`the request ${ambiguous}`), true, result.firstColonBuild);
+  for (const text of [result.commaBuild, result.dottedBuild, result.pastedBuild, result.fencedBuild, result.nestedBuild, result.punctuatedBuild, result.afterQuoteBuild, result.colonBuild, result.paddedBuild, result.firstColonBuild, result.continuedBuild, result.quotedListBuild, result.listedQuoteBuild, result.tabbedBuild, result.unclosedBuild, result.unclosedShortBuild, result.indentedCodeBuild, result.overindentedBuild, result.unclosedDriveBuild, result.inlineBackticksBuild, result.alignedBuild, result.commentedBuild, result.unfinishedBuild, result.escapedUnfinishedBuild, result.crossedBuild, result.crossedEscapeBuild, result.crossedHtmlBuild]) assert.doesNotMatch(text, /morgan|Secret|Plans|plans|hunter2|team:alpha/);
+  assert.equal(result.echoShown, "\uFEFFDrafts: <local path>.\nDrafts: <local path>.\n");
+  const echoRecord = JSON.parse(fs.readFileSync(path.join(env.PACKDECK_HOME!, "drafts", result.echoId, "draft.json"), "utf8"));
+  assert.deepEqual(fs.readFileSync(path.join(env.PACKDECK_HOME!, "drafts", result.echoId, echoRecord.preview.filesFolder, "echo-notes", "reference", "drafts.md")), Buffer.from(echoReference, "utf8"));
+
+  // What an earlier validate left cannot be removed: on Windows a program works in it, elsewhere its owner may not
+  // change it. The reply is still saved, with the trouble reported beside it, and the next validate removes it.
+  const validate = (id: string, reply: string) => page.evaluate(async ([id, reply]) => {
+    const saved = await (window as any).packdeckRequest("packdeck.draft.validate", { id, reply });
+    return { description: saved.preview.description as string, cleanupWarning: saved.cleanupWarning as string | undefined };
+  }, [id, reply]);
+  const held = path.join(env.PACKDECK_HOME!, "drafts", result.echoId, "rev-5d1c3b7e-8a2f-4e6d-9b0c-1f2e3d4c5b6a", "held");
+  fs.mkdirSync(held, { recursive: true });
+  fs.writeFileSync(path.join(held, "SKILL.md"), "Interrupted.\n");
+  let release: () => Promise<void>;
+  if (process.platform === "win32") {
+    const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: held, stdio: "ignore", env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
+    await once(holder, "spawn");
+    release = async () => { if (holder.exitCode === null && holder.signalCode === null) { holder.kill(); await once(holder, "exit"); } };
+  } else {
+    fs.chmodSync(held, 0o555);
+    release = async () => fs.chmodSync(held, 0o755);
+  }
+  const tidy = JSON.stringify({ ...JSON.parse(echo), description: "Keeps notes tidy." });
+  // Released before any assertion can end the test: a holder still running would keep the test process open.
+  let tidyResult: Awaited<ReturnType<typeof validate>>;
+  try {
+    tidyResult = await validate(result.echoId, tidy);
+  } finally {
+    await release();
+  }
+  assert.deepEqual(tidyResult, { description: "Keeps notes tidy.", cleanupWarning: "Saved; the next validate tries again to remove what an earlier one left in the draft's scratch" });
+  assert.ok(fs.existsSync(held));
+  assert.deepEqual(await validate(result.echoId, echo), { description: "Keeps notes.", cleanupWarning: undefined });
+  assert.ok(!fs.existsSync(held));
+
+  // A lock left by a Packdeck process that ended, which the worker cannot retire as it stands. The step keeps its own
+  // outcome, and once the hold ends the same worker's next write retires it.
+  const stale = path.join(env.PACKDECK_HOME!, ".write-lock");
+  const ended = Number(execFileSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }));
+  fs.mkdirSync(path.join(stale, "kept"), { recursive: true });
+  fs.writeFileSync(path.join(stale, "owner.json"), JSON.stringify({ pid: ended }));
+  fs.writeFileSync(path.join(stale, "kept", "notes.txt"), "Kept.\n");
+  const attempt = (id: string, reply: string) => page.evaluate(async ([id, reply]) => {
+    return (window as any).packdeckRequest("packdeck.draft.validate", { id, reply }).then(
+      (saved: { preview: { description: string }; cleanupWarning?: string }) => ({ description: saved.preview.description, cleanupWarning: saved.cleanupWarning }),
+      (error: { message?: string }) => ({ refused: String(error?.message ?? error) }));
+  }, [id, reply]);
+  const retiredLocks = () => fs.readdirSync(env.PACKDECK_HOME!).filter((entry) => entry.startsWith(".retired-lock-"));
+  const staleDraft = path.join(env.PACKDECK_HOME!, "drafts", result.echoId);
+  const savedDescription = () => JSON.parse(fs.readFileSync(path.join(staleDraft, "draft.json"), "utf8")).preview.description as string;
+  const beforeStale = entries(staleDraft);
+  if (process.platform === "win32") {
+    // A program holds a file in the lock open without letting it be deleted, so Windows cannot move the lock: the
+    // write cannot start and is refused. The file's path reaches the program as data, never as part of its script,
+    // and the program says held only once the file is open; ending before that fails the test with its own words.
+    const holder = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; $file = [IO.File]::Open($env:PACKDECK_HELD_FILE, 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); Start-Sleep 60"],
+      { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PACKDECK_HELD_FILE: path.join(stale, "kept", "notes.txt") } });
+    const reap = async () => { if (holder.pid !== undefined && holder.exitCode === null && holder.signalCode === null) { holder.kill(); await once(holder, "exit"); } };
+    let heldResult: Awaited<ReturnType<typeof attempt>>;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let out = "";
+        let errors = "";
+        holder.stdout!.on("data", (chunk) => { out += chunk; if (/^held\r?\n/.test(out)) resolve(); });
+        holder.stderr!.on("data", (chunk) => { errors += chunk; });
+        holder.once("error", reject);
+        holder.once("exit", (code) => reject(new Error(`the holding program ended (${code}) before it held the file: ${errors}`)));
+      });
+      heldResult = await attempt(result.echoId, tidy);
+    } finally {
+      await reap();
+    }
+    assert.deepEqual(heldResult, { refused: "this computer cannot validate the reply (EPERM)" });
+    assert.ok(fs.existsSync(path.join(stale, "kept", "notes.txt")));
+    assert.deepEqual(retiredLocks(), []);
+    assert.deepEqual(entries(staleDraft), beforeStale);
+  }
+  // A folder in the lock cannot have its file removed: on Windows an access rule denies deleting it, elsewhere its
+  // owner may not change the folder. The lock is moved but cannot be removed, so the reply is saved with a warning
+  // beside it.
+  // Each rule is undone once made, even when a later one fails; the lock folder may by then have moved to a retired
+  // name, so it is found again by its kept folder.
+  const made = { folder: false, file: false };
+  const unkeep = (): unknown[] => {
+    const errors: unknown[] = [];
+    const undo = (step: () => void) => { try { step(); } catch (error) { errors.push(error); } };
+    for (const entry of fs.readdirSync(env.PACKDECK_HOME!)) {
+      const kept = path.join(env.PACKDECK_HOME!, entry, "kept");
+      if ((entry !== ".write-lock" && !entry.startsWith(".retired-lock-")) || !fs.existsSync(kept)) continue;
+      if (process.platform !== "win32") {
+        if (made.folder) undo(() => fs.chmodSync(kept, 0o755));
+        continue;
+      }
+      // Removing the deny rules this fixture added for Everyone (S-1-1-0) restores deleting.
+      if (made.file) undo(() => execFileSync("icacls", [path.join(kept, "notes.txt"), "/remove:d", "*S-1-1-0"], { stdio: "ignore" }));
+      if (made.folder) undo(() => execFileSync("icacls", [kept, "/remove:d", "*S-1-1-0"], { stdio: "ignore" }));
+    }
+    return errors;
+  };
+  // The saved reply's files differ from the earlier preview's, so the draft's files can be told from the old ones.
+  const tidied = JSON.stringify({ ...JSON.parse(tidy), files: [JSON.parse(echo).files[0], { path: "echo-notes/reference/drafts.md", text: "Drafts stay tidy.\n" }] });
+  let staleResult: Awaited<ReturnType<typeof attempt>> | undefined;
+  let staleError: unknown;
+  try {
+    const kept = path.join(stale, "kept");
+    if (process.platform !== "win32") {
+      fs.chmodSync(kept, 0o555);
+      made.folder = true;
+    } else {
+      // Everyone may not delete anything in the folder, nor the file itself.
+      execFileSync("icacls", [kept, "/deny", "*S-1-1-0:(DC)"], { stdio: "ignore" });
+      made.folder = true;
+      execFileSync("icacls", [path.join(kept, "notes.txt"), "/deny", "*S-1-1-0:(D)"], { stdio: "ignore" });
+      made.file = true;
+    }
+    staleResult = await attempt(result.echoId, tidied);
+  } catch (error) {
+    staleError = error;
+  }
+  const undoErrors = unkeep();
+  if (staleError !== undefined || undoErrors.length > 0) throw staleError !== undefined && undoErrors.length === 0 ? staleError : new AggregateError([...(staleError === undefined ? [] : [staleError]), ...undoErrors], "the lock fixture failed or could not undo its access rules");
+  assert.deepEqual(staleResult, { description: "Keeps notes tidy.", cleanupWarning: "Packdeck could not finish releasing its write lock; the next Packdeck write tries again" });
+  assert.ok(!fs.existsSync(stale));
+  assert.equal(retiredLocks().length, 1);
+  // The reply with the warning is the saved one: the draft names it, and its files are the reply's paths and bytes,
+  // before the next validate replaces it.
+  assert.equal(savedDescription(), "Keeps notes tidy.");
+  const savedFolder = path.join(staleDraft, JSON.parse(fs.readFileSync(path.join(staleDraft, "draft.json"), "utf8")).preview.filesFolder);
+  assert.deepEqual(entries(savedFolder), {
+    "echo-notes": "folder",
+    "echo-notes/SKILL.md": Buffer.from(JSON.parse(echo).files[0].text, "utf8").toString("base64"),
+    "echo-notes/reference": "folder",
+    "echo-notes/reference/drafts.md": Buffer.from("Drafts stay tidy.\n", "utf8").toString("base64"),
+  });
+  assert.deepEqual(await validate(result.echoId, echo), { description: "Keeps notes.", cleanupWarning: undefined });
+  assert.ok(!fs.existsSync(stale));
+  assert.deepEqual(retiredLocks(), []);
+
+  // A fix reply whose restored private lines take a file over the size cap is refused before anything is written.
+  const cap = 128 * 1024;
+  const longPath = `Logs live in /home/morgan/${"release-log-".repeat(20)}.md.`;
+  const capped = "---\nname: echo-notes\ndescription: Keeps notes.\n---\n\nRead the log\u200b.\n" + longPath + "\n" + "Keep the notes short.\n".repeat(5800);
+  assert.ok(Buffer.byteLength(capped) < cap);
+  const shownCapped = await page.evaluate(async ([id, reply]) => {
+    const request = (window as any).packdeckRequest;
+    await request("packdeck.draft.validate", { id, reply });
+    const fix = await request("packdeck.draft.request", { id, fix: true });
+    return JSON.parse(/\nFiles:\nBEGIN DATA\n([^]*?)\nEND DATA\n/.exec(fix.prompt.text)![1]) as { path: string; text: string }[];
+  }, [result.echoId, JSON.stringify({ name: "echo-notes", description: "Keeps notes.", files: [{ path: "echo-notes/SKILL.md", text: capped }] })]);
+  const grown = shownCapped[0].text.replaceAll("\u200b", "") + "Added notes for the team.\n".repeat(Math.ceil((cap - Buffer.byteLength(capped) + 1) / 26));
+  assert.ok(Buffer.byteLength(grown) <= cap);
+  const echoFolder = path.join(env.PACKDECK_HOME!, "drafts", result.echoId);
+  const beforeCapped = entries(echoFolder);
+  const cappedRefusal = await refuse(result.echoId, JSON.stringify({ fix: true, name: "echo-notes", description: "Keeps notes.", files: [{ path: shownCapped[0].path, text: grown }] }));
+  assert.equal(cappedRefusal.includes("invalid reply: files[0] is over 131072 bytes once the lines the request cleaned are restored"), true, cappedRefusal);
+  assert.deepEqual(entries(echoFolder), beforeCapped);
+  assert.deepEqual(result.plansShared, ["plans/SKILL.md"]);
+  assert.deepEqual(result.plansOmitted, [{ path: "plans/reference/ledger.md", reason: `it ${ambiguous}` }, { path: "plans/reference/where.md", reason: `it ${ambiguous}` }]);
+  assert.equal(result.plansFix.includes(`a fix request must carry every skill file; plans/reference/ledger.md cannot be shared (it ${ambiguous})`), true, result.plansFix);
+  for (const text of [result.ambiguousBuild, result.plansText, result.plansFix]) assert.doesNotMatch(text, /morgan|Secret|Plans live/);
+  assert.deepEqual(result.checked, [false, ["no-tests"]]);
+  // The scratch homes seed an installed Claude skill, which the snapshot lists as its own pack; the library holds only the built one.
+  assert.deepEqual(result.packs, [["built:release-notes", ["claude", "codex"]]]);
+  assert.deepEqual(result.profiles, []);
+  assert.ok(fs.existsSync(path.join(env.PACKDECK_HOME!, "library", "built--release-notes", "files", "release-notes", "SKILL.md")));
+});
+
+test("a Packdeck folder that cannot be set up is named by step and code in the panel and the bridge", { timeout: 60_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const blocker = path.join(root, "blocker");
+  fs.writeFileSync(blocker, "");
+  const { page } = await launch(root, { ...scratch(root), PACKDECK_HOME: path.join(blocker, "packdeck") });
+  const refusal = await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.build", { text: "Keep notes", agents: ["claude"], kind: "skill" }).then(() => "accepted", (error: { message?: string }) => String(error?.message ?? error)));
+  for (const text of [await errorText(page), refusal]) {
+    assert.match(text, /^this computer cannot set up the Packdeck folder \([A-Z]+\)$/);
+    assert.doesNotMatch(text, /packdeck-desktop-|blocker/);
+  }
+});
+
+test("a refused command time limit shows its reason in the panel", { timeout: 60_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const { page } = await launch(root, { ...scratch(root), PACKDECK_COMMAND_TIMEOUT_MS: "5m" });
+  assert.equal(await errorText(page), "PACKDECK_COMMAND_TIMEOUT_MS must be a whole number of milliseconds above zero");
+});
+
+// Intent: the AI runner's plan: a Send can be cancelled, and quitting stops it and applies nothing. The Send
+// here waits for its sign-in's refresh, held by this test process, with no network call, so without the stop
+// the quit would wait for the lock's own one-minute limit. Its claim on the lock is gone after the quit, so the
+// engine finished its own cleanup before it was stopped.
+test("quitting during a running Send stops it at once and applies nothing", { timeout: 120_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
+  const engine = engineFromEnv({ ...inherited, ...env });
+  const imported = engine.stageFolder(path.join(root, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
+  engine.confirmDraft(imported.id);
+  engine.createProfile("Source");
+  engine.addToProfile("Source", "matt");
+  const mix = engine.stageMix("Mixed", ["Source"]);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const accounts = openAccounts(env.PACKDECK_ACCOUNTS_HOME!, env.PACKDECK_HOME!);
+  accounts.save({ route: "codex", access: "expired-access", refresh: "expired-refresh", expires: Date.now() - 1000, accountId: "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", connectedAt: Date.now() });
+  const lock = path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.lock");
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.pid, token: "held-by-the-test" }));
+  const app = await launch(root, env);
+  const main = await mainPid(app);
+  const sending = app.page.evaluate(([id, sha256]) => (window as any).packdeckRequest("packdeck.send", { id, agent: "codex", request: sha256, text: "Only testing skills" }), [mix.id, shown.sha256!]).catch(() => undefined);
+  // The Send's own claim on the lock, waiting beside the test's, shows it reached the refresh.
+  await until("the Send to wait for the sign-in's lock", Date.now() + 20_000, () => fs.readdirSync(env.PACKDECK_ACCOUNTS_HOME!).some((name) => name.startsWith(".codex-claim-")));
+  await quitWithin(app, main, 30_000);
+  await sending;
+  assert.deepEqual(fs.readdirSync(env.PACKDECK_ACCOUNTS_HOME!).filter((name) => name.startsWith(".codex-")), []);
+  assert.equal(engine.inspectDraft(mix.id).selection, null);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")).token, "held-by-the-test");
+  assert.equal(accounts.read("codex")!.refresh, "expired-refresh");
+});
+
+// Intent: the AI runner's plan: a sign-in can be cancelled, and quitting stops it at once, also when the panel
+// has asked for no answer since it showed the link, so no request of the panel's keeps the quit waiting. The
+// ChatGPT return address was free before the app started and answers once the sign-in starts, so Packdeck
+// opened it; after the quit nothing answers there. That the quit waits for the engine's acknowledgement is
+// owned by test/desktop-requests.test.ts.
+test("quitting during a sign-in the panel is not waiting on stops it at once, closes its return address and saves nothing", { timeout: 120_000 }, async (t) => {
+  if (await answers(1455)) return t.skip("another program holds the ChatGPT return port 1455");
+  const root = scratchRoot(t);
+  const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
+  const app = await launch(root, env);
+  const main = await mainPid(app);
+  const started = await app.page.evaluate(() => (window as any).packdeckRequest("packdeck.account.connect", { route: "codex" }));
+  assert.match(started.event.url, /^https:\/\/auth\.openai\.com\/oauth\/authorize\?/);
+  assert.equal(started.portBusy, false);
+  assert.equal(await answers(1455), true, "the sign-in opened its return address");
+  await quitWithin(app, main, 30_000);
+  assert.equal(await answers(1455), false, "the return address closed with the quit");
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false);
+});
+
+// Whether something accepts a connection on a local TCP port.
+async function answers(port: number): Promise<boolean> {
+  const socket = net.connect(port, "127.0.0.1");
+  // once() rejects when the socket reports an error first, as a refused connection does.
+  const result = await once(socket, "connect").then(() => true, () => false);
+  socket.destroy();
+  return result;
+}
+
+// Quits as each system's Quit does: closing the last window on Windows, and on macOS and Linux the SIGTERM
+// Electron treats as its menu's Quit, since closing the window does not quit on macOS. Packdeck stops its AI
+// work within two seconds, but Electron's own shutdown after that took up to 15 seconds on a busy Windows PC,
+// so the bound tells a quit at once apart from one held for the sign-in lock's 60-second wait.
+async function quitWithin(app: App, main: number, ms: number): Promise<void> {
+  assert.equal(alive(main), true, "the app was running when asked to quit");
+  const askedAt = Date.now();
+  if (windows) app.page.evaluate(() => window.close()).catch(() => undefined);
+  else process.kill(main, "SIGTERM");
+  await until("the app to quit", Date.now() + 50_000, () => !alive(main));
+  assert.ok(Date.now() - askedAt < ms, `quit took ${Date.now() - askedAt} ms`);
+}
+
+// The packaging config's fuses must be what the packaged app carries.
+test("the packaged app carries every configured fuse", { skip: (!packaged || packaged.endsWith(".AppImage")) && "needs an unpacked packaged app in PACKDECK_DESKTOP_EXE" }, async () => {
+  const config: Record<string, boolean> = JSON.parse(fs.readFileSync(path.join(desktop, "package.json"), "utf8")).build.electronFuses;
+  const wire = await fuses.getCurrentFuseWire(packaged!);
+  const configured = Object.entries(config).filter(([name]) => name !== "resetAdHocDarwinSignature");
+  assert.equal(configured.length, 6);
+  for (const [name, wanted] of configured) {
+    const fuse = fuses.FuseV1Options[(name[0].toUpperCase() + name.slice(1)) as keyof typeof fuses.FuseV1Options];
+    assert.equal(wire[fuse as keyof typeof wire], wanted ? fuseConstants.FuseState.ENABLE : fuseConstants.FuseState.DISABLE, name);
+  }
+});
+
+// Intent: PACK-81 Part 1 — Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, show HUD pill, and persist across restart.
+test("Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, and persist across restart", { timeout: 60_000 }, async (t) => {
+  const root = scratchRoot(t, "packdeck-desktop-zoom-");
+  const env = scratch(root);
+  const app1 = await launch(root, env);
+  const { page } = app1;
+  const waitZoom = async (expected: number) => {
+    await page.waitForFunction(
+      async (target) => (await (window as any).packdeckZoom.get()) === target,
+      expected,
+      { timeout: 5000 },
+    );
+  };
+
+  await tab(page, "Settings");
+  assert.equal(await page.evaluate(() => (window as any).packdeckZoom.get()), 1);
+  await page.getByRole("button", { name: "Zoom in" }).click();
+  await page.waitForSelector('[data-testid="zoom-hud"]');
+  assert.equal(await page.locator('[data-testid="zoom-hud"]').innerText(), "110%");
+  await waitZoom(1.1);
+
+  for (let i = 0; i < 4; i += 1) await page.getByRole("button", { name: "Zoom in" }).click();
+  await waitZoom(1.5);
+  await page.waitForFunction(() => document.querySelector('button[aria-label="Reset zoom"]')?.textContent === "150%", { timeout: 5000 });
+  assert.equal(await page.getByRole("button", { name: "Reset zoom" }).innerText(), "150%");
+  assert.equal(await page.getByRole("button", { name: "Zoom in" }).isDisabled(), true);
+
+  await page.getByRole("button", { name: "Zoom out" }).click();
+  await waitZoom(1.4);
+  await page.getByRole("button", { name: "Reset zoom" }).click();
+  await waitZoom(1);
+  for (let i = 0; i < 3; i += 1) await page.getByRole("button", { name: "Zoom out" }).click();
+  await waitZoom(0.75);
+  await page.waitForFunction(() => document.querySelector('button[aria-label="Reset zoom"]')?.textContent === "75%", { timeout: 5000 });
+  assert.equal(await page.getByRole("button", { name: "Zoom out" }).isDisabled(), true);
+
+  await page.getByRole("button", { name: "Zoom in" }).click();
+  await waitZoom(0.8);
+  await page.getByRole("button", { name: "Zoom in" }).click();
+  await waitZoom(0.9);
+  await page.getByRole("button", { name: "Zoom in" }).click();
+  await waitZoom(1);
+  await page.getByRole("button", { name: "Zoom in" }).click();
+  await waitZoom(1.1);
+
+  await quitWithin(app1, await mainPid(app1), 30_000);
+
+  const app2 = await launch(root, env);
+  assert.equal(await app2.page.evaluate(() => (window as any).packdeckZoom.get()), 1.1);
+  await tab(app2.page, "Settings");
+  await app2.page.getByRole("button", { name: "Reset zoom" }).click();
+  await app2.page.waitForFunction(async () => (await (window as any).packdeckZoom.get()) === 1, { timeout: 5000 });
+  await quitWithin(app2, await mainPid(app2), 30_000);
+});
+
+test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 120_000 }, async (t) => {
+  const root = scratchRoot(t, "packdeck-desktop-hub-");
+  const env = scratch(root);
+  const app1 = await launch(root, env);
+  const { page } = app1;
+
+  await addPack(page, path.join(root, "matt"));
+  await click(page, "Scan installed agent skills");
+  await tab(page, "Profiles");
+  for (const name of ["Daily", "Review"]) {
+    if (!(await page.getByLabel("New profile name").isVisible())) await page.getByRole("button", { name: "New profile", exact: true }).click();
+    await page.getByLabel("New profile name").fill(name);
+    await click(page, "Create");
+    await idle(page);
+  }
+  await tab(page, "Library");
+  await select(page, "matt");
+  await page.getByLabel("Profile to add to").selectOption("Daily");
+  await click(page, "Add whole pack to Daily");
+  await page.getByLabel("Profile to add to").selectOption("Review");
+  await click(page, "Add whole pack to Review");
+
+  await tab(page, "Installed");
+  // Quick Profile Pills toggle both on -> clash badge appears
+  await page.locator('[data-focus-key="quick-profile:Daily"]').click();
+  await idle(page);
+  await page.locator('[data-focus-key="quick-profile:Review"]').click();
+  await idle(page);
+  assert.match(await page.locator('[data-focus-key="quick-profile:Daily"]').innerText(), /clash/);
+
+  // Card Grid -> Compact List -> Card Grid
+  assert.ok((await page.locator(".skill-card").count()) >= 3);
+  await shot(page, "skills-hub-grid");
+  await page.getByRole("button", { name: "Compact List" }).click();
+  assert.equal(await page.locator(".skill-card").count(), 0);
+  assert.ok((await page.locator("tr[data-skill-key]").count()) >= 3);
+  await page.getByRole("button", { name: "Card Grid" }).click();
+
+  // Search + slide-over Inspector drawer across all 5 tabs
+  await page.locator("#skills-search").fill("ub-mode");
+  assert.equal(await page.locator(".skill-card").count(), 1);
+  await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
+  await idle(page);
+  assert.ok(await page.locator(".inspector-drawer").isVisible());
+  await page.getByRole("tab", { name: "Raw" }).click();
+  await page.getByRole("tab", { name: "Files" }).click();
+  await page.getByRole("tab", { name: "Agents & Security" }).click();
+  await page.getByRole("tab", { name: "Tags" }).click();
+  await page.getByLabel("Add tag").fill("workflow");
+  await click(page, "Add tag");
+  await shot(page, "skills-hub-inspector-tags");
+  await page.getByRole("button", { name: "Close inspector" }).click();
+  assert.equal(await page.locator(".inspector-drawer").count(), 0);
+  assert.equal(await page.locator("#skills-search").inputValue(), "ub-mode");
+  await page.locator("#skills-search").fill("");
+
+  // Multi-select batch toolbar: tag, disable, enable, add-to-profile (all asserted)
+  const boxes = page.locator('.skill-card [role="checkbox"]');
+  await boxes.nth(0).click();
+  await boxes.nth(1).click();
+  assert.match(await page.locator(".batch-toolbar").innerText(), /2 selected/);
+  await page.getByLabel("Batch tag").fill("batch-e2e");
+  await page.locator(".batch-toolbar").getByRole("button", { name: "Add tag" }).click();
+  await idle(page);
+  await page.locator(".batch-toolbar").getByRole("button", { name: "Disable" }).click();
+  await idle(page);
+  assert.equal(await page.locator('.skill-card button[role="switch"]').nth(0).getAttribute("aria-checked"), "false", "batch Disable turns first selected skill off");
+  await page.locator(".batch-toolbar").getByRole("button", { name: "Enable" }).click();
+  await idle(page);
+  assert.equal(await page.locator('.skill-card button[role="switch"]').nth(0).getAttribute("aria-checked"), "true", "batch Enable turns first selected skill back on");
+  await page.locator(".batch-toolbar").getByLabel("Target profile for batch add").selectOption("Daily");
+  await page.locator(".batch-toolbar").getByRole("button", { name: "Add to profile" }).click();
+  await idle(page);
+  assert.equal(await page.locator("#messages .error").count(), 0, "batch Add to profile succeeds");
+  await page.locator(".batch-toolbar").getByRole("button", { name: "Clear" }).click();
+
+  // Toggle per-agent badge directly on card & test Escape in Inspector + Ctrl+K over open drawer
+  const claudeBadge = page.locator('.skill-card button[aria-label^="Toggle ub-mode for Claude"]').first();
+  await claudeBadge.click();
+  await idle(page);
+  assert.match((await claudeBadge.getAttribute("aria-label")) ?? "", /Claude off/);
+  await claudeBadge.click();
+  await idle(page);
+  assert.match((await claudeBadge.getAttribute("aria-label")) ?? "", /Claude on/);
+
+  await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
+  await idle(page);
+  assert.ok(await page.locator(".inspector-drawer").isVisible());
+  await page.keyboard.press("Control+k");
+  assert.ok(await page.locator(".command-palette").isVisible());
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".command-palette").count(), 0, "Escape closes Command Palette first");
+  assert.ok(await page.locator(".inspector-drawer").isVisible(), "Inspector stays open when palette closes");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".inspector-drawer").count(), 0, "Escape closes Inspector drawer");
+
+  // Verify tags.json on disk and persistence across restart
+  const tagsFile = path.join(root, "packdeck", "tags.json");
+  assert.ok(fs.existsSync(tagsFile), "tags.json is written to disk");
+  const savedTags = JSON.parse(fs.readFileSync(tagsFile, "utf8"));
+  assert.ok(Object.values(savedTags).some((arr: any) => Array.isArray(arr) && arr.includes("workflow")));
+  assert.ok(Object.values(savedTags).some((arr: any) => Array.isArray(arr) && arr.includes("batch-e2e")), "batch-e2e tag persisted");
+
+  // Ctrl+K Command Palette
+  await page.keyboard.press("Control+k");
+  assert.ok(await page.locator(".command-palette").isVisible());
+  await shot(page, "skills-hub-command-palette");
+  await page.getByLabel("Command palette search").fill("By Harness");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator(".command-palette").count(), 0);
+  assert.ok(await page.locator(".list").isVisible());
+
+  await quitWithin(app1, await mainPid(app1), 30_000);
+
+  // Restart and confirm tags survived
+  const app2 = await launch(root, env);
+  await tab(app2.page, "Installed");
+  assert.ok(await app2.page.locator('[data-focus-key="skills-tag:workflow"]').isVisible());
+  await app2.page.locator('[data-focus-key="skills-tag:workflow"]').click();
+  assert.equal(await app2.page.locator(".skill-card").count(), 1);
+  await quitWithin(app2, await mainPid(app2), 30_000);
+});

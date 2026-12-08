@@ -1,0 +1,605 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { cancelImport, inspectImport, stageImport } from "../src/import-draft.ts";
+import { engineFromEnv } from "../src/engine.ts";
+import { localGitTransport } from "./local-git-transport.ts";
+import { localGithubFixture, stageLocalGithub } from "./local-git.ts";
+
+const root = path.dirname(fileURLToPath(import.meta.url));
+const cli = path.resolve(root, "../src/cli.ts");
+const fixture = path.join(root, "fixtures", "matt");
+
+function workspace() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-staged-"));
+  const env = { ...process.env, PACKDECK_HOME: path.join(dir, "library"), PACKDECK_CLAUDE_HOME: path.join(dir, "claude"), PACKDECK_CODEX_HOME: path.join(dir, "codex"), PACKDECK_GEMINI_HOME: path.join(dir, "gemini"), PACKDECK_GROK_HOME: path.join(dir, "grok"), PACKDECK_AGENTS_SKILLS: path.join(dir, "agents"), PACKDECK_REGISTER_CLI: "0" };
+  return { dir, env };
+}
+
+function run(env: NodeJS.ProcessEnv, ...args: string[]) {
+  return spawnSync(process.execPath, ["--experimental-strip-types", cli, ...args, "--json"], { encoding: "utf8", env });
+}
+
+function setup(env: NodeJS.ProcessEnv) {
+  for (const args of [["add", fixture], ["profile", "create", "Source"], ["profile", "add", "Source", "--pack", "matt"]]) {
+    const result = run(env, ...args);
+    assert.equal(result.status, 0, result.stderr);
+  }
+}
+
+test("captain choice allows repository shortcuts outside saved skills but rejects them inside", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir);
+  const preview = await stageLocalGithub(env, repo);
+  const engine = engineFromEnv(env);
+  const unsafe = preview.choices.find((choice) => choice.name === "tdd")!;
+  const safe = preview.choices.find((choice) => choice.name === "grill-with-docs")!;
+  assert.throws(() => engine.validateDraft(preview.id, { selection: [unsafe.code] }), /links.*selected skill/i);
+  engine.validateDraft(preview.id, { selection: [safe.code] });
+  const saved = engine.confirmDraft(preview.id);
+  assert.deepEqual(saved.skills.map((skill) => skill.name), ["grill-with-docs"]);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", preview.id)), false);
+});
+
+test("built-in checks list repository links as blockers only for the skill that holds them", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const preview = await stageLocalGithub(env, localGithubFixture(dir));
+  const tdd = preview.choices.find((choice) => choice.name === "tdd")!;
+  const safe = preview.choices.find((choice) => choice.name === "grill-with-docs")!;
+  const links = preview.checks!.findings.filter((finding) => finding.rule === "link").map((finding) => [finding.file, finding.skill, finding.blocking]);
+  assert.deepEqual(links, [["CLAUDE.md", null, false], ["skills/tdd/reference.md", tdd.code, true]]);
+  const checked = engineFromEnv(env).validateDraft(preview.id, { selection: [safe.code] });
+  assert.equal(checked.checks!.blocked, false);
+});
+
+test("a review of a skill imported from a repository's subfolder shares its skill files, not the plugin parts at that folder's top", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // The file-sharing answer allows skill files only; the subfolder is the source, so its commands, agents, hooks,
+  // license and tool server settings are the plugin parts that stay on this computer.
+  const repo = path.join(dir, "repository");
+  const files: Record<string, string> = {
+    "tools/notes/SKILL.md": "---\nname: notes\ndescription: Keeps notes.\n---\n\nKeep notes short.\n",
+    "tools/notes/reference.md": "Notes are dated.\n",
+    "tools/notes/commands/deploy.md": "Deploy the notes site.\n",
+    "tools/notes/agents/helper.md": "---\nname: helper\ndescription: Helps.\n---\n\nHelp with notes.\n",
+    "tools/notes/hooks/hooks.json": JSON.stringify({ hooks: {} }),
+    "tools/notes/LICENSE": "MIT License\n",
+    "tools/notes/.mcp.json": JSON.stringify({ mcpServers: {} }),
+  };
+  for (const [relative, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(repo, relative)), { recursive: true });
+    fs.writeFileSync(path.join(repo, relative), text);
+  }
+  const git = (args: string[]) => assert.equal(spawnSync("git", ["-C", repo, "-c", `core.hooksPath=${path.join(dir, "no-hooks")}`, ...args], { encoding: "utf8" }).status, 0);
+  git(["init", "--quiet", "-b", "main"]);
+  git(["add", "."]);
+  git(["-c", "user.email=packdeck@example.com", "-c", "user.name=Packdeck", "commit", "--quiet", "-m", "Fixture"]);
+  const preview = await stageLocalGithub(env, repo, "https://github.com/example/skills/tree/main/tools/notes");
+  const engine = engineFromEnv(env);
+  for (const review of ["security", "compatibility"] as const) {
+    const request = engine.draftRequest(preview.id, undefined, { review });
+    assert.deepEqual(request.shared.map((file: { path: string }) => file.path), ["tools/notes/SKILL.md", "tools/notes/reference.md"], review);
+    assert.doesNotMatch(request.prompt.text, /Deploy the notes site|Help with notes|MIT License|mcpServers/, review);
+  }
+  const printed = run(env, "request", preview.id, "--review", "security");
+  assert.equal(printed.status, 0, printed.stderr);
+  assert.deepEqual(JSON.parse(printed.stdout).shared.map((file: { path: string }) => file.path), ["tools/notes/SKILL.md", "tools/notes/reference.md"]);
+});
+
+// A review holds the files of the chosen skills only; a source@skill import hides the source's other skills and
+// confirm saves none of them, a nested skill inside the chosen folder included, so neither review shares its files.
+test("a review of a source@skill import leaves out a skill nested inside the chosen skill's folder", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir, (folder) => {
+    const nested = path.join(folder, "skills", "grill-with-docs", "extra", "nested");
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(nested, "SKILL.md"), "---\nname: nested\ndescription: A skill inside another skill's folder\n---\n\nAsk about the nested docs.\n");
+    fs.writeFileSync(path.join(nested, "notes.md"), "Nested notes.\n");
+    fs.writeFileSync(path.join(folder, "skills", "grill-with-docs", "reference.md"), "Grill reference.\n");
+  });
+  const preview = await stageLocalGithub(env, repo, "example/skills@grill-with-docs");
+  const engine = engineFromEnv(env);
+  for (const review of ["security", "compatibility"] as const) {
+    const request = engine.draftRequest(preview.id, undefined, { review });
+    assert.deepEqual(request.shared.map((file: { path: string }) => file.path), ["skills/grill-with-docs/SKILL.md", "skills/grill-with-docs/reference.md"], review);
+    assert.doesNotMatch(request.prompt.text, /nested docs|Nested notes/, review);
+  }
+});
+
+test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir);
+  const preview = await stageLocalGithub(env, repo);
+  const engine = engineFromEnv(env);
+  const safe = preview.choices.find((choice) => choice.name === "grill-with-docs")!;
+  engine.validateDraft(preview.id, { selection: [safe.code] });
+  engine.confirmDraft(preview.id);
+  const privateSource = path.join(dir, "private-pack");
+  fs.cpSync(fixture, privateSource, { recursive: true });
+  fs.rmSync(path.join(privateSource, "skills", "grill-with-docs"), { recursive: true });
+  engine.add(privateSource);
+  engine.createProfile("Sources");
+  engine.addToProfile("Sources", "example/skills");
+  engine.addToProfile("Sources", "private-pack");
+  const mix = engine.stageMix("Combined", ["Sources"]);
+  const request = engine.draftRequest(mix.id, "Choose a useful skill");
+  const labels = new Map(request.choices.map((choice) => [choice.code, choice.label]));
+  for (const choice of mix.choices) {
+    if (choice.member.packId === "example/skills") {
+      assert.match(labels.get(choice.code)!, choice.member.skillName ? /grill-with-docs/ : /example\/skills/);
+    } else {
+      assert.equal(labels.get(choice.code), `${choice.member.skillName ? "Single skill" : "Whole pack"} ${choice.code}`);
+    }
+  }
+  assert.doesNotMatch(JSON.stringify(request), /private-pack|tdd/);
+});
+
+test("captain choice includes names from GitHub packs added before staged imports", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir);
+  const gitHome = path.join(dir, "git-home");
+  fs.mkdirSync(gitHome);
+  const { url: local, protocol } = localGitTransport(repo, pathToFileURL(repo).href);
+  const gitConfig = path.join(gitHome, ".gitconfig");
+  const config = spawnSync("git", ["config", "--file", gitConfig, `url.${local}.insteadOf`, "https://github.com/example/skills.git"], { encoding: "utf8" });
+  assert.equal(config.status, 0, config.stderr);
+  env.HOME = gitHome;
+  env.USERPROFILE = gitHome;
+  // A runner's own GIT_CONFIG_GLOBAL replaces this file, and a rewrite of the same URL in its
+  // XDG_CONFIG_HOME configuration is read first and wins, so this file is named as the only global one.
+  env.GIT_CONFIG_GLOBAL = gitConfig;
+  env.GIT_ALLOW_PROTOCOL = protocol;
+  const added = run(env, "add", "example/skills");
+  assert.equal(added.status, 0, added.stderr);
+  assert.equal(run(env, "profile", "create", "Existing").status, 0);
+  assert.equal(run(env, "profile", "add", "Existing", "--pack", "example/skills").status, 0);
+  const staged = run(env, "stage", "mix", "--name", "Combined", "--profile", "Existing");
+  assert.equal(staged.status, 0, staged.stderr);
+  const request = run(env, "request", JSON.parse(staged.stdout).id, "--text", "Choose a skill");
+  assert.equal(request.status, 0, request.stderr);
+  assert.match(request.stdout, /example\/skills/);
+  assert.match(request.stdout, /grill-with-docs/);
+});
+
+test("approved folder import publishes only reviewed skills and exposes aliases to drafts", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const chosen = preview.choices.find((choice: { name: string }) => choice.name === "tdd");
+  assert.ok(chosen);
+  const request = run(env, "request", preview.id, "--text", "Keep the first choice");
+  assert.equal(request.status, 0, request.stderr);
+  assert.doesNotMatch(request.stdout, /private-pack|grill-with-docs|tdd|SKILL\.md/);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [chosen.code] }));
+  const validated = run(env, "validate", preview.id, "--draft", draft);
+  assert.equal(validated.status, 0, validated.stderr);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  const pack = JSON.parse(confirmed.stdout);
+  assert.deepEqual(pack.skills.map((skill: { name: string }) => skill.name), ["tdd"]);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "library", "private-pack", "files", "skills", "tdd", "SKILL.md")), true);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "library", "private-pack", "files", "skills", "grill-with-docs")), false);
+});
+
+test("approved folder import ignores Git metadata changes", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  const initialized = spawnSync("git", ["init", "--quiet", source], { encoding: "utf8" });
+  assert.equal(initialized.status, 0, initialized.stderr);
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [preview.choices[0].code] }));
+  assert.equal(run(env, "validate", preview.id, "--draft", draft).status, 0);
+  fs.writeFileSync(path.join(source, ".git", "FETCH_HEAD"), "");
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "library", "private-pack", "files", ".git")), false);
+});
+
+test("approved staged import keeps existing importer author and plugin provenance", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "dotplugin");
+  fs.cpSync(path.join(root, "fixtures", "dotplugin"), source, { recursive: true });
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  assert.equal(preview.author, "Parent Author");
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: preview.choices.map((choice: { code: string }) => choice.code) }));
+  const validated = run(env, "validate", preview.id, "--draft", draft);
+  assert.equal(validated.status, 0, validated.stderr);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  const pack = JSON.parse(confirmed.stdout);
+  assert.deepEqual(pack.installedPluginNames, ["pstack"]);
+  assert.equal(pack.skills.find((skill: { name: string }) => skill.name === "from-file").author, "File Author");
+  assert.equal(pack.skills.find((skill: { name: string }) => skill.name === "from-manifest").author, "Parent Author");
+});
+
+test("approved manifest-only import stays in the library and cannot be added to a profile", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "manifest-only");
+  fs.mkdirSync(source);
+  fs.copyFileSync(path.join(fixture, "plugin.json"), path.join(source, "plugin.json"));
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  assert.deepEqual(preview.choices, []);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [] }));
+  assert.equal(run(env, "validate", preview.id, "--draft", draft).status, 0);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal(JSON.parse(confirmed.stdout).libraryOnly, true);
+  assert.equal(run(env, "profile", "create", "Inactive").status, 0);
+  const add = run(env, "profile", "add", "Inactive", "--pack", "manifest-only");
+  assert.notEqual(add.status, 0);
+  assert.match(add.stderr, /library-only/);
+  assert.equal(JSON.parse(run(env, "status").stdout).profiles[0].on, false);
+});
+
+test("approved folder import survives unrelated profile changes", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  assert.equal(run(env, "profile", "create", "Unrelated").status, 0);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [preview.choices[0].code] }));
+  const validated = run(env, "validate", preview.id, "--draft", draft);
+  assert.equal(validated.status, 0, validated.stderr);
+  assert.equal(run(env, "confirm", preview.id).status, 0);
+});
+
+test("approved staging removes an old incomplete draft", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  const incomplete = path.join(env.PACKDECK_HOME, "drafts", randomUUID());
+  fs.mkdirSync(incomplete, { recursive: true });
+  fs.cpSync(fixture, path.join(incomplete, "files"), { recursive: true });
+  fs.utimesSync(incomplete, new Date(1), new Date(1));
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  assert.equal(fs.existsSync(incomplete), false);
+});
+
+test("approved staging removes expired drafts", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const id = JSON.parse(staged.stdout).id;
+  const metadata = path.join(env.PACKDECK_HOME, "drafts", id, "draft.json");
+  const draft = JSON.parse(fs.readFileSync(metadata, "utf8"));
+  draft.expires = 1;
+  fs.writeFileSync(metadata, JSON.stringify(draft));
+  const next = run(env, "stage", "folder", source);
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(fs.existsSync(path.dirname(metadata)), false);
+});
+
+test("approved folder import rejects a changed source without publishing", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [preview.choices[0].code] }));
+  assert.equal(run(env, "validate", preview.id, "--draft", draft).status, 0);
+  fs.appendFileSync(path.join(source, "skills", "tdd", "SKILL.md"), "\nChanged after review.\n");
+  const confirmed = run(env, "confirm", preview.id);
+  assert.notEqual(confirmed.status, 0);
+  assert.match(confirmed.stderr, /source changed/);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "library")), []);
+});
+
+test("approved import cancellation before fetching removes its scratch", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let id = "";
+  await assert.rejects(stageImport(env.PACKDECK_HOME, "https://github.com/anthropics/skills", (started) => {
+    id = started;
+    assert.deepEqual(inspectImport(env.PACKDECK_HOME, started), { kind: "import", id: started, state: "running" });
+    assert.deepEqual(cancelImport(env.PACKDECK_HOME, started), { cancelling: true });
+  }), /import cancelled/);
+  assert.ok(id);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), false);
+});
+
+test("approved folder staging removes scratch after its process dies", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "private-pack");
+  fs.cpSync(fixture, source, { recursive: true });
+  fs.mkdirSync(env.PACKDECK_HOME, { recursive: true });
+  const module = new URL("../src/engine.ts", import.meta.url).href;
+  const script = `import fs from 'node:fs'; import {engineFromEnv} from ${JSON.stringify(module)}; engineFromEnv().stageFolder(process.argv[1],(id)=>{process.stdout.write(id+'\\n');fs.readSync(0,Buffer.alloc(1),0,1,null)});`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script, source], { env, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  const id = await new Promise<string>((resolve, reject) => {
+    child.stdout.once("data", (data) => resolve(String(data).trim()));
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`stager exited early: ${code}`)));
+  });
+  const stopped = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  child.kill();
+  await stopped;
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), true);
+  const next = run(env, "stage", "folder", source);
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), false);
+});
+
+test("approved import cleans scratch after its staging process dies", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const module = new URL("../src/import-draft.ts", import.meta.url).href;
+  const script = `import fs from 'node:fs'; import {stageImport} from ${JSON.stringify(module)}; await stageImport(process.env.PACKDECK_HOME,'https://github.com/anthropics/skills',(id)=>{process.stdout.write(id+'\\n');fs.readSync(0,Buffer.alloc(1),0,1,null)});`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], { env, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  const id = await new Promise<string>((resolve, reject) => {
+    child.stdout.once("data", (data) => resolve(String(data).trim()));
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`stager exited early: ${code}`)));
+  });
+  const stopped = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  child.kill();
+  await stopped;
+  const transaction = new URL("../src/transaction.ts", import.meta.url).href;
+  const holdScript = `import fs from 'node:fs'; import {withWriteLock} from ${JSON.stringify(transaction)}; withWriteLock(process.env.PACKDECK_HOME,()=>{process.stdout.write('ready\\n'); fs.readSync(0,Buffer.alloc(1),0,1,null)});`;
+  const holder = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", holdScript], { env, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { if (holder.exitCode === null && holder.signalCode === null) holder.kill(); });
+  await new Promise<void>((resolve, reject) => {
+    holder.stdout.once("data", () => resolve());
+    holder.once("error", reject);
+    holder.once("exit", (code) => reject(new Error(`holder exited early: ${code}`)));
+  });
+  const blocked = run(env, "inspect", id);
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /writing this library/);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), true);
+  const released = new Promise<number | null>((resolve) => holder.once("exit", resolve));
+  holder.stdin.end("x");
+  assert.equal(await released, 0);
+  const inspected = run(env, "inspect", id);
+  assert.equal(inspected.status, 0, inspected.stderr);
+  assert.equal(JSON.parse(inspected.stdout).state, "failed");
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), false);
+});
+
+test("approved stale staging marker expires even when its process number is live", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const module = new URL("../src/import-draft.ts", import.meta.url).href;
+  const script = `import fs from 'node:fs'; import {stageImport} from ${JSON.stringify(module)}; await stageImport(process.env.PACKDECK_HOME,'https://github.com/anthropics/skills',(id)=>{process.stdout.write(id+'\\n');fs.readSync(0,Buffer.alloc(1),0,1,null)});`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], { env, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  const id = await new Promise<string>((resolve, reject) => {
+    child.stdout.once("data", (data) => resolve(String(data).trim()));
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`stager exited early: ${code}`)));
+  });
+  const marker = path.join(env.PACKDECK_HOME, "drafts", id, "running");
+  const record = JSON.parse(fs.readFileSync(marker, "utf8"));
+  record.started = 1;
+  fs.writeFileSync(marker, JSON.stringify(record));
+  const inspected = run(env, "inspect", id);
+  assert.equal(inspected.status, 0, inspected.stderr);
+  assert.equal(JSON.parse(inspected.stdout).state, "failed");
+  assert.equal(fs.existsSync(path.dirname(marker)), false);
+  const stopped = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  child.kill();
+  await stopped;
+});
+
+test("approved import refuses a plain http source without a partial library entry", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const result = run(env, "stage", "import", "http://example.com/owner/pack");
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /http links are refused/);
+  assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "library")), []);
+});
+
+test("approved mix keeps its source and saves one new off profile after review", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const file = path.join(env.PACKDECK_HOME, "profiles.json");
+  const source = JSON.parse(fs.readFileSync(file, "utf8"))[0];
+  const staged = run(env, "stage", "mix", "--name", "Combined", "--profile", "Source");
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const request = run(env, "request", preview.id, "--text", "Keep the whole pack");
+  assert.equal(request.status, 0, request.stderr);
+  assert.doesNotMatch(request.stdout, /matt|Source|SKILL\.md|profiles\.json/);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [preview.choices[0].code] }));
+  const validated = run(env, "validate", preview.id, "--draft", draft);
+  assert.equal(validated.status, 0, validated.stderr);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  const profiles = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.deepEqual(profiles[0], source);
+  assert.deepEqual(profiles[1], { name: "Combined", members: [{ packId: "matt" }], on: false });
+  assert.equal(fs.existsSync(env.PACKDECK_GEMINI_HOME), false);
+});
+
+test("approved mix resolves same-name skills and keeps partial packs as individual skills", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  assert.equal(run(env, "add", path.join(root, "fixtures", "pstack")).status, 0);
+  assert.equal(run(env, "profile", "create", "Other").status, 0);
+  assert.equal(run(env, "profile", "add", "Other", "--pack", "pstack").status, 0);
+  const staged = run(env, "stage", "mix", "--name", "Combined", "--profile", "Source", "--profile", "Other");
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const choices = preview.choices as { code: string; member: { packId: string; skillName?: string } }[];
+  const code = (pack: string, skill: string) => {
+    const choice = choices.find((item) => item.member.packId === pack && item.member.skillName === skill);
+    assert.ok(choice);
+    return choice.code;
+  };
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [code("matt", "tdd"), code("pstack", "tdd")] }));
+  const conflict = run(env, "validate", preview.id, "--draft", draft);
+  assert.notEqual(conflict.status, 0);
+  assert.match(conflict.stderr, /already holds a skill named tdd/);
+  fs.writeFileSync(draft, JSON.stringify({ selection: [code("matt", "tdd"), code("matt", "tdd"), code("pstack", "blast-radius")] }));
+  assert.equal(run(env, "validate", preview.id, "--draft", draft).status, 0);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.deepEqual(JSON.parse(confirmed.stdout), { name: "Combined", members: [{ packId: "matt", skillName: "tdd" }, { packId: "pstack", skillName: "blast-radius" }], on: false });
+});
+
+test("approved mix rejects a stale preview without changing profiles", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const staged = run(env, "stage", "mix", "--name", "Combined", "--profile", "Source");
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const id = preview.id;
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [preview.choices[0].code] }));
+  const validated = run(env, "validate", id, "--draft", draft);
+  assert.equal(validated.status, 0, validated.stderr);
+  assert.equal(run(env, "profile", "create", "Concurrent").status, 0);
+  const file = path.join(env.PACKDECK_HOME, "profiles.json");
+  const before = fs.readFileSync(file, "utf8");
+  const result = run(env, "confirm", id);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /preview changed/);
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
+test("approved mix cancellation removes its draft without changing profiles", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const file = path.join(env.PACKDECK_HOME, "profiles.json");
+  const before = fs.readFileSync(file, "utf8");
+  const staged = run(env, "stage", "mix", "--name", "Combined", "--profile", "Source");
+  assert.equal(staged.status, 0, staged.stderr);
+  const id = JSON.parse(staged.stdout).id;
+  assert.equal(run(env, "cancel", id).status, 0);
+  assert.notEqual(run(env, "inspect", id).status, 0);
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
+test("approved mix rejects invalid draft without a partial profile", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const staged = run(env, "stage", "mix", "--name", "Combined", "--profile", "Source");
+  assert.equal(staged.status, 0, staged.stderr);
+  const id = JSON.parse(staged.stdout).id;
+  const file = path.join(env.PACKDECK_HOME, "profiles.json");
+  const before = fs.readFileSync(file, "utf8");
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, '{"selection":["not-a-selection"]}');
+  const result = run(env, "validate", id, "--draft", draft);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /invalid selection/);
+  fs.writeFileSync(draft, JSON.stringify({ selection: [], command: "delete files" }));
+  const operation = run(env, "validate", id, "--draft", draft);
+  assert.notEqual(operation.status, 0);
+  assert.match(operation.stderr, /invalid draft/);
+  fs.writeFileSync(draft, " ".repeat(65537));
+  const oversized = run(env, "validate", id, "--draft", draft);
+  assert.notEqual(oversized.status, 0);
+  assert.match(oversized.stderr, /draft is too large/);
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
+test("approved next writer removes abandoned import and publish scratch", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const imported = fs.mkdtempSync(path.join(env.PACKDECK_HOME, ".import-"));
+  const published = fs.mkdtempSync(path.join(env.PACKDECK_HOME, ".publish-"));
+  fs.cpSync(fixture, path.join(imported, "files"), { recursive: true });
+  fs.cpSync(fixture, path.join(published, "files"), { recursive: true });
+  const result = run(env, "profile", "create", "After interruption");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.existsSync(imported), false);
+  assert.equal(fs.existsSync(published), false);
+});
+
+test("approved interrupted writer lock is recovered", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const transaction = new URL("../src/transaction.ts", import.meta.url).href;
+  const script = `import fs from 'node:fs'; import {withWriteLock} from ${JSON.stringify(transaction)}; withWriteLock(process.env.PACKDECK_HOME,()=>{process.stdout.write('ready\\n'); fs.readSync(0,Buffer.alloc(1),0,1,null)});`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], { env, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  await new Promise<void>((resolve, reject) => {
+    child.stdout.once("data", () => resolve());
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`writer exited early: ${code}`)));
+  });
+  const stopped = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  child.kill();
+  await stopped;
+  const result = run(env, "profile", "create", "After interruption");
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test("concurrent profile saves refuse a competing writer without losing either save", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const transaction = new URL("../src/transaction.ts", import.meta.url).href;
+  const store = new URL("../src/store.ts", import.meta.url).href;
+  const script = `import fs from 'node:fs'; import {withWriteLock} from ${JSON.stringify(transaction)}; import {loadProfiles,saveProfiles} from ${JSON.stringify(store)}; withWriteLock(process.env.PACKDECK_HOME,()=>{const profiles=loadProfiles(process.env.PACKDECK_HOME); process.stdout.write('ready\\n'); fs.readSync(0,Buffer.alloc(1),0,1,null); profiles.push({name:'First',members:[],on:false}); saveProfiles(process.env.PACKDECK_HOME,profiles)});`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], { env, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  await new Promise<void>((resolve, reject) => {
+    child.stdout.once("data", () => resolve());
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`writer exited early: ${code}`)));
+  });
+  const rejected = run(env, "profile", "create", "Second");
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /writing this library/);
+  const finished = new Promise<number | null>((resolve) => child.once("exit", resolve));
+  child.stdin.end("x");
+  assert.equal(await finished, 0);
+  assert.equal(run(env, "profile", "create", "Second").status, 0);
+  const profiles = JSON.parse(fs.readFileSync(path.join(env.PACKDECK_HOME, "profiles.json"), "utf8"));
+  assert.deepEqual(profiles.map((profile: { name: string }) => profile.name).sort(), ["First", "Second", "Source"]);
+});

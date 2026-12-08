@@ -1,0 +1,695 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { SKILL_MD_BYTES } from "./front-matter.ts";
+import { harnessesForRoot, libraryRoot, packDir, reachedThroughLink, skillLinkName } from "./paths.ts";
+import { discoverSkills } from "./skills.ts";
+import { atomicWrite } from "./transaction.ts";
+import { removeTree } from "./remove-tree.ts";
+export { removeTree } from "./remove-tree.ts";
+import type { Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+
+export class PackdeckError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "PackdeckError";
+  }
+}
+
+// A file system error's message holds the path it failed on. A draft step names what it was doing and the system's
+// error code instead, since a draft's paths may hold names a request never shows.
+export function fileStep<T>(operation: string, run: () => T): T {
+  try {
+    return run();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (error instanceof PackdeckError || typeof code !== "string") throw error;
+    throw new PackdeckError(`this computer cannot ${operation}${/^[A-Z0-9_]+$/.test(code) ? ` (${code})` : ""}`, { cause: error });
+  }
+}
+
+// A program Packdeck started may still be running: it was asked to stop and Packdeck could not confirm it did.
+// A cancel or a time limit never reports itself in place of this error.
+export class StopNotConfirmed extends PackdeckError {}
+
+// An agent command Packdeck could not confirm stopped. It may still write files in its agent's home.
+export class CommandStillRunning extends PackdeckError {
+  readonly home: string;
+  constructor(command: string, home: string) {
+    super(`Packdeck could not confirm that ${command} and the programs it started stopped, so it stopped before reading or changing more settings`);
+    this.home = home;
+  }
+}
+
+export function ensureHome(home: string): void {
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(path.join(home, "library"), { recursive: true });
+  fs.mkdirSync(path.join(home, "backups"), { recursive: true });
+  fs.mkdirSync(path.join(home, "generated"), { recursive: true });
+}
+
+export function loadPacks(home: string): PackRecord[] {
+  const root = libraryRoot(home);
+  // A library folder, pack folder or pack.json reached through a link is not one Packdeck saved, so it is
+  // neither listed nor read.
+  if (!fs.existsSync(root) || fs.lstatSync(root).isSymbolicLink()) return [];
+  return fs
+    .readdirSync(root)
+    .filter((name) => !reachedThroughLink(path.join(root, name, "pack.json"), root))
+    .map((name) => readJson<PackRecord>(path.join(root, name, "pack.json")))
+    .filter((pack): pack is PackRecord => pack !== null)
+    .sort((left, right) => left.id.localeCompare(right.id));
+}
+
+export function savePack(home: string, pack: PackRecord): void {
+  const directory = packDir(home, pack.id);
+  fs.mkdirSync(directory, { recursive: true });
+  atomicWrite(path.join(directory, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
+}
+
+export function loadProfiles(home: string): Profile[] {
+  return readJson<Profile[]>(path.join(home, "profiles.json")) ?? [];
+}
+
+export function saveProfiles(home: string, profiles: Profile[]): void {
+  atomicWrite(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n");
+}
+
+export function loadSwitches(home: string): SkillSwitch[] {
+  return readJson<SkillSwitch[]>(path.join(home, "switches.json")) ?? [];
+}
+
+export function saveSwitches(home: string, switches: SkillSwitch[]): void {
+  fs.writeFileSync(path.join(home, "switches.json"), JSON.stringify(switches, null, 2) + "\n");
+}
+
+export function normalizeTags(tags: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of tags) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function loadTags(home: string): Record<string, string[]> {
+  const saved = readJson<Record<string, unknown>>(path.join(home, "tags.json"));
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [rawKey, rawValue] of Object.entries(saved)) {
+    const key = rawKey.trim();
+    if (!key || !Array.isArray(rawValue)) continue;
+    const normalized = normalizeTags(rawValue.filter((item): item is string => typeof item === "string"));
+    if (normalized.length > 0) out[key] = normalized;
+  }
+  return out;
+}
+
+export function saveTags(home: string, tags: Record<string, string[]>): void {
+  const clean: Record<string, string[]> = {};
+  for (const key of Object.keys(tags).sort()) {
+    const k = key.trim();
+    if (!k) continue;
+    const normalized = normalizeTags(tags[key] ?? []);
+    if (normalized.length > 0) clean[k] = normalized;
+  }
+  atomicWrite(path.join(home, "tags.json"), JSON.stringify(clean, null, 2) + "\n");
+}
+
+export function loadState(home: string): StateFile {
+  return (
+    readJson<StateFile>(path.join(home, "state.json")) ?? {
+      version: 1,
+      files: {},
+      takeovers: [],
+    }
+  );
+}
+
+export function saveState(home: string, state: StateFile): void {
+  atomicWrite(path.join(home, "state.json"), JSON.stringify(state, null, 2) + "\n");
+}
+
+export interface CustomSkillRoot {
+  id: string;
+  path: string;
+}
+
+export interface PackdeckSettings {
+  singleSkillSwitch: "off" | "on";
+  batchLibrarySwitch?: "off" | "on";
+  customSkillRoots?: CustomSkillRoot[];
+  // How a person saves a build draft an agent made: "app", the default, only by Save in the desktop app; "typed-name"
+  // also by typing its name in their own terminal. Only the app's Settings change it: a packdeck command that did
+  // could be run by the agent, which could then save its own draft.
+  agentDraftSave?: "app" | "typed-name";
+}
+
+export function loadSettings(home: string): PackdeckSettings {
+  const saved = readJson<Partial<PackdeckSettings>>(path.join(home, "settings.json"));
+  const customSkillRoots = Array.isArray(saved?.customSkillRoots)
+    ? saved.customSkillRoots.filter((item): item is CustomSkillRoot => Boolean(item && typeof item.id === "string" && typeof item.path === "string"))
+    : undefined;
+  return {
+    singleSkillSwitch: saved?.singleSkillSwitch === "on" ? "on" : "off",
+    batchLibrarySwitch: saved?.batchLibrarySwitch === "off" ? "off" : "on",
+    ...(customSkillRoots?.length ? { customSkillRoots } : {}),
+    agentDraftSave: saved?.agentDraftSave === "typed-name" ? "typed-name" : "app",
+  };
+}
+
+export function saveSettings(home: string, settings: PackdeckSettings): void {
+  const next: PackdeckSettings = {
+    singleSkillSwitch: settings.singleSkillSwitch === "on" ? "on" : "off",
+    ...(settings.batchLibrarySwitch === "off" ? { batchLibrarySwitch: "off" } : {}),
+    ...(settings.customSkillRoots?.length ? { customSkillRoots: settings.customSkillRoots } : {}),
+    ...(settings.agentDraftSave === "typed-name" ? { agentDraftSave: "typed-name" } : {}),
+  };
+  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n");
+}
+
+export function loadQuarantine(home: string): QuarantineEntry[] {
+  return readJson<QuarantineEntry[]>(path.join(home, "disabled", "manifest.json")) ?? [];
+}
+
+export function saveQuarantine(home: string, entries: QuarantineEntry[]): void {
+  const dir = path.join(home, "disabled");
+  if (entries.length === 0) {
+    fs.rmSync(path.join(dir, "manifest.json"), { force: true });
+    return;
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  atomicWrite(path.join(dir, "manifest.json"), JSON.stringify(entries, null, 2) + "\n");
+}
+
+export function parseSource(source: string): {
+  id: string;
+  git: string | null;
+  local: string | null;
+  subpath: string | null;
+  branch: string | null;
+  kind: "tree" | "blob" | null;
+  refpath: string | null;
+} {
+  const trimmed = source.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "");
+  const github = trimmed.match(/github\.com[:/]([^/]+)\/([^/]+)(?:\/(tree|blob)\/(.+))?$/);
+  if (github) {
+    const repo = github[2].replace(/\.git$/, "");
+    const kind = github[3] === "blob" ? "blob" : github[3] === "tree" ? "tree" : null;
+    const refpath = github[4] ? decodeURIComponent(github[4]).replace(/\/+$/, "") : null;
+    const naive = refpath?.match(/^([^/]+)(?:\/(.+))?$/);
+    const branch = naive?.[1] ?? null;
+    const subpath = naive?.[2] ?? null;
+    const id = subpath ? `${github[1]}/${repo}/${subpath}` : `${github[1]}/${repo}`;
+    return { id, git: `https://github.com/${github[1]}/${repo}.git`, local: null, subpath, branch, kind, refpath };
+  }
+  if (/^[^/\\]+\/[^/\\]+$/.test(trimmed) && !fs.existsSync(trimmed)) {
+    return { id: trimmed, git: `https://github.com/${trimmed}.git`, local: null, subpath: null, branch: null, kind: null, refpath: null };
+  }
+  if (fs.existsSync(source)) {
+    const resolved = path.resolve(source);
+    return { id: path.basename(resolved), git: null, local: resolved, subpath: null, branch: null, kind: null, refpath: null };
+  }
+  throw new PackdeckError(`cannot add ${source}: not a GitHub pack or a folder`);
+}
+
+// The engine runs git and agent commands synchronously, and the desktop app waits for a running request
+// before it quits, so a stuck command must fail rather than wait forever. Clones of large packs need minutes.
+// A synchronous call cannot send SIGTERM and later escalate: it sends one signal at the timeout and then waits
+// for the command to exit, so a command that ignores SIGTERM would still hang. SIGKILL ends only that command;
+// the engine process survives and reports the failure.
+export function commandLimit(env: NodeJS.ProcessEnv = process.env): { timeout: number; killSignal: "SIGKILL" } {
+  const text = env.PACKDECK_COMMAND_TIMEOUT_MS;
+  if (text === undefined || text === "") return { timeout: 5 * 60 * 1000, killSignal: "SIGKILL" };
+  const timeout = Number(text);
+  if (!/^[1-9][0-9]*$/.test(text) || !Number.isSafeInteger(timeout)) {
+    throw new PackdeckError("PACKDECK_COMMAND_TIMEOUT_MS must be a whole number of milliseconds above zero");
+  }
+  return { timeout, killSignal: "SIGKILL" };
+}
+
+function gitEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" };
+}
+
+function repoIdOf(git: string): string {
+  return git.slice("https://github.com/".length, -".git".length);
+}
+
+function listedRefs(git: string): string[] {
+  let text = "";
+  try {
+    text = execFileSync("git", ["ls-remote", "--heads", "--tags", git], { ...commandLimit(), encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "pipe"] });
+  } catch {
+    throw new PackdeckError(`cannot read branches for ${git}`);
+  }
+  const names: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const ref = line.split("\t")[1];
+    if (!ref || ref.endsWith("^{}")) continue;
+    const name = ref.replace(/^refs\/(?:heads|tags)\//, "");
+    if (name !== ref) names.push(name);
+  }
+  return names;
+}
+
+function resolveRef(git: string, refpath: string): { ref: string; subpath: string | null; commit: boolean } {
+  const names = listedRefs(git);
+  const parts = refpath.split("/").filter(Boolean);
+  for (let length = parts.length; length >= 1; length -= 1) {
+    const ref = parts.slice(0, length).join("/");
+    if (!names.includes(ref)) continue;
+    const rest = parts.slice(length).join("/");
+    return { ref, subpath: rest || null, commit: false };
+  }
+  if (/^[0-9a-f]{7,40}$/i.test(parts[0] ?? "")) {
+    const rest = parts.slice(1).join("/");
+    return { ref: parts[0], subpath: rest || null, commit: true };
+  }
+  throw new PackdeckError(`no branch ${refpath}`);
+}
+
+function skillFolder(subpath: string | null): string | null {
+  if (!subpath) return null;
+  const parent = path.posix.dirname(subpath);
+  return parent === "." ? null : parent;
+}
+
+function insidePack(directory: string, folder: string): string {
+  const base = path.resolve(directory);
+  const root = path.resolve(directory, folder);
+  if (root !== base && !root.startsWith(base + path.sep)) throw new PackdeckError(`${folder} is outside the pack`);
+  return root;
+}
+
+function readNamedSkillFolders(directory: string, packId: string, author: string, folders: string[], check?: () => void): ReturnType<typeof discoverSkills> {
+  return folders.flatMap((folder) => {
+    const root = insidePack(directory, folder);
+    if (!fs.existsSync(root)) throw new PackdeckError(`no skill folder ${folder}`);
+    return discoverSkills(root, packId, author, false, check);
+  });
+}
+
+const manifestFiles = ["plugin.json", path.join(".claude-plugin", "plugin.json"), path.join(".cursor-plugin", "plugin.json"), path.join(".codex-plugin", "plugin.json")];
+
+// The two fields attribution reads from a plugin manifest.
+type Attribution = { name?: string; author?: string };
+
+// One scan's manifests, read once by file however many folders share them and kept only as the
+// fields attribution reads, and the scan's own check, called at every folder level walked.
+interface PluginScan { manifests: Map<string, Attribution | null>; check?: () => void }
+
+function manifestAt(file: string, scan: PluginScan): Attribution | null {
+  if (scan.manifests.has(file)) return scan.manifests.get(file)!;
+  let manifest: Attribution | null = null;
+  if (fs.existsSync(file)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { name?: string; author?: { name?: string } } | null;
+      if (parsed && typeof parsed === "object") manifest = { name: parsed.name, author: parsed.author?.name };
+    } catch {}
+  }
+  scan.manifests.set(file, manifest);
+  return manifest;
+}
+
+function pluginAt(directory: string, folder: string, scan: PluginScan): { name?: string; author?: string } | null {
+  const base = path.resolve(directory);
+  let current = insidePack(directory, folder);
+  let name: string | undefined;
+  while (true) {
+    scan.check?.();
+    for (const relative of manifestFiles) {
+      const parsed = manifestAt(path.join(current, relative), scan);
+      if (!parsed) continue;
+      if (!name && parsed.name) name = parsed.name;
+      if (parsed.author) return { name: name ?? parsed.name, author: parsed.author };
+    }
+    if (current === base) return name ? { name } : null;
+    const parent = path.dirname(current);
+    if (parent === current) return name ? { name } : null;
+    current = parent;
+  }
+}
+
+function authorFromFolders(directory: string, fallback: string, folders: string[], check?: () => void): { author: string; pluginNames: string[] } {
+  const names: string[] = [];
+  let author = fallback;
+  const scan: PluginScan = { manifests: new Map(), check };
+  for (const folder of folders) {
+    const plugin = pluginAt(directory, folder, scan);
+    if (!plugin) continue;
+    if (plugin.name) names.push(plugin.name);
+    if (plugin.author && author === fallback) author = plugin.author;
+  }
+  return { author, pluginNames: [...new Set(names)] };
+}
+
+function foldersFor(skillFolders: string[], subpath: string | null): string[] {
+  if (skillFolders.length === 0) return subpath ? [subpath] : [];
+  return subpath ? skillFolders.map((folder) => `${subpath}/${folder}`.replace(/\/+$/, "")) : skillFolders;
+}
+
+export function describePack(
+  directory: string,
+  id: string,
+  source: string,
+  fallback: string,
+  commit: string | null,
+  branch: string | null,
+  defaultBranch: string | null,
+  skillFolders: string[],
+  subpath: string | null,
+  check?: () => void,
+): PackRecord {
+  const folders = foldersFor(skillFolders, subpath);
+  if (folders.length > 0) {
+    const { author, pluginNames } = authorFromFolders(directory, fallback, folders, check);
+    return { id, source, author, commit, branch, defaultBranch, skills: readNamedSkillFolders(directory, id, author, folders, check), installedPluginNames: pluginNames };
+  }
+  const discovered = discoverSkills(directory, id, fallback, false, check);
+  const { author, pluginNames, skills } = authorsFromSkills(directory, fallback, discovered, check);
+  return { id, source, author, commit, branch, defaultBranch, skills, installedPluginNames: pluginNames };
+}
+
+function authorsFromSkills(
+  directory: string,
+  fallback: string,
+  skills: SkillRecord[],
+  check?: () => void,
+): { author: string; pluginNames: string[]; skills: SkillRecord[] } {
+  const names: string[] = [];
+  let author = fallback;
+  const scan: PluginScan = { manifests: new Map(), check };
+  const next = skills.map((skill) => {
+    const plugin = pluginAt(directory, path.relative(directory, skill.directory), scan);
+    if (!plugin) return skill;
+    if (plugin.name) names.push(plugin.name);
+    if (plugin.author && author === fallback) author = plugin.author;
+    return { ...skill, author: skill.author !== fallback ? skill.author : plugin.author ?? fallback };
+  });
+  return { author, pluginNames: [...new Set(names)], skills: next };
+}
+
+function keepsHeldSkills(home: string, packId: string, names: string[]): void {
+  for (const profile of loadProfiles(home)) {
+    for (const member of profile.members) {
+      if (member.packId !== packId) continue;
+      if (!member.skillName || !names.includes(member.skillName)) {
+        throw new PackdeckError(`${profile.name} holds ${member.skillName ?? "the whole pack"}`);
+      }
+    }
+  }
+}
+
+function located(source: string): { id: string; git: string | null; subpath: string | null; branch: string | null; commit: boolean } {
+  const parsed = parseSource(source);
+  if (!parsed.git || !parsed.refpath) {
+    return { id: parsed.id, git: parsed.git, subpath: parsed.subpath, branch: parsed.branch, commit: false };
+  }
+  const resolved = resolveRef(parsed.git, parsed.refpath);
+  let subpath = resolved.subpath;
+  if (parsed.kind === "blob" || (subpath && path.posix.basename(subpath).toLowerCase() === "skill.md")) {
+    const name = path.posix.basename(subpath ?? "");
+    if (name.toLowerCase() !== "skill.md") throw new PackdeckError(`${source} is a file, not a skill`);
+    subpath = skillFolder(subpath);
+  }
+  const repoId = repoIdOf(parsed.git);
+  return { id: subpath ? `${repoId}/${subpath}` : repoId, git: parsed.git, subpath, branch: resolved.ref, commit: resolved.commit };
+}
+
+function cloneGit(git: string, directory: string, branch: string | null, commit: boolean): void {
+  const env = gitEnv();
+  if (commit && branch) {
+    execFileSync("git", ["init"], { ...commandLimit(), cwd: directory, env, stdio: "pipe" });
+    execFileSync("git", ["remote", "add", "origin", git], { ...commandLimit(), cwd: directory, env, stdio: "pipe" });
+    execFileSync("git", ["fetch", "--depth", "1", "origin", branch], { ...commandLimit(), cwd: directory, env, stdio: "pipe" });
+    execFileSync("git", ["checkout", "FETCH_HEAD"], { ...commandLimit(), cwd: directory, env, stdio: "pipe" });
+    return;
+  }
+  const args = ["clone", "--depth", "1"];
+  if (branch) args.push("--branch", branch);
+  args.push(git, directory);
+  execFileSync("git", args, { ...commandLimit(), env, stdio: "pipe" });
+}
+
+function ambiguousRef(parsed: ReturnType<typeof parseSource>): boolean {
+  return Boolean(parsed.refpath && (parsed.refpath.includes("/") || /^[0-9a-f]{7,40}$/i.test(parsed.refpath.split("/")[0] ?? "")));
+}
+
+function withoutLookup(parsed: ReturnType<typeof parseSource>): { id: string; git: string | null; subpath: string | null; branch: string | null; commit: boolean } {
+  if (!parsed.git) return { id: parsed.id, git: null, subpath: parsed.subpath, branch: parsed.branch, commit: false };
+  let subpath = parsed.subpath;
+  if (parsed.kind === "blob" || (subpath && path.posix.basename(subpath).toLowerCase() === "skill.md")) {
+    const name = path.posix.basename(subpath ?? "");
+    if (name.toLowerCase() !== "skill.md") throw new PackdeckError(`${parsed.refpath ?? parsed.id} is a file, not a skill`);
+    subpath = skillFolder(subpath);
+  }
+  const repoId = repoIdOf(parsed.git);
+  return { id: subpath ? `${repoId}/${subpath}` : repoId, git: parsed.git, subpath, branch: parsed.branch, commit: false };
+}
+
+function storedSubpath(parsed: ReturnType<typeof parseSource>, branch: string | null): string | null {
+  if (!parsed.refpath || !branch || (parsed.refpath !== branch && !parsed.refpath.startsWith(`${branch}/`))) return parsed.subpath;
+  const rest = parsed.refpath.slice(branch.length).replace(/^\//, "");
+  let subpath = rest || null;
+  if (parsed.kind === "blob" || (subpath && path.posix.basename(subpath).toLowerCase() === "skill.md")) subpath = skillFolder(subpath);
+  return subpath;
+}
+
+function sameVersion(existing: PackRecord, parsed: ReturnType<typeof parseSource>, branch: string | null, commit: boolean): boolean {
+  if (!existing.branch) return true;
+  if (commit) return existing.branch === branch;
+  if (!parsed.refpath) return existing.branch === existing.defaultBranch;
+  return existing.branch === branch;
+}
+
+function reopen(home: string, existing: PackRecord, skillFolders: string[], subpath: string | null): PackRecord {
+  const folders = foldersFor(skillFolders, subpath);
+  if (folders.length === 0) return existing;
+  const directory = path.join(packDir(home, existing.id), "files");
+  const fallback = existing.id.split("/")[0] ?? existing.id;
+  const pack = describePack(directory, existing.id, existing.source, fallback, existing.commit, existing.branch, existing.defaultBranch, skillFolders, subpath);
+  keepsHeldSkills(home, existing.id, pack.skills.map((skill) => skill.name));
+  savePack(home, pack);
+  return pack;
+}
+
+function checkedOut(directory: string, fallback: string | null, commit: boolean, named: boolean): { branch: string | null; defaultBranch: string | null } {
+  let checked: string | null = null;
+  try {
+    const name = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { ...commandLimit(), cwd: directory, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    if (name && name !== "HEAD") checked = name;
+  } catch {
+    checked = null;
+  }
+  let defaultBranch: string | null = null;
+  try {
+    const text = execFileSync("git", ["ls-remote", "--symref", "origin", "HEAD"], { ...commandLimit(), cwd: directory, encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "pipe"] });
+    defaultBranch = text.match(/ref: refs\/heads\/([^\s]+)\tHEAD/)?.[1] ?? null;
+  } catch {
+    defaultBranch = null;
+  }
+  if (!defaultBranch && !commit && !named) defaultBranch = checked;
+  return { branch: commit ? fallback : checked ?? fallback, defaultBranch };
+}
+
+export function addPack(home: string, source: string, skillFolders: string[] = [], resolved?: ReturnType<typeof located>): PackRecord {
+  ensureHome(home);
+  const parsed = parseSource(source);
+  const sameSource = loadPacks(home).find((pack) => pack.source === source);
+  if (sameSource) return reopen(home, sameSource, skillFolders, storedSubpath(parsed, sameSource.branch));
+  const locatedSource = resolved ?? (parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed));
+  const existing = loadPacks(home).find((pack) => pack.id === locatedSource.id);
+  if (existing && locatedSource.git && !sameVersion(existing, parsed, locatedSource.branch, locatedSource.commit)) {
+    throw new PackdeckError(`${existing.id} is already added`);
+  }
+  if (existing) return reopen(home, existing, skillFolders, locatedSource.subpath);
+  const directory = path.join(packDir(home, locatedSource.id), "files");
+  fs.mkdirSync(directory, { recursive: true });
+  let commit: string | null = null;
+  if (locatedSource.git) {
+    try {
+      cloneGit(locatedSource.git, directory, locatedSource.branch, locatedSource.commit);
+      const linked = locatedSource.subpath ? path.join(directory, locatedSource.subpath) : directory;
+      if (fs.existsSync(linked) && fs.statSync(linked).isFile()) {
+        throw new PackdeckError(`${source} is a file, not a skill`);
+      }
+    } catch (error) {
+      removeTree(packDir(home, locatedSource.id), true);
+      if (error instanceof PackdeckError) throw error;
+      // The cause keeps Git's exit status and error output for whoever reads the stack, not the panel.
+      throw new PackdeckError(`cannot add ${source}`, { cause: error });
+    }
+    commit = execFileSync("git", ["rev-parse", "HEAD"], { ...commandLimit(), cwd: directory, encoding: "utf8" }).trim();
+  } else if (parsed.local) {
+    fs.cpSync(parsed.local, directory, { recursive: true });
+  }
+  const refs = locatedSource.git ? checkedOut(directory, locatedSource.branch, locatedSource.commit, Boolean(locatedSource.branch)) : { branch: null, defaultBranch: null };
+  const fallback = locatedSource.id.split("/")[0] ?? locatedSource.id;
+  try {
+    const pack = describePack(directory, locatedSource.id, source, fallback, commit, refs.branch, refs.defaultBranch, skillFolders, locatedSource.subpath);
+    savePack(home, pack);
+    return pack;
+  } catch (error) {
+    removeTree(packDir(home, locatedSource.id), true);
+    throw error;
+  }
+}
+
+export function addPackAtomic(home: string, source: string, skillFolders: string[] = []): PackRecord {
+  const parsed = parseSource(source);
+  const packs = loadPacks(home);
+  if (packs.some((pack) => pack.source === source)) return addPack(home, source, skillFolders);
+  const locatedSource = parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed);
+  if (packs.some((pack) => pack.id === locatedSource.id)) return addPack(home, source, skillFolders, locatedSource);
+  const staging = fs.mkdtempSync(path.join(home, ".import-"));
+  try {
+    const candidate = addPack(staging, source, skillFolders, locatedSource);
+    const existing = loadPacks(home).find((pack) => pack.id === candidate.id || pack.source === source);
+    if (existing) return addPack(home, source, skillFolders);
+    const from = packDir(staging, candidate.id);
+    const to = packDir(home, candidate.id);
+    const pack = { ...candidate, skills: candidate.skills.map((skill) => ({ ...skill, directory: path.join(to, path.relative(from, skill.directory)) })) };
+    atomicWrite(path.join(from, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
+    fs.renameSync(from, to);
+    return pack;
+  } finally {
+    removeTree(staging, true);
+  }
+}
+
+export const INSTALLED_AUTHOR = "already on this computer";
+
+export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
+  ensureHome(home);
+  const profiles = loadProfiles(home);
+  const referenced = new Set(profiles.flatMap((profile) => profile.members.map((member) => member.packId)));
+  const quarantine = loadQuarantine(home);
+  const activeRootIds = new Set(homes.skillRoots.map((root) => `installed:${root.id}`));
+  for (const existing of loadPacks(home)) {
+    if (existing.id.startsWith("installed:") && !activeRootIds.has(existing.id) && !referenced.has(existing.id)) {
+      removeTree(packDir(home, existing.id), true);
+    }
+  }
+  const found: SkillRecord[] = [];
+  for (const root of homes.skillRoots) {
+    const packId = `installed:${root.id}`;
+    const harnesses = root.harnesses ?? harnessesForRoot(root.id);
+    const onDisk = discoverSkills(root.path, packId, INSTALLED_AUTHOR, true, undefined, {
+      rootId: root.id,
+      systemRoot: root.system,
+      harnesses,
+    });
+    const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
+    const quarantinedForRoot: SkillRecord[] = quarantine
+      .filter((entry) => entry.rootId === root.id && !seenRel.has(entry.relativePath))
+      .map((entry) => ({
+        packId,
+        name: entry.name,
+        author: INSTALLED_AUTHOR,
+        directory: entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : entry.quarantinePath,
+        rootId: entry.rootId,
+        relativePath: entry.relativePath,
+        folderName: path.basename(entry.relativePath),
+        isSymlink: entry.isSymlink,
+        ...(entry.symlinkTarget ? { symlinkTarget: entry.symlinkTarget } : {}),
+        harnesses,
+      }));
+    const skills = [...onDisk, ...quarantinedForRoot].sort(
+      (left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory),
+    );
+    found.push(...skills);
+    if (skills.length === 0 && !referenced.has(packId)) {
+      const dir = packDir(home, packId);
+      if (fs.existsSync(dir)) removeTree(dir, true);
+      continue;
+    }
+    const pack: PackRecord = {
+      id: packId,
+      source: root.path,
+      author: INSTALLED_AUTHOR,
+      commit: null,
+      branch: null,
+      defaultBranch: null,
+      skills,
+      installedPluginNames: [],
+      origin: "installed",
+    };
+    savePack(home, pack);
+  }
+  return found;
+}
+
+// With within, a copy reached through a link from its pack's boundary is never read to compare duplicates; it
+// counts as a different copy.
+export function profileSkills(profile: Profile, packs: PackRecord[], within?: (packId: string) => string): SkillRecord[] {
+  const chosen: SkillRecord[] = [];
+  for (const member of profile.members) {
+    const pack = packs.find((item) => item.id === member.packId);
+    if (!pack) throw new PackdeckError(`unknown pack ${member.packId}`);
+    if (pack.libraryOnly) throw new PackdeckError(`${pack.id} is library-only and cannot be switched on`);
+    // A named skill keeps one copy when the pack has two folders with that name.
+    const skills = member.skillName ? copiesOf(pack, member.skillName, within, member.relativePath) : pack.skills;
+    chosen.push(...skills);
+  }
+  return chosen;
+}
+
+function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string) => string, relativePath?: string): SkillRecord[] {
+  const matches = pack.skills.filter((skill) => skill.name === skillName && (!relativePath || skill.relativePath === relativePath));
+  if (matches.length === 0) throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
+  if (matches.length === 1 || sameSkillText(matches, within?.(pack.id))) return [matches[0]];
+  const folders = matches.map((skill) => skill.directory.split(path.sep).slice(-3).join("/"));
+  throw new PackdeckError(`${skillName} is in ${folders.join(" and ")}; name the folder with --skills`);
+}
+
+// boundary is given only when a staged mix resolves its choices; existing profile operations compare copies as before.
+function sameSkillText(skills: SkillRecord[], boundary?: string): boolean {
+  const files = skills.map((skill) => path.join(skill.directory, "SKILL.md"));
+  if (boundary === undefined) {
+    const text = fs.existsSync(files[0]) ? fs.readFileSync(files[0], "utf8") : "";
+    return files.every((file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "") === text);
+  }
+  // A staged mix reads each copy only when it is a regular file inside its pack's boundary, reached through no link,
+  // and within the SKILL.md size limit; otherwise the copies are not treated as the same and the choice must name a folder.
+  const readable = (file: string) => {
+    if (!boundary.trim() || reachedThroughLink(file, boundary)) return false;
+    try {
+      const stat = fs.lstatSync(file);
+      return stat.isFile() && stat.size <= SKILL_MD_BYTES;
+    } catch {
+      return false;
+    }
+  };
+  if (!files.every(readable)) return false;
+  const text = fs.readFileSync(files[0], "utf8");
+  return files.every((file) => fs.readFileSync(file, "utf8") === text);
+}
+
+export function assertUniqueNames(skills: SkillRecord[], profileName: string): void {
+  const seen = new Map<string, string>();
+  for (const skill of skills) {
+    const link = skillLinkName(skill.name);
+    const earlier = seen.get(link);
+    if (earlier !== undefined) {
+      const named = earlier === skill.name ? skill.name : link;
+      throw new PackdeckError(
+        earlier === skill.name
+          ? `${profileName} already holds a skill named ${named}`
+          : `${profileName} already holds ${earlier}, which links as ${link}`,
+      );
+    }
+    seen.set(link, skill.name);
+  }
+}
+
+function readJson<T>(file: string): T | null {
+  if (!fs.existsSync(file)) return null;
+  return JSON.parse(fs.readFileSync(file, "utf8")) as T;
+}

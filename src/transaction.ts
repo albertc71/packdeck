@@ -1,0 +1,142 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { removeTree } from "./remove-tree.ts";
+
+// The lock is named within the Packdeck folder, never by its full path: a refused AI request prints this message as
+// it stands, and requests never carry the person's own folders.
+function busy(): never {
+  throw new Error("Packdeck is writing this library; try again. If no Packdeck process is running, inspect .write-lock in the Packdeck folder");
+}
+
+// How many writes this process is running. A lock this process owns while it runs none is one a finished write
+// could not release, so the next write retires it as it would a dead process's.
+let held = 0;
+
+function alive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+// Returns whether the retired lock's folder was left behind, for the next write to remove.
+function recoverDeadWriter(home: string, lock: string): boolean {
+  const claim = path.join(lock, "recovery");
+  let fd: number;
+  try {
+    fd = fs.openSync(claim, "wx");
+  } catch {
+    return busy();
+  }
+  let moved = false;
+  let closed = false;
+  // Closing the claim and removing it are separate steps: neither may stop the other or replace why recovery
+  // stopped. A claim that cannot be closed is still tried, since Windows cannot move a folder with a file open in it.
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    try { fs.closeSync(fd); } catch { /* the move or the claim's removal below reports what it stops */ }
+  };
+  try {
+    const owner = JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")) as { pid: number };
+    if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return busy();
+    if ((owner.pid !== process.pid || held > 0) && alive(owner.pid)) return busy();
+    const retired = path.join(home, `.retired-lock-${randomUUID()}`);
+    close();
+    fs.renameSync(lock, retired);
+    moved = true;
+    // The lock is retired once moved; a retired folder left behind is removed by the next write.
+    try {
+      fs.rmSync(retired, { recursive: true, force: true });
+      return false;
+    } catch {
+      return true;
+    }
+  } finally {
+    if (!moved) {
+      close();
+      // A claim left behind keeps the lock busy for a person to inspect; it must not replace why recovery stopped.
+      try { fs.rmSync(claim, { force: true }); } catch { /* the lock reads as busy */ }
+    }
+  }
+}
+
+// A write that finished keeps its result when releasing the lock fails afterwards: onReleaseTrouble then reports the
+// trouble beside the result. Without it, the release failure is thrown.
+export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T): T {
+  const lock = path.join(home, ".write-lock");
+  const candidate = fs.mkdtempSync(path.join(home, ".lock-"));
+  // Set when a write that finishes leaves its lock, or a dead writer's retired lock, for the next write to remove.
+  let troubled = false;
+  try {
+    fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid }));
+    try {
+      fs.renameSync(candidate, lock);
+    } catch (error) {
+      if (!fs.existsSync(lock)) throw error;
+      troubled = recoverDeadWriter(home, lock);
+      try {
+        fs.renameSync(candidate, lock);
+      } catch (next) {
+        if (fs.existsSync(lock)) return busy();
+        throw next;
+      }
+    }
+    let finished = false;
+    let result: T;
+    held += 1;
+    try {
+      for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
+        if (entry.isDirectory() && /^\.(?:import|publish)-[A-Za-z0-9]{6}$/.test(entry.name)) removeTree(path.join(home, entry.name), true);
+        // A released lock whose removal failed. Another process retiring its own lock may be removing it too.
+        if (entry.isDirectory() && /^\.retired-lock-[0-9a-f-]{36}$/.test(entry.name)) {
+          try { removeTree(path.join(home, entry.name), true); } catch { /* the next write tries again */ }
+        }
+        // A candidate lock a write could not remove. Only one whose owner has ended, or one this process made while
+        // it holds the lock, is removed: another process's candidate may still be about to take the lock.
+        if (entry.isDirectory() && /^\.lock-[A-Za-z0-9]{6}$/.test(entry.name) && path.join(home, entry.name) !== candidate) {
+          try {
+            const owner = JSON.parse(fs.readFileSync(path.join(home, entry.name, "owner.json"), "utf8")) as { pid: number };
+            if (owner.pid === process.pid || !alive(owner.pid)) removeTree(path.join(home, entry.name), true);
+          } catch { /* unreadable, or not removed: the next write tries again */ }
+        }
+      }
+      result = operation();
+      finished = true;
+    } finally {
+      held -= 1;
+      try {
+        const retired = path.join(home, `.retired-lock-${randomUUID()}`);
+        fs.renameSync(lock, retired);
+        fs.rmSync(retired, { recursive: true, force: true });
+      } catch (error) {
+        // A write that failed keeps its own error, and the next write retires the lock it could not release.
+        if (finished && !onReleaseTrouble) throw error;
+        troubled = true;
+      }
+    }
+    return troubled && onReleaseTrouble ? onReleaseTrouble(result!) : result!;
+  } finally {
+    // Once the lock is taken the candidate is gone. One left after a refusal must not replace its reason; the next
+    // write removes it.
+    try { fs.rmSync(candidate, { recursive: true, force: true }); } catch { /* the next write tries again */ }
+  }
+}
+
+export function atomicWrite(file: string, contents: string): void {
+  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
+  let renamed = false;
+  try {
+    fs.writeFileSync(temporary, contents, { flag: "wx" });
+    fs.renameSync(temporary, file);
+    renamed = true;
+  } finally {
+    // Once renamed, the file is written: a later step must not report the write as failed, since a caller would
+    // then undo what the new file already names.
+    if (!renamed) fs.rmSync(temporary, { force: true });
+  }
+}
