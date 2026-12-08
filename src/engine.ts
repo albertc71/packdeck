@@ -31,6 +31,7 @@ import {
   saveProfiles,
   saveSwitches,
   scanInstalled,
+  StopNotConfirmed,
 } from "./store.ts";
 import type { AgentId, ApplyReport, HarnessId, Homes, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 import { withWriteLock } from "./transaction.ts";
@@ -45,15 +46,18 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { antigravityLogin, antigravitySignedIn, findAgy, type AgyProgram } from "./antigravity.ts";
+import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
-  // Packdeck's own sign-ins; without it every AI route is off.
+  // Packdeck's own sign-ins; without it the Codex and Grok Build routes are off.
   accountsHome?: string;
   endpoints?: Endpoints;
   // The installed Antigravity program; without it the Antigravity route is off.
   agy?: () => AgyProgram | null;
+  // The installed Claude Code a Send runs; without it the Claude Code route is off.
+  claude?: ClaudeProgram;
 }
 
 export interface SendRecord {
@@ -89,7 +93,9 @@ export function openEngine(options: EngineOptions) {
     accounts ??= openAccounts(options.accountsHome, options.home);
     return accounts;
   };
-  const runner = () => createRunner({ accounts: options.accountsHome ? accountStore() : null, endpoints: options.endpoints, agy: options.agy });
+  // Opened only by the routes that keep a Packdeck sign-in or folder: Claude Code answers on its own sign-in,
+  // whatever the state of Packdeck's accounts folder.
+  const runner = () => createRunner({ accounts: () => (options.accountsHome ? accountStore() : null), endpoints: options.endpoints, agy: options.agy, claude: options.claude });
   // A draft step's file system failure is named by the step and the system's error code, never by a path: a draft's
   // paths and the library's may hold names a request never shows. A step that finished keeps its result when
   // releasing the write lock fails afterwards, with the trouble reported beside it.
@@ -189,8 +195,8 @@ export function openEngine(options: EngineOptions) {
       if (kind === "build") return cancelBuild(options.home, id);
       return kind === "import" ? cancelImport(options.home, id) : cancelMix(options.home, id);
     },
-    routes() {
-      return runner().routes();
+    routes(signal?: AbortSignal) {
+      return runner().routes(signal);
     },
     accounts() {
       return accountStore().list();
@@ -254,7 +260,7 @@ export function openEngine(options: EngineOptions) {
       try {
         result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, purpose: { prompt: prompt.id, draft: kind }, beforeCall: () => { current(); } });
       } catch (error) {
-        if (!draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
+        if (!(error instanceof StopNotConfirmed) && !draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
         throw error;
       } finally {
         clearInterval(watch);
@@ -904,6 +910,8 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env) {
     home: homes.packdeck,
     accountsHome: accountsHomeFromEnv(env),
     agy: () => findAgy(env),
+    // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
+    claude: installedClaude(env, env.PACKDECK_CLAUDE_HOME ? path.resolve(homes.claude) : undefined),
     homes,
     allowRoots,
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
@@ -1046,16 +1054,19 @@ function emptyGroup(leader: number, deadline: number, command: string, home: str
 // holds no process, and at the time limit ends the whole job and waits for that. The job also ends if the launcher
 // itself is stopped. Packdeck tracks nothing by process id. The job is named, so a later Packdeck can tell whether
 // it still holds a program, and the launcher writes how the command ended to a file only once that is confirmed:
-// "exited", "stopped" at the time limit, or "not-started". A launcher that ends any other way confirms nothing.
-const jobLauncher = `$ErrorActionPreference = 'Stop'
+// "exited", "stopped" at the time limit or on a cancel, or "not-started", also when the cancel marker was already
+// there at the check just before the command would be let run. A launcher that ends any other way confirms nothing.
+export const jobLauncher = `$ErrorActionPreference = 'Stop'
 # Progress records would reach the command's error output, which Packdeck reads.
 $ProgressPreference = 'SilentlyContinue'
 $line = $env:PACKDECK_JOB_LINE
 $limit = [uint32]$env:PACKDECK_JOB_LIMIT
 $name = $env:PACKDECK_JOB_NAME
 $result = $env:PACKDECK_JOB_RESULT
+$cancel = $env:PACKDECK_JOB_CANCEL
+$endWithCommand = $env:PACKDECK_JOB_END_WITH_COMMAND -eq '1'
 $record = [IO.Path]::GetDirectoryName($result)
-foreach ($key in 'PACKDECK_JOB_LINE', 'PACKDECK_JOB_LIMIT', 'PACKDECK_JOB_NAME', 'PACKDECK_JOB_RESULT') {
+foreach ($key in 'PACKDECK_JOB_LINE', 'PACKDECK_JOB_LIMIT', 'PACKDECK_JOB_NAME', 'PACKDECK_JOB_RESULT', 'PACKDECK_JOB_CANCEL', 'PACKDECK_JOB_END_WITH_COMMAND') {
   [Environment]::SetEnvironmentVariable($key, $null)
 }
 try {
@@ -1099,6 +1110,8 @@ public static class PackdeckJob {
   public static int Outcome;
   // True from the command's start until the launcher confirms it and everything it started have stopped.
   public static bool Running;
+  // True when a cancel came before the command ran any of its own code.
+  public static bool NeverRan;
 
   static bool Empty(IntPtr job, IntPtr accounting) {
     // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1) holds ActiveProcesses at byte 40.
@@ -1106,7 +1119,10 @@ public static class PackdeckJob {
     return Marshal.ReadInt32(accounting, 40) == 0;
   }
 
-  public static int Run(string line, uint limit, string name, string record) {
+  // cancel, when set, names a file whose appearance ends the whole job; endWithCommand ends whatever the command
+  // left running as soon as the command itself exits. Settings commands set neither.
+  public static int Run(string line, uint limit, string name, string record, string cancel, bool endWithCommand) {
+    if (string.IsNullOrEmpty(cancel)) cancel = null;
     Stopwatch clock = Stopwatch.StartNew();
     IntPtr job = CreateJobObject(IntPtr.Zero, name);
     if (job == IntPtr.Zero) throw new Win32Exception();
@@ -1143,11 +1159,39 @@ public static class PackdeckJob {
       if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
       throw;
     }
-    ResumeThread(info.thread);
+    // This check acts only on a cancel marker present when it runs. Packdeck's cancel is a file it never removes,
+    // so a marker written earlier, even while PowerShell was still starting, is still here, and the command stays
+    // suspended without running any of its own code; the wait below then ends the job. A marker written after
+    // this check, even before ResumeThread, does not stop the command from running; the wait below acts on it and
+    // ends the job.
+    if (cancel != null && File.Exists(cancel)) NeverRan = true;
+    else ResumeThread(info.thread);
     IntPtr accounting = Marshal.AllocHGlobal(48);
     uint code = 1;
+    bool exited;
+    if (cancel == null) {
+      exited = WaitForSingleObject(info.process, limit) == 0;
+    } else {
+      exited = false;
+      while (clock.ElapsedMilliseconds < limit && !File.Exists(cancel)) {
+        if (WaitForSingleObject(info.process, 50) == 0) { exited = true; break; }
+      }
+    }
+    if (exited && endWithCommand) {
+      GetExitCodeProcess(info.process, out code);
+      TerminateJobObject(job, 1);
+      for (int waited = 0; waited <= 10000; waited += 50) {
+        if (Empty(job, accounting)) {
+          Running = false;
+          return unchecked((int)code);
+        }
+        Thread.Sleep(50);
+      }
+      Outcome = 2;
+      return 1;
+    }
     // The command's own exit does not end the wait: a program it started may still write settings.
-    if (WaitForSingleObject(info.process, limit) == 0) {
+    if (exited) {
       GetExitCodeProcess(info.process, out code);
       while (clock.ElapsedMilliseconds < limit) {
         if (Empty(job, accounting)) {
@@ -1171,7 +1215,7 @@ public static class PackdeckJob {
   }
 }
 '@
-  $code = [PackdeckJob]::Run($line, $limit, $name, $record)
+  $code = [PackdeckJob]::Run($line, $limit, $name, $record, $cancel, $endWithCommand)
 } catch {
   # PowerShell would write the error as XML, since its error output is a pipe.
   $message = $_.Exception.GetBaseException().Message
@@ -1185,6 +1229,10 @@ public static class PackdeckJob {
   exit 1
 }
 if ([PackdeckJob]::Running -or [PackdeckJob]::Outcome -eq 2) { exit 1 }
+if ([PackdeckJob]::Outcome -eq 1 -and [PackdeckJob]::NeverRan) {
+  [IO.File]::WriteAllText($result, 'not-started')
+  exit 1
+}
 if ([PackdeckJob]::Outcome -eq 1) {
   [IO.File]::WriteAllText($result, 'stopped')
   exit 1
@@ -1193,7 +1241,7 @@ if ([PackdeckJob]::Outcome -eq 1) {
 exit $code
 `;
 
-function quoteWindowsArgument(argument: string): string {
+export function quoteWindowsArgument(argument: string): string {
   if (argument !== "" && !/[\s"]/.test(argument)) return argument;
   return `"${argument.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
 }
@@ -1204,6 +1252,12 @@ function isFile(file: string): boolean {
   } catch {
     return false;
   }
+}
+
+// The environment for the job launcher: none of its own controls is inherited in any spelling, so each caller's
+// launcher waits as that caller sets it, whatever Packdeck itself was started with.
+export function launcherEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return windowsEnv(Object.fromEntries(Object.entries(env).filter(([name]) => !name.toUpperCase().startsWith("PACKDECK_JOB_"))));
 }
 
 // Windows variable names ignore case. When two names differ only in case, Node passes a child the first in
@@ -1238,7 +1292,7 @@ function windowsCommandLine(command: string, args: string[], env: NodeJS.Process
 }
 
 function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string, records: string): Result {
-  const childEnv = windowsEnv(env);
+  const childEnv = launcherEnv(env);
   const line = windowsCommandLine(command, args, childEnv);
   const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const record = newCommandRecord(records);

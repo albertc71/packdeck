@@ -413,7 +413,7 @@ export interface AntigravitySpec {
 export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: string; text: string; usage: Record<string, number> | null }> {
   if (!antigravityAllows(spec.purpose)) {
     const what = spec.purpose ? `a ${spec.purpose.prompt} request of ${spec.purpose.draft === "import" ? "an" : "a"} ${spec.purpose.draft} draft` : "a request without a named prompt";
-    throw new PackdeckError(`Antigravity takes only build, fix and mix requests of AI-built drafts, never reviews or imported files; ${what} is refused. Send it through Codex or Grok Build, or copy the request into your own AI app instead`);
+    throw new PackdeckError(`Antigravity takes only build, fix and mix requests of AI-built drafts, never reviews or imported files; ${what} is refused. Send it through Codex, Grok Build or Claude Code, or copy the request into your own AI app instead`);
   }
   if (spec.signal.aborted) throw stopped(spec.signal, "Send cancelled");
   const folder = spec.folder();
