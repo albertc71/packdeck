@@ -5,7 +5,7 @@ import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
-import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
+import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
 import { assignmentValue, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
@@ -1076,13 +1076,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           if (claim("command", found.name, `the command ${found.name}`)) write(`commands/${found.name}`, bytes);
           // Codex reads no hooks or tool servers from a skill's front matter, so its command skill has none.
           const offered = commandSkill({ ...found, bytes: found.written! });
-          if (!offered) notices.push(`Codex: left out the command ${found.name} from ${pack.id}; its name cannot be a skill name`);
-          else if (skillNames.has(offered.name)) notices.push(`Codex: left out the command ${found.name} from ${pack.id}; a skill in ${profile.name} has the name ${offered.name}`);
+          if (!offered) notices.push(`Codex and Antigravity: left out the command ${found.name} from ${pack.id}; its name cannot be a skill name`);
+          else if (skillNames.has(offered.name)) notices.push(`Codex and Antigravity: left out the command ${found.name} from ${pack.id}; a skill in ${profile.name} has the name ${offered.name}`);
           else if (claim("commandSkill", offered.name, `the command skill ${offered.name}`)) write(`command-skills/${offered.name}/SKILL.md`, offered.text);
         }
         for (const part of parts.agents) {
           const bytes = textFor(part, parts.root, part.bytes, `the subagent ${part.name}`, pack.id);
-          if (bytes && claim("agent", part.name, `the subagent ${part.name}`)) write(`agents/${part.name}`, bytes);
+          if (bytes && claim("agent", part.name, `the subagent ${part.name}`)) write(`agents/${part.name}`, toolsAsList(bytes));
         }
       }
     }
@@ -1097,12 +1097,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (antigravityServers.size > 0) write("mcp_config.json", JSON.stringify({ mcpServers: Object.fromEntries(antigravityServers) }, null, 2) + "\n");
     if (written.length > 0) write(PARTS_RECORD, JSON.stringify({ parts: written }, null, 2) + "\n");
     const manifest = { name, version: "0.0.0", description: describe(profile, packs), skills: "./skills/" };
-    const text = JSON.stringify(manifest, null, 2) + "\n";
-    write(".claude-plugin/plugin.json", text);
-    write("plugin.json", text);
+    write(".claude-plugin/plugin.json", JSON.stringify(manifest, null, 2) + "\n");
+    // Codex and Antigravity load commands only as skills. Claude Code's manifest names no command-skills/, since it loads
+    // the commands themselves. Antigravity reads the root plugin.json, and with it its installer leaves commands as they are.
+    const withCommandSkills = taken.commandSkill.size > 0 ? ["./skills/", "./command-skills/"] : "./skills/";
+    write("plugin.json", JSON.stringify({ ...manifest, skills: withCommandSkills }, null, 2) + "\n");
     // Codex keeps its own copy of a plugin and replaces it only for a new version, so the version follows the content.
-    const codexSkills = taken.commandSkill.size > 0 ? ["./skills/", "./command-skills/"] : "./skills/";
-    const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: codexSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
+    const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: withCommandSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
     const codexText = JSON.stringify(codexManifest, null, 2) + "\n";
     write(CODEX_MANIFEST, codexText);
     if (dry) return notices;
@@ -1794,7 +1795,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     const folders: { folder: string; moved: boolean }[] = [];
     if ((reserved(slug.toLowerCase()) === undefined || listedGenerated.has(slug)) && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), moved: false });
     for (const { codexHome, cache } of caches) for (const folder of children(path.join(cache, slug), codexHome)) folders.push({ folder, moved: false });
-    // Antigravity's install turns commands into skills, so its copy's front matter is matched by text alone.
+    // Antigravity's install turns a Claude Code plugin's commands into skills of its own, moving their text, so its copy's
+    // front matter is matched by text alone.
     for (const geminiHome of geminiHomes) if (there(path.join(geminiHome, "plugins", slug), geminiHome)) folders.push({ folder: path.join(geminiHome, "plugins", slug), moved: true });
     for (const { folder, moved } of folders) {
       // What the copy holds is checked whatever its list says, since an agent runs the files, not the list.
