@@ -131,7 +131,10 @@ function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desk
     // A stuck git or stalled login shell ignores SIGTERM; without its marker it ends by itself, even when the test failed.
     for (const marker of ["hang", "stall-shell"]) fs.rmSync(path.join(root, marker), { force: true });
     for (const stop of stops) await stop();
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+    // On Windows, files in Electron's profile can stay locked for a few seconds after the app exits, even with no Electron process left.
+    // fs.rmSync's retries do not wait there (Node 25 sleeps a thousandth of the intended delay between them), so it gives up at once;
+    // fs.promises.rm waits 100 ms longer before each retry, about 5.5 s in all.
+    await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10 });
   });
   return root;
 }
