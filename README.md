@@ -1,5 +1,48 @@
 # Packdeck
 
+Packdeck manages the skills and plugins of AI coding agents, such as Claude Code, Codex and Antigravity, on your own computer. It gathers skills into profiles you switch on and off together, lists every skill you already have, and puts your agents' settings back with one command.
+
+## Requirements
+
+- Windows, macOS or Linux
+- [Node.js](https://nodejs.org/) 22.18 or newer, which runs Packdeck's TypeScript files directly, and the npm that comes with it
+- [Git](https://git-scm.com/)
+
+## Quick start
+
+Get the source:
+
+```text
+git clone https://github.com/albertc71/packdeck.git
+cd packdeck
+```
+
+### The packdeck command
+
+```text
+npm link                                    # puts the packdeck command on your PATH
+packdeck scan                               # lists the skills your agents already have
+packdeck add <github-link-or-folder>        # adds a pack of skills and prints its id
+packdeck profile create <profile>
+packdeck profile add <profile> --pack <id>
+packdeck on <profile>                       # switches the profile's skills on
+packdeck restore                            # puts back every settings change Packdeck made
+```
+
+### The desktop app
+
+```text
+cd desktop
+npm install
+npm start
+```
+
+The app and the command share one library, so a profile you make in one shows in the other. [desktop/README.md](desktop/README.md) says how to build its installers.
+
+## Reference
+
+The rest of this file is the full reference: every command, the built-in checks, the AI routes and the folders Packdeck reads and writes.
+
 Packdeck switches skill and plugin profiles on this computer for Claude Code, Codex and Antigravity, and scans installed skills across Claude Code, Codex, Antigravity, Grok Build, shared `~/.agents/skills`, Cursor, Pi, and custom skill folders added in Settings. Profiles stack: each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack. Grok Build profile switching and direct `config.toml` writes remain unavailable until Packdeck can change Grok settings without risking concurrent edits; `packdeck skill off <skill> --pack <pack>` without `--harness` refuses `installed:grok`, while explicit `--harness grok`, `packdeck pack on|off installed:grok`, or toggling in the Skills tab uses lossless folder quarantine.
 
 The `packdeck` command and the desktop app share the same engine.
