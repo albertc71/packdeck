@@ -6,7 +6,7 @@
   "narration": {
     "model": "gemini-2.5-pro-preview-tts",
     "voice": "Charon",
-    "wordCount": 153
+    "wordCount": 150
   },
   "music": {
     "included": true,
@@ -102,8 +102,8 @@
         "start": 42,
         "end": 52
       },
-      "wordCount": 23,
-      "text": "Add a pack from a GitHub link. Packdeck keeps its own copy and shows what each skill holds before you turn it on."
+      "wordCount": 20,
+      "text": "Add a pack from a link or a folder. Packdeck checks it and shows each skill before you save it."
     },
     {
       "index": 6,

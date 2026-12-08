@@ -1,7 +1,7 @@
 # Packdeck Intro Video Narration Script
 
 Duration: 70.000 seconds (see `timing.json` for exact speech start and end times)
-Word count: 153 words
+Word count: 150 words
 Voice: Calm, clear English narrator (Gemini TTS, Charon)
 
 ## Scene 1 — Title (0.000–4.919 s)
@@ -22,7 +22,7 @@ Group skills into profiles and stack them. Turn on Daily for everyday work, add 
 
 ## Scene 5 — Add a pack (43.026–52.383 s)
 
-Add a pack from a GitHub link. Packdeck keeps its own copy and shows what each skill holds before you turn it on.
+Add a pack from a link or a folder. Packdeck checks it and shows each skill before you save it.
 
 ## Scene 6 — CLI (52.383–58.582 s)
 
