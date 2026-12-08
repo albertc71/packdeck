@@ -151,10 +151,14 @@ test("captain choice includes names from GitHub packs added before staged import
   const gitHome = path.join(dir, "git-home");
   fs.mkdirSync(gitHome);
   const { url: local, protocol } = localGitTransport(repo, pathToFileURL(repo).href);
-  const config = spawnSync("git", ["config", "--file", path.join(gitHome, ".gitconfig"), `url.${local}.insteadOf`, "https://github.com/example/skills.git"], { encoding: "utf8" });
+  const gitConfig = path.join(gitHome, ".gitconfig");
+  const config = spawnSync("git", ["config", "--file", gitConfig, `url.${local}.insteadOf`, "https://github.com/example/skills.git"], { encoding: "utf8" });
   assert.equal(config.status, 0, config.stderr);
   env.HOME = gitHome;
   env.USERPROFILE = gitHome;
+  // A runner's own GIT_CONFIG_GLOBAL replaces this file, and a rewrite of the same URL in its
+  // XDG_CONFIG_HOME configuration is read first and wins, so this file is named as the only global one.
+  env.GIT_CONFIG_GLOBAL = gitConfig;
   env.GIT_ALLOW_PROTOCOL = protocol;
   const added = run(env, "add", "example/skills");
   assert.equal(added.status, 0, added.stderr);
