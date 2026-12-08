@@ -1151,9 +1151,15 @@ test("when a refresh is refused, the next process's refresh call starts only aft
 // the lock found unsafe in weaker designs, replayed step by step on the real lock in one process.
 test("recovering a dead holder's lock never retires a lock a live holder claimed meanwhile, and a recoverer that died does not stick it", async (t) => {
   const { homes, accountsHome } = scratch(t);
-  const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+  // The dead holder's number must name no process for the whole test. The number of a process that just ended
+  // does not: a busy Windows PC can hand it to a new process, and a spawn that fails under load returns 0. Either
+  // reads as a live holder, so the first order waits out the lock's minute and fails. Linux and macOS give out no
+  // number this large, and Windows takes its numbers from a table of live processes and threads that never grows
+  // this far.
+  const dead = 2 ** 30;
+  assert.throws(() => process.kill(dead, 0), { code: "ESRCH" });
   const lock = path.join(accountsHome, "grok.lock");
-  const leaveDead = (extra: Record<string, string> = {}) => {
+  const leaveDead =(extra: Record<string, string> = {}) => {
     fs.mkdirSync(lock, { recursive: true });
     fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: dead, token: "dead-holder" }));
     for (const [name, text] of Object.entries(extra)) fs.writeFileSync(path.join(lock, name), text);
