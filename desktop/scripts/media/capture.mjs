@@ -163,6 +163,9 @@ async function record(page) {
     lines.push(`file '${path.basename(frames.at(-1).file)}'`);
     fs.writeFileSync(path.join(folder, "frames.ffconcat"), `${lines.join("\n")}\n`);
     console.log(`${id}: ${frames.length} frames over ${(end - frames[0].time).toFixed(2)} s (scene ${scene[id]?.duration ?? "teaser"} s)`);
+    // Each scene holds 0.3 s past its narration. Running a second past that means a busy computer slowed the steps,
+    // and the cut would drop the scene's last action, so the take is refused rather than kept.
+    if (scene[id] && end - frames[0].time > scene[id].duration + 1.3) throw new Error(`${id} ran past its narration and would lose its end; record again on a less busy computer`);
   };
   // Holds a scene until its narration ends; the assembly trims or extends each clip to the exact cut.
   const holdUntil = async (started, seconds) => { const left = seconds * 1000 - (Date.now() - started); if (left > 0) await wait(left); };
