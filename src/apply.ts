@@ -675,6 +675,9 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         // Edits can add a missing final line ending; restore the backup bytes if only trailing endings differ.
         if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
       }
+      // Undoing Packdeck's entries leaves an emptied object on lines of its own, such as {\n}, so a file that held no
+      // settings gets its own bytes back once nothing is left in it.
+      if (journal.emptyOriginal !== undefined && jsonFileEmpty(next)) next = journal.emptyOriginal;
       commitWrite(journal.path, journal.path, next, writeOptions, read, () => confirmAntigravity(path.dirname(journal.path), state, undone));
       if (journal.created && (jsonFileEmpty(next) || (sameFile(journal.path, path.join(options.homes.codex, "config.toml")) && !next.trim()))) {
         // Removed only while it is still at its place and holds what was just written, so an edit made since is kept as
@@ -2410,7 +2413,6 @@ function writeAgentSettings(
   if (routed.antigravity.off.length > 0 || routed.antigravity.on.length > 0) {
     editOwned(home, state, geminiSkills, options, (text, place) => {
       let next = text.trim() === "" ? "{}\n" : text;
-      if (text.trim() === "") markCreated(state, place);
       next = rememberJsonArray(state, place, next, [], "exclude", routed.antigravity.off, routed.antigravity.on);
       for (const folder of routed.antigravity.on) {
         const book = state.files[place];
@@ -2583,6 +2585,7 @@ function backupFirst(home: string, state: StateFile, given: string, original: st
     fs.mkdirSync(path.dirname(backup), { recursive: true });
     if (!fs.existsSync(backup)) fs.writeFileSync(backup, original);
     journal.backup = backup;
+    if (!journal.created && (!original.trim() || jsonFileEmpty(original))) journal.emptyOriginal = original;
   }
   state.files[file] = journal;
 }
