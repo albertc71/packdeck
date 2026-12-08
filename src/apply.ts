@@ -205,7 +205,8 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
     });
     return [...advice, ...lines];
   } catch (error) {
-    return [`the agents' copies could not be checked: ${errorMessage(error)}`];
+    // The generated plugins Restore left are named without the audit, which is what failed.
+    return [`the agents' copies could not be checked: ${errorMessage(error)}`, ...unverified.map((folder) => `Packdeck left ${folder} as it is, since it could not verify it as what Packdeck published there; it may still hold hooks or tool servers`)];
   }
 }
 
@@ -275,9 +276,10 @@ const unreadSettings = (what: string, error: unknown) =>
 
 export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
 
-// Returns notices for agent copies that still hold a hook or tool server. optionsFor gives the homes and the places
+// Returns notices for agent copies that still hold a hook or tool server, and the profiles Restore checked and worked
+// from, which the caller holds its own later steps to. optionsFor gives the homes and the places
 // Restore may write from the settings it reads under the lock, never from the ones read when Packdeck opened.
-export function restore(home: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions): string[] {
+export function restore(home: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions): { notices: string[]; profiles: Profile[] } {
   assertCommandsStopped(home);
   // Packdeck's home as it resolves before the writer publishes anything: the plugin is written, read and handed to agy by
   // this route, and a home that leads elsewhere by then is no source.
@@ -347,7 +349,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
     // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind
     // a link that leads nowhere, is named by restore.
     assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
-    return [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, verified, cleaned, unverified, profiles)];
+    return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, verified, cleaned, unverified, profiles)], profiles };
   } catch (error) {
     const left = stillActive(home, options.homes, [], new Map(), profiles, verified, rewritten ? unverified : [...unverified, plugins]);
     const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
@@ -379,7 +381,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug).expected, true);
   // Each copy is looked at, replaced and recorded under the one place the Antigravity home has as restore starts.
   const gemini = placeKey(options.homes.gemini);
-  for (const profile of loadProfiles(home)) {
+  for (const profile of profiles ?? loadProfiles(home)) {
     const slug = pluginSlug(profile.name);
     // A copy is read only on a route checked to hold no link; one that cannot be checked is named unread. The guard
     // comes after that read, just before agy installs into the home it opens.
