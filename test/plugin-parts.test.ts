@@ -280,11 +280,12 @@ test("restore takes every hook and tool server out and forgets each yes", (t) =>
 // file is repaired the same open Packdeck finishes Restore. A write cut short leaves part of a file.
 const contents = (folder: string) => Object.fromEntries(listFiles(folder).map((file) => [file, fs.readFileSync(path.join(folder, file)).toString("base64")]));
 
-// Source: the choice to leave a generated plugin alone unless Packdeck can verify it. A Restore whose rewrite stops
-// before it has checked a generated plugin names that plugin as left, while the audit after it still reads every copy,
-// and never advises removing a folder Packdeck did not check; when the audit fails too, the plugins left are still named.
+// Source: the choice to leave a generated plugin alone unless Packdeck can verify it, and Restore saying apart what it
+// changed and what it did not check. A Restore whose rewrite stops before it has checked a generated plugin names that
+// plugin as not finished, while the audit after it still reads every copy, and never advises removing a folder Packdeck
+// did not check; when the audit fails too, the generated plugins are still named as not finished.
 // A pack record that fails with a read error, once or at every read, stops the rewrite there.
-for (const failing of ["once", "always"] as const) test(`restore that stops before checking a generated plugin names it as left, without advice to remove it, when the pack record fails ${failing}`, (t) => {
+for (const failing of ["once", "always"] as const) test(`restore that stops before checking a generated plugin names it as not finished, without advice to remove it, when the pack record fails ${failing}`, (t) => {
   const { homes, engine, pack, hookCommands, byLabel } = setup(t);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
@@ -310,10 +311,10 @@ for (const failing of ["once", "always"] as const) test(`restore that stops befo
     if (failing === "once") {
       const said = [...error.message.matchAll(/ is still in ([^;]+); ([^;]+)/g)].filter((match) => match[1].startsWith(plugin));
       assert.ok(said.some((match) => match[1] === plugin), error.message);
-      for (const match of said) assert.equal(match[2], "Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there");
+      for (const match of said) assert.equal(match[2], "Packdeck did not finish rewriting its generated plugins, so it gives no advice for it");
     } else {
       assert.ok(error.message.includes("; the agents' copies could not be checked: i/o error; "), error.message);
-      assert.ok(error.message.endsWith(`; Packdeck left ${path.dirname(plugin)} as it is, since it could not verify it as what Packdeck published there; it may still hold hooks or tool servers`), error.message);
+      assert.ok(error.message.endsWith(`; Packdeck did not finish rewriting or checking its generated plugins in ${path.dirname(plugin)}; some may have been changed and they may still hold hooks or tool servers`), error.message);
     }
     assert.doesNotMatch(error.message, /remove it|remove that copy/);
     return true;
@@ -351,6 +352,78 @@ test("restore cleans from the profiles it checked and leaves them switched on, s
   assert.deepEqual(loadApprovals(homes.packdeck), []);
   assert.deepEqual(hookCommands(), []);
   assert.equal(fs.readFileSync(profilesFile, "utf8"), before);
+});
+
+// Source: the README's promise that Restore leaves the profiles as they are when they changed by the time it switches
+// them off. A valid edit that lands after the switched-off profiles are prepared, just before they replace the file,
+// is kept and Restore says the profiles were not switched off.
+test("restore keeps a profiles edit made while it prepares the switched-off profiles and says it did not switch them off", (t) => {
+  const { homes, engine, pack, hookCommands, byLabel } = setup(t);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const format = byLabel("hook on PostToolUse matching Edit|Write");
+  engine.allowPart(format.id, format.hash);
+  const profilesFile = path.join(homes.packdeck, "profiles.json");
+  const edited = JSON.stringify([...loadProfiles(homes.packdeck), { name: "Edited meanwhile", on: false, skills: [] }], null, 2) + "\n";
+  const write = fs.writeFileSync;
+  let edits = 0;
+  t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof fs.writeFileSync>) => {
+    write(...args);
+    if (path.basename(String(args[0])).startsWith(".profiles.json.") && edits++ === 0) write(profilesFile, edited);
+  });
+  assert.throws(() => engine.restore(), (error: Error) => {
+    assert.match(error.message, /^every yes for hooks and tool servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: its profiles changed while Restore ran/);
+    return true;
+  });
+  t.mock.restoreAll();
+  assert.equal(edits, 1);
+  assert.equal(fs.readFileSync(profilesFile, "utf8"), edited);
+  assert.deepEqual(loadApprovals(homes.packdeck), []);
+  assert.deepEqual(hookCommands(), []);
+});
+
+// Source: Restore saying apart what it changed and what it did not check. A rewrite that changes one generated plugin
+// and then stops on the next, followed by an audit that cannot be done, keeps the change it made and says the generated
+// plugins were not finished, never that they were left as they were.
+test("restore that stops part way through the generated plugins and cannot audit says it did not finish them", (t) => {
+  const { homes, engine, pack, hookCommands, byLabel } = setup(t);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.createProfile("Home");
+  engine.addToProfile("Home", pack.id);
+  engine.on("Work");
+  engine.on("Home");
+  const format = byLabel("hook on PostToolUse matching Edit|Write");
+  engine.allowPart(format.id, format.hash);
+  assert.equal(hookCommands().length, 1);
+  const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
+  const home = path.join(plugins, pluginSlug("Home"));
+  const rename = fs.renameSync;
+  const read = fs.readFileSync;
+  let stopped = false;
+  t.mock.method(fs, "renameSync", (...args: Parameters<typeof fs.renameSync>) => {
+    if (!stopped && String(args[1]).startsWith(home + path.sep)) {
+      stopped = true;
+      throw Object.assign(new Error("i/o error"), { code: "EIO" });
+    }
+    return rename(...args);
+  });
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+    if (stopped && String(args[0]).endsWith(`${path.sep}pack.json`)) throw Object.assign(new Error("pack record gone"), { code: "EIO" });
+    return read(...args);
+  });
+  assert.throws(() => engine.restore(), (error: Error) => {
+    assert.match(error.message, /^every yes for hooks and tool servers was taken back, but Restore stopped before it finished: i\/o error; /);
+    assert.ok(error.message.includes("; the agents' copies could not be checked: pack record gone; "), error.message);
+    assert.ok(error.message.endsWith(`; Packdeck did not finish rewriting or checking its generated plugins in ${plugins}; some may have been changed and they may still hold hooks or tool servers`), error.message);
+    assert.doesNotMatch(error.message, /as it is|remove it|remove that copy/);
+    return true;
+  });
+  t.mock.restoreAll();
+  assert.ok(stopped);
+  assert.deepEqual(loadApprovals(homes.packdeck), []);
+  assert.deepEqual(hookCommands(), [], "the plugin rewritten before the stop keeps its change");
 });
 
 const UNREAD_CASES = [

@@ -127,11 +127,14 @@ export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrou
   }
 }
 
-export function atomicWrite(file: string, contents: string): void {
+// confirm, when given, runs after the new contents are written aside and just before they replace the file; a throw
+// there leaves the file as it is.
+export function atomicWrite(file: string, contents: string, confirm?: () => void): void {
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
   let renamed = false;
   try {
     fs.writeFileSync(temporary, contents, { flag: "wx" });
+    confirm?.();
     fs.renameSync(temporary, file);
     renamed = true;
   } finally {
