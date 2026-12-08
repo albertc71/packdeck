@@ -160,8 +160,11 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
     if (child.exitCode === null && child.signalCode === null) {
       // On Windows, stopping only the main process leaves the processes it started (the engine's utility process and the
       // commands the engine runs) able to write into the scratch folder after it is removed, so taskkill /T stops them too.
-      if (windows) spawnSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" });
-      else process.kill(-child.pid!);
+      // If taskkill cannot run, child.kill() still stops the main process, so `exited` comes; after taskkill it does nothing.
+      if (windows) {
+        spawnSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" });
+        child.kill();
+      } else process.kill(-child.pid!);
     }
     await exited;
   });
