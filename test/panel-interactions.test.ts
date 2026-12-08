@@ -926,6 +926,6 @@ test('Ctrl+K offers the AI Studio entries, each opening its composer, and Settin
   await until('the routes are read', () => doc.querySelectorAll('[aria-label="AI routes"] tr').length > 1);
   const routes = doc.querySelector('[aria-label="AI routes"]')!;
   assert.match(routes.querySelector('tr')!.textContent!, /Copy and paste.*ready/);
-  assert.deepEqual([...routes.querySelectorAll('tr')].slice(1).map(node => node.querySelector('b')!.textContent), requests['packdeck.routes']().map((route: { label: string }) => route.label));
+  assert.deepEqual([...routes.querySelectorAll('tr')].slice(1).map(node => node.querySelector('b')!.textContent), (await requests['packdeck.routes']()).map((route: { label: string }) => route.label));
   assert.equal(routes.querySelectorAll('button, input, [role=switch]').length, 0, 'the routes are read-only');
 });
