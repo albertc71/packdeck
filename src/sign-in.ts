@@ -386,13 +386,18 @@ export async function connectGrok(store: AccountStore, options: SignInOptions): 
     options.emit({ event: "device-code", route: "grok", url: link, code: userCode, expiresIn });
     const interval = started.body.interval;
     let waitMs = Math.max(1000, (typeof interval === "number" && interval > 0 ? interval : DEFAULT_DEVICE_INTERVAL_S) * 1000);
-    const deadline = now() + Math.min(expiresIn * 1000, SIGN_IN_LIMIT_MS);
+    const lifetime = Math.min(expiresIn * 1000, SIGN_IN_LIMIT_MS);
+    const wallStart = now();
+    const steadyStart = performance.now();
+    // The wall clock can step back, as when a time sync corrects it, and the steady clock may stop while the
+    // computer sleeps; the code counts as expired once either clock says its lifetime has passed.
+    const left = () => lifetime - Math.max(now() - wallStart, performance.now() - steadyStart);
     // RFC 8628: wait a whole interval before every poll, never less, and add five seconds after each slow_down
     // answer; an interval the answer names can only make that wait longer. A poll that would fall after the code expires is not made.
-    while (now() + waitMs <= deadline) {
+    while (waitMs <= left()) {
       await sleep(waitMs, signal);
       // A timer can fire late, as when the computer sleeps; a poll after the code expired is never made.
-      if (now() > deadline) break;
+      if (left() < 0) break;
       const polled = await postForm(new URL("/oauth2/token", endpoints.xaiAuth).toString(), {
         grant_type: "urn:ietf:params:oauth:grant-type:device_code",
         client_id: XAI_CLIENT_ID,
