@@ -164,13 +164,13 @@ async function record(page) {
     fs.writeFileSync(path.join(folder, "frames.ffconcat"), `${lines.join("\n")}\n`);
     console.log(`${id}: ${frames.length} frames over ${(end - frames[0].time).toFixed(2)} s (scene ${scene[id]?.duration ?? "teaser"} s)`);
   };
-  // Holds a scene until `cut` seconds after it started, then `tail` more; the assembly trims each clip at its cut.
-  // Steps still running at the cut (a busy computer slows them) would land after it and be dropped from the video,
-  // so the take is refused rather than kept.
-  const holdUntil = async (started, cut, tail = 0) => {
+  // Holds a scene until `mark` seconds after it started, then `tail` more. The mark is the scene's cut, where the
+  // assembly trims the clip and drops steps that ran past it, or endCardAt, which late steps would push the end card
+  // past. A busy computer slows the steps, so a take whose steps end past their mark is refused rather than kept.
+  const holdUntil = async (started, mark, tail = 0) => {
     const elapsed = (Date.now() - started) / 1000;
-    if (elapsed > cut) throw new Error(`a step ended ${elapsed.toFixed(2)} s into a scene cut at ${cut.toFixed(2)} s, so the video would lose it; record again on a less busy computer`);
-    await wait((cut + tail - elapsed) * 1000);
+    if (elapsed > mark) throw new Error(`steps ran ${elapsed.toFixed(2)} s into a scene that must finish them by ${mark.toFixed(2)} s, so the video would drop them or show the end card late; record again on a less busy computer`);
+    await wait((mark + tail - elapsed) * 1000);
   };
 
   const cardCss = `
