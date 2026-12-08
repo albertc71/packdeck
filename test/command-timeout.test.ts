@@ -16,6 +16,11 @@ import type { Homes } from "../src/types.ts";
 
 const windows = process.platform === "win32";
 
+// The command time limit slowCodex sets, in milliseconds. Starting codex's settings writer counts against it, and on a
+// Windows PC at moderate load one start in sixty took 3 s, longer on a busy one. The tests that run into this limit give
+// the writer a late write far past it, so starting the writer is the only step a slow computer can make miss the limit.
+const timeLimit = 15_000;
+
 // Like the npm launchers for Codex, this codex starts a second program, which marks that it started and would
 // write Codex's settings a few seconds later. The codex waits for that program, or with "leaves" exits at once
 // and leaves it running, as a command that hands work to a background program does. With "ignores" the program
@@ -52,7 +57,7 @@ function slowCodex(
     fs.copyFileSync(path.join(system[0], "whoami.exe"), path.join(installed, "codex.exe"));
     env.Path = installed;
   }
-  Object.assign(env, { PATH: [tools, ...system].join(path.delimiter), CODEX_HOME: homes.codex, PACKDECK_COMMAND_TIMEOUT_MS: "1500" });
+  Object.assign(env, { PATH: [tools, ...system].join(path.delimiter), CODEX_HOME: homes.codex, PACKDECK_COMMAND_TIMEOUT_MS: String(timeLimit) });
   return { env, homes, settings };
 }
 
@@ -63,29 +68,31 @@ function bystander(t: import("node:test").TestContext): ChildProcess {
   return child;
 }
 
-test("a timed-out codex command leaves no program behind that writes settings later", async (t) => {
+// In these two tests the writer is still running when the limit stops the command, and the runner returns only once
+// everything the command started has stopped. A writer that is gone then can no longer write, so they wait no longer.
+test("a timed-out codex command leaves no program behind that writes settings later", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-timeout-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const { env, homes, settings } = slowCodex(root);
+  const { env, homes, settings } = slowCodex(root, "waits", 4 * timeLimit);
   const other = bystander(t);
   const result = commandRunner(env, homes).run("codex", ["plugin", "add", "pd-daily@packdeck"]);
   assert.ok(fs.existsSync(`${settings}.started`), "codex's settings writer started");
   assert.notEqual(result.code, 0);
   assert.match(result.stderr, /ETIMEDOUT/);
-  await new Promise((resolve) => setTimeout(resolve, 5000));
-  assert.equal(fs.existsSync(settings), false, "nothing wrote Codex's settings after the command timed out");
-  assert.equal(other.exitCode ?? other.signalCode, null, "a program the command did not start kept running");
+  assert.equal(alive(Number(fs.readFileSync(`${settings}.started`, "utf8"))), false, "codex's settings writer was stopped with the command");
+  assert.equal(fs.existsSync(settings), false, "nothing wrote Codex's settings");
+  assert.ok(alive(other.pid!), "a program the command did not start kept running");
 });
 
-test("a codex command that exits early is not finished until the program it left behind stops", async (t) => {
+test("a codex command that exits early is not finished until the program it left behind stops", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-timeout-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const { env, homes, settings } = slowCodex(root, "leaves");
+  const { env, homes, settings } = slowCodex(root, "leaves", 4 * timeLimit);
   const result = commandRunner(env, homes).run("codex", ["plugin", "add", "pd-daily@packdeck"]);
   assert.ok(fs.existsSync(`${settings}.started`), "codex's settings writer started");
   assert.match(result.stderr, /ETIMEDOUT/, "the program it left was stopped at the time limit");
-  await new Promise((resolve) => setTimeout(resolve, 5000));
-  assert.equal(fs.existsSync(settings), false, "nothing wrote Codex's settings after the command returned");
+  assert.equal(alive(Number(fs.readFileSync(`${settings}.started`, "utf8"))), false, "the program it left was stopped before the command returned");
+  assert.equal(fs.existsSync(settings), false, "nothing wrote Codex's settings");
 });
 
 // The job launcher also runs Claude Code for a Send, with controls that end the job early. Settings commands must
