@@ -2,6 +2,7 @@ import * as React from "react"
 import { flushSync } from "react-dom"
 
 import { frontMatter, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
+import type { SendRoute } from "./send-rule"
 
 export type View = "profiles" | "skills" | "studio" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
@@ -49,7 +50,15 @@ export type State = {
   files: string[]
   file: string
   text: string | null
+  // Each agent's route as the engine last reported it; null until the first check answers.
+  routes: Route[] | null
+  routesError: string
+  // The Sends running now, by draft: a Send runs beside other work, so it keeps its own state, not the busy flag.
+  sending: Record<string, Sending>
 }
+
+export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
+export type Sending = { send: string; label: string; model: string | null; startedAt: number; cancelling: boolean }
 
 // The panel counts as busy until its first snapshot arrives.
 const initial: State = {
@@ -60,6 +69,7 @@ const initial: State = {
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmRestore: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
+  routes: null, routesError: "", sending: {},
 }
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
@@ -152,6 +162,23 @@ function usePanelState() {
     if (target instanceof HTMLElement && !target.matches(":disabled")) target.focus({ preventScroll: true })
   })
   React.useEffect(() => { if (!state.busy) void readDescription() }, [state.busy, readDescription])
+
+  // The routes check runs Claude Code, so it runs once until a sign-in or Disconnect asks for it again, and a second
+  // ask while one is in flight waits on that one.
+  const routesCheck = React.useRef<Promise<void> | null>(null)
+  const loadRoutes = React.useCallback((again = false) => {
+    if (routesCheck.current && !again) return routesCheck.current
+    const check: Promise<void> = request("packdeck.routes").then(
+      (routes) => { if (routesCheck.current === check) set({ routes, routesError: "" }) },
+      (error) => { if (routesCheck.current === check) set({ routes: null, routesError: (error as Error)?.message || String(error) }) },
+    )
+    routesCheck.current = check
+    if (again) set({ routes: null, routesError: "" })
+    return check
+  }, [set])
+  // Sends that Cancel was pressed on, so their failure reads as cancelled rather than as an error.
+  const cancelled = React.useRef(new Set<string>())
+  const sendCount = React.useRef(0)
 
   const profiles = state.data?.profiles ?? []
   const packs = state.data?.packs ?? []
@@ -291,6 +318,36 @@ function usePanelState() {
     openThread: (id: string) => set({ view: "studio", thread: id, reader: null }),
     // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
     refreshDrafts: async () => { try { set({ drafts: await request("packdeck.draft.list") }) } catch { /* the next request reads it again */ } },
+    loadRoutes,
+    // A Send carries the same text, fix or review the request on screen was rendered with, and its sha256, so the
+    // engine refuses it if the request it would send is not that one. It answers true once the reply was checked.
+    send: async (id: string, message: { sha256: string; ask?: { text?: string; fix?: boolean; review?: string } }, route: SendRoute) => {
+      const send = `send-${Date.now()}-${++sendCount.current}`
+      set((s) => ({ error: "", notice: "", sending: { ...s.sending, [id]: { send, label: route.label, model: route.model, startedAt: Date.now(), cancelling: false } } }))
+      const done: Partial<State> = {}
+      let checked = false
+      try {
+        const { text, fix, review } = message.ask ?? {}
+        await request("packdeck.send", { id, agent: route.agent, request: message.sha256, ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(review ? { review } : {}), send })
+        done.notice = `Sent to ${route.label}. The reply was checked as a pasted one would be.`
+        checked = true
+      } catch (error) {
+        if (cancelled.current.has(send)) done.notice = `Send to ${route.label} cancelled. Nothing was applied.`
+        else done.error = (error as Error)?.message || String(error)
+      } finally {
+        cancelled.current.delete(send)
+        try { done.drafts = await request("packdeck.draft.list") } catch { /* the next request reads it again */ }
+        set((s) => { const { [id]: _, ...rest } = s.sending; return { ...done, sending: rest } })
+      }
+      return checked
+    },
+    cancelSend: (id: string) => {
+      const sending = state.sending[id]
+      if (!sending) return
+      cancelled.current.add(sending.send)
+      set((s) => (s.sending[id]?.send === sending.send ? { sending: { ...s.sending, [id]: { ...sending, cancelling: true } } } : {}))
+      void request("packdeck.send.cancel", { send: sending.send }).catch(() => undefined)
+    },
     // The new profile field takes focus as it appears (autoFocus); Add from link opens AI Studio's Review composer.
     startCreate: () => set({ view: "profiles", reader: null, create: true }),
     startAdd: () => set({ view: "studio", thread: "", compose: "review", reader: null }),

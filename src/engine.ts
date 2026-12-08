@@ -267,6 +267,13 @@ export function openEngine(options: EngineOptions) {
       if (!(await antigravitySignedIn(program, folder, { signal }))) throw new PackdeckError("Antigravity is still not signed in");
       return { connected: "antigravity", alreadySignedIn: false };
     },
+    // Whether the installed Antigravity program is found and signed in, asked as connectAntigravity asks it, without
+    // starting its sign-in. Only the desktop app's Settings asks; the signal stops the check.
+    async antigravityStatus(signal: AbortSignal): Promise<{ found: boolean; signedIn: boolean | null }> {
+      const program = options.agy?.() ?? null;
+      if (!program) return { found: false, signedIn: null };
+      return { found: true, signedIn: await antigravitySignedIn(program, accountStore().antigravityFolder(), { signal }) };
+    },
     // A Send replaces only the copy and paste: the text sent is the one packdeck request showed for this sha256 and
     // these request options, and the reply goes through the same validate or check step as a pasted reply. The
     // library lock is held only to read the request and to apply the reply, never across the call, so cancel can

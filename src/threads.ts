@@ -10,9 +10,18 @@ import { atomicWrite } from "./transaction.ts";
 export type ThreadKind = "build" | "import" | "mix";
 
 export type ThreadMessage =
-  | { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; bytes: number; text: string; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
+  // ask is what the request was made with, so a Send can render it again for its sha256; sendable names the agents
+  // a Send may take it to. A request kept before Send existed has neither and is copied only.
+  | { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; bytes: number; text: string; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]; ask?: RequestAsk; sendable?: string[] }
   | { role: "reply"; at: number; kind: "reply" | "security" | "compatibility"; text: string; accepted: boolean; error?: string }
   | { role: "event"; at: number; text: string };
+
+export interface RequestAsk {
+  text?: string;
+  fix?: boolean;
+  revise?: boolean;
+  review?: "security" | "compatibility";
+}
 
 export interface Thread {
   v: 1;
