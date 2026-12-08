@@ -282,9 +282,9 @@ const contents = (folder: string) => Object.fromEntries(listFiles(folder).map((f
 
 // Source: the choice to leave a generated plugin alone unless Packdeck can verify it. A Restore whose rewrite stops
 // before it has checked a generated plugin names that plugin as left, while the audit after it still reads every copy,
-// and never advises removing a folder Packdeck did not check. A pack record that fails once with a read error stops the
-// rewrite there.
-test("restore that stops before checking a generated plugin names it as left, without advice to remove it", (t) => {
+// and never advises removing a folder Packdeck did not check; when the audit fails too, the plugins left are still named.
+// A pack record that fails with a read error, once or at every read, stops the rewrite there.
+for (const failing of ["once", "always"] as const) test(`restore that stops before checking a generated plugin names it as left, without advice to remove it, when the pack record fails ${failing}`, (t) => {
   const { homes, engine, pack, hookCommands, byLabel } = setup(t);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
@@ -298,7 +298,7 @@ test("restore that stops before checking a generated plugin names it as left, wi
   let armed = true;
   t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
     if (armed && String(args[0]).endsWith(`${path.sep}pack.json`)) {
-      armed = false;
+      armed = failing === "always";
       throw Object.assign(new Error("i/o error"), { code: "EIO" });
     }
     return read(...args);
@@ -307,15 +307,50 @@ test("restore that stops before checking a generated plugin names it as left, wi
     assert.match(error.message, /^every yes for hooks and tool servers was taken back, but Restore stopped before it finished: i\/o error; /);
     const plugin = path.join(generated, "marketplace", "plugins", pluginSlug("Work"));
     // Each line naming something in the plugin is followed by what Restore says it did with that plugin.
-    const said = [...error.message.matchAll(/ is still in ([^;]+); ([^;]+)/g)].filter((match) => match[1].startsWith(plugin));
-    assert.ok(said.some((match) => match[1] === plugin), error.message);
-    for (const match of said) assert.equal(match[2], "Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there");
+    if (failing === "once") {
+      const said = [...error.message.matchAll(/ is still in ([^;]+); ([^;]+)/g)].filter((match) => match[1].startsWith(plugin));
+      assert.ok(said.some((match) => match[1] === plugin), error.message);
+      for (const match of said) assert.equal(match[2], "Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there");
+    } else {
+      assert.ok(error.message.includes("; the agents' copies could not be checked: i/o error; "), error.message);
+      assert.ok(error.message.endsWith(`; Packdeck left ${path.dirname(plugin)} as it is, since it could not verify it as what Packdeck published there; it may still hold hooks or tool servers`), error.message);
+    }
     assert.doesNotMatch(error.message, /remove it|remove that copy/);
     return true;
   });
-  assert.equal(armed, false);
+  assert.equal(armed, failing === "always");
   assert.deepEqual(loadApprovals(homes.packdeck), []);
   assert.deepEqual(contents(generated), untouched);
+});
+
+// Source: Restore withdraws every yes first and cleans from the profiles it checked. A profiles file that cannot be read
+// after that check no longer stops the cleanup part way: the generated plugins are cleaned from the checked profiles,
+// and only switching the profiles off, which needs the file as it was checked, is left and said to be.
+test("restore cleans from the profiles it checked and leaves them switched on, saying so, when profiles.json cannot be read again", (t) => {
+  const { homes, engine, pack, hookCommands, byLabel } = setup(t);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const format = byLabel("hook on PostToolUse matching Edit|Write");
+  engine.allowPart(format.id, format.hash);
+  assert.equal(hookCommands().length, 1);
+  const profilesFile = path.join(homes.packdeck, "profiles.json");
+  const before = fs.readFileSync(profilesFile, "utf8");
+  const read = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+    if (path.resolve(String(args[0])) === path.resolve(profilesFile) && ++reads > 1) throw Object.assign(new Error("i/o error"), { code: "EIO" });
+    return read(...args);
+  });
+  assert.throws(() => engine.restore(), (error: Error) => {
+    assert.match(error.message, /^every yes for hooks and tool servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: Packdeck could not read its profiles again \(EIO\)/);
+    return true;
+  });
+  t.mock.restoreAll();
+  assert.equal(reads, 2);
+  assert.deepEqual(loadApprovals(homes.packdeck), []);
+  assert.deepEqual(hookCommands(), []);
+  assert.equal(fs.readFileSync(profilesFile, "utf8"), before);
 });
 
 const UNREAD_CASES = [
