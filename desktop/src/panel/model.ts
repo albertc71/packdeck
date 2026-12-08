@@ -44,6 +44,7 @@ export type Snapshot = {
   clashes: Clash[]
   singleSkillSwitch?: "on" | "off"
   batchLibrarySwitch?: "on" | "off"
+  agentDraftSave?: "app" | "typed-name"
   customSkillRoots?: CustomSkillRoot[]
 }
 export type Reload = { agent: string; step: string }

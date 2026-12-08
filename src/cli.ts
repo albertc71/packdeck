@@ -5,6 +5,8 @@ import readline from "node:readline";
 import { pathLabel, visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import type { SignInEvent } from "./sign-in.ts";
+import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
+import { readReplyFolder } from "./reply-folder.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
 const asJson = process.argv.includes("--json");
@@ -23,7 +25,7 @@ async function main(): Promise<void> {
   }
   if (command === "stage" && rest[0] === "build") {
     const agents = (flag(rest, "--for") ?? "").split(",").map((agent) => agent.trim()).filter(Boolean);
-    emit(engine.stageBuild(required(flag(rest, "--text"), "build needs --text"), agents, flag(rest, "--kind") ?? "skill"));
+    emit(engine.stageBuild(required(flag(rest, "--text"), "build needs --text"), agents, flag(rest, "--kind") ?? "skill", { agent: true }));
     return;
   }
   if (command === "stage" && rest[0] === "mix") {
@@ -54,12 +56,29 @@ async function main(): Promise<void> {
   }
   if (command === "validate") {
     const id = required(rest[0], "validate needs a draft id");
-    const draft = required(flag(rest, "--draft"), "validate needs --draft");
-    emit(engine.validateDraft(id, readReplyFile(draft, FILES_REPLY_LIMITS.replyBytes)));
+    const draft = flag(rest, "--draft");
+    const folder = flag(rest, "--folder");
+    if (Boolean(draft) === Boolean(folder)) throw new PackdeckError("validate needs --draft <json-file> or --folder <folder>");
+    const made = { agent: true };
+    if (folder) {
+      const build = engine.inspectDraft(id) as { kind: string; buildKind?: "skill" | "plugin" };
+      if (build.kind !== "build" || !build.buildKind) throw new PackdeckError("--folder is for build drafts");
+      emit(engine.validateDraft(id, readReplyFolder(folder, build.buildKind), made));
+      return;
+    }
+    emit(engine.validateDraft(id, readReplyFile(draft as string, FILES_REPLY_LIMITS.replyBytes), made));
     return;
   }
   if (command === "confirm") {
-    emit(engine.confirmDraft(required(rest[0], "confirm needs a draft id")));
+    const id = required(rest[0], "confirm needs a draft id");
+    const draft = engine.inspectDraft(id) as { kind: string };
+    if (draft.kind === "build" && (draft as BuildDraft).agentMade === true) {
+      // With saving from a terminal off, nobody is asked: the engine refuses and says to use the app.
+      const confirmation = engine.agentDraftSave() === "typed-name" ? await personConfirms(draft as BuildDraft) : { via: "typed-name" as const };
+      emit(engine.confirmDraft(id, confirmation));
+      return;
+    }
+    emit(engine.confirmDraft(id));
     return;
   }
   if (command === "check") {
@@ -147,6 +166,8 @@ async function main(): Promise<void> {
       ...requestOptions(rest),
       model: flag(rest, "--model"),
       signal: controller.signal,
+      // A build reply this command validates counts as an agent's, as validate's does.
+      made: { agent: true },
     }));
     return;
   }
@@ -285,6 +306,44 @@ async function main(): Promise<void> {
     return;
   }
   throw new PackdeckError("commands: add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+}
+
+// Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
+// pipes cannot. An agent whose commands run inside a terminal can, so typed names are off unless the app allows them.
+function interactive(): boolean {
+  return process.stdin.isTTY === true && process.stderr.isTTY === true;
+}
+
+// Saving an agent-made build asks the person, in their own terminal, to type the draft's name after seeing what it
+// holds. The yes is bound to the preview shown, so files validated meanwhile are not saved under it.
+async function personConfirms(draft: BuildDraft): Promise<{ person: true; via: "typed-name"; hash: string } | { via: "typed-name" }> {
+  if (!interactive()) throw new PackdeckError(`${agentMadeRefusal("typed-name")}; this shell has no terminal`);
+  const preview = draft.preview;
+  // Without a checked preview nobody is asked: the engine refuses with "validate a reply first".
+  if (!preview) return { via: "typed-name" };
+  const findings = preview.checks?.findings ?? [];
+  const blockers = findings.filter((finding) => finding.blocking).length;
+  console.error(visible(`An agent made draft ${draft.id}: ${preview.name}, a ${draft.buildKind} for ${draft.agents.join(", ")}.`));
+  console.error(visible(preview.description));
+  console.error(`${blockers} blocking finding${blockers === 1 ? "" : "s"} and ${findings.length - blockers} other finding${findings.length - blockers === 1 ? "" : "s"}. Run packdeck check ${draft.id} to read them.`);
+  const typed = await askLine(visible(`Type ${preview.name} to save it as a pack, or anything else to stop: `));
+  if (typed.trim() !== preview.name) throw new PackdeckError("nothing saved: the name typed did not match");
+  return { person: true, via: "typed-name", hash: preview.hash };
+}
+
+function askLine(question: string): Promise<string> {
+  const reader = readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true });
+  return new Promise((resolve) => {
+    let answered = false;
+    reader.question(question, (answer) => {
+      answered = true;
+      reader.close();
+      resolve(answer);
+    });
+    // Input that ends without a line, such as Ctrl+D or Ctrl+C, answers nothing.
+    reader.on("SIGINT", () => reader.close());
+    reader.on("close", () => { if (!answered) resolve(""); });
+  });
 }
 
 // --json prints one JSON object per line as the sign-in moves, for the desktop app to follow.

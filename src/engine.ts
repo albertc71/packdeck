@@ -36,7 +36,8 @@ import type { AgentId, ApplyReport, HarnessId, Homes, Profile, QuarantineEntry, 
 import { withWriteLock } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
-import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, inspectBuild, reviewFilesOfBuild, stageBuild, validateBuild } from "./build-draft.ts";
+import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, inspectBuild, reviewFilesOfBuild, stageBuild, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
+import { addBuiltinPack, isBuiltinSource } from "./builtin-packs.ts";
 import { agentLabels, assertNoCredential, filesText, findingsText, finishRequest, type DraftRequest } from "./draft-requests.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
@@ -101,9 +102,9 @@ export function openEngine(options: EngineOptions) {
     return kind === "import" ? checkImport(options.home, id, review, send) : checkMix(options.home, options.homes.skillRoots, id, review);
   };
   // A build reply arrives as text or bytes and is parsed strictly within its own cap; a selection reply is small.
-  const validateReply = (id: string, draft: unknown, send?: SendRecord) => {
+  const validateReply = (id: string, draft: unknown, send?: SendRecord, made: DraftMaker = {}) => {
     const kind = draftKind(options.home, id);
-    if (kind === "build") return validateBuild(options.home, id, draft, send);
+    if (kind === "build") return validateBuild(options.home, id, draft, send, made);
     const raw = typeof draft === "string" || Buffer.isBuffer(draft) ? draft : undefined;
     if (raw !== undefined && Buffer.byteLength(raw) > PASTED_DRAFT_BYTES) throw new PackdeckError("draft is too large");
     const value = raw !== undefined ? parseReplyText(raw, PASTED_DRAFT_BYTES) : draft;
@@ -111,6 +112,10 @@ export function openEngine(options: EngineOptions) {
   };
   const engine = {
     add(source: string, skillFolders: string[] = []) {
+      if (isBuiltinSource(source)) {
+        if (skillFolders.length > 0) throw new PackdeckError("a built-in pack is added whole; it takes no --skills");
+        return addBuiltinPack(options.home, source);
+      }
       return addPackAtomic(options.home, source, skillFolders);
     },
     stageMix(name: string, profiles: string[]) {
@@ -122,8 +127,8 @@ export function openEngine(options: EngineOptions) {
     stageFolder(source: string, started?: (id: string) => void) {
       return stageFolder(options.home, source, started);
     },
-    stageBuild(text: string, agents: string[], kind: string) {
-      return stageBuild(options.home, text, agents, kind);
+    stageBuild(text: string, agents: string[], kind: string, made: DraftMaker = {}) {
+      return stageBuild(options.home, text, agents, kind, made);
     },
     inspectDraft(id: string) {
       const kind = draftKind(options.home, id);
@@ -170,12 +175,12 @@ export function openEngine(options: EngineOptions) {
     prompts(id?: string) {
       return id ? getPrompt(id) : listPrompts();
     },
-    validateDraft(id: string, draft: unknown) {
-      return validateReply(id, draft);
+    validateDraft(id: string, draft: unknown, made: DraftMaker = {}) {
+      return validateReply(id, draft, undefined, made);
     },
-    confirmDraft(id: string) {
+    confirmDraft(id: string, confirmation: PersonConfirmation = {}) {
       const kind = draftKind(options.home, id);
-      if (kind === "build") return confirmBuild(options.home, id);
+      if (kind === "build") return confirmBuild(options.home, id, confirmation);
       return kind === "import" ? confirmImport(options.home, id) : confirmMix(options.home, options.homes.skillRoots, id);
     },
     cancelDraft(id: string) {
@@ -216,7 +221,7 @@ export function openEngine(options: EngineOptions) {
     // these request options, and the reply goes through the same validate or check step as a pasted reply. The
     // library lock is held only to read the request and to apply the reply, never across the call, so cancel can
     // remove the draft while it runs.
-    async send(id: string, input: { agent: string; sha256: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number }) {
+    async send(id: string, input: { agent: string; sha256: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker }) {
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
       const ask = { fix: input.fix, review: input.review };
@@ -281,7 +286,7 @@ export function openEngine(options: EngineOptions) {
       return draftStep("validate the reply", () => {
         applying();
         const send = record();
-        return { draft: validateReply(id, reply, send), send };
+        return { draft: validateReply(id, reply, send, input.made), send };
       });
     },
     list() {
@@ -730,7 +735,16 @@ export function openEngine(options: EngineOptions) {
         singleSkillSwitch: settings.singleSkillSwitch,
         batchLibrarySwitch: settings.batchLibrarySwitch ?? "on",
         customSkillRoots: settings.customSkillRoots ?? [],
+        agentDraftSave: settings.agentDraftSave ?? "app",
       };
+    },
+    agentDraftSave(): "app" | "typed-name" {
+      return loadSettings(options.home).agentDraftSave ?? "app";
+    },
+    setAgentDraftSave(mode: "app" | "typed-name"): { agentDraftSave: "app" | "typed-name" } {
+      if (mode !== "app" && mode !== "typed-name") throw new PackdeckError("agent draft saving needs app or typed-name");
+      saveSettings(options.home, { ...loadSettings(options.home), agentDraftSave: mode });
+      return { agentDraftSave: mode };
     },
     setBatchLibrarySwitch(enabled: boolean): { batchLibrarySwitch: "on" | "off" } {
       const before = loadSettings(options.home);
