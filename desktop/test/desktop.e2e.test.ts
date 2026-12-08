@@ -3,6 +3,7 @@
 // Set PACKDECK_DESKTOP_EXE to drive a packaged app; otherwise it runs the built dist folder.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -1394,4 +1395,193 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await app2.page.locator('[data-focus-key="skills-tag:workflow"]').click();
   assert.equal(await app2.page.locator(".skill-card").count(), 1);
   await quitWithin(app2, await mainPid(app2), 30_000);
+});
+
+// Stand-ins for the installed Claude Code and Antigravity programs, first in the order the app looks for them, so the
+// app never starts the person's own. Each answers as test/claude-stand-in.ts and test/agy-stand-in.mjs describe; the
+// Claude Code stand-in reads CLAUDE_STAND_IN from tools/claude.env on every run, so a test changes how it answers
+// between Sends. On macOS and Linux they are scripts in the scratch login shell's tools folder. On Windows Packdeck
+// starts only claude.exe and agy.exe, so stand-in-program.cs is built with the .NET Framework compiler and copied
+// under both names, and LOCALAPPDATA moves so Antigravity's own install folder is not searched first.
+function programStandIns(root: string, env: NodeJS.ProcessEnv) {
+  const tools = path.join(root, "tools");
+  fs.mkdirSync(tools, { recursive: true });
+  const repo = path.resolve(desktop, "..", "test");
+  const record = path.join(root, "claude-run.json");
+  const scenario = path.join(root, "agy-scenario.json");
+  const signedInFile = path.join(root, "agy-signed-in");
+  fs.writeFileSync(scenario, JSON.stringify({ log: path.join(root, "agy.log"), signedInFile }));
+  fs.writeFileSync(signedInFile, "yes");
+  const commands = {
+    claude: [process.execPath, "--experimental-strip-types", "--no-warnings", path.join(repo, "claude-stand-in.ts")],
+    agy: [process.execPath, path.join(repo, "agy-stand-in.mjs"), scenario],
+  };
+  if (windows) {
+    const built = path.join(root, "stand-in-program.exe");
+    execFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe"), ["-nologo", `-out:${built}`, path.join(desktop, "test", "stand-in-program.cs")], { stdio: "ignore" });
+    for (const [name, command] of Object.entries(commands)) {
+      fs.copyFileSync(built, path.join(tools, `${name}.exe`));
+      fs.writeFileSync(path.join(tools, `${name}.exe.target`), command.join("\n"));
+    }
+    const pathKey = Object.keys(inherited).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
+    env[pathKey] = `${tools};${inherited[pathKey] ?? ""}`;
+    env.LOCALAPPDATA = path.join(root, "local-app-data");
+  } else {
+    const quote = (word: string) => `'${word.replace(/'/g, "'\\''")}'`;
+    for (const [name, command] of Object.entries(commands)) {
+      fs.writeFileSync(path.join(tools, name), `#!/bin/sh\nset -a\n. ${quote(path.join(tools, `${name}.env`))}\nset +a\nexec ${command.map(quote).join(" ")} "$@"\n`, { mode: 0o755 });
+    }
+    fs.writeFileSync(path.join(tools, "agy.env"), "");
+  }
+  return {
+    record,
+    claude(mode: string) {
+      fs.writeFileSync(path.join(tools, "claude.env"), `CLAUDE_STAND_IN=${mode}\nCLAUDE_STAND_IN_RECORD=${record}\n`);
+    },
+  };
+}
+
+// The split Send button's menu: the first line of each item, which names its route, then Escape to close it.
+async function sendMenu(page: Page): Promise<string[]> {
+  await page.getByRole("button", { name: "Other ways to send" }).click();
+  const menu = page.getByRole("menu");
+  await menu.waitFor();
+  const items = await menu.getByRole("menuitem").evaluateAll((nodes) => nodes.map((node) => (node.querySelector("span") ?? node).textContent ?? ""));
+  await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "detached" });
+  return items;
+}
+
+// Intent: part 4 of the approved AI routes plan, in the real window: Send sits beside Copy prompt for each agent whose
+// route is ready, takes the full request on screen bound to its sha256, shows progress and Cancel, and lands the
+// reply in the same check view as a paste; Antigravity is never offered on a review and an off route never; Settings
+// disconnects and connects Codex with its sign-in link shown as text, and says whether Claude Code and Antigravity
+// are found and signed in. The programs are stand-ins, so no real model or sign-in is used.
+test("the window sends a mix request to Claude Code, cancels a Send, keeps Antigravity off reviews, and disconnects and connects Codex in Settings", { timeout: 300_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
+  const programs = programStandIns(root, env);
+  programs.claude("hang");
+  const engine = engineFromEnv({ ...inherited, ...env });
+  const imported = engine.stageFolder(path.join(root, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
+  engine.confirmDraft(imported.id);
+  engine.createProfile("Source");
+  engine.addToProfile("Source", "matt");
+  const accounts = openAccounts(env.PACKDECK_ACCOUNTS_HOME!, env.PACKDECK_HOME!);
+  accounts.save({ route: "codex", access: "unused-access", refresh: "unused-refresh", expires: Date.now() + 3_600_000, accountId: "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", label: "person@example.com", connectedAt: Date.now() });
+  const { page } = await launch(root, env);
+  const card = page.locator("[aria-label=Request]");
+  const messages = page.locator("#messages");
+
+  // A mix from the Source profile, with the words the request carries.
+  await tab(page, "Profiles");
+  await click(page, "Mix with AI");
+  await page.getByLabel("New profile name").fill("Combined");
+  await page.locator('form[aria-label="New thread"] fieldset [role=checkbox]').first().click();
+  await page.locator('form[aria-label="New thread"] textarea').fill("Reviewing pull requests");
+  await click(page, "Stage mix");
+  await card.getByText(/mix v1/).waitFor();
+  const text = (await card.locator("pre").textContent())!;
+  const sha256 = createHash("sha256").update(text, "utf8").digest("hex");
+  assert.match((await card.textContent())!, new RegExp(`sha256 ${sha256}`));
+  // Codex has a saved sign-in, so it comes first; Claude Code is signed in; Grok Build has none and Antigravity takes mixes.
+  await card.getByRole("button", { name: "Send to Codex" }).waitFor();
+  assert.deepEqual(await sendMenu(page), ["Send to Codex", "Send to Claude Code", "Send to Antigravity", "Copy prompt instead"]);
+  await shot(page, "send-split-button");
+
+  // A Send to a Claude Code that never answers shows its progress and stops on Cancel, applying nothing.
+  await page.getByRole("button", { name: "Other ways to send" }).click();
+  await page.getByRole("menuitem").filter({ hasText: "Send to Claude Code" }).click();
+  const progress = page.locator('[aria-label="Send progress"]');
+  await progress.waitFor();
+  assert.match((await progress.textContent())!, /^Sending to Claude Code · sonnet · \d+ s · Waiting for the reply/);
+  await until("Claude Code to be started", Date.now() + 30_000, () => fs.existsSync(programs.record));
+  await shot(page, "send-progress");
+  await progress.getByRole("button", { name: "Cancel" }).click();
+  await messages.getByText("Send to Claude Code cancelled. Nothing was applied.").waitFor({ timeout: 30_000 });
+  await progress.waitFor({ state: "detached" });
+  const hung = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number };
+  for (const pid of [hung.pid, hung.descendant]) assert.equal(alive(pid), false, `the stand-in's process ${pid} was stopped`);
+  const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
+  assert.equal(engine.inspectDraft(mix.id).selection, null, "the cancelled Send applied nothing");
+  assert.equal(await card.getByRole("button", { name: "Copy prompt" }).isEnabled(), true);
+  await shot(page, "send-cancelled");
+
+  // The same request sent again: the reply lands in the Review exactly as a pasted one would.
+  fs.rmSync(programs.record);
+  programs.claude("signed-in");
+  await card.getByRole("button", { name: "Send to Codex" }).waitFor();
+  await page.getByRole("button", { name: "Other ways to send" }).click();
+  await page.getByRole("menuitem").filter({ hasText: "Send to Claude Code" }).click();
+  await page.getByRole("button", { name: "Save profile", exact: true }).and(page.locator(":not([disabled])")).waitFor({ timeout: 60_000 });
+  assert.equal(await page.locator("#messages .error").count(), 0, await messages.innerText());
+  assert.match(await messages.innerText(), /Sent to Claude Code\. The reply was checked as a pasted one would be\./);
+  assert.equal(JSON.parse(fs.readFileSync(programs.record, "utf8")).stdin, text, "Claude Code was given the request on screen");
+  const sent = engine.inspectDraft(mix.id);
+  assert.deepEqual(sent.selection, ["S1"]);
+  assert.deepEqual(sent.sends.map((send: { route: string; request: { sha256: string } }) => [send.route, send.request.sha256]), [["claude-code", sha256]]);
+  await page.locator('[aria-label="Thread history"]').getByText("Sent to Claude Code (claude-sonnet-5-5); the reply was checked").waitFor();
+  await shot(page, "send-landed");
+
+  // A build request offers Antigravity; its AI security review request does not.
+  await tab(page, "AI Studio");
+  await click(page, "New thread");
+  await click(page, "Build skill");
+  await page.locator('form[aria-label="New thread"] textarea').fill("A skill that writes release notes from the git log");
+  await click(page, "Make request");
+  await card.getByText(/build-skill v\d/).waitFor();
+  // The last Send went to Claude Code, so the split button names it now.
+  await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
+  assert.deepEqual(await sendMenu(page), ["Send to Claude Code", "Send to Codex", "Send to Antigravity", "Copy prompt instead"]);
+  const skill = "---\nname: release-notes\ndescription: Writes release notes from the git log. Use when preparing a release.\n---\n\n# release-notes\n\nGroup the git log by change type.\n";
+  await card.locator("textarea").fill(JSON.stringify({ name: "release-notes", description: "Writes release notes from the git log.", files: [{ path: "release-notes/SKILL.md", text: skill }] }));
+  await click(page, "Check reply");
+  await page.locator("[aria-label=Review]").waitFor();
+  await click(page, "AI security review");
+  await card.getByText(/security-review v\d/).waitFor();
+  await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
+  assert.deepEqual(await sendMenu(page), ["Send to Claude Code", "Send to Codex", "Copy prompt instead"]);
+  await page.getByRole("button", { name: "Other ways to send" }).click();
+  await page.getByRole("menu").waitFor();
+  await shot(page, "send-review-menu");
+  await page.keyboard.press("Escape");
+  assert.equal(fs.existsSync(path.join(root, "agy.log")), false, "offering Antigravity did not start it");
+
+  // Settings: each agent's route, Antigravity's sign-in asked only on Check sign-in, then Codex out and back in.
+  await tab(page, "Settings");
+  const section = page.locator('[aria-label="AI connections"]');
+  const row = (label: string) => section.locator(`tr[aria-label="${label}"]`);
+  await row("Antigravity").waitFor();
+  assert.match((await row("Claude Code").textContent())!, /Found and signed in as person@example\.com/);
+  assert.match((await row("Codex").textContent())!, /readyperson@example\.com/);
+  assert.deepEqual(await row("Claude Code").getByRole("button").allTextContents(), []);
+  assert.match((await row("Antigravity").textContent())!, /Found; press Check sign-in/);
+  await row("Antigravity").getByRole("button", { name: "Check sign-in" }).click();
+  await row("Antigravity").getByText("Found and signed in").waitFor({ timeout: 30_000 });
+  await section.scrollIntoViewIfNeeded();
+  await shot(page, "settings-ai-connections");
+
+  await row("Codex").getByRole("button", { name: "Disconnect" }).click();
+  await row("Codex").getByRole("button", { name: "Connect", exact: true }).waitFor();
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false, "Disconnect removed the saved sign-in");
+  await row("Codex").getByRole("button", { name: "Connect", exact: true }).click();
+  const signIn = page.locator('[aria-label="Codex sign-in"]');
+  await signIn.waitFor();
+  assert.match((await signIn.locator('[aria-label="Sign-in address"]').textContent())!, /^https:\/\/auth\.openai\.com\/oauth\/authorize\?/);
+  assert.equal(await signIn.getByRole("button", { name: "Copy link" }).count(), 1);
+  assert.match(page.url(), /panel\.html$/, "the panel did not open the link");
+  await shot(page, "settings-codex-link");
+  await signIn.getByRole("button", { name: "Cancel" }).click();
+  await messages.getByText("Codex sign-in cancelled. No account was saved.").waitFor({ timeout: 30_000 });
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false, "the cancelled sign-in saved no account");
+  await row("Codex").getByRole("button", { name: "Connect", exact: true }).waitFor();
+
+  // With Codex disconnected, a new mix request no longer offers it.
+  await tab(page, "AI Studio");
+  await page.locator(".list .row-main", { hasText: "Mix: Combined" }).click();
+  await page.locator('input[aria-label="What the profile is for"]').fill("Writing tests");
+  await click(page, "Ask AI to pick");
+  await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
+  assert.deepEqual(await sendMenu(page), ["Send to Claude Code", "Send to Antigravity", "Copy prompt instead"]);
 });

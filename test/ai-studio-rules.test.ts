@@ -7,6 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { saveAllowed, type SaveKind } from "../desktop/src/panel/save-rule.ts";
+import { sendRoutes } from "../desktop/src/panel/send-rule.ts";
+import { sendableAgents } from "../src/ai-runner.ts";
 import { engineFromEnv } from "../src/engine.ts";
 
 // Rule: Save is offered only when a checks report exists, holds no blocker and, for an import or a mix, covers exactly
@@ -80,4 +82,37 @@ test("a revise reply writes a file only inside a skill folder the request showed
     assert.equal(accepted, expected, candidate);
     engine.cancelDraft(draft.id);
   }
+});
+
+// Rule, from part 4 of the approved AI routes plan: a request's Send offers an agent only when that agent's route is
+// ready; a revise request, and a request kept from before Send existed, offer no Send; Antigravity is offered only for
+// a build, plugin build or fix request of a build draft and a mix request of a mix draft, so never for a review; and
+// the split button names the route the last Send took when it is offered, else the first ready one. Bound: every
+// built-in prompt, every draft kind, every state of each of the four routes and every last route (or none).
+test("Send offers only ready routes, never on a revise request and Antigravity only for builds, fixes and mixes, on every case", () => {
+  const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send"];
+  const antigravityTakes = ["build-skill build", "build-plugin build", "fix-findings build", "mix mix"];
+  const agents = [["codex", "Codex", "codex"], ["grok", "Grok Build", "grok"], ["claude", "Claude Code", "claude-code"], ["antigravity", "Antigravity", "antigravity"]] as const;
+  const states = ["ready", "off", "not set up"];
+  let cases = 0;
+  for (const prompt of prompts) {
+    for (const draft of ["build", "import", "mix"]) {
+      const sendable = sendableAgents({ prompt, draft });
+      for (let mask = 0; mask < states.length ** agents.length; mask++) {
+        const routes = agents.map(([agent, label, route], i) => ({ agent, label, route, state: states[Math.floor(mask / states.length ** i) % states.length], model: null }));
+        const allowed = (agent: string) => prompt !== "revise" && (agent !== "antigravity" || antigravityTakes.includes(`${prompt} ${draft}`));
+        const ready = routes.filter((r) => r.state === "ready" && allowed(r.agent));
+        for (const last of [undefined, ...agents.map(([, , route]) => route)]) {
+          const offered = sendRoutes({ ask: {}, sendable }, routes, last);
+          const where = JSON.stringify({ prompt, draft, states: routes.map((r) => r.state), last });
+          assert.deepEqual(offered.map((r) => r.agent).sort(), ready.map((r) => r.agent).sort(), where);
+          const named = ready.find((r) => r.route === last) ?? ready[0];
+          assert.equal(offered[0]?.agent, named?.agent, where);
+          assert.deepEqual(sendRoutes({ sendable }, routes, last), [], `a request with no ask has no Send: ${where}`);
+          cases++;
+        }
+      }
+    }
+  }
+  assert.equal(cases, 8 * 3 * 81 * 5);
 });
