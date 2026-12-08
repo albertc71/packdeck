@@ -518,18 +518,25 @@ test("Git runs no hooks, LFS filters, credential helpers or submodules that the 
     assert.equal(words.some((word) => /^(submodule|clone|credential|lfs)$/.test(word)), false, child);
   }
   const files = path.join(env.PACKDECK_HOME, "drafts", draft.id, "files");
-  // The link check only proves something where Git can write links: a control clone with links
-  // on shows whether this computer can. Its checkout fails where links are refused, as on Windows
-  // without Developer Mode, and the fixture's LFS attributes are kept from running anything.
+  // The link check only proves something where Git can write links: a control checkout with links
+  // on shows whether this computer can. It fails where links are refused, as on Windows without
+  // Developer Mode, and the fixture's LFS attributes are kept from running anything. It checks the
+  // fixture's commit out in place rather than cloning it: Git for Windows starts a local clone's
+  // upload-pack through its MSYS2 shell, which a loaded computer can fail to start, and the clone
+  // then fails with "Could not read from remote repository" without answering the question.
   const control = path.join(dir, "control");
+  fs.mkdirSync(control);
   const empty = path.join(dir, "empty.gitconfig");
   fs.writeFileSync(empty, "");
-  const cloned = spawnSync("git", ["-c", "core.symlinks=true", "clone", "--quiet", repo, control], { encoding: "utf8", env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: empty } });
-  if (cloned.status === 0) {
+  const controlGit = (args: string[]) => spawnSync("git", ["-c", "core.symlinks=true", ...args], { encoding: "utf8", env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: dir, USERPROFILE: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: empty, GIT_DIR: path.join(repo, ".git"), GIT_WORK_TREE: control, GIT_INDEX_FILE: path.join(dir, "control.index") } });
+  const read = controlGit(["read-tree", "HEAD"]);
+  assert.equal(read.status, 0, read.stderr);
+  const checkedOut = controlGit(["checkout-index", "--all"]);
+  if (checkedOut.status === 0) {
     assert.equal(fs.lstatSync(path.join(control, "skills", "tdd", "reference.md")).isSymbolicLink(), true);
     assert.equal(fs.lstatSync(path.join(files, "skills", "tdd", "reference.md")).isFile(), true);
   } else {
-    assert.match(cloned.stderr, /unable to create symlink/, cloned.stderr);
+    assert.match(checkedOut.stderr, /unable to create symlink/, checkedOut.stderr);
     t.diagnostic("Git cannot write links on this computer, so the plain-file check proves nothing here");
   }
   assert.equal(fs.readFileSync(path.join(files, "skills", "tdd", "reference.md"), "utf8"), "SKILL.md");
