@@ -157,8 +157,10 @@ export function apply(
 // A switch, removal or deny has already taken effect when this runs, so an audit that fails is named beside that
 // result rather than hiding it.
 // unverified names generated plugins Restore left at their names because it could not verify them: what they hold is
-// named, never with advice to remove or reinstall them.
-export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], verified?: Verified[], unverified: string[] = []): string[] {
+// named, never with advice to remove or reinstall them. unfinished names the generated plugins folder when Restore
+// stopped before it had looked at every plugin there: some may have been changed and some not, so nothing in it is
+// said to be left as it was.
+export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], verified?: Verified[], unverified: string[] = [], unfinished?: string): string[] {
   try {
     const items = activeCopies(home, homes, approvals, inventory, profiles);
     if (verified === undefined) return items.map(activeLine);
@@ -183,6 +185,7 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
       }
       return answer;
     };
+    const partly = (item: { where: string; copy?: string }) => unfinished !== undefined && (inside(item, unfinished) || underAlias(item, unfinished) !== "different");
     const left = (item: { where: string; copy?: string }) => unverified.some((folder) => inside(item, folder) || underAlias(item, folder) === "same");
     const maybeLeft = (item: { where: string; copy?: string }) => unverified.some((folder) => underAlias(item, folder) === "unchecked");
     // A copy is told to be reinstalled, by the command or in general, only when its plugin and home still check out and
@@ -197,6 +200,7 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
     const lines = items.map((item) => {
       if (item.unverified) return `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds`;
       if (item.kept) return keptLine(item);
+      if (partly(item) && !left(item)) return `${item.id} is still in ${item.where}; Packdeck did not finish rewriting its generated plugins, so it gives no advice for it`;
       if (left(item)) return `${item.id} is still in ${item.where}; Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there`;
       if (maybeLeft(item)) return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is a generated plugin it left as it is, so it gives no advice for it`;
       if (whole.some((entry) => inside(item, entry.copy))) return activeLine(item);
@@ -206,7 +210,7 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
     return [...advice, ...lines];
   } catch (error) {
     // The generated plugins Restore left are named without the audit, which is what failed.
-    return [`the agents' copies could not be checked: ${errorMessage(error)}`, ...unverified.map((folder) => `Packdeck left ${folder} as it is, since it could not verify it as what Packdeck published there; it may still hold hooks or tool servers`)];
+    return [`the agents' copies could not be checked: ${errorMessage(error)}`, ...unverified.map((folder) => `Packdeck left ${folder} as it is, since it could not verify it as what Packdeck published there; it may still hold hooks or tool servers`), ...(unfinished === undefined ? [] : [`Packdeck did not finish rewriting or checking its generated plugins in ${unfinished}; some may have been changed and they may still hold hooks or tool servers`])];
   }
 }
 
@@ -313,8 +317,8 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   const cleaned: string[] = [];
   // Nothing is written through a link or a home that moved: the generated plugins would be changed where they are not.
   const plugins = path.join(homePlace, "generated", "marketplace", "plugins");
-  // False until the rewrite has looked at every generated plugin: a failure before then leaves plugins it never checked,
-  // which are named as left, never with advice to remove them.
+  // False until the rewrite has looked at every generated plugin: a failure before then may leave some plugins changed
+  // and others never checked, so the folder is named as not finished, never with advice to remove what is in it.
   let rewritten = false;
   try {
     // Each plugin folder, and each place in it or in Packdeck's record that Restore reads or changes, checked where it is
@@ -351,7 +355,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
     assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
     return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, verified, cleaned, unverified, profiles)], profiles };
   } catch (error) {
-    const left = stillActive(home, options.homes, [], new Map(), profiles, verified, rewritten ? unverified : [...unverified, plugins]);
+    const left = stillActive(home, options.homes, [], new Map(), profiles, verified, unverified, rewritten ? undefined : plugins);
     const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
     if (said.length + left.length > 0 && error instanceof Error) error.message += `; ${[...said, ...left].join("; ")}`;
     // Every yes went before anything could fail, and a failure says so apart from the cleanup it stopped.
@@ -1609,9 +1613,10 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
         }
         return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files);
       } catch (error) {
-        // A plugin Restore did not finish is one Packdeck left, whatever stopped it, so no audit advises removing it.
-        if (route) route.unverified?.push(path.join(home, "generated", "marketplace", "plugins", slug));
+        // Any other failure stops the rewrite part way through this plugin; Restore then names the whole generated
+        // plugins folder as not finished, so this plugin is not said to be left as it was.
         if (!(route && error instanceof RouteChanged)) throw error;
+        route.unverified?.push(path.join(home, "generated", "marketplace", "plugins", slug));
         kept?.delete(slug);
         route.skipped.push(`${slug} (${ROUTE_CAUSES[error.cause]}${error.cleanup === undefined ? "" : `; ${error.cleanup}`})`);
         return [];

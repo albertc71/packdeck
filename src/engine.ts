@@ -930,16 +930,19 @@ export function openEngine(options: EngineOptions) {
       let failed: ReturnType<typeof restoreAllQuarantined>["failed"];
       try {
         // The profiles are switched off only while the file still holds the very profiles Restore checked and cleaned
-        // from; otherwise the cleanup above stands and the rest is said to be undone.
+        // from; otherwise the cleanup above stands and the rest is said to be undone. The check runs once the switched-off
+        // profiles are written aside, just before they replace the file, so only an edit landing between that read and
+        // the replacement itself can still be lost.
         const partial = (why: string) => new PackdeckError(`every yes for hooks and tool servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: ${why}`);
-        let now: typeof profiles;
-        try {
-          now = loadProfiles(options.home);
-        } catch (error) {
-          throw partial(`Packdeck could not read its profiles again (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))})`);
-        }
-        if (JSON.stringify(now) !== JSON.stringify(profiles)) throw partial("its profiles changed while Restore ran");
-        saveProfiles(options.home, profiles.map((profile) => ({ ...profile, on: false })));
+        saveProfiles(options.home, profiles.map((profile) => ({ ...profile, on: false })), () => {
+          let now: typeof profiles;
+          try {
+            now = loadProfiles(options.home);
+          } catch (error) {
+            throw partial(`Packdeck could not read its profiles again (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))})`);
+          }
+          if (JSON.stringify(now) !== JSON.stringify(profiles)) throw partial("its profiles changed while Restore ran");
+        });
         saveSwitches(options.home, []);
         failed = restoreAllQuarantined(options.home, current.allowRoots).failed;
       } catch (error) {
