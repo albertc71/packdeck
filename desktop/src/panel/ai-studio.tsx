@@ -3,20 +3,22 @@
 // blocker stands. The panel itself reaches no network: a link is fetched by the engine through the request table.
 import * as React from "react"
 
-import { ChevronDownIcon, CopyIcon, FileIcon, LinkIcon, PlusIcon, ShuffleIcon, SparklesIcon, Trash2Icon, XIcon } from "@/components/icons"
+import { ChevronDownIcon, CopyIcon, FileIcon, LinkIcon, PlusIcon, SendIcon, ShuffleIcon, SparklesIcon, Trash2Icon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { ButtonGroup } from "@/components/ui/button-group"
 import { Card } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
 import { count, OPEN_DRAFT, request, timeLeft, type DraftSummary } from "./model"
-import { usePanel, type Compose } from "./panel-state"
+import { usePanel, type Compose, type Sending } from "./panel-state"
 import { saveAllowed } from "./save-rule"
+import { sendRoutes, type SendRoute } from "./send-rule"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
 
 export const AGENT_CHOICES = [["claude", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"], ["grok", "Grok Build"]] as const
@@ -35,7 +37,10 @@ const COMPOSE: Array<[Compose, string, React.ComponentType]> = [
 // current folder is not one: the engine's process has no folder the person chose.
 const LOCAL_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/])/
 
-type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; bytes: number; text: string; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
+type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; bytes: number; text: string; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]
+  // What the request was rendered from and the agents a Send may take it to; a request kept before Send has neither.
+  ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string }; sendable?: string[]
+}
 type Message = RequestMessage
   | { role: "reply"; at: number; kind: "reply" | "security" | "compatibility"; text: string; accepted: boolean; error?: string }
   | { role: "event"; at: number; text: string }
@@ -316,8 +321,15 @@ function ThreadView({ id }: { id: string }) {
 
 // The request exactly as it leaves: its prompt and version, size, digest, the files it carries and its whole text.
 function RequestCard({ id, message, onChecked }: { id: string; message: RequestMessage; onChecked: () => void }) {
-  const { state, set, run } = usePanel()
+  const { state, set, run, actions } = usePanel()
   const [reply, setReply] = React.useState("")
+  const sendable = Boolean(message.ask && message.sendable?.length)
+  React.useEffect(() => { if (sendable) void actions.loadRoutes() }, [sendable])
+  // The split button names the route the newest Send took, else the first ready one.
+  const lastRoute = [...state.drafts].sort((a, b) => b.updatedAt - a.updatedAt).find((d) => d.route !== "Copy and paste")?.route
+  const offered = sendRoutes(message, state.routes, lastRoute)
+  const sending = state.sending[id]
+  const send = (route: SendRoute) => void actions.send(id, message, route).then((checked) => { if (checked) onChecked() })
   const copy = async () => {
     try { await navigator.clipboard.writeText(message.text); set({ notice: "Copied the request. Paste the AI's whole reply below." }) }
     catch (error) { set({ error: (error as Error)?.message || String(error) }) }
@@ -336,8 +348,30 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
         <Cap>Request</Cap>
         <Badge variant="secondary" className="font-mono text-[10.5px]">{`${message.prompt.id} v${message.prompt.version}`}</Badge>
         <span className="text-xs text-muted-foreground">{bytes(message.bytes)}</span>
-        <Button className="ml-auto" size="sm" data-focus-key="copy-prompt" onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy prompt</Button>
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {sendable && state.routes === null && !state.routesError ? <span role="status" className="text-xs text-muted-foreground">Checking Send routes…</span> : null}
+          {offered.length && !sending ? (
+            <ButtonGroup aria-label="Send">
+              <Button size="sm" data-focus-key="send" onClick={() => send(offered[0])}><SendIcon data-icon="inline-start" />{`Send to ${offered[0].label}`}</Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger render={<Button size="sm" aria-label="Other ways to send" className="px-1.5" />}><ChevronDownIcon /></DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-60">
+                  {offered.map((r) => (
+                    <DropdownMenuItem key={r.agent} onClick={() => send(r)} className="flex-col items-start gap-0">
+                      <span>{`Send to ${r.label}`}</span>
+                      <span className="text-xs text-muted-foreground">{r.model ?? `${r.label} chooses the model`}</span>
+                    </DropdownMenuItem>
+                  ))}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onClick={() => void copy()}><CopyIcon />Copy prompt instead</DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </ButtonGroup>
+          ) : null}
+          <Button variant={offered.length ? "outline" : "default"} size="sm" data-focus-key="copy-prompt" disabled={Boolean(sending)} onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy prompt</Button>
+        </div>
       </div>
+      {sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend(id)} /> : null}
       <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${message.sha256}`}</div>
       <div className="text-xs">
         <b>What leaves: </b>
@@ -352,10 +386,28 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
       <pre aria-label="Request text" tabIndex={0} className="max-h-[320px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{message.text}</pre>
       <label className="flex flex-col gap-1.5 text-xs font-medium">
         Paste the reply
-        <Textarea rows={5} value={reply} disabled={state.busy} onChange={(e) => setReply(e.target.value)} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />
+        <Textarea rows={5} value={reply} disabled={state.busy || Boolean(sending)} onChange={(e) => setReply(e.target.value)} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />
       </label>
-      <div><Button size="sm" data-focus-key="check-reply" disabled={state.busy} onClick={check}>Check reply</Button></div>
+      <div><Button size="sm" data-focus-key="check-reply" disabled={state.busy || Boolean(sending)} onClick={check}>Check reply</Button></div>
     </Card>
+  )
+}
+
+// A running Send: where it went, the model, how long it has waited and its one stage, as the engine reports no
+// steps between handing the request over and checking the reply.
+function SendProgress({ sending, onCancel }: { sending: Sending; onCancel: () => void }) {
+  const [now, setNow] = React.useState(Date.now())
+  React.useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer) }, [])
+  const seconds = Math.max(0, Math.floor((now - sending.startedAt) / 1000))
+  return (
+    <div role="status" aria-label="Send progress" className="flex flex-wrap items-center gap-2.5 rounded-md bg-muted px-3 py-2 text-xs">
+      <Spinner className="size-4" />
+      <span className="min-w-0 flex-1">
+        <b className="font-semibold">{`Sending to ${sending.label}`}</b>
+        {` · ${sending.model ?? `${sending.label} chooses the model`} · ${seconds} s · ${sending.cancelling ? "Cancelling…" : "Waiting for the reply; it is checked as a pasted one would be"}`}
+      </span>
+      <Button variant="outline" size="sm" data-focus-key="cancel-send" disabled={sending.cancelling} onClick={onCancel}>Cancel</Button>
+    </div>
   )
 }
 

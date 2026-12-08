@@ -3,6 +3,8 @@ import { engineFromEnv } from "./engine.ts";
 import { EFFECTS } from "./apply.ts";
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
+import { AGENT_LABELS, sendableAgents, type AgentId } from "./ai-runner.ts";
+import type { RequestAsk } from "./threads.ts";
 import type { HarnessId } from "./types.ts";
 
 type Engine = ReturnType<typeof engineFromEnv>;
@@ -71,8 +73,9 @@ function replyText(reply: unknown): string {
   try { return JSON.stringify(reply) ?? ""; } catch { return ""; }
 }
 
-// What a draft's thread keeps of a request: the text exactly as shown, with its digest and what it shares.
-function requestMessage(request: unknown) {
+// What a draft's thread keeps of a request: the text exactly as shown, with its digest and what it shares, what it
+// was made with and the agents a Send may take it to.
+function requestMessage(request: unknown, ask: RequestAsk, draft: string | undefined) {
   const shown = request as { kind?: string; prompt?: { id: string; version: number; text: string }; sha256?: string; shared?: { path: string; bytes: number }[]; omitted?: { path: string; reason: string }[] };
   if (!shown?.prompt || typeof shown.sha256 !== "string") return null;
   return {
@@ -84,6 +87,8 @@ function requestMessage(request: unknown) {
     text: shown.prompt.text,
     shared: shown.shared ?? [],
     omitted: shown.omitted ?? [],
+    ask,
+    sendable: draft ? sendableAgents({ prompt: shown.prompt.id, draft }) : [],
   };
 }
 
@@ -132,10 +137,13 @@ export function createPanelRequests(engine = engineFromEnv()) {
   const signIns = signInSessions(engine);
   const imports = importSessions(engine);
   const sends = new Map<AbortController, Promise<unknown>>();
+  // A Send the panel named, so its Cancel stops that Send alone and leaves the draft for another try.
+  const named = new Map<string, AbortController>();
   // Kept for the quit whenever it comes, even after its Send has already answered: a program may still run.
   let unconfirmed: StopNotConfirmed | null = null;
-  async function tracked<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  async function tracked<T>(work: (signal: AbortSignal) => Promise<T>, name?: string): Promise<T> {
     const controller = new AbortController();
+    if (name !== undefined) named.set(name, controller);
     const running = work(controller.signal);
     sends.set(controller, running.catch((error) => {
       if (error instanceof StopNotConfirmed) unconfirmed ??= error;
@@ -144,6 +152,7 @@ export function createPanelRequests(engine = engineFromEnv()) {
       return await running;
     } finally {
       sends.delete(controller);
+      if (name !== undefined && named.get(name) === controller) named.delete(name);
     }
   }
   // Each pasted reply is kept on its thread whether the engine takes it or refuses it, with the reason.
@@ -221,7 +230,8 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.draft.request": ({ id, text, fix, revise, review }: { id: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility" }) => {
       engine.threads.ensure(id);
       const request = engine.draftRequest(id, text, { fix, revise, review });
-      const message = requestMessage(request);
+      const ask: RequestAsk = { ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}) };
+      const message = requestMessage(request, ask, engine.threads.get(id)?.kind);
       if (message) engine.threads.add(id, message);
       return request;
     },
@@ -261,9 +271,28 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.account.connect.paste": ({ session, address }: { session: string; address: string }) => signIns.paste(session, address),
     "packdeck.account.connect.wait": ({ session }: { session: string }) => signIns.wait(session),
     "packdeck.account.connect.cancel": ({ session }: { session: string }) => signIns.cancel(session),
-    // The same text, fix or review as packdeck.draft.request, which render the request again for its sha256.
-    "packdeck.send": ({ id, agent, request, text, fix, review, model }: { id: string; agent: string; request: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string }) =>
-      tracked((signal) => engine.send(id, { agent, sha256: request, text, fix, review, model, signal })),
+    // The same text, fix or review as packdeck.draft.request, which render the request again for its sha256. send
+    // names the Send for packdeck.send.cancel. The thread notes the Send and how it ended; the reply itself lands on
+    // the draft through the same validate or check step as a pasted one.
+    "packdeck.send": async ({ id, agent, request, text, fix, review, model, send }: { id: string; agent: string; request: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; send?: string }) => {
+      engine.threads.ensure(id);
+      const label = AGENT_LABELS[agent as AgentId] ?? agent;
+      try {
+        const result = await tracked((signal) => engine.send(id, { agent, sha256: request, text, fix, review, model, signal }), send);
+        engine.threads.add(id, { role: "event", text: `Sent to ${label} (${result.send.model}); the reply was checked` });
+        return result;
+      } catch (error) {
+        engine.threads.add(id, { role: "event", text: `Send to ${label} stopped: ${failure(error)}` });
+        throw error;
+      }
+    },
+    "packdeck.send.cancel": ({ send }: { send: string }) => {
+      const controller = named.get(send);
+      controller?.abort();
+      return { cancelled: controller !== undefined };
+    },
+    // Asks the installed Antigravity program whether it is signed in, so a quit stops it as it stops a Send.
+    "packdeck.account.antigravity": () => tracked((signal) => engine.antigravityStatus(signal)),
     // Asked when the app quits: a Send, sign-in or import stops at once and applies nothing. The answer comes only
     // after each has finished stopping, so the quit never ends one halfway through writing an account or
     // draft; settings changes, which must not be cut off, keep the quit waiting on their own. When Packdeck

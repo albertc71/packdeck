@@ -4,11 +4,18 @@
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import { isRoute, type AccountStore, type RouteId } from "./accounts.ts";
 import { errorCode, freshAccount, PROVIDER_ENDPOINTS, readLimited, stopReason, type Endpoints } from "./sign-in.ts";
-import { antigravitySend, type AgyProgram, type SendPurpose } from "./antigravity.ts";
+import { antigravityAllows, antigravitySend, type AgyProgram, type SendPurpose } from "./antigravity.ts";
 import { CLAUDE_DEFAULT_MODEL, claudeState, sendWithClaude, type ClaudeProgram } from "./claude-code.ts";
 
 export type AgentId = "codex" | "grok" | "claude" | "antigravity";
 export const AGENTS: AgentId[] = ["codex", "grok", "claude", "antigravity"];
+
+// The agents a Send may take a request to, by the built-in prompt it was rendered from and its draft's kind. A revise
+// request has no Send; Antigravity takes only what antigravityAllows names, as its backend refuses the rest.
+export function sendableAgents(purpose: SendPurpose): AgentId[] {
+  if (purpose.prompt === "revise") return [];
+  return AGENTS.filter((agent) => agent !== "antigravity" || antigravityAllows(purpose));
+}
 
 // One default per route: each provider's current general model for one-shot text, at medium cost and speed.
 export const DEFAULT_MODELS: Record<RouteId, string> = {
@@ -16,7 +23,7 @@ export const DEFAULT_MODELS: Record<RouteId, string> = {
   grok: "grok-4.7",
 };
 
-const LABELS: Record<AgentId, string> = { codex: "Codex", grok: "Grok Build", claude: "Claude Code", antigravity: "Antigravity" };
+export const AGENT_LABELS: Record<AgentId, string> = { codex: "Codex", grok: "Grok Build", claude: "Claude Code", antigravity: "Antigravity" };
 const SIGN_INS: Record<RouteId, string> = { codex: "ChatGPT, through the Codex program's sign-in", grok: "SuperGrok or X, through xAI's device code sign-in" };
 
 // The largest reply any built-in prompt allows, with room for JSON escaping; the draft's own validate step
@@ -84,7 +91,7 @@ export function createRunner(options: RunnerOptions) {
   // program, so a listing never starts it.
   const antigravityRoute = (): RouteState => {
     const found = options.agy?.() ?? null;
-    const base = { agent: "antigravity" as const, label: LABELS.antigravity, route: "antigravity" as const, model: null, account: null, signIn: "Your Google sign-in in the installed Antigravity program; Packdeck holds none" };
+    const base = { agent: "antigravity" as const, label: AGENT_LABELS.antigravity, route: "antigravity" as const, model: null, account: null, signIn: "Your Google sign-in in the installed Antigravity program; Packdeck holds none" };
     if (!found) return { ...base, state: "off", note: "The Antigravity program (agy) was not found; install Antigravity to Send through it" };
     try {
       const store = options.accounts();
@@ -103,10 +110,10 @@ export function createRunner(options: RunnerOptions) {
       return AGENTS.map((agent): RouteState => {
         if (agent === "antigravity") return antigravityRoute();
         if (agent === "claude") {
-          return { agent, label: LABELS[agent], route: "claude-code", state: claude.state, model: CLAUDE_DEFAULT_MODEL, account: claude.account, signIn: "Your Claude plan, through Claude Code's own sign-in", note: claude.note };
+          return { agent, label: AGENT_LABELS[agent], route: "claude-code", state: claude.state, model: CLAUDE_DEFAULT_MODEL, account: claude.account, signIn: "Your Claude plan, through Claude Code's own sign-in", note: claude.note };
         }
         if (!isRoute(agent)) {
-          return { agent, label: LABELS[agent], route: "claude-code", state: "not set up", model: null, account: null, signIn: null, note: "Send through this agent is not set up yet; copy the request instead" };
+          return { agent, label: AGENT_LABELS[agent], route: "claude-code", state: "not set up", model: null, account: null, signIn: null, note: "Send through this agent is not set up yet; copy the request instead" };
         }
         let account = null;
         let note = `No Packdeck sign-in; run packdeck account connect ${agent}`;
@@ -120,7 +127,7 @@ export function createRunner(options: RunnerOptions) {
         }
         return {
           agent,
-          label: LABELS[agent],
+          label: AGENT_LABELS[agent],
           route: agent,
           state: account ? "ready" : "off",
           model: DEFAULT_MODELS[agent],
@@ -160,7 +167,7 @@ export function createRunner(options: RunnerOptions) {
           },
         };
       }
-      if (!isRoute(agent)) throw new PackdeckError(`Send through ${LABELS[agent as AgentId]} is not set up yet; copy the request instead`);
+      if (!isRoute(agent)) throw new PackdeckError(`Send through ${AGENT_LABELS[agent as AgentId]} is not set up yet; copy the request instead`);
       const store = options.accounts();
       if (!store || !store.read(agent)) throw new PackdeckError(`the ${agent} route is off: no Packdeck sign-in; run packdeck account connect ${agent}`);
       return {
