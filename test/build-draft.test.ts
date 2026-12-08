@@ -20,6 +20,11 @@ import { getPrompt } from "../src/prompts.ts";
 
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/cli.ts");
 
+// The deadline on a child that times screening shapes only stops a shape that never ends. On a busy PC a process can
+// take seconds to start or to get its turn, so each shape's limit is on the processor time its screening used, not
+// on the time that passed.
+const SCREENING_DEADLINE_MS = 60_000;
+
 function workspace(t: import("node:test").TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-build-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -245,13 +250,15 @@ const shapes = {
 };
 const result = {};
 for (const [name, text] of Object.entries(shapes)) {
-  const began = performance.now();
+  const began = process.cpuUsage();
   result[name] = { bytes: Buffer.byteLength(text), same: withoutLocalPaths(text, process.argv[1]) === text, ambiguous: ambiguousPathIn(text) };
-  result[name].slow = performance.now() - began > 3000;
+  const used = process.cpuUsage(began);
+  result[name].slow = (used.user + used.system) / 1000 > 3000;
 }
 process.stdout.write(JSON.stringify(result));`;
-  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", screen, os.tmpdir()], { encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" });
-  assert.equal(child.error, undefined, "screening finished within 20 seconds");
+  // Each shape uses under 300 ms of processor time on a busy PC.
+  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", screen, os.tmpdir()], { encoding: "utf8", timeout: SCREENING_DEADLINE_MS, killSignal: "SIGKILL" });
+  assert.equal(child.error, undefined, "screening finished before the deadline");
   assert.equal(child.status, 0, child.stderr);
   const shape = { bytes: 128 * 1024, same: true, ambiguous: false, slow: false };
   assert.deepEqual(JSON.parse(child.stdout), { blankLines: shape, indentedLines: shape, bareQuotes: shape, openPreInList: shape, openPreInQuotes: shape, openPreInBlankList: shape, sameLineOpeners: shape, splitClosers: shape, quotedSplitClosers: shape });
@@ -282,11 +289,12 @@ const shapes = {
 const name = process.argv[2];
 if (name === undefined) process.stdout.write(JSON.stringify(Object.keys(shapes)));
 else {
-  const began = performance.now();
+  const began = process.cpuUsage();
   const result = { screened: withoutLocalPaths(shapes[name], process.argv[1]).length > 0, ambiguous: ambiguousPathIn(shapes[name]) };
-  process.stdout.write(JSON.stringify({ ...result, ms: performance.now() - began }));
+  const used = process.cpuUsage(began);
+  process.stdout.write(JSON.stringify({ ...result, ms: (used.user + used.system) / 1000 }));
 }`;
-  const run = (name?: string) => spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", screen, os.tmpdir(), ...(name === undefined ? [] : [name])], { encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL" });
+  const run = (name?: string) => spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", screen, os.tmpdir(), ...(name === undefined ? [] : [name])], { encoding: "utf8", timeout: SCREENING_DEADLINE_MS, killSignal: "SIGKILL" });
   const listed = run();
   assert.equal(listed.status, 0, listed.stderr);
   // Each shape runs in a process of its own, so one that rereads its input is named instead of stopping the others.
@@ -299,10 +307,10 @@ else {
   const held = { screened: true, ambiguous: true };
   const free = { screened: true, ambiguous: false };
   assert.deepEqual(Object.fromEntries(Object.entries(results).map(([name, { ms, ...rest }]) => [name, rest])), { paddedDestination: held, paddedTitle: held, localOpeners: held, plainOpeners: free, references: free, openParens: free, openParensBetween: free, codeBrackets: held, wrapped: held, wrappedQuoted: held, quotedWrappedLinks: free, longRun: free, shortQuotedLinks: held, unfinishedPlain: free });
-  // Each shape costs under 150 ms here when destinations, titles and quote prefixes are read once. Rereading quote context
-  // from the file start slows shortQuotedLinks and quotedWrappedLinks past a second; rereading an unfinished
-  // destination slows unfinishedPlain, longRun and openParensBetween past five.
-  assert.deepEqual(Object.entries(results).filter(([, { ms }]) => ms >= 600).map(([name]) => name), []);
+  // Each shape uses under 400 ms of processor time on a busy PC when destinations, titles and quote prefixes are read
+  // once. Rereading quote context from the file start takes shortQuotedLinks and quotedWrappedLinks past three
+  // seconds there; rereading an unfinished destination takes unfinishedPlain, longRun and openParensBetween past five.
+  assert.deepEqual(Object.entries(results).filter(([, { ms }]) => ms >= 1000).map(([name]) => name), []);
 });
 
 // A settings key's value may sit on a later line, so the line after each key is looked up; copying the rest of the
@@ -315,11 +323,12 @@ const shapes = { lineFeeds: fill("pwd=*\\n"), carriageReturns: fill("pwd=*\\r"),
 const name = process.argv[1];
 if (name === undefined) process.stdout.write(JSON.stringify(Object.keys(shapes)));
 else {
-  const began = performance.now();
+  const began = process.cpuUsage();
   const credential = credentialIn(shapes[name], "settings/app.properties");
-  process.stdout.write(JSON.stringify({ credential, ms: performance.now() - began }));
+  const used = process.cpuUsage(began);
+  process.stdout.write(JSON.stringify({ credential, ms: (used.user + used.system) / 1000 }));
 }`;
-  const run = (name?: string) => spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", screen, ...(name === undefined ? [] : [name])], { encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL" });
+  const run = (name?: string) => spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", screen, ...(name === undefined ? [] : [name])], { encoding: "utf8", timeout: SCREENING_DEADLINE_MS, killSignal: "SIGKILL" });
   const listed = run();
   assert.equal(listed.status, 0, listed.stderr);
   const results: Record<string, { credential: boolean; ms: number }> = {};
@@ -330,8 +339,9 @@ else {
   // A value of asterisks alone, as in pwd=*, is a placeholder, so every shape is clean.
   assert.deepEqual(Object.fromEntries(Object.entries(results).map(([name, { credential }]) => [name, credential])), { lineFeeds: false, carriageReturns: false, both: false });
   // Each shape is timed on its own, so one that walks the lines after every key again is named instead of hiding in a
-  // total; finding each key's next line in one pass keeps every shape well under the limit.
-  assert.deepEqual(Object.entries(results).filter(([, { ms }]) => ms >= 400).map(([name]) => name), []);
+  // total. Finding each key's next line in one pass keeps each shape under 300 ms of processor time on a busy PC;
+  // copying the rest of the file for every key takes lineFeeds and carriageReturns past a second there.
+  assert.deepEqual(Object.entries(results).filter(([, { ms }]) => ms >= 500).map(([name]) => name), []);
 });
 
 test("a saved reply is reported saved even when what an earlier validate left cannot be removed", (t) => {
