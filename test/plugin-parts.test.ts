@@ -101,6 +101,30 @@ function listFiles(directory: string): string[] {
     .sort();
 }
 
+// Claude Code reads a quoted comma list of tools as the same names as the unquoted one, and Antigravity skips a
+// subagent whose tools are any one-line string, so the quoted forms are written as the same list too.
+test("a subagent's quoted comma list of tools is written as a list of the same names", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const kit = path.join(root, "toolkit");
+  fs.cpSync(toolkit, kit, { recursive: true });
+  const reviewer = path.join(kit, "agents", "code-reviewer.md");
+  const source = fs.readFileSync(reviewer, "utf8");
+  assert.match(source, /^tools: Read, Grep, Glob$/m);
+  fs.writeFileSync(reviewer, source.replace("tools: Read, Grep, Glob", 'tools: "Read, Grep, Glob"'));
+  const planner = "---\nname: planner\ndescription: Plans the change.\ntools: 'Read, Bash(git log:*)'\n---\n\nYou plan changes.\n";
+  fs.writeFileSync(path.join(kit, "agents", "planner.md"), planner);
+  const homes = defaultHomes(path.join(root, "user"));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const pack = engine.add(kit);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const agents = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work", "agents");
+  assert.equal(fs.readFileSync(path.join(agents, "code-reviewer.md"), "utf8"), source.replace("tools: Read, Grep, Glob", 'tools: ["Read", "Grep", "Glob"]'));
+  assert.equal(fs.readFileSync(path.join(agents, "planner.md"), "utf8"), planner.replace("tools: 'Read, Bash(git log:*)'", 'tools: ["Read", "Bash(git log:*)"]'));
+});
+
 test("a whole pack brings its commands and subagents, and Codex gets each command as a skill", (t) => {
   const { engine, pack, plugin, files } = setup(t);
   engine.createProfile("Work");
