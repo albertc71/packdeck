@@ -131,15 +131,18 @@ export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrou
 // there leaves the file as it is.
 export function atomicWrite(file: string, contents: string, confirm?: () => void): void {
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
-  let renamed = false;
   try {
     fs.writeFileSync(temporary, contents, { flag: "wx" });
     confirm?.();
     fs.renameSync(temporary, file);
-    renamed = true;
-  } finally {
-    // Once renamed, the file is written: a later step must not report the write as failed, since a caller would
-    // then undo what the new file already names.
-    if (!renamed) fs.rmSync(temporary, { force: true });
+  } catch (error) {
+    // Once renamed, the file is written and nothing above throws, so only a write that did not happen is cleaned up.
+    // The reason it did not happen stays the error; a copy left aside is named beside it.
+    try {
+      fs.rmSync(temporary, { force: true });
+    } catch (cleanup) {
+      if (error instanceof Error) error.message += `; ${path.basename(temporary)} was left beside ${path.basename(file)}: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
+    }
+    throw error;
   }
 }

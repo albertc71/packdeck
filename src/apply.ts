@@ -7,7 +7,7 @@ import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./appr
 import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
 import { assignmentValue, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
@@ -157,10 +157,12 @@ export function apply(
 // A switch, removal or deny has already taken effect when this runs, so an audit that fails is named beside that
 // result rather than hiding it.
 // unverified names generated plugins Restore left at their names because it could not verify them: what they hold is
-// named, never with advice to remove or reinstall them. unfinished names the generated plugins folder when Restore
-// stopped before it had looked at every plugin there: some may have been changed and some not, so nothing in it is
-// said to be left as it was.
-export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], verified?: Verified[], unverified: string[] = [], unfinished?: string): string[] {
+// named, never with advice to remove or reinstall them. unfinished names each folder Restore began to change and did
+// not finish - a generated plugin it stopped in, or the whole generated plugins folder when it stopped before it had
+// looked at every plugin there - so nothing in it is said to be left as it was, and each is named whether or not the
+// audit finds anything in it.
+export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], verified?: Verified[], unverified: string[] = [], unfinished: string[] = []): string[] {
+  const unfinishedLines = unfinished.map((folder) => `Packdeck did not finish rewriting or checking ${folder}; parts of it may have been changed and it may still hold hooks or tool servers`);
   try {
     const items = activeCopies(home, homes, approvals, inventory, profiles);
     if (verified === undefined) return items.map(activeLine);
@@ -185,7 +187,7 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
       }
       return answer;
     };
-    const partly = (item: { where: string; copy?: string }) => unfinished !== undefined && (inside(item, unfinished) || underAlias(item, unfinished) !== "different");
+    const partly = (item: { where: string; copy?: string }) => unfinished.some((folder) => inside(item, folder) || underAlias(item, folder) !== "different");
     const left = (item: { where: string; copy?: string }) => unverified.some((folder) => inside(item, folder) || underAlias(item, folder) === "same");
     const maybeLeft = (item: { where: string; copy?: string }) => unverified.some((folder) => underAlias(item, folder) === "unchecked");
     // A copy is told to be reinstalled, by the command or in general, only when its plugin and home still check out and
@@ -200,17 +202,17 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
     const lines = items.map((item) => {
       if (item.unverified) return `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds`;
       if (item.kept) return keptLine(item);
-      if (partly(item) && !left(item)) return `${item.id} is still in ${item.where}; Packdeck did not finish rewriting its generated plugins, so it gives no advice for it`;
+      if (partly(item) && !left(item)) return `${item.id} is still in ${item.where}; Packdeck did not finish rewriting the generated plugin it is in, so it gives no advice for it`;
       if (left(item)) return `${item.id} is still in ${item.where}; Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there`;
       if (maybeLeft(item)) return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is a generated plugin it left as it is, so it gives no advice for it`;
       if (whole.some((entry) => inside(item, entry.copy))) return activeLine(item);
       if (verified.some((entry) => inside(item, entry.copy))) return `${item.id} is still in ${item.where}`;
       return unreadable.has(groupOf(item)) ? `${item.id} is still in ${item.where}` : bareLine(item);
     });
-    return [...advice, ...lines];
+    return [...advice, ...lines, ...unfinishedLines];
   } catch (error) {
     // The generated plugins Restore left are named without the audit, which is what failed.
-    return [`the agents' copies could not be checked: ${errorMessage(error)}`, ...unverified.map((folder) => `Packdeck left ${folder} as it is, since it could not verify it as what Packdeck published there; it may still hold hooks or tool servers`), ...(unfinished === undefined ? [] : [`Packdeck did not finish rewriting or checking its generated plugins in ${unfinished}; some may have been changed and they may still hold hooks or tool servers`])];
+    return [`the agents' copies could not be checked: ${errorMessage(error)}`, ...unverified.map((folder) => `Packdeck left ${folder} as it is, since it could not verify it as what Packdeck published there; it may still hold hooks or tool servers`), ...unfinishedLines];
   }
 }
 
@@ -283,7 +285,7 @@ export const activeLine = (item: { id: string; where: string; kept?: true; unche
 // Returns notices for agent copies that still hold a hook or tool server, and the profiles Restore checked and worked
 // from, which the caller holds its own later steps to. optionsFor gives the homes and the places
 // Restore may write from the settings it reads under the lock, never from the ones read when Packdeck opened.
-export function restore(home: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions): { notices: string[]; profiles: Profile[] } {
+export function restore(home: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions): { notices: string[]; profiles: Profile[]; version: string | null } {
   assertCommandsStopped(home);
   // Packdeck's home as it resolves before the writer publishes anything: the plugin is written, read and handed to agy by
   // this route, and a home that leads elsewhere by then is no source.
@@ -304,7 +306,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   };
   const options = optionsFor(read("its settings", () => loadSettings(home)));
   // The profiles read here are the ones the rewrite and the audit work from, so neither reads them a second time.
-  const profiles = read("its profiles", () => loadProfiles(home));
+  const { profiles, version } = read("its profiles", () => readProfiles(home));
   const state = read("its record of the agent settings it changed", () => loadState(home));
   const inventory: Inventory = new Map();
   const kept = new Map<string, Map<string, Buffer | string>>();
@@ -312,6 +314,8 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   // Generated plugins left at their names because Packdeck could not verify them as the plugins it published; the audits
   // name what they still hold without telling anyone to remove them.
   const unverified: string[] = [];
+  // Generated plugins Restore began to change and then refused to go on with; never said to be left as they were.
+  const unfinished: string[] = [];
   const unrouted: string[] = [];
   // Filled by cleanAll as it goes, so a later failure still carries what it had already observed.
   const cleaned: string[] = [];
@@ -340,7 +344,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
     const absent = (slug: string) => resolvedPlace(home) === homePlace && missingPlainly(path.join(plugins, slug), homePlace);
     const skipped: string[] = [];
     try {
-      writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped, unverified, notices: unrouted, profiles });
+      writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped, unverified, unfinished, notices: unrouted, profiles });
       rewritten = true;
     } finally {
       // Kept through a failing rewrite too, so no exit says the generated plugins are clean after a skipped one. Each
@@ -353,9 +357,9 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
     // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind
     // a link that leads nowhere, is named by restore.
     assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
-    return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, verified, cleaned, unverified, profiles)], profiles };
+    return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, verified, cleaned, unverified, profiles, unfinished)], profiles, version };
   } catch (error) {
-    const left = stillActive(home, options.homes, [], new Map(), profiles, verified, unverified, rewritten ? undefined : plugins);
+    const left = stillActive(home, options.homes, [], new Map(), profiles, verified, unverified, rewritten ? unfinished : [...unfinished, plugins]);
     const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
     if (said.length + left.length > 0 && error instanceof Error) error.message += `; ${[...said, ...left].join("; ")}`;
     // Every yes went before anything could fail, and a failure says so apart from the cleanup it stopped.
@@ -364,7 +368,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   }
 }
 
-function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, verified: Verified[], notices: string[], unverified: string[] = [], profiles?: Profile[]): string[] {
+function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, verified: Verified[], notices: string[], unverified: string[] = [], profiles?: Profile[], unfinished: string[] = []): string[] {
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
   // wrote and not from the disk after; a copy holding exactly that is clean, and a copy holding anything else, a
   // changed or moved reference included, is not. No entry from the writer, or one that cannot be read, is no verified
@@ -663,7 +667,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     saveState(home, state);
   });
   // A copy named above also appears among the still active ones; each line is said once.
-  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, verified, unverified)])];
+  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, verified, unverified, unfinished)])];
 }
 
 // Why restore writes nothing at the place Packdeck recorded for a settings file, or null when it can write there. A
@@ -1398,7 +1402,10 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
           // What a later Restore does with these is left to that Restore's own checks, so only what is left is said.
           const whole = said.join("; ");
           // A refused record already says what it left of its own, which is kept beside these.
-          if (error instanceof RouteChanged) error.cleanup = error.cleanup === undefined ? whole : `${error.cleanup}; ${whole}`;
+          if (error instanceof RouteChanged) {
+            error.cleanup = error.cleanup === undefined ? whole : `${error.cleanup}; ${whole}`;
+            error.changed = true;
+          }
           else error.message += `; ${whole}`;
         }
         throw error;
@@ -1479,7 +1486,10 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
         ...(leftNotice === undefined ? [] : [leftNotice]),
       ];
       if (said.length > 0) {
-        if (error instanceof RouteChanged) error.cleanup = [...said, ...(error.cleanup === undefined ? [] : [error.cleanup])].join("; ");
+        if (error instanceof RouteChanged) {
+          error.cleanup = [...said, ...(error.cleanup === undefined ? [] : [error.cleanup])].join("; ");
+          if (changed) error.changed = true;
+        }
         else error.message += `; ${name}: ${said.join("; ")}`;
       }
     }
@@ -1569,6 +1579,8 @@ class RouteChanged extends PackdeckError {
   readonly slug: string;
   readonly cause: RouteCause;
   cleanup?: string;
+  // True once Restore had changed the plugin's folder before it refused, so the plugin is not said to be left as it was.
+  changed = false;
   constructor(slug: string, cause: RouteCause = "link") {
     super(`${slug} was not written: ${ROUTE_CAUSES[cause]}`);
     this.slug = slug;
@@ -1583,7 +1595,7 @@ class RouteChanged extends PackdeckError {
 // whose route is not plain, or that Packdeck cannot verify as the one it published, is skipped and its name put in
 // skipped, and the others are still changed. With notices given there, each plugin's notices go into it as that plugin is
 // done, so a later plugin's failure does not lose them.
-export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; notices?: string[]; profiles?: Profile[] }): string[] {
+export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[] }): string[] {
   const packs = loadPacks(home);
   // Under a route, only a plugin confirmed absent on a plain route is left out: a dangling link, an unreadable path or
   // a missing leaf below a link is checked, and skipped by name when it is not plain, never taken for a plugin that was
@@ -1616,7 +1628,7 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
         // Any other failure stops the rewrite part way through this plugin; Restore then names the whole generated
         // plugins folder as not finished, so this plugin is not said to be left as it was.
         if (!(route && error instanceof RouteChanged)) throw error;
-        route.unverified?.push(path.join(home, "generated", "marketplace", "plugins", slug));
+        (error.changed ? route.unfinished : route.unverified)?.push(path.join(home, "generated", "marketplace", "plugins", slug));
         kept?.delete(slug);
         route.skipped.push(`${slug} (${ROUTE_CAUSES[error.cause]}${error.cleanup === undefined ? "" : `; ${error.cleanup}`})`);
         return [];
