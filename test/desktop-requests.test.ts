@@ -11,6 +11,8 @@ class Engine extends EventEmitter {
   postMessage(message: { id: number; name: string; input: unknown }): void { this.sent.push(message); }
   kill(): boolean { this.killed = true; return true; }
   answer(id: number, answer: Answer): void { this.emit("message", { ...answer, id }); }
+  // As the engine process says, whenever it changes, whether AI work it started may still run.
+  report(aiWork: boolean): void { this.emit("message", { aiWork }); }
 }
 
 function setup() {
@@ -117,6 +119,8 @@ test("a quit whose stop of AI work could not be confirmed shows the engine's mes
     const sending = requests.request("packdeck.send", { draftId: "d1" });
     await tick();
     const engine = engines[0];
+    // The Send's work starts, and a stop that could not be confirmed keeps it reported as running.
+    engine.report(true);
     assert.equal(requests.beginQuit(), true);
     const message = "Packdeck could not confirm that Claude Code and the programs it started have stopped";
     for (const index of order) engine.answer(engine.sent[index].id, { ok: false, message });
@@ -124,4 +128,110 @@ test("a quit whose stop of AI work could not be confirmed shows the engine's mes
     assert.deepEqual(shown, [`${message} (quits so far: 0)`], String(order));
     assert.equal(quits(), 1);
   }
+});
+
+// Intent: an engine process that has stopped, as a SIGTERM to the app's whole process group stops it, makes the quit
+// say Packdeck could not confirm its AI work stopped only when a program the engine started may really still run;
+// otherwise nothing holds the quit open behind that message.
+// Rule: quitting says it, once and before the quit goes ahead, exactly when an engine answers the quit's stop that it
+// could not confirm its AI work stopped, or an engine stopped before answering while a Send, routes check, sign-in or
+// link import it was asked for had not finished, whatever order the engine's exit, the quit and the engine's messages
+// come in.
+// Bounded check: every order of one engine's messages for one piece of work of each kind, one quit and one exit, with
+// no later engine, and with a later engine that a settings request started after the exit, whose own stop is confirmed
+// or not.
+test("the quit says Packdeck could not confirm its AI work stopped exactly when AI work the engine started may still run, in every order", async (t) => {
+  const UNCONFIRMED = "Packdeck could not confirm that Claude Code and the programs it started have stopped";
+  const REFUSED = "PACKDECK_COMMAND_TIMEOUT_MS must be a whole number of milliseconds above zero";
+  const EXITED = "The Packdeck engine stopped (exit code 15).";
+  const stopped: Answer = { ok: true, value: { stopped: true } };
+  type Event = "running" | "ended" | "answered" | "quit" | "exit" | "stop answered" | "restart" | "later stop answered";
+  // messages: the engine's own, in the order it sends them: its AI work reports ("running", "ended") and its answer to
+  // the request. Its answer to the quit's stop comes only after stopAfter, as it waits for the work to finish stopping.
+  // finishedBy: the message after which the work can no longer run anything; null when its stop was never confirmed.
+  type Work = { request: string | null; messages: Event[]; stopAfter: Event | null; finishedBy: Event | null; answer: Answer; stopAnswer: Answer; unconfirmed: boolean };
+  const send = (request: string): Work => ({ request, messages: ["running", "ended", "answered"], stopAfter: "ended", finishedBy: "answered", answer: { ok: false, message: "Send cancelled" }, stopAnswer: stopped, unconfirmed: false });
+  // A sign-in answers with its link and a link import with its draft, and each runs on until it ends.
+  const session = (request: string): Work => ({ request, messages: ["running", "answered", "ended"], stopAfter: "ended", finishedBy: "ended", answer: { ok: true, value: { session: "s1" } }, stopAnswer: stopped, unconfirmed: false });
+  const kinds: Record<string, Work> = {
+    "no AI work": { request: null, messages: [], stopAfter: null, finishedBy: null, answer: stopped, stopAnswer: stopped, unconfirmed: false },
+    "a Send": send("packdeck.send"),
+    "a routes check": send("packdeck.routes"),
+    "a sign-in": session("packdeck.account.connect"),
+    "a link import": session("packdeck.draft.import"),
+    // Its work stays reported as running, and the engine answers both the Send and the quit's stop with that error.
+    "a Send whose stop could not be confirmed": { request: "packdeck.send", messages: ["running", "answered"], stopAfter: "running", finishedBy: null, answer: { ok: false, message: UNCONFIRMED }, stopAnswer: { ok: false, message: UNCONFIRMED }, unconfirmed: true },
+    // An engine that refused to start runs nothing and answers every request, in the order asked, with its refusal.
+    "an engine that refused to start": { request: "packdeck.send", messages: ["answered"], stopAfter: "answered", finishedBy: "answered", answer: { ok: false, message: REFUSED }, stopAnswer: { ok: false, message: REFUSED }, unconfirmed: false },
+  };
+
+  type Later = "none" | "stop confirmed" | "stop not confirmed";
+  function* orders(work: Work, later: boolean, done: Event[] = []): Generator<Event[]> {
+    const has = (event: Event) => done.includes(event);
+    const alive = !has("exit");
+    const stopSent = has("quit") && (alive || done.indexOf("quit") < done.indexOf("exit"));
+    const next: Event[] = [];
+    const message = work.messages.find((event) => !has(event));
+    if (alive && message) next.push(message);
+    if (!has("quit")) next.push("quit");
+    if (alive) next.push("exit");
+    if (stopSent && alive && !has("stop answered") && (work.stopAfter === null || has(work.stopAfter))) next.push("stop answered");
+    if (later && !alive && !has("quit") && !has("restart")) next.push("restart");
+    if (has("restart") && has("quit") && !has("later stop answered")) next.push("later stop answered");
+    if (!next.length) {
+      if (!later || has("restart")) yield done;
+      return;
+    }
+    for (const event of next) yield* orders(work, later, [...done, event]);
+  }
+
+  // Worked out from the rule alone: the engine's own answer to the stop when it gave one, otherwise whether the work
+  // had finished before the engine stopped, and then the later engine's answer to the stop. The first of these is
+  // said.
+  function expected(work: Work, events: Event[], later: Later): string | null {
+    if (events.includes("stop answered")) return work.unconfirmed ? UNCONFIRMED : null;
+    const finished = work.finishedBy !== null && events.includes(work.finishedBy) && events.indexOf(work.finishedBy) < events.indexOf("exit");
+    if (work.request !== null && !finished) return EXITED;
+    return later === "stop not confirmed" && events.includes("later stop answered") ? UNCONFIRMED : null;
+  }
+
+  let cases = 0;
+  for (const [kind, work] of Object.entries(kinds)) {
+    for (const later of ["none", "stop confirmed", "stop not confirmed"] as const) {
+      for (const events of orders(work, later !== "none")) {
+        cases++;
+        const label = `${kind}, later engine ${later}: ${events.join(", ")}`;
+        const { requests, resolveEnv, engines, quits, shown } = setup();
+        resolveEnv({});
+        void requests.request(work.request ?? "packdeck.snapshot", {});
+        await tick();
+        const engine = engines[0];
+        const asked = engine.sent[0].id;
+        if (work.request === null) engine.answer(asked, { ok: true, value: null });
+        const stopOf = (of: Engine) => of.sent.find((message) => message.name === "packdeck.stop-ai")!.id;
+        let waits = false;
+        for (const event of events) {
+          if (event === "running") engine.report(true);
+          else if (event === "ended") engine.report(false);
+          else if (event === "answered") engine.answer(asked, work.answer);
+          else if (event === "quit") waits = requests.beginQuit();
+          else if (event === "exit") engine.emit("exit", 15);
+          else if (event === "stop answered") engine.answer(stopOf(engine), work.stopAnswer);
+          else if (event === "restart") {
+            const applied = requests.request("packdeck.apply", { profile: "p" });
+            await tick();
+            engines[1].answer(engines[1].sent[0].id, { ok: true, value: "applied" });
+            await applied;
+            // A Send the later engine runs, whose stop could not be confirmed, stays reported as running.
+            if (later === "stop not confirmed") engines[1].report(true);
+          } else engines[1].answer(stopOf(engines[1]), later === "stop not confirmed" ? { ok: false, message: UNCONFIRMED } : stopped);
+        }
+        const want = expected(work, events, later);
+        assert.deepEqual(shown, want ? [`${want} (quits so far: 0)`] : [], label);
+        // The quit goes ahead: at once when nothing is left to wait for, otherwise once the last answer came.
+        assert.equal(quits(), waits ? 1 : 0, label);
+      }
+    }
+  }
+  t.diagnostic(`${cases} orders`);
 });

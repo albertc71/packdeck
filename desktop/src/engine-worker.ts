@@ -6,10 +6,12 @@ type Message = { id: number; name: string; input: unknown };
 // separate process to keep the window responsive.
 // A setting the engine refuses, such as a bad PACKDECK_COMMAND_TIMEOUT_MS, is answered to every request
 // rather than stopping this process, so the panel shows the reason.
+// Whether AI work may still run goes to the main process as it changes, since this process cannot answer once it has
+// stopped: { aiWork }, beside the answers, which carry an id.
 let handlers: Record<string, (input: unknown) => unknown> = {};
 let refused: unknown;
 try {
-  handlers = createPanelRequests() as unknown as Record<string, (input: unknown) => unknown>;
+  handlers = createPanelRequests(undefined, { aiWork: (running) => process.parentPort.postMessage({ aiWork: running }) }) as unknown as Record<string, (input: unknown) => unknown>;
 } catch (error) {
   refused = error;
 }
