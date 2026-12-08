@@ -328,7 +328,7 @@ async function main(): Promise<void> {
     if (part.nativePlugins) console.error(`also installed as its own plugin, which runs without this yes: ${part.nativePlugins.map((item) => `${item.agent} ${literal(item.pluginId)}`).join(", ")}`);
     console.error(`loaded by: ${part.loadedBy.join(", ")}`);
     console.error("Type yes to switch it on whenever a profile holding this pack is on:");
-    if (readLine().trim() !== "yes") throw new PackdeckError("nothing was switched on");
+    if (readLine()?.trim() !== "yes") throw new PackdeckError("nothing was switched on");
     const report = engine.allowPart(id, part.hash);
     emit({ allowed: id, hash: part.hash });
     printReport(report);
@@ -438,7 +438,9 @@ function positionalArgs(argv: string[]): string[] {
   return out;
 }
 
-function readLine(): string {
+// A line counts only once its newline arrives: an answer cut off by the end of input or by the length cap is not
+// one the person finished typing, so it is returned as null.
+function readLine(): string | null {
   const bytes: number[] = [];
   const one = Buffer.alloc(1);
   while (bytes.length < 64) {
@@ -449,10 +451,11 @@ function readLine(): string {
       if ((error as NodeJS.ErrnoException).code === "EAGAIN") continue;
       throw error;
     }
-    if (read === 0 || one[0] === 0x0a) break;
+    if (read === 0) return null;
+    if (one[0] === 0x0a) return Buffer.from(bytes).toString("utf8");
     bytes.push(one[0]);
   }
-  return Buffer.from(bytes).toString("utf8");
+  return null;
 }
 
 function flag(argv: string[], name: string): string | undefined {
