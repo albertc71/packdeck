@@ -1454,12 +1454,10 @@ test("the Grok sign-in never polls sooner than the interval or after the code ex
   const store = openAccounts(accountsHome, homes.packdeck);
   const lifeMs = 2500;
   const intervalMs = 1000;
-  // Polls fall on whole intervals, about 1000 and 2000 ms in, and every step is a quarter second off the half
-  // seconds, so on either clock a poll lands at least 250 ms before the expiry or at least 250 ms after it. The
-  // 125 ms margin leaves room for the time a request takes to arrive.
-  const marginMs = 125;
-  // Each wait starts only once the previous answer has arrived, so the stand-in never sees a gap shorter than the
-  // wait; the 5 ms slack covers timers counting whole milliseconds and the rounding below.
+  // Each poll is judged by the sign-in's last wall-clock reading before the poll arrives, the reading it decided on,
+  // with the steady clock read beside it, counted from its first reading after the device code. When the request
+  // arrives is not used, because a busy computer can delay it by any amount. The 5 ms slack covers timers counting
+  // whole milliseconds, the rounding below, and the instant between this steady reading and the sign-in's own.
   const slackMs = 5;
   const offsets = Array.from({ length: 12 }, (_, index) => (index - 6) * 500 + 250);
   const moments = ["during the first wait", "at the first poll", "at the second poll"] as const;
@@ -1468,18 +1466,26 @@ test("the Grok sign-in never polls sooner than the interval or after the code ex
   t.after(() => timers.forEach(clearTimeout));
   const outcomes = await Promise.all(cases.map(async ({ moment, offsetMs }) => {
     let stepped = 0;
-    const wall = () => steadyWall() + stepped;
-    let answeredSteady = 0;
-    let answeredWall = 0;
-    const polls: { steady: number; wall: number }[] = [];
+    let reads: { steady: number; wall: number }[] = [];
+    const wall = () => {
+      const read = { steady: performance.now(), wall: steadyWall() + stepped };
+      reads.push(read);
+      return read.wall;
+    };
+    let answered = 0;
+    // waited: from the previous answer leaving the stand-in to the reading the poll was decided on.
+    const polls: { waited: number; steady: number; wall: number }[] = [];
     const provider = await providerStandIn({
       "POST /oauth2/device/code": (seen, response) => {
-        answeredSteady = performance.now();
-        answeredWall = wall();
+        reads = [];
+        answered = performance.now();
         json(200, { device_code: "dev-1", user_code: "ABCD-EFGH", verification_uri_complete: "https://accounts.x.ai/device?user_code=ABCD-EFGH", expires_in: lifeMs / 1000, interval: intervalMs / 1000 })(seen, response);
       },
       "POST /oauth2/token": (seen, response) => {
-        polls.push({ steady: Math.round(performance.now() - answeredSteady), wall: Math.round(wall() - answeredWall) });
+        const start = reads[0];
+        const decided = reads[reads.length - 1];
+        polls.push({ waited: Math.round(decided.steady - answered), steady: Math.round(decided.steady - start.steady), wall: Math.round(decided.wall - start.wall) });
+        answered = performance.now();
         if ((moment === "at the first poll" && polls.length === 1) || (moment === "at the second poll" && polls.length === 2)) stepped = offsetMs;
         json(400, { error: "authorization_pending" })(seen, response);
       },
@@ -1490,7 +1496,7 @@ test("the Grok sign-in never polls sooner than the interval or after the code ex
     return { moment, offsetMs, polls, ended };
   }));
   const broken = outcomes.filter(({ polls, ended }) => !/the xAI sign-in code expired/.test(ended)
-    || polls.some((poll, index) => poll.steady - (index ? polls[index - 1].steady : 0) < intervalMs - slackMs || poll.steady > lifeMs + marginMs || poll.wall > lifeMs + marginMs));
+    || polls.some((poll) => poll.waited < intervalMs - slackMs || poll.steady > lifeMs + slackMs || poll.wall > lifeMs));
   assert.deepEqual(broken, []);
 });
 
