@@ -68,14 +68,14 @@ export function savePack(home: string, pack: PackRecord): void {
 }
 
 export function loadProfiles(home: string): Profile[] {
-  return readJson<Profile[]>(path.join(home, "profiles.json")) ?? [];
+  return readProfiles(home).profiles;
 }
 
 // The profiles together with the file they were read from, null when there is none, from one read, so a later look can
 // tell the very file apart from any other, a missing file from an empty list included.
 export function readProfiles(home: string): { profiles: Profile[]; version: string | null } {
   const version = profilesVersion(home);
-  return { profiles: version === null ? [] : (JSON.parse(version) as Profile[]), version };
+  return { profiles: version === null ? [] : ((JSON.parse(version) as Profile[] | null) ?? []), version };
 }
 
 export function profilesVersion(home: string): string | null {
