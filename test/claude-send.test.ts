@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { jobLauncher, launcherEnv, openEngine, quoteWindowsArgument } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
-import { installedClaude } from "../src/claude-code.ts";
+import { CHECK_TIMEOUT_MS, installedClaude } from "../src/claude-code.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.join(here, "fixtures");
@@ -333,19 +333,25 @@ test("when Packdeck cannot confirm claude stopped, a cancelled Send, a cancelled
 });
 
 // Intent: docs/ai-routes.md, the Send's time limit ends claude and everything in its job or group. The route check
-// and, on Windows, PowerShell's job launches come before claude starts and can outlast the limit on a busy PC, so
-// the test restarts the Send's own timer at each look until claude has started: the limit counts from there. The
-// test's own time limit cancels the Send, so a Send its 8-second limit fails to end cannot keep the test file running.
+// and, on Windows, PowerShell's job launches come before claude starts and can outlast both the Send's limit and the
+// route check's own on a busy PC, so the test restarts both timers at each look until claude has started: the
+// Send's limit counts from there. The check's timer is cleared once the check ends, and refreshing a cleared timer
+// does nothing. The test's own time limit cancels the Send, so a Send its 8-second limit fails to end cannot keep the
+// test file running.
 test("a Claude Code Send that claude does not answer in time ends the program and reports the time limit", { timeout: 180_000 }, async (t) => {
   const { engine, record } = scratch(t, "hang");
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
   const setTimer = t.mock.method(globalThis, "setTimeout");
+  const timerFor = (ms: number) => setTimer.mock.calls.find((call) => call.arguments[1] === ms)?.result as NodeJS.Timeout | undefined;
   const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 8000, signal: t.signal });
   let limit: NodeJS.Timeout | undefined;
+  let check: NodeJS.Timeout | undefined;
   const run = await claudeRun<{ pid: number; descendant: number }>(t, record, sending, () => {
-    limit ??= setTimer.mock.calls.find((call) => call.arguments[1] === 8000)?.result as NodeJS.Timeout | undefined;
+    limit ??= timerFor(8000);
+    check ??= timerFor(CHECK_TIMEOUT_MS);
     limit?.refresh();
+    check?.refresh();
   });
   setTimer.mock.restore();
   endAfter(t, run.pid);
