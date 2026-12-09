@@ -261,3 +261,68 @@ test("a batch switch with no harness named still refuses an installed skill that
   assert.throws(() => engine.skillSwitchMany([{ packId: entry.packId, relativePath: "tdd-copy", name: "tdd", enabled: true }]), /Disabled in Grok|read-only/);
   assert.equal(read(), before);
 });
+
+test("restore keeps a comment the person wrote in a table Packdeck created, and the table with it", (t) => {
+  const { engine, file, read } = setup(t);
+  engine.on(profile);
+  fs.writeFileSync(file, read().replace("[plugins]", "[plugins]\n# my own note"));
+  engine.restore();
+  assert.match(read(), /\[plugins\]\s*\n# my own note/);
+});
+
+test("restore keeps an empty list that has a comment inside it", (t) => {
+  const { engine, file, read } = setup(t);
+  engine.on(profile);
+  fs.writeFileSync(file, read().replace(`enabled = ["${slug}"]`, `enabled = [ # mine\n]`));
+  engine.restore();
+  assert.match(read(), /enabled = \[ # mine/);
+});
+
+test("a retried restore undoes only what is still Packdeck's after another plugin's entries were left", (t) => {
+  const { engine, pack, file, read } = setup(t);
+  engine.createProfile("Other");
+  engine.addToProfile("Other", pack.id, "tdd");
+  engine.on(profile);
+  engine.on("Other");
+  const folder = path.join(path.dirname(file), "plugins", slug);
+  fs.rmSync(folder, { recursive: true, force: true });
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "mine.txt"), "mine");
+  engine.restore();
+  assert.deepEqual(listed(read(), "plugins", "enabled"), [slug]);
+  fs.writeFileSync(file, read().replace(`["${slug}"]`, `["${slug}", "pd-other"]`));
+  fs.rmSync(folder, { recursive: true, force: true });
+  engine.restore();
+  assert.deepEqual(listed(read(), "plugins", "enabled"), ["pd-other"]);
+});
+
+test("a plugin folder that cannot be read is not taken for an absent one: switching off changes neither folder nor settings", (t) => {
+  const { engine, plugin, read } = setup(t);
+  engine.on(profile);
+  const before = read();
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (place: fs.PathLike, ...rest: unknown[]) => {
+    if (path.resolve(String(place)) === path.resolve(plugin)) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+    return (lstat as (...args: unknown[]) => unknown)(place, ...rest);
+  });
+  assert.doesNotThrow(() => engine.off(profile));
+  t.mock.restoreAll();
+  assert.equal(read(), before);
+  assert.ok(fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")));
+});
+
+test("a staged copy that changed before a failed move is left and named in the error", (t) => {
+  const { engine, pack, plugin } = setup(t);
+  engine.on(profile);
+  const original = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (path.basename(String(from)).startsWith(`.${slug}.packdeck-`) && !String(from).endsWith(".old") && path.basename(String(to)) === slug) {
+      fs.writeFileSync(path.join(String(from), "added-later.txt"), "x");
+      throw new Error("disk full");
+    }
+    return original(from, to);
+  });
+  assert.throws(() => engine.addToProfile(profile, pack.id, "blast-radius"), /disk full.*Packdeck left .*packdeck-/s);
+  const left = fs.readdirSync(path.dirname(plugin)).filter((name) => name.startsWith(`.${slug}.packdeck-`));
+  assert.equal(left.length, 1);
+});

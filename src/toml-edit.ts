@@ -44,6 +44,17 @@ export function assignmentValue(text: string, header: string, key: string): stri
   return assignment ? assignment.raw.trim() : "absent";
 }
 
+// True when the array assigned to key is written as nothing but brackets and blanks: no item and no comment to keep.
+export function arrayIsBare(text: string, section: string, key: string): boolean {
+  return /^\[\s*\]$/.test(assignmentValue(text, `[${section}]`, key));
+}
+
+// A table with nothing in it at all, not even a comment of the person's.
+export function tableIsBare(text: string, header: string): boolean {
+  const block = findTable(text, header);
+  return block !== null && text.slice(block.headerEnd, block.end).trim() === "";
+}
+
 export function tableIsEmpty(text: string, header: string): boolean {
   const block = findTable(text, header);
   if (!block) return true;
@@ -105,6 +116,10 @@ export function editTomlStringArray(
   const valueAt = bodyAt + assignment.end - assignment.raw.length;
   if (!assignment.raw.startsWith("[")) throw new Error(`${key} in [${section}] is not an array`);
   let array = assignment.raw;
+  // Only strings are items Packdeck can tell apart; any other element is refused rather than written around.
+  if (array.replace(arrayToken, "").replace(/[\s,[\]]/g, "") !== "") {
+    throw new Error(`${key} in [${section}] holds something other than strings, which Packdeck does not edit`);
+  }
   // Every copy of a removed value goes, so none is left behind to keep the item on.
   for (const value of new Set(remove)) while (arrayItems(array).some((item) => item.value === value)) array = removeArrayItem(array, value);
   for (const item of add) {
