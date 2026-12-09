@@ -398,10 +398,19 @@ export function openEngine(options: EngineOptions) {
     organizerRequest(page = 0) {
       return organizerRequest(options.home, engine.organizerSkills(), page);
     },
+    // The request again for a batch the person already saw: a batch that no longer exists means the library shrank, so
+    // it is refused as changed and the panel drops the old review.
+    organizerReshown(page: number, then: string) {
+      try { return engine.organizerRequest(page); }
+      catch (error) {
+        if (page > 0 && /does not exist/.test((error as Error)?.message ?? "")) throw new PackdeckError(`the library changed since the request was shown; ${then}`);
+        throw error;
+      }
+    },
     // A pasted reply goes through the same strict reading as a sent one, against the request that was shown: if the
     // library has changed since, the ids could stand for other skills, so it is refused.
     organizerCheck(reply: unknown, sha256: string, page: number, snapshot: string) {
-      const request = engine.organizerRequest(page);
+      const request = engine.organizerReshown(page, "read the new request and paste the reply to it");
       if (request.sha256 !== sha256 || request.snapshot !== snapshot) throw new PackdeckError("the library changed since the request was shown; read the new request and paste the reply to it");
       if (request.skills === 0) throw new PackdeckError("there are no skills to tag in this batch");
       return parseOrganizerReply(reply, request.ids);
@@ -414,7 +423,7 @@ export function openEngine(options: EngineOptions) {
       // The request is read under the library lock, as the preview is, because reading it scans installed skills; the
       // lock is never held across the call.
       const shown = () => {
-        const request = withWriteLock(options.home, () => engine.organizerRequest(input.page ?? 0));
+        const request = withWriteLock(options.home, () => engine.organizerReshown(input.page ?? 0, "read the new request and send it"));
         if (request.sha256 !== input.sha256 || request.snapshot !== input.snapshot) throw new PackdeckError("the library changed since the request was shown; read the new request and send it");
         if (request.skills === 0) throw new PackdeckError("there are no skills to send; the offline audit is all this library has");
         return request;
@@ -483,7 +492,7 @@ export function openEngine(options: EngineOptions) {
     // leaves every tag as it was. A library that changed since the request was shown is refused.
     organizerApply(picks: Array<{ key: string; add: string[] }>, sha256: string, page: number, snapshot: string) {
       if (!Array.isArray(picks) || picks.length === 0) throw new PackdeckError("pick at least one tag to add");
-      const request = engine.organizerRequest(page);
+      const request = engine.organizerReshown(page, "read the new request and check the reply again");
       if (request.sha256 !== sha256 || request.snapshot !== snapshot) throw new PackdeckError("the library changed since the request was shown; read the new request and check the reply again");
       const reviewed = new Set(request.keys);
       const merged = new Map<string, string[]>();
