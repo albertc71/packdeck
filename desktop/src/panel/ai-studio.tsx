@@ -359,10 +359,13 @@ function ThreadView({ id }: { id: string }) {
 // The request exactly as it leaves: its prompt and version, size, digest, the files it carries and its whole text.
 function RequestCard({ id, message, onChecked }: { id: string; message: RequestMessage; onChecked: () => void }) {
   const { state, set, run, actions } = usePanel()
-  const [reply, setReply] = React.useState("")
+  // The pasted text belongs to the request it was pasted for: it is read only while that digest and revision are shown,
+  // so a refreshed request never renders, or checks, an earlier reply.
+  const pasteKey = `${message.sha256}:${message.revision ?? ""}`
+  const [pasted, setPasted] = React.useState({ key: pasteKey, text: "" })
+  const reply = pasted.key === pasteKey ? pasted.text : ""
+  const setReply = (text: string) => setPasted({ key: pasteKey, text })
   const sendable = Boolean(message.ask && message.sendable?.length)
-  // A reply pasted for one request never carries over to a refreshed one.
-  React.useEffect(() => { setReply("") }, [message.sha256, message.revision])
   React.useEffect(() => { if (sendable) void actions.loadRoutes() }, [sendable])
   // A retired last route requires an explicit new choice rather than selecting a replacement.
   const lastRoute = state.drafts.reduce<DraftSummary | null>((last, d) => (d.sentAt !== null && (last === null || d.sentAt > last.sentAt!) ? d : last), null)?.route
