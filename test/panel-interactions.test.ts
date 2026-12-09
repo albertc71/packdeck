@@ -1832,17 +1832,23 @@ const pieceWriter = (dir: string) => {
 
 // Intent: PACK-163, each request's Send is its own. Choosing another request while a Send runs keeps that choice when
 // the Send ends, and the earlier outcome still shows, named for the request it belongs to.
-test('choosing a compatibility review while a security review Send runs keeps that choice when the Send succeeds or is refused', async t => {
-  let release!: () => void;
-  let gate = new Promise<void>(resolve => { release = resolve; });
-  let succeed = true;
-  const { doc, button, until, sendButtons, nav, type } = await studioWith(t, (name, result) => {
-    if (name !== 'packdeck.send' || !succeed) return result;
-    void Promise.resolve(result).catch(() => undefined);
-    return gate.then(() => ({}));
-  }, claudeIn('signed-in'));
+test('choosing another review while a review Send runs keeps that choice when the Send succeeds or is refused', async t => {
+  // Which reviews the panel has asked the engine to record. The card keeps showing the sent request while its Send
+  // runs, so the record is what shows the other one was chosen.
+  const asked: unknown[] = [];
+  const { dir, doc, button, until, tick, sendButtons, nav, type } = await studioWith(t, (name, result, input) => {
+    if (name === 'packdeck.draft.request') asked.push(input.review);
+    return result;
+  }, claudeIn('streams-gated'));
   const request = () => doc.querySelector('[aria-label=Request]')?.textContent ?? '';
   const outcome = () => doc.querySelector('[aria-label="Send result"]')?.textContent ?? '';
+  const running = () => doc.querySelector('[aria-label="Send progress"]');
+  // Each Send is its own stand-in run, which reads its steps from the first.
+  const answer = (text: string) => {
+    const step = path.join(dir, 'claude-run.json.step-0');
+    fs.writeFileSync(`${step}.tmp`, JSON.stringify({ result: text }));
+    fs.renameSync(`${step}.tmp`, step);
+  };
   nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
@@ -1854,18 +1860,27 @@ test('choosing a compatibility review while a security review Send runs keeps th
   button('AI security review').click();
   await until('the security request shows', () => /security-review v\d/.test(request()) && sendButtons().length);
   button('Send to Claude Code').click();
-  await until('the Send runs', () => doc.querySelector('[aria-label="Send progress"]'));
+  await until('the Send runs', running);
   button('AI compatibility review').click();
-  release();
-  await until('the Send ends', () => !doc.querySelector('[aria-label="Send progress"]'));
-  await until('the compatibility request stays chosen', () => /compatibility-review v\d/.test(request()));
+  await until('the compatibility request is recorded', () => asked.includes('compatibility'));
+  await tick();
+  answer('{"findings":[]}');
+  await until('the security Send ends', () => !running() && outcome());
   assert.match(outcome(), /Sent to Claude Code · reply checked · security-review request/);
+  await until('the compatibility request stays chosen', () => /compatibility-review v\d/.test(request()));
 
-  succeed = false;
+  fs.rmSync(path.join(dir, 'claude-run.json.step-0'));
+  await until('Send is offered for the compatibility request', () => sendButtons().length);
   button('Send to Claude Code').click();
-  await until('the compatibility Send ends refused', () => /Send to Claude Code · not applied/.test(outcome()));
+  await until('the compatibility Send runs', running);
+  const before = asked.length;
   button('AI security review').click();
-  await until('the security request shows again with the earlier refusal named', () => /security-review v\d/.test(request()) && /compatibility-review request/.test(outcome()));
+  await until('the security request is recorded again', () => asked.length > before);
+  await tick();
+  answer('not a review');
+  await until('the compatibility Send ends refused', () => !running() && /not applied/.test(outcome()));
+  assert.match(outcome(), /Send to Claude Code · not applied · .*compatibility-review request/);
+  assert.match(request(), /security-review v\d/);
 });
 
 // Intent: PACK-163, scrolled up the text holds where the person is reading, while more text and new files arrive,
