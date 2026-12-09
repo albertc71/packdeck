@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import { openEngine, type EngineOptions } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
-import { EFFECTS } from '../src/apply.ts';
+import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from '../src/claude-code.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
 
@@ -238,7 +238,7 @@ test('switching keeps agent warnings out of the reload chips', async t => {
   doc.querySelector<HTMLButtonElement>('[aria-label="Refresh"]')!.click(); await tick();
   row('Daily').closest('li')!.querySelector<HTMLButtonElement>('[role=switch]')!.click(); await tick();
   const chips = [...doc.querySelectorAll('#messages .info .chip')].map(chip => `${chip.firstChild?.textContent}: ${chip.getAttribute('title')}`);
-  assert.deepEqual(chips, EFFECTS);
+  assert.deepEqual(chips, [...EFFECTS, GROK_EFFECT]);
   assert.equal(doc.querySelector('#messages .notice:not(.info):not(.warn):not(.error) .text')?.textContent, warning);
 });
 
