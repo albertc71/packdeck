@@ -106,6 +106,12 @@ export interface StateFile {
   version: 1;
   files: Record<string, FileJournal>;
   takeovers: { agent: AgentId; pluginId: string; packId: string }[];
+  // Each Antigravity copy of a generated plugin, by its folder's full path, as Packdeck's install left it: the folder's
+  // identity and its content hash. A bare hash, as earlier versions kept, proves no ownership.
+  antigravityCopies?: Record<string, string | { identity: string; hash: string }>;
+  // Every Codex and Antigravity home Packdeck has written plugins for, so copies there are still checked when the
+  // library is opened with other homes.
+  agentHomes?: { codex: string[]; gemini: string[] };
 }
 
 export type AgentId = "claude" | "codex" | "antigravity" | "grok";
@@ -146,5 +152,6 @@ export interface CommandResult {
 }
 
 export interface CommandRunner {
-  run(command: string, args: string[]): CommandResult;
+  // home, when given, is the agent home Packdeck checked for this command: the command acts there.
+  run(command: string, args: string[], home?: string): CommandResult;
 }

@@ -69,7 +69,9 @@ for (const mode of ["default", "native", "override"] as const) {
       settingsWritten: fs.existsSync(files[index]),
     })), agents.map(({ name, native }, index) => ({
       agent: name,
-      homes: name === "grok" ? [] : [mode === "override" ? selected[index] : env[native]],
+      // Codex is always given the home whose settings Packdeck wrote and checked, so its command cannot follow a home
+      // spelling that leads elsewhere by the time it runs; Claude keeps its own home unless Packdeck overrides it.
+      homes: name === "grok" ? [] : [mode === "override" || name === "codex" ? selected[index] : env[native]],
       settingsWritten: name !== "grok",
     })));
     const settings = JSON.parse(fs.readFileSync(files[0], "utf8"));

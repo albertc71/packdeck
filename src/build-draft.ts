@@ -5,7 +5,7 @@ import { attachReview, describeBlockers } from "./checks.ts";
 import { AGENTS } from "./compatibility.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecycle.ts";
 import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, findingsText, finishRequest, restoreCleanedLines, safePathLabel, shareFiles, type DraftRequest, type SharedFile } from "./draft-requests.ts";
-import { describeTree, directory, listTree, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
+import { describeTree, directory, keptPartKinds, listTree, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
 import { packDir } from "./paths.ts";
 import { getPrompt, promptVersions } from "./prompts.ts";
 import { checkReplyPaths, FILES_REPLY_LIMITS, parseFilesReply, parseReplyText, type FilesReply } from "./replies.ts";
@@ -466,7 +466,8 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
     pack = {
       ...described,
       skills: described.skills.map((skill) => ({ ...skill, directory: path.join(files, path.relative(output, skill.directory)) })),
-      libraryOnly: described.skills.length === 0,
+      // A plugin without skills joins profiles whole when it brings parts; a bare manifest stays in the library.
+      libraryOnly: described.skills.length === 0 && keptPartKinds(home, preview).length === 0,
       builtWithAi,
     };
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");

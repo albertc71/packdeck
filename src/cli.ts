@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 import { PackdeckError } from "./store.ts";
 import { engineFromEnv } from "./engine.ts";
+import fs from "node:fs";
 import readline from "node:readline";
 import { pathLabel, visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
+import { literal } from "./plugin-parts.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
 const asJson = process.argv.includes("--json");
@@ -185,8 +187,9 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "remove") {
-    engine.removePack(required(rest[0], "remove needs a pack"));
+    const notices = engine.removePack(required(rest[0], "remove needs a pack"));
     emit({ removed: rest[0] });
+    for (const notice of notices) console.error(notice);
     return;
   }
   if (command === "list") {
@@ -298,9 +301,53 @@ async function main(): Promise<void> {
     emit(engine.fingerprint());
     return;
   }
+  if (command === "parts" && rest[0] === "allow") {
+    const id = required(rest[1], "parts allow needs a hook or tool server id");
+    const part = engine.parts().find((item) => "hash" in item && item.id === id);
+    if (!part || !("hash" in part)) throw new PackdeckError(`no hook or tool server ${id}`);
+    if (part.refused) throw new PackdeckError(`the ${part.label} cannot be switched on: ${part.refused}`);
+    // The yes is a person's: a script or an agent without a terminal cannot give it.
+    if (!process.stdin.isTTY || !process.stderr.isTTY) throw new PackdeckError("parts allow asks you in a terminal; run it yourself, not from a script or an agent");
+    // Every word from the pack is printed as a literal, so a control or direction character cannot redraw the prompt.
+    console.error(`${literal(part.packId)}: ${literal(part.label)} in ${literal(part.config)}`);
+    console.error(part.host ? `connects to ${literal(part.host)}: ${literal(part.command)}` : `runs: ${literal(part.command)}`);
+    // Each argument sits on its own numbered line, so where one ends and the next begins cannot be disguised.
+    if (part.launch) {
+      console.error(`program: ${literal(part.launch[0])}${part.program ? ` (starts ${literal(part.program)})` : part.runWith ? ` (run by ${part.runWith.map(literal).join(" ")})` : ""}`);
+      part.launch.slice(1).forEach((word, index) => console.error(`  argument ${index + 1}: ${literal(word)}`));
+    }
+    // What each agent is given, with environment and header values hidden, or why it is given nothing: each agent's
+    // form differs, so each is shown rather than one standing for all.
+    if (part.writes) {
+      const names = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" } as const;
+      for (const [target, shown] of Object.entries(part.writes) as [keyof typeof names, Record<string, unknown>][]) {
+        console.error(typeof shown.leftOut === "string" ? `not written for ${names[target]}: ${literal(shown.leftOut)}` : `written for ${names[target]}: ${literal(JSON.stringify(shown))}`);
+      }
+    }
+    if (part.files.length > 0) console.error(`with these files from the pack: ${part.files.map(literal).join(", ")}`);
+    if (part.nativePlugins) console.error(`also installed as its own plugin, which runs without this yes: ${part.nativePlugins.map((item) => `${item.agent} ${literal(item.pluginId)}`).join(", ")}`);
+    console.error(`loaded by: ${part.loadedBy.join(", ")}`);
+    console.error("Type yes to switch it on whenever a profile holding this pack is on:");
+    if (readLine()?.trim() !== "yes") throw new PackdeckError("nothing was switched on");
+    const report = engine.allowPart(id, part.hash);
+    emit({ allowed: id, hash: part.hash });
+    printReport(report);
+    return;
+  }
+  if (command === "parts" && rest[0] === "deny") {
+    const report = engine.denyPart(required(rest[1], "parts deny needs a hook or tool server id"));
+    emit({ denied: rest[1] });
+    printReport(report);
+    return;
+  }
+  if (command === "parts") {
+    emit(engine.parts(rest[0]));
+    return;
+  }
   if (command === "restore") {
-    engine.restore();
+    const notices = engine.restore();
     emit({ restored: true });
+    for (const line of notices) console.error(line);
     return;
   }
   if (command === "pack" && (rest[0] === "on" || rest[0] === "off")) {
@@ -309,7 +356,7 @@ async function main(): Promise<void> {
     printReport(report);
     return;
   }
-  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
@@ -371,10 +418,10 @@ function required(value: string | undefined, message: string): string {
   return value;
 }
 
-function printReport(report: { effects: string[]; clashes: { name: string; profiles: string[] }[]; commands: { code: number; command: string; stderr: string; stdout: string }[] }): void {
+function printReport(report: { effects: string[]; clashes?: { name: string; profiles: string[] }[]; commands?: { code: number; command: string; stderr: string; stdout: string }[] }): void {
   for (const line of report.effects) console.error(line);
-  for (const clash of report.clashes) console.error(`same name ${clash.name} is in ${clash.profiles.join(" and ")}`);
-  for (const command of report.commands.filter((item) => item.code !== 0)) {
+  for (const clash of report.clashes ?? []) console.error(`same name ${clash.name} is in ${clash.profiles.join(" and ")}`);
+  for (const command of (report.commands ?? []).filter((item) => item.code !== 0)) {
     console.error(`${command.command} failed: ${command.stderr || command.stdout}`);
   }
 }
@@ -389,6 +436,26 @@ function positionalArgs(argv: string[]): string[] {
     out.push(argv[i]);
   }
   return out;
+}
+
+// A line counts only once its newline arrives: an answer cut off by the end of input or by the length cap is not
+// one the person finished typing, so it is returned as null.
+function readLine(): string | null {
+  const bytes: number[] = [];
+  const one = Buffer.alloc(1);
+  while (bytes.length < 64) {
+    let read: number;
+    try {
+      read = fs.readSync(0, one, 0, 1, null);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EAGAIN") continue;
+      throw error;
+    }
+    if (read === 0) return null;
+    if (one[0] === 0x0a) return Buffer.from(bytes).toString("utf8");
+    bytes.push(one[0]);
+  }
+  return null;
 }
 
 function flag(argv: string[], name: string): string | undefined {

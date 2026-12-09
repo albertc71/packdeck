@@ -178,14 +178,16 @@ test("warnings name each risky line, hooks and tool servers with their exact com
   assert.deepEqual(draft.checks!.compatibility.parts, ["skills", "commands", "agents", "hooks", "mcpServers"]);
   assert.equal(rows.get("codex")!.get("commands"), "as-skill");
   assert.equal(rows.get("codex")!.get("agents"), "no");
-  assert.equal(rows.get("codex")!.get("hooks"), "desktop-only");
+  // Codex runs plugin hooks in its app and command line once trusted there too, as the Codex desktop hooks choice asked.
+  assert.equal(rows.get("codex")!.get("hooks"), "loads");
   assert.equal(rows.get("grok")!.get("commands"), "unconfirmed");
   assert.equal(draft.checks!.compatibility.agents.find((agent) => agent.agent === "claude")!.works, "yes");
 
   engine.validateDraft(draft.id, { selection: [draft.choices[0].code] });
   const saved = engine.confirmDraft(draft.id);
   assert.deepEqual(saved.skills.map((item) => item.name), ["helper"]);
-  assert.deepEqual(listFiles(path.join(packDir(env.PACKDECK_HOME!, "helper-plugin"), "files")), ["skills/helper/SKILL.md", "skills/helper/scripts/sync.py"]);
+  // Save keeps the plugin's commands, subagents and hook and tool server configs beside the chosen skill.
+  assert.deepEqual(listFiles(path.join(packDir(env.PACKDECK_HOME!, "helper-plugin"), "files")), [".claude-plugin/plugin.json", ".mcp.json", "agents/reviewer.md", "commands/tidy.md", "hooks/hooks.json", "skills/helper/SKILL.md", "skills/helper/scripts/sync.py"]);
   assert.deepEqual(harnessFiles(env), harnessesBefore);
   assert.deepEqual(engine.status().profiles, []);
 });
