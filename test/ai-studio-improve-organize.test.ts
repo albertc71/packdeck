@@ -172,7 +172,7 @@ test("the Library Organizer sends names, bounded descriptions and fingerprints, 
   assert.deepEqual(sendableAgents({ prompt: "organize", draft: "organize" }).sort(), ["claude", "codex", "grok"]);
 });
 
-// Intent: the approved Ask flow: a private conversation that remembers, every request read first, kept until forgotten.
+// Intent: the approved Ask flow: a private conversation that remembers, every request read first, kept until deleted; Forget only leaves earlier messages out of later requests.
 test("Ask keeps each question and answer, shows the conversation so far in the next request, binds a Send to its sha256 and forgets on request", async (t) => {
   const { engine, replyFile, addPack } = workspace(t);
   addPack(path.join(here, "fixtures", "matt"));
@@ -321,7 +321,7 @@ test("rows that overflow the byte limit move to the next batch and every request
   assert.equal(sent, 250);
 });
 
-// Intent: PACK-85 review: rows are budgeted as they will be shown, with invisible characters written out, so escaping never overflows a request.
+// Intent: a request never exceeds its byte limit as shown, so a row that grows when invisible characters are written out rolls to the next batch.
 test("invisible characters that expand when shown still leave every eligible skill in a batch within the limit", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-escape-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
@@ -341,4 +341,20 @@ test("invisible characters that expand when shown still leave every eligible ski
   }
   assert.equal(sent, 250);
   assert.ok(pages >= 2, "the expanded rows need more than one request");
+});
+
+// Intent: the captain's choice: the whole library is audited offline even when no skill can be sent.
+test("the offline audit is returned when every skill is left out of the request", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-empty-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const make = (folder: string) => {
+    const directory = path.join(root, folder);
+    fs.mkdirSync(directory);
+    fs.writeFileSync(path.join(directory, "SKILL.md"), "---\nname: same\ndescription: Same.\n---\n\nBody.\n");
+    return { key: `p:${folder}`, name: "same", harnesses: [], directory, tags: ["sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"] };
+  };
+  const request = organizerRequest(root, [make("a"), make("b")], 0);
+  assert.equal(request.skills, 0);
+  assert.equal(request.omitted, 2);
+  assert.deepEqual(request.audit.duplicates.map((group) => group.keys), [["p:a", "p:b"]]);
 });
