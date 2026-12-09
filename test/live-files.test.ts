@@ -17,3 +17,14 @@ test("a build reply being written lists its files with the text so far and which
   assert.deepEqual(liveFiles('{"files":[{"path":"skills/a/b.md","text":"a\\'), [{ path: "skills/a/b.md", text: "a", bytes: 1, done: false }]);
   assert.equal(liveFiles('{"selection":["S1"],'), null);
 });
+
+// Intent: PACK-163 review, the files list is the top-level property; a description with brackets or a "files" word
+// before it is not mistaken for it, and a path shows only once its string closes.
+test("the files list is found by the top-level key, not by the first bracket or word, and a path shows once whole", () => {
+  const head = JSON.stringify({ description: 'uses "files" [see notes] and {more}', count: 2, files: [{ path: "skills/a/SKILL.md", text: "x" }] });
+  assert.deepEqual(liveFiles(head)!.map((file) => file.path), ["skills/a/SKILL.md"]);
+  assert.deepEqual(liveFiles('{"description":"a [b","files":[{"path":"skills/a/b.md","text":"t'), [{ path: "skills/a/b.md", text: "t", bytes: 1, done: false }]);
+  assert.deepEqual(liveFiles('{"files":[{"path":"skills/a/SKILL.md","text":"x"},{"path":"skills/a/b'), [{ path: "skills/a/SKILL.md", text: "x", bytes: 1, done: true }]);
+  assert.equal(liveFiles('{"description":"the files [one"'), null);
+  assert.equal(liveFiles('{"selection":["S1"],"note":"files"'), null);
+});

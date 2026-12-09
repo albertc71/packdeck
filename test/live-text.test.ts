@@ -64,3 +64,14 @@ test("live text stops at its byte cap on a whole character, and thinking has its
   assert.equal(live.thinking(), "🙂");
   assert.equal(live.read({ reply: 0, thinking: 0 }).thinkingBytes, 4);
 });
+
+test("once a character does not fit the cap, later chunks cannot extend what was kept", () => {
+  const live = liveText(7, 5);
+  live.push("ab", "reply");
+  live.push("日日", "reply");
+  live.push("c", "reply");
+  assert.equal(live.reply(), "ab日");
+  live.push("🙂🙂", "thinking");
+  live.push("x", "thinking");
+  assert.equal(live.thinking(), "🙂");
+});

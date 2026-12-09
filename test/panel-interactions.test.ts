@@ -1663,6 +1663,7 @@ test('a mix request offers Send to Claude Code beside Copy prompt, shows its pro
   assert.ok(!doc.querySelector('#messages .error'), doc.querySelector('#messages')?.textContent ?? '');
   assert.ok(!doc.querySelector('[aria-label="Send progress"]'));
   assert.ok(!doc.querySelector('[aria-label=Request]'), 'the answered request is put away, as after a paste');
+  assert.match(doc.querySelector('[aria-label="Send result"]')!.textContent!, /Sent to Claude Code · reply checked/, 'the result stays after the request is put away');
   assert.match(doc.querySelector('#messages')!.textContent!, /Sent to Claude Code\. The reply was checked as a pasted one would be\./);
 
   assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{ id: sent[0].id, agent: 'claude', request: createHash('sha256').update(text, 'utf8').digest('hex'), text: 'Reviewing pull requests', send: sent[0].send }]);
@@ -1737,13 +1738,13 @@ test('a running Send shows the reply written so far under its request, and Cance
   button('Send to Claude Code').click();
   await until('the reply so far shows', () => doc.querySelector('[aria-label="Live reply"]')?.textContent === '{"selection":["S1"],');
   assert.equal(doc.querySelector('#nav [data-focus-key="nav:live"]'), null, 'no Live tab until the setting asks for one');
-  assert.ok(doc.querySelector('[aria-label=Request] [aria-label="Live reply"]'), 'the text is under the request');
+  assert.ok(doc.querySelector('[aria-label="Live reply"]'), 'the text is under the request');
   assert.match(doc.querySelector('#nav [data-focus-key="nav:studio"]')!.textContent!, /Sending/, 'the sidebar item says Sending');
   assert.match(doc.querySelector('[data-focus-key^="thread:"]')!.textContent!, /Sending · /, 'the thread row says Sending');
   button('Cancel').click();
   await until('the Send is cancelled', () => /Send to Claude Code cancelled\./.test(doc.querySelector('#messages')?.textContent ?? ''));
   assert.equal(doc.querySelector('[aria-label="Live reply"]'), null);
-  assert.match(doc.querySelector('[aria-label=Request] [aria-label="Send result"]')!.textContent!, /Send to Claude Code · not applied · Send to Claude Code cancelled\./, 'the card reads why nothing was applied');
+  assert.match(doc.querySelector('[aria-label="Send result"]')!.textContent!, /Send to Claude Code · not applied · Send to Claude Code cancelled\./, 'the card reads why nothing was applied');
   await until('the history keeps the partial reply', () => /Partial reply, never checked/.test(doc.querySelector('[aria-label="Thread history"]')?.textContent ?? ''));
   const [draft] = requests['packdeck.draft.list']();
   const kept = requests['packdeck.thread.get']({ id: draft.id }).messages.find((m: { role: string }) => m.role === 'reply');
@@ -1802,6 +1803,23 @@ test('scrolling up in the live reply holds it and offers Jump to latest, which r
   await until('the Send ends', () => !doc.querySelector('[aria-label="Send progress"]'));
 });
 
+// Intent: PACK-163 review, coming back to a running Send, by the sidebar item or the thread, shows its card with the
+// text and Cancel under its own request, and the card says the reply is being written once text arrives.
+test('returning to a running Send by the AI Studio item shows its card, text and Cancel, and the stage reads Writing the reply', async t => {
+  const { doc, button, until, sendButtons, stageMix, nav } = await studioWith(t, undefined, claudeIn('streams-then-hang'));
+  await stageMix();
+  await until('Send is offered', () => sendButtons().length);
+  button('Send to Claude Code').click();
+  await until('the reply so far shows', () => doc.querySelector('[aria-label="Live reply"]'));
+  nav('profiles');
+  assert.equal(doc.querySelector('[aria-label="Live reply"]'), null);
+  nav('studio');
+  await until('the thread is back with its Send', () => doc.querySelector('[aria-label="Live reply"]') && doc.querySelector('[aria-label="Send progress"]'));
+  assert.match(doc.querySelector('[aria-label="Send progress"]')!.textContent!, /Writing the reply/);
+  button('Cancel').click();
+  await until('the Send ends', () => !doc.querySelector('[aria-label="Send progress"]'));
+});
+
 // Intent: PACK-163 and the captain's answer, both placements with a Settings choice: choosing a Live tab moves the
 // text there, adds the tab, and the choice is saved.
 test('Settings can put the live reply in a Live tab, which shows it instead of the thread and is saved', async t => {
@@ -1817,7 +1835,7 @@ test('Settings can put the live reply in a Live tab, which shows it instead of t
   button('Send to Claude Code').click();
   await until('the Send runs', () => doc.querySelector('[aria-label="Send progress"]'));
   await new Promise(resolve => setTimeout(resolve, 1200));
-  assert.equal(doc.querySelector('[aria-label=Request] [aria-label="Live reply"]'), null, 'the thread shows no live text');
+  assert.equal(doc.querySelector('[aria-label="Live reply"]'), null, 'the thread shows no live text');
   nav('live');
   await until('the Live tab shows the reply so far', () => doc.querySelector('[aria-label="Live reply"]')?.textContent === '{"selection":["S1"],');
   button('Cancel').click();
