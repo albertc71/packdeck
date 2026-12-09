@@ -344,7 +344,7 @@ function ThreadView({ id }: { id: string }) {
 
       {/* Only the checked request is put away: another one asked for while its Send ran stays chosen. */}
       {shown ? <RequestCard id={id} message={shown} onChecked={() => setAsking((now) => (now === shown.kind ? null : now))} /> : null}
-      {sentMessage ? <SendCard id={id} request={sentMessage.sha256} of={shown && shown.sha256 !== sentMessage.sha256 ? sentMessage.prompt.id : undefined} /> : null}
+      {sentMessage ? <SendCard id={id} request={sentMessage.sha256} of={shown?.sha256 !== sentMessage.sha256 ? sentMessage.prompt.id : undefined} /> : null}
 
       {summary.kind === "mix" && open && draft && !shown ? <MixAsk onAsk={(text) => ask({ text }, "mix")} busy={busy} /> : null}
 

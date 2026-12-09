@@ -59,9 +59,16 @@ if (args[0] === "--help" && mode === "hang-help") {
     setInterval(() => undefined, 1000);
   } else if (mode === "streams-gated") {
     // Writes only what the test has asked for, so what a status read or the window has seen decides what comes next:
-    // each file <record>.step-N holds {"delta": [kind, text]} for one more piece, or {"result": text} to finish.
+    // each file <record>.step-N holds {"delta": [kind, text]} for one more piece, or {"result": text} to finish. With
+    // "cut": [kind, text] a second piece's line goes out in the same write up to its first byte inside a multi-byte
+    // character, and {"rest": true} writes what is left of it.
     record(stdin);
+    const lineOf = ([kind, text]: [string, string]) => {
+      const delta = kind === "thinking" ? { type: "thinking_delta", thinking: text } : { type: "text_delta", text };
+      return Buffer.from(`${JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta } })}\n`, "utf8");
+    };
     void (async () => {
+      let rest = Buffer.alloc(0);
       for (let step = 0; ; step += 1) {
         const file = `${process.env.CLAUDE_STAND_IN_RECORD}.step-${step}`;
         while (!fs.existsSync(file)) await new Promise((resolve) => setTimeout(resolve, 20));
@@ -70,9 +77,14 @@ if (args[0] === "--help" && mode === "hang-help") {
           process.stdout.write(`${JSON.stringify({ ...reply(), result: next.result })}\n`);
           return;
         }
-        const [kind, text] = next.delta;
-        const delta = kind === "thinking" ? { type: "thinking_delta", thinking: text } : { type: "text_delta", text };
-        process.stdout.write(`${JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta } })}\n`);
+        if (next.rest) {
+          process.stdout.write(rest);
+          continue;
+        }
+        const cut = next.cut ? lineOf(next.cut) : Buffer.alloc(0);
+        const at = cut.findIndex((byte) => (byte & 0xc0) === 0x80);
+        rest = cut.subarray(at);
+        process.stdout.write(Buffer.concat([lineOf(next.delta), cut.subarray(0, at)]));
       }
     })();
   } else if (mode.startsWith("streams")) {
@@ -86,6 +98,7 @@ if (args[0] === "--help" && mode === "hang-help") {
     const delta = (kind: string, text: string) => JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: kind === "thinking" ? { type: "thinking_delta", thinking: text } : { type: "text_delta", text } } });
     let out: string[] = [JSON.stringify({ type: "system", subtype: "init" })];
     if (mode === "streams-oversized") out.push(delta("text", "x".repeat(40)), delta("text", "y".repeat(40)), JSON.stringify({ ...reply(), result: "short" }));
+    else if (mode === "streams-oversized-last") out.push(JSON.stringify({ ...reply(), result: "short" }), delta("text", "x".repeat(100)));
     else if (mode === "streams-thinking-flood") {
       for (let index = 0; index < 800; index += 1) out.push(delta("thinking", "t".repeat(2000)));
       out.push(delta("text", "ok"), JSON.stringify({ ...reply(), result: "ok" }));
@@ -101,6 +114,8 @@ if (args[0] === "--help" && mode === "hang-help") {
     const hang = mode.endsWith("-hang");
     const pause = () => new Promise((resolve) => setTimeout(resolve, 40));
     void (async () => {
+      // Its last line ends without a line break.
+      if (mode === "streams-oversized-last") return void process.stdout.write(out.join("\n"));
       // The flood is far over a megabyte in hundreds of lines, so it goes out at once rather than line by line.
       if (mode === "streams-thinking-flood") return void process.stdout.write(out.map((line) => `${line}\n`).join(""));
       for (const line of out) {

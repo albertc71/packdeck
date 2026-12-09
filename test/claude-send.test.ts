@@ -579,6 +579,8 @@ test("a reply within its cap is accepted however much thinking surrounds it, and
   const oversized = streamed(t, "streams-oversized", 64);
   await assert.rejects(oversized.sending, /64 bytes/);
   assert.deepEqual(oversized.seen, [["reply", "x".repeat(40)]]);
+  // The over-cap delta follows the result and has no line break after it.
+  await assert.rejects(streamed(t, "streams-oversized-last", 64).sending, /64 bytes/);
 });
 
 // Intent: PACK-163, packdeck.send.status gives the reply and thinking by offset, with their sizes; a stopped Send's
@@ -666,9 +668,17 @@ test("packdeck.send.status gives each new piece once, in whole characters, up to
   write("reply", "héllo ");
   const first = await next();
   assert.deepEqual([first.reply, first.thinking, first.replyBytes], ["héllo ", "", 7]);
-  write("reply", "日本語 🙂");
+  // The second line is cut inside its first multi-byte character, and the rest follows only after a read.
+  fs.writeFileSync(`${record}.tmp`, JSON.stringify({ delta: ["reply", "日"], cut: ["reply", "本語 🙂"] }));
+  fs.renameSync(`${record}.tmp`, `${record}.step-${steps++}`);
+  const head = await next();
+  assert.deepEqual([head.reply, head.replyBytes], ["日", 10]);
+  fs.writeFileSync(`${record}.tmp`, JSON.stringify({ rest: true }));
+  fs.renameSync(`${record}.tmp`, `${record}.step-${steps++}`);
   const second = await next();
-  assert.deepEqual([second.reply, second.thinking, second.replyBytes], ["日本語 🙂", "", 21]);
+  assert.deepEqual([second.reply, second.thinking, second.replyBytes], ["本語 🙂", "", 21]);
+  const past = requests["packdeck.send.status"]({ send: "send-1", since: { reply: end.reply + 100, thinking: end.thinking + 100 } });
+  assert.deepEqual([past.reply, past.thinking], ["", ""]);
   const rest = "a".repeat(MIX_REPLY_BYTES - 21 - 4) + "🙂";
   write("reply", rest);
   const full = await next();

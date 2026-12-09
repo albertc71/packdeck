@@ -221,8 +221,9 @@ interface RunOptions {
   signal: AbortSignal;
   stdoutLimit: number;
   // Reads standard output as it arrives instead of gathering it under stdoutLimit: write says whether the output has
-  // gone over what is allowed, and text answers with what the run reports as its output.
-  sink?: { write(chunk: Buffer): boolean; text(): string };
+  // gone over what is allowed, end says the same of what was left when the output closed, and text answers with what
+  // the run reports as its output.
+  sink?: { write(chunk: Buffer): boolean; end(): boolean; text(): string };
 }
 
 // Reads claude's stream-json output line by line. A chunk can end inside a line or inside a multi-byte character,
@@ -267,13 +268,14 @@ function claudeStream(spec: ClaudeSend) {
       }
       return pending.length > lineLimit;
     },
-    // A last line the program ended without a line break still counts.
-    text(): string {
+    // A last line the program ended without a line break still counts, the cap included.
+    end(): boolean {
       pending += decoder.end();
-      if (pending.trim()) line(pending);
+      const over = pending.trim() ? line(pending) : false;
       pending = "";
-      return result;
+      return over;
     },
+    text: (): string => result,
   };
 }
 
@@ -299,7 +301,13 @@ function unconfirmed(): StopNotConfirmed {
 function collect(stream: NodeJS.ReadableStream, options: RunOptions, over: () => void) {
   const chunks: Buffer[] = [];
   let bytes = 0;
-  const state = { tooLong: false, text: () => (options.sink ? options.sink.text() : Buffer.concat(chunks).toString("utf8")) };
+  const state = {
+    tooLong: false,
+    end() {
+      if (!state.tooLong && options.sink?.end()) state.tooLong = true;
+      return { stdout: options.sink ? options.sink.text() : Buffer.concat(chunks).toString("utf8"), tooLong: state.tooLong };
+    },
+  };
   stream.on("data", (chunk: Buffer) => {
     if (state.tooLong) return;
     bytes += chunk.length;
@@ -380,7 +388,7 @@ function runInJob(program: ClaudeProgram, args: string[], options: RunOptions): 
       // Only the launcher's written result confirms the job is empty; it writes stopped only after a cancel.
       if (outcome !== "exited" && !(outcome === "stopped" && stopping)) return reject(unconfirmed());
       if (signal.aborted) return reject(cancelReason(signal));
-      resolve({ code, stdout: output.text(), tooLong: output.tooLong });
+      resolve({ code, ...output.end() });
     }));
     launcher.stdin.on("error", () => undefined);
     launcher.stdin.end(options.stdin, "utf8");
@@ -448,7 +456,7 @@ function runInGroup(program: ClaudeProgram, args: string[], options: RunOptions)
       settle(() => {
         if (signal.aborted) return reject(cancelReason(signal));
         if (failed) return reject(new StartFailure(failed.code ?? "error", failed.code === "ENOENT"));
-        resolve({ code, stdout: output.text(), tooLong: output.tooLong });
+        resolve({ code, ...output.end() });
       });
     };
     // Only ESRCH shows the group is gone. It is asked to stop, then killed after the grace time; a group still
