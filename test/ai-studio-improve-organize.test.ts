@@ -365,6 +365,13 @@ test("a reply written for one batch is refused in another and every eligible ski
   const rebuilt = organizerRequest(root, replaced, 0);
   assert.equal(Object.keys(first.ids).some((id) => Object.hasOwn(rebuilt.ids, id)), false, "a rebuilt page shares no ids with its earlier request");
   assert.throws(() => parseOrganizerReply(reply, rebuilt.ids), /not in the request/);
+
+  // Same keys and files, one tag edited in the Inspector: the earlier reply must not apply to the refreshed request.
+  const retagged = skills.map((skill, index) => index === 1 ? { ...skill, tags: ["edited"] } : skill);
+  const refreshed = organizerRequest(root, retagged, 0);
+  assert.deepEqual(refreshed.keys, first.keys);
+  assert.equal(Object.keys(first.ids).some((id) => Object.hasOwn(refreshed.ids, id)), false, "a tag edit refreshes every id");
+  assert.throws(() => parseOrganizerReply(reply, refreshed.ids), /not in the request/);
 });
 
 // Intent: PACK-85 review: a row that would overflow the request's byte limit moves to the next batch, never out of every batch.
