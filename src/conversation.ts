@@ -1,9 +1,10 @@
 // Ask: a private conversation that remembers. Each question is one request shown whole before it leaves, and the
 // conversation so far is part of that request, so what the AI sees is exactly what the person read. Conversations are
-// kept on this computer until the person deletes them (Forget only leaves the history so far out of later requests), and nothing in an answer is ever run.
+// kept on this computer until the person deletes them (Forget only leaves the history so far out of later requests), and
+// nothing in an answer is ever run. They are kept as this account's private files, never in the library, which may be
+// shared: unsafe storage refuses every read, write and delete.
 import { createHash, randomUUID } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
+import type { PrivateFiles } from "./accounts.ts";
 import { assertNoCredential, visible, withoutLocalPaths } from "./draft-requests.ts";
 import { renderPrompt } from "./prompts.ts";
 import { parseReplyText } from "./replies.ts";
@@ -42,65 +43,56 @@ export interface ConverseRequest {
   library: number;
 }
 
-const folder = (home: string) => path.join(home, "conversations");
 const ID = /^[0-9a-f-]{36}$/;
 
-function file(home: string, id: string): string {
+function fileName(id: string): string {
   if (!ID.test(id)) throw new PackdeckError("no such conversation");
-  return path.join(folder(home), `${id}.json`);
+  return `${id}.json`;
 }
 
-export function readConversation(home: string, id: string): Conversation | null {
-  try { return JSON.parse(fs.readFileSync(file(home, id), "utf8")) as Conversation; } catch { return null; }
+function parsed(text: string): Conversation | null {
+  try { return JSON.parse(text) as Conversation; } catch { return null; }
 }
 
-export function listConversations(home: string): Array<Pick<Conversation, "id" | "title" | "createdAt" | "updatedAt"> & { messages: number }> {
-  let names: string[] = [];
-  try { names = fs.readdirSync(folder(home)); } catch { return []; }
-  return names.filter((name) => name.endsWith(".json")).flatMap((name) => {
-    const found = readConversation(home, name.slice(0, -5));
+export function readConversation(files: PrivateFiles, id: string): Conversation | null {
+  if (!ID.test(id)) return null;
+  const [found] = files.read([`${id}.json`]);
+  return found ? parsed(found.text) : null;
+}
+
+export function listConversations(files: PrivateFiles): Array<Pick<Conversation, "id" | "title" | "createdAt" | "updatedAt"> & { messages: number }> {
+  return files.read().flatMap(({ text }) => {
+    const found = parsed(text);
     return found ? [{ id: found.id, title: found.title, createdAt: found.createdAt, updatedAt: found.updatedAt, messages: found.messages.length }] : [];
   }).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 // Forget leaves the history so far out of every later request; the conversation stays until it is deleted.
-export function forgetConversation(home: string, id: string): { forgotten: boolean } {
-  const found = readConversation(home, id);
+export function forgetConversation(files: PrivateFiles, id: string): { forgotten: boolean } {
+  const found = readConversation(files, id);
   if (!found) throw new PackdeckError("no such conversation");
-  write(home, { ...found, leftOut: found.messages.length });
+  write(files, { ...found, leftOut: found.messages.length });
   return { forgotten: true };
 }
 
 // Delete removes the conversation and everything in it.
-export function deleteConversation(home: string, id: string): { deleted: boolean } {
-  fs.rmSync(file(home, id), { force: true });
+export function deleteConversation(files: PrivateFiles, id: string): { deleted: boolean } {
+  files.remove(fileName(id));
   return { deleted: true };
 }
 
-// The folder and each file are owner-only, set and checked here, so a shared library's permissions do not matter; the
-// temporary copy is made inside that folder with the same mode before it replaces the file.
-function write(home: string, conversation: Conversation): void {
-  const dir = folder(home);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(dir, 0o700);
-  const target = file(home, conversation.id);
-  const temporary = path.join(dir, `.${conversation.id}.${randomUUID()}.tmp`);
-  try {
-    fs.writeFileSync(temporary, JSON.stringify(conversation), { flag: "wx", mode: 0o600 });
-    fs.renameSync(temporary, target);
-  } catch (error) {
-    fs.rmSync(temporary, { force: true });
-    throw error;
-  }
-  if (process.platform !== "win32" && (fs.statSync(target).mode & 0o077) !== 0) throw new PackdeckError("the conversation file is not private to this account");
+function write(files: PrivateFiles, conversation: Conversation): void {
+  files.write(fileName(conversation.id), JSON.stringify(conversation));
 }
 
 // What leaves: the person's words and the kept messages, with local paths replaced and a credential refusing the
 // request, and a list of their skills (name, tags, short description) unless they switched it off.
-export function converseRequest(home: string, id: string | null, text: string, libraryNames: string[] | null): ConverseRequest {
+export function converseRequest(files: PrivateFiles, home: string, id: string | null, text: string, libraryNames: string[] | null): ConverseRequest {
   if (typeof text !== "string" || !text.trim()) throw new PackdeckError("write your question first");
   if (text.length > CONVERSATION_LIMITS.messageChars) throw new PackdeckError(`a message is at most ${CONVERSATION_LIMITS.messageChars} characters`);
-  const kept = id === null ? null : readConversation(home, id);
+  // A new conversation reads nothing, yet unsafe storage is refused before its request is shown or sent.
+  if (id === null) files.read([]);
+  const kept = id === null ? null : readConversation(files, id);
   if (id !== null && !kept) throw new PackdeckError("no such conversation");
   const earlier = kept ? kept.messages.slice(kept.leftOut ?? 0).slice(-CONVERSATION_LIMITS.keptMessages) : [];
   const clean = (value: string) => withoutLocalPaths(value, home);
@@ -133,16 +125,16 @@ export function parseConverseReply(raw: unknown): string {
 }
 
 // Keeps the question and its answer together, in one write, creating the conversation on its first answer.
-export function keepExchange(home: string, id: string | null, question: string, answer: string, sent: { sha256: string; promptVersion: number; route?: string }): Conversation {
+export function keepExchange(files: PrivateFiles, id: string | null, question: string, answer: string, sent: { sha256: string; promptVersion: number; route?: string }): Conversation {
   const now = Date.now();
-  let found = id === null ? null : readConversation(home, id);
+  let found = id === null ? null : readConversation(files, id);
   if (id !== null && !found) throw new PackdeckError("no such conversation");
   if (!found) {
-    if (listConversations(home).length >= CONVERSATION_LIMITS.conversations) throw new PackdeckError(`keep at most ${CONVERSATION_LIMITS.conversations} conversations; delete one first`);
+    if (listConversations(files).length >= CONVERSATION_LIMITS.conversations) throw new PackdeckError(`keep at most ${CONVERSATION_LIMITS.conversations} conversations; delete one first`);
     found = { v: 1, id: randomUUID(), title: question.trim().split(/\r?\n/)[0].slice(0, 80), createdAt: now, updatedAt: now, messages: [] };
   }
   const messages = [...found.messages, { role: "you" as const, at: now, text: question.trim() }, { role: "ai" as const, at: now, text: answer, request: { sha256: sent.sha256, promptVersion: sent.promptVersion }, ...(sent.route ? { route: sent.route } : {}) }];
   const next: Conversation = { ...found, updatedAt: now, messages };
-  write(home, next);
+  write(files, next);
   return next;
 }

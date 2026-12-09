@@ -156,6 +156,8 @@ export function openEngine(options: EngineOptions) {
     accounts ??= openAccounts(options.accountsHome, options.home);
     return accounts;
   };
+  // Ask conversations live inside the accounts folder: private to this account and never in the library.
+  const transcripts = () => accountStore().privateFiles("conversations");
   // Opened only by the routes that keep a Packdeck sign-in or folder: Claude Code answers on its own sign-in,
   // whatever the state of Packdeck's accounts folder.
   const runner = () => createRunner({ accounts: () => (options.accountsHome ? accountStore() : null), endpoints: options.endpoints, claude: options.claude });
@@ -453,19 +455,19 @@ export function openEngine(options: EngineOptions) {
     // Ask: a private conversation that remembers. The request is the conversation so far plus the new question, shown
     // whole; a Send or a pasted reply keeps the question and the answer together, and nothing in an answer runs.
     conversations: {
-      list: () => listConversations(options.home),
-      get: (id: string) => readConversation(options.home, id),
-      forget: (id: string) => withWriteLock(options.home, () => forgetConversation(options.home, id)),
-      remove: (id: string) => withWriteLock(options.home, () => deleteConversation(options.home, id)),
+      list: () => listConversations(transcripts()),
+      get: (id: string) => readConversation(transcripts(), id),
+      forget: (id: string) => withWriteLock(options.home, () => forgetConversation(transcripts(), id)),
+      remove: (id: string) => withWriteLock(options.home, () => deleteConversation(transcripts(), id)),
     },
     converseRequest(input: { conversation: string | null; text: string; library: boolean }) {
-      return converseRequest(options.home, input.conversation, input.text, input.library ? libraryListing(options.home, engine.organizerSkills(), CONVERSATION_LIMITS.libraryNames) : null);
+      return converseRequest(transcripts(), options.home, input.conversation, input.text, input.library ? libraryListing(options.home, engine.organizerSkills(), CONVERSATION_LIMITS.libraryNames) : null);
     },
     // A pasted answer is accepted only for the request that was shown, so the kept exchange is the one the person read.
     converseReply(input: { conversation: string | null; text: string; library: boolean; sha256: string; reply: unknown }) {
       const request = engine.converseRequest(input);
       if (request.sha256 !== input.sha256) throw new PackdeckError("the conversation changed since the request was shown; read the new request and paste its reply");
-      return keepExchange(options.home, input.conversation, input.text, parseConverseReply(input.reply), { sha256: request.sha256, promptVersion: request.prompt.version });
+      return keepExchange(transcripts(), input.conversation, input.text, parseConverseReply(input.reply), { sha256: request.sha256, promptVersion: request.prompt.version });
     },
     async converseSend(input: { agent: string; conversation: string | null; text: string; library: boolean; sha256: string; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void }) {
       const backend = runner().backend(input.agent);
@@ -490,7 +492,7 @@ export function openEngine(options: EngineOptions) {
         if (input.signal?.aborted) throw new PackdeckError("Send cancelled; nothing was kept");
         const again = engine.converseRequest(input);
         if (again.sha256 !== input.sha256) throw new PackdeckError("the conversation changed since the request was shown; read the new request and send it");
-        return keepExchange(options.home, input.conversation, input.text, answer, { sha256: request.sha256, promptVersion: request.prompt.version, route: result.route });
+        return keepExchange(transcripts(), input.conversation, input.text, answer, { sha256: request.sha256, promptVersion: request.prompt.version, route: result.route });
       });
       return { conversation, route: result.route, model: result.model };
     },

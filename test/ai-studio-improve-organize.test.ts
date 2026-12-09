@@ -3,6 +3,7 @@
 // writing the original. The Library Organizer sends only bounded skill metadata and fingerprints, audits duplicates
 // and drift on this computer, and tags nothing until the person applies the tags they keep.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -267,6 +268,58 @@ test("Ask keeps each question and answer, shows the conversation so far in the n
   engine.conversations.remove(sent.conversation.id);
   assert.deepEqual(engine.conversations.list(), []);
   assert.deepEqual(sendableAgents({ prompt: "converse", draft: "converse" }).sort(), ["claude", "codex", "grok"]);
+});
+
+// Intent: the approved plan keeps Ask threads private, and the review of this change asked that the private boundary
+// be verified before a transcript is read, written or deleted. Real permissions and a real link stand for the harm.
+test("Ask keeps conversations outside the library and refuses to read, write or delete them once others can open them", async (t) => {
+  const { root, engine, replyFile } = workspace(t);
+  const folder = path.join(root, "accounts", "conversations");
+  const openToEveryone = (target: string) => {
+    if (process.platform !== "win32") return fs.chmodSync(target, fs.statSync(target).isDirectory() ? 0o755 : 0o644);
+    assert.equal(spawnSync("icacls", [target, "/grant", "*S-1-1-0:(R)", "/q"], { windowsHide: true }).status, 0);
+  };
+  const closeAgain = (target: string) => {
+    if (process.platform !== "win32") return fs.chmodSync(target, fs.statSync(target).isDirectory() ? 0o700 : 0o600);
+    assert.equal(spawnSync("icacls", [target, "/remove:g", "*S-1-1-0", "/q"], { windowsHide: true }).status, 0);
+  };
+  const ask = (text: string, conversation: string | null) => ({ conversation, text, library: false });
+
+  const first = engine.converseRequest(ask("How do I tag my skills?", null));
+  const kept = engine.converseReply({ ...ask("How do I tag my skills?", null), sha256: first.sha256, reply: { answer: "In the Inspector." } });
+  const file = path.join(folder, `${kept.id}.json`);
+  assert.deepEqual(fs.readdirSync(folder), [`${kept.id}.json`]);
+  assert.equal(fs.existsSync(path.join(root, "library", "conversations")), false, "nothing is kept in the library");
+  const before = fs.readFileSync(file, "utf8");
+  const next = engine.converseRequest(ask("And remove one?", kept.id));
+  fs.writeFileSync(replyFile, JSON.stringify({ answer: "Untick it." }));
+
+  for (const [target, refusal] of [[file, /the file .* can be opened by other/], [folder, /the conversations folder .* can be opened by other/], [path.join(root, "accounts"), /the accounts folder .* can be opened by other/]] as const) {
+    openToEveryone(target);
+    assert.throws(() => engine.conversations.list(), refusal);
+    assert.throws(() => engine.conversations.get(kept.id), refusal);
+    assert.throws(() => engine.conversations.forget(kept.id), refusal);
+    assert.throws(() => engine.conversations.remove(kept.id), refusal);
+    assert.throws(() => engine.converseRequest(ask("And remove one?", kept.id)), refusal);
+    assert.throws(() => engine.converseReply({ ...ask("And remove one?", kept.id), sha256: next.sha256, reply: { answer: "Untick it." } }), refusal);
+    await assert.rejects(engine.converseSend({ agent: "claude", ...ask("And remove one?", kept.id), sha256: next.sha256 }), refusal);
+    assert.equal(fs.existsSync(path.join(root, "claude-run.json")), false, "nothing was sent");
+    assert.deepEqual(fs.readdirSync(folder), [`${kept.id}.json`]);
+    assert.equal(fs.readFileSync(file, "utf8"), before);
+    closeAgain(target);
+  }
+  assert.equal(engine.conversations.get(kept.id)!.messages.length, 2, "the refusals changed nothing");
+
+  // A folder replaced by a link, here into the library, is refused before anything is read or written through it.
+  const moved = path.join(root, "library", "moved");
+  fs.mkdirSync(path.dirname(moved), { recursive: true });
+  fs.renameSync(folder, moved);
+  fs.symlinkSync(moved, folder, "junction");
+  assert.throws(() => engine.conversations.list(), /is a link/);
+  assert.throws(() => engine.conversations.remove(kept.id), /is a link/);
+  assert.throws(() => engine.converseRequest(ask("A new one", null)), /is a link/);
+  assert.deepEqual(fs.readdirSync(moved), [`${kept.id}.json`]);
+  assert.equal(fs.readFileSync(path.join(moved, `${kept.id}.json`), "utf8"), before);
 });
 
 test("the Organizer leaves a skill out of the audit when its folder cannot be fingerprinted completely, and an Improve refuses a skill with a link", async (t) => {
