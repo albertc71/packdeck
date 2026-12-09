@@ -17,6 +17,7 @@ import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { LOCK_WAIT_MS, openAccounts } from "../../src/accounts.ts";
+import { CHECK_WAIT_MS as ANTIGRAVITY_CHECK_MS } from "../../src/antigravity.ts";
 import { CHECK_TIMEOUT_MS } from "../../src/claude-code.ts";
 import { engineFromEnv } from "../../src/engine.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
@@ -1530,9 +1531,10 @@ function programStandIns(root: string, env: NodeJS.ProcessEnv) {
   };
 }
 
-// The request card's first routes check, and the one Settings, Disconnect and a sign-in's end each start again, wait for
-// Claude Code to answer, up to Claude Code's own check limit, before the routes reach the panel. On a busy Windows PC
-// the Connect button after Disconnect took longer than Playwright's default 30 s to show.
+// Claude Code's own check, which may take up to its check limit, runs before the routes reach the panel (the request
+// card's first routes check, and the one Settings, Disconnect and a sign-in's end each start again) and before a Send
+// to Claude Code reports "Request sent" and starts the program. On a busy Windows PC the Connect button after
+// Disconnect took longer than Playwright's default 30 s to show.
 const ROUTES_CHECK_MS = CHECK_TIMEOUT_MS + 30_000;
 
 // The split Send button's menu, each route row as "label: state" with "(off)" when it cannot be picked, then Escape
@@ -1583,7 +1585,7 @@ test("quitting during a Send to Claude Code started from the request card stops 
   const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
   // Codex and Grok Build have no sign-in, so the split button's own action is Claude Code.
   await page.locator("[aria-label=Request]").getByRole("button", { name: "Send to Claude Code" }).click({ timeout: ROUTES_CHECK_MS });
-  await page.locator('[aria-label="Send progress"]').getByText(/Request sent, waiting for the reply/).waitFor({ timeout: 30_000 });
+  await page.locator('[aria-label="Send progress"]').getByText(/Request sent, waiting for the reply/).waitFor({ timeout: ROUTES_CHECK_MS });
   await until("Claude Code to record its process and the one it started", Date.now() + 30_000, () => fs.existsSync(programs.record) && Boolean(JSON.parse(fs.readFileSync(programs.record, "utf8") || "{}").descendant));
   const hung = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number };
   const stand = [hung.pid, hung.descendant].map((pid) => ({ pid, started: startTime(pid) }));
@@ -1600,8 +1602,9 @@ test("quitting during a Send to Claude Code started from the request card stops 
 // reply in the same check view as a paste; Antigravity is never offered on a review and an off route never; Settings
 // disconnects and connects Codex with its sign-in link shown as text, and says whether Claude Code and Antigravity
 // are found and signed in. The programs are stand-ins, so no real model or sign-in is used.
-// Each of its four routes checks may wait out Claude Code's own check limit on a busy PC.
-test("the window sends a mix request to Claude Code, cancels a Send, keeps Antigravity off reviews, and disconnects and connects Codex in Settings", { timeout: 300_000 + 4 * CHECK_TIMEOUT_MS }, async (t) => {
+// Each of its six Claude Code checks, four for the routes and one for each Send, may wait out Claude Code's own check
+// limit on a busy PC.
+test("the window sends a mix request to Claude Code, cancels a Send, keeps Antigravity off reviews, and disconnects and connects Codex in Settings", { timeout: 300_000 + 6 * CHECK_TIMEOUT_MS }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const programs = programStandIns(root, env);
@@ -1634,7 +1637,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   const progress = page.locator('[aria-label="Send progress"]');
   await progress.waitFor();
   assert.match((await progress.textContent())!, /^Sending to Claude Code · sonnet · \d+ s · /);
-  await until("Claude Code to be started", Date.now() + 30_000, () => fs.existsSync(programs.record));
+  await until("Claude Code to be started", Date.now() + ROUTES_CHECK_MS, () => fs.existsSync(programs.record));
   // The engine reports the stage: Claude Code was started with the request.
   await progress.getByText(/Request sent, waiting for the reply/).waitFor({ timeout: 30_000 });
   await shot(page, "send-progress");
@@ -1656,7 +1659,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await card.getByRole("button", { name: "Send to Codex" }).waitFor();
   await page.getByRole("button", { name: "Other ways to send" }).click();
   await page.getByRole("menuitem").filter({ hasText: "Send to Claude Code" }).click();
-  await page.getByRole("button", { name: "Save profile", exact: true }).and(page.locator(":not([disabled])")).waitFor({ timeout: 60_000 });
+  await page.getByRole("button", { name: "Save profile", exact: true }).and(page.locator(":not([disabled])")).waitFor({ timeout: ROUTES_CHECK_MS });
   assert.equal(await page.locator("#messages .error").count(), 0, await messages.innerText());
   assert.match(await messages.innerText(), /Sent to Claude Code\. The reply was checked as a pasted one would be\./);
   assert.equal(JSON.parse(fs.readFileSync(programs.record, "utf8")).stdin, text, "Claude Code was given the request on screen");
@@ -1706,7 +1709,8 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   assert.deepEqual(await row("Claude Code").getByRole("button").allTextContents(), []);
   assert.match((await row("Antigravity").textContent())!, /Found; press Check sign-in/);
   await row("Antigravity").getByRole("button", { name: "Check sign-in" }).click();
-  await row("Antigravity").getByText("Found and signed in").waitFor({ timeout: 30_000 });
+  // Check sign-in waits for Antigravity to answer, up to its own check limit, and leaves the same room as a routes check.
+  await row("Antigravity").getByText("Found and signed in").waitFor({ timeout: ANTIGRAVITY_CHECK_MS + 30_000 });
   await section.scrollIntoViewIfNeeded();
   await shot(page, "settings-ai-connections");
 
