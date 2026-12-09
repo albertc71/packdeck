@@ -7,6 +7,7 @@ import { activeCopies, activeLine, apply, clashes, discoverTakeovers, restore, s
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
+import { harnessReports } from "./harnesses.ts";
 import { quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
@@ -505,11 +506,6 @@ export function openEngine(options: EngineOptions) {
       if (!packId && new Set(skills.map((skill) => skill.directory)).size > 1 && new Set(skills.map((skill) => fileHash(skill))).size > 1) {
         throw new PackdeckError(`${name} names more than one skill; pass --pack`);
       }
-      const chosen = new Set(skills.map((skill) => skill.packId));
-      if (!opts?.harness && chosen.has("installed:grok")) {
-        const guidance = !packId && chosen.size > 1 ? "; use --pack to select a supported copy" : "";
-        throw new PackdeckError(`Grok skill switching is unavailable to protect existing settings${guidance}`);
-      }
       if (opts?.harness) {
         return engine.skillSwitchMany(
           skills.map((skill) => ({
@@ -685,6 +681,9 @@ export function openEngine(options: EngineOptions) {
         scanInstalled(options.homes, options.home);
       }
       return report;
+    },
+    harnesses() {
+      return harnessReports(options.homes);
     },
     installed(filters?: { harness?: string; status?: string }): InstalledSkillView[] {
       const skills = scanInstalled(options.homes, options.home);

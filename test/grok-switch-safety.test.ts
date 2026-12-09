@@ -9,7 +9,7 @@ import { defaultHomes } from "../src/paths.ts";
 
 const fixture = fileURLToPath(new URL("fixtures/matt/skills/tdd/", import.meta.url));
 
-test("Grok-only existing skills cannot report a successful switch", () => {
+test("a Grok-only skill is switched off in Grok's config.toml without moving its folder", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-skill-"));
   const homes = defaultHomes(root);
   try {
@@ -19,10 +19,11 @@ test("Grok-only existing skills cannot report a successful switch", () => {
     const before = fs.readFileSync(path.join(folder, "SKILL.md"), "utf8");
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
     engine.scan();
-    assert.throws(() => engine.skillSwitch("tdd", false, "installed:grok"), /Grok.*unavailable/i);
-    assert.deepEqual(engine.status().switches, []);
+    engine.skillSwitch("tdd", false, "installed:grok");
     assert.equal(fs.readFileSync(path.join(folder, "SKILL.md"), "utf8"), before);
-    assert.equal(fs.existsSync(path.join(homes.claude, "settings.json")), false);
+    assert.equal(fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"), '[skills]\ndisabled = ["tdd"]\n');
+    engine.restore();
+    assert.equal(fs.existsSync(path.join(homes.grok, "config.toml")), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -47,7 +48,7 @@ test("a linked agent home cannot bypass Grok settings protection", () => {
   }
 });
 
-test("shared Grok skill names explain how to select the supported copy", () => {
+test("a skill name shared by Grok's and Claude's folders is switched in both settings, moving no folder", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-shared-skill-"));
   const homes = defaultHomes(root);
   try {
@@ -58,10 +59,12 @@ test("shared Grok skill names explain how to select the supported copy", () => {
     }
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
     engine.scan();
-    assert.throws(() => engine.skillSwitch("tdd", false), /Grok.*unavailable.*--pack/i);
-    assert.deepEqual(engine.status().switches, []);
-    engine.skillSwitch("tdd", false, "installed:claude");
-    assert.equal(engine.status().switches[0].packId, "installed:claude");
+    engine.skillSwitch("tdd", false, "installed:claude", { harness: "claude" });
+    engine.skillSwitch("tdd", false, "installed:grok", { harness: "grok" });
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides, { tdd: "off" });
+    assert.match(fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"), /disabled = \["tdd"\]/);
+    assert.ok(fs.existsSync(path.join(homes.grok, "skills", "tdd", "SKILL.md")));
+    assert.ok(fs.existsSync(path.join(homes.claude, "skills", "tdd", "SKILL.md")));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
