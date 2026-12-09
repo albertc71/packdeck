@@ -238,9 +238,11 @@ function evaluateHarnessState(ctx: {
 
   if (harness === "grok") {
     // The switch writes and removes the skill's name in [skills].disabled, so only that spelling is offered as a switch;
-    // a folder-name match, or a skill also listed in ignore, is shown off and left to the person.
+    // a folder-name match, a folder spelling beside the name, or a skill also listed in ignore, is shown off and left to
+    // the person.
     const named = (set: Set<string>) => set.has(skill.name) || set.has(folderName);
-    if (ctx.grokDisabled.disabled.has(skill.name) && !named(ctx.grokDisabled.ignored) && usesConfig) {
+    const inName = ctx.grokDisabled.disabled.has(skill.name);
+    if (inName && (folderName === skill.name || !ctx.grokDisabled.disabled.has(folderName)) && !named(ctx.grokDisabled.ignored) && usesConfig) {
       const ours = hasPackdeckSwitch("grok");
       return {
         harness,
@@ -370,7 +372,7 @@ export function isExactExcludeMatch(pattern: string, folderName: string): boolea
   return pattern === folderName || pattern === `^${escapeRegex(folderName)}$`;
 }
 
-function normalizePath(target: string): string {
+export function normalizePath(target: string): string {
   const resolved = path.resolve(target);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
