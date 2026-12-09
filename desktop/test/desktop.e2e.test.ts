@@ -26,6 +26,9 @@ const fixtures = path.resolve(desktop, "..", "test", "fixtures");
 const shots = process.env.PACKDECK_DESKTOP_SHOTS;
 const windows = process.platform === "win32";
 const packaged = process.env.PACKDECK_DESKTOP_EXE;
+// A quit has no bound of its own (waitForQuit), so a test's time limit allows this much for each quit it waits on. On a
+// Windows PC with every processor busy and under 1 GB of memory free, one quit took 181 s.
+const QUIT_ROOM_MS = 300_000;
 
 // The person's own Git configuration (signing, hooks, URL rewrites) must not reach the fixture or the app:
 // every inherited GIT_ variable (a repository, inline -c settings, a template folder) is dropped,
@@ -1177,7 +1180,7 @@ test("a refused command time limit shows its reason in the panel", { timeout: 60
 // here waits for its sign-in's refresh, held by this test process, with no network call, so without the stop
 // it would keep its claim on the lock until the lock's own one-minute limit; the quit must end that claim sooner.
 // Its claim on the lock is gone after the quit, so the engine finished its own cleanup before it was stopped.
-test("quitting during a running Send stops it at once and applies nothing", { timeout: 240_000 }, async (t) => {
+test("quitting during a running Send stops it at once and applies nothing", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const engine = engineFromEnv({ ...inherited, ...env });
@@ -1226,7 +1229,7 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
 // the quit waits for the engine's acknowledgement is owned by test/desktop-requests.test.ts.
 // The return port is fixed and other Packdeck test runs on the same computer open it too, for as little as a second,
 // so the test reads it only while this app's use of it is in question: while the sign-in starts and until it closes.
-test("quitting during a sign-in the panel is not waiting on stops it at once, closes its return address and saves nothing", { timeout: 180_000 }, async (t) => {
+test("quitting during a sign-in the panel is not waiting on stops it at once, closes its return address and saves nothing", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
   if (await answers(1455)) return t.skip("another program holds the ChatGPT return port 1455");
   const root = scratchRoot(t);
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
@@ -1280,10 +1283,10 @@ function askToQuit(app: App, main: number): number {
   return Date.now();
 }
 
-// Waits for the app to exit with no bound of its own. On a Windows PC under heavy load a quit took from 2 to over 50
-// seconds, even when Packdeck stopped its waiting Send within a fraction of a second, so its length is reported, not
+// Waits for the app to exit with no bound of its own. On a Windows PC under heavy load a quit took from 2 s to 3
+// minutes, even when Packdeck stopped its waiting Send within a fraction of a second, so its length is reported, not
 // judged; a test whose quit must stop some work checks that by the work's own signs, and an app that never exits fails
-// at the test's time limit.
+// at the test's time limit, which allows QUIT_ROOM_MS for each quit.
 async function waitForQuit(t: import("node:test").TestContext, main: number, askedAt: number): Promise<void> {
   await until("the app to quit", Infinity, () => !alive(main));
   t.diagnostic(`the app quit ${Date.now() - askedAt} ms after it was asked`);
@@ -1306,7 +1309,7 @@ test("the packaged app carries every configured fuse", { skip: (!packaged || pac
 });
 
 // Intent: PACK-81 Part 1 — Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, show HUD pill, and persist across restart.
-test("Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, and persist across restart", { timeout: 180_000 }, async (t) => {
+test("Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, and persist across restart", { timeout: 120_000 + 2 * QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-zoom-");
   const env = scratch(root);
   const app1 = await launch(root, env);
@@ -1360,7 +1363,7 @@ test("Settings Display zoom controls clamp between 75% and 150%, step on 10% gri
   await quit(t, app2, await mainPid(app2));
 });
 
-test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 240_000 }, async (t) => {
+test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-hub-");
   const env = scratch(root);
   const app1 = await launch(root, env);
@@ -1562,7 +1565,7 @@ async function stageMixInWindow(page: Page): Promise<void> {
 
 // Intent: the AI Studio plan's "quitting stops AI work", for a Send started from the request card: quitting while
 // Claude Code is working on the request ends it and every program it started, and applies nothing.
-test("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 300_000 }, async (t) => {
+test("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const programs = programStandIns(root, env);
