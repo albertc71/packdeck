@@ -16,6 +16,7 @@ import { openAccounts } from "../src/accounts.ts";
 import { createRunner } from "../src/ai-runner.ts";
 import { findAgy } from "../src/antigravity.ts";
 import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt, listPrompts } from "../src/prompts.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -459,6 +460,23 @@ test("a Send or a sign-in cancelled before or while it checks starts no program 
   while (!entries().some((entry) => entry.read?.method === "session/close")) await new Promise((resolve) => setTimeout(resolve, 20));
   closing.abort();
   await assert.rejects(checking, /^PackdeckError: sign-in cancelled$/, "a cancel while the session closes is not read as signed in");
+});
+
+// Intent: a quit after the engine process stopped says Packdeck could not confirm its AI work stopped only when a
+// program the engine started may still run. The Antigravity sign-in check in Settings starts agy, so the engine says a
+// program may run before agy can start, and says none may only once the quit's stop has ended it.
+test("the panel says a program may run while the Antigravity sign-in check's agy may run, and says none may only once the quit's stop has ended it", async (t) => {
+  const { engine, entries, exited } = setUp(t, { hangOpen: true });
+  const agyRuns = () => entries().some((entry) => entry.started) && !exited();
+  const reports: { running: boolean; agyRuns: boolean }[] = [];
+  const requests = createPanelRequests(engine, { programs: (running) => reports.push({ running, agyRuns: agyRuns() }) });
+  const checking = requests["packdeck.account.antigravity"]();
+  while (!entries().some((entry) => entry.read?.method === "session/new")) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(agyRuns(), true);
+  assert.deepEqual(reports, [{ running: true, agyRuns: false }]);
+  assert.deepEqual(await requests["packdeck.stop-ai"](), { stopped: true });
+  await assert.rejects(checking, /^PackdeckError: sign-in cancelled$/);
+  assert.deepEqual(reports, [{ running: true, agyRuns: false }, { running: false, agyRuns: false }]);
 });
 
 test("the agent file is left alone when it already says the same, replaced whole when it does not, and refused behind a link", async (t) => {
