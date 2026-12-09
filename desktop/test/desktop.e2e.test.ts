@@ -496,6 +496,21 @@ function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
+// Windows hands an ended process's number to a new process within seconds on a busy computer, so a stand-in that
+// must have been stopped is followed by its number and its start time together; null when no process has the number.
+function startTime(pid: number): string | null {
+  if (windows) return spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).StartTime.ToFileTimeUtc()`], { encoding: "utf8" }).stdout.trim() || null;
+  if (process.platform === "linux") {
+    // Field 22 of /proc/<pid>/stat, counted after the command name, which may itself hold spaces.
+    try { const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? null; } catch { return null; }
+  }
+  return spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim() || null;
+}
+
+function running(pid: number, started: string | null): boolean {
+  return started !== null && startTime(pid) === started;
+}
+
 // The Electron main process, read from the debugger, since a packaged AppImage runs it as a child.
 async function mainPid(app: App): Promise<number> {
   const cdp = await app.page.context().browser()!.newBrowserCDPSession();
@@ -1203,7 +1218,7 @@ async function quitWithin(app: App, main: number, ms: number): Promise<void> {
   const askedAt = Date.now();
   if (windows) app.page.evaluate(() => window.close()).catch(() => undefined);
   else process.kill(main, "SIGTERM");
-  await until("the app to quit", Date.now() + 50_000, () => !alive(main));
+  await until("the app to quit", askedAt + Math.max(ms, 50_000), () => !alive(main));
   assert.ok(Date.now() - askedAt < ms, `quit took ${Date.now() - askedAt} ms`);
 }
 
@@ -1471,7 +1486,7 @@ async function stageMixInWindow(page: Page): Promise<void> {
 
 // Intent: the AI Studio plan's "quitting stops AI work", for a Send started from the request card: quitting while
 // Claude Code is working on the request ends it and every program it started, and applies nothing.
-test("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 180_000 }, async (t) => {
+test("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 300_000 }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const programs = programStandIns(root, env);
@@ -1492,10 +1507,13 @@ test("quitting during a Send to Claude Code started from the request card stops 
   await page.locator('[aria-label="Send progress"]').getByText(/Request sent, waiting for the reply/).waitFor({ timeout: 30_000 });
   await until("Claude Code to record its process and the one it started", Date.now() + 30_000, () => fs.existsSync(programs.record) && Boolean(JSON.parse(fs.readFileSync(programs.record, "utf8") || "{}").descendant));
   const hung = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number };
-  t.after(() => { for (const pid of [hung.pid, hung.descendant]) if (alive(pid)) process.kill(pid); });
-  assert.equal(alive(hung.pid), true, "Claude Code was running when the app was asked to quit");
-  await quitWithin(app, main, 30_000);
-  for (const pid of [hung.pid, hung.descendant]) assert.equal(alive(pid), false, `the stand-in's process ${pid} was stopped by the quit`);
+  const stand = [hung.pid, hung.descendant].map((pid) => ({ pid, started: startTime(pid) }));
+  t.after(() => { for (const { pid, started } of stand) if (running(pid, started)) process.kill(pid); });
+  for (const { pid, started } of stand) assert.notEqual(started, null, `the stand-in's process ${pid} was running when the app was asked to quit`);
+  // A quit that waited for the Send would take its 10-minute limit; two minutes leaves room for a slow Electron
+  // shutdown on a busy computer.
+  await quitWithin(app, main, 120_000);
+  for (const { pid, started } of stand) assert.equal(running(pid, started), false, `the stand-in's process ${pid} was stopped by the quit`);
   assert.equal(engine.inspectDraft(mix.id).selection, null, "the quit applied nothing");
 });
 
@@ -1541,11 +1559,13 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   // The engine reports the stage: Claude Code was started with the request.
   await progress.getByText(/Request sent, waiting for the reply/).waitFor({ timeout: 30_000 });
   await shot(page, "send-progress");
+  const hung = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number };
+  const stand = [hung.pid, hung.descendant].map((pid) => ({ pid, started: startTime(pid) }));
+  for (const { pid, started } of stand) assert.notEqual(started, null, `the stand-in's process ${pid} was running before Cancel`);
   await progress.getByRole("button", { name: "Cancel" }).click();
   await messages.getByText("Send to Claude Code cancelled. Nothing was applied.").waitFor({ timeout: 30_000 });
   await progress.waitFor({ state: "detached" });
-  const hung = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number };
-  for (const pid of [hung.pid, hung.descendant]) assert.equal(alive(pid), false, `the stand-in's process ${pid} was stopped`);
+  for (const { pid, started } of stand) assert.equal(running(pid, started), false, `the stand-in's process ${pid} was stopped`);
   const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
   assert.equal(engine.inspectDraft(mix.id).selection, null, "the cancelled Send applied nothing");
   assert.equal(await card.getByRole("button", { name: "Copy prompt" }).isEnabled(), true);

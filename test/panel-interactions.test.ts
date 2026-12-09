@@ -10,6 +10,7 @@ import { JSDOM } from 'jsdom';
 import { openEngine, type EngineOptions } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
 import { EFFECTS } from '../src/apply.ts';
+import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from '../src/claude-code.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -77,10 +78,11 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
     input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   };
   // AI Studio reads a thread and its draft after each answer, outside the busy request; this waits for what it draws.
-  // The limit is wall time, not a count of timer turns: a turn lasts about 16 ms on Windows and 1 ms on Linux, and the
-  // routes check and Send start real stand-in programs, which take seconds to start on a busy computer.
+  // The limit is wall time, not a count of timer turns: a turn lasts about 16 ms on Windows and 1 ms on Linux. It is the
+  // longest the routes check may take to answer, which runs the Claude Code stand-in: its own limit, then the wait for
+  // its stop to be confirmed, after which the launcher is ended.
   const until = async (what: string, ready: () => unknown) => {
-    for (const end = Date.now() + 30_000; !ready();) { assert.ok(Date.now() < end, what); await new Promise(resolve => setTimeout(resolve, 2)); }
+    for (const end = Date.now() + CHECK_TIMEOUT_MS + 2 * STOP_CONFIRM_MS; !ready();) { assert.ok(Date.now() < end, what); await new Promise(resolve => setTimeout(resolve, 2)); }
   };
   // Add from link with a folder: the Review composer stages it, and its checks are ready once Save is drawn.
   const stage = async (source: string) => {
