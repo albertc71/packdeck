@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { sendableAgents } from "../src/ai-runner.ts";
 import { antigravityAllows } from "../src/antigravity.ts";
 import { openEngine } from "../src/engine.ts";
-import { organizerRequest, parseOrganizerReply } from "../src/organizer.ts";
+import { boundedFingerprint, organizerRequest, parseOrganizerReply } from "../src/organizer.ts";
 import { lineDiff } from "../src/line-diff.ts";
 import { loadTags } from "../src/store.ts";
 
@@ -289,6 +289,16 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
   fs.writeFileSync(path.join(big.directory, "extra-7.md"), "y\n");
   fs.utimesSync(path.join(big.directory, "extra-7.md"), kept.atime, kept.mtime);
   assert.notEqual(organizerRequest(root, [big], 0).snapshot, sameSize, "other bytes of the same size and time");
+  // A fingerprinted skill is bound by its exact revision too: an added empty folder leaves the short fingerprint as it
+  // was but moves the snapshot.
+  const plain = make("plain", "Short.");
+  const plainBefore = organizerRequest(root, [plain], 0);
+  const printBefore = boundedFingerprint(plain.directory);
+  assert.match(printBefore, /^[0-9a-f]{16}$/);
+  fs.mkdirSync(path.join(plain.directory, "empty"));
+  const plainAfter = organizerRequest(root, [plain], 0);
+  assert.equal(boundedFingerprint(plain.directory), printBefore);
+  assert.notEqual(plainAfter.snapshot, plainBefore.snapshot, "the folder is part of the reviewed target");
   // The byte limit counts bytes read: a companion file past it leaves the skill out of tagging.
   const heavy = make("heavy", "Short.");
   fs.writeFileSync(path.join(heavy.directory, "blob.bin"), Buffer.alloc(8 * 1024 * 1024 + 1));

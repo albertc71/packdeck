@@ -117,10 +117,10 @@ export function boundedFingerprint(root: string): string {
       if (!entry.isFile()) return false;
       try {
         if (lines.length >= ORGANIZER_LIMITS.fingerprintFiles) return false;
-        const content = readBounded(file, ORGANIZER_LIMITS.fingerprintBytes - bytes);
-        if (content === null) return false;
-        bytes += content.length;
-        lines.push(`${createHash("sha256").update(content).digest("hex")}  ${path.relative(root, file).replaceAll("\\", "/")}`);
+        const read = hashBounded(file, ORGANIZER_LIMITS.fingerprintBytes - bytes);
+        if (read === null) return false;
+        bytes += read.bytes;
+        lines.push(`${read.hash}  ${path.relative(root, file).replaceAll("\\", "/")}`);
       } catch { return false; }
     }
     return true;
@@ -130,20 +130,22 @@ export function boundedFingerprint(root: string): string {
   return createHash("sha256").update(lines.sort().join("\n")).digest("hex").slice(0, 16);
 }
 
-// Reads at most `limit` bytes of a file and answers null when it holds more, so the limit counts bytes actually read
-// and not the size a stat reported before the read.
-function readBounded(file: string, limit: number): Buffer | null {
+// Hashes a file in small chunks and answers null when it holds more than `limit` bytes, so the limit counts bytes
+// actually read and not the size a stat reported before the read, and no read holds more than one chunk in memory.
+const chunk = Buffer.alloc(64 * 1024);
+function hashBounded(file: string, limit: number): { hash: string; bytes: number } | null {
   const fd = fs.openSync(file, "r");
   try {
-    const buffer = Buffer.alloc(limit + 1);
-    let filled = 0;
+    const hash = createHash("sha256");
+    let total = 0;
     for (;;) {
-      const n = fs.readSync(fd, buffer, filled, buffer.length - filled, null);
+      const n = fs.readSync(fd, chunk, 0, chunk.length, null);
       if (n === 0) break;
-      filled += n;
-      if (filled > limit) return null;
+      total += n;
+      if (total > limit) return null;
+      hash.update(chunk.subarray(0, n));
     }
-    return buffer.subarray(0, filled);
+    return { hash: hash.digest("hex"), bytes: total };
   } finally { fs.closeSync(fd); }
 }
 
@@ -168,10 +170,10 @@ export function treeRevision(root: string): string {
         if (!stat.isDirectory() && !stat.isFile()) { complete = false; return; }
         const components = path.relative(root, file).split(path.sep);
         if (stat.isDirectory()) { parts.push(JSON.stringify([components, "directory"])); visit(file, depth + 1); continue; }
-        const content = readBounded(file, ORGANIZER_LIMITS.fingerprintBytes - bytes);
-        if (content === null) { complete = false; return; }
-        bytes += content.length;
-        parts.push(JSON.stringify([components, "file", createHash("sha256").update(content).digest("hex")]));
+        const read = hashBounded(file, ORGANIZER_LIMITS.fingerprintBytes - bytes);
+        if (read === null) { complete = false; return; }
+        bytes += read.bytes;
+        parts.push(JSON.stringify([components, "file", read.hash]));
       } catch { complete = false; return; }
       if (!complete) return;
     }
@@ -210,11 +212,11 @@ export function organizerLines(home: string, skills: OrganizerSkill[], page = 0)
       fingerprint: prints.get(skill.key)!,
     };
     try { assertNoCredential(JSON.stringify(line), "the request"); } catch { omitted++; continue; }
-    // A skill with no fingerprint is bound by the content of every file instead, so a changed companion file moves the
-    // snapshot as well as SKILL.md.
-    const revision = prints.get(skill.key) ? "" : treeRevision(skill.directory);
-    // A skill whose whole tree cannot be read has no revision to bind a review to, so it is not sent or tagged.
-    if (!prints.get(skill.key) && revision === "") { omitted++; continue; }
+    // Every target is bound by an exact local revision of its whole tree, separate from the short outbound fingerprint,
+    // which hashes the same files but is only a similarity hint. A tree that cannot be read in full has no revision to
+    // bind a review to, so it is not sent or tagged.
+    const revision = treeRevision(skill.directory);
+    if (revision === "") { omitted++; continue; }
     eligible.push({ line, key: skill.key, directory: skill.directory, name: skill.name, tags: skill.tags, revision });
   }
   const envelope = Buffer.byteLength(renderPrompt("organize", { skills: "" }).text, "utf8");
