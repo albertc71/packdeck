@@ -2,7 +2,7 @@
 
 `packdeck request <draft-id> --review security` or `--review compatibility` prints a review prompt for an import or a build. This page says what that prompt shares, what it leaves out, and how it hides local paths. The same sharing rules apply to a [fix request](building-with-ai.md#fix-replies).
 
-Pass the review reply to `check --review`, as [Built-in checks](built-in-checks.md#ai-review-replies) describes.
+Pass the review reply to `check --review`, as [AI review replies](../README.md#ai-review-replies) describes.
 
 ## What it shares
 

@@ -278,9 +278,9 @@ In short:
 
 ### Drafts
 
-An import, a mix or a build is first a draft. Inspect a draft before saving; drafts expire after 24 hours.
+An import or a mix is first a draft. Inspect a draft before saving; drafts expire after 24 hours. A build is a draft too, but follows the steps in [Build with AI](#build-with-ai).
 
-1. **Stage it** with `stage import`, `stage folder`, `stage mix` or `stage build`. Staged mixes list the whole packs and single skills available from the chosen profiles.
+1. **Stage it** with `stage import`, `stage folder` or `stage mix`. Staged mixes list the whole packs and single skills available from the chosen profiles.
 2. **Inspect it** with `packdeck inspect <draft-id>`.
 3. **Ask your AI.** `request` produces a provider-neutral prompt for copying into your own AI app. Review the request before sharing it. Packdeck sends it only when you run `send` (see [AI routes and Send](#ai-routes-and-send)). An import's own request has no prompt and is for copying.
 4. **Save the response** as a JSON file with a `selection` array of the offered codes. For a mix, an optional `name` changes the new profile name.

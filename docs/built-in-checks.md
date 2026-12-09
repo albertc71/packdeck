@@ -1,6 +1,6 @@
 # Built-in checks in full
 
-The README's [Built-in checks](../README.md#built-in-checks) section says when Packdeck scans and lists every blocker and warning. This page holds the longer blocker rules, the tool server rules, how a scan reads files, and the built-in prompts.
+The README's [Built-in checks](../README.md#built-in-checks) section says when Packdeck scans and lists every blocker and warning. This page holds the longer blocker rules, the tool server rules, how a scan reads files, and the built-in prompts. Findings and AI review replies are described in the README.
 
 ## Blocker details
 
@@ -18,6 +18,8 @@ References from a skill's instructions to files outside the skill block. This co
 References are matched with the case rules of the source's file system. Links inside fenced code blocks are examples and do not count.
 
 ### `SKILL.md` front matter
+
+A `SKILL.md` must open and close its frontmatter block with `---` lines; a line such as `----` does not close it.
 
 These block:
 
@@ -64,10 +66,6 @@ These tool servers are listed under `switchOnBlocked` too, and are marked `unver
 - an `args` value that is not a list of text.
 
 Only the program and its subcommand count, never its other arguments.
-
-## Findings
-
-A finding names its file, line and skill when it has one, and `blocking` says whether it stops saving the current selection.
 
 ## How a scan reads files
 
@@ -135,11 +133,3 @@ What a request holds:
 - Only AI Studio in the desktop app makes a revise request; the `packdeck` command has no option for one.
 
 Each prompt treats the files and the request it carries as data, not instructions, and asks for one JSON object with no other text.
-
-## AI review replies
-
-`check --review security --reply <json-file>` or `--review compatibility` adds the findings from an AI reply as advisory findings beside Packdeck's own.
-
-- They never remove, change or downgrade a built-in finding.
-- They never change whether the draft is blocked.
-- A reply must be a single JSON object of at most 256 KB with only the keys its prompt names; anything else is refused and changes nothing.

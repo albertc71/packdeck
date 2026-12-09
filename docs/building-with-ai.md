@@ -4,9 +4,7 @@ The README's [Build with AI](../README.md#build-with-ai) section gives the steps
 
 ## The reply
 
-Save the AI's reply, unchanged, as a JSON file and run `packdeck validate <draft-id> --draft <json-file>`.
-
-The reply is one JSON object with a `name`, a `description` and `files`.
+The reply you save and pass to `packdeck validate <draft-id> --draft <json-file>` is one JSON object with a `name`, a `description` and `files`.
 
 | Rule | Limit |
 | --- | --- |
