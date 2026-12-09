@@ -283,6 +283,12 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
   assert.equal(before.unaudited, 1);
   fs.writeFileSync(path.join(big.directory, "extra-200.md"), "changed and longer\n");
   assert.notEqual(organizerRequest(root, [big], 0).snapshot, before.snapshot, "a companion file changed");
+  // The same size and time with other bytes (a sync can restore both) still moves the snapshot.
+  const kept = fs.statSync(path.join(big.directory, "extra-7.md"));
+  const sameSize = organizerRequest(root, [big], 0).snapshot;
+  fs.writeFileSync(path.join(big.directory, "extra-7.md"), "y\n");
+  fs.utimesSync(path.join(big.directory, "extra-7.md"), kept.atime, kept.mtime);
+  assert.notEqual(organizerRequest(root, [big], 0).snapshot, sameSize, "other bytes of the same size and time");
   // A tree that cannot be read in full has no revision, so the skill is left out instead of bound by part of itself.
   const deep = make("deep", "Short.");
   fs.mkdirSync(path.join(deep.directory, ...Array.from({ length: 10 }, (_, level) => `d${level}`)), { recursive: true });
