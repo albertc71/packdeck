@@ -65,16 +65,17 @@ function alive(pid: number): boolean {
   }
 }
 
-// The stand-in's record of the run, once whole; eachLook runs before every look for it. A Send that ends first
-// fails the wait at once with its outcome: the record can then never come, and looking on would keep the test file
-// running.
-async function claudeRun<T>(record: string, sending: Promise<unknown>, eachLook = () => {}): Promise<T> {
+// The stand-in's record of the run, once whole; eachLook runs before every look for it. The wait fails at once when
+// the Send ends first, with its outcome, or when the test's own time limit has passed: the record may then never
+// come, and looking on would keep the test file running.
+async function claudeRun<T>(t: import("node:test").TestContext, record: string, sending: Promise<unknown>, eachLook = () => {}): Promise<T> {
   let ended: string | undefined;
   sending.then(() => { ended = "it finished"; }, (error: unknown) => { ended = String(error); });
   for (;;) {
     eachLook();
     if (fs.existsSync(record) && fs.readFileSync(record, "utf8")) return JSON.parse(fs.readFileSync(record, "utf8")) as T;
     if (ended !== undefined) assert.fail(`the Send ended before claude started: ${ended}`);
+    if (t.signal.aborted) assert.fail("the test's time limit passed before claude started");
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }
@@ -333,15 +334,16 @@ test("when Packdeck cannot confirm claude stopped, a cancelled Send, a cancelled
 
 // Intent: docs/ai-routes.md, the Send's time limit ends claude and everything in its job or group. The route check
 // and, on Windows, PowerShell's job launches come before claude starts and can outlast the limit on a busy PC, so
-// the test restarts the Send's own timer at each look until claude has started: the limit counts from there.
+// the test restarts the Send's own timer at each look until claude has started: the limit counts from there. The
+// test's own time limit cancels the Send, so a Send its 8-second limit fails to end cannot keep the test file running.
 test("a Claude Code Send that claude does not answer in time ends the program and reports the time limit", { timeout: 180_000 }, async (t) => {
   const { engine, record } = scratch(t, "hang");
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
   const setTimer = t.mock.method(globalThis, "setTimeout");
-  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 8000 });
+  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 8000, signal: t.signal });
   let limit: NodeJS.Timeout | undefined;
-  const run = await claudeRun<{ pid: number; descendant: number }>(record, sending, () => {
+  const run = await claudeRun<{ pid: number; descendant: number }>(t, record, sending, () => {
     limit ??= setTimer.mock.calls.find((call) => call.arguments[1] === 8000)?.result as NodeJS.Timeout | undefined;
     limit?.refresh();
   });
