@@ -97,6 +97,10 @@ export interface FileJournal {
   backup: string | null;
   created: boolean;
   entries: JournalEntry[];
+  // The bytes a file that held no settings (nothing, only whitespace or an empty object) had before Packdeck's first
+  // change since the last restore. The backup file keeps the bytes from before Packdeck ever changed the file, so it
+  // can be from an earlier on and restore.
+  emptyOriginal?: string;
   codexInstalls?: string[];
   // The identity of each owned plugin's cached copy, as Codex left it after Packdeck's install succeeded.
   codexCopies?: Record<string, string>;

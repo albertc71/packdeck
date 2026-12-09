@@ -116,6 +116,7 @@ Packdeck keeps Windows line endings when it edits Claude Code and Codex settings
 
 - puts Packdeck's settings entries back;
 - removes a settings file Packdeck created when nothing but its entries is in it;
+- puts back the exact bytes of a settings file that held nothing, only whitespace or `{}` when nothing else is in it;
 - restores quarantined folders and links from `~/.packdeck/disabled`;
 - turns saved profiles off;
 - releases individual skill switches;
