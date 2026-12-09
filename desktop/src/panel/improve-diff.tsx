@@ -27,20 +27,24 @@ const Mark = ({ end }: { end: string }) => <span data-ending={end} className="ml
 const PAGE = 500
 
 function WholeSides({ file }: { file: DiffFile }) {
-  const [page, setPage] = React.useState(0)
+  // Each side keeps its own page: after an inserted or removed line, matching lines can sit on different pages.
+  const [at, setAt] = React.useState({ original: 0, copy: 0 })
   const sides = ([["original", file.sides?.before ?? ""], ["copy", file.sides?.after ?? ""]] as const).map(([side, text]) => ({ side, text, lines: splitLines(text) }))
-  const pages = Math.max(1, ...sides.map(({ lines }) => Math.ceil(lines.length / PAGE)))
   return (
     <div className="px-2.5 py-1.5 text-muted-foreground">
-      <div>Too long to compare line by line, so both sides are shown whole, {PAGE} lines at a time. A boxed CRLF is a Windows line ending and a boxed CR a lone carriage return; typed characters are never boxed.</div>
-      <div className="flex items-center gap-2 py-1">
-        <Button size="sm" variant="outline" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous lines</Button>
-        <Button size="sm" variant="outline" disabled={page === pages - 1} onClick={() => setPage(page + 1)}>Next lines</Button>
-        <span>{`Page ${page + 1} of ${pages}`}</span>
-      </div>
+      <div>Too long to compare line by line, so both sides are shown whole, each {PAGE} lines at a time. A boxed CRLF is a Windows line ending and a boxed CR a lone carriage return; typed characters are never boxed.</div>
       <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
-        {sides.map(({ side, text, lines }) => (
+        {sides.map(({ side, text, lines }) => {
+          const page = at[side]
+          const pages = Math.max(1, Math.ceil(lines.length / PAGE))
+          const turn = (by: number) => setAt((now) => ({ ...now, [side]: now[side] + by }))
+          return (
           <div key={side} className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1 py-1 font-sans text-xs">
+              <Button size="sm" variant="outline" aria-label={`Previous lines of the ${side} ${file.path}`} disabled={page === 0} onClick={() => turn(-1)}>Previous lines</Button>
+              <Button size="sm" variant="outline" aria-label={`Next lines of the ${side} ${file.path}`} disabled={page === pages - 1} onClick={() => turn(1)}>Next lines</Button>
+              <span data-page={side}>{`Page ${page + 1} of ${pages}`}</span>
+            </div>
             <div>{`The ${side} ${text.endsWith("\n") || text.endsWith("\r") ? "ends with a" : "has no"} final line break.`}</div>
             <pre key={page} aria-label={`Whole ${side} ${file.path}`} className="max-h-72 overflow-auto whitespace-pre-wrap">
               {lines.slice(page * PAGE, (page + 1) * PAGE).map((line, i) => {
@@ -49,7 +53,8 @@ function WholeSides({ file }: { file: DiffFile }) {
               })}
             </pre>
           </div>
-        ))}
+          )
+        })}
       </div>
     </div>
   )
