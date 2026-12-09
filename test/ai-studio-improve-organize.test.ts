@@ -13,7 +13,7 @@ import { sendableAgents } from "../src/ai-runner.ts";
 import { antigravityAllows } from "../src/antigravity.ts";
 import { openEngine } from "../src/engine.ts";
 import { boundedFingerprint, organizerRequest, parseOrganizerReply } from "../src/organizer.ts";
-import { lineDiff } from "../src/line-diff.ts";
+import { lineDiff, splitLines } from "../src/line-diff.ts";
 import { loadTags } from "../src/store.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -57,6 +57,21 @@ test("a line diff names a changed line ending or final line break, also beside a
     ["same", "a", "CRLF", "a", undefined], ["removed", "b", undefined, undefined, undefined], ["added", undefined, undefined, "B", undefined], ["same", "c", undefined, "c", "no line break"],
   ]);
   assert.deepEqual(lineDiff("a\rb\n", "a\nb\n")!.map((row) => [row.left?.text, row.left?.end, row.right?.end]), [["a", "CR", undefined], ["b", undefined, undefined]]);
+});
+
+// Intent (AI Studio goal): the comparison before Save shows every character of both sides, with each line ending named.
+// Rule, checked for every text of up to 6 of these characters: splitting into lines keeps every character in order,
+// and a line holds at most one ending, at its end.
+test("splitting a text into lines loses nothing and leaves one ending to a line", () => {
+  let texts = [""];
+  for (let length = 0; length <= 6; length++) {
+    for (const text of texts) {
+      const parts = splitLines(text);
+      assert.equal(parts.join(""), text, JSON.stringify(text));
+      for (const part of parts) assert.match(part, /^[^\r\n]*(?:\r\n|\r|\n)?$/, JSON.stringify(text));
+    }
+    texts = texts.flatMap((text) => ["a", "\r", "\n", "␍"].map((next) => text + next));
+  }
 });
 
 test("the comparison of a file too long to line up carries both sides whole", (t) => {
