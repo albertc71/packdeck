@@ -102,7 +102,7 @@ function AiConnections() {
                     {packdeckSignIn ? (r.state === "ready"
                       ? <Button variant="outline" size="xs" disabled={busy} onClick={() => disconnect(r.route)}>Disconnect</Button>
                       : <Button variant="outline" size="xs" disabled={busy} onClick={() => void actions.connect(r.route, r.label)}>Connect</Button>) : null}
-                    {r.route === "antigravity" && r.state === "ready" ? <Button variant="outline" size="xs" disabled={antigravity === "checking"} onClick={checkAntigravity}>Check sign-in</Button> : null}
+                    {r.route === "antigravity" && r.state === "ready" ? <Button variant="outline" size="xs" disabled={busy || antigravity === "checking"} onClick={checkAntigravity}>Check sign-in</Button> : null}
                   </TableCell>
                 </TableRow>
               )
