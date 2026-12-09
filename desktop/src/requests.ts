@@ -1,8 +1,10 @@
+import { startsProgram } from "../../src/ai-programs.ts";
+
 export type Answer = { ok: true; value: unknown } | { ok: false; message: string };
 
-// What the engine process sends: an answer to a request, or, whenever it changes, whether AI work it started may
-// still run.
-export type EngineMessage = (Answer & { id: number }) | { aiWork: boolean };
+// What the engine process sends: an answer to a request, or, whenever it changes, whether a program its AI work
+// started may still run.
+export type EngineMessage = (Answer & { id: number }) | { programs: boolean };
 
 // The engine process as the main process uses it; Electron's utility process is one.
 export interface EngineProcess {
@@ -16,28 +18,28 @@ export interface EngineProcess {
 // Antigravity sign-in check that runs Antigravity, and a link import, which downloads.
 const AI_STARTS = new Set(["packdeck.send", "packdeck.account.connect", "packdeck.routes", "packdeck.account.antigravity", "packdeck.draft.import"]);
 
-type Engine = { process: EngineProcess; aiWork: boolean; starts: Set<number> };
+type Engine = { process: EngineProcess; programs: boolean; starts: Set<number> };
 
-// Whether a program the engine started for AI work may still run: the engine said its AI work runs, or a request
-// that starts some is still unanswered, so the engine may have started a program it has not yet said it runs.
+// Whether a program the engine started for AI work may still run: the engine said one may, or a request that starts
+// one, as startsProgram says, is still unanswered, so the engine may have started a program it has not yet said runs.
 function mayRun(engine: Engine): boolean {
-  return engine.aiWork || engine.starts.size > 0;
+  return engine.programs || engine.starts.size > 0;
 }
 
 // Hands the panel's requests to the engine process and decides when a quit may go ahead. env is the
 // environment the engine starts with, which on macOS and Linux waits for the login-shell lookup; fork starts
 // the engine; quit is asked for again once the last request a quit waits on has answered; stopFailed is told,
 // before that quit, when the engine could not confirm that a program it started has stopped. An engine that
-// stopped, by a signal or a crash, confirms that only when none of its AI work may still run.
+// stopped, by a signal or a crash, confirms that only when no program its AI work started may still run.
 export function createRequests(options: { env: Promise<NodeJS.ProcessEnv>; fork: (env: NodeJS.ProcessEnv) => EngineProcess; quit: () => void; stopFailed: (message: string) => void }) {
   let worker: Engine | null = null;
   let quitting = false;
   let nextId = 1;
   const pending = new Map<number, (answer: Answer) => void>();
-  // From an engine that stopped while its AI work may still run, kept for the quit: the engine that answers the
-  // quit's stop may be a later one, or none.
+  // From an engine that stopped while a program its AI work started may still run, kept for the quit: the engine that
+  // answers the quit's stop may be a later one, or none.
   let lost: string | null = null;
-  // Told once: a second message would only repeat that AI work may still run.
+  // Told once: a second message would only repeat that a program may still run.
   let told = false;
 
   function stopFailed(message: string): void {
@@ -54,10 +56,10 @@ export function createRequests(options: { env: Promise<NodeJS.ProcessEnv>; fork:
 
   function start(env: NodeJS.ProcessEnv): Engine {
     const child = options.fork(env);
-    const engine: Engine = { process: child, aiWork: false, starts: new Set() };
+    const engine: Engine = { process: child, programs: false, starts: new Set() };
     child.on("message", (message) => {
-      if ("aiWork" in message) {
-        engine.aiWork = message.aiWork;
+      if ("programs" in message) {
+        engine.programs = message.programs;
         return;
       }
       engine.starts.delete(message.id);
@@ -87,7 +89,7 @@ export function createRequests(options: { env: Promise<NodeJS.ProcessEnv>; fork:
           return answer;
         }
         worker ??= start(env);
-        if (AI_STARTS.has(name)) worker.starts.add(id);
+        if (startsProgram(name, input)) worker.starts.add(id);
         worker.process.postMessage({ id, name, input });
       } catch (error) {
         settle(id, { ok: false, message: `The Packdeck engine could not start: ${error instanceof Error ? error.message : String(error)}` });
@@ -103,7 +105,7 @@ export function createRequests(options: { env: Promise<NodeJS.ProcessEnv>; fork:
         const engine = worker;
         if (engine) {
           const id = nextId++;
-          // An answer that is not ok shows only while AI work may still run: an engine that stopped with none
+          // An answer that is not ok shows only while a program may still run: an engine that stopped with none
           // running, or one that refused to start and so ran none, has nothing left that could still run.
           pending.set(id, (answer) => {
             if (!answer.ok && mayRun(engine)) stopFailed(answer.message);

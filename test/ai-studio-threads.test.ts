@@ -331,7 +331,7 @@ test("imports a repaired worker started finish, cancel and stop on a quit when s
   }
 });
 
-test("Add from link answers with the draft at once, wait answers with the staged draft, Cancel or a quit stops a running import, and the panel says AI work runs until it has stopped", async (t) => {
+test("Add from link answers with the draft at once, wait answers with the staged draft, Cancel or a quit stops a running import, and the panel says a program may run until it has stopped", async (t) => {
   const { dir, home, panel } = workspace(t);
   const bytes = gitArchive(plainRepository(dir), "zip");
   const link = "https://example.com/skills.zip";
@@ -351,10 +351,10 @@ test("Add from link answers with the draft at once, wait answers with the staged
       signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
     }),
   };
-  // Whether AI work may still run, as the desktop engine process passes it to the main process for a quit after the
-  // engine process stopped.
+  // Whether a program AI work started may still run, as the desktop engine process passes it to the main process for a
+  // quit after the engine process stopped: a link import may run git.
   const reports: boolean[] = [];
-  const slow = panel(hanging, { aiWork: (running) => reports.push(running) });
+  const slow = panel(hanging, { programs: (running) => reports.push(running) });
   const cancelled = await slow["packdeck.draft.import"]({ source: link });
   assert.deepEqual(reports, [true]);
   assert.equal(slow["packdeck.draft.list"]().find((item: { id: string }) => item.id === cancelled.id).status, "staging");
