@@ -164,13 +164,18 @@ export function organizerLines(home: string, skills: OrganizerSkill[], page = 0)
     eligible.push({ line, key: skill.key, directory: skill.directory, name: skill.name, tags: skill.tags, revision });
   }
   const envelope = Buffer.byteLength(renderPrompt("organize", { skills: "" }).text, "utf8");
+  // Each row is measured with the id it will carry, and the prompt around the rows is counted once per batch, so a row
+  // that would overflow starts the next batch instead of being dropped.
   const batches: OrganizerEntry[][] = [[]];
   let bytes = envelope;
   for (const entry of eligible) {
-    const size = Buffer.byteLength(JSON.stringify({ ...entry.line, id: "s999" }), "utf8") + 1;
-    const current = batches[batches.length - 1];
-    if (current.length > 0 && (current.length >= ORGANIZER_LIMITS.skills || bytes + size > ORGANIZER_LIMITS.bytes)) { batches.push([]); bytes = envelope; }
-    batches[batches.length - 1].push(entry);
+    let current = batches[batches.length - 1];
+    let size = Buffer.byteLength(JSON.stringify({ ...entry.line, id: `b${batches.length}s${current.length + 1}` }), "utf8") + 1;
+    if (current.length > 0 && (current.length >= ORGANIZER_LIMITS.skills || bytes + size > ORGANIZER_LIMITS.bytes)) {
+      batches.push([]); bytes = envelope; current = batches[batches.length - 1];
+      size = Buffer.byteLength(JSON.stringify({ ...entry.line, id: `b${batches.length}s1` }), "utf8") + 1;
+    }
+    current.push(entry);
     bytes += size;
   }
   const pages = batches.length;

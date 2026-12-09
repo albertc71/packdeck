@@ -298,3 +298,25 @@ test("a reply written for one batch is refused in another and every eligible ski
   assert.doesNotThrow(() => parseOrganizerReply(reply, first.ids));
   assert.throws(() => parseOrganizerReply(reply, second.ids), /not in the request/);
 });
+
+// Intent: PACK-85 review: a row that would overflow the request's byte limit moves to the next batch, never out of every batch.
+test("rows that overflow the byte limit move to the next batch and every request stays within the limit", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-bytes-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const skills = Array.from({ length: 250 }, (_, index) => {
+    const directory = path.join(root, `skill-${String(index).padStart(3, "0")}`);
+    fs.mkdirSync(directory);
+    fs.writeFileSync(path.join(directory, "SKILL.md"), `---\nname: skill-${index}\ndescription: ${"word ".repeat(40)}\n---\n\nBody ${index}.\n`);
+    return { key: `p:skill-${String(index).padStart(3, "0")}`, name: `skill-${index}`, harnesses: ["claude"], directory, tags: Array.from({ length: 10 }, (_, tag) => `tag-number-${tag}-${"x".repeat(18)}`) };
+  });
+  const first = organizerRequest(root, skills, 0);
+  assert.ok(first.pages >= 2, "250 long rows do not fit one request");
+  let sent = 0;
+  for (let page = 0; page < first.pages; page++) {
+    const request = organizerRequest(root, skills, page);
+    assert.ok(request.bytes <= 100_000);
+    assert.equal(request.omitted, 0, "nothing is dropped from a batch");
+    sent += request.skills;
+  }
+  assert.equal(sent, 250);
+});
