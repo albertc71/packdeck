@@ -104,6 +104,12 @@ function signInSessions(engine: Engine) {
 
 type ReplyKind = "reply" | "security" | "compatibility";
 
+// The panel always sends back the snapshot of the request it showed, so a reply or Apply never lands on other targets.
+function needSnapshot(value: unknown): string {
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) throw new PackdeckError("the request needs the snapshot it was shown with");
+  return value;
+}
+
 function failure(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -290,15 +296,16 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     // The Library Organizer: one request of names, short descriptions, tags and fingerprints, shown whole before it
     // is copied or sent. Nothing changes until the person applies the tags they pick.
     "packdeck.organize.request": ({ page }: { page?: number } = {}) => ({ ...engine.organizerRequest(page ?? 0), sendable: sendableAgents({ prompt: "organize", draft: "organize" }) }),
-    "packdeck.organize.check": ({ reply, request, page }: { reply: unknown; request: string; page?: number }) => engine.organizerCheck(reply, request, page ?? 0),
-    "packdeck.organize.send": async ({ agent, request, page, model, send }: { agent: string; request: string; page?: number; model?: string; send?: string }) => {
-      return tracked((signal) => engine.organizerSend({ agent, sha256: request, page, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
+    "packdeck.organize.check": ({ reply, request, page, snapshot }: { reply: unknown; request: string; page?: number; snapshot: string }) => engine.organizerCheck(reply, request, page ?? 0, needSnapshot(snapshot)),
+    "packdeck.organize.send": async ({ agent, request, page, snapshot, model, send }: { agent: string; request: string; page?: number; snapshot: string; model?: string; send?: string }) => {
+      return tracked((signal) => engine.organizerSend({ agent, sha256: request, snapshot: needSnapshot(snapshot), page, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
         .finally(() => { if (send !== undefined) stages.delete(send); });
     },
     // Ask: a private conversation that remembers. Each question is a request shown whole before it is copied or sent.
     "packdeck.ask.list": () => engine.conversations.list(),
     "packdeck.ask.get": ({ id }: { id: string }) => engine.conversations.get(id),
     "packdeck.ask.forget": ({ id }: { id: string }) => engine.conversations.forget(id),
+    "packdeck.ask.delete": ({ id }: { id: string }) => engine.conversations.remove(id),
     "packdeck.ask.request": ({ conversation, text, library }: { conversation?: string | null; text: string; library?: boolean }) =>
       ({ ...engine.converseRequest({ conversation: conversation ?? null, text, library: library === true }), sendable: sendableAgents({ prompt: "converse", draft: "converse" }) }),
     "packdeck.ask.reply": ({ conversation, text, library, request, reply }: { conversation?: string | null; text: string; library?: boolean; request: string; reply: unknown }) =>
@@ -306,7 +313,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.ask.send": async ({ agent, conversation, text, library, request, model, send }: { agent: string; conversation?: string | null; text: string; library?: boolean; request: string; model?: string; send?: string }) =>
       tracked((signal) => engine.converseSend({ agent, conversation: conversation ?? null, text, library: library === true, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
         .finally(() => { if (send !== undefined) stages.delete(send); }),
-    "packdeck.organize.apply": ({ picks, request, page }: { picks: Array<{ key: string; add: string[] }>; request: string; page?: number }) => engine.organizerApply(picks, request, page ?? 0),
+    "packdeck.organize.apply": ({ picks, request, page, snapshot }: { picks: Array<{ key: string; add: string[] }>; request: string; page?: number; snapshot: string }) => engine.organizerApply(picks, request, page ?? 0, needSnapshot(snapshot)),
     "packdeck.draft.import":({ source, entry }: { source: string; entry?: string }) => imports.start(source, entry),
     "packdeck.draft.wait": ({ id }: { id: string }) => imports.wait(id),
     "packdeck.draft.folder": ({ path }: { path: string }) => {
@@ -333,7 +340,15 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       if (message) engine.threads.add(id, message);
       return request;
     },
-    "packdeck.draft.validate": ({ id, reply, revise }: { id: string; reply: unknown; revise?: boolean }) => keepReply(id, "reply", reply, () => engine.validateDraft(id, reply, revise === true ? { marked: true } : {})),
+    "packdeck.draft.validate": ({ id, reply, revise, request, text }: { id: string; reply: unknown; revise?: boolean; request?: string; text?: string }) => keepReply(id, "reply", reply, () => {
+      if (revise === true) {
+        // A marked reply replaces skill files, so it is accepted only for the revision that was shown: the request is
+        // read again now and must be the one whose sha256 the person saw.
+        const shown = engine.draftRequest(id, text, { revise: true }) as { sha256?: string };
+        if (typeof request !== "string" || shown.sha256 !== request) throw new PackdeckError("the skill changed since the request was shown; read the new request and paste the reply to it");
+      }
+      return engine.validateDraft(id, reply, revise === true ? { marked: true } : {});
+    }),
     "packdeck.draft.check": ({ id, review }: { id: string; review?: { kind: "security" | "compatibility"; reply: unknown } }) => {
       if (review) return keepReply(id, review.kind, review.reply, () => engine.check(id, review));
       engine.threads.ensure(id);

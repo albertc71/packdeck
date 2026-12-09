@@ -376,7 +376,7 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
   const check = () => void run(async () => {
     if (!reply.trim()) throw new Error("Paste the AI's reply first.")
     if (review) await request("packdeck.draft.check", { id, review: { kind: message.kind, reply } })
-    else await request("packdeck.draft.validate", { id, reply, revise: message.ask?.revise === true })
+    else await request("packdeck.draft.validate", { id, reply, revise: message.ask?.revise === true, request: message.sha256, text: message.ask?.text })
     setReply("")
     onChecked()
   })

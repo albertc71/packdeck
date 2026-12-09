@@ -205,8 +205,16 @@ export type ImproveDiff = {
   // The preview this comparison describes; Save is offered only while it is the preview on screen.
   hash: string;
   from: { name: string; pack: string; mode: "improve" | "fork" };
-  files: Array<{ path: string; status: "same" | "changed" | "added" | "removed"; rows: DiffRow[] | null }>;
+  files: Array<{
+    path: string; status: "same" | "changed" | "added" | "removed"; rows: DiffRow[] | null;
+    // The file differs, yet no line does: only its line endings or final line break changed.
+    endingsOnly?: boolean;
+    // For a file too long to compare line by line: the start of each side, so the change can still be read.
+    excerpt?: { before: string; after: string; beforeBytes: number; afterBytes: number };
+  }>;
 };
+
+const EXCERPT_CHARS = 4000;
 
 // The copy compared with the original it was made from, file by file. A file the copy dropped shows as removed, and
 // one it added as added; rows is null for a file too long to compare line by line.
@@ -223,7 +231,12 @@ export function improveDiff(home: string, id: string, hash?: string): ImproveDif
     const left = before.get(file);
     const right = after.get(file);
     const status = left === undefined ? "added" : right === undefined ? "removed" : left === right ? "same" : "changed";
-    return { path: file, status: status as ImproveDiff["files"][number]["status"], rows: status === "same" ? [] : lineDiff(left ?? "", right ?? "") };
+    const rows = status === "same" ? [] : lineDiff(left ?? "", right ?? "");
+    return {
+      path: file, status: status as ImproveDiff["files"][number]["status"], rows,
+      ...(status === "changed" && rows !== null && rows.every((row) => row.kind === "same") ? { endingsOnly: true } : {}),
+      ...(rows === null ? { excerpt: { before: (left ?? "").slice(0, EXCERPT_CHARS), after: (right ?? "").slice(0, EXCERPT_CHARS), beforeBytes: Buffer.byteLength(left ?? ""), afterBytes: Buffer.byteLength(right ?? "") } } : {}),
+    };
   });
   return { name: preview.name, hash: preview.hash, from: { name: draft.improvedFrom.name, pack: draft.improvedFrom.pack, mode: draft.improvedFrom.mode }, files };
 }

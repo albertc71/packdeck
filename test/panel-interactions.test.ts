@@ -2113,7 +2113,7 @@ test('a notice a background read adds while an action runs stays beside the acti
   assert.ok(shown.indexOf('.plugin-kept-2') < shown.indexOf('.plugin-kept-1'), shown);
 });
 
-// Intent: the approved Ask flow: the request is read whole, a Send keeps the answer, and Forget removes it.
+// Intent: the approved Ask flow: the request is read whole, a Send keeps the answer, Forget leaves the history out and Delete removes the thread.
 test('Ask shows the request with the conversation so far, sends it, keeps the answer and forgets it on request', async t => {
   const { requests, doc, dir, button, nav, until, type, tick } = await studioWith(t, undefined, withReplyFile);
   nav('studio');
@@ -2127,7 +2127,11 @@ test('Ask shows the request with the conversation so far, sends it, keeps the an
   button('Send to Claude Code').click();
   await until('the answer is kept', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('Open it in the Inspector.'));
   assert.equal(requests['packdeck.ask.list']().length, 1);
-  button('Forget').click();
-  await until('the conversation is forgotten', () => requests['packdeck.ask.list']().length === 0 && !doc.querySelector('[aria-label=Conversation]'));
+  button('Forget history').click();
+  await until('the history is forgotten but the thread stays', () => requests['packdeck.ask.get']({ id: requests['packdeck.ask.list']()[0].id }).leftOut === 2);
+  assert.equal(requests['packdeck.ask.list']().length, 1);
+  await until('Delete is ready', () => !(button('Delete conversation') as HTMLButtonElement).disabled);
+  button('Delete conversation').click();
+  await until('the conversation is deleted', () => requests['packdeck.ask.list']().length === 0 && !doc.querySelector('[aria-label=Conversation]'));
   await tick();
 });

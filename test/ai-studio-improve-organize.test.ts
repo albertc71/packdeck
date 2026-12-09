@@ -181,6 +181,7 @@ test("Ask keeps each question and answer, shows the conversation so far in the n
   assert.equal(first.history, 0);
   assert.equal(first.prompt.text.includes("Skill names the person shared"), false, "skill names leave only when chosen");
   assert.equal(engine.converseRequest({ conversation: null, text: "How do I tag my skills?", library: true }).prompt.text.includes("tdd"), true);
+  assert.match(engine.converseRequest({ conversation: null, text: "How do I tag my skills?", library: true }).prompt.text, /tdd.*: /);
   assert.throws(() => engine.converseRequest({ conversation: null, text: "  ", library: false }), /write your question first/);
   assert.throws(() => engine.converseRequest({ conversation: null, text: "my key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789", library: false }), /./);
 
@@ -199,7 +200,13 @@ test("Ask keeps each question and answer, shows the conversation so far in the n
   assert.throws(() => engine.converseReply({ conversation: null, text: "q", library: false, sha256: engine.converseRequest({ conversation: null, text: "q", library: false }).sha256, reply: { answer: "a", extra: 1 } }), /only "answer"/);
 
   assert.deepEqual(engine.conversations.list().map((item) => [item.id, item.messages]), [[sent.conversation.id, 4]]);
+  // Forget leaves the history out of the next request and keeps the thread; Delete removes it.
   engine.conversations.forget(sent.conversation.id);
+  assert.equal(engine.conversations.list().length, 1);
+  const afterForget = engine.converseRequest({ conversation: sent.conversation.id, text: "Fresh start", library: false });
+  assert.equal(afterForget.history, 0);
+  assert.equal(afterForget.prompt.text.includes("Untick it."), false);
+  engine.conversations.remove(sent.conversation.id);
   assert.deepEqual(engine.conversations.list(), []);
   assert.deepEqual(sendableAgents({ prompt: "converse", draft: "converse" }).sort(), ["claude", "codex", "grok"]);
 });
@@ -248,4 +255,26 @@ test("a library past one request is tagged in selectable batches while the offli
   assert.deepEqual(second.audit, first.audit, "the audit is the same whichever batch is selected");
   assert.deepEqual(first.audit.duplicates.map((group) => group.keys), [["p:skill-000", "p:skill-304"]]);
   assert.throws(() => organizerRequest(root, skills, 2), /batch 3 does not exist/);
+});
+
+// Intent: PACK-85 review: the request's hash covers only what leaves, so a look-alike skill in another folder must
+// change the separate snapshot; a credential past the shortened description must keep the description out.
+test("the Organizer snapshot changes when a look-alike skill replaces a target, and a credential past the cut keeps the description out", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-snapshot-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const make = (folder: string, description: string) => {
+    const directory = path.join(root, folder);
+    fs.mkdirSync(directory);
+    fs.writeFileSync(path.join(directory, "SKILL.md"), `---\nname: same\ndescription: ${description}\n---\n\nBody.\n`);
+    fs.writeFileSync(path.join(directory, "extra.md"), "same bytes\n");
+    return { key: "p:same", name: "same", harnesses: [], directory, tags: [] };
+  };
+  const original = organizerRequest(root, [make("a", "Short.")], 0);
+  const lookAlike = organizerRequest(root, [make("b", "Short.")], 0);
+  assert.equal(lookAlike.sha256, original.sha256, "the outbound text is identical");
+  assert.notEqual(lookAlike.snapshot, original.snapshot, "the target is not");
+  const secret = `${"x ".repeat(100)}sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789`;
+  const guarded = organizerRequest(root, [make("c", secret)], 0);
+  assert.equal(guarded.prompt.text.includes("sk-ant"), false);
+  assert.equal(guarded.prompt.text.includes("x x x"), false, "the whole description is left out, not its harmless start");
 });

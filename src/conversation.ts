@@ -8,7 +8,6 @@ import { assertNoCredential, visible, withoutLocalPaths } from "./draft-requests
 import { renderPrompt } from "./prompts.ts";
 import { parseReplyText } from "./replies.ts";
 import { PackdeckError } from "./store.ts";
-import { atomicWrite } from "./transaction.ts";
 
 export const CONVERSATION_LIMITS = { messageChars: 4000, keptMessages: 20, answerChars: 8000, replyBytes: 64 * 1024, libraryNames: 200, conversations: 100 };
 
@@ -27,6 +26,8 @@ export interface Conversation {
   title: string;
   createdAt: number;
   updatedAt: number;
+  // How many of the first messages the person told it to forget: they stay on screen but leave every later request.
+  leftOut?: number;
   messages: ConversationMessage[];
 }
 
@@ -62,10 +63,36 @@ export function listConversations(home: string): Array<Pick<Conversation, "id" |
   }).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-// Forget removes the conversation and everything in it.
+// Forget leaves the history so far out of every later request; the conversation stays until it is deleted.
 export function forgetConversation(home: string, id: string): { forgotten: boolean } {
-  fs.rmSync(file(home, id), { force: true });
+  const found = readConversation(home, id);
+  if (!found) throw new PackdeckError("no such conversation");
+  write(home, { ...found, leftOut: found.messages.length });
   return { forgotten: true };
+}
+
+// Delete removes the conversation and everything in it.
+export function deleteConversation(home: string, id: string): { deleted: boolean } {
+  fs.rmSync(file(home, id), { force: true });
+  return { deleted: true };
+}
+
+// The folder and each file are owner-only, set and checked here, so a shared library's permissions do not matter; the
+// temporary copy is made inside that folder with the same mode before it replaces the file.
+function write(home: string, conversation: Conversation): void {
+  const dir = folder(home);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  const target = file(home, conversation.id);
+  const temporary = path.join(dir, `.${conversation.id}.${randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(conversation), { flag: "wx", mode: 0o600 });
+    fs.renameSync(temporary, target);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
+  if (process.platform !== "win32" && (fs.statSync(target).mode & 0o077) !== 0) throw new PackdeckError("the conversation file is not private to this account");
 }
 
 // What leaves: the person's words and the kept messages, with local paths replaced and a credential refusing the
@@ -73,7 +100,9 @@ export function forgetConversation(home: string, id: string): { forgotten: boole
 export function converseRequest(home: string, id: string | null, text: string, libraryNames: string[] | null): ConverseRequest {
   if (typeof text !== "string" || !text.trim()) throw new PackdeckError("write your question first");
   if (text.length > CONVERSATION_LIMITS.messageChars) throw new PackdeckError(`a message is at most ${CONVERSATION_LIMITS.messageChars} characters`);
-  const earlier = id === null ? [] : (readConversation(home, id) ?? (() => { throw new PackdeckError("no such conversation"); })()).messages.slice(-CONVERSATION_LIMITS.keptMessages);
+  const kept = id === null ? null : readConversation(home, id);
+  if (id !== null && !kept) throw new PackdeckError("no such conversation");
+  const earlier = kept ? kept.messages.slice(kept.leftOut ?? 0).slice(-CONVERSATION_LIMITS.keptMessages) : [];
   const clean = (value: string) => withoutLocalPaths(value, home);
   const history = earlier.map((message) => `${message.role === "you" ? "Person" : "Assistant"}: ${clean(message.text)}`).join("\n");
   const names = libraryNames === null ? [] : [...new Set(libraryNames.map((name) => clean(name).slice(0, 64)))].sort().slice(0, CONVERSATION_LIMITS.libraryNames);
@@ -114,7 +143,6 @@ export function keepExchange(home: string, id: string | null, question: string, 
   }
   const messages = [...found.messages, { role: "you" as const, at: now, text: question.trim() }, { role: "ai" as const, at: now, text: answer, request: { sha256: sent.sha256, promptVersion: sent.promptVersion }, ...(sent.route ? { route: sent.route } : {}) }];
   const next: Conversation = { ...found, updatedAt: now, messages };
-  fs.mkdirSync(folder(home), { recursive: true });
-  atomicWrite(file(home, next.id), JSON.stringify(next));
+  write(home, next);
   return next;
 }

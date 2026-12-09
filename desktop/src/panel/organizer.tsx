@@ -41,20 +41,20 @@ export function Organizer() {
   // refusal because the library changed drops the old one so the person reads the new request first.
   const show = (page = 0) => void run(async () => { set({ organizer: { shown: await request("packdeck.organize.request", { page }), reply: null, picked: [] } }); setPasted("") })
   const stale = (error: unknown) => { if (/library changed/.test((error as Error)?.message ?? "")) set({ organizer: null }); throw error }
-  const send = (route: SendRoute) => void actions.sendOrganizer(shown!.sha256, shown!.page, route)
+  const send = (route: SendRoute) => void actions.sendOrganizer(shown!.sha256, shown!.snapshot, shown!.page, route)
   const copy = async () => {
     try { await navigator.clipboard.writeText(shown!.prompt.text); set({ notice: "Copied the request. Paste the AI's whole reply below." }) }
     catch (error) { set({ error: (error as Error)?.message || String(error) }) }
   }
   const check = () => void run(async () => {
     if (!pasted.trim()) throw new Error("Paste the AI's reply first.")
-    take(await request("packdeck.organize.check", { reply: pasted, request: shown!.sha256, page: shown!.page }).catch(stale))
+    take(await request("packdeck.organize.check", { reply: pasted, request: shown!.sha256, snapshot: shown!.snapshot, page: shown!.page }).catch(stale))
     setPasted("")
   })
   const apply = () => void run(async () => {
     const byKey = new Map<string, string[]>()
     for (const item of picked) { const [key, tag] = item.split("\n"); byKey.set(key, [...(byKey.get(key) ?? []), tag]) }
-    const result = await request("packdeck.organize.apply", { picks: [...byKey].map(([key, add]) => ({ key, add })), request: shown!.sha256, page: shown!.page }).catch(stale)
+    const result = await request("packdeck.organize.apply", { picks: [...byKey].map(([key, add]) => ({ key, add })), request: shown!.sha256, snapshot: shown!.snapshot, page: shown!.page }).catch(stale)
     // The tags changed the library's request, so it is read again before another review.
     set({ organizer: null })
     return { effects: [`Added ${count(picked.length, "tag")} to ${count(byKey.size, "skill")}.`], applied: result.applied }
