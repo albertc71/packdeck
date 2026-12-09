@@ -1,6 +1,7 @@
 // The lucide icons Packdeck's screens use. Screens import icons from here, so everything they draw
 // comes from the design system.
 export {
+  ActivityIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronLeftIcon,

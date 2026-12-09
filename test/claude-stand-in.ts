@@ -40,7 +40,7 @@ if (args[0] === "--help" && mode === "hang-help") {
 } else if (args[0] === "--help") {
   const help = fs.readFileSync(path.join(providers, "claude-help.txt"), "utf8");
   // An older Claude Code: the same help without the --tools option.
-  process.stdout.write(mode === "no-tools-flag" ? help.replace(/^ {2}--tools <tools\.\.\.>.*\r?\n(^ {20,}.*\r?\n)*/m, "") : help);
+  process.stdout.write(mode === "no-tools-flag" ? help.replace(/^ {2}--tools <tools\.\.\.>.*\r?\n(^ {20,}.*\r?\n)*/m, "") : mode === "no-partial-flag" ? help.replace(/^ {2}--include-partial-messages .*\r?\n(^ {20,}.*\r?\n)*/m, "") : help);
 } else if (args.join(" ") === "--setting-sources  --strict-mcp-config auth status --json") {
   // Answers only when asked with the isolation flags; asked any other way, it falls through to the unexpected case.
   const status = JSON.parse(fs.readFileSync(path.join(providers, "claude-auth-status.json"), "utf8"));
@@ -57,6 +57,29 @@ if (args[0] === "--help" && mode === "hang-help") {
   if (mode === "hang") {
     record(stdin, startDescendant(false));
     setInterval(() => undefined, 1000);
+  } else if (mode === "streams" || mode === "streams-multibyte" || mode === "streams-then-hang") {
+    // claude's stream-json: an init line, a partial-message line per piece of the reply and the result line. Each
+    // line goes out in two writes cut at a byte in its middle, so a piece with a multi-byte character is split.
+    record(stdin);
+    const pieces = mode === "streams-multibyte" ? ["héllo ", "日本語 ", "🙂"] : ["{\"selection\":[\"S1\"],", "\"name\":\"Testing mix\"}"];
+    const lines: string[] = [JSON.stringify({ type: "system", subtype: "init" })];
+    for (const piece of pieces) lines.push(JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: piece } } }));
+    lines.push(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: pieces.join("") }] } }));
+    const hang = mode === "streams-then-hang";
+    const out = hang ? lines.slice(0, 2) : [...lines, JSON.stringify({ ...reply(), result: pieces.join("") })];
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 40));
+    void (async () => {
+      for (const line of out) {
+        const bytes = Buffer.from(`${line}
+`, "utf8");
+        const cut = Math.floor(bytes.length / 2);
+        process.stdout.write(bytes.subarray(0, cut));
+        await pause();
+        process.stdout.write(bytes.subarray(cut));
+        await pause();
+      }
+      if (hang) setInterval(() => undefined, 1000);
+    })();
   } else if (mode === "reply-then-hang") {
     // The whole reply is out before the run is stopped, as when a cancel lands just as claude finishes.
     process.stdout.write(JSON.stringify(reply()));

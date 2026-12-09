@@ -1,5 +1,5 @@
 // Intent: the approved plan's part 2 (Send through the installed Claude Code with tools off): Packdeck runs the
-// person's claude once per Send with -p --output-format json --tools "" --setting-sources "" --strict-mcp-config
+// person's claude once per Send with -p --output-format stream-json --verbose --include-partial-messages --tools "" --setting-sources "" --strict-mcp-config
 // --no-session-persistence and the built-in Send prompt, the request on standard input, in an empty scratch folder,
 // with auto memory off and no API key, token or cloud-provider switch; it checks the program has --tools and is
 // signed in to a Claude plan, tells the person to sign in inside Claude Code when not, and Cancel ends the child.
@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { jobLauncher, launcherEnv, openEngine, quoteWindowsArgument } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
-import { CHECK_TIMEOUT_MS, installedClaude, STOP_CONFIRM_MS } from "../src/claude-code.ts";
+import { CHECK_TIMEOUT_MS, installedClaude, sendWithClaude, STOP_CONFIRM_MS } from "../src/claude-code.ts";
 import { standInPath } from "./agent-env.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -115,7 +115,7 @@ test("a Claude Code Send runs claude once with tools, settings and tool servers 
 
   const run = JSON.parse(fs.readFileSync(record, "utf8")) as { args: string[]; env: Record<string, string>; cwd: string; cwdEntries: string[]; stdin: string };
   assert.equal(fs.readFileSync(`${record}.launches`, "utf8").trim().split("\n").length, 1);
-  assert.deepEqual(run.args, ["-p", "--output-format", "json", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--model", "sonnet", "--system-prompt", getPrompt("send").text]);
+  assert.deepEqual(run.args, ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--model", "sonnet", "--system-prompt", getPrompt("send").text]);
   assert.equal(run.stdin, shown.prompt!.text);
   assert.deepEqual(run.cwdEntries, []);
   assert.equal(fs.existsSync(run.cwd), false);
@@ -153,6 +153,7 @@ async function assertRouteOff(t: import("node:test").TestContext, cases: Array<[
 test("the Claude Code route is off, with the fix named, when claude is missing, has no --tools, is signed out, is signed in with an API key or does not confirm a Claude plan sign-in, and Send refuses before running it", async (t) => {
   const cases: Array<[string, RegExp]> = [
     ["no-tools-flag", /this Claude Code has no --tools, which a Send with tools off needs; update Claude Code/],
+    ["no-partial-flag", /this Claude Code has no --include-partial-messages, which a Send with tools off needs; update Claude Code/],
     ["signed-out", /Claude Code is not signed in; open Claude Code and sign in there with your Claude account \(\/login\)/],
     ["api-key", /Claude Code is signed in with api_key rather than a Claude plan; Send uses only a Claude plan sign-in/],
   ];
@@ -529,4 +530,48 @@ test("a Claude Code Send works when Packdeck's accounts folder cannot be used, w
   const shown = engine.draftRequest(mix.id, "Only testing skills");
   const sent = await engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills" });
   assert.deepEqual(sent.draft.selection, ["S1"]);
+});
+
+// Intent: PACK-163, show the AI's reply while a Send runs. The Claude Code route reads stream-json, passes each text
+// delta on as it arrives, and still checks only the result line.
+test("a Claude Code Send passes each piece of its reply on while it streams, whole across split multi-byte characters, and returns the result line as the reply", async (t) => {
+  const { record } = scratch(t, "streams-multibyte");
+  const claude = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", standIn], env: { ...process.env, CLAUDE_STAND_IN: "streams-multibyte", CLAUDE_STAND_IN_RECORD: record } };
+  const seen: Array<[string, string]> = [];
+  let settled = false;
+  const sending = sendWithClaude(claude, { system: "s", request: "r", model: "sonnet", maxOutputBytes: 4096, signal: new AbortController().signal, onText: (text, kind) => { assert.equal(settled, false, "text after the Send ended"); seen.push([kind, text]); } });
+  void sending.finally(() => { settled = true; });
+  const reply = await sending;
+  assert.deepEqual(seen, [["reply", "héllo "], ["reply", "日本語 "], ["reply", "🙂"]]);
+  assert.equal(reply.text, "héllo 日本語 🙂");
+});
+
+// Intent: PACK-163, a stopped Send's partial text is kept and marked never checked; packdeck.send.status carries only
+// new text by offset.
+test("packdeck.send.status gives the reply by offset while a Claude Code Send runs, and a cancelled Send keeps its partial text as a reply never checked", { timeout: 60_000 }, async (t) => {
+  const { engine, record } = scratch(t, "streams-then-hang");
+  const requests = createPanelRequests(engine);
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const sending = requests["packdeck.send"]({ id: mix.id, agent: "claude", request: shown.sha256!, text: "Only testing skills", send: "send-1" });
+  const settled = assert.rejects(sending, /Send cancelled/);
+  let end = { reply: 0, thinking: 0 };
+  let text = "";
+  const deadline = Date.now() + 30_000;
+  while (text !== '{"selection":["S1"],') {
+    assert.ok(Date.now() < deadline, `no live text, got ${JSON.stringify(text)}`);
+    const read = requests["packdeck.send.status"]({ send: "send-1", since: end });
+    text += read.reply;
+    end = read.end;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(end, { reply: text.length, thinking: 0 });
+  assert.equal(requests["packdeck.send.status"]({ send: "send-1", since: end }).reply, "");
+  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number };
+  endAfter(t, run.pid);
+  requests["packdeck.send.cancel"]({ send: "send-1" });
+  await settled;
+  const replies = engine.threads.get(mix.id)!.messages.filter((m) => m.role === "reply");
+  assert.deepEqual(replies.map((m) => m.role === "reply" ? [m.text, m.accepted, m.partial] : null), [['{"selection":["S1"],', false, true]]);
+  assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });

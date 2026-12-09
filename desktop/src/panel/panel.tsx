@@ -16,6 +16,7 @@ import { Notices } from "./notices"
 import { PanelProvider, usePanel, shownView, viewOn, type State as PanelState } from "./panel-state"
 import { Plugins } from "./plugins"
 import { Profiles } from "./profiles"
+import { Live } from "./live-reply"
 import { PanelSidebar, TopBar } from "./shell"
 import { Skills } from "./skills"
 
@@ -248,7 +249,7 @@ function Panel() {
           <main id="content" className="flex min-h-0 min-w-0 flex-1">
             {state.busy && !state.data ? (
               <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
-            ) : shown === "profiles" ? <Profiles /> : shown === "skills" ? <Skills /> : shown === "studio" ? <Studio /> : shown === "plugins" ? <Plugins /> : <Settings />}
+            ) : shown === "profiles" ? <Profiles /> : shown === "skills" ? <Skills /> : shown === "studio" ? <Studio /> : shown === "live" ? <Live /> : shown === "plugins" ? <Plugins /> : <Settings />}
           </main>
           {docked && state.data ? <AskDock /> : null}
         </div>

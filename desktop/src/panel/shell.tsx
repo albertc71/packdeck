@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { LayersIcon, LibraryIcon, LinkIcon, MessageSquareIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
+import { ActivityIcon, LayersIcon, LibraryIcon, LinkIcon, MessageSquareIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -34,6 +34,7 @@ export function PanelSidebar() {
     ["skills", "Skills", LibraryIcon, totalSkills],
     // AI Studio counts the drafts still open, whichever route staged them.
     ["studio", "AI Studio", SparklesIcon, state.drafts.filter((d) => OPEN_DRAFT.has(d.status)).length],
+    ...(state.data?.liveReply === "tab" ? [["live", "Live", ActivityIcon, Object.keys(state.sending).length || ""] as [View, string, React.ComponentType, number | ""]] : []),
     ["plugins", "Plugins", PuzzleIcon, ""],
     ["settings", "Settings", SlidersHorizontalIcon, ""],
   ].filter(([id]) => !off.has(`view:${id}`)) as Array<[View, string, React.ComponentType, number | ""]>
@@ -105,6 +106,7 @@ export function TopBar() {
     profiles: "Profiles",
     skills: "Skills",
     studio: "AI Studio",
+    live: "Live",
     settings: "Settings",
     plugins: "Plugins",
   }[view]
@@ -112,6 +114,7 @@ export function TopBar() {
     profiles: "Turn on multiple profiles to combine their skills.",
     skills: `${count(packs.length, "pack")} · ${count(packs.reduce((n, p) => n + p.skills.length, 0), "skill")}`,
     studio: "Build skills, review packs or mix profiles.",
+    live: "Replies as the AI writes them",
     settings: "Manage agents, connections and preferences.",
     plugins: "Everything in Packdeck, on or off, changed in sets you can undo.",
   }[view]
