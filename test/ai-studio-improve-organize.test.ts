@@ -320,3 +320,25 @@ test("rows that overflow the byte limit move to the next batch and every request
   }
   assert.equal(sent, 250);
 });
+
+// Intent: PACK-85 review: rows are budgeted as they will be shown, with invisible characters written out, so escaping never overflows a request.
+test("invisible characters that expand when shown still leave every eligible skill in a batch within the limit", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-escape-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const skills = Array.from({ length: 250 }, (_, index) => {
+    const directory = path.join(root, `skill-${String(index).padStart(3, "0")}`);
+    fs.mkdirSync(directory);
+    fs.writeFileSync(path.join(directory, "SKILL.md"), `---\nname: skill-${index}\ndescription: ${"a\u200b".repeat(80)}\n---\n\nBody.\n`);
+    return { key: `p:skill-${String(index).padStart(3, "0")}`, name: `skill-${index}`, harnesses: ["claude"], directory, tags: [] };
+  });
+  const pages = organizerRequest(root, skills, 0).pages;
+  let sent = 0;
+  for (let page = 0; page < pages; page++) {
+    const request = organizerRequest(root, skills, page);
+    assert.ok(request.bytes <= 100_000);
+    assert.equal(request.omitted, 0);
+    sent += request.skills;
+  }
+  assert.equal(sent, 250);
+  assert.ok(pages >= 2, "the expanded rows need more than one request");
+});

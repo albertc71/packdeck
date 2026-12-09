@@ -170,10 +170,10 @@ export function organizerLines(home: string, skills: OrganizerSkill[], page = 0)
   let bytes = envelope;
   for (const entry of eligible) {
     let current = batches[batches.length - 1];
-    let size = Buffer.byteLength(JSON.stringify({ ...entry.line, id: `b${batches.length}s${current.length + 1}` }), "utf8") + 1;
+    let size = Buffer.byteLength(visible(JSON.stringify({ ...entry.line, id: `b${batches.length}s${current.length + 1}` })), "utf8") + 1;
     if (current.length > 0 && (current.length >= ORGANIZER_LIMITS.skills || bytes + size > ORGANIZER_LIMITS.bytes)) {
       batches.push([]); bytes = envelope; current = batches[batches.length - 1];
-      size = Buffer.byteLength(JSON.stringify({ ...entry.line, id: `b${batches.length}s1` }), "utf8") + 1;
+      size = Buffer.byteLength(visible(JSON.stringify({ ...entry.line, id: `b${batches.length}s1` })), "utf8") + 1;
     }
     current.push(entry);
     bytes += size;
