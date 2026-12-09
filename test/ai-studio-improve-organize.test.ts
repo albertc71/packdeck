@@ -303,6 +303,11 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
   const heavy = make("heavy", "Short.");
   fs.writeFileSync(path.join(heavy.directory, "blob.bin"), Buffer.alloc(8 * 1024 * 1024 + 1));
   assert.deepEqual([organizerRequest(root, [heavy], 0).skills, organizerRequest(root, [heavy], 0).omitted], [0, 1]);
+  // A skill whose files total exactly the limit is read in full and accepted; one byte more is refused above.
+  const exact = make("exact", "Short.");
+  const used = fs.readdirSync(exact.directory).reduce((sum, name) => sum + fs.statSync(path.join(exact.directory, name)).size, 0);
+  fs.writeFileSync(path.join(exact.directory, "blob.bin"), Buffer.alloc(8 * 1024 * 1024 - used));
+  assert.deepEqual([organizerRequest(root, [exact], 0).skills, organizerRequest(root, [exact], 0).omitted], [1, 0]);
   // A tree that cannot be read in full has no revision, so the skill is left out instead of bound by part of itself.
   const deep = make("deep", "Short.");
   fs.mkdirSync(path.join(deep.directory, ...Array.from({ length: 10 }, (_, level) => `d${level}`)), { recursive: true });
