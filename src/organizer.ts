@@ -202,13 +202,14 @@ export function localAudit(all: AuditEntry[]): OrganizerRequest["audit"] {
 
 export function organizerRequest(home: string, skills: OrganizerSkill[], page = 0): OrganizerRequest {
   const { entries, omitted, audited, total, pages } = organizerLines(home, skills, page);
-  if (entries.length === 0) throw new PackdeckError("the library has no skills to organize");
+  // With nothing to send (an empty library, or every skill left out), the request is empty and the whole-library audit
+  // is still returned; Send and Check refuse an empty request.
   // The limit is on the whole prompt as it is sent, so lines are dropped from the end until the rendered text fits.
   const render = () => renderPrompt("organize", { skills: entries.map((entry) => JSON.stringify(entry.line)).join("\n") });
   let rendered = render();
   let cut = 0;
   while (entries.length > 1 && Buffer.byteLength(visible(rendered.text), "utf8") > ORGANIZER_LIMITS.bytes) { entries.pop(); cut++; rendered = render(); }
-  const text = visible(rendered.text);
+  const text = entries.length === 0 ? "" : visible(rendered.text);
   if (Buffer.byteLength(text, "utf8") > ORGANIZER_LIMITS.bytes) throw new PackdeckError("the request is larger than the limit even for one skill");
   assertNoCredential(text, "the request");
   return {

@@ -295,7 +295,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.draft.diff": ({ id, hash }: { id: string; hash?: string }) => engine.improveDiff(id, hash),
     // The Library Organizer: one request of names, short descriptions, tags and fingerprints, shown whole before it
     // is copied or sent. Nothing changes until the person applies the tags they pick.
-    "packdeck.organize.request": ({ page }: { page?: number } = {}) => ({ ...engine.organizerRequest(page ?? 0), sendable: sendableAgents({ prompt: "organize", draft: "organize" }) }),
+    "packdeck.organize.request": ({ page }: { page?: number } = {}) => { const request = engine.organizerRequest(page ?? 0); return { ...request, sendable: request.skills === 0 ? [] : sendableAgents({ prompt: "organize", draft: "organize" }) }; },
     "packdeck.organize.check": ({ reply, request, page, snapshot }: { reply: unknown; request: string; page?: number; snapshot: string }) => engine.organizerCheck(reply, request, page ?? 0, needSnapshot(snapshot)),
     "packdeck.organize.send": async ({ agent, request, page, snapshot, model, send }: { agent: string; request: string; page?: number; snapshot: string; model?: string; send?: string }) => {
       return tracked((signal) => engine.organizerSend({ agent, sha256: request, snapshot: needSnapshot(snapshot), page, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)

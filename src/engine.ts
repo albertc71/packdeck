@@ -402,6 +402,7 @@ export function openEngine(options: EngineOptions) {
     // library has changed since, the ids could stand for other skills, so it is refused.
     organizerCheck(reply: unknown, sha256: string, page: number, snapshot: string) {
       const request = engine.organizerRequest(page);
+      if (request.skills === 0) throw new PackdeckError("there are no skills to tag in this batch");
       if (request.sha256 !== sha256 || request.snapshot !== snapshot) throw new PackdeckError("the library changed since the request was shown; read the new request and paste the reply to it");
       return parseOrganizerReply(reply, request.ids);
     },
@@ -414,6 +415,7 @@ export function openEngine(options: EngineOptions) {
       // lock is never held across the call.
       const shown = () => {
         const request = withWriteLock(options.home, () => engine.organizerRequest(input.page ?? 0));
+        if (request.skills === 0) throw new PackdeckError("there are no skills to send; the offline audit is all this library has");
         if (request.sha256 !== input.sha256 || request.snapshot !== input.snapshot) throw new PackdeckError("the library changed since the request was shown; read the new request and send it");
         return request;
       };

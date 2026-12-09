@@ -100,7 +100,7 @@ export function Organizer() {
                   </DropdownMenu>
                 </ButtonGroup>
               ) : null}
-              <Button variant={offered.length ? "outline" : "default"} size="sm" data-focus-key="copy-prompt" disabled={Boolean(sending)} onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy prompt</Button>
+              <Button variant={offered.length ? "outline" : "default"} size="sm" data-focus-key="copy-prompt" disabled={Boolean(sending) || shown.skills === 0} onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy prompt</Button>
             </div>
           </div>
           {shown.pages > 1 ? (
