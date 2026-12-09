@@ -2,6 +2,7 @@
 // one request spec and answers with reply text. Each Send is a single call with no tools and no history.
 // The Codex call follows Pi 1.5.0's api/openai-codex-responses.js (MIT) for its address, headers and body.
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
+import type { OnText } from "./types.ts";
 import { isRoute, type AccountStore, type RouteId } from "./accounts.ts";
 import { errorCode, freshAccount, PROVIDER_ENDPOINTS, readLimited, stopReason, type Endpoints } from "./sign-in.ts";
 import type { SendPurpose } from "./antigravity.ts";
@@ -44,6 +45,8 @@ export interface SendSpec {
   dispatch?: <T>(start: () => T) => T;
   // Given each model a provider's stream names, the finished one or not, as it arrives; a throw stops the reply.
   checkModel?: (name: string) => void;
+  // Called with each piece of the reply as the route receives it, in order, until the Send ends.
+  onText?: OnText;
 }
 
 export type SendRoute = RouteId | "claude-code" | "antigravity";
@@ -130,7 +133,7 @@ export function createRunner(options: RunnerOptions) {
               if (claude.state !== "ready") throw new PackdeckError(`the Claude Code route is off: ${claude.note}`);
               await spec.beforeCall?.(signal);
               signal.throwIfAborted();
-              return sendWithClaude(program!, { system: spec.system, request: spec.request, model: spec.model ?? CLAUDE_DEFAULT_MODEL, maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES, signal, dispatch: spec.dispatch });
+              return sendWithClaude(program!, { system: spec.system, request: spec.request, model: spec.model ?? CLAUDE_DEFAULT_MODEL, maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES, signal, dispatch: spec.dispatch, onText: spec.onText });
             });
             return { route: "claude-code", ...reply };
           },
@@ -215,7 +218,7 @@ async function callProvider(store: AccountStore, route: RouteId, spec: SendSpec,
     throw new PackdeckError(`cannot reach ${new URL(url).host}: ${(error as Error).message}`);
   }
   if (!response.ok) throw await httpFailure(route, response);
-  return { route, ...(await readStream(response, maxBytes, model, spec.checkModel)) };
+  return { route, ...(await readStream(response, maxBytes, model, spec.checkModel, spec.onText)) };
 }
 
 async function httpFailure(route: RouteId, response: Response): Promise<PackdeckError> {
@@ -263,7 +266,7 @@ type StreamReply = { model: string; text: string; usage: Record<string, number> 
 // Reads Responses server-sent events to the finished reply. The text deltas are the reply; the completed
 // event's own output stands in when a server sends no deltas. A stream that ends before a completed event,
 // or a reply over the byte cap, is refused rather than handed on cut short.
-export async function readStream(response: Response, maxBytes: number, requestedModel: string, checkModel?: (name: string) => void): Promise<StreamReply> {
+export async function readStream(response: Response, maxBytes: number, requestedModel: string, checkModel?: (name: string) => void, onText?: OnText): Promise<StreamReply> {
   if (!response.body) throw new PackdeckError("the reply was empty");
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8");
@@ -302,6 +305,7 @@ export async function readStream(response: Response, maxBytes: number, requested
       bytes += Buffer.byteLength(event.delta, "utf8");
       if (bytes > maxBytes) throw new PackdeckError(`the reply is over ${maxBytes} bytes`);
       text += event.delta;
+      onText?.(event.delta, "reply");
       return null;
     }
     if (completed) {

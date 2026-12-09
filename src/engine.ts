@@ -53,7 +53,7 @@ import {
   StopNotConfirmed,
   type PackdeckSettings,
 } from "./store.ts";
-import type { AgentId, ApplyReport, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
+import type { AgentId, ApplyReport, OnText, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 import { withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -1092,7 +1092,7 @@ export function openEngine(options: EngineOptions) {
     // library lock is held only to read the request and to apply the reply, never across the call, so cancel can
     // remove the draft while it runs. A code route's choice takes the place of the agent and model, and its approval
     // is held again as the call starts and before the reply is applied.
-    async send(id: string, input: { agent?: string; route?: string; destination?: string; sha256: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
+    async send(id: string, input: { agent?: string; route?: string; destination?: string; sha256: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void; onText?: OnText }) {
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
       let chosen: Awaited<ReturnType<typeof routed>> | undefined;
       if (input.route !== undefined) {
@@ -1146,7 +1146,7 @@ export function openEngine(options: EngineOptions) {
       let result;
       input.onStage?.("starting");
       try {
-        result = await backend.send({ system: system.text, request: prompt.text, model: chosen?.shown.model ?? input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, checkModel, beforeCall: () => {
+        result = await backend.send({ system: system.text, request: prompt.text, model: chosen?.shown.model ?? input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, checkModel, onText: input.onText, beforeCall: () => {
           // Switched off while the Send waited for a sign-in still stops it before anything is spent.
           routeOn();
           current();
@@ -1673,6 +1673,7 @@ export function openEngine(options: EngineOptions) {
         agentDraftSave: settings.agentDraftSave ?? "app",
         withdrawBeforeRemoval: settings.withdrawBeforeRemoval ?? "on",
         askPanel: settings.askPanel ?? "dock",
+        liveReply: settings.liveReply ?? "thread",
       };
     },
     grokSkillsOff() {
@@ -1685,6 +1686,11 @@ export function openEngine(options: EngineOptions) {
       if (mode !== "app" && mode !== "typed-name") throw new PackdeckError("agent draft saving needs app or typed-name");
       saveSettings(options.home, { ...loadSettings(options.home), agentDraftSave: mode });
       return { agentDraftSave: mode };
+    },
+    setLiveReply(place: "thread" | "tab"): { liveReply: "thread" | "tab" } {
+      if (place !== "thread" && place !== "tab") throw new PackdeckError("the live reply place needs thread or tab");
+      saveSettings(options.home, { ...loadSettings(options.home), liveReply: place });
+      return { liveReply: place };
     },
     setBatchLibrarySwitch(enabled: boolean): { batchLibrarySwitch: "on" | "off" } {
       const before = loadSettings(options.home);

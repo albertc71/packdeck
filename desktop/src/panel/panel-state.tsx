@@ -10,7 +10,7 @@ import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
 import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type OrganizerSelections, type TagPick } from "./organizer-review"
 
-export type View = "profiles" | "skills" | "studio" | "plugins" | "settings"
+export type View = "profiles" | "skills" | "studio" | "live" | "plugins" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
 export type Compose = "build-skill" | "build-plugin" | "review" | "mix" | "organize" | "ask" | "plan"
 
@@ -117,7 +117,9 @@ export type PlanRequest = { sha256: string; bytes: number; history: number; drop
 type PlanState = { current: PlanConversation | null; list: AskSummary[]; text: string; shown: PlanRequest | null; pasted: string; refused: string }
 
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
-export type Sending = { send: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null }
+export type Sending = { send: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null
+  // What the route has written so far, shown while the Send runs; end is where the next status read starts.
+  reply: string; thinking: string; end: { reply: number; thinking: number } }
 export type SignIn = {
   route: string; label: string; session: string | null; portBusy: boolean; cancelling: boolean
   event: null | { event: "link"; url: string; paste: boolean } | { event: "device-code"; url: string; code: string; expiresIn: number }
@@ -383,9 +385,20 @@ function usePanelState() {
   const beginSend = (id: string, route: SendRoute) => {
     const send = `send-${Date.now()}-${++sendCount.current}`
     const startedAt = Date.now()
-    set((s) => ({ error: "", notice: "", sending: { ...s.sending, [id]: { send, label: route.label, model: route.model, startedAt, cancelling: false, stage: null } } }))
+    set((s) => ({ error: "", notice: "", sending: { ...s.sending, [id]: { send, label: route.label, model: route.model, startedAt, cancelling: false, stage: null, reply: "", thinking: "", end: { reply: 0, thinking: 0 } } } }))
+    let reading = false
+    let end = { reply: 0, thinking: 0 }
     const poll = setInterval(() => {
-      request("packdeck.send.status", { send }).then(({ stage }) => set((s) => (s.sending[id]?.send === send ? { sending: { ...s.sending, [id]: { ...s.sending[id], stage } } } : {})), () => undefined)
+      if (reading) return
+      reading = true
+      request("packdeck.send.status", { send, since: end }).then((answer) => {
+        end = answer.end
+        set((s) => {
+          const now = s.sending[id]
+          if (now?.send !== send) return {}
+          return { sending: { ...s.sending, [id]: { ...now, stage: answer.stage, reply: now.reply + answer.reply, thinking: now.thinking + answer.thinking, end: answer.end } } }
+        })
+      }, () => undefined).finally(() => { reading = false })
     }, 400)
     const stopPolling = () => { clearInterval(poll); cancelled.current.delete(send) }
     return { send, stopPolling }

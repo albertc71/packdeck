@@ -144,6 +144,7 @@ export function Settings() {
   const typedName = state.data?.agentDraftSave === "typed-name"
   const withdrawFirst = state.data?.withdrawBeforeRemoval !== "off"
   const askPanel = state.data?.askPanel === "studio" ? "studio" : "dock"
+  const livePlace = state.data?.liveReply === "tab" ? "tab" : "thread"
   const customRoots = state.data?.customSkillRoots ?? []
   const [zoom, setZoom] = React.useState(1)
   React.useEffect(() => {
@@ -201,6 +202,18 @@ export function Settings() {
             </Setting>
             <Setting title="Save agent drafts from your terminal" detail="Allow packdeck confirm in your terminal to save an agent’s build draft after you type its name. You can always save drafts in this app.">
               <PanelSwitch checked={typedName} label="Save agent drafts from your terminal" disabled={busy} onChange={() => void run(() => request("packdeck.setting.agentDraftSave", { mode: typedName ? "app" : "typed-name" }), "Saving setting")} />
+            </Setting>
+          </Card>
+        </section>
+        <section className="flex flex-col gap-2">
+          <Cap>AI Studio</Cap>
+          <Card size="sm" className="gap-0 py-0">
+            <Setting title="Live reply" detail="Where a reply shows while an AI writes it during a Send: under its request in the thread, or in a Live tab in the sidebar.">
+              <div role="radiogroup" aria-label="Live reply" className="flex gap-1.5">
+                {([["thread", "In the thread"], ["tab", "In a Live tab"]] as const).map(([place, label]) => (
+                  <Button key={place} role="radio" aria-checked={livePlace === place} variant={livePlace === place ? "default" : "outline"} size="sm" disabled={busy} onClick={() => livePlace === place ? undefined : void run(() => request("packdeck.setting.liveReply", { place }))}>{label}</Button>
+                ))}
+              </div>
             </Setting>
           </Card>
         </section>

@@ -1,6 +1,7 @@
 import os from "node:os";
 import { startsProgram } from "./ai-programs.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
+import { liveText } from "./live-text.ts";
 import { EFFECTS } from "./apply.ts";
 import { AskRequestChanged } from "./conversation.ts";
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
@@ -219,6 +220,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
   const named = new Map<string, AbortController>();
   // The stage each named Send has reached, for packdeck.send.status.
   const stages = new Map<string, SendStage>();
+  // What each named Send has written so far, for packdeck.send.status.
+  const lives = new Map<string, ReturnType<typeof liveText>>();
   async function tracked<T>(name: string, input: unknown, work: (signal: AbortSignal) => Promise<T>, send?: string): Promise<T> {
     const controller = new AbortController();
     if (send !== undefined) named.set(send, controller);
@@ -309,6 +312,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.setting": ({ enabled }: { enabled: boolean }) => engine.setSingleSkillSwitch(enabled),
     "packdeck.setting.batchLibrary": ({ enabled }: { enabled: boolean }) => engine.setBatchLibrarySwitch(enabled),
     "packdeck.setting.withdrawBeforeRemoval": ({ enabled }: { enabled: boolean }) => engine.setWithdrawBeforeRemoval(enabled),
+    "packdeck.setting.liveReply": ({ place }: { place: "thread" | "tab" }) => engine.setLiveReply(place),
     "packdeck.setting.agentDraftSave": ({ mode }: { mode: "app" | "typed-name" }) => engine.setAgentDraftSave(mode),
     "packdeck.setting.askPanel": ({ place }: { place: "dock" | "studio" }) => engine.setAskPanel(place),
     "packdeck.read": ({ pack, skill, file, relativePath, studioKey }: { pack: string; skill: string; studioKey?: string; file?: string; relativePath?: string }) =>
@@ -453,22 +457,27 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       let label = route ?? AGENT_LABELS[agent as AgentId] ?? agent;
       const kind: ReplyKind = review ?? "reply";
       let reply: string | null = null;
+      const live = liveText();
+      if (send !== undefined) lives.set(send, live);
       try {
         const result = await tracked("packdeck.send", { agent, route }, (signal) => engine.send(id, {
           agent, route, destination, sha256: request, revision, text, fix, revise, review, model, signal,
           onStage: (stage) => { if (send !== undefined) stages.set(send, stage); },
           onReply: (text) => { reply = text; },
+          onText: live.push,
         }), send);
-        engine.threads.add(id, { role: "reply", kind, text: reply ?? "", accepted: true });
+        engine.threads.add(id, { role: "reply", kind, text: reply ?? "", accepted: true, ...(live.thinking() ? { thinking: live.thinking() } : {}) });
         if (route !== undefined) label = result.send.route === "claude-code" ? AGENT_LABELS.claude : AGENT_LABELS.codex;
         engine.threads.add(id, { role: "event", text: `Sent to ${label} (${result.send.model})${route === undefined ? "" : `, chosen by ${route}`}; the reply was checked`, route: result.send.route });
         return result;
       } catch (error) {
-        if (reply !== null) engine.threads.add(id, { role: "reply", kind, text: reply, accepted: false, error: failure(error) });
+        // A Send that stopped after the route had written some of its reply keeps that text, marked never checked.
+        if (reply !== null) engine.threads.add(id, { role: "reply", kind, text: reply, accepted: false, error: failure(error), ...(live.thinking() ? { thinking: live.thinking() } : {}) });
+        else if (live.reply()) engine.threads.add(id, { role: "reply", kind, text: live.reply(), accepted: false, partial: true, error: failure(error), ...(live.thinking() ? { thinking: live.thinking() } : {}) });
         engine.threads.add(id, { role: "event", text: `Send to ${label} stopped: ${failure(error)}` });
         throw error;
       } finally {
-        if (send !== undefined) stages.delete(send);
+        if (send !== undefined) { stages.delete(send); lives.delete(send); }
       }
     },
     "packdeck.send.cancel": ({ send }: { send: string }) => {
@@ -476,7 +485,12 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       controller?.abort();
       return { cancelled: controller !== undefined };
     },
-    "packdeck.send.status": ({ send }: { send: string }) => ({ stage: stages.get(send) ?? null }),
+    // since names how much of the reply and of the thinking an earlier answer already carried, so each answer holds
+    // only what is new; end is what to pass next.
+    "packdeck.send.status": ({ send, since }: { send: string; since?: { reply?: number; thinking?: number } }) => {
+      const read = lives.get(send)?.read(since);
+      return { stage: stages.get(send) ?? null, reply: read?.reply ?? "", thinking: read?.thinking ?? "", end: read?.end ?? { reply: since?.reply ?? 0, thinking: since?.thinking ?? 0 } };
+    },
     "packdeck.account.antigravity": () => engine.antigravityStatus(new AbortController().signal),
     // Asked when the app quits: a Send, sign-in or import stops at once and applies nothing. The answer comes only
     // after each has finished stopping, so the quit never ends one halfway through writing an account or

@@ -26,6 +26,7 @@ import { AskPackdeck } from "./ask-packdeck"
 import { Organizer } from "./organizer"
 import { SendControls } from "./send-controls"
 import { SendProgress } from "./send-progress"
+import { LiveText } from "./live-reply"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
 import { HARNESSES } from "../../../src/harness-registry"
 
@@ -53,7 +54,7 @@ type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id:
   ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string }; sendable?: string[]
 }
 type Message = RequestMessage
-  | { role: "reply"; at: number; kind: "reply" | "security" | "compatibility"; text: string; accepted: boolean; error?: string }
+  | { role: "reply"; at: number; kind: "reply" | "security" | "compatibility"; text: string; accepted: boolean; error?: string; thinking?: string; partial?: true }
   | { role: "event"; at: number; text: string }
 type Thread = { id: string; kind: DraftSummary["kind"]; title: string; closed?: { how: string; text: string }; messages: Message[] }
 type Finding = { rule: string; severity: "blocker" | "warning"; file: string | null; line: number | null; message: string; blocking?: boolean; source?: "ai" }
@@ -370,7 +371,9 @@ function ThreadView({ id }: { id: string }) {
                 {m.role === "request" ? (
                   <details><summary className="cursor-pointer">{`Request ${m.prompt.id} v${m.prompt.version} · ${bytes(m.bytes)} · sha256 ${m.sha256.slice(0, 12)}…`}</summary><pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{m.text}</pre></details>
                 ) : m.role === "reply" ? (
-                  <details><summary className="cursor-pointer">{m.accepted ? `${m.kind === "reply" ? "Reply" : `AI ${m.kind} review`} checked` : `${m.kind === "reply" ? "Reply" : `AI ${m.kind} review`} refused: ${m.error ?? ""}`}</summary><pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{m.text}</pre></details>
+                  <details><summary className="cursor-pointer">{m.accepted ? `${m.kind === "reply" ? "Reply" : `AI ${m.kind} review`} checked` : m.partial ? `Partial ${m.kind === "reply" ? "reply" : `AI ${m.kind} review`}, never checked: ${m.error ?? ""}` : `${m.kind === "reply" ? "Reply" : `AI ${m.kind} review`} refused: ${m.error ?? ""}`}</summary>
+                    {m.thinking ? <details className="mt-1.5"><summary className="cursor-pointer text-muted-foreground">Thinking</summary><pre className="mt-1.5 max-h-40 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{m.thinking}</pre></details> : null}
+                    <pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{m.text}</pre></details>
                 ) : <span className="text-muted-foreground">{m.text}</span>}
               </li>
             ))}
@@ -437,6 +440,7 @@ function RequestCard({ id, message, progress, onChecked }: { id: string; message
           }} />
       ) : null}
       {progress}
+      {sending && state.data?.liveReply !== "tab" ? <LiveText sending={sending} /> : null}
       <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${message.sha256}`}</div>
       <div className="text-xs">
         <b>What leaves: </b>

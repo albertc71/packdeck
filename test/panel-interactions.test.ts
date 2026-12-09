@@ -1728,6 +1728,49 @@ test('Cancel stops a running Send at the stage the engine reports without cancel
   await until('the thread history says the Send stopped', () => /Send to Claude Code stopped: /.test(doc.querySelector('[aria-label="Thread history"]')?.textContent ?? ''));
 });
 
+// Intent: PACK-163, the reply shows live. With the default placement the text a Send has written so far shows under
+// its request, and Cancel keeps it on the thread as a reply that was never checked.
+test('a running Send shows the reply written so far under its request, and Cancel keeps it on the thread as never checked', async t => {
+  const { requests, doc, button, until, sendButtons, stageMix, nav } = await studioWith(t, undefined, claudeIn('streams-then-hang'));
+  await stageMix();
+  await until('Send is offered', () => sendButtons().length);
+  button('Send to Claude Code').click();
+  await until('the reply so far shows', () => doc.querySelector('[aria-label="Live reply"]')?.textContent === '{"selection":["S1"],');
+  assert.equal(doc.querySelector('#nav [data-focus-key="nav:live"]'), null, 'no Live tab until the setting asks for one');
+  assert.ok(doc.querySelector('[aria-label=Request] [aria-label="Live reply"]'), 'the text is under the request');
+  button('Cancel').click();
+  await until('the Send is cancelled', () => /Send to Claude Code cancelled\./.test(doc.querySelector('#messages')?.textContent ?? ''));
+  assert.equal(doc.querySelector('[aria-label="Live reply"]'), null);
+  await until('the history keeps the partial reply', () => /Partial reply, never checked/.test(doc.querySelector('[aria-label="Thread history"]')?.textContent ?? ''));
+  const [draft] = requests['packdeck.draft.list']();
+  const kept = requests['packdeck.thread.get']({ id: draft.id }).messages.find((m: { role: string }) => m.role === 'reply');
+  assert.deepEqual([kept.text, kept.accepted, kept.partial], ['{"selection":["S1"],', false, true]);
+  assert.equal(requests['packdeck.draft.inspect']({ id: draft.id }).selection, null);
+  assert.ok(nav);
+});
+
+// Intent: PACK-163 and the captain's answer, both placements with a Settings choice: choosing a Live tab moves the
+// text there, adds the tab, and the choice is saved.
+test('Settings can put the live reply in a Live tab, which shows it instead of the thread and is saved', async t => {
+  const { requests, doc, button, until, sendButtons, stageMix, nav } = await studioWith(t, undefined, claudeIn('streams-then-hang'));
+  nav('settings');
+  await until('the live reply setting shows', () => doc.querySelector('[role=radiogroup][aria-label="Live reply"]'));
+  assert.equal(button('In the thread').getAttribute('aria-checked'), 'true');
+  button('In a Live tab').click();
+  await until('the Live tab is added', () => doc.querySelector('#nav [data-focus-key="nav:live"]'));
+  assert.equal(requests['packdeck.snapshot']().liveReply, 'tab');
+  await stageMix();
+  await until('Send is offered', () => sendButtons().length);
+  button('Send to Claude Code').click();
+  await until('the Send runs', () => doc.querySelector('[aria-label="Send progress"]'));
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  assert.equal(doc.querySelector('[aria-label=Request] [aria-label="Live reply"]'), null, 'the thread shows no live text');
+  nav('live');
+  await until('the Live tab shows the reply so far', () => doc.querySelector('[aria-label="Live reply"]')?.textContent === '{"selection":["S1"],');
+  button('Cancel').click();
+  await until('the tab empties', () => /No Send is running/.test(doc.querySelector('#content')?.textContent ?? ''));
+});
+
 // Intent: a cancelled Send whose stop Packdeck could not confirm says so instead of "Nothing was applied", as a program
 // may still run. The engine's own unconfirmed stop needs a process group it cannot end (macOS and Linux only), so the
 // Send answers here with the engine's StopNotConfirmed words after Cancel.
