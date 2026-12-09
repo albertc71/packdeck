@@ -4,7 +4,7 @@ The README's [AI routes and Send](../README.md#ai-routes-and-send) section gives
 
 ## Limits of a Send
 
-Each reply is limited to the size its paste step takes, and Packdeck stops reading a longer one as it arrives:
+The README gives the ten-minute limit and how to stop a Send. Each reply is limited to the size its paste step takes, and Packdeck stops reading a longer one as it arrives:
 
 | Reply | Limit |
 | --- | --- |
@@ -12,9 +12,7 @@ Each reply is limited to the size its paste step takes, and Packdeck stops readi
 | Build or fix | 1 MB |
 | Review | 256 KB |
 
-- A Send is limited to ten minutes.
 - Provider errors are shown by their error code, such as `invalid_grant`, never by the provider's own words, which could repeat a token.
-- Ctrl+C, or `packdeck cancel <draft-id>` from another command, stops a running Send and applies nothing.
 
 ## What a Send records
 

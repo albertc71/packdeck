@@ -39,8 +39,7 @@ Entries that are refused:
 
 - an entry with a malformed `sha` or `ref`;
 - a `git-subdir` entry without a `path`;
-- an archive entry with a `ref`, `sha` or `path`;
-- an entry of type `npm` or `command`.
+- an archive entry with a `ref`, `sha` or `path`.
 
 ## A draft's version
 
@@ -56,7 +55,7 @@ Entries that are refused:
 - http, ssh, `file` and `git://` links;
 - links with credentials;
 - links that need a sign-in;
-- marketplace entries of type `npm` or `command`.
+- marketplace entries of type `npm` or `command` (see [Plugin marketplaces](#plugin-marketplaces)).
 
 ## Network safeguards
 
@@ -144,7 +143,3 @@ When the time limit and cancelling are checked:
 ## Nothing from a source runs
 
 Packdeck never runs npm, npx or any other package manager, install script or command from a source.
-
-## `SKILL.md` front matter
-
-A `SKILL.md` must open and close its frontmatter block with `---` lines; a line such as `----` does not close it.
