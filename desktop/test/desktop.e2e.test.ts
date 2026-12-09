@@ -1629,6 +1629,9 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   // With Codex disconnected, the security review request no longer offers it.
   await tab(page, "AI Studio");
   await page.locator(".list .row-main", { hasText: "A skill that writes release notes" }).click();
+  // A review request is shown only until the thread is left, so it is asked for again.
+  await click(page, "AI security review");
+  await card.getByText(/security-review v\d/).waitFor();
   await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
   const codexOff = "Send to Codex: Off: see AI connections in Settings (off)";
   assert.deepEqual(await sendMenu(page), [claudeLast, codexOff, grokOff, "Send to Antigravity: Not offered for this request (off)", "Copy prompt instead"]);
