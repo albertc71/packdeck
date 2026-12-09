@@ -119,7 +119,7 @@ export type PlanRequest = { sha256: string; bytes: number; history: number; drop
 type PlanState = { current: PlanConversation | null; list: AskSummary[]; text: string; shown: PlanRequest | null; pasted: string; refused: string }
 
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
-export type Sending = { send: string; request: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null
+export type Sending = { send: string; request: string; kind: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null
   // What the route has written so far, shown while the Send runs; end is where the next status read starts.
   reply: string; thinking: string; end: { reply: number; thinking: number } }
 export type SentOutcome = { request: string; label: string; checked: boolean; text: string }
@@ -385,10 +385,10 @@ function usePanelState() {
     catch (error) { updatePlan({ list: [], current: null, shown: null, refused: (error as Error)?.message || String(error) }) }
   }, [updatePlan])
 
-  const beginSend = (id: string, route: SendRoute, requestHash = "") => {
+  const beginSend = (id: string, route: SendRoute, requestHash = "", kind = "") => {
     const send = `send-${Date.now()}-${++sendCount.current}`
     const startedAt = Date.now()
-    set((s) => ({ error: "", notice: "", sent: Object.fromEntries(Object.entries(s.sent).filter(([key]) => key !== id)), sending: { ...s.sending, [id]: { send, request: requestHash, label: route.label, model: route.model, startedAt, cancelling: false, stage: null, reply: "", thinking: "", end: { reply: 0, thinking: 0 } } } }))
+    set((s) => ({ error: "", notice: "", sent: Object.fromEntries(Object.entries(s.sent).filter(([key]) => key !== id)), sending: { ...s.sending, [id]: { send, request: requestHash, kind, label: route.label, model: route.model, startedAt, cancelling: false, stage: null, reply: "", thinking: "", end: { reply: 0, thinking: 0 } } } }))
     let reading = false
     let end = { reply: 0, thinking: 0 }
     const poll = setInterval(() => {
@@ -664,8 +664,8 @@ function usePanelState() {
     // A Send carries the same text, fix or review the request on screen was rendered with, and its sha256, so the
     // engine refuses it if the request it would send is not that one. It answers true once the reply was checked.
     // With code, a route plugin chose the backend and model; the engine takes its destination in place of the agent.
-    send: async (id: string, message: { sha256: string; revision?: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute, code?: { route: string; destination: string }) => {
-      const { send, stopPolling } = beginSend(id, route, message.sha256)
+    send: async (id: string, message: { sha256: string; kind?: string; revision?: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute, code?: { route: string; destination: string }) => {
+      const { send, stopPolling } = beginSend(id, route, message.sha256, message.kind ?? "")
       const done: Partial<State> = {}
       let checked = false
       try {

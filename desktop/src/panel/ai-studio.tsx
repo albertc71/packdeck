@@ -90,14 +90,14 @@ export function Studio() {
         <div className="mb-3 hidden items-center gap-2 max-[900px]:flex">
           <DropdownMenu>
             <DropdownMenuTrigger render={<Button variant="outline" size="sm" />}>
-              Threads<span className="font-mono text-[11px] text-muted-foreground">{state.drafts.length}</span><ChevronDownIcon data-icon="inline-end" />
+              Threads<span className="font-mono text-[11px] text-muted-foreground">{state.drafts.length}</span>{Object.keys(state.sending).length ? <span className="text-[11px] text-muted-foreground">Sending</span> : null}<ChevronDownIcon data-icon="inline-end" />
             </DropdownMenuTrigger>
             <DropdownMenuContent className="w-72">
               <DropdownMenuItem onClick={() => actions.studio()}><PlusIcon />New thread</DropdownMenuItem>
               {state.drafts.map((d) => (
                 <DropdownMenuItem key={d.id} onClick={() => actions.openThread(d.id)} className="flex-col items-start gap-0">
                   <span className="max-w-full font-semibold [overflow-wrap:anywhere]">{d.title || KIND_LABEL[d.kind]}</span>
-                  <span className="max-w-full text-xs text-muted-foreground">{statusLine(d)}</span>
+                  <span className="max-w-full text-xs text-muted-foreground">{state.sending[d.id] ? `Sending · ${statusLine(d)}` : statusLine(d)}</span>
                 </DropdownMenuItem>
               ))}
             </DropdownMenuContent>
@@ -301,9 +301,12 @@ function ThreadView({ id }: { id: string }) {
   const checks: Checks | null = preview?.checks ?? null
   // The request waiting for a paste: a build's first or a mix's until a reply is checked, else the one asked for.
   const pasteFor = asking ?? (summary.status === "waiting" && lastRequest && summary.kind !== "import" ? lastRequest.kind : null)
-  const shown = pasteFor ? [...messages].reverse().find((m): m is RequestMessage => m.role === "request" && m.kind === pasteFor) : undefined
-  const sending = state.sending[id]
-  const progress = sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend(id)} /> : null
+  const asked = pasteFor ? [...messages].reverse().find((m): m is RequestMessage => m.role === "request" && m.kind === pasteFor) : undefined
+  // A running Send belongs to the request it carried, found by its digest, however the person came back to the thread.
+  // That Send's result stays under the same request after the paste controls go.
+  const sendRequest = state.sending[id]?.request ?? state.sent[id]?.request
+  const sentMessage = sendRequest ? messages.find((m): m is RequestMessage => m.role === "request" && m.sha256 === sendRequest) : undefined
+  const shown = state.sending[id] && sentMessage ? sentMessage : asked
 
   const ask = (input: Record<string, unknown>, kind: string) => void run(async () => {
     await request("packdeck.draft.request", { id, ...input })
@@ -339,7 +342,8 @@ function ThreadView({ id }: { id: string }) {
         </Card>
       ) : null}
 
-      {shown ? <RequestCard id={id} message={shown} progress={progress} onChecked={() => setAsking(null)} /> : progress}
+      {shown ? <RequestCard id={id} message={shown} onChecked={() => setAsking(null)} /> : null}
+      {sentMessage && (!shown || shown.sha256 === sentMessage.sha256) ? <SendCard id={id} request={sentMessage.sha256} /> : null}
 
       {summary.kind === "mix" && open && draft && !shown ? <MixAsk onAsk={(text) => ask({ text }, "mix")} busy={busy} /> : null}
 
@@ -439,7 +443,6 @@ function RequestCard({ id, message, progress, onChecked }: { id: string; message
             send({ agent: routeChoice.agent, label: routeLabel(routeChoice.backend), route: routeChoice.backend, state: "ready", model: routeChoice.model }, { route: routeChoice.plugin.id, destination: routeChoice.destination })
           }} />
       ) : null}
-      <SendCard id={id} request={message.sha256} />
       <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${message.sha256}`}</div>
       <div className="text-xs">
         <b>What leaves: </b>

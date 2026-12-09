@@ -2791,3 +2791,52 @@ test("an AI route shows its choice before Send, and a link parser its destinatio
 if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
   for (const register of independent) register();
 });
+
+// Intent: PACK-163 in the real window, the reply shows while a Send runs: under its request by default, with the
+// sidebar and thread row saying Sending, in both themes at the two minimum widths; Settings can move it to a Live tab;
+// and Cancel keeps the text written so far as a reply never checked. The program is a stand-in that streams one piece.
+test("the window shows a running Send's reply as it is written, in the thread or a Live tab, and Cancel keeps it as never checked", { timeout: 300_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
+  const programs = programStandIns(root, env);
+  programs.claude("streams-then-hang");
+  const engine = engineFromEnv({ ...inherited, ...env });
+  const imported = engine.stageFolder(path.join(root, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
+  engine.confirmDraft(imported.id);
+  engine.createProfile("Source");
+  engine.addToProfile("Source", "matt");
+  const { page } = await launch(root, env);
+  await stageMixInWindow(page);
+  await page.getByRole("button", { name: "Send to Claude Code" }).click();
+  const live = page.locator('[aria-label="Live reply"]');
+  await live.waitFor({ timeout: 60_000 });
+  await until("the first piece shows", Date.now() + 30_000, async () => (await live.textContent()) === '{"selection":["S1"],');
+  assert.match(await page.locator('#nav [data-focus-key="nav:studio"]').innerText(), /Sending/);
+  assert.match((await page.locator('[aria-label="Send progress"]').textContent())!, /Writing the reply/);
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    for (const width of [1040, 760]) {
+      await page.setViewportSize({ width, height: 700 });
+      assert.equal(await live.isVisible(), true, `${colorScheme} ${width}`);
+      await live.scrollIntoViewIfNeeded();
+      await page.waitForTimeout(500);
+      await shot(page, `live-reply-thread-${colorScheme}-${width}`);
+    }
+  }
+  await page.setViewportSize({ width: 1040, height: 700 });
+  await page.emulateMedia({ colorScheme: "light" });
+
+  await tab(page, "Settings");
+  await page.getByRole("radio", { name: "In a Live tab" }).or(page.getByRole("button", { name: "In a Live tab" })).first().click();
+  await page.locator('#nav [data-focus-key="nav:live"]').click();
+  await live.waitFor({ timeout: 30_000 });
+  assert.equal(await live.textContent(), '{"selection":["S1"],');
+  await shot(page, "live-reply-tab");
+  await page.locator('[aria-label^="Live Send for"]').getByRole("button", { name: "Cancel" }).click();
+  await page.getByText(/No Send is running/).waitFor({ timeout: 30_000 });
+  await tab(page, "AI Studio");
+  await page.locator('[aria-label="Thread history"]').getByText(/Partial reply, never checked/).waitFor({ timeout: 30_000 });
+  const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
+  assert.equal(engine.inspectDraft(mix.id).selection, null, "the cancelled Send applied nothing");
+});

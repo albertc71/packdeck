@@ -21,16 +21,20 @@ export function liveText(replyLimit: number, thinkingLimit = LIVE_THINKING_BYTES
   const kept = { reply: "", thinking: "" };
   const bytes = { reply: 0, thinking: 0 };
   const limit = { reply: replyLimit, thinking: thinkingLimit };
+  // Once a character does not fit, the field takes nothing more, so a later short chunk cannot extend the kept prefix
+  // into text the route did not send in that order.
+  const full = { reply: false, thinking: false };
   return {
     // The Send's own cap is known once its request is read, after the first status read could come.
     capReply: (bytesAllowed: number) => { limit.reply = bytesAllowed; },
     push: ((text, kind) => {
       const key = kind === "thinking" ? "thinking" : "reply";
+      if (full[key]) return;
       let room = limit[key] - bytes[key];
       let take = "";
       for (const character of text) {
         const size = Buffer.byteLength(character, "utf8");
-        if (size > room) break;
+        if (size > room) { full[key] = true; break; }
         take += character;
         room -= size;
         bytes[key] += size;

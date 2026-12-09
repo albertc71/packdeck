@@ -9,9 +9,10 @@ import { liveFiles } from "./live-files"
 import { usePanel, type Sending } from "./panel-state"
 import { Note } from "./parts"
 
-const STAGES: Record<NonNullable<Sending["stage"]>, string> = {
+const STAGES: Record<NonNullable<Sending["stage"]> | "writing", string> = {
   starting: "Checking the route and sign-in",
   waiting: "Request sent, waiting for the reply",
+  writing: "Writing the reply",
   checking: "Checking the reply as a pasted one would be",
 }
 
@@ -19,31 +20,32 @@ const NEAR_END = 24
 const bytes = (n: number) => (n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(1)} KB`)
 
 // Text that follows its newest line until the person scrolls up, then holds where they are and offers a way back.
-function Follow({ text, label, className }: { text: string; label: string; className: string }) {
+// Given several pieces it shows the newest; once held it keeps the piece the person was reading, even as a newer one
+// starts, until they jump to the latest.
+function Follow({ pieces, className }: { pieces: Array<{ label: string; text: string }>; className: string }) {
   const box = React.useRef<HTMLPreElement>(null)
-  const following = React.useRef(true)
-  const [held, setHeld] = React.useState(false)
+  const [held, setHeld] = React.useState<number | null>(null)
+  const index = held !== null && held < pieces.length ? held : pieces.length - 1
+  const piece = pieces[index]
   React.useEffect(() => {
     const el = box.current
-    if (el && following.current) el.scrollTop = el.scrollHeight
-  }, [text])
+    if (el && held === null) el.scrollTop = el.scrollHeight
+  }, [piece.text, index, held])
   const onScroll = () => {
     const el = box.current
     if (!el) return
     const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_END
-    following.current = atEnd
-    setHeld(!atEnd)
+    setHeld(atEnd && index === pieces.length - 1 ? null : atEnd ? held : index)
   }
   const jump = () => {
+    setHeld(null)
     const el = box.current
-    following.current = true
-    setHeld(false)
     if (el) el.scrollTop = el.scrollHeight
   }
   return (
     <div className="relative">
-      <pre ref={box} aria-label={label} tabIndex={0} onScroll={onScroll} className={className}>{text}</pre>
-      {held ? <Button variant="outline" size="sm" className="absolute right-3 bottom-2" onClick={jump}>Jump to latest</Button> : null}
+      <pre ref={box} aria-label={piece.label} tabIndex={0} onScroll={onScroll} className={className}>{piece.text}</pre>
+      {held !== null ? <Button variant="outline" size="sm" className="absolute right-3 bottom-2" onClick={jump}>Jump to latest</Button> : null}
     </div>
   )
 }
@@ -55,9 +57,8 @@ const TEXT_BOX = "max-h-[320px] overflow-auto rounded-md bg-muted px-3 py-2.5 fo
 function LiveText({ sending }: { sending: Sending }) {
   const [raw, setRaw] = React.useState(false)
   if (!sending.reply && !sending.thinking) return null
-  const files = sending.reply ? liveFiles(sending.reply) : null
+  const files = sending.kind === "build" && sending.reply ? liveFiles(sending.reply) : null
   const listed = files !== null && files.length > 0 && !raw
-  const current = files?.[files.length - 1]
   return (
     <div className="flex flex-col gap-1.5">
       {sending.thinking ? (
@@ -72,7 +73,7 @@ function LiveText({ sending }: { sending: Sending }) {
           Raw reply
         </label>
       ) : null}
-      {listed && current ? (
+      {listed ? (
         <>
           <ul aria-label="Files in the reply" className="flex flex-col gap-1 text-xs">
             {files!.map((file, index) => (
@@ -82,9 +83,9 @@ function LiveText({ sending }: { sending: Sending }) {
               </li>
             ))}
           </ul>
-          <Follow key={files!.length} label={`Live text of ${current.path}`} text={current.text} className={TEXT_BOX} />
+          <Follow pieces={files!.map((file) => ({ label: `Live text of ${file.path}`, text: file.text }))} className={TEXT_BOX} />
         </>
-      ) : sending.reply ? <Follow label="Live reply" text={sending.reply} className={TEXT_BOX} /> : null}
+      ) : sending.reply ? <Follow pieces={[{ label: "Live reply", text: sending.reply }]} className={TEXT_BOX} /> : null}
     </div>
   )
 }
@@ -99,7 +100,7 @@ function Progress({ sending, onCancel, children }: { sending: Sending; onCancel:
       <Spinner className="size-4" />
       <span className="min-w-0 flex-1">
         <b className="font-semibold">{`Sending to ${sending.label}`}</b>
-        {` · ${sending.model ?? `${sending.label} chooses the model`} · ${seconds} s · ${sending.cancelling ? "Cancelling…" : STAGES[sending.stage ?? "starting"]}`}
+        {` · ${sending.model ?? `${sending.label} chooses the model`} · ${seconds} s · ${sending.cancelling ? "Cancelling…" : STAGES[sending.stage === "waiting" && (sending.reply || sending.thinking) ? "writing" : sending.stage ?? "starting"]}`}
       </span>
       <Button variant="outline" size="sm" data-focus-key="cancel-send" disabled={sending.cancelling} onClick={onCancel}>Cancel</Button>
       {children}

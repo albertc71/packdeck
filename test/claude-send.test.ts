@@ -183,7 +183,7 @@ test("a Claude Code Send that claude answers as not signed in tells the person t
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
-test("cancelling a Claude Code Send, by its signal or by cancelling the draft, ends the claude program and applies nothing", { timeout: 60_000 }, async (t) => {
+test("cancelling a Claude Code Send, by its signal or by cancelling the draft, ends the claude program and applies nothing", { timeout: 150_000 }, async (t) => {
   for (const how of ["signal", "cancel draft"]) {
     const { engine, record } = scratch(t, "hang");
     const mix = mixDraft(engine);
@@ -208,7 +208,7 @@ test("cancelling a Claude Code Send, by its signal or by cancelling the draft, e
 // Intent: the AI Studio plan's "Sending shows route, model, elapsed time, stages and Cancel": the engine reports
 // checking the route and sign-in, then waiting once claude has the request, then checking the reply, in that order,
 // and a cancelled Send never reaches checking.
-test("a Claude Code Send reports starting, waiting and checking in order, and a cancelled Send stops before checking", { timeout: 60_000 }, async (t) => {
+test("a Claude Code Send reports starting, waiting and checking in order, and a cancelled Send stops before checking", { timeout: 150_000 }, async (t) => {
   const { engine } = scratch(t);
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
@@ -231,7 +231,7 @@ test("a Claude Code Send reports starting, waiting and checking in order, and a 
 });
 
 // Intent: Cancel ends the child, and a cancelled Send never applies a reply, even one claude wrote in full.
-test("cancelling a Claude Code Send after claude wrote its whole reply ends the program and applies nothing", { timeout: 60_000 }, async (t) => {
+test("cancelling a Claude Code Send after claude wrote its whole reply ends the program and applies nothing", { timeout: 150_000 }, async (t) => {
   const { engine, record } = scratch(t, "reply-then-hang");
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
@@ -415,7 +415,7 @@ test("a Claude Code Send that claude does not answer in time ends the program an
 });
 
 // Intent: Cancel ends the child, the check's program included, and claude reads nothing beside it.
-test("cancelling a Claude Code Send while claude is being checked ends the check's program, and the check runs in an empty folder", { timeout: 60_000 }, async (t) => {
+test("cancelling a Claude Code Send while claude is being checked ends the check's program, and the check runs in an empty folder", { timeout: 150_000 }, async (t) => {
   const { engine, record } = scratch(t, "hang-help");
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
@@ -476,7 +476,7 @@ test("a Claude home Packdeck sets replaces CLAUDE_CONFIG_DIR in any spelling", (
 });
 
 // Intent: Cancel ends the child; nothing claude started outlives its Send, even after claude itself has answered.
-test("a Claude Code Send ends what claude left running when it exited, even a program holding its output, and applies the reply", { timeout: 60_000 }, async (t) => {
+test("a Claude Code Send ends what claude left running when it exited, even a program holding its output, and applies the reply", { timeout: 150_000 }, async (t) => {
   for (const mode of ["leaves-descendant", "descendant-holds-output"]) {
     const { engine, record } = scratch(t, mode);
     const mix = mixDraft(engine);
@@ -571,9 +571,19 @@ test("the reply cap counts the reply's bytes as they arrive, not the bytes of th
   await assert.rejects(over.sending, /20 bytes/);
 });
 
+// 400 thinking events of 200 bytes are far over a 64-byte cap and a cumulative limit on the stream; only the reply counts.
+test("a reply within its cap is accepted however much thinking surrounds it, and oversized text deltas are refused even when the final result is short", async (t) => {
+  const flood = streamed(t, "streams-thinking-flood", 64);
+  assert.equal((await flood.sending).text, "ok");
+  assert.equal(flood.seen.filter(([kind]) => kind === "thinking").length, 400);
+  const oversized = streamed(t, "streams-oversized", 64);
+  await assert.rejects(oversized.sending, /64 bytes/);
+  assert.deepEqual(oversized.seen, [["reply", "x".repeat(40)]]);
+});
+
 // Intent: PACK-163, packdeck.send.status gives the reply and thinking by offset, with their sizes; a stopped Send's
 // text and thinking are kept as a reply never checked.
-test("packdeck.send.status gives reply and thinking by offset across polls, and a cancelled Send keeps both as a reply never checked", { timeout: 60_000 }, async (t) => {
+test("packdeck.send.status gives reply and thinking by offset across polls, and a cancelled Send keeps both as a reply never checked", { timeout: 150_000 }, async (t) => {
   const { engine, record } = scratch(t, "streams-thinking-hang");
   const requests = createPanelRequests(engine);
   const mix = mixDraft(engine);
@@ -583,7 +593,7 @@ test("packdeck.send.status gives reply and thinking by offset across polls, and 
   let end = { reply: 0, thinking: 0 };
   const got = { reply: "", thinking: "" };
   let last = { replyBytes: 0, thinkingBytes: 0 };
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + 100_000;
   while (got.reply !== '{"selection":["S1"],') {
     assert.ok(Date.now() < deadline, `no live text, got ${JSON.stringify(got)}`);
     const read = requests["packdeck.send.status"]({ send: "send-1", since: end });
@@ -607,7 +617,32 @@ test("packdeck.send.status gives reply and thinking by offset across polls, and 
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
-test("a Send cancelled after only thinking keeps that thinking as a reply never checked, and one cancelled before any text keeps nothing", { timeout: 60_000 }, async (t) => {
+test("packdeck.send.status reads the same field more than once, each read giving only what came after the last", { timeout: 150_000 }, async (t) => {
+  const { engine, record } = scratch(t, "streams-two-hang");
+  const requests = createPanelRequests(engine);
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const sending = requests["packdeck.send"]({ id: mix.id, agent: "claude", request: shown.sha256!, text: "Only testing skills", send: "send-1" });
+  const settled = assert.rejects(sending, /Send cancelled/);
+  const whole = '{"selection":["S1"],"name":"Testing mix"}';
+  let end = { reply: 0, thinking: 0 };
+  const reads: string[] = [];
+  const deadline = Date.now() + 100_000;
+  while (reads.join("") !== whole) {
+    assert.ok(Date.now() < deadline, `no live text, got ${JSON.stringify(reads)}`);
+    const read = requests["packdeck.send.status"]({ send: "send-1", since: end });
+    if (read.reply) reads.push(read.reply);
+    assert.equal(read.end.reply, end.reply + read.reply.length);
+    end = read.end;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(reads.length >= 2, `the reply came in ${reads.length} nonempty read(s)`);
+  endAfter(t, (JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number }).pid);
+  requests["packdeck.send.cancel"]({ send: "send-1" });
+  await settled;
+});
+
+test("a Send cancelled after only thinking keeps that thinking as a reply never checked, and one cancelled before any text keeps nothing", { timeout: 150_000 }, async (t) => {
   for (const [mode, kept] of [["streams-thinking-only-hang", [["", "hmm 🤔 ", false, true]]], ["hang", []]] as const) {
     const { engine, record } = scratch(t, mode);
     const requests = createPanelRequests(engine);

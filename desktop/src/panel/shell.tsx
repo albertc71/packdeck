@@ -26,6 +26,7 @@ const searchShortcut = navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"
 export function PanelSidebar() {
   const { state, set, profiles, packs, actions, agents } = usePanel()
   const view = state.reader ? state.reader.from : shownView(state)
+  const running = Object.keys(state.sending)
   const totalSkills = packs.reduce((n, p) => n + p.skills.length, 0)
   // A view switched off in Plugins leaves the sidebar; the palette still reaches Plugins, so it can be switched on again.
   const off = new Set(state.data?.pluginsOff ?? [])
@@ -68,11 +69,16 @@ export function PanelSidebar() {
                     aria-current={view === id ? "page" : undefined}
                     tooltip={name}
                     data-focus-key={`nav:${id}`}
-                    onClick={() => actions.go(id)}
+                    onClick={() => (id === "studio" && running.length === 1 ? actions.openThread(running[0]) : actions.go(id))}
                   >
                     <Icon />
                     <span className="group-data-[collapsible=icon]:hidden">{name}</span>
-                    {id === "studio" && state.data?.liveReply !== "tab" && Object.keys(state.sending).length ? <span className="text-[11px] text-sidebar-foreground group-data-[collapsible=icon]:hidden">Sending</span> : null}
+                    {id === "studio" && state.data?.liveReply !== "tab" && running.length ? (
+                      <>
+                        <span className="text-[11px] text-sidebar-foreground group-data-[collapsible=icon]:hidden">Sending</span>
+                        <i aria-label="Sending" className="hidden size-1.5 rounded-full bg-primary group-data-[collapsible=icon]:block" />
+                      </>
+                    ) : null}
                     <span className="count ml-auto text-xs font-normal tabular-nums group-data-[collapsible=icon]:hidden">{n}</span>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
