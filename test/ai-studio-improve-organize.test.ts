@@ -358,6 +358,13 @@ test("a reply written for one batch is refused in another and every eligible ski
   const reply = JSON.stringify({ tags: [{ id: Object.keys(first.ids)[0], add: ["testing"] }], duplicates: [], drift: [] });
   assert.doesNotThrow(() => parseOrganizerReply(reply, first.ids));
   assert.throws(() => parseOrganizerReply(reply, second.ids), /not in the request/);
+
+  // Page 0 rebuilt after its first skill is replaced by another: the old reply's first id must not name the newcomer.
+  const replaced = [{ ...skills[0], key: "p:newcomer", name: "newcomer" }, ...skills.slice(1)];
+  fs.writeFileSync(path.join(skills[0].directory, "SKILL.md"), "---\nname: newcomer\ndescription: A different skill.\n---\n\nOther body.\n");
+  const rebuilt = organizerRequest(root, replaced, 0);
+  assert.equal(Object.keys(first.ids).some((id) => Object.hasOwn(rebuilt.ids, id)), false, "a rebuilt page shares no ids with its earlier request");
+  assert.throws(() => parseOrganizerReply(reply, rebuilt.ids), /not in the request/);
 });
 
 // Intent: PACK-85 review: a row that would overflow the request's byte limit moves to the next batch, never out of every batch.

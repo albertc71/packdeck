@@ -190,6 +190,7 @@ export function treeRevision(root: string): string {
 // rendered prompt, so every eligible skill is in exactly one batch, and the offline audit always covers every skill.
 // Each batch numbers its own ids with the batch in them, so a reply to another batch names ids this one lacks.
 export interface AuditEntry { key: string; name: string; fingerprint: string }
+const ID_SCOPE = 8;
 type OrganizerEntry = { line: OrganizerLine; key: string; directory: string; name: string; tags: string[]; revision: string };
 
 export function organizerLines(home: string, skills: OrganizerSkill[], page = 0): { entries: OrganizerEntry[]; omitted: number; audited: AuditEntry[]; total: number; pages: number } {
@@ -228,17 +229,20 @@ export function organizerLines(home: string, skills: OrganizerSkill[], page = 0)
   let bytes = envelope;
   for (const entry of eligible) {
     let current = batches[batches.length - 1];
-    let size = Buffer.byteLength(visible(JSON.stringify({ ...entry.line, id: `b${batches.length}s${current.length + 1}` })), "utf8") + 1;
+    let size = Buffer.byteLength(visible(JSON.stringify({ ...entry.line, id: `b${batches.length}-${"0".repeat(ID_SCOPE)}s${current.length + 1}` })), "utf8") + 1;
     if (current.length > 0 && (current.length >= ORGANIZER_LIMITS.skills || bytes + size > ORGANIZER_LIMITS.bytes)) {
       batches.push([]); bytes = envelope; current = batches[batches.length - 1];
-      size = Buffer.byteLength(visible(JSON.stringify({ ...entry.line, id: `b${batches.length}s1` })), "utf8") + 1;
+      size = Buffer.byteLength(visible(JSON.stringify({ ...entry.line, id: `b${batches.length}-${"0".repeat(ID_SCOPE)}s1` })), "utf8") + 1;
     }
     current.push(entry);
     bytes += size;
   }
   const pages = batches.length;
   if (!Number.isInteger(page) || page < 0 || page >= pages) throw new PackdeckError(`this library has ${pages} batch${pages === 1 ? "" : "es"} of skills; batch ${page + 1} does not exist`);
-  const entries = batches[page].map((entry, index) => ({ ...entry, line: { ...entry.line, id: `b${page + 1}s${index + 1}` } }));
+  // A row id carries a digest of the batch it was shown in, so a reply written for another page, or for the same page
+  // before its membership changed, names ids this request does not have instead of landing on different skills.
+  const scope = createHash("sha256").update(JSON.stringify(batches[page].map((entry) => [entry.key, entry.revision]))).digest("hex").slice(0, ID_SCOPE);
+  const entries = batches[page].map((entry, index) => ({ ...entry, line: { ...entry.line, id: `b${page + 1}-${scope}s${index + 1}` } }));
   return { entries, omitted, audited, total: sorted.length, pages };
 }
 
