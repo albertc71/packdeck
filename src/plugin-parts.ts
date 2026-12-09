@@ -306,6 +306,8 @@ export function gateFrontMatter(bytes: Buffer, checkpoint?: () => void): { bytes
   }
   const end = lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)\s*$/.test(plain(line)));
   if (end < 0) return null;
+  // A YAML reader breaks a line at a lone CR too, so a key after one would be a key this LF split never sees.
+  if (lines.slice(0, end + 1).some((line) => /\r(?!\n)/.test(line))) return null;
   const continues = (line: string) => {
     tick();
     return /^[ \t]/.test(line) || /^-(?:[ \t]|$)/.test(plain(line)) || plain(line).trim() === "";

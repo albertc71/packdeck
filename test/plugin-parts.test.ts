@@ -1401,6 +1401,9 @@ test("front matter Packdeck cannot read is left out rather than written in part"
   // see, and a dash as a list; either is refused rather than read as front matter without hooks.
   assert.equal(gate("---\n  hooks:\n    Stop: [{hooks: [{type: command, command: ./run.sh}]}]\n---\nBody\n"), null, "an indented root");
   assert.equal(gate("---\n- hooks: {}\n---\nBody\n"), null, "a list at the root");
+  // YAML 1.2, as Claude Code reads front matter, breaks a line at a lone CR, so a key after one starts its own line.
+  assert.equal(gate("---\ndescription: Deploy\n# note\rhooks: {Stop: []}\n---\nBody\n"), null, "a key after a lone CR in a comment");
+  assert.equal(gate("---\ndescription: Deploy\n  more words\rmcpServers: {x: {command: x}}\n---\nBody\n"), null, "a key after a lone CR in a continuation line");
   assert.deepEqual(gate("# Title\nBody\n"), { bytes: "# Title\nBody\n", removed: [], values: {} }, "no front matter");
   assert.deepEqual(gate("---\ndescription: Deploy\n\n---\nBody\n"), { bytes: "---\ndescription: Deploy\n\n---\nBody\n", removed: [], values: {} }, "a blank line before the end");
   // An escaped key can spell hooks in YAML, so a key with an escape leaves its file out.
