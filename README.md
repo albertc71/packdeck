@@ -298,7 +298,7 @@ After confirming:
 
 - A confirmed import is not activated.
 - A confirmed mix creates one new off profile and does not change its sources.
-- A plugin with no skills and none of those parts is kept in the library and cannot be added to a profile; one with parts can be added whole.
+- A plugin with no skills and no commands, subagents, hooks or tool servers is kept in the library and cannot be added to a profile; one with parts can be added whole.
 
 Cancelling:
 
