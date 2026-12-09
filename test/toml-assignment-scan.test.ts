@@ -126,3 +126,10 @@ test("a table written as a dotted key is refused however the key is spelled, and
   const quoted = `note = """\nskills.disabled = 1\n"""\n`;
   assert.equal(editTomlStringArray(quoted, "skills", "disabled", [basic("b")], []), `${quoted}\n[skills]\ndisabled = ["b"]\n`);
 });
+
+test("a key spelled with TOML's eight-digit escape is the same key, and a dotted form of it is refused", () => {
+  const before = `[skills]\n"dis\\U00000061bled" = ["a"]\n`;
+  assert.equal(editTomlStringArray(before, "skills", "disabled", [basic("b")], []), `[skills]\n"dis\\U00000061bled" = ["a", "b"]\n`);
+  assert.throws(() => editTomlStringArray(`"sk\\U00000069lls".disabled = ["a"]\n`, "skills", "disabled", [basic("b")], []));
+  assert.equal(tomlStringArrayItems(`[skills]\n"disabled" = ["caf\\U000000E9"]\n`, "skills", "disabled")[0].value, "caf\u00e9");
+});

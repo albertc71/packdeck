@@ -124,15 +124,16 @@ export function apply(
         grok.notices.push(`Packdeck could not put back a Grok Build plugin folder: ${errorMessage(undoError)}`);
       }
     }
+    // What rollback could not put back is part of the failure, since no report follows it.
+    const retained = grok.notices.slice(noticesBefore);
     try {
       const saved = loadProfiles(home);
       writeMarketplace(home, saved, packs);
       for (const profile of saved) writeProfilePlugin(home, profile, packs, loadApprovals(home));
     } catch (rebuildError) {
-      throw new AggregateError([error, rebuildError], `Could not restore generated profiles: ${errorMessage(error)}; ${errorMessage(rebuildError)}`);
+      const left = retained.length > 0 ? `. ${retained.join(". ")}` : "";
+      throw new AggregateError([error, rebuildError], `Could not restore generated profiles: ${errorMessage(error)}; ${errorMessage(rebuildError)}${left}`);
     }
-    // What rollback could not put back is part of the failure, since no report follows it.
-    const retained = grok.notices.slice(noticesBefore);
     if (retained.length > 0) throw new PackdeckError(`${errorMessage(error)}. ${retained.join(". ")}`);
     throw error;
   }
@@ -700,8 +701,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       for (const entry of [...journal.entries].reverse()) {
         if (grokJournal && foreign.size > 0 && /^tarr(?:-raw|-key)?:plugins[./]/.test(entry.pointer)) {
           const slug = /^tarr:plugins\.(?:enabled|disabled)\/(.+)$/.exec(entry.pointer)?.[1];
-          if (slug === undefined || foreign.has(slug)) continue;
-          if (entry.pointer.startsWith("tarr-raw:") || entry.pointer.startsWith("tarr-key:")) continue;
+          // Entries left alone stay on record, so a later restore can finish once the folder is Packdeck's or gone.
+          if (slug === undefined || foreign.has(slug) || entry.pointer.startsWith("tarr-raw:") || entry.pointer.startsWith("tarr-key:")) {
+            left.unshift(entry);
+            continue;
+          }
         }
         if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) {
           left.unshift(entry);
@@ -735,7 +739,16 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       // settings gets its own bytes back once nothing is left in it.
       if (journal.emptyOriginal !== undefined && jsonFileEmpty(next)) next = journal.emptyOriginal;
       if (grokJournal && next !== read) grokTouched = true;
-      commitWrite(journal.path, journal.path, next, writeOptions, read, () => confirmAntigravity(path.dirname(journal.path), state, undone));
+      const grokSlugs = grokJournal
+        ? journal.entries.flatMap((entry) => {
+            const slug = /^tarr:plugins\.(?:enabled|disabled)\/(.+)$/.exec(entry.pointer)?.[1];
+            return slug !== undefined && !foreign.has(slug) ? [slug] : [];
+          })
+        : [];
+      commitWrite(journal.path, journal.path, next, writeOptions, read, () => {
+        confirmAntigravity(path.dirname(journal.path), state, undone);
+        confirmGrokRestore(options, state, grokSlugs);
+      });
       if (journal.created && (jsonFileEmpty(next) || ([path.join(options.homes.codex, "config.toml"), grokConfigFile(options)].some((file) => sameFile(journal.path, file)) && !next.trim()))) {
         // Removed only while it is still at its place and holds what was just written, so an edit made since is kept as
         // a write's is.
@@ -746,6 +759,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         writeOptions[writes]?.push({ file: journal.path, before: next, after: null, confirm: () => confirmAntigravity(path.dirname(journal.path), state, undone) });
       }
       if (retry) moved[key] = { ...retry, entries: left };
+      else if (grokJournal && left.length > 0) moved[key] = { ...journal, entries: left };
     }
     state.files = moved;
     saveState(home, state);
@@ -767,8 +781,9 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
 // Packdeck published.
 function foreignGrokFolder(options: ApplyOptions, state: StateFile, slug: string): string | null {
   const checked = grokPluginsFolder(options);
-  const folder = "folder" in checked ? checked.folder : path.resolve(options.homes.grok, "plugins");
-  const dest = path.join(folder, slug);
+  // A route that cannot be read says nothing about the folder, so the setting stays as it is.
+  if ("refusal" in checked) return `Packdeck left ${slug} as Grok Build has it in config.toml: ${checked.refusal}`;
+  const dest = path.join(checked.folder, slug);
   if (!pathExists(dest)) return null;
   if (sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null)) return null;
   return `Packdeck left ${slug} as Grok Build has it in config.toml: the folder at ${dest} is not one Packdeck published`;
@@ -1898,7 +1913,12 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     for (const recorded of Object.keys(state.grokPlugins ?? {})) {
       if (path.basename(recorded) !== slug || folders.some(({ folder }) => placeKey(folder) === recorded)) continue;
       // The route is checked from the Grok home down, so a link anywhere on the way is named, not followed.
-      const within = grokHomes.find((grokHome) => insideRoot(recorded, [grokHome])) ?? path.dirname(path.dirname(recorded));
+      const within = grokHomes.find((grokHome) => insideRoot(recorded, [grokHome]));
+      // With no Grok home to anchor the route, a link higher up could lead anywhere, so the copy is named, not audited.
+      if (within === undefined) {
+        if (pathExists(recorded)) found.push({ id: `a Grok Build plugin copy in a home Packdeck cannot verify`, where: recorded, unverified: true });
+        continue;
+      }
       if (there(recorded, within)) folders.push({ folder: recorded, moved: false });
     }
     for (const { folder, moved } of folders) {
@@ -2577,7 +2597,9 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
     state.grokPlugins = { ...state.grokPlugins, [key]: record! };
     return null;
   } finally {
-    if (madeId !== undefined && pathExists(stage) && antigravityCopy(stage)?.identity === madeId) removeTree(stage, true);
+    // A staged copy that changed after it was checked is not Packdeck's to delete.
+    const now = madeId !== undefined && pathExists(stage) ? antigravityCopy(stage) : null;
+    if (now && now.identity === madeId && (staged === null || sameCustody(now, staged))) removeTree(stage, true);
   }
 }
 
@@ -2662,20 +2684,25 @@ function syncGrokPlugins(home: string, options: ApplyOptions, state: StateFile, 
 // Adds and removes items of a Grok config array, journaling what was there before Packdeck so restore puts it back.
 function rememberTomlArray(state: StateFile, file: string, text: string, section: string, key: string, add: string[], remove: string[]): string {
   const header = `[${section}]`;
-  remember(state, file, `toml-present:${header}`, tableExists(text, header) ? "present" : "absent");
-  const keyBefore = remember(state, file, `tarr-key:${section}/${key}`, tomlKeyExists(text, section, key) ? "present" : "absent");
+  const book = journal(state, file);
+  const keyPointer = `tarr-key:${section}/${key}`;
   const items = tomlStringArrayItems(text, section, key);
-  // Only an item this edit really adds or removes is journaled, so restore never touches one it did not change.
   const held = (item: string) => items.some(({ value }) => value === item);
-  for (const item of add) if (!held(item)) remember(state, file, `tarr:${section}.${key}/${item}`, "absent");
-  for (const item of remove) if (held(item)) remember(state, file, `tarr:${section}.${key}/${item}`, "present");
   const literal = items.length > 0 && items.every((item) => item.literal);
   const edited = editTomlStringArray(text, section, key, add.map((value) => ({ value, literal })), remove);
+  // Whether Packdeck made the list is what was recorded when it first did, else whether it is there now.
+  const keyBefore = book.entries.find((entry) => entry.pointer === keyPointer)?.before ?? (tomlKeyExists(text, section, key) ? "present" : "absent");
   // A list Packdeck made and has emptied again is taken out rather than left as an empty one.
-  const result = keyBefore === "absent" && tomlKeyExists(edited, section, key) && tomlStringArrayItems(edited, section, key).length === 0 ? removeAssignment(edited, `[${section}]`, key) : edited;
+  const result = keyBefore === "absent" && tomlKeyExists(edited, section, key) && tomlStringArrayItems(edited, section, key).length === 0 ? removeAssignment(edited, header, key) : edited;
+  // An edit that changes nothing leaves no entry, so restore never touches what Packdeck did not change: a table or list
+  // is journaled only when this edit made it, an item only when this edit added or removed it.
+  if (result === text) return result;
+  if (!tableExists(text, header) && tableExists(result, header)) remember(state, file, `toml-present:${header}`, "absent");
+  if (!tomlKeyExists(text, section, key) && tomlKeyExists(result, section, key)) remember(state, file, keyPointer, "absent");
+  for (const item of add) if (!held(item)) remember(state, file, `tarr:${section}.${key}/${item}`, "absent");
+  for (const item of remove) if (held(item)) remember(state, file, `tarr:${section}.${key}/${item}`, "present");
   // The list as written before Packdeck and as Packdeck last left it. Restore puts the first back byte for byte while the
   // list is still the second; it is kept last in the journal so it is undone before the per-item entries.
-  const book = journal(state, file);
   const rawPointer = `tarr-raw:${section}/${key}`;
   const first = book.entries.find((entry) => entry.pointer === rawPointer);
   book.entries = book.entries.filter((entry) => entry !== first);
@@ -2735,6 +2762,20 @@ function grokSettings(home: string, state: StateFile, options: ApplyOptions, ena
 
 // Run just before Grok's settings are written, and again before they are undone: each plugin the settings name is still
 // the folder Packdeck published, or is gone when the settings say it is off, on the route checked for the folders.
+// At Restore's commit: a folder that is still Packdeck's or gone may have its setting undone; one that changed since the
+// entries were read keeps it.
+function confirmGrokRestore(options: ApplyOptions, state: StateFile, slugs: string[]): void {
+  if (slugs.length === 0) return;
+  const checked = grokPluginsFolder(options);
+  if ("refusal" in checked) throw new PackdeckError(`Grok Build's plugins folder changed while its settings were being restored: ${checked.refusal}`);
+  for (const slug of new Set(slugs)) {
+    const dest = path.join(checked.folder, slug);
+    if (pathExists(dest) && !sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null)) {
+      throw new PackdeckError(`${dest} changed while Grok Build's settings were being restored, so they were not changed`);
+    }
+  }
+}
+
 function confirmGrokFolders(options: ApplyOptions, state: StateFile, enabled: Map<string, boolean>): void {
   if (enabled.size === 0) return;
   const checked = grokPluginsFolder(options);
@@ -3803,10 +3844,12 @@ function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): 
 // Grok switches by skill name, so a skill another folder it reads holds under that name, by its folder or by the name in
 // its SKILL.md, would go off with it.
 // The folders are read now, not from the last scan, since a skill added since would go off with this one.
-function unmanagedGrokSkill(homes: Homes, name: string): boolean {
-  return homes.skillRoots.some(
-    (root) => readersOfRoot(root.id).includes("grok") && (fs.existsSync(path.join(root.path, name)) || discoverSkills(root.path, `installed:${root.id}`, "", true).some((skill) => skill.name === name || skill.folderName === name)),
-  );
+// Each Grok-read root is read once per call, however many library skills the call switches.
+function unmanagedGrokSkills(homes: Homes): (name: string) => boolean {
+  const roots = homes.skillRoots.filter((root) => readersOfRoot(root.id).includes("grok"));
+  const names = new Set<string>();
+  for (const root of roots) for (const skill of discoverSkills(root.path, `installed:${root.id}`, "", true)) names.add(skill.name).add(skill.folderName);
+  return (name) => names.has(name) || roots.some((root) => fs.existsSync(path.join(root.path, name)));
 }
 
 function routeSwitches(switches: SkillSwitch[], packs: PackRecord[], homes: Homes): {
@@ -3817,6 +3860,7 @@ function routeSwitches(switches: SkillSwitch[], packs: PackRecord[], homes: Home
   pi: { off: string[]; on: string[] };
 } {
   const heldGrok = new Set<string>();
+  let unmanagedGrokSkill: ((name: string) => boolean) | undefined;
   const libraryGrok = new Set<string>();
   const grokStates = new Map<string, boolean>();
   const piStates = new Map<string, boolean>();
@@ -3847,7 +3891,7 @@ function routeSwitches(switches: SkillSwitch[], packs: PackRecord[], homes: Home
     }
 
     if (targets.includes("grok") && library) libraryGrok.add(sw.name);
-    if (targets.includes("grok") && library && !sw.enabled && unmanagedGrokSkill(homes, sw.name)) heldGrok.add(sw.name);
+    if (targets.includes("grok") && library && !sw.enabled && (unmanagedGrokSkill ??= unmanagedGrokSkills(homes))(sw.name)) heldGrok.add(sw.name);
     else if (targets.includes("grok")) {
       const prev = grokStates.get(sw.name);
       grokStates.set(sw.name, prev === undefined ? sw.enabled : prev && sw.enabled);
