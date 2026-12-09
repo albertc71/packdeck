@@ -414,8 +414,24 @@ function findSkillConfig(text: string, skillPath: string): TableBlock | null {
 
 function unquote(literal: string): string {
   if (literal.startsWith("'") && literal.endsWith("'")) return literal.slice(1, -1);
-  if (literal.startsWith('"') && literal.endsWith('"')) return JSON.parse(literal) as string;
+  if (literal.startsWith('"') && literal.endsWith('"')) return decodeBasicString(literal.slice(1, -1));
   return literal;
+}
+
+const basicEscapes: Record<string, string> = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", '"': '"', "\\": "\\" };
+
+// TOML's basic-string escapes, which JSON parsing gets wrong: \U takes eight hex digits and \u exactly four.
+function decodeBasicString(body: string): string {
+  return body.replace(/\\(?:(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8})|(.))/gs, (_all, hex: string | undefined, plain: string | undefined) => {
+    if (hex !== undefined) {
+      const code = Number.parseInt(hex.slice(1), 16);
+      if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) throw new Error(`invalid TOML escape \\${hex}`);
+      return String.fromCodePoint(code);
+    }
+    const decoded = basicEscapes[plain!];
+    if (decoded === undefined) throw new Error(`invalid TOML escape \\${plain}`);
+    return decoded;
+  });
 }
 
 function quoteToml(value: string): string {

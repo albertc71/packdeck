@@ -145,26 +145,52 @@ test("an item that was already in a Grok list is journaled as nobody's change, s
   assert.deepEqual(listed(read(), "plugins", "enabled"), []);
 });
 
-// Order of events for replacing a published folder: the earlier copy is set aside before the new one is moved in, the
-// new one is moved in before the settings are written, and a failure after either move puts the earlier copy back.
-function renames(t: TestContext): string[] {
+// Order of events: a folder is published (staged, then moved in) before Grok's settings name it, and a folder taken away
+// is set aside before the settings change and deleted only after they are written, so a failed settings write can put it
+// back. Every rename of a staging name, every write of Grok's own config.toml and every deletion of an aside folder is
+// recorded in the order it happens.
+function events(t: TestContext, config: string): string[] {
   const seen: string[] = [];
-  const original = fs.renameSync;
+  const tag = (place: fs.PathLike) => path.basename(String(place)).replace(/.packdeck-[0-9a-f]+/, ".packdeck-TAG");
+  const renameSync = fs.renameSync;
+  const writeFileSync = fs.writeFileSync;
+  const rmSync = fs.rmSync;
   t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-    const name = (place: fs.PathLike) => path.basename(String(place)).replace(/\.packdeck-[0-9a-f]+/, ".packdeck-TAG");
-    seen.push(`${name(from)} -> ${name(to)}`);
-    return original(from, to);
+    if (String(from).includes(".packdeck-") || String(to).includes(".packdeck-")) seen.push(`move ${tag(from)} -> ${tag(to)}`);
+    return renameSync(from, to);
+  });
+  t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (path.resolve(String(file)) === path.resolve(config)) seen.push("write Grok settings");
+    return (writeFileSync as (...args: unknown[]) => void)(file, ...rest);
+  });
+  t.mock.method(fs, "rmSync", (place: fs.PathLike, ...rest: unknown[]) => {
+    if (String(place).endsWith(".old")) seen.push(`delete ${tag(place)}`);
+    return (rmSync as (...args: unknown[]) => void)(place, ...rest);
   });
   return seen;
 }
 
-test("replacing a published folder sets the old one aside, moves the new one in, and settles the aside after the settings", (t) => {
-  const { engine, pack } = setup(t);
+test("a plugin is moved in before the settings name it", (t) => {
+  const { engine, file } = setup(t);
+  const seen = events(t, file);
   engine.on(profile);
-  const seen = renames(t);
+  assert.deepEqual(seen, [`move .${slug}.packdeck-TAG -> ${slug}`, "write Grok settings"]);
+});
+
+test("a plugin is set aside before the settings change and deleted only after they are written", (t) => {
+  const { engine, file } = setup(t);
+  engine.on(profile);
+  const seen = events(t, file);
+  engine.off(profile);
+  assert.deepEqual(seen, [`move ${slug} -> .${slug}.packdeck-TAG.old`, "write Grok settings", `delete .${slug}.packdeck-TAG.old`]);
+});
+
+test("replacing a published folder sets the old one aside and moves the new one in, with no settings write", (t) => {
+  const { engine, pack, file } = setup(t);
+  engine.on(profile);
+  const seen = events(t, file);
   engine.addToProfile(profile, pack.id, "blast-radius");
-  const moves = seen.filter((line) => line.includes(".packdeck-TAG") && !line.startsWith("state"));
-  assert.deepEqual(moves, [`${slug} -> .${slug}.packdeck-TAG.old`, `.${slug}.packdeck-TAG -> ${slug}`]);
+  assert.deepEqual(seen, [`move ${slug} -> .${slug}.packdeck-TAG.old`, `move .${slug}.packdeck-TAG -> ${slug}`, `delete .${slug}.packdeck-TAG.old`]);
 });
 
 test("a failure after the old folder was set aside puts it back and leaves no staging folder", (t) => {
@@ -202,4 +228,36 @@ test("a failed rollback names the folder it could not put back in the error", (t
     return original(from, to);
   });
   assert.throws(() => engine.addToProfile(profile, pack.id, "blast-radius"), /disk full.*(could not put back|stays at)/s);
+});
+
+test("restore keeps the entries for a replaced folder on record and finishes once that folder is gone", (t) => {
+  const { engine, plugin, read } = setup(t);
+  engine.on(profile);
+  fs.rmSync(plugin, { recursive: true, force: true });
+  fs.mkdirSync(plugin);
+  fs.writeFileSync(path.join(plugin, "mine.txt"), "mine");
+  engine.restore();
+  assert.deepEqual(listed(read(), "plugins", "enabled"), [slug]);
+  fs.rmSync(plugin, { recursive: true, force: true });
+  engine.restore();
+  assert.deepEqual(listed(read(), "plugins", "enabled"), []);
+});
+
+test("a switch that changed nothing in a list leaves no entry, so restore keeps a list the person adds later", (t) => {
+  const { engine, file, read } = setup(t);
+  engine.on(profile);
+  assert.deepEqual(listed(read(), "plugins", "disabled"), []);
+  fs.writeFileSync(file, `${read()}disabled = []\n`);
+  engine.restore();
+  assert.match(read(), /disabled = \[\]/);
+});
+
+test("a batch switch with no harness named still refuses an installed skill that Grok cannot switch", (t) => {
+  const { engine, agents, read } = setup(t, `${CONFIG}\n[skills]\ndisabled = ["tdd", "tdd-copy"]\n`);
+  fs.cpSync(skillFixture, path.join(agents, "tdd-copy"), { recursive: true });
+  engine.scan();
+  const entry = engine.installed({ harness: "grok" }).find((item) => item.relativePath === "tdd-copy")!;
+  const before = read();
+  assert.throws(() => engine.skillSwitchMany([{ packId: entry.packId, relativePath: "tdd-copy", name: "tdd", enabled: true }]), /Disabled in Grok|read-only/);
+  assert.equal(read(), before);
 });

@@ -567,10 +567,14 @@ export function openEngine(options: EngineOptions) {
           }
           // Every route that switches an installed skill for one harness ends here, so the inventory's read-only
           // decision is enforced once, where the switch is executed.
-          if (harness && skill.packId.startsWith("installed:")) {
+          // Without a harness, the ones whose settings the switch writes are checked.
+          if (skill.packId.startsWith("installed:")) {
             inventory ??= engine.installed();
-            const state = inventory.find((entry) => entry.packId === skill.packId && entry.relativePath === skill.relativePath)?.states.find((s) => s.harness === harness);
-            if (state && !state.canToggle) throw new PackdeckError(state.detail ?? `${skill.name} is read-only for ${harness}`);
+            const states = inventory.find((entry) => entry.packId === skill.packId && entry.relativePath === skill.relativePath)?.states ?? [];
+            for (const checked of harness ? [harness] : allowedConfig) {
+              const state = states.find((s) => s.harness === checked);
+              if (state && !state.canToggle) throw new PackdeckError(state.detail ?? `${skill.name} is read-only for ${checked}`);
+            }
           }
           const isQuarantined = quarantineEntries.some((e) => e.packId === skill.packId && e.relativePath === rel);
           if (target.enabled && isQuarantined) {
