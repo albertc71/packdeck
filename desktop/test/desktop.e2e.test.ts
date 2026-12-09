@@ -1230,9 +1230,9 @@ test("quitting during a sign-in the panel is not waiting on stops it at once, cl
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const app = await launch(root, env);
   const main = await mainPid(app);
-  const watch = watchPort(1455);
-  const started = await app.page.evaluate(() => (window as any).packdeckRequest("packdeck.account.connect", { route: "codex" }));
-  const takenMeanwhile = await watch.stop();
+  const request = app.page.evaluate(() => (window as any).packdeckRequest("packdeck.account.connect", { route: "codex" }));
+  const takenMeanwhile = await answeredDuring(1455, request);
+  const started = await request;
   assert.match(started.event.url, /^https:\/\/auth\.openai\.com\/oauth\/authorize\?/);
   // A Packdeck that reports the port busy opened nothing there, so whatever answered was another program, and
   // Packdeck rightly reported it busy; this test then has nothing left to show.
@@ -1255,24 +1255,18 @@ async function answers(port: number): Promise<boolean> {
   return result;
 }
 
-// Reads a local TCP port every 50 ms until stopped, then answers whether anything accepted a connection there at any
-// read, the last one taken at the stop.
-function watchPort(port: number): { stop(): Promise<boolean> } {
+// Reads a local TCP port every 50 ms until the work settles, failed or not, then answers whether anything accepted a
+// connection there at any read, the last one taken after it settled. The reads end with the work, so a test that fails
+// or times out during it leaves no reads keeping the test process alive.
+async function answeredDuring(port: number, work: Promise<unknown>): Promise<boolean> {
+  let settled = false;
+  work.then(() => (settled = true), () => (settled = true));
   let seen = false;
-  let watching = true;
-  const reads = (async () => {
-    while (watching) {
-      if (await answers(port)) seen = true;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-  })();
-  return {
-    async stop() {
-      watching = false;
-      await reads;
-      return (await answers(port)) || seen;
-    },
-  };
+  while (!settled) {
+    if (await answers(port)) seen = true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return (await answers(port)) || seen;
 }
 
 // Asks the app to quit as each system's Quit does: closing the last window on Windows, and on macOS and Linux the
