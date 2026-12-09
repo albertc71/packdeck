@@ -516,18 +516,13 @@ const STEPS = ["on", "on other", "off", "restore"].flatMap((action) => [false, t
 const ORIGINAL = `${CONFIG}\n[plugins]\ndisabled = [\n  'x', # mine\n  "pd-other"\n]\n`;
 type Step = (typeof STEPS)[number];
 
-function runOrder(t: TestContext, order: Step[], trace?: string[]): void {
+function runOrder(t: TestContext, order: Step[], trace?: string[]): number {
+  let refusedRestores = 0;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-orders-"));
   try {
     const homes = defaultHomes(root);
     const file = path.join(homes.grok, "config.toml");
-    let refuse = false;
-    const engine = openEngine({
-      home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false,
-      beforeWrite: (target) => {
-        if (refuse && path.resolve(target) === path.resolve(file)) throw new Error("settings write refused");
-      },
-    });
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
     const pack = engine.add(packFixture);
     for (const name of [profile, "Other"]) {
       engine.createProfile(name);
@@ -539,7 +534,19 @@ function runOrder(t: TestContext, order: Step[], trace?: string[]): void {
     const journal = path.join(homes.packdeck, "state.json");
     const state = () => (fs.existsSync(journal) ? JSON.parse(fs.readFileSync(journal, "utf8")) : {});
     const folders = () => (fs.existsSync(plugins) ? fs.readdirSync(plugins).sort() : []);
-    const grok = () => ({ settings: fs.readFileSync(file, "utf8"), folders: folders(), record: state().grokPlugins ?? {} });
+    // The settings journal Restore replays: state.files' entry for Grok's own config.toml.
+    const book = () => Object.entries<{ entries: unknown[] }>(state().files ?? {}).find(([at]) => path.basename(path.dirname(at)) === ".grok" && path.basename(at) === "config.toml")?.[1];
+    const grok = () => ({ settings: fs.readFileSync(file, "utf8"), folders: folders(), record: state().grokPlugins ?? {}, journal: book()?.entries ?? [] });
+    // Refuses a write that is really attempted, once: a switch that leaves the settings as they are meets no refusal.
+    let refuse = false;
+    const writeFileSync = fs.writeFileSync;
+    const writer = t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (refuse && path.resolve(String(target)) === path.resolve(file)) {
+        refuse = false;
+        throw new Error("settings write refused");
+      }
+      return (writeFileSync as (...args: unknown[]) => void)(target, ...rest);
+    });
     const seen = trace ? events(t, file) : [];
     for (const [at, step] of order.entries()) {
       const before = grok();
@@ -554,6 +561,8 @@ function runOrder(t: TestContext, order: Step[], trace?: string[]): void {
         assert.match(String(error), /settings write refused/, label);
         failed = true;
       }
+      assert.equal(failed, step.refused && !refuse, `${label}: a refused write did not fail the step`);
+      if (failed && step.action === "restore") refusedRestores += 1;
       refuse = false;
       trace?.push(`${label}${failed ? " (failed)" : ""}`, ...seen.splice(0));
       const after = grok();
@@ -562,7 +571,9 @@ function runOrder(t: TestContext, order: Step[], trace?: string[]): void {
       for (const name of listed(after.settings, "plugins", "enabled")) assert.ok(after.folders.includes(name), `${label}: settings name ${name} without its folder`);
     }
     engine.restore();
-    assert.deepEqual(grok(), { settings: ORIGINAL, folders: [], record: {} }, "after the last Restore");
+    assert.deepEqual(grok(), { settings: ORIGINAL, folders: [], record: {}, journal: [] }, "after the last Restore");
+    writer.mock.restore();
+    return refusedRestores;
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -575,12 +586,13 @@ test("every order of three switches and restores, with refused settings writes, 
   const firsts = all ? STEPS : STEPS.filter((step) => step.action === "on" && !step.refused);
   const seconds = all ? STEPS : STEPS.filter((step) => step.refused);
   let ran = 0;
+  let refusedRestores = 0;
   for (const first of firsts) {
     for (const second of seconds) {
       for (const third of STEPS) {
         const order = [first, second, third];
         try {
-          runOrder(t, order);
+          refusedRestores += runOrder(t, order);
         } catch (error) {
           const trace: string[] = [];
           assert.throws(() => runOrder(t, order, trace));
@@ -591,4 +603,5 @@ test("every order of three switches and restores, with refused settings writes, 
     }
   }
   assert.equal(ran, all ? STEPS.length ** 3 : 32);
+  assert.ok(refusedRestores > 0, "no order reached a Restore whose settings write was refused");
 });
