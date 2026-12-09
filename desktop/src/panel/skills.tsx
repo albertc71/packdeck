@@ -53,6 +53,9 @@ const HARNESS_FILTERS: Array<[string, string]> = [
   ["grok", "Grok"],
   ["cursor", "Cursor"],
   ["pi", "Pi"],
+  ["copilot", "Copilot CLI"],
+  ["kimi", "Kimi Code"],
+  ["opencode", "OpenCode"],
   ["custom", "Custom"],
 ]
 

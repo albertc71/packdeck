@@ -78,18 +78,25 @@ The `packdeck` command and the desktop app share the same engine.
 | Claude Code | Yes | Yes |
 | Codex | Yes | Yes |
 | Antigravity | Yes | Yes |
-| Grok Build | Yes | Not yet |
+| Grok Build CLI | Yes | Yes |
+| Pi | Yes | Skills only |
+| GitHub Copilot CLI | Yes | Skills only |
+| Kimi Code CLI | Yes | Skills only |
+| OpenCode | Yes | Skills only |
 | Shared `~/.agents/skills` | Yes | No |
 | Cursor | Yes | No |
-| Pi | Yes | No |
 | Custom skill folders added in Settings | Yes | No |
 
 Profiles stack: each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack.
 
-Grok Build profile switching and direct `config.toml` writes remain unavailable until Packdeck can change Grok settings without risking concurrent edits.
+`packdeck harnesses` lists every harness Packdeck knows (the eight Infinitary harnesses plus Cursor), whether it is on this computer, the skill folders it reads and how a skill is switched for it. A folder several harnesses read, such as `~/.agents/skills`, is marked shared: it holds one copy that each of them loads, so Packdeck never adds a second copy of its skills anywhere those harnesses read.
 
-- `packdeck skill off <skill> --pack <pack>` without `--harness` refuses `installed:grok`.
-- Explicit `--harness grok`, `packdeck pack on|off installed:grok`, or toggling in the Skills tab uses lossless folder quarantine.
+Grok Build is switched natively. When a profile is on, Packdeck copies the profile's plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`; when it is off, the folder goes and the name moves to `[plugins].disabled`. A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
+
+- Packdeck takes part in Grok only when its home folder exists.
+- A plugin folder Packdeck did not publish, one that is a link, or a `plugins` folder that links outside Packdeck's folders is left as it is and named; Packdeck does not enable it.
+- A folder Packdeck published is replaced or removed only while it still matches what Packdeck recorded. One edited by hand is left.
+- `config.toml` edits change only the items named, in place: layout, comments, line endings and single-quoted entries stay as they were.
 
 ### How a skill is switched
 
@@ -100,7 +107,9 @@ Packdeck keeps a library under `~/.packdeck`. It packages each profile with loca
 | Claude Code | Updates `skillOverrides` in its settings |
 | Codex | Updates `[[skills.config]]` in its settings |
 | Antigravity's own folder | Updates `skills.json` |
-| Harnesses or folders without a safe config switch: Cursor, Pi, Grok, custom folders, and the shared `~/.agents/skills`, `~/.claude/skills` and `~/.cursor/skills` folders | Moves non-system, unlinked-target skill folders and links into `~/.packdeck/disabled`, with a manifest |
+| Grok Build | Adds the skill's name to `[skills].disabled` in `config.toml` |
+| Pi | Adds `-<skill folder>` to `skills` in `~/.pi/agent/settings.json` |
+| Harnesses or folders without a safe config switch: Cursor, GitHub Copilot CLI, Kimi Code CLI, OpenCode, custom folders, and the shared `~/.agents/skills`, `~/.claude/skills` and `~/.cursor/skills` folders when switched for a harness that cannot do it by settings | Moves non-system, unlinked-target skill folders and links into `~/.packdeck/disabled`, with a manifest |
 
 When Packdeck edits a settings file, it:
 
@@ -123,7 +132,9 @@ Packdeck keeps Windows line endings when it edits Claude Code and Codex settings
 - uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins));
 - takes back every yes for hooks and tool servers and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts)).
 
-If an earlier Packdeck version recorded Grok settings, restore refuses without changing settings until Grok restore is safe.
+Restore also takes away each Grok plugin folder Packdeck published, while it still matches what Packdeck left there, and puts `config.toml` back.
+
+If an earlier Packdeck version recorded Grok plugin paths in `config.toml`, restore refuses without changing settings, because those entries cannot be undone safely.
 
 ## Desktop app
 
@@ -359,7 +370,7 @@ packdeck on "Agent tools"
 The pack is then on like any other profile's, and the agents load `packdeck-build` once they reload.
 
 - Adding it again leaves an up-to-date copy alone and replaces a copy an older Packdeck added; turn its profile off and on to load the new text.
-- Packdeck does not switch Grok Build profiles, so Grok Build gets the skill only if you copy it from `packdeck read --pack builtin:packdeck-tools --skill packdeck-build --file SKILL.md` into a Grok skills folder yourself.
+- Grok Build gets the skill through a switched-on profile that holds it, like Claude Code does.
 
 ### What the agent does
 
@@ -554,13 +565,13 @@ These variables point Packdeck at other folders:
 
 | Kind | Variables |
 | --- | --- |
-| Homes | `PACKDECK_HOME`, `PACKDECK_CLAUDE_HOME`, `PACKDECK_CODEX_HOME`, `PACKDECK_GEMINI_HOME`, `PACKDECK_GROK_HOME` |
-| Skills folders | `PACKDECK_CLAUDE_SKILLS`, `PACKDECK_AGENTS_SKILLS`, `PACKDECK_GROK_SKILLS`, `PACKDECK_CODEX_SKILLS`, `PACKDECK_GEMINI_SKILLS`, `PACKDECK_CURSOR_SKILLS`, `PACKDECK_CURSOR_SYSTEM_SKILLS`, `PACKDECK_PI_SKILLS` |
+| Homes | `PACKDECK_HOME`, `PACKDECK_CLAUDE_HOME`, `PACKDECK_CODEX_HOME`, `PACKDECK_GEMINI_HOME`, `PACKDECK_GROK_HOME`, `PACKDECK_PI_HOME` |
+| Skills folders | `PACKDECK_CLAUDE_SKILLS`, `PACKDECK_AGENTS_SKILLS`, `PACKDECK_GROK_SKILLS`, `PACKDECK_CODEX_SKILLS`, `PACKDECK_GEMINI_SKILLS`, `PACKDECK_CURSOR_SKILLS`, `PACKDECK_CURSOR_SYSTEM_SKILLS`, `PACKDECK_PI_SKILLS`, `PACKDECK_COPILOT_SKILLS`, `PACKDECK_KIMI_SKILLS`, `PACKDECK_KIMI_CODE_SKILLS`, `PACKDECK_OPENCODE_SKILLS` |
 | Accounts | `PACKDECK_ACCOUNTS_HOME` |
 
 - Packdeck changes the home passed to Claude Code commands only when you set `PACKDECK_CLAUDE_HOME`. Codex's plugin install and removal, the only Codex commands Packdeck runs, always run with `CODEX_HOME` set to the Codex home whose settings Packdeck wrote, as that home resolves, whether or not `PACKDECK_CODEX_HOME` is set.
 - `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits, not the `agy` executable’s home, so while it points anywhere but the Antigravity home under your home folder, Packdeck does not run `agy` and reports each command it left out as a failure.
-- `PACKDECK_GROK_HOME` selects the Grok skill scan without writing `grok/config.toml`. `--harness grok`, `packdeck pack on|off installed:grok`, or toggling in the Skills tab toggles Grok skills via `~/.packdeck/disabled` quarantine.
+- `PACKDECK_GROK_HOME` (or `GROK_HOME`) selects the Grok home: its `skills` folder is scanned, its `plugins` folder receives the profile plugins and its `config.toml` is edited. `PACKDECK_PI_HOME` (or `PI_CODING_AGENT_DIR`) selects Pi's agent folder.
 - Extra folders added in Settings are stored in `customSkillRoots` and scanned alongside the built-in harness folders.
 - Use `PACKDECK_REGISTER_CLI=0` to apply settings without invoking the agents.
 
@@ -592,7 +603,7 @@ For Codex:
 - `packdeck restore` also uninstalls the Codex profile plugins this Packdeck library installed.
 - Restoring Codex installs requires agent commands.
 
-For Grok: Packdeck does not install or switch Grok plugins or write Grok settings. It does not remove any Grok plugins installed by an earlier version.
+For Grok: Packdeck publishes each switched-on profile plugin to `$GROK_HOME/plugins/` and enables it in `config.toml` itself (see [Agents and folders](#agents-and-folders)). It does not remove any Grok plugins installed by an earlier version.
 
 ## Windows isolation probe
 

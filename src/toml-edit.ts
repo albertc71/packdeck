@@ -62,8 +62,21 @@ export function tomlStringArrayItemStyle(text: string, section: string, key: str
   return match.spelling.startsWith("'") ? "literal" : "basic";
 }
 
+// The string items of one array, with the quote style each was written in; empty when the key is absent.
+export function tomlStringArrayItems(text: string, section: string, key: string): { value: string; literal: boolean }[] {
+  const raw = assignmentValue(text, `[${section}]`, key);
+  if (raw === "absent" || !raw.startsWith("[")) return [];
+  return parseStringArray(raw).map(({ value, spelling }) => ({ value, literal: spelling.startsWith("'") }));
+}
+
+export function tomlKeyExists(text: string, section: string, key: string): boolean {
+  return assignmentValue(text, `[${section}]`, key) !== "absent";
+}
+
 type TomlStringAddition = { value: string; literal: boolean };
 
+// Adds and removes items in place: every other byte of the array, its layout, comments, line endings and the
+// spelling of the items kept, stays as it was. A new item copies the layout of the array's last item.
 export function editTomlStringArray(
   text: string, section: string, key: string, add: TomlStringAddition[], remove: string[],
 ): string {
@@ -72,25 +85,97 @@ export function editTomlStringArray(
   let working = terminate(text, newline);
   let block = findTable(working, header);
   if (!block) {
+    if (add.length === 0) return text;
     working = appendBlock(working, [header], newline);
     block = findTable(working, header);
   }
   if (!block) throw new Error(`missing [${section}]`);
-  const body = working.slice(block.headerEnd, block.end);
-  const assignment = findAssignment(body, key);
-  const additions = add.map(({ value, literal }) => ({ value, spelling: literal ? quoteToml(value) : JSON.stringify(value) }));
+  const bodyAt = block.headerEnd;
+  const assignment = findAssignment(working.slice(bodyAt, block.end), key);
   if (!assignment) {
-    if (additions.length === 0) return working;
-    const inserted = `${key} = [${additions.map(({ spelling }) => spelling).join(", ")}]${lineEnding(working.slice(block.start, block.headerEnd))}`;
-    return working.slice(0, block.headerEnd) + inserted + working.slice(block.headerEnd);
+    if (add.length === 0) return working === terminate(text, newline) ? text : working;
+    const spellings = add.filter((item, at) => add.findIndex((other) => other.value === item.value) === at).map(spell);
+    const inserted = `${key} = [${spellings.join(", ")}]${lineEnding(working.slice(block.start, block.headerEnd))}`;
+    return working.slice(0, bodyAt) + inserted + working.slice(bodyAt);
   }
-  const removeSet = new Set(remove);
-  const next = parseStringArray(assignment.raw).filter(({ value }) => !removeSet.has(value));
-  for (const addition of additions) {
-    if (!next.some(({ value }) => value === addition.value)) next.push(addition);
+  const valueAt = bodyAt + assignment.end - assignment.raw.length;
+  if (!assignment.raw.startsWith("[")) throw new Error(`${key} in [${section}] is not an array`);
+  let array = assignment.raw;
+  for (const value of new Set(remove)) array = removeArrayItem(array, value);
+  for (const item of add) {
+    if (!arrayItems(array).some(({ value }) => value === item.value)) array = appendArrayItem(array, spell(item), newline);
   }
-  const rendered = `${assignment.indent}${key} = [${next.map(({ spelling }) => spelling).join(", ")}]`;
-  return working.slice(0, block.headerEnd + assignment.start) + rendered + working.slice(block.headerEnd + assignment.end);
+  return working.slice(0, valueAt) + array + working.slice(valueAt + assignment.raw.length);
+}
+
+function spell({ value, literal }: TomlStringAddition): string {
+  return literal ? quoteToml(value) : JSON.stringify(value);
+}
+
+type ArrayItem = { value: string; spelling: string; start: number; end: number };
+
+function arrayItems(raw: string): ArrayItem[] {
+  const items: ArrayItem[] = [];
+  let depth = 0;
+  for (const { 0: token, index } of raw.matchAll(arrayToken)) {
+    if (token === "[") depth += 1;
+    else if (token === "]") depth -= 1;
+    else if ((token.startsWith('"') || token.startsWith("'")) && depth === 1) {
+      items.push({ value: unquote(token), spelling: token, start: index, end: index + token.length });
+    } else if (token.startsWith('"') || token.startsWith("'")) {
+      throw new Error("nested TOML arrays are not supported");
+    }
+  }
+  return items;
+}
+
+function removeArrayItem(raw: string, value: string): string {
+  const items = arrayItems(raw);
+  const at = items.findIndex((item) => item.value === value);
+  if (at < 0) return raw;
+  const item = items[at];
+  const lineStart = raw.lastIndexOf("\n", item.start - 1) + 1;
+  const lineEndAt = raw.indexOf("\n", item.end);
+  const after = raw.slice(item.end, lineEndAt < 0 ? raw.length : lineEndAt);
+  // A lone item on its line, with only its comma and its own comment after it, goes with its whole line.
+  if (lineStart > 0 && /^[ \t]*$/.test(raw.slice(lineStart, item.start)) && /^[ \t]*,?[ \t]*(?:#[^\r\n]*)?\r?$/.test(after) && lineEndAt >= 0) {
+    return raw.slice(0, lineStart) + raw.slice(lineEndAt + 1);
+  }
+  const comma = /^[ \t]*,[ \t]*/.exec(raw.slice(item.end));
+  if (comma) return raw.slice(0, item.start) + raw.slice(item.end + comma[0].length);
+  if (at > 0) {
+    const between = raw.slice(items[at - 1].end, item.start);
+    const commaAt = items[at - 1].end + between.lastIndexOf(",");
+    return raw.slice(0, commaAt) + raw.slice(item.end);
+  }
+  return raw.slice(0, item.start) + raw.slice(item.end);
+}
+
+function appendArrayItem(raw: string, spelling: string, newline: string): string {
+  const items = arrayItems(raw);
+  const close = raw.lastIndexOf("]");
+  const last = items[items.length - 1];
+  if (!last) {
+    const open = raw.indexOf("[");
+    if (!raw.includes("\n")) return `${raw.slice(0, open + 1)}${spelling}${raw.slice(open + 1)}`;
+    const closeLine = raw.lastIndexOf("\n", close) + 1;
+    const indent = /^[ \t]*$/.test(raw.slice(closeLine, close)) ? `${raw.slice(closeLine, close)}  ` : "  ";
+    return `${raw.slice(0, closeLine)}${indent}${spelling},${newline}${raw.slice(closeLine)}`;
+  }
+  const lineStart = raw.lastIndexOf("\n", last.start - 1) + 1;
+  const indentText = raw.slice(lineStart, last.start);
+  const ownLine = lineStart > 0 && /^[ \t]*$/.test(indentText);
+  const comma = /^[ \t]*,/.exec(raw.slice(last.end));
+  if (!ownLine) return raw.slice(0, last.end) + `, ${spelling}` + raw.slice(last.end);
+  const lineEndAt = raw.indexOf("\n", last.end);
+  const eol = lineEndAt < 0 ? raw.length : lineEndAt;
+  const crlf = eol > 0 && raw[eol - 1] === "\r";
+  const stop = crlf ? eol - 1 : eol;
+  const ending = crlf ? "\r\n" : newline;
+  if (comma) return `${raw.slice(0, stop)}${ending}${indentText}${spelling},${raw.slice(stop)}`;
+  // The last item had no comma: it gets one before its comment, and the new item follows in the same style.
+  const head = `${raw.slice(0, last.end)},${raw.slice(last.end, stop)}`;
+  return `${head}${ending}${indentText}${spelling}${raw.slice(stop)}`;
 }
 
 export function skillsConfigValue(text: string, skillPath: string): string {

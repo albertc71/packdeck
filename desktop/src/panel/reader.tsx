@@ -297,7 +297,7 @@ export function Reader() {
                   <div className="rounded-lg border bg-card px-3 py-2.5 text-xs text-muted-foreground">
                     <div className="inspector-override-status font-medium text-foreground">
                       {grok
-                        ? "Grok Build: toggles via lossless quarantine (profiles and settings stay untouched)"
+                        ? "Grok Build: switched in its config.toml"
                         : override
                           ? (override.enabled ? "Packdeck switched it on" : "Packdeck switched it off")
                           : "No Packdeck switch: profiles decide"}
