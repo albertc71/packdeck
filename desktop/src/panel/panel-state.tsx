@@ -2,6 +2,7 @@ import * as React from "react"
 import { flushSync } from "react-dom"
 
 import { frontMatter, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
+import type { SendRoute } from "./send-rule"
 
 export type View = "profiles" | "skills" | "studio" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
@@ -49,6 +50,21 @@ export type State = {
   files: string[]
   file: string
   text: string | null
+  // Each agent's route as the engine last reported it; null until the first check answers.
+  routes: Route[] | null
+  routesError: string
+  // The Sends running now, by draft: a Send runs beside other work, so it keeps its own state, not the busy flag.
+  sending: Record<string, Sending>
+  // A Codex or Grok Build sign-in in progress, kept here so leaving Settings keeps its link, code and Cancel. event is
+  // null until the engine answers with the link or code.
+  signIn: SignIn | null
+}
+
+export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
+export type Sending = { send: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null }
+export type SignIn = {
+  route: string; label: string; session: string | null; portBusy: boolean; cancelling: boolean
+  event: null | { event: "link"; url: string; paste: boolean } | { event: "device-code"; url: string; code: string; expiresIn: number }
 }
 
 // The panel counts as busy until its first snapshot arrives.
@@ -60,6 +76,7 @@ const initial: State = {
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmRestore: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
+  routes: null, routesError: "", sending: {}, signIn: null,
 }
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
@@ -152,6 +169,31 @@ function usePanelState() {
     if (target instanceof HTMLElement && !target.matches(":disabled")) target.focus({ preventScroll: true })
   })
   React.useEffect(() => { if (!state.busy) void readDescription() }, [state.busy, readDescription])
+
+  // The routes check runs Claude Code, so AI Studio reuses the last answer; Settings, a sign-in and Disconnect ask
+  // again. A second ask while one is in flight waits on that one, and a failed check is forgotten so the next ask
+  // tries again.
+  const routesCheck = React.useRef<Promise<void> | null>(null)
+  const loadRoutes = React.useCallback((again = false) => {
+    if (routesCheck.current && !again) return routesCheck.current
+    const check: Promise<void> = request("packdeck.routes").then(
+      (routes) => { if (routesCheck.current === check) set({ routes, routesError: "" }) },
+      (error) => {
+        if (routesCheck.current !== check) return
+        routesCheck.current = null
+        set({ routes: null, routesError: (error as Error)?.message || String(error) })
+      },
+    )
+    routesCheck.current = check
+    // Settings asks again from its opening effect, where set and its flushSync may not run, so the clear uses keep.
+    if (again) keep({ routes: null, routesError: "" })
+    return check
+  }, [set, keep])
+  // Sends that Cancel was pressed on, so their failure reads as cancelled rather than as an error.
+  const cancelled = React.useRef(new Set<string>())
+  // Sign-ins that Cancel was pressed on, by session, so their end reads as cancelled.
+  const signInCancelled = React.useRef(new Set<string>())
+  const sendCount = React.useRef(0)
 
   const profiles = state.data?.profiles ?? []
   const packs = state.data?.packs ?? []
@@ -291,6 +333,83 @@ function usePanelState() {
     openThread: (id: string) => set({ view: "studio", thread: id, reader: null }),
     // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
     refreshDrafts: async () => { try { set({ drafts: await request("packdeck.draft.list") }) } catch { /* the next request reads it again */ } },
+    loadRoutes,
+    // A Send carries the same text, fix or review the request on screen was rendered with, and its sha256, so the
+    // engine refuses it if the request it would send is not that one. It answers true once the reply was checked.
+    send: async (id: string, message: { sha256: string; ask?: { text?: string; fix?: boolean; review?: string } }, route: SendRoute) => {
+      const send = `send-${Date.now()}-${++sendCount.current}`
+      set((s) => ({ error: "", notice: "", sending: { ...s.sending, [id]: { send, label: route.label, model: route.model, startedAt: Date.now(), cancelling: false, stage: null } } }))
+      // The engine reports how far the Send has got; the row shows it while the Send runs.
+      const poll = setInterval(() => {
+        request("packdeck.send.status", { send }).then(({ stage }) => set((s) => (s.sending[id]?.send === send ? { sending: { ...s.sending, [id]: { ...s.sending[id], stage } } } : {})), () => undefined)
+      }, 400)
+      const done: Partial<State> = {}
+      let checked = false
+      try {
+        const { text, fix, review } = message.ask ?? {}
+        await request("packdeck.send", { id, agent: route.agent, request: message.sha256, ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(review ? { review } : {}), send })
+        done.notice = `Sent to ${route.label}. The reply was checked as a pasted one would be.`
+        checked = true
+      } catch (error) {
+        const text = (error as Error)?.message || String(error)
+        // Only the cancel itself reads as cancelled: any other failure, such as a stop Packdeck could not confirm,
+        // shows as the error it is.
+        if (cancelled.current.has(send) && /^Send cancelled\b/.test(text)) done.notice = `Send to ${route.label} cancelled. Nothing was applied.`
+        else done.error = text
+      } finally {
+        clearInterval(poll)
+        cancelled.current.delete(send)
+        try { done.drafts = await request("packdeck.draft.list") } catch { /* the next request reads it again */ }
+        set((s) => { const { [id]: _, ...rest } = s.sending; return { ...done, sending: rest } })
+      }
+      return checked
+    },
+    cancelSend: (id: string) => {
+      const sending = state.sending[id]
+      if (!sending) return
+      cancelled.current.add(sending.send)
+      set((s) => (s.sending[id]?.send === sending.send ? { sending: { ...s.sending, [id]: { ...sending, cancelling: true } } } : {}))
+      void request("packdeck.send.cancel", { send: sending.send }).catch(() => undefined)
+    },
+    // Connect shows the sign-in at once, then its link or code when the engine answers; the wait answers when the
+    // browser sign-in finishes, fails or is cancelled, and the routes are read again either way.
+    connect: async (route: string, label: string) => {
+      if (state.signIn) return
+      set({ error: "", notice: "", signIn: { route, label, session: null, portBusy: false, cancelling: false, event: null } })
+      let session: string
+      try {
+        const started = await request("packdeck.account.connect", { route })
+        session = started.session
+        set((s) => (s.signIn?.route === route ? { signIn: { ...s.signIn, session, event: started.event, portBusy: started.portBusy } } : {}))
+      } catch (error) {
+        set({ signIn: null, error: (error as Error)?.message || String(error) })
+        return
+      }
+      const done: Partial<State> = { signIn: null }
+      try {
+        const result = await request("packdeck.account.connect.wait", { session })
+        done.notice = `Connected ${label}${result?.account ? ` as ${result.account}` : ""}.`
+      } catch (error) {
+        if (signInCancelled.current.has(session)) done.notice = `${label} sign-in cancelled. No account was saved.`
+        else done.error = (error as Error)?.message || String(error)
+      } finally {
+        signInCancelled.current.delete(session)
+        set(done)
+        void loadRoutes(true)
+      }
+    },
+    cancelSignIn: () => {
+      const session = state.signIn?.session
+      if (!session) return
+      signInCancelled.current.add(session)
+      set((s) => (s.signIn ? { signIn: { ...s.signIn, cancelling: true } } : {}))
+      void request("packdeck.account.connect.cancel", { session }).catch(() => undefined)
+    },
+    pasteSignIn: (address: string) => {
+      const session = state.signIn?.session
+      if (!session) return
+      void request("packdeck.account.connect.paste", { session, address: address.trim() }).catch((error) => set({ error: (error as Error)?.message || String(error) }))
+    },
     // The new profile field takes focus as it appears (autoFocus); Add from link opens AI Studio's Review composer.
     startCreate: () => set({ view: "profiles", reader: null, create: true }),
     startAdd: () => set({ view: "studio", thread: "", compose: "review", reader: null }),

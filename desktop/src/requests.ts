@@ -8,9 +8,9 @@ export interface EngineProcess {
   on(event: "exit", listener: (code: number) => void): unknown;
 }
 
-// Requests that start work a quit must stop: a Send, a sign-in, the routes check that runs Claude Code and a link
-// import, which downloads.
-const AI_STARTS = new Set(["packdeck.send", "packdeck.account.connect", "packdeck.routes", "packdeck.draft.import"]);
+// Requests that start work a quit must stop: a Send, a sign-in, the routes check that runs Claude Code, the
+// Antigravity sign-in check that runs Antigravity, and a link import, which downloads.
+const AI_STARTS = new Set(["packdeck.send", "packdeck.account.connect", "packdeck.routes", "packdeck.account.antigravity", "packdeck.draft.import"]);
 
 // Hands the panel's requests to the engine process and decides when a quit may go ahead. env is the
 // environment the engine starts with, which on macOS and Linux waits for the login-shell lookup; fork starts

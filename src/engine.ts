@@ -82,6 +82,10 @@ export interface SendRecord {
   sentAt: number;
 }
 
+// Where a running Send is: checking its route and sign-in, sent and waiting for the reply, or checking the reply as a
+// pasted one would be.
+export type SendStage = "starting" | "waiting" | "checking";
+
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
@@ -267,11 +271,18 @@ export function openEngine(options: EngineOptions) {
       if (!(await antigravitySignedIn(program, folder, { signal }))) throw new PackdeckError("Antigravity is still not signed in");
       return { connected: "antigravity", alreadySignedIn: false };
     },
+    // Whether the installed Antigravity program is found and signed in, asked as connectAntigravity asks it, without
+    // starting its sign-in. Only the desktop app's Settings asks; the signal stops the check.
+    async antigravityStatus(signal: AbortSignal): Promise<{ found: boolean; signedIn: boolean | null }> {
+      const program = options.agy?.() ?? null;
+      if (!program) return { found: false, signedIn: null };
+      return { found: true, signedIn: await antigravitySignedIn(program, accountStore().antigravityFolder(), { signal }) };
+    },
     // A Send replaces only the copy and paste: the text sent is the one packdeck request showed for this sha256 and
     // these request options, and the reply goes through the same validate or check step as a pasted reply. The
     // library lock is held only to read the request and to apply the reply, never across the call, so cancel can
     // remove the draft while it runs.
-    async send(id: string, input: { agent: string; sha256: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker }) {
+    async send(id: string, input: { agent: string; sha256: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
       const ask = { fix: input.fix, review: input.review };
@@ -301,8 +312,9 @@ export function openEngine(options: EngineOptions) {
       if (input.signal?.aborted) controller.abort();
       const watch = setInterval(() => { if (!draftFile(options.home, id)) controller.abort(); }, 200);
       let result;
+      input.onStage?.("starting");
       try {
-        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, purpose: { prompt: prompt.id, draft: kind }, beforeCall: () => { current(); } });
+        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, purpose: { prompt: prompt.id, draft: kind }, beforeCall: () => { current(); input.onStage?.("waiting"); } });
       } catch (error) {
         if (!(error instanceof StopNotConfirmed) && !draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
         throw error;
@@ -311,6 +323,8 @@ export function openEngine(options: EngineOptions) {
         input.signal?.removeEventListener("abort", forward);
       }
       const reply = result.text;
+      input.onReply?.(reply);
+      input.onStage?.("checking");
       const record = (): SendRecord => ({
         route: result.route,
         model: result.model,
