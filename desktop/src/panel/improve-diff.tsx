@@ -8,8 +8,9 @@ import { Card } from "@/components/ui/card"
 import { request } from "./model"
 import { Cap, Note } from "./parts"
 
-type Row = { kind: "same" | "removed" | "added"; left?: { n: number; text: string }; right?: { n: number; text: string } }
-type Diff = { name: string; from: { name: string; pack: string; mode: "improve" | "fork" }; files: Array<{ path: string; status: "same" | "changed" | "added" | "removed"; rows: Row[] | null; endingsOnly?: boolean; excerpt?: { before: string; after: string; from: number; beforeBytes: number; afterBytes: number } }> }
+type Line = { n: number; text: string; end?: "CRLF" | "no line break" }
+type Row = { kind: "same" | "removed" | "added"; left?: Line; right?: Line }
+type Diff = { name: string; from: { name: string; pack: string; mode: "improve" | "fork" }; files: Array<{ path: string; status: "same" | "changed" | "added" | "removed"; rows: Row[] | null; endingsOnly?: boolean; sides?: { before: string; after: string } }> }
 
 const STATUS = { same: "Unchanged", changed: "Changed", added: "Added", removed: "Removed" } as const
 const SIDE = { removed: "bg-warning-soft text-warning-foreground", added: "bg-success-soft text-success-foreground", same: "" } as const
@@ -46,9 +47,11 @@ export function DiffCard({ id, hash, onShown }: { id: string; hash: string; onSh
                 <div role="row" key={i} className="grid grid-cols-2 border-t">
                   {(["left", "right"] as const).map((side) => {
                     const line = row[side]
+                    // A line kept as it is names its ending on both sides when the two differ.
+                    const ending = line ? line.end ?? (row.kind === "same" && row.left?.end !== row.right?.end ? "LF" : undefined) : undefined
                     return (
                       <div role="cell" key={side} className={`flex min-w-0 gap-2 px-2 py-px whitespace-pre-wrap [overflow-wrap:anywhere] ${line && row.kind !== "same" && (side === "left") === (row.kind === "removed") ? SIDE[row.kind] : ""}`}>
-                        <span className="w-8 shrink-0 text-right text-muted-foreground">{line?.n ?? ""}</span><span>{line?.text ?? ""}</span>
+                        <span className="w-8 shrink-0 text-right text-muted-foreground">{line?.n ?? ""}</span><span>{line?.text ?? ""}{ending ? <span className="ml-1.5 text-muted-foreground">[{ending}]</span> : null}</span>
                       </div>
                     )
                   })}
@@ -57,10 +60,14 @@ export function DiffCard({ id, hash, onShown }: { id: string; hash: string; onSh
             </div>
           ) : (
             <div className="px-2.5 py-1.5 text-muted-foreground">
-              <div>{`Too long to compare line by line (${file.excerpt?.beforeBytes ?? 0} bytes before, ${file.excerpt?.afterBytes ?? 0} after). The first difference is at character ${file.excerpt?.from ?? 0}; this is each side from there:`}</div>
+              <div>Too long to compare line by line, so both sides are shown whole. ␍ marks a Windows (CRLF) line ending.</div>
               <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
-                <pre aria-label={`Excerpt of the original ${file.path}`} className="max-h-40 overflow-auto whitespace-pre-wrap">{file.excerpt?.before}</pre>
-                <pre aria-label={`Excerpt of the copy ${file.path}`} className="max-h-40 overflow-auto whitespace-pre-wrap">{file.excerpt?.after}</pre>
+                {([["original", file.sides?.before ?? ""], ["copy", file.sides?.after ?? ""]] as const).map(([side, text]) => (
+                  <div key={side} className="min-w-0">
+                    <div>{`The ${side} ${text.endsWith("\n") ? "ends with a" : "has no"} final line break.`}</div>
+                    <pre aria-label={`Whole ${side} ${file.path}`} className="max-h-72 overflow-auto whitespace-pre-wrap">{text.replaceAll("\r\n", "␍\n")}</pre>
+                  </div>
+                ))}
               </div>
             </div>
           )}
