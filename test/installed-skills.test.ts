@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { openEngine } from "../src/engine.ts";
+import { engineFromEnv, openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { skillsConfigValue } from "../src/toml-edit.ts";
@@ -326,6 +326,25 @@ test("restore continues past a failed quarantine entry and still resets profiles
   assert.throws(() => engine.restore(), /already exists/);
   assert.equal(fs.existsSync(path.join(cursorRoot, "c2", "SKILL.md")), true);
   assert.deepEqual(engine.status().switches, []);
+});
+
+// Restore takes the folders it may write from the settings it reads under its lock (review of the unreadable-settings
+// recovery), so an app opened before another Packdeck process added a skill folder still puts that folder's skills back.
+test("restore in an engine opened before a skill folder was added puts that folder's quarantined skill back", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-installed-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.method(os, "homedir", () => root);
+  const env = { PACKDECK_REGISTER_CLI: "0" };
+  const opened = engineFromEnv(env);
+  const customDir = path.join(root, "my-custom-skills");
+  writeSkill(path.join(customDir, "custom-one"), "custom-one");
+  const other = engineFromEnv(env);
+  other.addCustomSkillRoot(customDir);
+  other.toggleInstalledSkill({ packId: "installed:custom-my-custom-skills", relativePath: "custom-one", harness: "custom", enabled: false });
+  assert.equal(fs.existsSync(path.join(customDir, "custom-one", "SKILL.md")), false);
+
+  opened.restore();
+  assert.equal(fs.readFileSync(path.join(customDir, "custom-one", "SKILL.md"), "utf8"), "---\nname: custom-one\ndescription: custom-one desc\n---\nbody\n");
 });
 
 test("panel requests auto-scan, support custom roots with overlap/quarantine guards, and disambiguate copies by relativePath", (t) => {

@@ -8,7 +8,7 @@ import { parseCompatibilityReply, parseSecurityReply, reviewReply, type AiFindin
 import { PackdeckError } from "./store.ts";
 
 // Bump when a rule is added, removed or changes what it reports.
-export const CHECKS_VERSION = 1;
+export const CHECKS_VERSION = 2;
 
 export const LIMITS = {
   fileBytes: 5 * 1024 * 1024,
@@ -388,6 +388,27 @@ function classifyLaunch(tokens: string[], depth = 0): Launch {
   return { runner: null, unverified: OPAQUE_SCRIPT.test(tokens[0]) };
 }
 
+// The launch rules above, for the plugin parts Packdeck may switch on.
+export function launchOf(tokens: string[]): Launch {
+  return classifyLaunch(tokens);
+}
+
+// A hook command as the words of one program, read as sh reads it, with the plugin root standing as a plain word.
+// Null when it is more than one command, sets variables first, or uses syntax this reader does not follow.
+export function hookWords(command: string, root: string): string[] | null {
+  const commands = shellCommands(command.replaceAll("${CLAUDE_PLUGIN_ROOT}", root), "sh");
+  if (!commands || commands.length !== 1) return null;
+  const [only] = commands;
+  return only.length === 0 || /^[A-Za-z_]\w*=/.test(only[0]) || SHELL_GRAMMAR.sh.has(only[0]) ? null : only;
+}
+
+// True when a server's env is not a map of names, or sets a name that changes which program starts or what it loads.
+export function setsStartupEnv(env: unknown): boolean {
+  return env !== undefined && (!env || typeof env !== "object" || Array.isArray(env) || Object.keys(env).some((key) => STARTUP_ENV.test(key)));
+}
+
+export { commandLine };
+
 function either(left: Launch, right: Launch): Launch {
   return left.runner ? left : right.runner ? right : { runner: null, unverified: left.unverified || right.unverified };
 }
@@ -509,11 +530,18 @@ export interface ScanResult {
   partFiles: string[];
 }
 
+// One hook or tool server a command's, subagent's or skill's front matter declares, by the file's path. Each stays its
+// own record, so two with one name or event are both judged and no name is read as a property every object inherits.
+export type EmbeddedDeclaration =
+  | { file: string; kind: "hook"; event: string; matcher?: unknown; entry: unknown; ignored?: true }
+  | { file: string; kind: "server"; name: string; entry: unknown; ignored?: true };
+
 export interface ScanOptions {
   // Paths Git recorded as links, which a checkout writes as plain files.
   links?: string[];
-  // Plugin manifests and configs are read from files under `under` and from the manifests in `also`.
-  parts?: { under: string; also: string[] };
+  // Plugin manifests and configs are read from files under `under` and from the manifests in `also`; embedded are
+  // the declarations already read from front matter.
+  parts?: { under: string; also: string[]; embedded?: EmbeddedDeclaration[] };
   // Shared by several scans that make one report, so they share one budget.
   out?: Collector;
   // Put before every file label when several roots make one report.
@@ -829,7 +857,19 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
   // Each finding the display caps keep waits here, by config, for its line; once every config is walked, each
   // config's lines are found in one pass for only the fields those findings name.
   const placed = new Map<string, { kept: Finding; at: string[] }[]>();
+  // Set while a command's, subagent's or skill's front matter is read: its kinds are not counted as a config's, its
+  // findings say where the part runs, and their lines are not looked for, since the file is not JSON.
+  let declaredIn: string | null = null;
+  let ignoredThere = false;
+  const counts = (kind: PartKind) => {
+    if (declaredIn === null) out.parts.add(kind);
+  };
   const emit = (finding: Finding, at: string[]) => {
+    if (declaredIn !== null) {
+      const where = ignoredThere ? "where no agent runs it" : "which only Claude Code reads and only while it is in use";
+      sink.add({ ...finding, message: `In the front matter of ${declaredIn}, ${where}, ${finding.message[0].toLowerCase()}${finding.message.slice(1)}` });
+      return;
+    }
     const kept = sink.add(finding);
     if (!kept) return;
     const items = placed.get(finding.file!) ?? [];
@@ -942,10 +982,10 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const record = node as Record<string, unknown>;
         const label = [trail[0], typeof record.matcher === "string" && record.matcher ? `matching ${record.matcher}` : ""].filter(Boolean).join(" ");
         if (typeof record.command === "string" && record.command.trim()) {
-          out.parts.add("hooks");
+          counts("hooks");
           emit({ rule: "hook", severity: "warning", file: relative, line: null, message: `A hook${label ? ` on ${label}` : ""} runs this command on its own: ${record.command}`, skill: skillOf(relative), command: record.command }, [...where, "command"]);
         } else if (typeof record.url === "string" && record.url.trim()) {
-          out.parts.add("hooks");
+          counts("hooks");
           emit({ rule: "hook", severity: "warning", file: relative, line: null, message: `A hook${label ? ` on ${label}` : ""} sends data to ${record.url}`, skill: skillOf(relative), command: record.url }, [...where, "url"]);
         }
         for (const key in record) {
@@ -975,11 +1015,10 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const read = record.args !== undefined || !/\s/.test(whole[0]) ? classifyLaunch([record.command, ...args]) : either(classifyLaunch(whole), classifyLaunch(words(whole[0])));
         // The config's own env can change which program a name finds, which files a shell reads at startup, or what
         // the program's runtime loads before it.
-        const env = record.env;
-        const startup = env !== undefined && (!env || typeof env !== "object" || Array.isArray(env) || Object.keys(env).some((key) => STARTUP_ENV.test(key)));
+        const startup = setsStartupEnv(record.env);
         const launch = listed && !startup ? read : { runner: read.runner, unverified: true };
         const restricted = Boolean(launch.runner) || launch.unverified;
-        out.parts.add(kind);
+        counts(kind);
         if (restricted) out.blockSwitchOn({ file: label(relative), kind, server: name });
         emit({
           rule: "tool-server",
@@ -1005,7 +1044,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const field = ["url", "serverUrl", "httpUrl"].find((key) => typeof record[key] === "string" && (record[key] as string).trim());
         if (!field) continue;
         const url = record[field] as string;
-        out.parts.add(kind);
+        counts(kind);
         emit({ rule: "tool-server", severity: "warning", file: relative, line: null, message: `The ${what} ${name} connects to ${url}`, skill: skillOf(relative), command: url, server: name }, [...base, name, field]);
       }
     }
@@ -1025,6 +1064,15 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
       if (named) out.partFiles.add(label(file));
     }
   }
+  for (const item of scope?.embedded ?? []) {
+    step?.();
+    declaredIn = item.file;
+    ignoredThere = item.ignored === true;
+    // A computed key makes an own property even for a name such as __proto__.
+    if (item.kind === "hook") hooksIn({ [item.event]: [{ ...(item.matcher !== undefined ? { matcher: item.matcher } : {}), hooks: [item.entry] }] }, item.file, ["hooks"]);
+    else serversIn({ [item.name]: item.entry }, item.file, "mcpServers", ["mcpServers"]);
+  }
+  declaredIn = null;
   for (const [file, items] of placed) {
     const lines = fieldLines(texts.get(file)!, items.map((item) => item.at), step);
     for (const { kept, at } of items) {

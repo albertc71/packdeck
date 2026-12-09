@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "notes": { "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/servers/notes.js"] },
+    "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"] },
+    "linter": { "command": "toolkit-lint-server", "args": ["--stdio"] },
+    "docs": { "type": "http", "url": "https://docs.example.com/mcp" }
+  }
+}

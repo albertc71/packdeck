@@ -89,4 +89,6 @@ You can repeat the fix until the checks pass. Saving then writes the checked fil
 
 - A build draft made through the `packdeck` command counts as agent-made. You save it with Save in the desktop app, or with `packdeck confirm` and its typed name when the app's Settings allow it, as [Build with your own agent](../README.md#build-with-your-own-agent) describes.
 - No profile holds it, so it is off until you add it to one.
-- A plugin's commands, subagents, hooks and tool servers are kept in the pack and listed by the checks; Packdeck switches only its skills.
+- A plugin's commands, subagents, hooks and tool servers are kept in the pack and listed by the checks; a profile that holds a built plugin whole carries them as [Plugin parts](plugin-parts.md) describes, hooks and tool servers only after their own yes.
+- A built plugin with commands, subagents, hooks or tool servers but no skills can be added to a profile whole; one holding only a manifest stays in the library.
+- The hooks and tool servers a skill's, command's or subagent's front matter declares are listed by the checks as an import's are, and a file a hook's or tool server's command names, refused or not, is never shared in a review or fix request.

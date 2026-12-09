@@ -38,7 +38,7 @@ An anchor, alias or tag is not read as text.
 
 ## Tool servers
 
-Hooks and tool servers are listed as warnings, each with the exact command it starts. Packdeck also keeps some tool servers from being switched on.
+Hooks and tool servers are listed as warnings, each with the exact command it starts, including those a kept command's, subagent's or skill's front matter declares, which say that only Claude Code runs a skill's hooks, while that skill is in use, and that no agent runs the rest. Packdeck also keeps some tool servers from being switched on.
 
 ### `switchOnBlocked`
 
@@ -96,13 +96,14 @@ Each pack that registers a folder is checked against its own boundary. So the sa
 
 ## Compatibility rules
 
-Each draft also stores compatibility rules for Claude Code, Codex, Antigravity and Grok Build. For every plugin part the draft holds (skills, commands, subagents, hooks, tool servers and language servers), it records whether the agent:
+Each draft also stores compatibility rules for Claude Code, Codex, Antigravity and Grok Build. For every kind of plugin part the draft holds (skills, commands, subagents, hooks, tool servers and language servers), it records whether the agent:
 
 - loads it;
 - loads it as a skill;
-- loads it only in its desktop app;
 - does not load it;
 - or is unconfirmed.
+
+It also records whether each kind runs code. An import draft counts the kinds Save keeps and the language servers it lists; a mix draft counts the kinds in the skill folders it offers. In an import draft, hooks only a skill's front matter declares are shown as loaded by Claude Code alone, and hooks or tool servers no agent runs from front matter are not counted; when a config declares that kind too, its rule stands with a note that those in front matter run only in Claude Code, and an agent that cannot load them fits only partly.
 
 ## Prompts
 
