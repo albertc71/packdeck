@@ -1,6 +1,6 @@
 // Ask: a private conversation that remembers. Each question is one request shown whole before it leaves, and the
 // conversation so far is part of that request, so what the AI sees is exactly what the person read. Conversations are
-// kept on this computer until the person forgets them, and nothing in an answer is ever run.
+// kept on this computer until the person deletes them (Forget only leaves the history so far out of later requests), and nothing in an answer is ever run.
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -37,7 +37,7 @@ export interface ConverseRequest {
   sha256: string;
   bytes: number;
   conversation: string | null;
-  // How many earlier messages the request carries, and how many names of skills.
+  // How many earlier messages the request carries, and how many skills are listed.
   history: number;
   library: number;
 }
@@ -96,7 +96,7 @@ function write(home: string, conversation: Conversation): void {
 }
 
 // What leaves: the person's words and the kept messages, with local paths replaced and a credential refusing the
-// request, and the names of their skills only when they chose to share them.
+// request, and a list of their skills (name, tags, short description) unless they switched it off.
 export function converseRequest(home: string, id: string | null, text: string, libraryNames: string[] | null): ConverseRequest {
   if (typeof text !== "string" || !text.trim()) throw new PackdeckError("write your question first");
   if (text.length > CONVERSATION_LIMITS.messageChars) throw new PackdeckError(`a message is at most ${CONVERSATION_LIMITS.messageChars} characters`);

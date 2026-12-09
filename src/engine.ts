@@ -438,8 +438,8 @@ export function openEngine(options: EngineOptions) {
     conversations: {
       list: () => listConversations(options.home),
       get: (id: string) => readConversation(options.home, id),
-      forget: (id: string) => forgetConversation(options.home, id),
-      remove: (id: string) => deleteConversation(options.home, id),
+      forget: (id: string) => withWriteLock(options.home, () => forgetConversation(options.home, id)),
+      remove: (id: string) => withWriteLock(options.home, () => deleteConversation(options.home, id)),
     },
     converseRequest(input: { conversation: string | null; text: string; library: boolean }) {
       return converseRequest(options.home, input.conversation, input.text, input.library ? libraryListing(options.home, engine.organizerSkills(), CONVERSATION_LIMITS.libraryNames) : null);
