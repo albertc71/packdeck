@@ -2665,9 +2665,10 @@ function rememberTomlArray(state: StateFile, file: string, text: string, section
   remember(state, file, `toml-present:${header}`, tableExists(text, header) ? "present" : "absent");
   const keyBefore = remember(state, file, `tarr-key:${section}/${key}`, tomlKeyExists(text, section, key) ? "present" : "absent");
   const items = tomlStringArrayItems(text, section, key);
-  for (const item of [...add, ...remove]) {
-    remember(state, file, `tarr:${section}.${key}/${item}`, items.some(({ value }) => value === item) ? "present" : "absent");
-  }
+  // Only an item this edit really adds or removes is journaled, so restore never touches one it did not change.
+  const held = (item: string) => items.some(({ value }) => value === item);
+  for (const item of add) if (!held(item)) remember(state, file, `tarr:${section}.${key}/${item}`, "absent");
+  for (const item of remove) if (held(item)) remember(state, file, `tarr:${section}.${key}/${item}`, "present");
   const literal = items.length > 0 && items.every((item) => item.literal);
   const edited = editTomlStringArray(text, section, key, add.map((value) => ({ value, literal })), remove);
   // A list Packdeck made and has emptied again is taken out rather than left as an empty one.

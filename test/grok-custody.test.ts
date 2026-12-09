@@ -136,3 +136,70 @@ test("a hook left in a Grok copy reached through a link inside Grok's own folder
   assert.ok(fs.existsSync(path.join(copy, "hooks", "hooks.json")), "an edited copy is left");
   assert.ok(report.effects.some((line) => line.includes(copy) && /hook/i.test(line)), `the real place is named: ${report.effects.join(" | ")}`);
 });
+
+test("an item that was already in a Grok list is journaled as nobody's change, so restore does not bring it back", (t) => {
+  const { engine, file, read } = setup(t, `${CONFIG}\n[plugins]\nenabled = ["${slug}"]\n`);
+  engine.on(profile);
+  fs.writeFileSync(file, read().replace(`["${slug}"]`, "[]"));
+  engine.restore();
+  assert.deepEqual(listed(read(), "plugins", "enabled"), []);
+});
+
+// Order of events for replacing a published folder: the earlier copy is set aside before the new one is moved in, the
+// new one is moved in before the settings are written, and a failure after either move puts the earlier copy back.
+function renames(t: TestContext): string[] {
+  const seen: string[] = [];
+  const original = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    const name = (place: fs.PathLike) => path.basename(String(place)).replace(/\.packdeck-[0-9a-f]+/, ".packdeck-TAG");
+    seen.push(`${name(from)} -> ${name(to)}`);
+    return original(from, to);
+  });
+  return seen;
+}
+
+test("replacing a published folder sets the old one aside, moves the new one in, and settles the aside after the settings", (t) => {
+  const { engine, pack } = setup(t);
+  engine.on(profile);
+  const seen = renames(t);
+  engine.addToProfile(profile, pack.id, "blast-radius");
+  const moves = seen.filter((line) => line.includes(".packdeck-TAG") && !line.startsWith("state"));
+  assert.deepEqual(moves, [`${slug} -> .${slug}.packdeck-TAG.old`, `.${slug}.packdeck-TAG -> ${slug}`]);
+});
+
+test("a failure after the old folder was set aside puts it back and leaves no staging folder", (t) => {
+  const { engine, pack, plugin } = setup(t);
+  engine.on(profile);
+  const original = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (path.basename(String(from)).startsWith(`.${slug}.packdeck-`) && !String(from).endsWith(".old") && path.basename(String(to)) === slug) throw new Error("disk full");
+    return original(from, to);
+  });
+  assert.throws(() => engine.addToProfile(profile, pack.id, "blast-radius"), /disk full/);
+  assert.deepEqual(fs.readdirSync(path.join(plugin, "skills")), ["tdd"]);
+  assert.deepEqual(fs.readdirSync(path.dirname(plugin)), [slug]);
+});
+
+test("restore leaves a plugin's setting in Grok's config when another folder has taken its place", (t) => {
+  const { engine, plugin, read } = setup(t);
+  engine.on(profile);
+  fs.rmSync(plugin, { recursive: true, force: true });
+  fs.mkdirSync(plugin);
+  fs.writeFileSync(path.join(plugin, "mine.txt"), "mine");
+  const lines = engine.restore();
+  assert.ok(fs.existsSync(path.join(plugin, "mine.txt")));
+  assert.deepEqual(listed(read(), "plugins", "enabled"), [slug]);
+  assert.match(lines.join("\n"), /is not one Packdeck published/);
+});
+
+test("a failed rollback names the folder it could not put back in the error", (t) => {
+  const { engine, pack } = setup(t);
+  engine.on(profile);
+  const original = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    const base = path.basename(String(from));
+    if (base.startsWith(`.${slug}.packdeck-`) && path.basename(String(to)) === slug) throw new Error("disk full");
+    return original(from, to);
+  });
+  assert.throws(() => engine.addToProfile(profile, pack.id, "blast-radius"), /disk full.*(could not put back|stays at)/s);
+});
