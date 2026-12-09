@@ -393,3 +393,19 @@ test("restore stops when the folder is replaced after its entries were read, and
   assert.equal(read(), before);
   assert.ok(fs.existsSync(path.join(plugin, "mine.txt")));
 });
+
+test("a route that runs through a file is unverified, not absent: switching off changes neither settings nor ownership", (t) => {
+  const { engine, homes, plugin, read } = setup(t);
+  engine.on(profile);
+  const before = read();
+  const plugins = path.join(homes.grok, "plugins");
+  fs.renameSync(plugins, `${plugins}-moved`);
+  fs.writeFileSync(plugins, "a file where the folder was");
+  engine.off(profile);
+  assert.equal(read(), before);
+  fs.rmSync(plugins);
+  fs.renameSync(`${plugins}-moved`, plugins);
+  assert.ok(fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")));
+  engine.off(profile);
+  assert.deepEqual(listed(read(), "plugins", "enabled"), []);
+});
