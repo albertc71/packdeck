@@ -19,6 +19,7 @@ export {
   RefreshCwIcon,
   ScanLineIcon,
   SearchIcon,
+  SendIcon,
   ShuffleIcon,
   ShieldIcon,
   SlidersHorizontalIcon,
