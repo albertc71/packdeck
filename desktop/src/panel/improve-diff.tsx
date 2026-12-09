@@ -15,6 +15,14 @@ type Diff = { name: string; from: { name: string; pack: string; mode: "improve" 
 const STATUS = { same: "Unchanged", changed: "Changed", added: "Added", removed: "Removed" } as const
 const SIDE = { removed: "bg-warning-soft text-warning-foreground", added: "bg-success-soft text-success-foreground", same: "" } as const
 
+// An ending is drawn as a boxed mark, never as characters, so that no file text, such as a typed ␍ or "[CRLF]", can
+// pass for one.
+const Mark = ({ end }: { end: string }) => <span data-ending={end} className="ml-1 rounded border px-1 text-muted-foreground">{end}</span>
+
+// A carriage return draws like a space or a line break on its own, so each one is marked where it stands.
+const withMarks = (text: string) => text.split(/(\r\n?)/).map((part, i) =>
+  part === "\r\n" ? <React.Fragment key={i}><Mark end="CRLF" />{"\n"}</React.Fragment> : part === "\r" ? <Mark key={i} end="CR" /> : part)
+
 // hash is the checked preview's hash: a new reply changes it, and the comparison is read again.
 // onShown names the hash of the comparison on screen, or null while none is, so Save is offered only for the build
 // whose comparison the person is looking at.
@@ -47,11 +55,11 @@ export function DiffCard({ id, hash, onShown }: { id: string; hash: string; onSh
                 <div role="row" key={i} className="grid grid-cols-2 border-t">
                   {(["left", "right"] as const).map((side) => {
                     const line = row[side]
-                    // A line kept as it is names its ending on both sides when the two differ.
+                    // "same" means the text lines up; its endings can still differ, and then each side names its own.
                     const ending = line ? line.end ?? (row.kind === "same" && row.left?.end !== row.right?.end ? "LF" : undefined) : undefined
                     return (
                       <div role="cell" key={side} className={`flex min-w-0 gap-2 px-2 py-px whitespace-pre-wrap [overflow-wrap:anywhere] ${line && row.kind !== "same" && (side === "left") === (row.kind === "removed") ? SIDE[row.kind] : ""}`}>
-                        <span className="w-8 shrink-0 text-right text-muted-foreground">{line?.n ?? ""}</span><span>{line?.text ?? ""}{ending ? <span className="ml-1.5 text-muted-foreground">[{ending}]</span> : null}</span>
+                        <span className="w-8 shrink-0 text-right text-muted-foreground">{line?.n ?? ""}</span><span>{withMarks(line?.text ?? "")}{ending ? <Mark end={ending} /> : null}</span>
                       </div>
                     )
                   })}
@@ -60,12 +68,12 @@ export function DiffCard({ id, hash, onShown }: { id: string; hash: string; onSh
             </div>
           ) : (
             <div className="px-2.5 py-1.5 text-muted-foreground">
-              <div>Too long to compare line by line, so both sides are shown whole. ␍ marks a Windows (CRLF) line ending.</div>
+              <div>Too long to compare line by line, so both sides are shown whole. A boxed CRLF is a Windows line ending and a boxed CR a lone carriage return; typed characters are never boxed.</div>
               <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
                 {([["original", file.sides?.before ?? ""], ["copy", file.sides?.after ?? ""]] as const).map(([side, text]) => (
                   <div key={side} className="min-w-0">
                     <div>{`The ${side} ${text.endsWith("\n") ? "ends with a" : "has no"} final line break.`}</div>
-                    <pre aria-label={`Whole ${side} ${file.path}`} className="max-h-72 overflow-auto whitespace-pre-wrap">{text.replaceAll("\r\n", "␍\n")}</pre>
+                    <pre aria-label={`Whole ${side} ${file.path}`} className="max-h-72 overflow-auto whitespace-pre-wrap">{withMarks(text)}</pre>
                   </div>
                 ))}
               </div>
