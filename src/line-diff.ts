@@ -1,11 +1,12 @@
 // A line diff laid out for a side-by-side view: each row has the line on the left (before), the line on the right
-// (after), or both when they are the same. Longest common subsequence, so a moved block shows as removed and added.
+// (after), or both when their text is the same; their endings can still differ. Longest common subsequence, so a moved
+// block shows as removed and added.
 // end is set only for a line that does not close with a plain line feed, so a changed line ending can be shown.
 export type DiffLine = { n: number; text: string; end?: "CRLF" | "no line break" };
 export type DiffRow = { kind: "same" | "removed" | "added"; left?: DiffLine; right?: DiffLine };
 
 // The table of a longest common subsequence takes lines squared in memory, so a file past this many lines on either
-// side is reported as too large for a diff rather than read.
+// side is not lined up; whoever shows it shows both texts whole instead.
 export const DIFF_MAX_LINES = 3000;
 
 // A final line break ends the last line; it does not start another.
