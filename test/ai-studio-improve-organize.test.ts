@@ -171,7 +171,8 @@ test("the Library Organizer sends names, bounded descriptions and fingerprints, 
   assert.throws(() => engine.organizerApply([{ key: target, add: ["testing"] }, { key: "nope:x", add: ["x"] }], request.sha256, 0, request.snapshot), /not in the request/);
   assert.deepEqual(loadTags(path.join(root, "library")), {}, "a refused pick leaves every tag as it was");
   engine.organizerApply([{ key: target, add: ["testing"] }], request.sha256, 0, request.snapshot);
-  assert.deepEqual(loadTags(path.join(root, "library"))[target], ["testing"]);
+  // Intent: only the picked tag lands, on exactly the picked key and no other.
+  assert.deepEqual(loadTags(path.join(root, "library")), { [target]: ["testing"] });
   assert.deepEqual(sendableAgents({ prompt: "organize", draft: "organize" }).sort(), ["claude", "codex", "grok"]);
 });
 
