@@ -67,6 +67,7 @@ The rest of this file is the reference: every command, the built-in checks, the 
 | [Built-in checks in full](docs/built-in-checks.md) | The longer blocker rules, tool servers, how a scan reads files, the prompts |
 | [AI routes and Send in detail](docs/ai-routes.md) | Send limits, accounts, and the Antigravity and Claude Code routes |
 | [Agent commands and Codex plugins](docs/agent-commands.md) | How agent commands are held and stopped, and which Codex plugins are Packdeck's |
+| [Plugin parts](docs/plugin-parts.md) | What each agent gets of a plugin's commands, subagents, hooks and tool servers, each part's yes, and how Restore removes them |
 
 ### Agents and folders
 
@@ -118,7 +119,8 @@ Packdeck keeps Windows line endings when it edits Claude Code and Codex settings
 - restores quarantined folders and links from `~/.packdeck/disabled`;
 - turns saved profiles off;
 - releases individual skill switches;
-- uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins)).
+- uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins));
+- takes back every yes for hooks and tool servers and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts)).
 
 If an earlier Packdeck version recorded Grok settings, restore refuses without changing settings until Grok restore is safe.
 
@@ -198,6 +200,9 @@ packdeck skill on <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath>
 packdeck skill off <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath>]
 packdeck setting single-skill-switch on
 packdeck setting single-skill-switch off
+packdeck parts [<profile>]
+packdeck parts allow <part-id>
+packdeck parts deny <part-id>
 packdeck restore
 ```
 
@@ -263,7 +268,7 @@ Packdeck says when each agent needs a reload or a new session after you:
 
 ### Importing from a link or folder
 
-`packdeck stage import` fetches a public source without an AI connection, inspects its pinned version and shows its skills, license file and recognised ignored plugin components.
+`packdeck stage import` fetches a public source without an AI connection, inspects its pinned version and shows its skills, license file and recognised plugin components. Saving keeps the commands, subagents, hooks and tool servers of each plugin that holds a chosen skill, as [Importing skills](docs/importing-skills.md) describes.
 
 It takes GitHub links and `owner/repo` shorthand, other public https Git repositories, `.zip`, `.tar.gz` and `.tgz` links, `SKILL.md` links, skills.sh pages, sites with an agent skills index, and plugin `marketplace.json` links. Use `stage folder` for a local folder.
 
@@ -293,7 +298,7 @@ After confirming:
 
 - A confirmed import is not activated.
 - A confirmed mix creates one new off profile and does not change its sources.
-- Manifest-only plugins are kept in the library and cannot be added to a profile.
+- A plugin with no skills and none of those parts is kept in the library and cannot be added to a profile; one with parts can be added whole.
 
 Cancelling:
 
@@ -404,6 +409,19 @@ Engine callers pass `{ person: true }`, and optionally the preview `hash` the pe
 
 This mark keeps an agent from saving its own draft as one of its ordinary steps; it is not a sandbox. A program that runs as you, an agent among them, can change your files, Packdeck's `settings.json` included. With the switch on, an agent that runs commands inside a terminal could type the name.
 
+## Plugin parts
+
+A profile that holds a pack whole also carries the pack's plugin parts. One generated plugin folder serves every agent, and each agent reads the parts it knows:
+
+- Commands go to Claude Code as commands; Codex and Antigravity get each command as a skill.
+- Subagents go to Claude Code and Antigravity.
+- Hooks and tool servers go to Claude Code, Codex and Antigravity only after their own yes, typed in a terminal with `packdeck parts allow <part-id>`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts, so a change to any of them needs a new yes.
+- Packdeck refuses a part that starts through a package runner or runs a program that is neither inside the pack nor installed on this computer.
+
+A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify.
+
+[Plugin parts](docs/plugin-parts.md) gives every rule: what each agent is given, front matter declarations, what is refused, how the agents' copies are checked, and what Restore does.
+
 ## Built-in checks
 
 Packdeck scans drafts and stores the findings on the draft. Nothing in the source runs during a scan.
@@ -443,7 +461,7 @@ Warnings never block saving:
 - broad `allowed-tools`
 - hidden HTML comments
 - a skill name already in the library
-- hooks and tool servers, each with the exact command it starts
+- hooks and tool servers, each with the exact command it starts, including those a kept command's, subagent's or skill's front matter declares
 
 A tool server started through a package runner such as `npx` or `uvx` is listed under `switchOnBlocked`, and Packdeck will not switch it on. One started in a way Packdeck cannot follow is listed there too and marked `unverified`. [Tool servers](docs/built-in-checks.md#tool-servers) lists every case.
 
@@ -532,8 +550,8 @@ These variables point Packdeck at other folders:
 | Skills folders | `PACKDECK_CLAUDE_SKILLS`, `PACKDECK_AGENTS_SKILLS`, `PACKDECK_GROK_SKILLS`, `PACKDECK_CODEX_SKILLS`, `PACKDECK_GEMINI_SKILLS`, `PACKDECK_CURSOR_SKILLS`, `PACKDECK_CURSOR_SYSTEM_SKILLS`, `PACKDECK_PI_SKILLS` |
 | Accounts | `PACKDECK_ACCOUNTS_HOME` |
 
-- Packdeck changes the home passed to Claude Code or Codex commands only when you set the matching `PACKDECK_*_HOME` override.
-- `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits, not the `agy` executable’s home.
+- Packdeck changes the home passed to Claude Code commands only when you set `PACKDECK_CLAUDE_HOME`. Codex's plugin install and removal, the only Codex commands Packdeck runs, always run with `CODEX_HOME` set to the Codex home whose settings Packdeck wrote, as that home resolves, whether or not `PACKDECK_CODEX_HOME` is set.
+- `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits, not the `agy` executable’s home, so while it points anywhere but the Antigravity home under your home folder, Packdeck does not run `agy` and reports each command it left out as a failure.
 - `PACKDECK_GROK_HOME` selects the Grok skill scan without writing `grok/config.toml`. `--harness grok`, `packdeck pack on|off installed:grok`, or toggling in the Skills tab toggles Grok skills via `~/.packdeck/disabled` quarantine.
 - Extra folders added in Settings are stored in `customSkillRoots` and scanned alongside the built-in harness folders.
 - Use `PACKDECK_REGISTER_CLI=0` to apply settings without invoking the agents.
@@ -549,7 +567,7 @@ Each `git` command Packdeck runs to add a GitHub pack, and each `claude`, `codex
 
 ### Installed plugins
 
-Packdeck switches an installed plugin in Claude Code, Codex, and Antigravity when a profile holds that pack as a whole pack, even beside other members. The installed plugin is on only when a profile that holds only that pack is on.
+Packdeck switches an installed plugin in Claude Code, Codex, and Antigravity when a profile holds that pack as a whole pack, even beside other members. The installed plugin is on only when a profile that holds only that pack is on, however many times the profile lists it whole.
 
 `single-skill-switch` is off by default, so a profile that holds single skills from the pack does not switch the installed plugin.
 
