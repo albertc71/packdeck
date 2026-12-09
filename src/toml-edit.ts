@@ -144,10 +144,16 @@ function removeArrayItem(raw: string, value: string): string {
   const after = raw.slice(item.end, lineEndAt < 0 ? raw.length : lineEndAt);
   // A lone item on its line, with only its comma and its own comment after it, goes with its whole line.
   if (lineStart > 0 && /^[ \t]*$/.test(raw.slice(lineStart, item.start)) && /^[ \t]*,?[ \t]*(?:#[^\r\n]*)?\r?$/.test(after) && lineEndAt >= 0) {
+    const ownComma = /^[ \t]*,[ \t]*(?:#[^\r\n]*)?\r?(?:\n|$)/.exec(raw.slice(lineEndAt + 1));
+    if (!/,/.test(after) && ownComma) return raw.slice(0, lineStart) + raw.slice(lineEndAt + 1 + ownComma[0].length);
     return raw.slice(0, lineStart) + raw.slice(lineEndAt + 1);
   }
-  const comma = /^[ \t]*,[ \t]*/.exec(raw.slice(item.end));
-  if (comma) return raw.slice(0, item.start) + raw.slice(item.end + comma[0].length);
+  const commaAt = nextComma(raw, item.end);
+  if (commaAt >= 0) {
+    const between = raw.slice(item.end, commaAt);
+    const after = raw.slice(commaAt + 1).replace(/^[ \t]+/, "");
+    return raw.slice(0, item.start) + (between.trim() === "" ? "" : between) + after;
+  }
   if (at > 0) {
     // Only the comma that separated it from the item before goes; a comment between the two stays.
     const before = items[at - 1].end;
@@ -156,6 +162,18 @@ function removeArrayItem(raw: string, value: string): string {
     return raw.slice(0, commaAt) + (kept.trim() === "" ? "" : kept) + raw.slice(item.end);
   }
   return raw.slice(0, item.start) + raw.slice(item.end);
+}
+
+// The comma after an item, which may sit on a line of its own, skipping whitespace and comments; -1 when none follows.
+function nextComma(raw: string, from: number): number {
+  for (let at = from; at < raw.length; at += 1) {
+    if (raw[at] === "#") {
+      const lineEnd = raw.indexOf("\n", at);
+      at = lineEnd < 0 ? raw.length : lineEnd;
+    } else if (raw[at] === ",") return at;
+    else if (!/\s/.test(raw[at])) return -1;
+  }
+  return -1;
 }
 
 // Where the comma between two items is, skipping a comment that may hold commas of its own.
@@ -183,11 +201,12 @@ function appendArrayItem(raw: string, spelling: string, newline: string): string
   const lineStart = raw.lastIndexOf("\n", last.start - 1) + 1;
   const indentText = raw.slice(lineStart, last.start);
   const ownLine = lineStart > 0 && /^[ \t]*$/.test(indentText);
-  const comma = /^[ \t]*,/.exec(raw.slice(last.end));
+  const commaAt = nextComma(raw, last.end);
+  const comma = commaAt >= 0;
   // A closing bracket on the item's own line takes the new item before it, never after it.
   const closesHere = !raw.slice(last.end, close).includes("\n");
   if (!ownLine || closesHere) return raw.slice(0, last.end) + `, ${spelling}` + raw.slice(last.end);
-  const lineEndAt = raw.indexOf("\n", last.end);
+  const lineEndAt = raw.indexOf("\n", comma ? commaAt : last.end);
   const eol = lineEndAt < 0 ? raw.length : lineEndAt;
   const crlf = eol > 0 && raw[eol - 1] === "\r";
   const stop = crlf ? eol - 1 : eol;
@@ -303,15 +322,33 @@ function findTable(text: string, header: string): TableBlock | null {
   return null;
 }
 
+const assignmentStart = /^([ \t]*)("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*=[ \t]*/;
+
+function keyName(spelling: string): string | null {
+  try {
+    return unquote(spelling);
+  } catch {
+    return null;
+  }
+}
+
+// A key is matched by what it names, however it is spelled, and only on a line that is not inside a multiline string.
 function findAssignment(body: string, key: string): { start: number; end: number; indent: string; raw: string } | null {
-  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(`(^|\\n)([ \\t]*)(?:${escaped}|"${escaped}"|'${escaped}')[ \\t]*=[ \\t]*`);
-  const found = pattern.exec(body);
-  if (!found) return null;
-  const start = found.index + found[1].length;
-  const valueStart = start + found[0].length - found[1].length;
-  const raw = readTomlValue(body, valueStart);
-  return { start, end: valueStart + raw.length, indent: found[2], raw };
+  let quote: MultilineQuote = null;
+  for (let start = 0; start <= body.length; ) {
+    const lineEnd = body.indexOf("\n", start);
+    const line = body.slice(start, lineEnd < 0 ? body.length : lineEnd);
+    const found = quote === null ? assignmentStart.exec(line) : null;
+    if (found && keyName(found[2]) === key) {
+      const valueStart = start + found[0].length;
+      const raw = readTomlValue(body, valueStart);
+      return { start, end: valueStart + raw.length, indent: found[1], raw };
+    }
+    quote = multilineQuoteAfter(line, quote);
+    if (lineEnd < 0) break;
+    start = lineEnd + 1;
+  }
+  return null;
 }
 
 // The array boundary and item reader must agree on which brackets and quotes are data.

@@ -84,7 +84,7 @@ test("Codex switches the selected skill under a spaced, commented array header",
   assert.equal(fs.readFileSync(file, "utf8"), before);
 });
 
-test("Grok settings protection leaves decorated tables unchanged", (t) => {
+test("Grok switches a skill off inside decorated tables, leaving their headers and comments as written", (t) => {
   const { engine, homes, pack } = setup(t);
   const fixture = settingsFixture("grok-config.toml", "\n");
   const plugins = "\uFEFF[plugins ] # Local plugins";
@@ -93,7 +93,7 @@ test("Grok settings protection leaves decorated tables unchanged", (t) => {
   const file = writeConfig(homes.grok, before);
 
   engine.skillSwitch("tdd", false, pack.id);
-  assert.equal(fs.readFileSync(file, "utf8"), before);
+  assert.equal(fs.readFileSync(file, "utf8"), `${plugins}\n\n${skills}\ndisabled = ["tdd"]\n\n${fixture}`);
 
   engine.restore();
   assert.equal(fs.readFileSync(file, "utf8"), before);
