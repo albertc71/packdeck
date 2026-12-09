@@ -30,7 +30,9 @@ export interface AccountSummary {
   expires: number;
 }
 
-const LOCK_WAIT_MS = 60_000;
+// A claim on a sign-in's lock is made before its wait starts, so a claim that gives up waiting is never removed
+// sooner than this long after it was made.
+export const LOCK_WAIT_MS = 60_000;
 const LOCK_POLL_MS = 50;
 
 // Packdeck's own sign-ins live here, never in the library: the library is shared with agents and copied into
