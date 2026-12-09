@@ -180,7 +180,7 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.tags.batch": ({ keys, add, remove, set }: { keys: string[]; add?: string[]; remove?: string[]; set?: string[] }) =>
       engine.batchTags(keys, { add, remove, set }),
     "packdeck.profile.remove": ({ name, pack, skill }: { name: string; pack: string; skill?: string }) => engine.removeFromProfile(name, pack, skill),
-    "packdeck.pack.remove": ({ pack }: { pack: string }) => { engine.removePack(pack); return { removed: true }; },
+    "packdeck.pack.remove": ({ pack }: { pack: string }) => { const effects = engine.removePack(pack); return { removed: true, effects }; },
     "packdeck.fingerprint": () => engine.fingerprint(),
     "packdeck.profile.switch": ({ name, enabled }: { name: string; enabled: boolean }) => enabled ? engine.on(name) : engine.off(name),
     "packdeck.profile.allOff": () => engine.allProfilesOff(),
@@ -194,7 +194,7 @@ export function createPanelRequests(engine = engineFromEnv()) {
     "packdeck.setting.agentDraftSave": ({ mode }: { mode: "app" | "typed-name" }) => engine.setAgentDraftSave(mode),
     "packdeck.read": ({ pack, skill, file, relativePath }: { pack: string; skill: string; file?: string; relativePath?: string }) =>
       engine.read(pack, skill, file, relativePath),
-    "packdeck.restore": () => { engine.restore(); return { restored: true, effects: EFFECTS }; },
+    "packdeck.restore": () => ({ restored: true, effects: [...EFFECTS, ...engine.restore()] }),
     // Drafts: build with AI, review a link or folder, mix profiles, and save. A reply is the pasted text, parsed
     // strictly by the engine. Each draft staged here gets a thread that keeps its requests and replies.
     "packdeck.draft.build": ({ text, agents, kind }: { text: string; agents: string[]; kind: string }) => {

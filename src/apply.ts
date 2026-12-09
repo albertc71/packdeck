@@ -1,14 +1,15 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
-import { insideRoot, configHarnessesForRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
+import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
+import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
-import { restoreAllQuarantined } from "./quarantine.ts";
-import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills, removeTree, saveState } from "./store.ts";
+import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
 import { assignmentValue, removeAssignment, skillsConfigValue, tableExists, tableIsEmpty, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
-import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export const EFFECTS = [
   "Claude Code: run /reload-plugins",
@@ -18,7 +19,9 @@ export const EFFECTS = [
 ];
 
 const writes = Symbol("agent settings writes");
-type SettingsWrite = { file: string; before: string | null; after: string | null };
+// confirm is the check the write passed just before it, run again before the write is undone, so rollback writes a
+// file only where the write itself would have.
+type SettingsWrite = { file: string; before: string | null; after: string | null; confirm?: () => void };
 
 export interface ApplyOptions {
   [writes]?: SettingsWrite[];
@@ -27,6 +30,8 @@ export interface ApplyOptions {
   beforeWrite?: (file: string) => void;
   registerWithCli?: boolean;
   runner?: CommandRunner;
+  // False when agy would change an Antigravity home other than the one Packdeck checks; unset means it does not.
+  agyOpensCheckedHome?: boolean;
 }
 
 export function clashes(home: string, profiles = loadProfiles(home)): Clash[] {
@@ -47,7 +52,7 @@ export function clashes(home: string, profiles = loadProfiles(home)): Clash[] {
 export function apply(
   home: string,
   options: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[] },
 ): ApplyReport {
   assertCommandsStopped(home);
   const profiles = pending?.profiles ?? loadProfiles(home);
@@ -60,29 +65,46 @@ export function apply(
     path.join(options.homes.gemini, "config.json"),
     path.join(options.homes.gemini, "skills.json"),
   ]);
-  const codex = path.join(options.homes.codex, "config.toml");
-  if (options.registerWithCli && options.runner) {
-    for (const profile of profiles) {
-      const slug = pluginSlug(profile.name);
-      const id = `${slug}@packdeck`;
-      if (hasCodexVersion(options.homes.codex, slug) && !ownsCodexCopy(state.files[codex], options.homes.codex, id)) {
-        throw new PackdeckError(
-          `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck switches nothing with agent commands on while it stays; ${codexChoices(options.homes.codex, id)}`,
-        );
-      }
-    }
-  }
-  const marketplace = writeMarketplace(home, profiles, packs);
-  for (const profile of profiles) writeProfilePlugin(home, profile, packs);
+  rememberHomes(state, options.homes);
+  assertCodexCopiesOwned(options, state, bookKey(path.join(options.homes.codex, "config.toml")), profiles);
+  // The yeses to write with are passed here by a switch, which has already saved them: a yes given is on record before
+  // an agent can run its part, and a yes taken back is withdrawn before any plugin leaves it.
+  const approvals = pending?.approvals ?? loadApprovals(home);
+  const inventory: Inventory = new Map();
   const singleSkillSwitch = loadSettings(home).singleSkillSwitch === "on";
   let released: ReturnType<typeof releasePlugins>;
+  let codexPlace = "";
+  let marketplace: string;
+  let notices: string[];
+  // An Antigravity copy Packdeck did not install is left as it is: neither installed over nor switched on or off. It
+  // is checked again right before each change to it or its setting, since the steps before take time and the copy may
+  // be replaced meanwhile; one found foreign stays so for the rest of the switch.
+  const foreignNotices: string[] = [];
+  const foreign = new Set<string>();
+  // The Antigravity home's place as the switch starts: every check, command and record of its copies is for it.
+  const gemini = placeKey(options.homes.gemini);
+  const mayChange = (slug: string) => {
+    if (foreign.has(slug)) return false;
+    const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
+    if (refusal) {
+      foreign.add(slug);
+      foreignNotices.push(refusal);
+    }
+    return refusal === null;
+  };
+  for (const profile of profiles) mayChange(pluginSlug(profile.name));
   try {
+    // Inside the rollback: when one plugin or the settings cannot be written, every plugin is written again from the
+    // saved profiles and yeses.
+    marketplace = writeMarketplace(home, profiles, packs);
+    notices = profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory));
     released = settingsTransaction(home, options, (writeOptions) => {
       state.takeovers = discoverTakeovers(options.homes, packs);
       const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
-        ? releasePlugins(home, writeOptions, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch)
+        ? releasePlugins(home, writeOptions, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange)
         : [];
-      writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch);
+      codexPlace = writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange);
+      rememberHomes(state, options.homes);
       saveState(home, state);
       return released;
     });
@@ -90,41 +112,562 @@ export function apply(
     try {
       const saved = loadProfiles(home);
       writeMarketplace(home, saved, packs);
-      for (const profile of saved) writeProfilePlugin(home, profile, packs);
+      for (const profile of saved) writeProfilePlugin(home, profile, packs, loadApprovals(home));
     } catch (rebuildError) {
       throw new AggregateError([error, rebuildError], `Could not restore generated profiles: ${errorMessage(error)}; ${errorMessage(rebuildError)}`);
     }
     throw error;
   }
-  const notices: string[] = [];
   const commands =
     options.registerWithCli && options.runner
       ? [
-          ...registerCodex(home, options.homes.codex, state, options.runner, profiles, singleSkillSwitch, notices),
-          ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch),
-          ...released.map(({ command, id, enabled }) =>
-            runAgentCommand(options.runner!, command, ["plugin", enabled ? "enable" : "disable", id]),
+          ...registerCodex(home, codexPlace, state, options.runner, profiles, singleSkillSwitch, notices, options.allowRoots, marketplace),
+          ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch, {
+            mayChange,
+            // One Packdeck has just installed is recorded as its own, and saved at once, whatever the commands after do.
+            installed: (slug) => {
+              const checked = checkedCopy(options.homes.gemini, gemini, slug);
+              if ("fault" in checked) {
+                const where = path.join(gemini, "plugins", slug);
+                foreignNotices.push(checked.absent ? missingAfterInstall(where) : uncheckedAfterInstall(where, checked.fault));
+                return;
+              }
+              const copy = checked.copy;
+              const left = antigravityCopy(copy);
+              if (left) {
+                state.antigravityCopies = { ...state.antigravityCopies, [copyKey(copy)]: left };
+                saveState(home, state);
+              } else foreignNotices.push(`Antigravity's copy at ${copy} could not be read after its install, so Packdeck does not count it as its own; it may still run hooks or tool servers`);
+            },
+          }),
+          ...released.flatMap(({ command, id, enabled }) =>
+            command === "agy" && !mayChange(id) ? [] : [runAgentCommand(options.runner!, command, ["plugin", enabled ? "enable" : "disable", id])],
           ),
         ]
       : [];
-  return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices], commands };
+  // The commands above record each Antigravity copy Packdeck installed, the only kind a later switch or restore installs over.
+  if (options.runner && options.registerWithCli) {
+    rememberHomes(state, options.homes);
+    saveState(home, state);
+  }
+  return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...notices, ...foreignNotices, ...stillActive(home, options.homes, approvals, inventory, profiles)], commands };
 }
 
-export function restore(home: string, options: ApplyOptions): Array<{ entry: QuarantineEntry; error: string }> {
-  assertCommandsStopped(home);
-  const state = loadState(home);
-  if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
-    throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored");
+// Notices naming each agent copy that still holds a hook or tool server without a current yes.
+// A switch, removal or deny has already taken effect when this runs, so an audit that fails is named beside that
+// result rather than hiding it.
+// unverified names generated plugins Restore left at their names because it could not verify them: what they hold is
+// named, never with advice to remove or reinstall them. unfinished names each folder Restore began to change and did
+// not finish - a generated plugin it stopped in, or the whole generated plugins folder when it stopped before it had
+// looked at every plugin there - so nothing in it is said to be left as it was, and each is named whether or not the
+// audit finds anything in it.
+export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], verified?: Verified[], unverified: string[] = [], unfinished: string[] = []): string[] {
+  const unfinishedLines = unfinished.map((folder) => `Packdeck did not finish rewriting or checking ${folder}; parts of it may have been changed and it may still hold hooks or tool servers`);
+  try {
+    const items = activeCopies(home, homes, approvals, inventory, profiles);
+    if (verified === undefined) return items.map(activeLine);
+    return [...restoreLines(items, verified, unverified, unfinished), ...unfinishedLines];
+  } catch (error) {
+    // The generated plugins Restore left are named without the audit, which is what failed.
+    return [`the agents' copies could not be checked: ${errorMessage(error)}`, ...unverified.map((folder) => `Packdeck left ${folder} as it is, since it could not verify it as what Packdeck published there; it may still hold hooks or tool servers`), ...unfinishedLines];
   }
-  assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path));
+}
+
+// What Restore says about each copy the audit found, given the plugins it verified, the generated plugins it left and
+// those it did not finish.
+export function restoreLines(items: ReturnType<typeof activeCopies>, verified: Verified[], unverified: string[], unfinished: string[]): string[] {
+  // Restore passes the copies it verified a plugin for. Each is checked again here, after the audit, and only a copy
+  // the audit found still holding a part, with its plugin still the clean one, is told to be reinstalled; a location
+  // the audit could not check is only said to be unchecked, and any other copy is only said to be left.
+  const inside = (item: { where: string; copy?: string }, folder: string) => (item.copy !== undefined && path.resolve(item.copy) === path.resolve(folder)) || path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep);
+  // The same folder under another spelling, such as another letter case or a short name on a volume that accepts both:
+  // the place or a folder it is in is that very folder on disk, reached without a link, so a sibling that only differs
+  // in case on a volume that tells case apart is not taken for it. unchecked when no folder on the way is that folder
+  // but at least one could not be told apart from it.
+  const underAlias = (item: { where: string; copy?: string }, folder: string): "same" | "different" | "unchecked" => {
+    let answer: "same" | "different" | "unchecked" = "different";
+    for (const place of [item.copy, item.where]) {
+      if (place === undefined) continue;
+      for (let at = path.resolve(place); ; at = path.dirname(at)) {
+        const one = folderSpelling(at, path.resolve(folder));
+        if (one === "same") return "same";
+        if (one === "unchecked") answer = "unchecked";
+        if (path.dirname(at) === at) break;
+      }
+    }
+    return answer;
+  };
+  // Each row is placed once against the folders Restore left or did not finish, and that one answer decides both its
+  // line and its part in the advice: looked up twice, a folder that could not be looked at the first time and could the
+  // second would leave a row in neither. A copy's advice then takes all of its rows, since rows placed on their own can
+  // still come apart when one look fails.
+  const placeIn = (item: { where: string; copy?: string }, folders: string[]): "in" | "maybe" | "out" => {
+    let answer: "in" | "maybe" | "out" = "out";
+    for (const folder of folders) {
+      if (inside(item, folder)) return "in";
+      const one = underAlias(item, folder);
+      if (one === "same") return "in";
+      if (one === "unchecked") answer = "maybe";
+    }
+    return answer;
+  };
+  const placed = new Map(items.map((item) => [item, { unfinished: placeIn(item, unfinished), left: placeIn(item, unverified) }]));
+  const settled = (item: (typeof items)[number]) => placed.get(item)!.unfinished === "out" && placed.get(item)!.left === "out";
+  // A copy is told to be reinstalled, by the command or in general, only when its plugin and home still check out and
+  // every row the audit found for it was read; for any other the rows are only named.
+  const ready = verified.filter((entry) => entry.ok());
+  const whole = ready.filter((entry) => entry.native).filter((entry) => items.filter((item) => inside(item, entry.copy)).every((item) => !item.unverified && settled(item)));
+  const advice = whole.flatMap((entry) => (entry.advice !== undefined && items.some((item) => inside(item, entry.copy)) ? [entry.advice] : []));
+  // A copy with a row that could not be read is not told to be removed on the strength of its readable rows; rows
+  // belong to the copy the audit found them in.
+  const groupOf = (item: { where: string; copy?: string }) => item.copy ?? item.where;
+  const unreadable = new Set(items.filter((item) => item.unverified).map(groupOf));
+  // Likewise a copy with a row in, or perhaps in, a generated plugin Restore left or did not finish gets no removal
+  // advice on any row: each row is placed on its own, so one look that failed can place a copy's rows apart.
+  const held = new Set(items.filter((item) => !settled(item)).map(groupOf));
+  const lines = items.map((item) => {
+    if (item.unverified) return `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds`;
+    if (item.kept) return keptLine(item);
+    const { unfinished: partly, left } = placed.get(item)!;
+    if (partly === "in" && left !== "in") return `${item.id} is still in ${item.where}; Packdeck did not finish rewriting the generated plugin it is in, so it gives no advice for it`;
+    if (partly === "maybe" && left !== "in") return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is in a generated plugin it did not finish rewriting, so it gives no advice for it`;
+    if (left === "in") return `${item.id} is still in ${item.where}; Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there`;
+    if (left === "maybe") return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is a generated plugin it left as it is, so it gives no advice for it`;
+    if (whole.some((entry) => inside(item, entry.copy))) return activeLine(item);
+    if (verified.some((entry) => inside(item, entry.copy))) return `${item.id} is still in ${item.where}`;
+    return unreadable.has(groupOf(item)) || held.has(groupOf(item)) ? `${item.id} is still in ${item.where}` : bareLine(item);
+  });
+  return [...advice, ...lines];
+}
+
+const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+
+// Copies a file in chunks and takes its digest from those bytes as they are written, so nothing is read a second time.
+// What a plugin's copied files add up to is charged to budget, and past the verification limit the file is still copied
+// but is given a digest no real file has, so Restore refuses a plugin it could not verify under its own limit.
+// exact, when given, receives the file's real digest and length whatever the limit. create, when given, opens the copy
+// in place of the default open, which writes over a file already there.
+export function copyDigest(from: string, to: string, budget: { bytes: number }, beforeOpen?: () => void, exact?: { sum: string; len: number }, create?: () => number): string {
+  const hash = createHash("sha256");
+  const whole = createHash("sha256");
+  let length = 0;
+  const chunk = Buffer.alloc(1 << 16);
+  let over = false;
+  const named = fs.lstatSync(from, { bigint: true });
+  if (!named.isFile()) throw new PackdeckError(`${from} is not a plain file, so Packdeck did not copy it`);
+  const input = fs.openSync(from, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fs.fstatSync(input, { bigint: true });
+    if (!opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) throw new PackdeckError(`${from} changed while it was opened, so Packdeck did not copy it`);
+    beforeOpen?.();
+    const output = create ? create() : fs.openSync(to, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0), 0o666);
+    try {
+      fs.fchmodSync(output, fs.fstatSync(input).mode & 0o7777);
+      for (let n = fs.readSync(input, chunk, 0, chunk.length, null); n > 0; n = fs.readSync(input, chunk, 0, chunk.length, null)) {
+        for (let done = 0; done < n; ) done += fs.writeSync(output, chunk, done, n - done);
+        budget.bytes += n;
+        length += n;
+        if (exact) whole.update(chunk.subarray(0, n));
+        if (budget.bytes > SOURCE_LIMITS.bytes) over = true;
+        else hash.update(chunk.subarray(0, n));
+      }
+    } finally {
+      fs.closeSync(output);
+    }
+  } finally {
+    fs.closeSync(input);
+  }
+  if (exact) {
+    exact.sum = whole.digest("hex");
+    exact.len = length;
+  }
+  return over ? "over the verification limit" : hash.digest("hex");
+}
+
+// A copy restore verified a plugin for, and whether that plugin is still the clean one Packdeck wrote.
+export type Verified = { copy: string; ok: () => boolean; native: boolean; advice?: string };
+
+// A copy restore verified no plugin to replace it with is not told to be reinstalled.
+// What is at the name a write builds a generated plugin under is no copy agents load, so no one is told to remove it;
+// it is named by that name alone, since Packdeck does not look at what it is. One Packdeck could not compare
+// with the writer's spelling may be such a name, and is said to be one it could not check; that mark is apart from the
+// unverified one of a copy the audit could not read, so it never holds a yes back or changes Restore's advice.
+const keptLine = ({ id, where, unchecked }: { id: string; where: string; unchecked?: true }) =>
+  unchecked
+    ? `${where} may be ${id}, which Packdeck could not check; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`
+    : `${where} is ${id}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`;
+
+const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
+
+// A settings file Restore could not read is named apart from the yeses, which it took back before reading anything,
+// and so is all the cleanup it then left: without the file Restore cannot know which plugins and copies it may change.
+const unreadSettings = (what: string, error: unknown) =>
+  new PackdeckError(`every yes for hooks and tool servers was taken back, but Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))}); Packdeck did not check or clean its generated plugins or the agents' copies and settings`);
+
+export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
+
+// Returns notices for agent copies that still hold a hook or tool server, and the profiles Restore checked and worked
+// from, which the caller holds its own later steps to. optionsFor gives the homes and the places
+// Restore may write from the settings it reads under the lock, never from the ones read when Packdeck opened.
+export function restore(home: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions): { notices: string[]; profiles: Profile[]; version: string | null } {
+  assertCommandsStopped(home);
+  // Packdeck's home as it resolves before the writer publishes anything: the plugin is written, read and handed to agy by
+  // this route, and a home that leads elsewhere by then is no source.
+  const homePlace = placeKey(home);
+  // Every yes is withdrawn on record first, before any other file is read, so neither a failure on the way nor a record
+  // that cannot be read can bring a part back with a later switch; Claude Code loads Packdeck's plugins where they are,
+  // so every hook and tool server leaves them next. Both touch only Packdeck's own home, so they come before the Grok
+  // refusals, which stop only the agents' settings and copies.
+  saveApprovals(home, []);
+  // Every file the cleanup depends on is read now, under the write lock, so a file that became unreadable after
+  // Packdeck opened is found before anything else is changed.
+  const read = <T>(what: string, load: () => T): T => {
+    try {
+      return load();
+    } catch (error) {
+      throw unreadSettings(what, error);
+    }
+  };
+  const options = optionsFor(read("its settings", () => loadSettings(home)));
+  // The profiles read here are the ones the rewrite and the audit work from, so neither reads them a second time.
+  const { profiles, version } = read("its profiles", () => readProfiles(home));
+  const state = read("its record of the agent settings it changed", () => loadState(home));
+  const inventory: Inventory = new Map();
+  const kept = new Map<string, Map<string, Buffer | string>>();
+  const verified: Verified[] = [];
+  // Generated plugins left at their names because Packdeck could not verify them as the plugins it published; the audits
+  // name what they still hold without telling anyone to remove them.
+  const unverified: string[] = [];
+  // Generated plugins Restore began to change and then refused to go on with; never said to be left as they were.
+  const unfinished: string[] = [];
+  const unrouted: string[] = [];
+  // Filled by cleanAll as it goes, so a later failure still carries what it had already observed.
+  const cleaned: string[] = [];
+  // Nothing is written through a link or a home that moved: the generated plugins would be changed where they are not.
+  const plugins = path.join(homePlace, "generated", "marketplace", "plugins");
+  // False until the rewrite has looked at every generated plugin: a failure before then may leave some plugins changed
+  // and others never checked, so the folder is named as not finished, never with advice to remove what is in it.
+  let rewritten = false;
+  try {
+    // Each plugin folder, and each place in it or in Packdeck's record that Restore reads or changes, checked where it is
+    // used. null when the route is plain; otherwise the cause restore names: a moved home, or a link or an unreadable route.
+    // seen receives, for every place a walk that accepted the route passed, what it found there or that it found it missing.
+    const allows = (slug: string, place?: string, seen?: RouteSeen): RouteCause | null => {
+      const now = resolvedPlace(home);
+      if (now === null) return "unchecked";
+      if (now !== homePlace) return "moved";
+      const watch: RouteWatch | undefined = seen && ((where, stat) => {
+        const one = stat ?? "absent";
+        const list = seen.places?.get(where);
+        if (list) list.push(one);
+        else seen.places?.set(where, [one]);
+      });
+      const plain = (target: string) => missingPlainly(target, homePlace, watch) || routeLeaf(target, homePlace, watch) !== null;
+      return [path.join(plugins, slug), ...(place === undefined ? [] : [place])].every(plain) ? null : "link";
+    };
+    const absent = (slug: string) => resolvedPlace(home) === homePlace && missingPlainly(path.join(plugins, slug), homePlace);
+    const skipped: string[] = [];
+    try {
+      writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped, unverified, unfinished, notices: unrouted, profiles });
+      rewritten = true;
+    } finally {
+      // Kept through a failing rewrite too, so no exit says the generated plugins are clean after a skipped one. Each
+      // plugin named says why Packdeck stopped and, for one it had begun to change, what it had changed and what not.
+      if (skipped.length > 0) unrouted.push(`Packdeck did not finish rewriting its generated plugins ${skipped.join(", ")}; every yes was taken back, but they may still hold hooks or tool servers`);
+    }
+    if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
+      throw new PackdeckError(`Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, while every yes was taken back${unrouted.length > 0 ? `; ${unrouted.join("; ")}` : " and Packdeck's generated plugins hold no hooks or tool servers"}`);
+    }
+    // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind
+    // a link that leads nowhere, is named by restore.
+    assertGrokSettingsProtected(options, Object.values(state.files).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
+    return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, verified, cleaned, unverified, profiles, unfinished)], profiles, version };
+  } catch (error) {
+    const left = stillActive(home, options.homes, [], new Map(), profiles, verified, unverified, rewritten ? unfinished : [...unfinished, plugins]);
+    const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
+    if (said.length + left.length > 0 && error instanceof Error) error.message += `; ${[...said, ...left].join("; ")}`;
+    // Every yes went before anything could fail, and a failure says so apart from the cleanup it stopped.
+    if (error instanceof Error && !error.message.includes("every yes")) error.message = `every yes for hooks and tool servers was taken back, but Restore stopped before it finished: ${error.message}`;
+    throw error;
+  }
+}
+
+function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, verified: Verified[], notices: string[], unverified: string[] = [], profiles?: Profile[], unfinished: string[] = []): string[] {
+  // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
+  // wrote and not from the disk after; a copy holding exactly that is clean, and a copy holding anything else, a
+  // changed or moved reference included, is not. No entry from the writer, or one that cannot be read, is no verified
+  // source: it excuses nothing, the copy is still checked, and Antigravity is not sent to install from it.
+  const baseline = new Map<string, { expected: Payload; problem: string | null }>();
+  const keptFor = (slug: string) => {
+    let kept = baseline.get(slug);
+    if (!kept) {
+      const files = written.get(slug);
+      const read = files ? readPayload(filesSource(new Map([...files].filter((entry): entry is [string, Buffer] => Buffer.isBuffer(entry[1]))))) : null;
+      const problem = !read ? `Packdeck wrote no plugin ${slug} to replace it with` : read.unreadable.length > 0 ? `Packdeck could not read ${read.unreadable.map((item) => item.file).join(", ")} as it wrote ${slug}` : null;
+      const references = read && !problem ? read.declarations.filter((item) => item.reference) : [];
+      kept = { expected: { declarations: references, files: new Map(), unreadable: [] }, problem };
+      baseline.set(slug, kept);
+    }
+    return kept;
+  };
+  const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug).expected, true);
+  // Each copy is looked at, replaced and recorded under the one place the Antigravity home has as restore starts.
+  const gemini = placeKey(options.homes.gemini);
+  for (const profile of profiles ?? loadProfiles(home)) {
+    const slug = pluginSlug(profile.name);
+    // A copy is read only on a route checked to hold no link; one that cannot be checked is named unread. The guard
+    // comes after that read, just before agy installs into the home it opens.
+    const copy = plainCopy(options.homes.gemini, gemini, slug);
+    const present = copy === null ? [] : holding(copy, slug);
+    if (copy !== null && present.length === 0) continue;
+    // The plugin agy would install from is read as it is now and held to everything the writer wrote: each file there
+    // as written, none missing and none more, in one walk under one reading budget. It is read before the ownership
+    // check, which comes next because that scan can outlast the read, and once more after it, so agy is sent only a
+    // plugin read just now. The copy is stamped before the first read and after the last, so a copy edited in place
+    // while the plugin is read is not installed over either.
+    // The plugin is read only on the route the writer wrote it by: Packdeck's home still where it was when restore began
+    // and nothing from there down to the plugin a link. The folder is stamped before and after each walk, so a file
+    // changed while it was read is no clean source, and the route is checked again after the last stamp.
+    const publication = path.join(homePlace, "generated", "marketplace", "plugins", slug);
+    const published = publication;
+    // One look at the plugin's route, which also gives the identity of the folder that very look accepted: null with no
+    // refusal when the leaf has no identity to compare.
+    const publicationLook = (): { why: string | null; identity: string | null } => {
+      const now = resolvedPlace(home);
+      const refused = (why: string) => ({ why: `Packdeck's plugin ${slug} was not read: ${why}`, identity: null });
+      if (now === null) return refused("its home could not be resolved");
+      if (now !== homePlace) return refused("its home has moved");
+      const leaf = routeLeaf(publication, homePlace);
+      if (leaf === null) return refused("it is reached through a link or its route could not be checked");
+      return { why: null, identity: identityOfStat(leaf) };
+    };
+    const publicationLink = (): string | null => publicationLook().why;
+    let sourceRoot: string | null = null;
+    const sourceProblem = (): string | null => {
+      const kept = keptFor(slug);
+      if (kept.problem) return kept.problem;
+      const linked = publicationLink();
+      if (linked) return linked;
+      const before = copyStamp(published);
+      sourceRoot = before === null ? null : rootOfStamp(before);
+      const found = sourceFindings();
+      const after = copyStamp(published);
+      return found ?? publicationLink() ?? (before !== null && before === after ? null : `Packdeck's plugin ${slug} changed or could not be listed whole while it was read`);
+    };
+    const sourceFindings = (): string | null => {
+      const want = written.get(slug)!;
+      const fresh = folderSource(published);
+      const seen = new Set<string>();
+      const found: string[] = [];
+      const walk = (relative: string): boolean => {
+        const names = fresh.list(relative);
+        if (names === null || names === "unreadable") return false;
+        for (const { name, folder } of names) {
+          const file = relative === "." ? name : `${relative}/${name}`;
+          if (folder) {
+            if (!walk(file)) found.push(`${file} cannot be read`);
+            continue;
+          }
+          seen.add(file);
+          const expected = want.get(file);
+          const now = fresh.read(file);
+          if (expected === undefined) found.push(`${file} is not a file Packdeck wrote`);
+          else if (!Buffer.isBuffer(now)) found.push(`${file} cannot be read`);
+          else if (Buffer.isBuffer(expected) ? !now.equals(expected) : digest(now) !== expected) found.push(`${file} is not as Packdeck wrote it`);
+        }
+        return true;
+      };
+      if (!walk(".")) found.push("the plugin folder cannot be read");
+      for (const file of want.keys()) if (!seen.has(file)) found.push(`${file} is missing`);
+      return found.length > 0 ? `Packdeck's plugin ${slug} is not the clean plugin Packdeck wrote where agy would install it from: ${found.join(", ")}` : null;
+    };
+    const stamped = copy === null ? null : copyStamp(copy);
+    let problem = copy === null ? null : sourceProblem();
+    const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
+    if (refusal) notices.push(refusal);
+    if (copy === null || refusal) continue;
+    // A copy that has gone since it was read has nothing to replace.
+    if (!fs.existsSync(copy) && missingPlainly(copy, path.join(gemini, "plugins"))) continue;
+    problem ??= sourceProblem();
+    // The last observation of each side comes just before the handoff, the copy's after the source read it follows, as one
+    // stamp of its folders and files rather than a scan that would leave the source read stale: a copy gone by then is
+    // finished cleanup, one changed since it was checked is left as it is, and so is one whose home no longer leads
+    // where it was checked. What happens between this look and the native install command cannot be observed from here.
+    // The route is checked before the copy is listed, so nothing is listed through a redirected ancestor, and again after.
+    // A copy that is not there is told apart from one whose route cannot be checked: only the second is left unchecked.
+    // What the last unchecked look observed, for the notice that names it.
+    let fault = "";
+    const route = (): "plain" | "absent" | "unchecked" => {
+      const checked = checkedCopy(options.homes.gemini, gemini, slug);
+      if ("copy" in checked) return "plain";
+      if (checked.absent) return "absent";
+      fault = checked.fault;
+      return "unchecked";
+    };
+    // One observation: the route, then the parent as it resolves and the leaf identity, then the route again, so what
+    // dispatch, the ownership record and the advice rest on is one plain route seen on both sides of it. The key is built
+    // from the parent that was resolved, never from a lexical fallback, and the parent must resolve to the same place after.
+    const observe = (): { state: "plain"; identity: string; key: string } | { state: "absent" | "unchecked" | "unreadable" | "changed" } => {
+      const first = route();
+      if (first !== "plain") return { state: first };
+      const parent = resolvedPlace(path.dirname(copy));
+      const identity = rootIdentity(copy);
+      const second = route();
+      if (second !== "plain") return { state: second };
+      // The leaf is read again after the last route look, so a different plain folder that arrived under the same key
+      // between them is not taken for the one first seen.
+      const later = rootIdentity(copy);
+      const parentLater = resolvedPlace(path.dirname(copy));
+      if (parent === null || parentLater === null || identity === null) return { state: "unreadable" };
+      if (later === null) return { state: route() === "absent" ? "absent" : "unreadable" };
+      return later === identity && parentLater === parent ? { state: "plain", identity: later, key: path.join(parent, path.basename(copy)) } : { state: "changed" };
+    };
+    const before = route();
+    const last = before === "plain" ? copyStamp(copy) : null;
+    const after = route();
+    if (before === "unchecked" || after === "unchecked") {
+      notices.push(`Antigravity's copy at ${copy} could not be checked, since ${fault}, so Packdeck left it as it is; it may still run hooks or tool servers`);
+      continue;
+    }
+    // Seen absent on a route that is plain after the copy was looked at: finished cleanup.
+    if (after === "absent") continue;
+    if (stamped === null || last === null) {
+      notices.push(`Antigravity's copy at ${copy} could not be read to confirm it is the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
+      continue;
+    }
+    if (last !== stamped) {
+      notices.push(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
+      continue;
+    }
+    // The copy and the plugin are each still the very folder that was stamped, and the plugin's route is looked at once more:
+    // by lstat alone, so no plugin read follows the last stamp.
+    const look = observe();
+    if (look.state === "absent") continue;
+    if (look.state !== "plain" || look.identity !== rootOfStamp(last)) {
+      notices.push(look.state === "unchecked"
+        ? `Antigravity's copy at ${copy} could not be checked, since ${fault}, so Packdeck left it as it is; it may still run hooks or tool servers`
+        : look.state === "unreadable"
+          ? `Antigravity's copy at ${copy} could not be read, so Packdeck left it as it is; it may still run hooks or tool servers`
+          : `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
+      continue;
+    }
+    const key = look.key;
+    const pinnedSource = sourceRoot;
+    // Read only when nothing refused the source before: one look at its route that also gives the identity of the folder
+    // that look accepted, which is compared with the one stamped.
+    const sourceIdentityProblem = (): string | null => {
+      const look = publicationLook();
+      if (look.why) return look.why;
+      const nowRoot = look.identity;
+      if (nowRoot === null || sourceRoot === null) return `Packdeck's plugin ${slug} could not be read to confirm it is the one that was read`;
+      return nowRoot === sourceRoot ? null : `Packdeck's plugin ${slug} was replaced after it was read`;
+    };
+    problem ??= sourceIdentityProblem();
+    if (problem) {
+      notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}, and was not replaced: ${problem}`);
+      continue;
+    }
+    const target = publication;
+    // Still the clean plugin, still where it was checked, and the copy still the one stamped at the handoff (or after
+    // the install that replaced it): anything else withdraws the advice.
+    // The stamp of the copy with the route before and after it and the folder identity and key it was recorded under: null
+    // unless every one of them held, so advice and the ownership record rest on the same observation.
+    const closing = (): string | null => {
+      const opening = observe();
+      if (opening.state !== "plain") return null;
+      const stamp = copyStamp(copy);
+      const ending = observe();
+      return ending.state === "plain" && stamp !== null && opening.identity === rootOfStamp(stamp) && ending.identity === opening.identity && opening.key === key && ending.key === key ? stamp : null;
+    };
+    let seen: string | null = last;
+    const native = options.agyOpensCheckedHome !== false;
+    // The route and the folder identity from one look, so a different plain folder at the closing look is refused.
+    const sourceStill = (pinned: string): boolean => {
+      const look = publicationLook();
+      return look.why === null && look.identity === pinned;
+    };
+    const entry: Verified = { copy, native, ok: () => seen !== null && sourceProblem() === null && closing() === seen && pinnedSource !== null && sourceStill(pinnedSource) };
+    verified.push(entry);
+    if (!options.registerWithCli || !options.runner) {
+      // Said after the audit, when the plugin and the home are checked once more. agy changes the Antigravity home under the
+      // account's home folder; when Packdeck looks at another, it names the copy and gives no command.
+      if (!native) notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; agy would change the Antigravity home under your home folder, not ${gemini}, which Packdeck checked, so Packdeck gives no install command for it`);
+      else entry.advice = `Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${target} to replace it`;
+    } else {
+      // Only a copy this install is recorded as Packdeck's, below, is one the advice may name; any other the install
+      // left, a copy that appeared, an install that threw, and every exit before the record, is only reported.
+      seen = null;
+      const result = runAgentCommand(options.runner, "agy", ["plugin", "install", target]);
+      // The copy counts as cleaned only when what it now holds carries no hook, tool server or part file, read on the
+      // route checked before the install, still free of links.
+      const afterInstall = checkedCopy(options.homes.gemini, gemini, slug);
+      // An install that failed is said beside whatever the copy is found to be, never lost behind it.
+      const installFailure = result.code !== 0 ? `Antigravity did not replace its copy at ${copy}: ${(result.stderr || result.stdout).trim() || `exit ${result.code}`}` : null;
+      if ("fault" in afterInstall) {
+        if (installFailure !== null) notices.push(installFailure);
+        notices.push(afterInstall.absent ? missingAfterInstall(copy) : uncheckedAfterInstall(copy, afterInstall.fault));
+        continue;
+      }
+      // What the copy holds, who it is recorded as, and the stamp the advice relies on are taken from one stable look:
+      // stamped before and after them, and a copy that changed between is not counted as Packdeck's.
+      // Nothing is read from a copy whose first closing look already refuses it.
+      const first = closing();
+      const left = first === null ? [] : holding(copy, slug);
+      const now = first === null ? null : antigravityCopy(copy);
+      const second = first === null ? null : closing();
+      if (first === null || first !== second) {
+        if (installFailure !== null) notices.push(installFailure);
+        notices.push(`Antigravity's copy at ${copy} changed or could not be listed whole while it was checked after its install, so Packdeck does not count it as its own; it may still run hooks or tool servers`);
+        continue;
+      }
+      if (installFailure !== null) notices.push(installFailure);
+      else if (left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: it still holds ${left.map((item) => item.file).join(", ")}`);
+      // Saved at once: the copy is replaced whatever happens to the settings after, and a retry must know it as Packdeck's.
+      if (result.code === 0 && now) {
+        state.antigravityCopies = { ...state.antigravityCopies, [key]: now };
+        saveState(home, state);
+        seen = second;
+      }
+    }
+  }
   settingsTransaction(home, options, (writeOptions) => {
-    for (const journal of Object.values(state.files)) {
-      if (journal.codexInstalls?.length) restoreCodex(home, writeOptions, state, journal);
-      if (!fs.existsSync(journal.path)) continue;
-      const kept = journal.path === path.join(options.homes.codex, "config.toml") ? keptCodexTables(options.homes.codex, journal) : [];
-      let next = fs.readFileSync(journal.path, "utf8");
+    const moved: StateFile["files"] = {};
+    for (const [key, journal] of Object.entries(state.files)) {
+      const trouble = restoreTrouble(journal.path, options.allowRoots);
+      if (trouble) {
+        notices.push(trouble);
+        moved[key] = journal;
+        continue;
+      }
+      const deferred = journal.codexInstalls?.length ? restoreCodex(home, writeOptions, state, journal, notices) : [];
+      // An install whose copy could not be checked stays on record, with the settings entries kept for it, so a later
+      // restore can finish once its route is plain again.
+      const retry = journal.codexInstalls?.length ? journal : null;
+      const left: typeof journal.entries = [];
+      if (!fs.existsSync(journal.path)) {
+        if (retry) moved[key] = { ...retry, entries: [] };
+        continue;
+      }
+      // A journal holding Codex installs is Codex's by its own verified record, whatever the Codex home leads to now.
+      const codexJournal = journal.codexInstalls !== undefined || sameFile(journal.path, path.join(options.homes.codex, "config.toml"));
+      const kept = codexJournal ? keptCodexTables(path.dirname(journal.path), journal, deferred) : [];
+      const read = fs.readFileSync(journal.path, "utf8");
+      let next = read;
+      const undone: string[] = [];
       for (const entry of [...journal.entries].reverse()) {
-        if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) continue;
+        if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) {
+          left.unshift(entry);
+          continue;
+        }
+        // Antigravity's own setting for a copy Packdeck did not install is left as it is, like the copy, in whichever
+        // Antigravity home the setting is, checked as it is about to change.
+        const plugin = /^json:plugins\/([^/]+)$/.exec(entry.pointer)?.[1];
+        const refusal = plugin && path.basename(journal.path) === "config.json" ? foreignAntigravityCopy(path.dirname(journal.path), path.dirname(journal.path), state, plugin) : null;
+        if (refusal) {
+          notices.push(refusal);
+          continue;
+        }
+        if (plugin && path.basename(journal.path) === "config.json") undone.push(plugin);
         next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
       }
       if (journal.backup && fs.existsSync(journal.backup)) {
@@ -132,16 +675,33 @@ export function restore(home: string, options: ApplyOptions): Array<{ entry: Qua
         // Edits can add a missing final line ending; restore the backup bytes if only trailing endings differ.
         if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
       }
-      commitWrite(journal.path, next, writeOptions);
-      if (journal.created && (jsonFileEmpty(next) || (journal.path === path.join(options.homes.codex, "config.toml") && !next.trim()))) {
+      commitWrite(journal.path, journal.path, next, writeOptions, read, () => confirmAntigravity(path.dirname(journal.path), state, undone));
+      if (journal.created && (jsonFileEmpty(next) || (sameFile(journal.path, path.join(options.homes.codex, "config.toml")) && !next.trim()))) {
+        // Removed only while it is still at its place and holds what was just written, so an edit made since is kept as
+        // a write's is.
+        samePlace(journal.path, journal.path, writeOptions);
+        const now = fs.existsSync(journal.path) ? fs.readFileSync(journal.path, "utf8") : null;
+        if (now !== next) throw new PackdeckError(`${path.basename(journal.path)} changed while Packdeck was reading it; ${path.basename(journal.path)} was not removed`);
         fs.rmSync(journal.path, { force: true });
-        writeOptions[writes]?.push({ file: journal.path, before: next, after: null });
+        writeOptions[writes]?.push({ file: journal.path, before: next, after: null, confirm: () => confirmAntigravity(path.dirname(journal.path), state, undone) });
       }
+      if (retry) moved[key] = { ...retry, entries: left };
     }
-    state.files = {};
+    state.files = moved;
     saveState(home, state);
   });
-  return restoreAllQuarantined(home, options.allowRoots).failed;
+  // A copy named above also appears among the still active ones; each line is said once.
+  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, verified, unverified, unfinished)])];
+}
+
+// Why restore writes nothing at the place Packdeck recorded for a settings file, or null when it can write there. A
+// file reached now through a link that was not there when Packdeck wrote it, or that is now a link itself, is another
+// file; one still in place but outside the agent homes Packdeck uses now needs its home given again. Either way the
+// journal is kept for a later restore.
+function restoreTrouble(file: string, roots: string[]): string | null {
+  if (placeIf(file, roots) === file) return null;
+  if (placeIf(file, [file]) === file) return `${file} is not in an agent home Packdeck uses now, so Packdeck restored nothing there; run restore again with ${path.dirname(file)} set as that agent's home`;
+  return `${file} is no longer where Packdeck wrote it, so Packdeck restored nothing there; put it back and run restore again`;
 }
 
 function assertGrokSettingsProtected(options: ApplyOptions, files: string[]): void {
@@ -199,13 +759,16 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
     const failures: unknown[] = [];
     const left: string[] = [];
     // A command still running may write its agent's files during the rollback, so those files stay as they are.
-    const busy = error instanceof CommandStillRunning ? error.home : null;
+    // Written places are resolved, so the command's home is compared as it resolves too.
+    const busy = error instanceof CommandStillRunning ? placeKey(error.home) : null;
     for (const write of transaction.reverse()) {
       if (busy && insideRoot(write.file, [busy])) {
         if (!left.includes(write.file)) left.push(write.file);
         continue;
       }
       try {
+        samePlace(write.file, write.file, options);
+        write.confirm?.();
         const current = fs.existsSync(write.file) ? fs.readFileSync(write.file, "utf8") : null;
         if (current !== write.after) throw new PackdeckError(`${path.basename(write.file)} changed before rollback`);
         if (write.before === null) fs.rmSync(write.file);
@@ -278,32 +841,1455 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
   return directory;
 }
 
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[]): void {
+// Lists each hook and tool server written into a generated plugin, so an agent's copy of it can be checked later.
+export const PARTS_RECORD = ".packdeck-parts.json";
+// Codex's own hook and tool server files in a generated plugin, which its manifest names so Codex never reads
+// hooks/hooks.json or .mcp.json, which hold the Claude Code forms.
+const CODEX_HOOKS = "hooks/codex-hooks.json";
+const CODEX_SERVERS = "codex-mcp.json";
+
+// One folder serves every agent, and each reads its own manifest and the folders it knows: Claude Code reads
+// .claude-plugin/plugin.json with commands/, agents/, hooks/hooks.json and .mcp.json; Codex reads
+// .codex-plugin/plugin.json, whose skills list adds command-skills/, whose hooks entry names hooks/codex-hooks.json and
+// whose mcpServers entry names codex-mcp.json; Antigravity reads plugin.json, agents/, hooks.json and mcp_config.json,
+// and turns commands/ into skills when it installs the plugin. Returns notices for parts left out.
+// With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
+// in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
+// receives the folder of each skill it would hold.
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
-  removeTree(directory, true);
-  fs.mkdirSync(path.join(directory, "skills"), { recursive: true });
-  const manifest = { name, version: "0.0.0", description: describe(profile, packs), skills: "./skills/" };
-  fs.mkdirSync(path.join(directory, ".claude-plugin"), { recursive: true });
-  fs.mkdirSync(path.join(directory, ".codex-plugin"), { recursive: true });
-  const text = JSON.stringify(manifest, null, 2) + "\n";
-  fs.writeFileSync(path.join(directory, ".claude-plugin", "plugin.json"), text);
-  fs.writeFileSync(path.join(directory, ".codex-plugin", "plugin.json"), text);
-  fs.writeFileSync(path.join(directory, "plugin.json"), text);
-  // Agent installers and skill discovery can skip junctions, even when the source directory is readable.
-  for (const skill of profileSkills(profile, packs)) {
-    const folder = skillLinkName(skill.name);
-    try {
-      for (const file of listSkillFiles(skill.directory)) {
-        const target = path.join(directory, "skills", folder, file);
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        fs.copyFileSync(path.join(skill.directory, file), target);
+  // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
+  // leaves the earlier plugin as it was.
+  const staging = `${directory}.next`;
+  // What the writer wrote, for Packdeck's record of what it published: each file's digest and length, every folder those
+  // files and the skills folder sit in, and each file as the handle its create returned shows it, so a later Restore
+  // changes or removes only the very files Packdeck created; see restorePlugin.
+  const staged: Staged = { files: new Map(), dirs: new Set(["skills"]) };
+  const madeFiles = new Map<string, Made>();
+  // The staging folder, held open from just after it is made until its record is kept, so the folder the record names
+  // is the one published.
+  let held: number | null = null;
+  const createFile = (relative: string, place: string, mode: number): number => {
+    const fd = fs.openSync(place, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), mode);
+    madeFiles.set(relative, madeOf(fs.fstatSync(fd, { bigint: true })));
+    return fd;
+  };
+  const notices: string[] = [];
+  try {
+    if (!dry) {
+      removeTree(staging, true);
+      fs.mkdirSync(path.dirname(staging), { recursive: true });
+      fs.mkdirSync(staging);
+      held = holdFolder(staging, fs.lstatSync(staging, { bigint: true }))?.handle ?? null;
+      fs.mkdirSync(path.join(staging, "skills"));
+    }
+    const write = (relative: string, bytes: Buffer | string, mode = 0o644) => {
+      const entry = { sum: digest(bytes), len: Buffer.byteLength(bytes) };
+      if (!dry) recordStaged(staged, relative, entry);
+      // What restore holds a replacement to: the manifests, which say where an agent is sent, and the commands, subagents
+      // and skills, which a restore keeps with the references in them, by their text; any other file by its digest.
+      if (MANIFESTS.includes(relative) || /^(?:commands|agents|command-skills)\//.test(relative)) kept?.set(relative, Buffer.from(bytes));
+      else kept?.set(relative, digest(bytes));
+      if (dry) {
+        dry.set(relative, Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes));
+        return;
       }
+      const target = path.join(staging, ...relative.split("/"));
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const fd = createFile(relative, target, mode);
+      try {
+        writeAll(fd, Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes));
+        fs.fchmodSync(fd, mode);
+      } finally {
+        fs.closeSync(fd);
+      }
+    };
+    const taken = { command: new Map<string, string>(), agent: new Map<string, string>(), commandSkill: new Map<string, string>(), server: new Map<string, string>() };
+    // Maps keep source-given event and server names as plain keys, never an object's inherited ones.
+    const hooks = new Map<string, unknown[]>();
+    const codexHooks = new Map<string, unknown[]>();
+    const servers = new Map<string, unknown>();
+    const codexServers = new Map<string, unknown>();
+    const antigravityHooks = new Map<string, unknown>();
+    const antigravityServers = new Map<string, unknown>();
+    // What each command, subagent or skill file gets back of the hooks and tool servers its front matter declares,
+    // by the file's full path.
+    const inText = new Map<string, { hooks: Map<string, unknown[]>; servers: Map<string, unknown> }>();
+    const written: { id: string; hash: string }[] = [];
+    // Each part file to write, with the bytes read and hashed in this pass, never a later read of the pack. A file
+    // several parts bring is written once, executable when any of them starts it directly.
+    const partFiles = new Map<string, { bytes: Buffer; executable: boolean }>();
+    const walked = new WeakSet<Map<string, Buffer>>();
+    const addGroup = (into: Map<string, unknown[]>, event: string, group: unknown) => {
+      const list = into.get(event);
+      if (list) list.push(group);
+      else into.set(event, [group]);
+    };
+    const group = (written: { entry: Record<string, unknown>; matcher?: string }) => ({ ...(written.matcher !== undefined ? { matcher: written.matcher } : {}), hooks: [written.entry] });
+    // Parts come with a whole pack only: a profile that picks single skills from a pack picks only those skills.
+    const whole = [...new Set(profile.members.filter((member) => member.skillName === undefined).map((member) => member.packId))]
+      .map((packId) => packs.find((pack) => pack.id === packId)!)
+      .map((pack) => ({ pack, roots: packParts(packFilesRoot(home, pack.id), pack, inventory) }));
+    for (const { pack, roots } of whole) {
+      for (const parts of roots) {
+        for (const part of [...parts.hooks, ...parts.servers]) {
+          if (!approvedNow(approvals, part)) continue;
+          if (part.kind === "server" && !part.inText) {
+            const holder = taken.server.get(part.key.toLowerCase());
+            if (holder !== undefined) {
+              notices.push(`${profile.name}: left out the tool server ${part.key} from ${pack.id}; ${holder} already has that name`);
+              continue;
+            }
+            taken.server.set(part.key.toLowerCase(), pack.id);
+          }
+          // Parts from one root share their files, so each set of them is walked once and later parts only mark what
+          // they start directly.
+          if (!walked.has(part.support)) {
+            walked.add(part.support);
+            for (const [file, bytes] of part.support) {
+              const key = `parts/${part.alias}/${file}`;
+              if (!partFiles.has(key)) partFiles.set(key, { bytes, executable: false });
+            }
+          }
+          for (const file of part.entryPoints) partFiles.get(`parts/${part.alias}/${file}`)!.executable = true;
+          written.push({ id: part.id, hash: part.hash });
+          const forAgent = (target: Target, into: (entry: { entry: Record<string, unknown>; matcher?: string }) => void) => {
+            const result = targetEntry(part, target);
+            if ("reason" in result) {
+              if (!part.inText || target === "claude") notices.push(`${target === "claude" ? "Claude Code" : target === "codex" ? "Codex" : "Antigravity"}: left out the ${part.label} from ${pack.id}; ${result.reason}`);
+            } else into(result);
+          };
+          if (part.inText) {
+            const file = path.resolve(parts.root, part.config);
+            const held = inText.get(file) ?? { hooks: new Map(), servers: new Map() };
+            inText.set(file, held);
+            forAgent("claude", (result) => (part.kind === "server" ? held.servers.set(part.key, result.entry) : addGroup(held.hooks, part.event!, group(result))));
+            continue;
+          }
+          if (part.kind === "server") {
+            forAgent("claude", (result) => servers.set(part.key, result.entry));
+            forAgent("codex", (result) => codexServers.set(part.key, result.entry));
+            forAgent("antigravity", (result) => antigravityServers.set(part.key, result.entry));
+            continue;
+          }
+          forAgent("claude", (result) => addGroup(hooks, part.event!, group(result)));
+          forAgent("codex", (result) => addGroup(codexHooks, part.event!, group(result)));
+          forAgent("antigravity", (result) => {
+            const grouped = part.event === "PreToolUse" || part.event === "PostToolUse";
+            antigravityHooks.set(part.id, { [part.event!]: grouped ? [group(result)] : [result.entry] });
+          });
+        }
+      }
+    }
+    for (const [file, { bytes, executable }] of partFiles) write(file, bytes, executable ? 0o755 : 0o644);
+    // A command, subagent or skill file is written without the hooks and tool servers its front matter declares, and
+    // with each of them that has a current yes put back in the same file; a file Packdeck cannot read that way is left
+    // out whole, since it could declare parts Packdeck cannot see.
+    // Antigravity skips a whole subagent whose front matter names a tool server declared elsewhere, and Claude Code
+    // ignores the tool servers a plugin's subagent names, so a subagent is written without those names.
+    const textFor = (text: TextFile | null, root: string | null, bytes: Buffer, what: string, from: string, keepReferences = true): Buffer | null => {
+      const checked = text ?? (() => {
+        const gated = gateFrontMatter(bytes);
+        if (gated && gated.removed.length > 0) notices.push(`${profile.name}: left out the ${gated.removed.join(" and ")} that ${what} from ${from} declares in its front matter; they come only with the whole pack`);
+        return gated && { written: gated.bytes, embedded: gated.removed, unreadable: [], references: [], serverList: false, file: "" };
+      })();
+      if (!checked?.written) {
+        notices.push(`${profile.name}: left out ${what} from ${from}; its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see`);
+        return null;
+      }
+      if (checked.unreadable.length > 0) notices.push(`${profile.name}: left out the ${checked.unreadable.join(" and ")} that ${what} from ${from} declares in its front matter, in a form Packdeck does not read`);
+      const held = text && root ? inText.get(path.resolve(root, text.file)) : undefined;
+      const declarations: Record<string, unknown> = {};
+      if (held && held.hooks.size > 0) declarations.hooks = Object.fromEntries(held.hooks);
+      const references = keepReferences ? checked.references : [];
+      if (!keepReferences && checked.references.length > 0) notices.push(`${profile.name}: left out the tool server names ${what} from ${from} lists in its front matter; Claude Code ignores a plugin subagent's tool servers and Antigravity skips a subagent that names one`);
+      if (checked.serverList && (references.length > 0 || (held && held.servers.size > 0))) {
+        declarations.mcpServers = [...references, ...[...(held?.servers ?? new Map<string, unknown>())].map(([key, entry]) => ({ [key]: entry }))];
+      } else if (held && held.servers.size > 0) declarations.mcpServers = Object.fromEntries(held.servers);
+      const result = declareIn(checked.written, declarations);
+      if (!result) {
+        notices.push(`${profile.name}: left out the hooks and tool servers ${what} from ${from} declares; Packdeck could not write them back so it reads them the same way`);
+        return checked.written;
+      }
+      return result;
+    };
+    // Each skill file is matched to its pack's reading of it, by full path.
+    const skillTexts = new Map<string, { text: TextFile; root: string }>();
+    for (const { roots } of whole) for (const parts of roots) for (const text of parts.skills) skillTexts.set(path.resolve(parts.root, text.file), { text, root: parts.root });
+    // A profile can list one pack twice; each skill folder is written once, since every file in the plugin is created afresh.
+    const listed = new Set<string>();
+    const skills = profileSkills(profile, packs).filter((skill) => {
+      const key = path.resolve(skill.directory);
+      if (listed.has(key)) return false;
+      listed.add(key);
+      return true;
+    }).flatMap((skill) => {
+      const file = path.join(skill.directory, "SKILL.md");
+      if (!fs.existsSync(file)) return [{ skill, text: null }];
+      const known = skillTexts.get(path.resolve(file));
+      const text = textFor(known?.text ?? null, known?.root ?? null, fs.readFileSync(file), `the skill ${skill.name}`, skill.packId);
+      return text ? [{ skill, text }] : [];
+    });
+    // Agent installers and skill discovery can skip junctions, even when the source directory is readable.
+    const captured = { bytes: 0 };
+    for (const { skill, text } of skills) {
+      const folder = skillLinkName(skill.name);
+      if (dry) {
+        if (text) dry.set(`skills/${folder}/SKILL.md`, text);
+        skillFolders?.add(folder);
+        continue;
+      }
+      if (text) kept?.set(`skills/${folder}/SKILL.md`, text);
+      for (const file of listSkillFiles(skill.directory)) {
+        const target = path.join(staging, "skills", folder, file);
+        const relativeName = `skills/${folder}/${file.split(path.sep).join("/")}`;
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        if (file === "SKILL.md" && text) {
+          const fd = createFile(relativeName, target, 0o666);
+          try {
+            writeAll(fd, text);
+          } finally {
+            fs.closeSync(fd);
+          }
+          recordStaged(staged, relativeName, { sum: digest(text), len: text.length });
+        } else {
+          // The record holds the file's true digest and length; the copy audit's own limit only shapes what is kept.
+          const exact = { sum: "", len: 0 };
+          const sum = copyDigest(path.join(skill.directory, file), target, captured, undefined, exact, () => createFile(relativeName, target, 0o666));
+          if (kept) kept.set(relativeName, sum);
+          recordStaged(staged, relativeName, exact);
+        }
+      }
+    }
+    const skillNames = new Set(skills.map(({ skill }) => skillLinkName(skill.name).toLowerCase()));
+    for (const { pack, roots } of whole) {
+      for (const parts of roots) {
+        const claim = (kind: keyof typeof taken, key: string, what: string): boolean => {
+          const holder = taken[kind].get(key.toLowerCase());
+          if (holder !== undefined) {
+            notices.push(`${profile.name}: left out ${what} from ${pack.id}; ${holder} already has that name`);
+            return false;
+          }
+          taken[kind].set(key.toLowerCase(), pack.id);
+          return true;
+        };
+        for (const found of parts.commands) {
+          const bytes = textFor(found, parts.root, found.bytes, `the command ${found.name}`, pack.id);
+          if (!bytes) continue;
+          const published = claim("command", found.name, `the command ${found.name}`);
+          if (published) write(`commands/${found.name}`, bytes);
+          // Codex reads no hooks or tool servers from a skill's front matter, so its command skill has none.
+          const offered = commandSkill({ ...found, bytes: found.written! });
+          // Codex 26.1201 turns a plugin command that no skill covers into a skill named source-command-<name>, while
+          // agy 1.5.25 installs no such command; a command that lost its name to another pack is in neither, as claim says.
+          if (!offered && published) {
+            notices.push(`Antigravity: left out the command ${found.name} from ${pack.id}; its name cannot be a skill name`);
+            notices.push(`Codex: Packdeck wrote no skill for the command ${found.name} from ${pack.id}, as its name cannot be a skill name; Codex may offer it as a skill it makes itself`);
+          }
+          else if (!offered) continue;
+          else if (skillNames.has(offered.name)) notices.push(`Codex and Antigravity: left out the command ${found.name} from ${pack.id}; a skill in ${profile.name} has the name ${offered.name}`);
+          else if (claim("commandSkill", offered.name, `the command skill ${offered.name}`)) write(`command-skills/${offered.name}/SKILL.md`, offered.text);
+        }
+        for (const part of parts.agents) {
+          const bytes = textFor(part, parts.root, part.bytes, `the subagent ${part.name}`, pack.id, false);
+          if (bytes && claim("agent", part.name, `the subagent ${part.name}`)) write(`agents/${part.name}`, toolsAsList(bytes));
+        }
+      }
+    }
+    if (hooks.size > 0) write("hooks/hooks.json", JSON.stringify({ hooks: Object.fromEntries(hooks) }, null, 2) + "\n");
+    if (servers.size > 0) write(".mcp.json", JSON.stringify({ mcpServers: Object.fromEntries(servers) }, null, 2) + "\n");
+    // Codex would read hooks/hooks.json and .mcp.json without its manifest naming its own files, where it substitutes no
+    // plugin root in a server and takes an SSE address as streamable HTTP; its own files hold each part in the form it
+    // runs. Its manifest names a file whenever Claude Code's exists, so Codex never falls back to Claude Code's.
+    if (hooks.size > 0) write(CODEX_HOOKS, JSON.stringify({ hooks: Object.fromEntries(codexHooks) }, null, 2) + "\n");
+    if (servers.size > 0) write(CODEX_SERVERS, JSON.stringify({ mcpServers: Object.fromEntries(codexServers) }, null, 2) + "\n");
+    if (antigravityHooks.size > 0) write("hooks.json", JSON.stringify(Object.fromEntries(antigravityHooks), null, 2) + "\n");
+    if (antigravityServers.size > 0) write("mcp_config.json", JSON.stringify({ mcpServers: Object.fromEntries(antigravityServers) }, null, 2) + "\n");
+    if (written.length > 0) write(PARTS_RECORD, JSON.stringify({ parts: written }, null, 2) + "\n");
+    const manifest = { name, version: "0.0.0", description: describe(profile, packs), skills: "./skills/" };
+    write(".claude-plugin/plugin.json", JSON.stringify(manifest, null, 2) + "\n");
+    // Codex and Antigravity load commands only as skills. Claude Code's manifest names no command-skills/, since it loads
+    // the commands themselves. Antigravity reads the root plugin.json, and with it its installer leaves commands as they are.
+    const withCommandSkills = taken.commandSkill.size > 0 ? ["./skills/", "./command-skills/"] : "./skills/";
+    write("plugin.json", JSON.stringify({ ...manifest, skills: withCommandSkills }, null, 2) + "\n");
+    // Codex keeps its own copy of a plugin and replaces it only for a new version, so the version follows the content.
+    const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: withCommandSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
+    const codexText = JSON.stringify(codexManifest, null, 2) + "\n";
+    write(CODEX_MANIFEST, codexText);
+    if (dry) return notices;
+    removeTree(directory, true);
+    fs.renameSync(staging, directory);
+    // A record is kept only for what is shown to be published: the name now leads to the very folder held since just after
+    // it was made, and that folder holds exactly the files Packdeck created in it, each with the bytes it wrote, and only
+    // the folders those files sit in, so what the record vouches for is Packdeck's whatever the folder itself is. Each
+    // folder is kept in the record as the one found there. Without a record, a later Restore leaves this plugin as it is,
+    // which is said.
+    try {
+      const check = plainUnder(home);
+      if (held === null) throw new PackdeckError(`${directory} could not be held open as it was made`);
+      const holds = fs.fstatSync(held, { bigint: true });
+      const files = new Map([...staged.files].map(([file, entry]): [string, Wrote[]] => [file, [{ ...entry, made: madeFiles.get(file)! }]]));
+      const folders = new Map<string, Made>();
+      checkPublished(directory, { instance: null, files, dirs: new Map([...staged.dirs].map((dir) => [dir, null])) }, check, new Map(), [], folders);
+      check(directory);
+      const there = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+      const root = folders.get(directory);
+      if (there === undefined || root === undefined || !there.isDirectory() || there.ino === 0n || !isMade(madeOf(holds), there) || !isMade(root, holds)) throw new PackdeckError(`${directory} is not the folder Packdeck made`);
+      const dirs = new Map([...staged.dirs].map((dir): [string, Made] => [dir, folders.get(path.join(directory, ...dir.split("/")))!]));
+      savePublished(home, name, { files, dirs }, { held }, check);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new PackdeckError(`${name} was not written: ${message}`);
+      notices.push(`Packdeck's generated plugin ${name}: Packdeck could not keep its record of what it published there (${errorMessage(error)}), so a later Restore will leave this plugin as it is`);
+    }
+  } catch (error) {
+    // The staging folder is closed before it is cleared, as some systems keep a folder still open under its name.
+    if (held !== null) fs.closeSync(held);
+    held = null;
+    let cleanup: string | undefined;
+    if (!dry) {
+      try {
+        removeTree(staging, true);
+      } catch (failed) {
+        cleanup = `its staging folder could not be cleaned: ${errorMessage(failed)}`;
+      }
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    throw new PackdeckError(`${name} was not written: ${message}${cleanup === undefined ? "" : `; ${cleanup}`}`);
+  } finally {
+    if (held !== null) fs.closeSync(held);
+  }
+  return notices;
+}
+
+const CODEX_MANIFEST = ".codex-plugin/plugin.json";
+
+// A file as the handle its create returned showed it: its volume, file number and creation time.
+type Made = { dev: bigint; ino: bigint; birth: bigint };
+const madeOf = (stat: fs.BigIntStats): Made => ({ dev: stat.dev, ino: stat.ino, birth: stat.birthtimeNs });
+const isMade = (made: Made, stat: fs.BigIntStats | undefined) => stat !== undefined && stat.dev === made.dev && stat.ino === made.ino && stat.birthtimeNs === made.birth;
+
+function writeAll(fd: number, bytes: Buffer): void {
+  for (let done = 0; done < bytes.length; ) done += fs.writeSync(fd, bytes, done, bytes.length - done, done);
+}
+
+// The folders a route check saw at each place it looked at, found there or found missing.
+type RouteSeen = { places?: Map<string, (fs.BigIntStats | "absent")[]> };
+type RouteCheck = (place?: string, seen?: RouteSeen) => RouteCause | null;
+
+// What one route check saw at a place: absent when every walk found it missing, the identity when every walk saw the same
+// usable folder, and null otherwise, so a walk that saw another folder is never outweighed by one that did not.
+function folderOf(looks: (fs.BigIntStats | "absent")[]): "absent" | string | null {
+  if (looks.length > 0 && looks.every((one) => one === "absent")) return "absent";
+  const identities = looks.map((one) => (one !== "absent" && one.isDirectory() && one.ino !== 0n ? `${one.dev}:${one.ino}` : null));
+  return identities.length > 0 && identities.every((one) => one !== null && one === identities[0]) ? identities[0] : null;
+}
+
+// Restore's rewrite of a generated plugin, made in the plugin's own folder rather than by publishing a new one, since no
+// call on any system Packdeck runs on makes a folder and hands back that very folder, so a new folder can never be shown
+// to be the one Packdeck made. The plugin is changed only when it is the very folder Packdeck's record says it published
+// at the name, still holds exactly the files that record lists, each the file Packdeck created there, and nothing more.
+// Then each file the plugin no longer has is removed, and each one whose text changes is replaced by a file Packdeck
+// creates beside it, each only while the name still leads to the very file checked, and Codex's manifest, whose version
+// follows the content, is replaced last. The changes are one file at a time, not one step: the record is kept before them
+// with each name that is changing listed as either what it was or what it becomes, and again after, so a Restore stopped
+// part way leaves a plugin the next Restore can check and finish. Nothing is added: what the profile has gained since the
+// plugin was published is written by the next switch, and said. Anything that cannot be checked is left as it is.
+function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inventory: Inventory, kept: Map<string, Buffer | string> | undefined, route: RouteCheck): string[] {
+  const name = pluginSlug(profile.name);
+  const directory = path.join(home, "generated", "marketplace", "plugins", name);
+  const look = (place?: string): RouteSeen => {
+    const seen: RouteSeen = { places: new Map() };
+    const cause = route(place, seen);
+    if (cause !== null) throw new RouteChanged(name, cause);
+    return seen;
+  };
+  const check = (place: string) => void look(place);
+  const placeOf = (file: string) => path.join(directory, ...file.split("/"));
+  // What Packdeck would write for this profile now, with no yes, and which skill folders it would write.
+  const target = new Map<string, Buffer>();
+  const skillFolders = new Set<string>();
+  writeProfilePlugin(home, profile, packs, [], inventory, target, undefined, skillFolders);
+  const notices: string[] = [];
+  const sight = look(directory).places?.get(path.resolve(directory)) ?? [];
+  const seenFolder = folderOf(sight);
+  if (seenFolder === null || seenFolder === "absent") throw new RouteChanged(name, "held");
+  const held = holdFolder(directory, sight[0]);
+  if (held === null) throw new RouteChanged(name, "held");
+  let changed = false;
+  // Whether the record on disk is still one this Restore read or wrote, so it lists what is in the plugin.
+  let recordKept = true;
+  // What a stopped Restore names: each change made, each still to make, and each file left as it was found.
+  const made: string[] = [];
+  const todo = new Set<string>();
+  let leftNotice: string | undefined;
+  try {
+    if (folderOf(look(directory).places?.get(path.resolve(directory)) ?? []) !== held.identity) throw new RouteChanged(name, "held");
+    const recordSeen: RecordSeen = { parent: "", record: "" };
+    const record = loadPublished(home, name, check, recordSeen);
+    const holds = fs.fstatSync(held.handle, { bigint: true });
+    if (record === null || !sameInstance(record.instance, holds)) throw new RouteChanged(name, "foreign");
+    const observed = new Map<string, string>();
+    const leftovers: string[] = [];
+    // Each folder of the plugin as the full check found it, by its place, the plugin's own folder included.
+    const folders = new Map<string, Made>();
+    let actual: Map<string, Wrote>;
+    try {
+      actual = checkPublished(directory, record, check, observed, leftovers, folders);
+    } catch (error) {
+      if (error instanceof RouteChanged) throw error;
+      if (error instanceof OverBudget) throw new RouteChanged(name, "budget");
+      throw new RouteChanged(name, "foreign");
+    }
+    const root = folders.get(directory);
+    if (root === undefined || !isMade(root, holds)) throw new RouteChanged(name, "held");
+    // A place is used only while every folder from it up to the plugin's own is still the very folder the full check
+    // found there, each looked at under check; the plugin's own folder is the one held.
+    const inFolder = (place: string) => {
+      check(place);
+      for (let folder = path.dirname(place); ; folder = path.dirname(folder)) {
+        const verified = folders.get(folder);
+        const stat = fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false });
+        if (verified === undefined || stat === undefined || !stat.isDirectory() || !isMade(verified, stat)) throw new RouteChanged(name, "foreign");
+        if (folder === directory) return;
+      }
+    };
+    // The file at a place, only while it is still the very file named by made, as the full check or the create last saw it;
+    // anything else is refused, never taken in its place.
+    const stillAt = (place: string, file: Made): fs.BigIntStats => {
+      inFolder(place);
+      return versionAt(place, file);
+    };
+    // The same, for a place whose folders were just checked.
+    const versionAt = (place: string, file: Made): fs.BigIntStats => {
+      const stat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
+      if (stat === undefined || !stat.isFile() || !isMade(file, stat) || mark(stat) !== observed.get(place)) throw new RouteChanged(name, "foreign");
+      return stat;
+    };
+    // A file that is gone or no longer the one recorded when it is read again is a plugin changed since it was checked.
+    const verifiedRead = <T>(read: () => T): T => {
+      try {
+        return read();
+      } catch (error) {
+        if (error instanceof RouteChanged) throw error;
+        throw new RouteChanged(name, "foreign");
+      }
+    };
+    // A skill's other files are kept as published while the profile still has that skill.
+    const keeps = (file: string) => {
+      const skill = /^skills\/([^/]+)\/(.+)$/.exec(file);
+      return skill !== null && skill[2] !== "SKILL.md" && skillFolders.has(skill[1]);
+    };
+    const remove: string[] = [];
+    const replace = new Map<string, Buffer>();
+    for (const [file, wrote] of actual) {
+      if (file === CODEX_MANIFEST) continue;
+      const want = target.get(file);
+      if (want === undefined) {
+        if (!keeps(file)) remove.push(file);
+      } else if (want.length !== wrote.len || digest(want) !== wrote.sum) replace.set(file, want);
+    }
+    const added = [...target.keys()].filter((file) => file !== CODEX_MANIFEST && !actual.has(file));
+    // From here the record says what is there: each name with the file found there alone, and each file left by a stopped
+    // Restore still as one Packdeck may have made.
+    // Each folder with the very folder the full check found there.
+    const dirs = new Map([...record.dirs.keys()].map((dir): [string, Made] => [dir, folders.get(placeOf(dir))!]));
+    const now: Published = { instance: record.instance, files: new Map<string, (Wrote | null | "maybe")[]>([...[...actual].map(([file, wrote]): [string, Wrote[]] => [file, [wrote]]), ...leftovers.map((file): [string, "maybe"[]] => [file, ["maybe"]])]), dirs };
+    if (leftovers.length > 0) {
+      leftNotice = `Packdeck's generated plugin ${name}: Restore left ${leftovers.join(", ")} as ${leftovers.length === 1 ? "it is, a file" : "they are, files"} an earlier Restore was stopped from recording, so Packdeck cannot show ${leftovers.length === 1 ? "it is" : "they are"} its own`;
+      notices.push(leftNotice);
+    }
+    // Each save goes only into the folder the record was read from and over the record as read, or as this Restore last
+    // wrote it. A record that is not that one is a refusal of this plugin alone, so the other plugins are still rewritten;
+    // a save that fails for any other reason stops Restore.
+    const save = () => {
+      try {
+        savePublished(home, name, now, { instance: record.instance }, check, recordSeen);
+      } catch (error) {
+        // A save that failed may have stopped before or after its record took the name, so the record on disk is no longer
+        // one this Restore can say lists its changes; the failure itself is kept as the cause. One refused leaves a record
+        // Packdeck did not write.
+        recordKept = false;
+        if (!(error instanceof PackdeckError) || error instanceof RouteChanged) throw error;
+        const refused = new RouteChanged(name, "record");
+        refused.cleanup = error.message;
+        throw refused;
+      }
+    };
+    const codexTarget = target.get(CODEX_MANIFEST);
+    // Every record this Restore may leave, should it be stopped at any point, is one the next Restore reads and checks: the
+    // largest of them lists every fresh name and every changing name with both what it was and what it becomes, Codex's
+    // manifest included, at the most a record's numbers can take. A Restore stopped after it made a file at a fresh name but
+    // before it recorded which file leaves that name to every later Restore, which makes one more beside it, and one stopped
+    // after it recorded the file but before it put it in place leaves a file this Restore removes, kept in the record until
+    // it is gone. So each changing file is given room for two fresh names, less those earlier Restores already left for it,
+    // recorded or not, and never less than its own: after one stopped Restore the next still fits. Past the reader's limits
+    // nothing is changed.
+    if (remove.length > 0 || replace.size > 0 || codexTarget !== undefined) {
+      const most = 10n ** 20n - 1n;
+      const placeholder = (len: number): Wrote => ({ sum: "f".repeat(64), len, made: { dev: most, ino: most, birth: most } });
+      const largest: Published = { instance: record.instance, files: new Map(now.files), dirs };
+      for (const file of remove) largest.files.set(file, [actual.get(file)!, null]);
+      // Codex's manifest differs from the one a dry write gives only in its version, which grows by at most a few letters.
+      const lengths = new Map([...[...replace].map(([file, bytes]): [string, number] => [file, bytes.length]), ...(codexTarget === undefined ? [] : [[CODEX_MANIFEST, codexTarget.length + 64] as [string, number]])]);
+      // Fresh names earlier Restores left, by the file each was to replace, counted in one pass.
+      const earlierFor = new Map<string, number>();
+      for (const left of [...leftovers, ...actual.keys()]) {
+        const fresh = /^(.+)\.[0-9a-f]{16}\.restore$/.exec(left);
+        if (fresh !== null) earlierFor.set(fresh[1], (earlierFor.get(fresh[1]) ?? 0) + 1);
+      }
+      for (const [file, len] of lengths) {
+        const earlier = earlierFor.get(file) ?? 0;
+        for (let slot = 0; slot < Math.max(1, 2 - earlier); slot += 1) largest.files.set(`${file}.${String(slot).padStart(16, "f")}.restore`, [placeholder(len), null]);
+        largest.files.set(file, [actual.get(file) ?? null, placeholder(len)]);
+      }
+      let bytes = 0;
+      for (const alternatives of largest.files.values()) bytes += Math.max(0, ...alternatives.map((one) => (isWrote(one) ? one.len : 0)));
+      if (largest.files.size + largest.dirs.size > OWNERSHIP_LIMITS.entries || bytes > OWNERSHIP_LIMITS.bytes || Buffer.byteLength(recordText(largest, record.instance)) > RECORD_LIMIT) throw new RouteChanged(name, "budget");
+    }
+    for (const file of [...remove, ...replace.keys()]) todo.add(file);
+    // Every entry still as the full check saw it, just before anything is changed.
+    if (!unchangedSince(observed, check)) throw new RouteChanged(name, "foreign");
+    // One change of files: each removal, and each replacement written first under a fresh name beside its file. The fresh
+    // names are kept in the record before any is created, so a Restore stopped before it records which file it made at one
+    // leaves the next Restore a file it knows to leave alone, not one that makes the whole plugin unknown. All of the
+    // changes are kept in the record as changing before the first is made, and as made once all are.
+    const change = (removals: string[], replacements: Map<string, Buffer>) => {
+      const names = new Map([...replacements.keys()].map((file) => [file, `${file}.${randomBytes(8).toString("hex")}.restore`]));
+      for (const temp of names.values()) now.files.set(temp, ["maybe"]);
+      try {
+        save();
+      } catch (error) {
+        for (const temp of names.values()) now.files.delete(temp);
+        throw error;
+      }
+      // Each fresh file from the moment it is created: the file the create made, once its handle saw it, and its version once
+      // it was read back after the handle closed as the very bytes and permissions written, as that handle last saw it. A
+      // fresh file without both is one cleanup cannot show is the file Packdeck wrote, so it is left and named.
+      const temps = new Map<string, { temp: string; made?: Made; closing?: string }>();
+      // Each fresh file taken as the one written, with what Packdeck wrote to it and its handle's last look.
+      const written = new Map<string, { temp: string; wrote: Wrote; bytes: Buffer; last: fs.BigIntStats; mode: number }>();
+      try {
+        for (const [file, bytes] of replacements) {
+          const temp = names.get(file)!;
+          const place = placeOf(temp);
+          // A replacement keeps the permissions of the very file it replaces, as the full check found it.
+          const was = actual.get(file);
+          const mode = was === undefined ? 0o644 : Number(stillAt(placeOf(file), was.made).mode & 0o777n);
+          inFolder(place);
+          const fd = fs.openSync(place, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), mode);
+          const fresh: { temp: string; made?: Made; closing?: string } = { temp };
+          temps.set(file, fresh);
+          let last: fs.BigIntStats;
+          try {
+            fresh.made = madeOf(fs.fstatSync(fd, { bigint: true }));
+            writeAll(fd, bytes);
+            fs.fchmodSync(fd, mode);
+            last = fs.fstatSync(fd, { bigint: true });
+          } finally {
+            fs.closeSync(fd);
+          }
+          // The fresh file is taken as the one written only when its name leads to the very file the create made, holding the
+          // very bytes written, as the handle last saw it after the write.
+          const version = writtenVersion(place, fresh.made, last, bytes, mode, inFolder);
+          if (version === null || version !== mark(last)) throw new RouteChanged(name, "foreign");
+          fresh.closing = version;
+          observed.set(place, version);
+          written.set(file, { temp, wrote: { sum: digest(bytes), len: bytes.length, made: fresh.made }, bytes, last, mode });
+        }
+        for (const [file, { temp, wrote }] of written) {
+          now.files.set(temp, [wrote, null]);
+          now.files.set(file, [...(actual.has(file) ? [actual.get(file)!] : [null]), wrote]);
+        }
+        for (const file of removals) now.files.set(file, [actual.get(file)!, null]);
+        save();
+        // From here what is in the plugin is no longer what it was, even before the first file is removed or replaced.
+        changed = true;
+      } catch (error) {
+        // The record on disk lists the plugin as it was and the fresh names as ones that may hold a file, so the files made
+        // there are removed again, each only while it is the one made, in the folder checked; one that cannot be is named,
+        // and is left by a later Restore, which cannot take it for its own.
+        for (const [file] of temps) now.files.set(file, actual.has(file) ? [actual.get(file)!] : []);
+        for (const file of removals) now.files.set(file, [actual.get(file)!]);
+        // A fresh file is removed only while it is the version read back as the one written; one that is not, or
+        // that could not be looked at, is left as an entry Packdeck cannot show is its own, apart from one it could not remove.
+        const own: string[] = [];
+        const unchecked: string[] = [];
+        for (const [file, { temp, made, closing }] of temps) {
+          now.files.set(temp, ["maybe"]);
+          if (now.files.get(file)?.length === 0) now.files.delete(file);
+          const place = placeOf(temp);
+          let verified = false;
+          try {
+            inFolder(place);
+            const stat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
+            if (stat === undefined) continue;
+            verified = stat.isFile() && made !== undefined && isMade(made, stat) && closing !== undefined && mark(stat) === closing;
+            if (!verified) unchecked.push(temp);
+            else fs.unlinkSync(place);
+          } catch {
+            (verified ? own : unchecked).push(temp);
+          }
+        }
+        const said = [
+          ...(own.length > 0 ? [`Packdeck left ${own.join(", ")} in it, which it made there but could not remove`] : []),
+          ...(unchecked.length > 0 ? [`Packdeck left ${unchecked.join(", ")} in it as ${unchecked.length === 1 ? "it is, an entry" : "they are, entries"} it could not show to be the ${unchecked.length === 1 ? "file" : "files"} it made there`] : []),
+        ];
+        if (said.length > 0 && error instanceof Error) {
+          // What a later Restore does with these is left to that Restore's own checks, so only what is left is said.
+          const whole = said.join("; ");
+          // A refused record already says what it left of its own, which is kept beside these.
+          if (error instanceof RouteChanged) {
+            error.cleanup = error.cleanup === undefined ? whole : `${error.cleanup}; ${whole}`;
+            error.changed = true;
+          }
+          else error.message += `; ${whole}`;
+        }
+        throw error;
+      }
+      for (const file of removals) {
+        const place = placeOf(file);
+        stillAt(place, actual.get(file)!.made);
+        fs.unlinkSync(place);
+        changed = true;
+        made.push(`removed ${file}`);
+        todo.delete(file);
+        now.files.delete(file);
+        actual.delete(file);
+        observed.delete(place);
+      }
+      for (const [file, { temp, wrote, bytes, last, mode }] of written) {
+        const place = placeOf(file);
+        // The folders both names are in are checked first, so the last looks before the move are at the two files alone: the
+        // file that is to take the name, then what the name holds now. A change in the moment between those looks and the
+        // move is not seen; this is not a lock.
+        inFolder(placeOf(temp));
+        inFolder(place);
+        versionAt(placeOf(temp), wrote.made);
+        const was = actual.get(file);
+        if (was !== undefined) versionAt(place, was.made);
+        else if (fs.lstatSync(place, { throwIfNoEntry: false }) !== undefined) throw new RouteChanged(name, "foreign");
+        fs.renameSync(placeOf(temp), place);
+        changed = true;
+        made.push(`${was === undefined ? "wrote" : "replaced"} ${file}`);
+        todo.delete(file);
+        now.files.delete(temp);
+        now.files.set(file, [wrote]);
+        actual.set(file, wrote);
+        observed.delete(placeOf(temp));
+        // Some volumes change a file's change time as it is renamed, so it is read back again under its own name, as the very
+        // bytes and permissions written.
+        const moved = writtenVersion(place, wrote.made, last, bytes, mode, inFolder);
+        if (moved === null) throw new RouteChanged(name, "foreign");
+        observed.set(place, moved);
+      }
+      save();
+    };
+    if (remove.length > 0 || replace.size > 0) change(remove, replace);
+    // Codex's manifest last, with the version over everything else as it now stands, each file read as the very file the
+    // record lists in the folders checked.
+    if (codexTarget !== undefined) {
+      const manifest = JSON.parse(codexTarget.toString("utf8")) as Record<string, unknown>;
+      const bytes = Buffer.from(JSON.stringify({ ...manifest, version: `0.0.0-h${verifiedRead(() => versionOver(directory, actual, inFolder)).slice(0, 12)}` }, null, 2) + "\n");
+      const before = actual.get(CODEX_MANIFEST);
+      if (before === undefined || before.len !== bytes.length || before.sum !== digest(bytes)) {
+        todo.add(CODEX_MANIFEST);
+        change([], new Map([[CODEX_MANIFEST, bytes]]));
+      }
+    }
+    if (added.length > 0) notices.push(`Packdeck's generated plugin ${name}: Restore did not add ${added.length === 1 ? "the file" : "the files"} ${added.join(", ")}, which this profile gained since the plugin was published; the next switch writes them`);
+    if (kept) {
+      let copied = 0;
+      for (const [file, wrote] of [...actual].sort(([one], [other]) => (one < other ? -1 : one > other ? 1 : 0))) {
+        const text = file === CODEX_MANIFEST || MANIFESTS.includes(file) || /^(?:commands|agents|command-skills)\//.test(file) || /^skills\/[^/]+\/SKILL\.md$/.test(file);
+        const bytes = file === CODEX_MANIFEST ? verifiedRead(() => readChecked(placeOf(file), wrote, inFolder)) : target.get(file);
+        if (text && bytes !== undefined) kept.set(file, bytes);
+        else if (keeps(file)) {
+          copied += wrote.len;
+          kept.set(file, copied > SOURCE_LIMITS.bytes ? "over the verification limit" : wrote.sum);
+        } else kept.set(file, wrote.sum);
+      }
+    }
+  } catch (error) {
+    // A stopped Restore says what it had already changed apart from what it had not, and still names the files it left. What
+    // it changed it knows; whether the record and the plugin still agree once it stopped, and so whether a later Restore can
+    // finish the plugin, only that later Restore's own check finds out, so that is said as not known, never promised.
+    if (error instanceof Error) {
+      const record = recordKept
+        ? "; the record Packdeck last saved lists those changes, and whether a later Restore can finish the plugin is not known until that Restore checks it"
+        : "; Packdeck could not confirm that its record on disk lists those changes, so whether a later Restore can finish the plugin is not known until that Restore checks it";
+      const said = [
+        ...(changed ? [`Packdeck had already ${made.length > 0 ? made.join(", ") : "written its replacements beside the files they replace"} in it${todo.size > 0 ? ` and had not yet changed ${[...todo].join(", ")}` : ""}${record}`] : []),
+        ...(leftNotice === undefined ? [] : [leftNotice]),
+      ];
+      if (said.length > 0) {
+        if (error instanceof RouteChanged) {
+          error.cleanup = [...said, ...(error.cleanup === undefined ? [] : [error.cleanup])].join("; ");
+          if (changed) error.changed = true;
+        }
+        else error.message += `; ${name}: ${said.join("; ")}`;
+      }
+    }
+    throw error;
+  } finally {
+    fs.closeSync(held.handle);
+  }
+  return notices;
+}
+
+// A file's bytes, read only as the very file the record lists and only when they are what it says. The bytes returned are
+// the very bytes whose digest was checked, read once, from a version of the file the handle saw unchanged before and after
+// the read, and the name still leads to that version after they are read; a change to it after that look is not seen.
+function readChecked(place: string, wrote: Wrote, check: (place: string) => unknown): Buffer {
+  const refused = () => new PackdeckError(`${place} is not the file Packdeck's record lists`);
+  check(place);
+  const fd = fs.openSync(place, OPEN_PLAIN);
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || !isMade(wrote.made, opened) || opened.size !== BigInt(wrote.len)) throw refused();
+    check(place);
+    // One byte more than the record lists, so a file that grew is seen.
+    const bytes = Buffer.alloc(wrote.len + 1);
+    let got = 0;
+    for (let n = fs.readSync(fd, bytes, 0, bytes.length, 0); n > 0 && got + n <= wrote.len; n = got < bytes.length ? fs.readSync(fd, bytes, got, bytes.length - got, got) : 0) got += n;
+    if (got !== wrote.len || digest(bytes.subarray(0, got)) !== wrote.sum) throw refused();
+    check(place);
+    const after = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
+    if (mark(fs.fstatSync(fd, { bigint: true })) !== mark(opened) || after === undefined || !after.isFile() || !isMade(wrote.made, after) || mark(after) !== mark(opened)) throw refused();
+    return bytes.subarray(0, wrote.len);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// The version Codex's manifest names, over every other file of a plugin in name order, as the writer takes it over its
+// staged plugin: each file's name, length and bytes, read as the very file the record lists.
+function versionOver(directory: string, files: Map<string, Wrote>, check: (place: string) => unknown): string {
+  const hash = createHash("sha256");
+  for (const [file, wrote] of [...files].sort(([one], [other]) => (one < other ? -1 : one > other ? 1 : 0))) {
+    if (file === CODEX_MANIFEST || /(?:^|\/)(?:\.git|node_modules)\//.test(file)) continue;
+    hash.update(`${file}\0${wrote.len}\0`).update(readChecked(path.join(directory, ...file.split("/")), wrote, check));
+  }
+  return hash.digest("hex");
+}
+
+// A folder's number tells it apart from a folder made later only while the folder is held open: some volumes give a folder
+// made just after one is deleted the deleted folder's number, but a folder still open keeps its number. So the number
+// relied on is read here from the open handle, which the caller keeps and must see again at the name in an accepted look
+// before trusting it. A folder swapped in between the caller's look and this open can carry the look's number too, so its
+// creation and change times must also be the ones that look saw: a folder made since then has later ones, unless both
+// fall within one tick of the volume's clock, which no check short of a lock can tell apart. null when it cannot be opened
+// or does not match, so the caller leaves the name as it is. Nonblocking and not following a link, so a FIFO or link put at
+// the name is refused rather than waited on or followed.
+function holdFolder(place: string, saw: fs.BigIntStats | "absent" | undefined): { handle: number; identity: string } | null {
+  if (saw === undefined || saw === "absent") return null;
+  let handle: number;
+  try {
+    handle = fs.openSync(place, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  } catch {
+    return null;
+  }
+  try {
+    const seen = fs.fstatSync(handle, { bigint: true });
+    if (seen.isDirectory() && seen.ino !== 0n && seen.dev === saw.dev && seen.ino === saw.ino && seen.birthtimeNs === saw.birthtimeNs && seen.ctimeNs === saw.ctimeNs) return { handle, identity: `${seen.dev}:${seen.ino}` };
+  } catch {
+    // Not checked, so not held.
+  }
+  fs.closeSync(handle);
+  return null;
+}
+
+// Why Restore left a generated plugin as it is: its way from Packdeck's home is a link or could not be checked, the home
+// moved, or the folder at its name could not be held, or verified, as the plugin Packdeck's record says it published there,
+// or that record changed since Restore read it.
+type RouteCause = "link" | "moved" | "unchecked" | "held" | "foreign" | "budget" | "record";
+const ROUTE_CAUSES: Record<RouteCause, string> = {
+  link: "reached through a link or its route could not be checked",
+  moved: "Packdeck's home has moved",
+  unchecked: "Packdeck's home could not be resolved",
+  held: "the folder at its name could not be held open as the one Packdeck looked at",
+  foreign: "the folder at its name does not match Packdeck's record of the plugin it published there",
+  budget: "the folder at its name holds more than Packdeck checks before it changes a plugin",
+  record: "Packdeck's record of the plugin it published there is not the one Restore read, or is no longer in the folder it was read from",
+};
+class RouteChanged extends PackdeckError {
+  readonly slug: string;
+  readonly cause: RouteCause;
+  cleanup?: string;
+  // True once Restore had changed the plugin's folder before it refused, so the plugin is not said to be left as it was.
+  changed = false;
+  constructor(slug: string, cause: RouteCause = "link") {
+    super(`${slug} was not written: ${ROUTE_CAUSES[cause]}`);
+    this.slug = slug;
+    this.cause = cause;
+  }
+}
+
+// Rewrites each generated plugin already written with these yeses, without touching agent settings.
+// kept, which only restore asks for, receives per plugin name every file the plugin was written with: the text of its
+// manifests, commands, subagents and skill instructions, and the digest of every other file.
+// With route given, which only restore gives, with no yes, each plugin is changed in place by restorePlugin; a plugin
+// whose route is not plain, or that Packdeck cannot verify as the one it published, is skipped and its name put in
+// skipped, and the others are still changed. With notices given there, each plugin's notices go into it as that plugin is
+// done, so a later plugin's failure does not lose them.
+export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[] }): string[] {
+  const packs = loadPacks(home);
+  // Under a route, only a plugin confirmed absent on a plain route is left out: a dangling link, an unreadable path or
+  // a missing leaf below a link is checked, and skipped by name when it is not plain, never taken for a plugin that was
+  // never written.
+  return (route?.profiles ?? loadProfiles(home))
+    .filter((profile) => {
+      const slug = pluginSlug(profile.name);
+      if (!route) return fs.existsSync(path.join(home, "generated", "marketplace", "plugins", slug));
+      return !route.absent(slug);
+    })
+    .flatMap((profile) => {
+      const slug = pluginSlug(profile.name);
+      const refused = route?.allows(slug) ?? null;
+      if (route && refused !== null) {
+        route.unverified?.push(path.join(home, "generated", "marketplace", "plugins", slug));
+        route.skipped.push(`${slug} (${ROUTE_CAUSES[refused]})`);
+        return [];
+      }
+      const files = kept ? new Map<string, Buffer | string>() : undefined;
+      if (files) kept?.set(slug, files);
+      try {
+        if (route) {
+          const said = restorePlugin(home, profile, packs, inventory, files, (place, seen) => route.allows(slug, place, seen));
+          if (!route.notices) return said;
+          route.notices.push(...said);
+          return [];
+        }
+        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files);
+      } catch (error) {
+        // Any other failure stops the rewrite part way through this plugin; Restore then names the whole generated
+        // plugins folder as not finished, so this plugin is not said to be left as it was.
+        if (!(route && error instanceof RouteChanged)) throw error;
+        (error.changed ? route.unfinished : route.unverified)?.push(path.join(home, "generated", "marketplace", "plugins", slug));
+        kept?.delete(slug);
+        route.skipped.push(`${slug} (${ROUTE_CAUSES[error.cause]}${error.cleanup === undefined ? "" : `; ${error.cleanup}`})`);
+        return [];
+      }
+    });
+}
+
+// Each copy of a generated plugin an agent may load that holds a hook or tool server beyond what Packdeck writes for
+// its profile now - one without a current yes for the part as the pack holds it today, which also covers a part whose
+// files changed since, or one in another place or more times than Packdeck writes it - or whose list of parts cannot be
+// read: Packdeck's own folder, Codex's cached versions and Antigravity's installed copy. Copies are looked for under
+// every name Packdeck has used, not only the plugins written now, and a place that cannot be read is named.
+// Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
+// written holds the profiles a switch has just written when they are not saved yet.
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string }[] {
+  const found: { id: string; where: string; unverified?: true; kept?: true; unchecked?: true; slug?: string }[] = [];
+  // A folder of copies reached through a link from its agent's home is not followed, as no copy in it is, and one
+  // missing counts as holding none only when the folders on the way to it were seen plainly.
+  const linked = (folder: string, within: string) => {
+    if (missingPlainly(folder, within)) return false;
+    if (!reachedThroughLink(folder, within)) return false;
+    found.push({ id: fs.existsSync(folder) ? "copies Packdeck does not follow, since they are reached through a link" : "copies Packdeck cannot check, since a folder on the way to them is a link or cannot be read", where: folder, unverified: true });
+    return true;
+  };
+  // A generated plugin's staging name, and the name earlier versions of Packdeck moved a replaced plugin aside to, are
+  // named as kept, never audited as copies agents load: no agent loads either.
+  const SET_ASIDE: Record<string, string> = {
+    ".previous": "the name earlier versions of Packdeck moved a replaced generated plugin aside to",
+    ".next": "the name a write builds a generated plugin under before putting it in place",
+  };
+  const reserved = (spelling: string) => {
+    const suffix = Object.keys(SET_ASIDE).find((end) => spelling.endsWith(end) && isPluginSlug(spelling.slice(0, -end.length)));
+    return suffix === undefined ? undefined : { suffix, slug: spelling.slice(0, -suffix.length) };
+  };
+  // The writer reaches these names by their lowercase spelling, so an entry spelled otherwise is one of them when that
+  // spelling leads to the very same entry, as on a volume that treats letter case as the same name; another entry, or
+  // none, at the lowercase spelling means it is not. Only an entry the listing of a checked folder gave is compared, and
+  // a comparison that fails, or one between looks that give no file identity (an inode of 0), is answered as unchecked,
+  // so such a name is never audited as a copy.
+  const asideOf = (folder: string, name: string): { suffix: string; slug: string; unchecked?: true } | undefined => {
+    const literal = reserved(name);
+    if (literal !== undefined || name.toLowerCase() === name) return literal;
+    const folded = reserved(name.toLowerCase());
+    if (folded === undefined) return undefined;
+    try {
+      const entry = fs.lstatSync(path.join(folder, name), { bigint: true });
+      const written = fs.lstatSync(path.join(folder, name.toLowerCase()), { bigint: true, throwIfNoEntry: false });
+      if (written === undefined) return undefined;
+      if (entry.ino === 0n || written.ino === 0n) return { ...folded, unchecked: true };
+      return entry.dev === written.dev && entry.ino === written.ino ? folded : undefined;
+    } catch {
+      return { ...folded, unchecked: true };
+    }
+  };
+  // keep, given for the generated folder only, takes those names out of the listing as kept rows.
+  const children = (folder: string, within: string, keep = false) => {
+    if (linked(folder, within)) return [];
+    try {
+      const entries: fs.Dirent[] = [];
+      // Read under the same limit as a copy, so a folder of copies cannot make the audit read without end.
+      if (!eachEntry(folder, (entry) => entries.push(entry) <= SOURCE_LIMITS.files)) {
+        found.push({ id: `copies Packdeck does not list, since there are more than ${SOURCE_LIMITS.files}`, where: folder, unverified: true });
+        return [];
+      }
+      entries.sort(byName);
+      if (keep) {
+        const named = entries.map((entry) => ({ entry, aside: asideOf(folder, entry.name) }));
+        for (const { entry, aside } of named) {
+          if (aside !== undefined) found.push({ id: SET_ASIDE[aside.suffix], where: path.join(folder, entry.name), kept: true, slug: aside.slug, ...(aside.unchecked ? { unchecked: true as const } : {}) });
+        }
+        entries.splice(0, entries.length, ...named.filter(({ aside }) => aside === undefined).map(({ entry }) => entry));
+      }
+      for (const entry of entries) if (!entry.isDirectory() && !entry.isFile()) found.push({ id: "a copy Packdeck does not follow, since it is a link", where: path.join(folder, entry.name), unverified: true });
+      return entries.filter((entry) => entry.isDirectory()).map((entry) => path.join(folder, entry.name));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push({ id: "copies Packdeck cannot list", where: folder, unverified: true });
+      return [];
+    }
+  };
+  const there = (folder: string, within: string) => {
+    if (linked(folder, within)) return false;
+    try {
+      fs.lstatSync(folder);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push({ id: "copies Packdeck cannot list", where: folder, unverified: true });
+      return false;
+    }
+  };
+  const generated = path.join(home, "generated", "marketplace", "plugins");
+  const profiles = written ?? loadProfiles(home);
+  const state = loadState(home);
+  // Every Codex and Antigravity home a plugin went to, since the library may be opened with other homes later. The
+  // earlier ones are the places they were when written to, taken as they are rather than looked up again.
+  const known = (now: string, before: string[] = []) => {
+    const kept = new Map<string, string>([[placeKey(now), placeKey(now)]]);
+    for (const item of before) {
+      if (kept.has(item)) continue;
+      // A saved home now reached through a link that was not on its way then is another place: what is there is named,
+      // not read as that home's copies.
+      if (resolvedPlace(item) !== item) {
+        found.push({ id: "copies Packdeck cannot check, since a folder on the way to this agent home Packdeck wrote to is now a link or cannot be read", where: item, unverified: true });
+        continue;
+      }
+      kept.set(item, item);
+    }
+    return [...kept.values()];
+  };
+  const codexHomes = known(homes.codex, state.agentHomes?.codex);
+  const geminiHomes = known(homes.gemini, state.agentHomes?.gemini);
+  const caches = codexHomes.map((codexHome) => ({ codexHome, cache: path.join(codexHome, "plugins", "cache", "packdeck") }));
+  // Only the plain folders the checked listing of the generated plugins gave are read there under a name of the staging
+  // form; another place may hold that name, as an agent's cache does, without the generated folder being looked at.
+  const listedGenerated = new Set(children(generated, home, true).map((folder) => path.basename(folder)));
+  const slugs = new Set([
+    ...listedGenerated,
+    ...profiles.map((profile) => pluginSlug(profile.name)),
+    ...Object.keys(state.antigravityCopies ?? {}).map((copy) => path.basename(copy)),
+    ...caches.flatMap(({ codexHome, cache }) => children(cache, codexHome).map((folder) => path.basename(folder))),
+  ]);
+  const packs = loadPacks(home);
+  const eligible = new Set<string>();
+  for (const pack of packs) {
+    for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory)) {
+      for (const part of [...parts.hooks, ...parts.servers]) if (approvedNow(approvals, part)) eligible.add(`${part.id}\0${part.hash}`);
     }
   }
+  for (const slug of [...slugs].sort()) {
+    const profile = profiles.find((item) => pluginSlug(item.name) === slug);
+    // When what Packdeck writes cannot be worked out, a copy may hold nothing at all, so everything in it is named.
+    const files = new Map<string, Buffer>();
+    try {
+      if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, files);
+    } catch (error) {
+      files.clear();
+      found.push({ id: `what Packdeck writes for ${profile!.name}, which it cannot work out (${error instanceof Error ? error.message : String(error)})`, where: path.join(generated, slug), unverified: true });
+    }
+    const expected = readPayload(filesSource(files));
+    const folders: { folder: string; moved: boolean }[] = [];
+    if ((reserved(slug.toLowerCase()) === undefined || listedGenerated.has(slug)) && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), moved: false });
+    for (const { codexHome, cache } of caches) for (const folder of children(path.join(cache, slug), codexHome)) folders.push({ folder, moved: false });
+    // Antigravity's install turns a Claude Code plugin's commands into skills of its own, moving their text, so its copy's
+    // front matter is matched by text alone.
+    for (const geminiHome of geminiHomes) if (there(path.join(geminiHome, "plugins", slug), geminiHome)) folders.push({ folder: path.join(geminiHome, "plugins", slug), moved: true });
+    for (const { folder, moved } of folders) {
+      // What the copy holds is checked whatever its list says, since an agent runs the files, not the list.
+      const source = folderSource(folder);
+      const copy = readPayload(source);
+      const unreadable = new Set(copy.unreadable.map((item) => `${item.what}\0${item.file}`));
+      for (const { what, file } of unexpectedPayload(copy, expected, moved)) found.push({ id: what, where: path.join(folder, file), copy: folder, ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
+      const record = source.read(PARTS_RECORD);
+      if (record === null) continue;
+      let parts: unknown;
+      try {
+        parts = record === "unreadable" ? null : (JSON.parse(record.toString("utf8")) as { parts?: unknown }).parts;
+      } catch {
+        parts = null;
+      }
+      if (!Array.isArray(parts) || !parts.every((part) => part && typeof part.id === "string" && typeof part.hash === "string")) {
+        found.push({ id: "unreadable list of hooks and tool servers", where: folder, copy: folder, unverified: true });
+        continue;
+      }
+      for (const part of parts as { id: string; hash: string }[]) if (!eligible.has(`${part.id}\0${part.hash}`)) found.push({ id: part.id, where: folder, copy: folder });
+    }
+  }
+  return found;
+}
+
+// What the writer put in a staged plugin: each file's digest and length, and every folder those files and the skills folder
+// sit in.
+type Staged = { files: Map<string, { sum: string; len: number }>; dirs: Set<string> };
+
+const OPEN_PLAIN = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+// Packdeck's record of what it published under a generated plugin's name: the published folder itself, every file with
+// its length, digest and the file Packdeck created there, and every folder, empty ones included. It is kept apart from the
+// plugins, in Packdeck's home, so that a folder at a plugin's name is taken as the plugin Packdeck published only when it
+// is that very folder and agrees with this record, never on its own word. A file Restore is changing is listed with each
+// thing its name may hold, null for nothing, so a Restore stopped part way leaves a record that still says what is there.
+const publishedRecord = (home: string, slug: string) => path.join(home, "generated", "published", `${slug}.json`);
+const RECORD_LIMIT = 16 << 20;
+// The most a plugin may hold for Packdeck to check it as its own before changing it, whatever its record says, so one large
+// or crowded plugin cannot hold up Restore's other plugins.
+export const OWNERSHIP_LIMITS = { entries: 40_000, bytes: 400 * 1024 * 1024 };
+class OverBudget extends PackdeckError {}
+
+// The published folder as the record names it: its volume, file number and creation time. A folder made at the name later
+// can be given the same file number on some volumes once this one is gone, but not the same creation time, since the record
+// keeps a creation time only once the volume's clock was seen to pass it while this folder was still held open, before it
+// could have been replaced; see savePublished.
+type Instance = { dev: string; ino: string; birth: string };
+type Wrote = { sum: string; len: number; made: Made };
+// "maybe" is a name Restore kept before it created a file there: the name may hold nothing, or a file Packdeck made but
+// was stopped before it could record which file that is, so it can show neither that the file is its own nor that it is not.
+// Each folder is named with the folder the walk that verified the published plugin found there, null only in a record not
+// yet verified.
+type Published = { instance: Instance | null; files: Map<string, (Wrote | null | "maybe")[]>; dirs: Map<string, Made | null> };
+// The record's folder and the record file as Packdeck last saw them, so a record is put in place only over the very record
+// Packdeck read or wrote last, in the folder it read it from.
+type RecordSeen = { parent: string; record: string };
+const isWrote = (one: Wrote | null | "maybe"): one is Wrote => one !== null && one !== "maybe";
+const sameInstance = (instance: Instance | null, stat: fs.BigIntStats) =>
+  instance !== null && stat.isDirectory() && stat.birthtimeNs !== 0n && instance.dev === String(stat.dev) && instance.ino === String(stat.ino) && instance.birth === String(stat.birthtimeNs);
+
+// A check that a place is reached from Packdeck's home, as it resolves now, without a link, for a write made without
+// restore's route check; it throws otherwise.
+function plainUnder(home: string): (place: string) => void {
+  const base = resolvedPlace(home);
+  return (place) => {
+    if (base === null || !(missingPlainly(place, base) || routeLeaf(place, base) !== null)) throw new PackdeckError(`${place} is reached through a link or could not be checked`);
+  };
+}
+
+// The record's text, the same for every record with the same content.
+function recordText(record: Omit<Published, "instance">, instance: Instance | null): string {
+  const made = (one: Made) => ({ dev: String(one.dev), ino: String(one.ino), birth: String(one.birth) });
+  const byName = <T>(entries: Iterable<[string, T]>) => [...entries].sort(([one], [other]) => (one < other ? -1 : one > other ? 1 : 0));
+  return (
+    JSON.stringify({
+      folder: instance,
+      files: byName(record.files).map(([file, alternatives]) => [file, alternatives.map((one) => (isWrote(one) ? { sum: one.sum, len: one.len, made: made(one.made) } : one))]),
+      dirs: byName(record.dirs).map(([dir, one]) => [dir, one && made(one)]),
+    }) + "\n"
+  );
+}
+
+// A folder by its volume and file number, or null when the look gives no usable number.
+const folderId = (stat: fs.BigIntStats | undefined) => (stat !== undefined && stat.isDirectory() && stat.ino !== 0n ? `${stat.dev}:${stat.ino}` : null);
+
+// folder is either the published folder's open handle, still held, so no folder can have taken its name and number yet, or
+// the instance an earlier record named. Every place is checked before it is used; the record is written whole under a fresh
+// name of its own, created only, and put in place by one rename, so a record is never read half written and nothing else
+// is written over. With seen given, the record is put in place only in the very folder, and over the very record, Packdeck
+// read or wrote last, and seen is then moved on to the record just written; a record changed by anything else since is
+// left as it is. A fresh record that cannot be put in place is removed again only while it is the file Packdeck created as
+// its handle last saw it once the whole record was written.
+function savePublished(home: string, slug: string, record: Omit<Published, "instance">, folder: { held: number | null } | { instance: Instance | null }, check: (place: string) => unknown, seen?: RecordSeen): void {
+  const place = publishedRecord(home, slug);
+  const parent = path.dirname(place);
+  const inParent = (at: string) => {
+    check(at);
+    const id = folderId(fs.lstatSync(parent, { bigint: true, throwIfNoEntry: false }));
+    if (id === null || (seen !== undefined && id !== seen.parent)) throw new PackdeckError(`${parent} is not the folder Packdeck keeps its records in`);
+  };
+  // A save over a record read is made only in the folder it was read from, so that folder is never made again.
+  if (seen === undefined) {
+    check(parent);
+    try {
+      fs.mkdirSync(parent);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+  inParent(parent);
+  const folderStat = "held" in folder && folder.held !== null ? fs.fstatSync(folder.held, { bigint: true }) : null;
+  const instance: Instance | null = "instance" in folder ? folder.instance : folderStat && folderStat.isDirectory() && folderStat.birthtimeNs !== 0n ? { dev: String(folderStat.dev), ino: String(folderStat.ino), birth: String(folderStat.birthtimeNs) } : null;
+  const next = `${place}.${randomBytes(8).toString("hex")}.next`;
+  inParent(next);
+  // On POSIX the record's mode is owner-only within the process's mask, set on the handle rather than left to the create,
+  // since a folder's inherited default access list can take the place of the mask there. It gives group and others no
+  // access, and the owner read and write within the mask, whatever owner access an inherited list would have given. On
+  // Windows the mode sets only whether the file may be written, and who may read it follows the folder's own access rules.
+  // The record is held to this mode, not to what a look at it shows, which a change before that look would already carry.
+  const perm = 0o600 & ~process.umask();
+  const fd = fs.openSync(next, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), perm);
+  // The fresh record as its handle last saw it once the whole record was written to it, and those bytes. Only that version
+  // is put in place, taken as the record saved, or removed again; anything else at its name is left and named.
+  let created: Made | undefined;
+  let closing: fs.BigIntStats | undefined;
+  let written = Buffer.alloc(0);
+  // The fresh record's version once it was read back as those bytes.
+  let verified: string | undefined;
+  let committed = false;
+  try {
+    try {
+      fs.fchmodSync(fd, perm);
+      created = madeOf(fs.fstatSync(fd, { bigint: true }));
+      const writeWhole = (bytes: Buffer) => {
+        fs.ftruncateSync(fd, 0);
+        writeAll(fd, bytes);
+        written = bytes;
+      };
+      const bytes = Buffer.from(recordText(record, instance));
+      writeWhole(bytes);
+      // A new folder's creation time is kept only once the record's own write time, on the same volume's clock, comes after
+      // it while the folder is still held; until it does, the record is written again, for at most a few seconds, since a
+      // coarse clock can keep both in one tick. A creation time the clock was not seen to pass is not kept, and a later
+      // Restore leaves the plugin as it is.
+      if (folderStat !== null && instance !== null) {
+        const until = Date.now() + 3000;
+        let stamped = fs.fstatSync(fd, { bigint: true });
+        while (stamped.dev === folderStat.dev && stamped.mtimeNs <= folderStat.birthtimeNs && Date.now() < until) {
+          writeWhole(bytes);
+          stamped = fs.fstatSync(fd, { bigint: true });
+        }
+        if (stamped.dev !== folderStat.dev || stamped.mtimeNs <= folderStat.birthtimeNs) writeWhole(Buffer.from(recordText(record, null)));
+      }
+      closing = fs.fstatSync(fd, { bigint: true });
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch (error) {
+        // A record whose close failed may not hold what its handle saw, so it is not taken as written.
+        closing = undefined;
+        throw error;
+      }
+    }
+    if (created === undefined || closing === undefined) throw new PackdeckError(`${next} is no longer the record Packdeck wrote`);
+    // The fresh record is read back before it replaces the record there, and is put in place, or removed again, only as the
+    // version that holds the very bytes written, as its handle last saw it.
+    const ready = writtenVersion(next, created, closing, written, perm, inParent);
+    if (ready === null || ready !== mark(closing)) throw new PackdeckError(`${next} is no longer the record Packdeck wrote`);
+    verified = ready;
+    // At the move the folder both names are in is checked first, then both sides are looked at, one straight after the other
+    // with nothing else between: the fresh record as the version read back, then the record there as the one read or last
+    // written. A path can only be looked at and then moved, not held while it moves, so a change in the moment between the
+    // last look and the move is not seen; the fresh record is read back again at its name after it, so a change to it there is.
+    inParent(next);
+    inParent(place);
+    const moving = fs.lstatSync(next, { bigint: true, throwIfNoEntry: false });
+    if (moving === undefined || !moving.isFile() || !isMade(created, moving) || mark(moving) !== verified) throw new PackdeckError(`${next} is no longer the record Packdeck wrote`);
+    const there = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
+    if (seen !== undefined ? there === undefined || mark(there) !== seen.record : there !== undefined && !there.isFile()) throw new PackdeckError(`${place} is not the record Packdeck read`);
+    fs.renameSync(next, place);
+    committed = true;
+    // Some volumes change a file's change time as it is renamed, so the record is read back again under its own name: it is
+    // taken as saved, and the next save held to it, only as the very file written, with the very bytes and permissions
+    // written, seen unchanged across the read and still at its name.
+    const kept = writtenVersion(place, created, closing, written, perm, inParent);
+    if (kept === null) throw new PackdeckError(`${place} is not the record Packdeck wrote`);
+    if (seen !== undefined) seen.record = kept;
+  } catch (error) {
+    if (!committed && error instanceof Error) {
+      let removed = false;
+      try {
+        inParent(next);
+        const left = fs.lstatSync(next, { bigint: true, throwIfNoEntry: false });
+        if (left === undefined) removed = true;
+        else if (left.isFile() && created !== undefined && isMade(created, left) && verified !== undefined && mark(left) === verified) {
+          fs.unlinkSync(next);
+          removed = true;
+        }
+      } catch {
+        // Named below.
+      }
+      if (!removed) error.message += `; Packdeck left ${next} as it is, the record it began there, which it could not show is still the one it wrote`;
+    }
+    throw error;
+  }
+}
+
+// The permissions a file given perm reads back with. Windows keeps only whether a file may be written, and reports either
+// 0o666 or 0o444 whatever else perm asked for.
+function permissionsOf(perm: number): bigint {
+  return BigInt(process.platform === "win32" ? (perm & 0o200 ? 0o666 : 0o444) : perm & 0o7777);
+}
+
+// The version of the file at place, read whole without following a link, when it is the file created, holding the bytes
+// written, with the permissions Packdeck gave it, and the size and write time its handle last saw; null when it is anything
+// else. The permissions are held to perm, not to the handle's last look, which a change before that look would already show.
+// A failure to read it for another reason than what is at the name is thrown, not taken as a different file.
+function writtenVersion(place: string, created: Made, closing: fs.BigIntStats, written: Buffer, perm: number, check: (place: string) => unknown): string | null {
+  check(place);
+  let fd: number;
+  try {
+    fd = fs.openSync(place, OPEN_PLAIN);
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR", "EISDIR", "ELOOP", "EMLINK"].includes((error as NodeJS.ErrnoException).code ?? "")) return null;
+    throw error;
+  }
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || !isMade(created, opened) || (opened.mode & 0o7777n) !== permissionsOf(perm) || opened.mode !== closing.mode || opened.size !== closing.size || opened.mtimeNs !== closing.mtimeNs || opened.size !== BigInt(written.length)) return null;
+    check(place);
+    // One byte more than was written, so a record that grew is seen.
+    const bytes = Buffer.alloc(written.length + 1);
+    let got = 0;
+    for (let n = fs.readSync(fd, bytes, 0, bytes.length, 0); n > 0 && got + n <= written.length; n = got < bytes.length ? fs.readSync(fd, bytes, got, bytes.length - got, got) : 0) got += n;
+    if (got !== written.length || !bytes.subarray(0, got).equals(written)) return null;
+    if (mark(fs.fstatSync(fd, { bigint: true })) !== mark(opened)) return null;
+    check(place);
+    const named = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
+    return named !== undefined && named.isFile() && mark(named) === mark(opened) ? mark(opened) : null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// null when there is no record, it cannot be read as one, or it is larger than Packdeck reads, so nothing is taken as
+// published. The record is read only on a checked route, and only as the very file the check after its open saw there.
+// seen, when given, receives the record's folder and the record file as read, and a record whose folder or file gives no
+// usable file number is not taken, since a later save could not be bound to it.
+function loadPublished(home: string, slug: string, check: (place: string) => unknown, seen?: RecordSeen): Published | null {
+  const place = publishedRecord(home, slug);
+  let text: string;
+  check(place);
+  let fd: number;
+  try {
+    fd = fs.openSync(place, OPEN_PLAIN);
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.size > BigInt(RECORD_LIMIT)) return null;
+    check(place);
+    const parent = folderId(fs.lstatSync(path.dirname(place), { bigint: true, throwIfNoEntry: false }));
+    const chunks: Buffer[] = [];
+    let got = 0;
+    const chunk = Buffer.alloc(1 << 16);
+    for (let n = fs.readSync(fd, chunk, 0, chunk.length, got); n > 0; n = fs.readSync(fd, chunk, 0, chunk.length, got)) {
+      got += n;
+      if (got > RECORD_LIMIT) return null;
+      chunks.push(Buffer.from(chunk.subarray(0, n)));
+    }
+    // The bytes read are the version the handle saw before and after they were read, and the name still leads to that very
+    // version, so the mark kept for a later save is the record's as read.
+    check(place);
+    const named = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
+    if (mark(fs.fstatSync(fd, { bigint: true })) !== mark(stat) || named === undefined || !named.isFile() || mark(named) !== mark(stat) || named.size !== BigInt(got)) return null;
+    if (seen !== undefined) {
+      if (parent === null || named.ino === 0n || folderId(fs.lstatSync(path.dirname(place), { bigint: true, throwIfNoEntry: false })) !== parent) return null;
+      seen.parent = parent;
+      seen.record = mark(named);
+    }
+    text = Buffer.concat(chunks).toString("utf8");
+  } catch (error) {
+    if (error instanceof RouteChanged) throw error;
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    const record = JSON.parse(text) as { folder?: unknown; files?: unknown; dirs?: unknown };
+    if (!Array.isArray(record.files) || !Array.isArray(record.dirs)) return null;
+    const number = (value: unknown) => (typeof value === "string" && /^\d+$/.test(value) ? BigInt(value) : null);
+    const madeIn = (value: unknown): Made | null => {
+      const one = value as Record<string, unknown> | null | undefined;
+      const [dev, ino, birth] = [number(one?.dev), number(one?.ino), number(one?.birth)];
+      return dev === null || ino === null || birth === null ? null : { dev, ino, birth };
+    };
+    const folder = record.folder as Record<string, unknown> | null | undefined;
+    const instance = folder && number(folder.dev) !== null && number(folder.ino) !== null && number(folder.birth) !== null ? { dev: String(folder.dev), ino: String(folder.ino), birth: String(folder.birth) } : null;
+    const files = new Map<string, (Wrote | null | "maybe")[]>();
+    for (const entry of record.files as unknown[]) {
+      if (!Array.isArray(entry) || typeof entry[0] !== "string" || !Array.isArray(entry[1]) || entry[1].length === 0) return null;
+      const alternatives: (Wrote | null | "maybe")[] = [];
+      for (const one of entry[1] as unknown[]) {
+        if (one === null || one === "maybe") {
+          alternatives.push(one);
+          continue;
+        }
+        const { sum, len, made } = one as { sum?: unknown; len?: unknown; made?: unknown };
+        const created = madeIn(made);
+        if (typeof sum !== "string" || typeof len !== "number" || !Number.isSafeInteger(len) || len < 0 || created === null) return null;
+        alternatives.push({ sum, len, made: created });
+      }
+      files.set(entry[0], alternatives);
+    }
+    // A folder is listed with the folder found there when the record was verified, or by its name alone in a record
+    // written before folders were.
+    const dirs = new Map<string, Made | null>();
+    for (const entry of record.dirs as unknown[]) {
+      if (typeof entry === "string") dirs.set(entry, null);
+      else if (Array.isArray(entry) && typeof entry[0] === "string" && (entry[1] === null || madeIn(entry[1]) !== null)) dirs.set(entry[0], entry[1] === null ? null : madeIn(entry[1]));
+      else return null;
+    }
+    return { instance, files, dirs };
+  } catch {
+    return null;
+  }
+}
+
+function recordStaged(staged: Staged, relative: string, entry: { sum: string; len: number }): void {
+  staged.files.set(relative, entry);
+  for (let slash = relative.lastIndexOf("/"); slash > 0; slash = relative.lastIndexOf("/", slash - 1)) staged.dirs.add(relative.slice(0, slash));
+}
+
+// What one look at an entry shows of it that a change to it, or to what a folder lists, also changes.
+const mark = (stat: fs.BigIntStats) => `${stat.dev}:${stat.ino}:${stat.mode}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+
+// Whether every entry a walk observed is still as it saw it, each looked at again under check: a file changed, added to or
+// removed from a folder changes that folder's or that file's mark. The work is one look per entry the walk was bounded to.
+// A change within one tick of the volume's clock of the walk's own look is not seen, and neither is one after this look.
+function unchangedSince(observed: Map<string, string>, check: (place: string) => unknown): boolean {
+  for (const [place, before] of observed) {
+    check(place);
+    const now = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
+    if (now === undefined || mark(now) !== before) return false;
+  }
+  return true;
+}
+
+// Whether a published plugin holds exactly what Packdeck's record lists: every folder recorded and no other, and every file
+// recorded and no other, each the very file Packdeck created there, of the length and bytes recorded, read under check;
+// a name the record says may hold nothing may be missing. A plain file at a "maybe" name that is none of the files recorded
+// there is neither read nor counted as the plugin's: its name goes in leftovers. Returns what each file found is, by name,
+// and fills observed with the mark of every entry as the walk last saw it, the folder itself included. Whatever the record
+// says, the walk lists, reads and allocates no more than OWNERSHIP_LIMITS, and stops with OverBudget past them. A folder the
+// record lists with the folder found there must be that very folder; folders, when given, receives each folder found by
+// its place, the plugin's own folder included.
+function checkPublished(directory: string, record: Published, check: (place: string) => unknown, observed: Map<string, string>, leftovers: string[], folders?: Map<string, Made>): Map<string, Wrote> {
+  let total = 0;
+  for (const alternatives of record.files.values()) total += Math.max(0, ...alternatives.map((one) => (isWrote(one) ? one.len : 0)));
+  const entries = record.files.size + record.dirs.size;
+  if (entries > OWNERSHIP_LIMITS.entries || total > OWNERSHIP_LIMITS.bytes) throw new OverBudget(`${directory} holds more than Packdeck checks`);
+  const found: { name: string; place: string; stat: fs.BigIntStats }[] = [];
+  let seen = 0;
+  let counted = 0;
+  const list = (folder: string, relative: string) => {
+    check(folder);
+    const stream = fs.opendirSync(folder);
+    try {
+      for (let entry = stream.readSync(); entry !== null; entry = stream.readSync()) {
+        if (++seen > entries) throw new PackdeckError(`${folder} holds more than Packdeck published there`);
+        const place = path.join(folder, entry.name);
+        check(place);
+        const stat = fs.lstatSync(place, { bigint: true });
+        const name = relative === "" ? entry.name : `${relative}/${entry.name}`;
+        if (stat.isDirectory()) {
+          const made = record.dirs.get(name);
+          if (made === undefined || (made !== null && !isMade(made, stat)) || stat.ino === 0n) throw new PackdeckError(`${place} is not a folder Packdeck made there`);
+          observed.set(place, mark(stat));
+          folders?.set(place, madeOf(stat));
+          counted += 1;
+          list(place, name);
+        } else if (stat.isFile()) {
+          if (!record.files.get(name)?.some((one) => one !== null)) throw new PackdeckError(`${place} is not a file Packdeck wrote there`);
+          observed.set(place, mark(stat));
+          found.push({ name, place, stat });
+        } else throw new PackdeckError(`${place} is a link or not a plain file`);
+      }
+    } finally {
+      stream.closeSync();
+    }
+  };
+  check(directory);
+  const root = fs.lstatSync(directory, { bigint: true });
+  if (!root.isDirectory() || root.ino === 0n) throw new PackdeckError(`${directory} is not a folder Packdeck can tell apart`);
+  observed.set(directory, mark(root));
+  folders?.set(directory, madeOf(root));
+  list(directory, "");
+  if (counted !== record.dirs.size) throw new PackdeckError(`${directory} lacks a folder Packdeck made there`);
+  const present = new Set(found.map(({ name }) => name));
+  for (const [name, alternatives] of record.files) if (!present.has(name) && !alternatives.some((one) => one === null || one === "maybe")) throw new PackdeckError(`${directory} lacks ${name}, which Packdeck wrote there`);
+  const actual = new Map<string, Wrote>();
+  const chunk = Buffer.alloc(1 << 16);
+  let read = 0;
+  for (const { name, place, stat } of found) {
+    const alternatives = record.files.get(name)!;
+    if (!alternatives.some((one) => isWrote(one) && isMade(one.made, stat))) {
+      if (!alternatives.includes("maybe")) throw new PackdeckError(`${place} is not the file Packdeck created there`);
+      leftovers.push(name);
+      continue;
+    }
+    check(place);
+    const fd = fs.openSync(place, OPEN_PLAIN);
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) throw new PackdeckError(`${place} is not the file that was listed`);
+      const wrote = alternatives.find((one): one is Wrote => isWrote(one) && isMade(one.made, opened));
+      if (wrote === undefined) throw new PackdeckError(`${place} is not the file Packdeck created there`);
+      if (opened.size !== BigInt(wrote.len)) throw new PackdeckError(`${place} is not the length Packdeck wrote`);
+      check(place);
+      const each = createHash("sha256");
+      let got = 0;
+      for (let n = fs.readSync(fd, chunk, 0, Math.min(chunk.length, wrote.len + 1 - got), got); n > 0; n = fs.readSync(fd, chunk, 0, Math.min(chunk.length, wrote.len + 1 - got), got)) {
+        each.update(chunk.subarray(0, n));
+        got += n;
+        read += n;
+        if (read > OWNERSHIP_LIMITS.bytes) throw new OverBudget(`${directory} holds more than Packdeck checks`);
+        if (got > wrote.len) break;
+      }
+      if (got !== wrote.len || each.digest("hex") !== wrote.sum) throw new PackdeckError(`${place} differs from what Packdeck wrote`);
+      // The bytes hashed are the version the handle saw before and after they were read, and the name still leads to that
+      // very version, so the mark every later change is held to is the one whose bytes were checked.
+      check(place);
+      const version = mark(opened);
+      const after = fs.lstatSync(place, { bigint: true });
+      if (mark(fs.fstatSync(fd, { bigint: true })) !== version || !after.isFile() || !isMade(wrote.made, after) || mark(after) !== version) throw new PackdeckError(`${place} changed while it was read`);
+      observed.set(place, version);
+      actual.set(name, wrote);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  return actual;
+}
+
+// The version of a staged plugin: every file by its relative name and bytes. A link, an entry that is neither plain file
+// nor folder, a listing that fails or a read that does not find the very file listed is refused, never skipped, so the
+// version cannot name a plugin that holds something it did not hash.
+function contentHash(directory: string): string {
+  const hash = createHash("sha256");
+  const files: { name: string; identity: string }[] = [];
+  const list = (folder: string, relative: string) => {
+    const stream = fs.opendirSync(folder);
+    try {
+      for (let entry = stream.readSync(); entry !== null; entry = stream.readSync()) {
+        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        const place = path.join(folder, entry.name);
+        const stat = fs.lstatSync(place, { bigint: true });
+        const name = relative === "" ? entry.name : `${relative}/${entry.name}`;
+        if (stat.isDirectory()) list(place, name);
+        else if (stat.isFile()) files.push({ name, identity: `${stat.dev}:${stat.ino}` });
+        else throw new PackdeckError(`${place} is a link or not a plain file, so the plugin's version was not read`);
+      }
+    } finally {
+      stream.closeSync();
+    }
+  };
+  list(directory, "");
+  for (const { name, identity } of files.sort((one, other) => (one.name < other.name ? -1 : one.name > other.name ? 1 : 0))) {
+    const place = path.join(directory, ...name.split("/"));
+    const fd = fs.openSync(place, OPEN_PLAIN);
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      if (!opened.isFile() || `${opened.dev}:${opened.ino}` !== identity) throw new PackdeckError(`${place} is not the file that was listed, so the plugin's version was not read`);
+      const bytes = fs.readFileSync(fd);
+      hash.update(`${name}\0${bytes.length}\0`).update(bytes);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  return hash.digest("hex");
 }
 
 function releasePlugins(
@@ -315,6 +2301,7 @@ function releasePlugins(
   takeovers: StateFile["takeovers"],
   previousSingleSkillSwitch: boolean,
   singleSkillSwitch: boolean,
+  mayChange: (slug: string) => boolean,
 ): { command: string; id: string; enabled: boolean }[] {
   const commands: { command: string; id: string; enabled: boolean }[] = [];
   for (const taken of takeovers) {
@@ -326,13 +2313,16 @@ function releasePlugins(
       : taken.agent === "antigravity" ? path.join(options.homes.gemini, "config.json") : null;
     if (!file) continue;
     const id = taken.agent === "antigravity" ? taken.pluginId.split("@")[0] : taken.pluginId;
+    if (taken.agent === "antigravity" && !mayChange(id)) continue;
     const pointer = taken.agent === "claude" ? `json:enabledPlugins/${id}`
       : taken.agent === "codex" ? `toml-key:[plugins."${id}"]/enabled` : `json:plugins/${id}`;
-    const book = state.files[file];
+    const book = state.files[bookKey(file)];
     const entry = book?.entries.find((item) => item.pointer === pointer);
     if (!entry) continue;
     let restored = false;
-    editOwned(home, state, file, options, (text) => {
+    editOwned(home, state, file, options, (text, place) => {
+      // The entry undone is the one recorded for the file about to be written.
+      if (place !== book.path) return text;
       if (pointer.startsWith("json:") && entry.wrote !== undefined) {
         const parts = pointer.slice(5).split("/");
         const key = parts.pop()!;
@@ -340,13 +2330,13 @@ function releasePlugins(
       }
       restored = true;
       return undoEntry(text, entry.pointer, entry.before, entry.wrote);
-    });
+    }, taken.agent === "antigravity" ? (place) => confirmAntigravity(path.dirname(place), state, [id]) : undefined);
     if (!restored) continue;
     book.entries = book.entries.filter((item) => item !== entry);
     if (taken.agent === "codex") {
       const table = book.entries.find((item) => item.pointer === `toml-present:[plugins."${id}"]`);
       if (table && table.before === "absent") {
-        editOwned(home, state, file, options, (text) => undoEntry(text, table.pointer, table.before));
+        editOwned(home, state, file, options, (text, place) => (place === book.path ? undoEntry(text, table.pointer, table.before) : text));
         book.entries = book.entries.filter((item) => item !== table);
       }
     }
@@ -369,65 +2359,67 @@ function writeAgentSettings(
   takeovers: StateFile["takeovers"],
   switches: SkillSwitch[],
   singleSkillSwitch: boolean,
-): void {
+  mayChange: (slug: string) => boolean,
+): string {
   const claudeSettings = path.join(options.homes.claude, "settings.json");
   const codex = path.join(options.homes.codex, "config.toml");
   const gemini = path.join(options.homes.gemini, "config.json");
   const geminiSkills = path.join(options.homes.gemini, "skills.json");
   const routed = routeSwitches(switches, packs);
 
-  editOwned(home, state, claudeSettings, options, (text) => {
+  editOwned(home, state, claudeSettings, options, (text, place) => {
     let next = text;
-    next = rememberJsonKey(state, claudeSettings, next, ["extraKnownMarketplaces"], "packdeck", {
+    next = rememberJsonKey(state, place, next, ["extraKnownMarketplaces"], "packdeck", {
       source: { source: "directory", path: marketplace },
     });
     for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers, singleSkillSwitch)) {
-      next = rememberJsonKey(state, claudeSettings, next, ["enabledPlugins"], id, enabled);
+      next = rememberJsonKey(state, place, next, ["enabledPlugins"], id, enabled);
     }
-    for (const name of routed.claude.off) next = rememberJsonKey(state, claudeSettings, next, ["skillOverrides"], name, "off");
-    for (const name of routed.claude.on) next = restoreClaudeOverride(state, claudeSettings, next, name);
+    for (const name of routed.claude.off) next = rememberJsonKey(state, place, next, ["skillOverrides"], name, "off");
+    for (const name of routed.claude.on) next = restoreClaudeOverride(state, place, next, name);
     return next;
   });
 
-  editOwned(home, state, codex, options, (text) => {
-    let next = rememberTomlTable(state, codex, text, "[marketplaces.packdeck]", {
-      source_type: '"local"',
-      source: JSON.stringify(path.resolve(marketplace).replaceAll("\\", "/")),
-    });
+  const codexPlace = editOwned(home, state, codex, options, (text, place) => {
+    let next = rememberTomlTable(state, place, text, CODEX_MARKETPLACE, codexMarketplace(marketplace));
     for (const [id, enabled] of desiredPlugins("codex", profiles, takeovers, singleSkillSwitch)) {
-      next = rememberTomlTable(state, codex, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
+      next = rememberTomlTable(state, place, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
     }
     for (const { skillMd, enabled } of routed.codex) {
       if (!enabled) {
-        next = rememberSkillsConfig(state, codex, next, skillMd, false);
+        next = rememberSkillsConfig(state, place, next, skillMd, false);
       } else {
-        next = restoreCodexSkillConfig(state, codex, next, skillMd);
+        next = restoreCodexSkillConfig(state, place, next, skillMd);
       }
     }
     return next;
-  });
+  }, (place) => assertCodexCopiesOwned(options, state, place, profiles));
 
-  editOwned(home, state, gemini, options, (text) => {
+  const changed: string[] = [];
+  editOwned(home, state, gemini, options, (text, place) => {
     let next = text.trim() === "" ? "{}\n" : text;
     for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
-      next = rememberJsonKey(state, gemini, next, ["plugins"], id.split("@")[0], { enabled });
+      const slug = id.split("@")[0];
+      if (!mayChange(slug)) continue;
+      changed.push(slug);
+      next = rememberJsonKey(state, place, next, ["plugins"], slug, { enabled });
     }
     return next;
-  });
+  }, (place) => confirmAntigravity(path.dirname(place), state, changed));
 
   if (routed.antigravity.off.length > 0 || routed.antigravity.on.length > 0) {
-    editOwned(home, state, geminiSkills, options, (text) => {
+    editOwned(home, state, geminiSkills, options, (text, place) => {
       let next = text.trim() === "" ? "{}\n" : text;
-      if (text.trim() === "") markCreated(state, geminiSkills);
-      next = rememberJsonArray(state, geminiSkills, next, [], "exclude", routed.antigravity.off, routed.antigravity.on);
+      if (text.trim() === "") markCreated(state, place);
+      next = rememberJsonArray(state, place, next, [], "exclude", routed.antigravity.off, routed.antigravity.on);
       for (const folder of routed.antigravity.on) {
-        const book = state.files[geminiSkills];
+        const book = state.files[place];
         if (book) {
           book.entries = book.entries.filter((entry) => !(entry.pointer === `jarray:exclude/${folder}` && entry.before === "absent"));
         }
       }
       if (routed.antigravity.off.length === 0 && jsonArray(next, [], "exclude").length === 0) {
-        const book = state.files[geminiSkills];
+        const book = state.files[place];
         const excludeEntry = book?.entries.find((entry) => entry.pointer === "json:exclude");
         if (excludeEntry?.before === "absent") {
           next = setJsonKey(next, [], "exclude", undefined);
@@ -437,7 +2429,14 @@ function writeAgentSettings(
       return next;
     });
   }
+  return codexPlace;
+}
 
+// The pack a profile holds whole when that is all it holds, however many times it is listed.
+function onlyWholePack(profile: Profile): string | null {
+  const members = new Set(profile.members.map((member) => `${member.packId}\0${member.skillName ?? ""}`));
+  const [first] = profile.members;
+  return members.size === 1 && first.skillName === undefined ? first.packId : null;
 }
 
 function desiredPlugins(
@@ -448,17 +2447,11 @@ function desiredPlugins(
 ): Map<string, boolean> {
   const desired = new Map<string, boolean>();
   const qualified = (slug: string) => (agent === "antigravity" ? slug : `${slug}@packdeck`);
-  const wholeOn = new Set(
-    profiles
-      .filter((profile) => profile.on && profile.members.length === 1 && profile.members[0].skillName === undefined)
-      .map((profile) => profile.members[0].packId),
-  );
+  const wholeOn = new Set(profiles.filter((profile) => profile.on).map(onlyWholePack).filter((packId) => packId !== null));
   for (const profile of profiles) {
     const generated = qualified(pluginSlug(profile.name));
-    const whole = profile.members.length === 1 && profile.members[0].skillName === undefined;
-    const takeover = whole
-      ? takeovers.find((item) => item.agent === agent && item.packId === profile.members[0].packId)
-      : undefined;
+    const whole = onlyWholePack(profile);
+    const takeover = whole !== null ? takeovers.find((item) => item.agent === agent && item.packId === whole) : undefined;
     desired.set(generated, profile.on && !takeover);
   }
   // single-skill-switch chooses this. Off, the default, switches an installed plugin only for a whole-pack member. On, any skill from that pack does, and the plugin stays off unless a whole-pack profile is on.
@@ -518,34 +2511,71 @@ function editOwned(
   state: StateFile,
   file: string,
   options: ApplyOptions,
-  mutate: (text: string) => string,
-): void {
-  if (!insideRoot(file, options.allowRoots)) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const existed = fs.existsSync(file);
-  const first = existed ? fs.readFileSync(file, "utf8") : "";
+  mutate: (text: string, place: string) => string,
+  confirm?: (place: string) => void,
+): string {
+  // mutate and confirm are given the place read here, so the journal it records to and the Antigravity copies it
+  // checks belong to the file written, not to the home's spelling.
+  const place = settingsPlace(file, options.allowRoots);
+  fs.mkdirSync(path.dirname(place), { recursive: true });
+  const existed = fs.existsSync(place);
+  const first = existed ? fs.readFileSync(place, "utf8") : "";
   let next: string;
   try {
-    next = mutate(first);
+    next = mutate(first, place);
   } catch (error) {
     if (error instanceof PackdeckError) throw error;
     const message = error instanceof Error ? error.message : String(error);
     throw new PackdeckError(`${path.basename(file)} was not written: ${message}`);
   }
-  options.beforeWrite?.(file);
-  const second = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-  if (second !== first) {
-    throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not written`);
-  }
   // Restore removes a file Packdeck created once nothing but Packdeck's entries was in it, so a file that was not
   // there before is marked created rather than backed up.
-  if (existed) backupFirst(home, state, file, first, options);
-  else markCreated(state, file);
-  commitWrite(file, next, options);
+  if (existed) backupFirst(home, state, place, first, options);
+  else markCreated(state, place);
+  commitWrite(file, place, next, options, existed ? first : null, confirm && (() => confirm(place)));
   saveState(home, state);
+  return place;
 }
 
-function backupFirst(home: string, state: StateFile, file: string, original: string, options: ApplyOptions): void {
+// A settings file's journal is kept under the place the file system gives it when Packdeck writes it, so a switch
+// through another spelling of its home, such as another letter case or a link, adds to the one journal holding what
+// the file was before Packdeck. Saved places are never looked up again: a link later pointed elsewhere neither sends
+// restore to another file nor lends one file's record to another.
+const bookKey = (file: string): string => copyKey(file);
+
+// Where a settings write lands: the file's folder as the file system resolves it, and its own name. It must be inside
+// one of Packdeck's homes as they resolve, and the file there must not itself be a link, so the place checked is the
+// place written, whatever spelling led to it.
+function settingsPlace(file: string, roots: string[]): string {
+  const folder = resolvedPlace(path.dirname(file));
+  if (folder === null) throw new PackdeckError(`${file} cannot be reached, since a folder on the way to it is a link that leads nowhere or cannot be read`);
+  const place = path.join(folder, path.basename(file));
+  if (!insideRoot(place, roots.map(placeKey))) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`);
+  let link = false;
+  try {
+    link = fs.lstatSync(place).isSymbolicLink();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (link) throw new PackdeckError(`${place} is a link, and Packdeck writes no agent settings through a link`);
+  return place;
+}
+
+function placeIf(file: string, roots: string[]): string | null {
+  try {
+    return settingsPlace(file, roots);
+  } catch {
+    return null;
+  }
+}
+
+// Checked again just before each write, removal and undo, after the work since the place was first found.
+function samePlace(file: string, place: string, options: ApplyOptions): void {
+  if (placeIf(file, options.allowRoots) !== place) throw new PackdeckError(`${path.basename(place)} is no longer at ${path.dirname(place)}; nothing was written there`);
+}
+
+function backupFirst(home: string, state: StateFile, given: string, original: string, options: ApplyOptions): void {
+  const file = bookKey(given);
   const journal = state.files[file] ?? { path: file, backup: null, created: false, entries: [] };
   if (!journal.backup) {
     const backup = path.join(home, "backups", `${path.basename(file)}.${createHash("sha256").update(file).digest("hex")}`);
@@ -557,23 +2587,33 @@ function backupFirst(home: string, state: StateFile, file: string, original: str
   state.files[file] = journal;
 }
 
-function commitWrite(file: string, text: string, options: ApplyOptions): void {
-  if (!insideRoot(file, options.allowRoots)) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+// Every settings write goes through here, to place, the settings place read was taken from. confirm checks again what
+// the write depends on, after all the work before it; then file must still land at place and is read once more just
+// before it is written, so an edit made since read was taken, by a person or another program, even during that check,
+// stops the write rather than being lost, and so does a link that now leads elsewhere.
+function commitWrite(file: string, place: string, text: string, options: ApplyOptions, read: string | null, confirm?: () => void): void {
+  options.beforeWrite?.(file);
+  samePlace(file, place, options);
+  confirm?.();
+  samePlace(file, place, options);
+  fs.mkdirSync(path.dirname(place), { recursive: true });
+  const before = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
+  if (before !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not written`);
   if (before !== text) {
-    fs.writeFileSync(file, text);
-    options[writes]?.push({ file, before, after: text });
+    fs.writeFileSync(place, text);
+    options[writes]?.push({ file: place, before, after: text, confirm });
   }
 }
 
-function markCreated(state: StateFile, file: string): void {
+function markCreated(state: StateFile, given: string): void {
+  const file = bookKey(given);
   const journal = state.files[file] ?? { path: file, backup: null, created: true, entries: [] };
   journal.created = true;
   state.files[file] = journal;
 }
 
-function journal(state: StateFile, file: string): StateFile["files"][string] {
+function journal(state: StateFile, given: string): StateFile["files"][string] {
+  const file = bookKey(given);
   const current = state.files[file] ?? { path: file, backup: null, created: false, entries: [] };
   state.files[file] = current;
   return current;
@@ -726,24 +2766,19 @@ function jsonArray(text: string, keyPath: string[], key: string): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
+// A copy Packdeck cannot check is never absent: it counts as there, and as not Packdeck's.
 function hasCodexVersion(home: string, slug: string): boolean {
-  const cache = path.join(home, "plugins", "cache", "packdeck", slug);
-  try {
-    // Codex may leave the profile directory after removing its version directory.
-    return fs.readdirSync(cache, { withFileTypes: true }).some((entry) => entry.isDirectory());
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return false;
-    throw error;
-  }
+  return codexVersions(home, slug) !== "";
 }
 
 // A Codex plugin from Packdeck's marketplace that restore leaves in Codex's cache, because it is not Packdeck's, stays
 // installed only with its own settings table and the marketplace it came from, so restore keeps both as they are now.
-function keptCodexTables(codex: string, book: FileJournal): string[] {
+// deferred names the installs restore left on record because their copy could not be checked: their settings are kept
+// by that one decision, never by looking at the copy again.
+function keptCodexTables(codex: string, book: FileJournal, deferred: string[]): string[] {
   const plugins = book.entries
     .map((entry) => /^toml-present:(\[plugins\."([^"@]+)@packdeck"\])$/.exec(entry.pointer))
-    .filter((match): match is RegExpExecArray => Boolean(match) && hasCodexVersion(codex, match![2]))
+    .filter((match): match is RegExpExecArray => Boolean(match) && (deferred.includes(`${match![2]}@packdeck`) || hasCodexVersion(codex, match![2])))
     .map((match) => match[1]);
   return plugins.length ? [...plugins, "[marketplaces.packdeck]"] : [];
 }
@@ -751,72 +2786,442 @@ function keptCodexTables(codex: string, book: FileJournal): string[] {
 // Names each version directory Codex keeps for a plugin with the identity of the directory itself, so a copy put back
 // under the same name after the original was deleted does not read as the original. A file system that reports no
 // inode or no birth time cannot tell a new directory from the original, so such a copy has no identity (null) and is
-// never Packdeck's.
-function codexVersions(home: string, slug: string): string | null {
+// never Packdeck's. The cache is read only on a route Packdeck can check, by the copy audit's rule: home, a Codex
+// home's place, must still be that place, and nothing from it down to each version folder may be a link. Otherwise
+// the copy is UNCHECKED, which is neither absent nor Packdeck's, and keeps an install on record for a later retry.
+// Codex may leave the profile directory after removing its version directory, so a folder without one is absent; only
+// a profile folder missing on a plain route is absent too. One that is there but cannot be listed, such as a file in
+// its place, and a version entry that is not a plain folder when looked at itself, are unchecked.
+const UNCHECKED = Symbol("unchecked");
+function codexVersions(home: string, slug: string): string | null | typeof UNCHECKED {
   const cache = path.join(home, "plugins", "cache", "packdeck", slug);
+  if (resolvedPlace(home) !== home) return UNCHECKED;
+  if (missingPlainly(cache, home)) return "";
+  if (reachedThroughLink(cache, home)) return UNCHECKED;
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(cache, { withFileTypes: true });
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return "";
-    throw error;
+  } catch {
+    return UNCHECKED;
   }
+  if (entries.some((entry) => !entry.isDirectory() && !entry.isFile())) return UNCHECKED;
   const versions: string[] = [];
   for (const entry of entries.filter((item) => item.isDirectory())) {
-    const stat = fs.lstatSync(path.join(cache, entry.name), { bigint: true });
+    let stat: fs.BigIntStats;
+    try {
+      stat = fs.lstatSync(path.join(cache, entry.name), { bigint: true });
+    } catch {
+      return UNCHECKED;
+    }
+    if (!stat.isDirectory()) return UNCHECKED;
     if (stat.ino === 0n || stat.birthtimeNs === 0n) return null;
     versions.push(`${entry.name}/${stat.dev}/${stat.ino}/${stat.birthtimeNs}`);
   }
   return versions.sort().join(",");
 }
 
+// An Antigravity copy as Packdeck's install left it: the folder's own identity and its content, or null when the
+// volume gives no identity. A copy put back by hand with the same bytes is another folder, so it is not Packdeck's.
+function antigravityCopy(copy: string): { identity: string; hash: string } | null {
+  try {
+    const stat = fs.lstatSync(copy, { bigint: true });
+    if (!stat.isDirectory() || stat.ino === 0n || stat.birthtimeNs === 0n) return null;
+    const hash = wholeCopyHash(copy);
+    return hash === null ? null : { identity: `${stat.dev}/${stat.ino}/${stat.birthtimeNs}`, hash };
+  } catch {
+    return null;
+  }
+}
+
+// Every folder and file in a copy, read as the copy audit reads it, or null when any of it is a link, is not a plain
+// file or folder, cannot be read or goes past the audit's limits: such a copy cannot be shown to be unchanged.
+function wholeCopyHash(copy: string): string | null {
+  const source = folderSource(copy);
+  const hash = createHash("sha256");
+  const visit = (relative: string): boolean => {
+    const entries = source.list(relative);
+    if (!Array.isArray(entries)) return false;
+    for (const entry of [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const child = relative === "." ? entry.name : `${relative}/${entry.name}`;
+      if (entry.folder) {
+        hash.update(`${child}/\0`);
+        if (!visit(child)) return false;
+        continue;
+      }
+      const bytes = source.read(child);
+      if (bytes === null || bytes === "unreadable") return false;
+      hash.update(`${child}\0${bytes.length}\0`).update(bytes);
+    }
+    return true;
+  };
+  return visit(".") ? hash.digest("hex") : null;
+}
+
+// Records the Codex and Antigravity homes this switch writes to, so later audits look there too.
+// The place target names, as the file system spells it, so two spellings of one folder, such as another letter case on
+// a volume that ignores it or a path through a link, are one key. A place not made yet is named under the nearest
+// folder that is there, resolved, so a link on the way to it is followed now rather than recorded and followed again
+// later. null when something on the way is there but cannot be resolved, such as a link that leads nowhere.
+function resolvedPlace(target: string): string | null {
+  const rest: string[] = [];
+  const missing = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+  for (let current = path.resolve(target); ; current = path.dirname(current)) {
+    try {
+      return path.join(fs.realpathSync.native(current), ...rest);
+    } catch (error) {
+      if (!missing(error) || path.dirname(current) === current) return null;
+      try {
+        fs.lstatSync(current);
+        return null;
+      } catch (entryError) {
+        if (!missing(entryError)) return null;
+      }
+      rest.unshift(path.basename(current));
+    }
+  }
+}
+
+const placeKey = (target: string): string => resolvedPlace(target) ?? path.resolve(target);
+
+// A copy is keyed by its Antigravity home's place and its own name, so the key is the same however the home is spelled
+// and whether or not the copy is there.
+const copyKey = (copy: string) => path.join(placeKey(path.dirname(copy)), path.basename(copy));
+
+// Each home is kept as the place it is once it is there, so a link later pointed elsewhere still leaves its copies
+// audited; one not made yet is recorded by a later call, after the writes and commands that make it.
+function rememberHomes(state: StateFile, homes: Homes): void {
+  const add = (list: string[] = [], item: string) => (!fs.existsSync(item) || list.includes(placeKey(item)) ? list : [...list, placeKey(item)]);
+  state.agentHomes = { codex: add(state.agentHomes?.codex, homes.codex), gemini: add(state.agentHomes?.gemini, homes.gemini) };
+}
+
+// Two spellings of one file, such as a relative and an absolute path, by the identity the file system gives it.
+function sameFile(a: string, b: string): boolean {
+  try {
+    const first = fs.statSync(a, { bigint: true });
+    const second = fs.statSync(b, { bigint: true });
+    if (first.ino === 0n) return path.resolve(a) === path.resolve(b);
+    return first.dev === second.dev && first.ino === second.ino;
+  } catch {
+    return path.resolve(a) === path.resolve(b);
+  }
+}
+
+// Antigravity's install replaces its copy whole, so Packdeck installs over a copy only while it is still the very
+// folder Packdeck's own install left; anything else there, including a copy from before Packdeck kept that record, is
+// left as it is and named.
+// Every name a generated plugin can have is guarded, however a change to it is reached: a native plugin a profile takes
+// over is switched as Packdeck always has, unless its name is one a generated plugin could have, since then it is in
+// the same folder. A takeover matched by name never lifts the guard.
+// Ownership is kept for each copy's own folder, so installing a profile in one Antigravity home leaves the record of
+// its copy in another as it was.
+// home is the Antigravity home's place, found once by the caller, so every check of one switch or restore is of the
+// same copy. configured is the home as agy and the settings reach it; once it no longer leads to home, as when its link
+// was pointed elsewhere or a folder above it became a link, the copy agy or a settings write would change is not the
+// one checked, so nothing is changed.
+function foreignAntigravityCopy(configured: string, home: string, state: StateFile, slug: string): string | null {
+  // The copy is looked at from the home's place down, by the rule the audit reads copies by: a link on the way, even
+  // one leading to a copy Packdeck installed, leaves it unchecked. The home itself is checked for every name, a native
+  // plugin's too, so a takeover or release never switches a plugin in another home; only the ownership rule below is
+  // for names a profile plugin can have.
+  const copy = path.join(home, "plugins", slug);
+  const homeFault = antigravityHomeFault(configured, home);
+  if (homeFault !== null) return `Antigravity's copy at ${copy} could not be checked, since ${homeFault}, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  if (!isPluginSlug(slug)) return null;
+  try {
+    fs.lstatSync(copy);
+  } catch (error) {
+    // No copy, so nothing to leave alone, only when the plugins folder on the way was seen plainly.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && missingPlainly(copy, path.join(home, "plugins"))) return null;
+    return `Antigravity's copy at ${copy} could not be checked (${errorMessage(error)}), so Packdeck left it as it is; it may still run hooks or tool servers`;
+  }
+  if (reachedThroughLink(copy, home)) return `Antigravity's copy at ${copy} could not be checked, since a folder on the way to it is a link or could not be checked, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  const recorded = state.antigravityCopies?.[copyKey(copy)];
+  if (recorded && typeof recorded === "object") {
+    const now = antigravityCopy(copy);
+    if (now === null) return `Antigravity's copy at ${copy} could not be read to confirm it is the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
+    const { identity, hash } = recorded as { identity?: unknown; hash?: unknown };
+    if (now.identity === identity && now.hash === hash) return null;
+  }
+  return `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
+}
+
+// A copy's folders and files as one string, by identity, size and change time, without opening any file; null when it
+// cannot be listed whole, holds a link or a file that is neither plain file nor folder, or is not there.
+// A folder's identity by lstat, the same plain folder while it is equal.
+function identityOfStat(entry: fs.BigIntStats): string | null {
+  // No inode or birth time gives no identity to compare, as the ownership read holds too.
+  return entry.isDirectory() && entry.ino !== 0n && entry.birthtimeNs !== 0n ? `${entry.dev}:${entry.ino}:${entry.birthtimeNs}` : null;
+}
+
+function rootIdentity(target: string): string | null {
+  try {
+    const entry = fs.lstatSync(target, { bigint: true });
+    // No inode or birth time gives no identity to compare, as the ownership read holds too.
+    return identityOfStat(entry);
+  } catch {
+    return null;
+  }
+}
+
+// The identity of the folder a stamp begins with, in rootIdentity's form.
+const rootOfStamp = (stamp: string | null): string | null => {
+  const fields = stamp?.split("\n")[0].split("\0");
+  return fields && fields.length > 4 ? `${fields[2]}:${fields[3]}:${fields[4]}` : null;
+};
+
+function copyStamp(copy: string): string | null {
+  const lines: string[] = [];
+  const stat = (target: string, name: string): boolean => {
+    const entry = fs.lstatSync(target, { bigint: true });
+    if (!entry.isFile() && !entry.isDirectory()) return false;
+    lines.push(`${name}\0${entry.isDirectory() ? "d" : "f"}\0${entry.dev}\0${entry.ino}\0${entry.birthtimeNs}\0${entry.mtimeNs}\0${entry.ctimeNs}\0${entry.size}`);
+    return lines.length <= SOURCE_LIMITS.files;
+  };
+  const walk = (folder: string, relative: string): boolean => {
+    const names: { name: string; folder: boolean }[] = [];
+    if (!eachEntry(folder, (entry) => names.push({ name: entry.name, folder: entry.isDirectory() }) <= SOURCE_LIMITS.files)) return false;
+    for (const { name, folder: isFolder } of names.sort((one, other) => (one.name < other.name ? -1 : 1))) {
+      const target = path.join(folder, name);
+      const label = relative === "" ? name : `${relative}/${name}`;
+      if (!stat(target, label) || (isFolder && !walk(target, label))) return false;
+    }
+    return true;
+  };
+  try {
+    return stat(copy, ".") && walk(copy, "") ? lines.join("\n") : null;
+  } catch {
+    return null;
+  }
+}
+
+// The copy of slug under place, the Antigravity home's place found as the step began, while geminiHome still leads
+// there and nothing from place down to the copy is a link; null otherwise, and when the copy is not there.
+function plainCopy(geminiHome: string, place: string, slug: string): string | null {
+  const checked = checkedCopy(geminiHome, place, slug);
+  return "copy" in checked ? checked.copy : null;
+}
+
+// The same look as plainCopy, keeping what it observed when the copy cannot be taken as plain: the home could not be
+// resolved, it leads elsewhere, or a folder on the way is a link or could not be checked.
+// absent says the same look saw the copy missing on a plain route.
+function checkedCopy(geminiHome: string, place: string, slug: string): { copy: string } | { fault: string; absent: boolean } {
+  const copy = path.join(place, "plugins", slug);
+  const fault = antigravityHomeFault(geminiHome, place);
+  if (fault !== null) return { fault, absent: false };
+  return reachedThroughLink(copy, place) ? { fault: "a folder on the way to it is a link or could not be checked", absent: missingPlainly(copy, path.join(place, "plugins")) } : { copy };
+}
+
+// What was observed of the Antigravity home when it does not resolve to the place found as the step began.
+function antigravityHomeFault(configured: string, place: string): string | null {
+  const now = resolvedPlace(configured);
+  if (now === null) return "the way to the Antigravity home could not be resolved";
+  return now === place ? null : "the Antigravity home now leads elsewhere";
+}
+
+const missingAfterInstall = (copy: string) => `Antigravity's copy at ${copy} is not there after its install, so Packdeck records none as its own`;
+
+const uncheckedAfterInstall = (copy: string, fault: string) => `Antigravity's copy at ${copy} could not be checked after its install, since ${fault}, so Packdeck does not count it as its own; it may still run hooks or tool servers`;
+
+// Checks each copy whose setting is about to be written once more, after the work since it was first checked, so a
+// copy replaced meanwhile keeps its setting as it is: nothing in the file is written. geminiHome is the settings
+// file's own folder, already checked to be the place written.
+function confirmAntigravity(geminiHome: string, state: StateFile, slugs: string[]): void {
+  const refusal = slugs.map((slug) => foreignAntigravityCopy(geminiHome, geminiHome, state, slug)).find((item) => item !== null);
+  if (refusal) throw new PackdeckError(`${refusal}; Antigravity's settings were not written`);
+}
+
+function ownsAntigravityCopy(recorded: unknown, copy: string): boolean {
+  if (!recorded || typeof recorded !== "object") return false;
+  const now = antigravityCopy(copy);
+  const { identity, hash } = recorded as { identity?: unknown; hash?: unknown };
+  return Boolean(now && now.identity === identity && now.hash === hash);
+}
+
 // A Codex plugin is Packdeck's only while Codex's cache holds the very copy it held when Codex reported Packdeck's own
 // install succeeded. A copy removed and installed again by hand under the same name, or one Packdeck never saw, is
 // not one Packdeck can verify it installed, and is left alone.
-function ownsCodexCopy(book: FileJournal | undefined, codex: string, id: string): boolean {
-  const copy = book?.codexCopies?.[id];
-  return Boolean(book?.codexInstalls?.includes(id) && copy && codexVersions(codex, id.split("@")[0]) === copy);
+// With agent commands on, a switch changes nothing while the Codex home holds a copy of a profile's plugin this library
+// cannot verify it installed. place is a Codex settings file's place: checked as a switch starts, and again at the
+// place Codex's settings are about to be written, which is where Codex then runs, should the home lead elsewhere by then.
+function assertCodexCopiesOwned(options: ApplyOptions, state: StateFile, place: string, profiles: Profile[]): void {
+  if (!options.registerWithCli || !options.runner) return;
+  const codex = path.dirname(place);
+  for (const profile of profiles) {
+    const slug = pluginSlug(profile.name);
+    const id = `${slug}@packdeck`;
+    if (foreignCodexCopy(state.files[place], codex, id)) {
+      throw new PackdeckError(
+        `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck switches nothing with agent commands on while it stays; ${codexChoices(codex, id)}`,
+      );
+    }
+  }
 }
 
+// A copy is there and not the one Packdeck's install left, from one reading of the cache: a copy Packdeck cannot check
+// is there and not Packdeck's.
+function foreignCodexCopy(book: FileJournal | undefined, codex: string, id: string): boolean {
+  const copy = codexVersions(codex, id.split("@")[0]);
+  if (copy === "") return false;
+  const recorded = book?.codexCopies?.[id];
+  return !(book?.codexInstalls?.includes(id) && recorded && copy === recorded);
+}
+
+const CODEX_MARKETPLACE = "[marketplaces.packdeck]";
+const codexMarketplace = (marketplace: string) => ({
+  source_type: '"local"',
+  source: JSON.stringify(path.resolve(marketplace).replaceAll("\\", "/")),
+});
+
+// Codex installs a plugin from the marketplace its settings name, so add is sent only while Packdeck's marketplace table
+// is exactly as the switch wrote it: one table, only its two assignments, no tables under it. Other settings may change.
+function marketplaceAsWritten(text: string, marketplace: string): boolean {
+  const headers = [...tomlTableHeaders(text)];
+  if (headers.filter((header) => header === CODEX_MARKETPLACE).length !== 1) return false;
+  if (headers.some((header) => header.startsWith("[marketplaces.packdeck.") || header.startsWith("[[marketplaces.packdeck"))) return false;
+  let rest = text;
+  for (const [key, value] of Object.entries(codexMarketplace(marketplace))) {
+    if (assignmentValue(rest, CODEX_MARKETPLACE, key) !== value) return false;
+    rest = removeAssignment(rest, CODEX_MARKETPLACE, key);
+  }
+  return tableIsEmpty(rest, CODEX_MARKETPLACE);
+}
+
+// Codex's settings as one reading found them: the text, and the file and version it was read from, so a later look at
+// the place can tell that file still there unchanged without reading it again.
+interface CodexSettings {
+  text: string;
+  version: string | null;
+}
+
+// Which file a settings place holds and its version: an edit changes the size or a time, and a file put in its place,
+// even with the same bytes, is another file.
+function settingsVersion(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+// The settings place, confirmed, and the version of the plain file it holds now, or null when nothing is there.
+function codexSettingsVersion(place: string, roots: string[]): string | null {
+  if (placeIf(place, roots) !== place) throw new PackdeckError(`${path.basename(place)} is no longer at ${path.dirname(place)}; nothing was read there`);
+  let named: fs.BigIntStats;
+  try {
+    named = fs.lstatSync(place, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  if (!named.isFile()) throw new PackdeckError(`${place} is not a plain file; nothing was read there`);
+  return settingsVersion(named);
+}
+
+// Codex's settings are opened only once their place is confirmed and only as a plain file, and the text is read from
+// the file actually opened, which must be the plain file the place held when it was looked at; a file moved in or
+// linked there in between is refused, not read. The version is taken from the opened file before it is read, so a
+// write while it is read shows as a later version. The open neither follows a link nor waits on a pipe where the
+// system offers those flags.
+function readCodexSettings(place: string, roots: string[]): CodexSettings {
+  const found = codexSettingsVersion(place, roots);
+  if (found === null) return { text: "", version: null };
+  const descriptor = fs.openSync(place, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fs.fstatSync(descriptor, { bigint: true });
+    const version = settingsVersion(opened);
+    if (!opened.isFile() || version.split(":").slice(0, 2).join(":") !== found.split(":").slice(0, 2).join(":")) throw new PackdeckError(`${place} was replaced as Packdeck opened it; nothing was read there`);
+    return { text: fs.readFileSync(descriptor, "utf8"), version };
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
+// place is where this switch wrote Codex's settings: Codex runs there, and its copies there are checked and recorded,
+// however the Codex home is spelled or leads by now.
 function registerCodex(
   home: string,
-  codex: string,
+  place: string,
   state: StateFile,
   runner: CommandRunner,
   profiles: Profile[],
   singleSkillSwitch: boolean,
   notices: string[],
+  roots: string[],
+  marketplace: string,
 ): ApplyReport["commands"] {
   const desired = desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch);
-  const book = journal(state, path.join(codex, "config.toml"));
+  const book = state.files[place] ?? (state.files[place] = { path: place, backup: null, created: false, entries: [] });
+  const verified = path.dirname(place);
   const commands: ApplyReport["commands"] = [];
   for (const profile of profiles) {
     const slug = pluginSlug(profile.name);
     const id = `${slug}@packdeck`;
     // Codex enables a plugin on install. Off profiles use the settings switch without reinstalling.
     if (desired.get(id) !== true) continue;
+    // The settings are read, the cache is checked, and the settings are read again: they must still name Packdeck's
+    // marketplace as written, while other settings may change before that last reading. The cache is checked once more
+    // after it, so a copy put there during any reading is not installed over, and last the settings place must still
+    // hold the very file and version that last reading read, so the marketplace add uses is the one checked. A change
+    // after that, before Codex reads its settings, is outside what Packdeck can see. The settings were already written
+    // by now, so settings Packdeck cannot read stop only this install, never the switch.
+    const reading = () => {
+      try {
+        return readCodexSettings(place, roots);
+      } catch {
+        return null;
+      }
+    };
+    const first = reading();
+    const asWritten = first !== null && marketplaceAsWritten(first.text, marketplace);
+    if (foreignCodexCopy(book, verified, id)) {
+      notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
+      continue;
+    }
+    const last = reading();
+    if (foreignCodexCopy(book, verified, id)) {
+      notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
+      continue;
+    }
+    let unchanged = last !== null && marketplaceAsWritten(last.text, marketplace);
+    try {
+      unchanged &&= codexSettingsVersion(place, roots) === last!.version;
+    } catch {
+      unchanged = false;
+    }
+    if (placeIf(place, roots) !== place) {
+      notices.push(`Codex: did not install ${id}, since Codex's settings file is no longer at ${place} as Packdeck wrote it`);
+      continue;
+    }
+    if (!asWritten) {
+      notices.push(`Codex: did not install ${id}, since Packdeck's marketplace settings in ${place} could not be read or changed after Packdeck wrote them; switch to the profile again to write them anew`);
+      continue;
+    }
+    if (!unchanged) {
+      notices.push(`Codex: did not install ${id}, since Packdeck's marketplace settings in ${place} changed while Packdeck was checking its copy; switch to the profile again`);
+      continue;
+    }
     const args = ["plugin", "add", id];
-    const result = runner.run("codex", args);
+    const result = runner.run("codex", args, verified);
     commands.push({ command: ["codex", ...args].join(" "), ...result });
     // An install is Packdeck's only once Codex reports it succeeded. One whose outcome Packdeck did not see, because
     // the command failed, timed out or could not be confirmed stopped, or Packdeck itself was stopped, may have put
     // the plugin in Codex's cache, but so may an install by hand from the same marketplace, and nothing in the copy
     // tells them apart. Such a plugin is left alone, and a later switch refuses it as a copy Packdeck cannot verify.
     if (result.code === 0) {
-      const copy = codexVersions(codex, slug);
-      if (copy) {
+      const copy = codexVersions(verified, slug);
+      if (typeof copy === "string" && copy) {
         if (!book.codexInstalls?.includes(id)) book.codexInstalls = [...(book.codexInstalls ?? []), id];
         book.codexCopies = { ...book.codexCopies, [id]: copy };
         saveState(home, state);
       } else {
-        if (book.codexInstalls?.includes(id)) retireCodexInstall(home, state, book, id);
+        if (copy !== UNCHECKED && book.codexInstalls?.includes(id)) retireCodexInstall(home, state, book, id);
         // An empty listing means Codex left no cached copy at all, which a later switch does not refuse; null means a
-        // copy is there but this file system gives it no lasting identity, which a later switch does refuse.
-        notices.push(
+        // copy is there but this file system gives it no lasting identity, and UNCHECKED that Packdeck could not read it,
+        // both of which a later switch refuses.
+        const why =
           copy === null
-            ? `Codex: installed ${id}, but this file system gives Packdeck no way to recognise that copy later, so Packdeck does not manage it and switches nothing with agent commands on while it stays; ${codexChoices(codex, id)}`
-            : `Codex: reported installing ${id}, but Packdeck found no copy of it in the Codex home ${path.resolve(codex)}, so Packdeck does not manage it and packdeck restore will not uninstall it`,
+            ? "this file system gives it no lasting identity"
+            : "Packdeck could not check it, since the Codex home now leads elsewhere, a folder on the way to it is a link, or its folder in Codex's cache cannot be read";
+        notices.push(
+          copy !== ""
+            ? `Codex: installed ${id}, but Packdeck has no way to recognise that copy later, since ${why}, so Packdeck does not manage it and switches nothing with agent commands on while it stays; ${codexChoices(verified, id)}`
+            : `Codex: reported installing ${id}, but Packdeck found no copy of it in the Codex home ${verified}, so Packdeck does not manage it and packdeck restore will not uninstall it`,
         );
       }
     }
@@ -831,17 +3236,29 @@ function codexChoices(codex: string, id: string): string {
   return `packdeck restore puts back Packdeck's other changes and leaves the copy installed, or, to let Packdeck switch again, you can remove it with codex plugin remove ${id} run with CODEX_HOME set to ${path.resolve(codex)}`;
 }
 
-function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string]): void {
-  if (book.path !== path.join(options.homes.codex, "config.toml") || !insideRoot(book.path, options.allowRoots)) {
+// Each install's copy is looked at once, and that one reading decides it. Returns the installs left on record because
+// their copy could not be checked, each named in notices, so their settings are kept for a later restore.
+function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string], notices: string[]): string[] {
+  if (placeIf(book.path, options.allowRoots) !== book.path || book.path !== copyKey(path.join(options.homes.codex, "config.toml"))) {
     throw new PackdeckError("restore needs the Codex home Packdeck installed into");
   }
+  const codex = path.dirname(book.path);
+  const deferred: string[] = [];
   for (const id of book.codexInstalls ?? []) {
-    if (ownsCodexCopy(book, options.homes.codex, id)) {
+    const slug = id.split("@")[0];
+    const copy = codexVersions(codex, slug);
+    if (copy === UNCHECKED) {
+      deferred.push(id);
+      notices.push(`Codex's copy of ${id} could not be checked, since the Codex home now leads elsewhere, a folder on the way to it is a link, or its folder in Codex's cache cannot be read, so Packdeck left it and its Codex settings as they are; a later packdeck restore removes it only once Packdeck can read it in the Codex home ${codex} and it is still the copy Packdeck installed`);
+      continue;
+    }
+    const original = book.codexCopies?.[id];
+    if (original && copy === original) {
       if (!options.registerWithCli || !options.runner) {
         throw new PackdeckError("restore needs plugin commands to remove installed Codex plugins");
       }
       const header = `[plugins."${id}"]`;
-      const current = readIf(book.path);
+      const current = readCodexSettings(book.path, options.allowRoots).text;
       const childPrefix = `${header.slice(0, -1)}.`;
       const hasChildTable = [...tomlTableHeaders(current)].some((name) => name.startsWith(childPrefix) || name.startsWith(`[${childPrefix}`));
       // Codex's uninstall removes the entire plugin table, not just Packdeck's enabled flag.
@@ -849,24 +3266,40 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
         throw new PackdeckError(`restore would remove other Codex settings for ${id}`);
       }
       // Packdeck gives up the install before Codex may delete it: if Packdeck stops or fails before it sees the
-      // outcome, a copy found later may be one installed by hand, so it is left alone. Only a removal that failed and
-      // left every version directory of the original copy in place gives the install back.
-      const original = book.codexCopies![id];
+      // outcome, a copy found later may be one installed by hand, so it is left alone. Only a removal never sent, or
+      // one that failed and left every version directory of the original copy in place, gives the install back.
+      const giveBack = () => {
+        book.codexInstalls = [...(book.codexInstalls ?? []), id];
+        book.codexCopies = { ...book.codexCopies, [id]: original };
+        saveState(home, state);
+      };
       retireCodexInstall(home, state, book, id);
-      const result = options.runner.run("codex", ["plugin", "remove", id]);
+      // Checked again after the record is saved, just before Codex is sent the removal: the settings are read again and
+      // their text must be the text that decided, so an edit made since is not removed with the plugin; the copy is then
+      // looked at, after that reading, and last the settings place must still hold the very file and version that
+      // reading read, at the place Codex runs from. A change meanwhile sends nothing and keeps the install for a later
+      // restore; a change after these checks, before Codex acts, is outside what Packdeck can see.
+      try {
+        const last = readCodexSettings(book.path, options.allowRoots);
+        if (last.text !== current) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
+        if (codexVersions(codex, slug) !== original) throw new PackdeckError(`Codex's copy of ${id} changed while Packdeck was checking it; it was not removed`);
+        if (codexSettingsVersion(book.path, options.allowRoots) !== last.version) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
+        samePlace(book.path, book.path, options);
+      } catch (error) {
+        giveBack();
+        throw error;
+      }
+      const result = options.runner.run("codex", ["plugin", "remove", id], codex);
       const after = fs.existsSync(book.path) ? fs.readFileSync(book.path, "utf8") : null;
       if (after !== current) options[writes]?.push({ file: book.path, before: current, after });
       if (result.code !== 0) {
-        if (codexVersions(options.homes.codex, id.split("@")[0]) === original) {
-          book.codexInstalls = [...(book.codexInstalls ?? []), id];
-          book.codexCopies = { ...book.codexCopies, [id]: original };
-          saveState(home, state);
-        }
+        if (codexVersions(codex, slug) === original) giveBack();
         throw new PackdeckError(`Codex could not remove ${id}: ${result.stderr || result.stdout}`);
       }
     // Gone, or not the copy Packdeck's install left: no longer Packdeck's, and any copy there is left alone.
     } else retireCodexInstall(home, state, book, id);
   }
+  return deferred;
 }
 
 function retireCodexInstall(home: string, state: StateFile, book: StateFile["files"][string], id: string): void {
@@ -881,15 +3314,16 @@ function registerWithAgents(
   profiles: Profile[],
   takeovers: StateFile["takeovers"],
   singleSkillSwitch: boolean,
+  antigravity: { mayChange: (slug: string) => boolean; installed: (slug: string) => void },
 ): Array<CommandResult & { command: string }> {
-  const calls: Array<[string, string[]]> = [["claude", ["plugin", "marketplace", "add", marketplace, "--scope", "user"]]];
+  // guarded names an Antigravity copy, checked just before the command by the same guard as its setting, so a name a
+  // generated plugin can have is never switched unless Packdeck installed that copy, and any other name is.
+  const calls: Array<{ command: string; args: string[]; guarded?: string }> = [{ command: "claude", args: ["plugin", "marketplace", "add", marketplace, "--scope", "user"] }];
   for (const profile of profiles) {
     const name = pluginSlug(profile.name);
     const directory = path.join(marketplace, "plugins", name);
-    calls.push(
-      ["claude", ["plugin", "install", name, "--marketplace", marketplace, "--scope", "user", "-y"]],
-      ["agy", ["plugin", "install", directory]],
-    );
+    calls.push({ command: "claude", args: ["plugin", "install", name, "--marketplace", marketplace, "--scope", "user", "-y"] });
+    calls.push({ command: "agy", args: ["plugin", "install", directory], guarded: name });
   }
   const commands: Array<[string, AgentId]> = [
     ["claude", "claude"],
@@ -897,10 +3331,17 @@ function registerWithAgents(
   ];
   for (const [command, agent] of commands) {
     for (const [id, enabled] of desiredPlugins(agent, profiles, takeovers, singleSkillSwitch)) {
-      calls.push([command, ["plugin", enabled ? "enable" : "disable", id]]);
+      calls.push({ command, args: ["plugin", enabled ? "enable" : "disable", id], ...(agent === "antigravity" ? { guarded: id } : {}) });
     }
   }
-  return calls.map(([command, args]) => runAgentCommand(runner, command, args));
+  const results: Array<CommandResult & { command: string }> = [];
+  for (const { command, args, guarded } of calls) {
+    if (guarded !== undefined && !antigravity.mayChange(guarded)) continue;
+    const result = runAgentCommand(runner, command, args);
+    if (guarded !== undefined && args[1] === "install" && result.code === 0) antigravity.installed(guarded);
+    results.push(result);
+  }
+  return results;
 }
 
 function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): ApplyReport["commands"][number] {

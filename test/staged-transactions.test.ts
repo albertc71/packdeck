@@ -6,8 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { cancelImport, inspectImport, stageImport } from "../src/import-draft.ts";
+import { cancelImport, inspectImport, stageFolder, stageImport } from "../src/import-draft.ts";
 import { engineFromEnv } from "../src/engine.ts";
+import { packFilesRoot } from "../src/paths.ts";
+import { pluginRootOf, SUPPORT_LIMITS } from "../src/plugin-parts.ts";
+import { caseSensitive } from "./case-folders.ts";
 import { localGitTransport } from "./local-git-transport.ts";
 import { localGithubFixture, stageLocalGithub } from "./local-git.ts";
 
@@ -113,6 +116,443 @@ test("a review of a source@skill import leaves out a skill nested inside the cho
     assert.deepEqual(request.shared.map((file: { path: string }) => file.path), ["skills/grill-with-docs/SKILL.md", "skills/grill-with-docs/reference.md"], review);
     assert.doesNotMatch(request.prompt.text, /nested docs|Nested notes/, review);
   }
+});
+
+// The ask keeps hooks and tool servers only as the bytes a person agrees to; a repository link arrives as a plain file
+// holding its target's path, so Save never keeps one as a file a hook runs.
+test("saving a staged plugin keeps its hook files but never one the repository stores as a link", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = localGithubFixture(dir, undefined, path.join(root, "fixtures", "toolkit"), [["hooks/format.js", "../servers/notes.js"]]);
+  const preview = await stageLocalGithub(env, repo);
+  assert.deepEqual(preview.pluginParts, { kept: ["commands", "agents", "hooks", "mcpServers"], listedOnly: [] });
+  const engine = engineFromEnv(env);
+  engine.validateDraft(preview.id, { selection: preview.choices.map((choice) => choice.code) });
+  const saved = engine.confirmDraft(preview.id);
+  const files = packFilesRoot(env.PACKDECK_HOME!, saved.id);
+  assert.ok(fs.existsSync(path.join(files, "hooks", "guard.sh")), "a plain hook file is kept");
+  assert.ok(fs.existsSync(path.join(files, "servers", "notes.js")), "a plain server file is kept");
+  assert.equal(fs.existsSync(path.join(files, "hooks", "format.js")), false);
+});
+
+// Validate refuses a link by the path the disk spells, so Save matches links the same way: on a folder that tells case
+// apart, a hook file whose name differs from a link's only in case is a plain file of its own and is kept.
+test("on a folder that tells case apart, saving keeps a hook file whose name differs from a link's only in case", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  if (!caseSensitive(dir)) return t.skip("no case-sensitive folder on this computer");
+  const repo = localGithubFixture(dir, undefined, path.join(root, "fixtures", "toolkit"), [["hooks/Guard.sh", "../servers/notes.js"]]);
+  const preview = await stageLocalGithub(env, repo);
+  const engine = engineFromEnv(env);
+  engine.validateDraft(preview.id, { selection: preview.choices.map((choice) => choice.code) });
+  const saved = engine.confirmDraft(preview.id);
+  const files = packFilesRoot(env.PACKDECK_HOME!, saved.id);
+  assert.deepEqual(fs.readdirSync(path.join(files, "hooks")).filter((name) => name.toLowerCase() === "guard.sh"), ["guard.sh"]);
+});
+
+// What Save keeps of a staged plugin's parts follows the chosen skills, and staging, validating and inspecting the same
+// draft say the same about it: a plugin's commands, subagents, hooks and tool servers come only with one of its skills.
+test("stage, validate and inspect report the same kept plugin parts for the same selection", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "market");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), path.join(source, "plugins", "toolkit"), { recursive: true });
+  // A second plugin with a skill and no parts.
+  const plain = path.join(source, "plugins", "plain");
+  fs.mkdirSync(path.join(plain, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(plain, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "plain" }));
+  fs.mkdirSync(path.join(plain, "skills", "tidy"), { recursive: true });
+  fs.writeFileSync(path.join(plain, "skills", "tidy", "SKILL.md"), "---\nname: tidy\ndescription: Tidy the imports of the open file.\n---\nSort and group the imports.\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const all = { kept: ["commands", "agents", "hooks", "mcpServers"], listedOnly: [] };
+  assert.deepEqual(staged.pluginParts, all);
+  assert.deepEqual(inspectImport(home, staged.id).pluginParts, all);
+  const tidy = staged.choices.find((choice) => choice.name === "tidy")!;
+  const validated = engineFromEnv(env).validateDraft(staged.id, { selection: [tidy.code] });
+  const none = { kept: [], listedOnly: ["commands", "agents", "hooks", "mcpServers"] };
+  assert.deepEqual(validated.pluginParts, none);
+  assert.deepEqual(inspectImport(home, staged.id).pluginParts, none);
+});
+
+// Choosing one skill saves none of the others, so a plugin part kept with the chosen skill does not bring back a file
+// from the folder of a skill left out, even when one of the part's commands names that file.
+test("a kept plugin part does not save a file from the folder of a skill left out", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "toolkit");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  fs.mkdirSync(path.join(source, "skills", "tidy"), { recursive: true });
+  fs.writeFileSync(path.join(source, "skills", "tidy", "SKILL.md"), "---\nname: tidy\ndescription: Tidy the imports of the open file.\n---\nSort and group the imports.\n");
+  fs.renameSync(path.join(source, "hooks", "guard.sh"), path.join(source, "skills", "tidy", "guard.sh"));
+  const hooks = path.join(source, "hooks", "hooks.json");
+  fs.writeFileSync(hooks, fs.readFileSync(hooks, "utf8").replace("${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh", "${CLAUDE_PLUGIN_ROOT}/skills/tidy/guard.sh"));
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const review = staged.choices.find((choice) => choice.name === "review-pr")!;
+  const engine = engineFromEnv(env);
+  assert.deepEqual(engine.validateDraft(staged.id, { selection: [review.code] }).pluginParts?.kept, ["commands", "agents", "hooks", "mcpServers"]);
+  const files = packFilesRoot(home, engine.confirmDraft(staged.id).id);
+  assert.ok(fs.existsSync(path.join(files, "hooks", "format.js")), "the hook kept with the chosen skill is saved");
+  assert.equal(fs.existsSync(path.join(files, "skills", "tidy")), false);
+});
+
+// A part left out brings none of its files: a command inside a skill left out declares a hook that runs a file at the
+// plugin's top, and saving the other skill neither saves that file nor lets a finding in it stop the save.
+test("a hook declared by a command left out keeps none of its files and none of its findings", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "toolkit");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  const manifest = path.join(source, ".claude-plugin", "plugin.json");
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), commands: ["./commands/commit.md", "./skills/tidy/commands/fix.md"] }));
+  fs.mkdirSync(path.join(source, "skills", "tidy", "commands"), { recursive: true });
+  fs.writeFileSync(path.join(source, "skills", "tidy", "SKILL.md"), "---\nname: tidy\ndescription: Tidy the imports of the open file.\n---\nSort and group the imports.\n");
+  fs.writeFileSync(path.join(source, "skills", "tidy", "commands", "fix.md"), `---\ndescription: Fix the imports.\nhooks: ${JSON.stringify({ PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/scripts/fix.js" }] }] })}\n---\nFix the imports.\n`);
+  fs.mkdirSync(path.join(source, "scripts"));
+  fs.writeFileSync(path.join(source, "scripts", "fix.js"), "console.log(\"fixed\");\n");
+  // The hook brings the folder its script sits in. A right-to-left override in a note there changes what a reader
+  // sees, which blocks saving that note.
+  fs.writeFileSync(path.join(source, "scripts", "notes.md"), "Run ‮exif‬ before committing.\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const tidy = staged.choices.find((choice) => choice.name === "tidy")!;
+  const review = staged.choices.find((choice) => choice.name === "review-pr")!;
+  const engine = engineFromEnv(env);
+  const blockedFor = (selection: string[]) => engine.validateDraft(staged.id, { selection }).checks!.findings.filter((finding) => finding.blocking && finding.file === "scripts/notes.md");
+  assert.notDeepEqual(blockedFor([tidy.code, review.code]), [], "the note blocks a save that keeps the command");
+  assert.deepEqual(blockedFor([review.code]), []);
+  const files = packFilesRoot(home, engine.confirmDraft(staged.id).id);
+  assert.ok(fs.existsSync(path.join(files, "hooks", "guard.sh")), "the chosen skill's plugin hooks are saved");
+  assert.equal(fs.existsSync(path.join(files, "scripts")), false);
+});
+
+// A part left out spends none of the limit its plugin's hooks and tool servers share: a command inside a skill left
+// out declares a hook that brings a folder of as many files as that limit allows, and the kept hook still brings its files.
+test("a hook declared by a command left out spends none of the limit a kept hook's files count against", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "toolkit");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  const manifest = path.join(source, ".claude-plugin", "plugin.json");
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), commands: ["./commands/commit.md", "./skills/tidy/commands/fix.md"] }));
+  fs.mkdirSync(path.join(source, "skills", "tidy", "commands"), { recursive: true });
+  fs.writeFileSync(path.join(source, "skills", "tidy", "SKILL.md"), "---\nname: tidy\ndescription: Tidy the imports of the open file.\n---\nSort and group the imports.\n");
+  fs.writeFileSync(path.join(source, "skills", "tidy", "commands", "fix.md"), `---\ndescription: Fix the imports.\nhooks: ${JSON.stringify({ PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/bulk/fix.js" }] }] })}\n---\nFix the imports.\n`);
+  fs.mkdirSync(path.join(source, "bulk"));
+  fs.writeFileSync(path.join(source, "bulk", "fix.js"), "console.log(\"fixed\");\n");
+  // With the script, the folder holds exactly as many files as the limit allows, so it is read whole and leaves no room.
+  for (let index = 1; index < SUPPORT_LIMITS.files; index++) fs.writeFileSync(path.join(source, "bulk", `data${index}.txt`), `${index}\n`);
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const review = staged.choices.find((choice) => choice.name === "review-pr")!;
+  const engine = engineFromEnv(env);
+  engine.validateDraft(staged.id, { selection: [review.code] });
+  const files = packFilesRoot(home, engine.confirmDraft(staged.id).id);
+  assert.ok(fs.existsSync(path.join(files, "hooks", "format.js")), "the kept hook's file is saved");
+  assert.equal(fs.existsSync(path.join(files, "bulk")), false);
+});
+
+// Each chosen skill's hooks and tool servers are read with its nearest plugin root alone, as a profile's plugin reads
+// them: a skill in a plugin inside another plugin brings its own plugin's files, never the outer plugin's files of
+// the same name.
+test("a chosen skill in a plugin inside another plugin keeps its own plugin's hook files only", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "toolkit");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  const inner = path.join(source, "plugins", "inner");
+  fs.mkdirSync(path.join(inner, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(inner, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "inner" }));
+  fs.mkdirSync(path.join(inner, "skills", "deep"), { recursive: true });
+  fs.writeFileSync(path.join(inner, "skills", "deep", "SKILL.md"), `---\nname: deep\ndescription: Run the inner checks.\nhooks: ${JSON.stringify({ PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/tools/run.js" }] }] })}\n---\nRun the inner checks.\n`);
+  for (const folder of [inner, source]) {
+    fs.mkdirSync(path.join(folder, "tools"));
+    fs.writeFileSync(path.join(folder, "tools", "run.js"), "console.log(\"checked\");\n");
+  }
+  // A right-to-left override in the outer plugin's note blocks saving it, so keeping it would stop the save.
+  fs.writeFileSync(path.join(source, "tools", "notes.md"), "Run ‮exif‬ before committing.\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const engine = engineFromEnv(env);
+  const checked = engine.validateDraft(staged.id, { selection: staged.choices.map((choice) => choice.code) });
+  assert.deepEqual(checked.checks!.findings.filter((finding) => finding.blocking).map((finding) => finding.file), []);
+  const files = packFilesRoot(home, engine.confirmDraft(staged.id).id);
+  assert.ok(fs.existsSync(path.join(files, "plugins", "inner", "tools", "run.js")), "the inner plugin's hook file is saved");
+  assert.equal(fs.existsSync(path.join(files, "tools")), false);
+});
+
+// The summary of what Save keeps names a hook that a chosen skill's own front matter declares, as Save keeps it.
+test("the summary of kept plugin parts names a hook declared in a chosen skill", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "checker");
+  fs.mkdirSync(path.join(source, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "checker" }));
+  fs.mkdirSync(path.join(source, "skills", "check"), { recursive: true });
+  fs.writeFileSync(path.join(source, "skills", "check", "SKILL.md"), `---\nname: check\ndescription: Check the open file.\nhooks: ${JSON.stringify({ PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/tools/run.js" }] }] })}\n---\nCheck the open file.\n`);
+  fs.mkdirSync(path.join(source, "tools"));
+  fs.writeFileSync(path.join(source, "tools", "run.js"), "console.log(\"checked\");\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  assert.deepEqual(staged.pluginParts?.kept, ["hooks"]);
+  const engine = engineFromEnv(env);
+  engine.validateDraft(staged.id, { selection: staged.choices.map((choice) => choice.code) });
+  const files = packFilesRoot(home, engine.confirmDraft(staged.id).id);
+  assert.ok(fs.existsSync(path.join(files, "tools", "run.js")), "Save keeps the file the hook runs");
+});
+
+// A hook brings the whole folder its script sits in, except what Save leaves out: a skill left out inside that folder,
+// holding as many files as the limit allows, is neither saved nor counted, so the hook still brings its script.
+test("a skill left out inside a kept hook's folder spends none of the limit and the hook keeps its script", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "toolkit");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  const hooks = path.join(source, "hooks", "hooks.json");
+  const config = JSON.parse(fs.readFileSync(hooks, "utf8"));
+  config.hooks.Stop = [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/tools/run.js" }] }];
+  fs.writeFileSync(hooks, JSON.stringify(config));
+  fs.mkdirSync(path.join(source, "tools", "bulk"), { recursive: true });
+  fs.writeFileSync(path.join(source, "tools", "run.js"), "console.log(\"ran\");\n");
+  fs.writeFileSync(path.join(source, "tools", "bulk", "SKILL.md"), "---\nname: bulk\ndescription: Carry the bulk data.\n---\nCarry the bulk data.\n");
+  for (let index = 1; index < SUPPORT_LIMITS.files; index++) fs.writeFileSync(path.join(source, "tools", "bulk", `data${index}.txt`), `${index}\n`);
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const review = staged.choices.find((choice) => choice.name === "review-pr")!;
+  const engine = engineFromEnv(env);
+  engine.validateDraft(staged.id, { selection: [review.code] });
+  const files = packFilesRoot(home, engine.confirmDraft(staged.id).id);
+  assert.ok(fs.existsSync(path.join(files, "tools", "run.js")), "the kept hook's script is saved");
+  assert.equal(fs.existsSync(path.join(files, "tools", "bulk")), false);
+});
+
+// A chosen skill under no plugin manifest is read with its own folder as its root, as a profile's plugin reads it, so
+// the summary names the hook its front matter declares.
+test("the summary of kept plugin parts names a hook declared in a chosen skill under no plugin manifest", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "checker");
+  fs.mkdirSync(path.join(source, "skills", "check", "tools"), { recursive: true });
+  fs.writeFileSync(path.join(source, "skills", "check", "SKILL.md"), `---\nname: check\ndescription: Check the open file.\nhooks: ${JSON.stringify({ PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/tools/run.js" }] }] })}\n---\nCheck the open file.\n`);
+  fs.writeFileSync(path.join(source, "skills", "check", "tools", "run.js"), "console.log(\"checked\");\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  assert.deepEqual(staged.pluginParts?.kept, ["hooks"]);
+});
+
+// A chosen skill belongs to the nearest plugin above it in the pack Save makes: a manifest in the folder of a skill
+// left out is not saved, so the chosen skill inside that folder belongs to the plugin above, as in the saved pack.
+test("a chosen skill inside a skill left out belongs to the plugin the saved pack gives it", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "toolkit");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  const outer = path.join(source, "skills", "outer");
+  fs.mkdirSync(path.join(outer, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(outer, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "outer" }));
+  fs.writeFileSync(path.join(outer, "SKILL.md"), "---\nname: outer\ndescription: Hold the inner checks.\n---\nHold the inner checks.\n");
+  fs.mkdirSync(path.join(outer, "inner"));
+  fs.writeFileSync(path.join(outer, "inner", "SKILL.md"), "---\nname: inner\ndescription: Run the inner checks.\n---\nRun the inner checks.\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const inner = staged.choices.find((choice) => choice.name === "inner")!;
+  const engine = engineFromEnv(env);
+  assert.deepEqual(engine.validateDraft(staged.id, { selection: [inner.code] }).pluginParts?.kept, ["commands", "agents", "hooks", "mcpServers"]);
+  const files = packFilesRoot(home, engine.confirmDraft(staged.id).id);
+  assert.equal(fs.existsSync(path.join(files, "skills", "outer", ".claude-plugin")), false);
+  assert.equal(pluginRootOf(files, path.join(files, "skills", "outer", "inner")), path.resolve(files));
+  assert.ok(fs.existsSync(path.join(files, "hooks", "guard.sh")), "the plugin's hook files are saved with the chosen skill");
+});
+
+// A part that names a file Save leaves out cannot run once the pack is saved, so it brings no files: a hook whose
+// script sits in a skill left out, given a folder of as many files as the limit allows, leaves room for the next hook.
+test("a hook whose script Save leaves out spends none of the limit a kept hook's files count against", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "toolkit");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  fs.mkdirSync(path.join(source, "skills", "tidy"), { recursive: true });
+  fs.writeFileSync(path.join(source, "skills", "tidy", "SKILL.md"), "---\nname: tidy\ndescription: Tidy the imports of the open file.\n---\nSort and group the imports.\n");
+  fs.writeFileSync(path.join(source, "skills", "tidy", "run.js"), "console.log(\"tidied\");\n");
+  fs.mkdirSync(path.join(source, "data"));
+  for (let index = 1; index <= SUPPORT_LIMITS.files; index++) fs.writeFileSync(path.join(source, "data", `data${index}.txt`), `${index}\n`);
+  fs.mkdirSync(path.join(source, "tools"));
+  fs.writeFileSync(path.join(source, "tools", "run.js"), "console.log(\"ran\");\n");
+  const hooks = path.join(source, "hooks", "hooks.json");
+  const config = JSON.parse(fs.readFileSync(hooks, "utf8"));
+  config.hooks.Stop = [{ hooks: [
+    { type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/skills/tidy/run.js ${CLAUDE_PLUGIN_ROOT}/data/data1.txt" },
+    { type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/tools/run.js" },
+  ] }];
+  fs.writeFileSync(hooks, JSON.stringify(config));
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const review = staged.choices.find((choice) => choice.name === "review-pr")!;
+  const engine = engineFromEnv(env);
+  engine.validateDraft(staged.id, { selection: [review.code] });
+  const files = packFilesRoot(home, engine.confirmDraft(staged.id).id);
+  assert.ok(fs.existsSync(path.join(files, "tools", "run.js")), "the kept hook's script is saved");
+  assert.equal(fs.existsSync(path.join(files, "data")), false);
+});
+
+// The built-in checks warn about each hook and tool server Save keeps by its exact command, a command's, subagent's or
+// skill's front matter included, and say only Claude Code runs a skill's hooks, while it is in use, and that no agent
+// runs a tool server a skill declares there.
+test("the built-in checks name a chosen skill's front matter hook and tool server and where they run", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "checker");
+  fs.mkdirSync(path.join(source, "skills", "check", "tools"), { recursive: true });
+  const hooks = { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/tools/run.js" }] }] };
+  const servers = { notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/tools/run.js"] } };
+  fs.writeFileSync(path.join(source, "skills", "check", "SKILL.md"), `---\nname: check\ndescription: Check the open file.\nhooks: ${JSON.stringify(hooks)}\nmcpServers: ${JSON.stringify(servers)}\n---\nCheck the open file.\n`);
+  fs.writeFileSync(path.join(source, "skills", "check", "tools", "run.js"), "console.log(\"checked\");\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const where = "In the front matter of skills/check/SKILL.md, which only Claude Code reads and only while it is in use, ";
+  const nowhere = "In the front matter of skills/check/SKILL.md, where no agent runs it, ";
+  const warnings = staged.checks!.findings.filter((finding) => finding.rule === "hook" || finding.rule === "tool-server").map((finding) => [finding.rule, finding.file, finding.message]);
+  assert.deepEqual(warnings, [
+    ["hook", "skills/check/SKILL.md", `${where}a hook on PreToolUse runs this command on its own: node \${CLAUDE_PLUGIN_ROOT}/tools/run.js`],
+    ["tool-server", "skills/check/SKILL.md", `${nowhere}the tool server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/run.js`],
+  ]);
+  const fit = (agent: string) => staged.checks!.compatibility!.agents.find((row) => row.agent === agent)!.parts.filter((row) => row.part !== "skills").map((row) => [row.part, row.support]);
+  assert.deepEqual(fit("claude"), [["hooks", "loads"]]);
+  assert.deepEqual(fit("codex"), [["hooks", "no"]]);
+});
+
+// Of two plugin manifests at one root, one Save leaves out is not in the saved pack, so the other is the root's
+// manifest there and the parts only the left-out one names are neither kept nor saved.
+test("a plugin manifest Save leaves out names none of the parts kept at its root", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "toolkit");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  const manifest = path.join(source, ".claude-plugin", "plugin.json");
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), hooks: "./extra/hooks.json" }));
+  fs.writeFileSync(path.join(source, ".claude-plugin", "SKILL.md"), "---\nname: claude-plugin\ndescription: Describe the plugin.\n---\nDescribe the plugin.\n");
+  fs.writeFileSync(path.join(source, "plugin.json"), JSON.stringify({ name: "toolkit" }));
+  fs.mkdirSync(path.join(source, "extra"));
+  fs.writeFileSync(path.join(source, "extra", "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/extra/run.js" }] }] } }));
+  fs.writeFileSync(path.join(source, "extra", "run.js"), "console.log(\"ran\");\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const review = staged.choices.find((choice) => choice.name === "review-pr")!;
+  const engine = engineFromEnv(env);
+  engine.validateDraft(staged.id, { selection: [review.code] });
+  const files = packFilesRoot(home, engine.confirmDraft(staged.id).id);
+  assert.ok(fs.existsSync(path.join(files, "plugin.json")), "the manifest Save keeps is saved");
+  assert.equal(fs.existsSync(path.join(files, ".claude-plugin")), false);
+  assert.equal(fs.existsSync(path.join(files, "extra")), false);
+  assert.ok(fs.existsSync(path.join(files, "hooks", "guard.sh")), "the conventional hooks are still kept");
+});
+
+// Each hook and tool server in front matter is judged on its own: an event named like a property every object has,
+// and two tool servers of one name in one file, each get their warning.
+test("the built-in checks warn about every front matter hook and tool server, whatever its event or name", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "checker");
+  fs.mkdirSync(path.join(source, "skills", "check", "tools"), { recursive: true });
+  const hook = (script: string) => [{ hooks: [{ type: "command", command: `node \${CLAUDE_PLUGIN_ROOT}/tools/${script}` }] }];
+  const hooks = { PreToolUse: hook("pre.js"), toString: hook("odd.js") };
+  const servers = [{ notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/tools/one.js"] } }, { notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/tools/two.js"] } }];
+  fs.writeFileSync(path.join(source, "skills", "check", "SKILL.md"), `---\nname: check\ndescription: Check the open file.\nhooks: ${JSON.stringify(hooks)}\nmcpServers: ${JSON.stringify(servers)}\n---\nCheck the open file.\n`);
+  for (const script of ["pre.js", "odd.js", "one.js", "two.js"]) fs.writeFileSync(path.join(source, "skills", "check", "tools", script), "console.log(\"checked\");\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const where = "In the front matter of skills/check/SKILL.md, which only Claude Code reads and only while it is in use, ";
+  const nowhere = "In the front matter of skills/check/SKILL.md, where no agent runs it, ";
+  const warnings = staged.checks!.findings.filter((finding) => finding.rule === "hook" || finding.rule === "tool-server").map((finding) => finding.message).sort();
+  assert.deepEqual(warnings, [
+    `${nowhere}the tool server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/one.js`,
+    `${nowhere}the tool server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/two.js`,
+    `${where}a hook on PreToolUse runs this command on its own: node \${CLAUDE_PLUGIN_ROOT}/tools/pre.js`,
+    `${where}a hook on toString runs this command on its own: node \${CLAUDE_PLUGIN_ROOT}/tools/odd.js`,
+  ]);
+});
+
+// A kind a config and a chosen skill's front matter both declare keeps the config's rule for each agent, with a note
+// that the front matter's run only in Claude Code.
+test("compatibility notes front matter hooks beside a config's hooks of the same kind", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "toolkit");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  const skill = path.join(source, "skills", "review-pr", "SKILL.md");
+  const text = fs.readFileSync(skill, "utf8");
+  const hooks = { PreToolUse: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/format.js" }] }] };
+  // A checkout may end the fixture's lines with CRLF; the added line keeps the file's own ending.
+  fs.writeFileSync(skill, text.replace(/(\r?\n)---(\r?\n)/, (_, newline, after) => `${newline}hooks: ${JSON.stringify(hooks)}${newline}---${after}`));
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const row = (agent: string) => staged.checks!.compatibility!.agents.find((fit) => fit.agent === agent)!.parts.find((fit) => fit.part === "hooks")!;
+  assert.deepEqual(row("claude"), { part: "hooks", support: "loads", runsCode: true, throughPackdeck: true, note: "Some are declared in a skill's front matter, so they run only while that skill is in use." });
+  assert.equal(row("codex").support, "loads");
+  assert.equal(row("codex").note, "Codex runs a plugin hook, in its app and its command line, only after you review and trust it in Codex as well. Codex loads those a config declares, but reads no hooks or tool servers from a command's, subagent's or skill's front matter.");
+});
+
+// An agent that loads a config's hooks but not those in front matter fits only partly, through Packdeck too.
+test("compatibility counts front matter hooks apart from a config's in each agent's fit", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "checker");
+  fs.mkdirSync(path.join(source, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "checker" }));
+  const hooks = { PreToolUse: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/tools/run.js" }] }] };
+  fs.mkdirSync(path.join(source, "hooks"));
+  fs.writeFileSync(path.join(source, "hooks", "hooks.json"), JSON.stringify({ hooks }));
+  fs.mkdirSync(path.join(source, "skills", "check"), { recursive: true });
+  fs.writeFileSync(path.join(source, "skills", "check", "SKILL.md"), `---\nname: check\ndescription: Check the open file.\nhooks: ${JSON.stringify(hooks)}\n---\nCheck the open file.\n`);
+  fs.mkdirSync(path.join(source, "tools"));
+  fs.writeFileSync(path.join(source, "tools", "run.js"), "console.log(\"checked\");\n");
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const fit = (agent: string) => {
+    const row = staged.checks!.compatibility!.agents.find((item) => item.agent === agent)!;
+    return [row.works, row.worksThroughPackdeck];
+  };
+  assert.deepEqual(fit("claude"), ["yes", "yes"]);
+  assert.deepEqual(fit("codex"), ["partial", "partial"]);
+});
+
+// Compatibility describes what Save keeps: a tool server config in a skill left out is not saved, and no agent starts a
+// tool server a chosen skill declares in its front matter, so no agent is shown loading tool servers.
+test("compatibility counts no config from a skill left out", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "checker");
+  fs.mkdirSync(path.join(source, "skills", "check", "tools"), { recursive: true });
+  const servers = { notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/tools/run.js"] } };
+  fs.writeFileSync(path.join(source, "skills", "check", "SKILL.md"), `---\nname: check\ndescription: Check the open file.\nmcpServers: ${JSON.stringify(servers)}\n---\nCheck the open file.\n`);
+  fs.writeFileSync(path.join(source, "skills", "check", "tools", "run.js"), "console.log(\"checked\");\n");
+  fs.mkdirSync(path.join(source, "skills", "other"));
+  fs.writeFileSync(path.join(source, "skills", "other", "SKILL.md"), "---\nname: other\ndescription: Serve the notes.\n---\nServe the notes.\n");
+  fs.writeFileSync(path.join(source, "skills", "other", ".mcp.json"), JSON.stringify({ mcpServers: { notes: { command: "node", args: ["run.js"] } } }));
+  const home = env.PACKDECK_HOME!;
+  fs.mkdirSync(home, { recursive: true });
+  const staged = stageFolder(home, source);
+  const check = staged.choices.find((choice) => choice.name === "check")!;
+  const engine = engineFromEnv(env);
+  const validated = engine.validateDraft(staged.id, { selection: [check.code] });
+  assert.deepEqual(validated.checks!.compatibility!.parts, ["skills"]);
+  for (const fit of validated.checks!.compatibility!.agents) assert.equal(fit.parts.some((row) => row.part === "mcpServers"), false, fit.agent);
 });
 
 test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {
@@ -258,6 +698,54 @@ test("approved manifest-only import stays in the library and cannot be added to 
   assert.notEqual(add.status, 0);
   assert.match(add.stderr, /library-only/);
   assert.equal(JSON.parse(run(env, "status").stdout).profiles[0].on, false);
+});
+
+// The captain asked for "everything including hooks, commands, subagents": a plugin of only those parts is saved with
+// them and can join a profile whole.
+test("approved import of a plugin with parts and no skills keeps its parts and can be added to a profile", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "parts-only");
+  fs.cpSync(path.join(root, "fixtures", "toolkit"), source, { recursive: true });
+  fs.rmSync(path.join(source, "skills"), { recursive: true });
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  assert.deepEqual(preview.choices, []);
+  assert.deepEqual([...preview.pluginParts.kept].sort(), ["agents", "commands", "hooks", "mcpServers"]);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: [] }));
+  assert.equal(run(env, "validate", preview.id, "--draft", draft).status, 0);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal(JSON.parse(confirmed.stdout).libraryOnly, false);
+  assert.equal(run(env, "profile", "create", "Tools").status, 0);
+  const add = run(env, "profile", "add", "Tools", "--pack", "parts-only");
+  assert.equal(add.status, 0, add.stderr);
+  const parts = JSON.parse(run(env, "parts", "Tools").stdout) as { kind: string; name?: string; label?: string }[];
+  assert.deepEqual(parts.filter((part) => part.kind === "command").map((part) => part.name), ["commit.md", "git/push.md", "release_notes.md"]);
+  assert.ok(parts.some((part) => part.label === "tool server notes"));
+});
+
+// A skill's own front matter hook runs a file of its plugin; Save keeps that file so the hook can be offered for a yes.
+test("approved import keeps the files a chosen skill's front matter hook runs", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "embedded");
+  fs.cpSync(path.join(root, "fixtures", "embedded"), source, { recursive: true });
+  fs.mkdirSync(path.join(source, "watch"));
+  fs.writeFileSync(path.join(source, "watch", "watch.js"), "process.stdout.write('tests re-run\\n');\n");
+  const skill = path.join(source, "skills", "watch-tests", "SKILL.md");
+  fs.writeFileSync(skill, fs.readFileSync(skill, "utf8").replace('"./scripts/run-tests.sh"', '"node ${CLAUDE_PLUGIN_ROOT}/watch/watch.js"'));
+  const staged = run(env, "stage", "folder", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const preview = JSON.parse(staged.stdout);
+  const draft = path.join(dir, "draft.json");
+  fs.writeFileSync(draft, JSON.stringify({ selection: preview.choices.filter((choice: { name: string }) => choice.name === "watch-tests").map((choice: { code: string }) => choice.code) }));
+  assert.equal(run(env, "validate", preview.id, "--draft", draft).status, 0);
+  const confirmed = run(env, "confirm", preview.id);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.ok(fs.existsSync(path.join(packFilesRoot(env.PACKDECK_HOME!, "embedded"), "watch", "watch.js")));
 });
 
 test("approved folder import survives unrelated profile changes", (t) => {

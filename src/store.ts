@@ -68,11 +68,22 @@ export function savePack(home: string, pack: PackRecord): void {
 }
 
 export function loadProfiles(home: string): Profile[] {
-  return readJson<Profile[]>(path.join(home, "profiles.json")) ?? [];
+  return readProfiles(home).profiles;
 }
 
-export function saveProfiles(home: string, profiles: Profile[]): void {
-  atomicWrite(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n");
+// The profiles together with the file they were read from, null when there is none, from one read, so a later look can
+// tell the very file apart from any other, a missing file from an empty list included.
+export function readProfiles(home: string): { profiles: Profile[]; version: string | null } {
+  const version = profilesVersion(home);
+  return { profiles: version === null ? [] : ((JSON.parse(version) as Profile[] | null) ?? []), version };
+}
+
+export function profilesVersion(home: string): string | null {
+  return readText(path.join(home, "profiles.json"));
+}
+
+export function saveProfiles(home: string, profiles: Profile[], confirm?: () => void): void {
+  atomicWrite(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n", confirm);
 }
 
 export function loadSwitches(home: string): SkillSwitch[] {
@@ -689,7 +700,20 @@ export function assertUniqueNames(skills: SkillRecord[], profileName: string): v
   }
 }
 
+// Only a file that is not there reads as absent. existsSync also answers false when the file is there but cannot be
+// looked at, such as when a folder above it cannot be searched; read as absent, profiles.json would make Restore find no
+// profiles and finish without checking any plugin.
 function readJson<T>(file: string): T | null {
-  if (!fs.existsSync(file)) return null;
-  return JSON.parse(fs.readFileSync(file, "utf8")) as T;
+  const text = readText(file);
+  return text === null ? null : (JSON.parse(text) as T);
+}
+
+function readText(file: string): string | null {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch (error) {
+    // A path through a plain file, such as a stray file in the library folder, names no file either.
+    if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return null;
+    throw error;
+  }
 }

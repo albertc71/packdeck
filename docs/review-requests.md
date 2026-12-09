@@ -14,7 +14,7 @@ It holds skill files only, in full, as text: the files of the chosen skills (all
 
 ## What stays on your computer
 
-A license, a manifest or a plugin's commands, subagents, hooks and tool servers stay on your computer.
+A license, a manifest or a plugin's commands, subagents, hooks and tool servers, and any file a hook's or tool server's command names, or that sits in a folder it names, even inside a chosen skill's folder and also when Packdeck refuses that part, stay on your computer.
 
 - This holds also when the skill's `SKILL.md` sits at the top of the source or of the folder a link selects inside a repository. There `commands/`, `agents/`, `hooks/`, `plugin.json`, `.mcp.json` and `.lsp.json` stay out with or without a manifest, a `SKILL.md` inside them included.
 - Files a Git import recorded as links stay out too.

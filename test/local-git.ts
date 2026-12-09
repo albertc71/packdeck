@@ -33,13 +33,15 @@ export function runGit(repo: string, args: string[], input?: string): string {
 
 // A copy of the matt fixture as a Git repository holding two repository links, one of them
 // inside the tdd skill.
-export function localGithubFixture(dir: string, prepare?: (repo: string) => void) {
+// links are stored in the commit as links, name to target, as a repository holding them would store them.
+export function localGithubFixture(dir: string, prepare?: (repo: string) => void, source = fixture, links: [string, string][] = [["CLAUDE.md", "AGENTS.md"], ["skills/tdd/reference.md", "SKILL.md"]]) {
   const repo = path.join(dir, "repository");
-  fs.cpSync(fixture, repo, { recursive: true });
+  fs.cpSync(source, repo, { recursive: true });
   prepare?.(repo);
+  for (const [name] of links) fs.rmSync(path.join(repo, name), { force: true });
   runGit(repo, ["init", "--quiet"]);
   runGit(repo, ["add", "."]);
-  for (const [name, target] of [["CLAUDE.md", "AGENTS.md"], ["skills/tdd/reference.md", "SKILL.md"]]) {
+  for (const [name, target] of links) {
     const blob = runGit(repo, ["hash-object", "-w", "--stdin"], target);
     runGit(repo, ["update-index", "--add", "--cacheinfo", `120000,${blob},${name}`]);
   }

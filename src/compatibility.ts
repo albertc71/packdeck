@@ -1,7 +1,7 @@
 import type { AgentId } from "./types.ts";
 
 // Bump when a rule below changes, so a stored draft says which rules it was judged by.
-export const COMPATIBILITY_VERSION = 1;
+export const COMPATIBILITY_VERSION = 4;
 
 export type PartKind = "skills" | "commands" | "agents" | "hooks" | "mcpServers" | "lspServers";
 export type Support = "loads" | "as-skill" | "desktop-only" | "unconfirmed" | "no";
@@ -16,12 +16,13 @@ export const PART_KINDS: PartKind[] = ["skills", "commands", "agents", "hooks", 
 
 export const AGENTS: { id: AgentId; label: string; manifest: string }[] = [
   { id: "claude", label: "Claude Code", manifest: "Reads .claude-plugin/plugin.json." },
-  { id: "codex", label: "Codex", manifest: "Reads a root plugin.json first and .codex-plugin/plugin.json as a fallback." },
-  { id: "antigravity", label: "Antigravity", manifest: "Reads its own plugin folder; the plugin manifest path is documented by Antigravity." },
+  { id: "codex", label: "Codex", manifest: "Reads .codex-plugin/plugin.json before a root plugin.json." },
+  { id: "antigravity", label: "Antigravity", manifest: "Reads a root plugin.json, agents/, hooks.json and mcp_config.json." },
   { id: "grok", label: "Grok Build", manifest: "Loads Claude Code plugins; its own plugin manifest path is unconfirmed." },
 ];
 
-// Sources: Agent Skills specification and each agent's plugin documentation, read 2026-12-04.
+// Sources: Agent Skills specification and each agent's plugin documentation, read 2026-12-04; Antigravity's rows
+// and Codex's manifest order as agy plugin validate 1.5 and codex 0.174 read a plugin.
 // "unconfirmed" marks what the documentation does not settle; it is never treated as loading.
 export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
   claude: {
@@ -36,16 +37,16 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
     skills: { support: "loads" },
     commands: { support: "as-skill", note: "Codex deprecated custom prompts; a command can be offered as a skill." },
     agents: { support: "no", note: "Codex plugins do not document subagents." },
-    hooks: { support: "desktop-only", runsCode: true, note: "Codex runs plugin hooks in the desktop app only." },
-    mcpServers: { support: "loads", runsCode: true },
+    hooks: { support: "loads", runsCode: true, note: "Codex runs a plugin hook, in its app and its command line, only after you review and trust it in Codex as well." },
+    mcpServers: { support: "loads", runsCode: true, note: "Codex reads plugin tool servers from the file its manifest names, reaches a remote server only as streamable HTTP with http_headers, and gives a server no plugin root." },
     lspServers: { support: "no" },
   },
   antigravity: {
     skills: { support: "loads" },
-    commands: { support: "unconfirmed", note: "Antigravity does not document plugin commands." },
-    agents: { support: "loads" },
-    hooks: { support: "loads", runsCode: true },
-    mcpServers: { support: "loads", runsCode: true },
+    commands: { support: "as-skill", note: "Antigravity plugins have no commands; Packdeck gives it each command as a skill, as for Codex." },
+    agents: { support: "loads", note: "Antigravity skips a subagent whose tools are a comma list, so Packdeck writes that list as a YAML list, which Claude Code reads the same; it also skips a subagent whose mcpServers names a server, so Packdeck leaves those names out." },
+    hooks: { support: "loads", runsCode: true, note: "Antigravity reads hooks only from hooks.json at the plugin root, with its own tool names." },
+    mcpServers: { support: "loads", runsCode: true, note: "Antigravity reads tool servers only from mcp_config.json, and reaches a remote server only as streamable HTTP." },
     lspServers: { support: "no" },
   },
   grok: {
@@ -58,15 +59,51 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
   },
 };
 
-// What Packdeck itself switches on today; other parts are listed but left alone.
-export const PACKDECK_SWITCHES: PartKind[] = ["skills"];
+// What Packdeck itself switches on, through a profile that holds the whole pack: hooks and tool servers only after a
+// person's yes to each. Language servers are listed but left alone.
+export const PACKDECK_SWITCHES: PartKind[] = ["skills", "commands", "agents", "hooks", "mcpServers"];
+
+// What Packdeck writes into a profile's plugin for each agent, as each agent was seen loading it. Codex gets its own
+// hooks file, for the events it names, and its own tool server file, and Antigravity its own hooks.json, only for the events and tools it names, and
+// its own mcp_config.json. Grok Build profile switches are unavailable.
+export const PACKDECK_WRITES_FOR: Record<AgentId, PartKind[]> = {
+  claude: ["skills", "commands", "agents", "hooks", "mcpServers"],
+  codex: ["skills", "commands", "hooks", "mcpServers"],
+  antigravity: ["skills", "commands", "agents", "hooks", "mcpServers"],
+  grok: [],
+};
+
+const KIND_PART: Record<"command" | "agent" | "hook" | "server", PartKind> = { command: "commands", agent: "agents", hook: "hooks", server: "mcpServers" };
+
+// Which agents load each part Packdeck writes into a profile's plugin.
+export const PACKDECK_WRITES: Record<"command" | "agent" | "hook" | "server", string[]> = Object.fromEntries(
+  (Object.keys(KIND_PART) as (keyof typeof KIND_PART)[]).map((kind) => [
+    kind,
+    AGENTS.filter(({ id }) => PACKDECK_WRITES_FOR[id].includes(KIND_PART[kind])).map(({ id, label }) =>
+      RULES[id][KIND_PART[kind]].support === "as-skill" ? `${label} as a skill`
+      : id === "antigravity" && kind === "hook" ? `${label} for the events and tools it names`
+      : id === "codex" && kind === "hook" ? `${label} for the events it names, once you also trust the hook in Codex`
+      : label,
+    ),
+  ]),
+) as Record<"command" | "agent" | "hook" | "server", string[]>;
+// A hook a skill declares in its own front matter runs only while the skill is in use, and only in Claude Code, which
+// reads it there; what a command or subagent declares there no agent runs (see frontMatterIgnored).
+export const PACKDECK_WRITES_IN_TEXT = ["Claude Code, while the skill that declares it is in use"];
+const IN_TEXT_NOTE = "Declared in a skill's front matter, so it runs only while that skill is in use.";
+const IN_TEXT_ELSEWHERE = "reads no hooks or tool servers from a command's, subagent's or skill's front matter.";
+const ALSO_IN_TEXT_NOTE = "Some are declared in a skill's front matter, so they run only while that skill is in use.";
+const ALSO_IN_TEXT_ELSEWHERE = "loads those a config declares, but";
 
 export interface AgentFit {
   agent: AgentId;
   label: string;
   manifest: string;
-  parts: { part: PartKind; support: Support; runsCode: boolean; note?: string }[];
+  // throughPackdeck: Packdeck writes this part for this agent; otherwise the agent loads it only from the pack
+  // installed as its own plugin.
+  parts: { part: PartKind; support: Support; runsCode: boolean; throughPackdeck: boolean; note?: string }[];
   works: "yes" | "partial" | "no";
+  worksThroughPackdeck: "yes" | "partial" | "no";
 }
 
 export interface Compatibility {
@@ -76,8 +113,12 @@ export interface Compatibility {
   agents: AgentFit[];
 }
 
-export function compatibilityFor(present: Iterable<string>): Compatibility {
-  const wanted = new Set(present);
+// inText names kinds front matter declares that Claude Code runs (a skill's hooks); a kind no config declares too is
+// shown as only Claude Code loads it, and a kind both declare keeps its config rule with a note on the front matter.
+export function compatibilityFor(present: Iterable<string>, inText: Iterable<string> = []): Compatibility {
+  const configs = new Set(present);
+  const embedded = new Set(inText);
+  const wanted = new Set([...configs, ...embedded]);
   const parts = PART_KINDS.filter((part) => wanted.has(part));
   return {
     version: COMPATIBILITY_VERSION,
@@ -85,12 +126,23 @@ export function compatibilityFor(present: Iterable<string>): Compatibility {
     packdeckSwitches: PACKDECK_SWITCHES.filter((part) => wanted.has(part)),
     agents: AGENTS.map(({ id, label, manifest }) => {
       const rows = parts.map((part) => {
-        const rule = RULES[id][part];
-        return { part, support: rule.support, runsCode: Boolean(rule.runsCode), ...(rule.note ? { note: rule.note } : {}) };
+        const rule: Rule = !configs.has(part)
+          ? id === "claude" ? { ...RULES.claude[part], note: IN_TEXT_NOTE } : { support: "no", runsCode: true, note: `${label} ${IN_TEXT_ELSEWHERE}` }
+          : !embedded.has(part) ? RULES[id][part]
+          : { ...RULES[id][part], note: [RULES[id][part].note, id === "claude" ? ALSO_IN_TEXT_NOTE : `${label} ${ALSO_IN_TEXT_ELSEWHERE} ${IN_TEXT_ELSEWHERE}`].filter(Boolean).join(" ") };
+        const loads = rule.support === "loads" || rule.support === "as-skill";
+        return { part, support: rule.support, runsCode: Boolean(rule.runsCode), throughPackdeck: loads && PACKDECK_WRITES_FOR[id].includes(part), ...(rule.note ? { note: rule.note } : {}) };
       });
-      const loaded = rows.filter((row) => row.support === "loads" || row.support === "as-skill").length;
-      const works = rows.length === 0 ? "no" : loaded === rows.length ? "yes" : loaded === 0 ? "no" : "partial";
-      return { agent: id, label, manifest, parts: rows, works };
+      // A kind both scopes declare counts as two, the config's and the front matter's, so an agent that loads only one
+      // of them fits partly.
+      const scopes = rows.flatMap((row) => {
+        if (!configs.has(row.part) || !embedded.has(row.part)) return [row];
+        const support = id === "claude" ? RULES.claude[row.part].support : "no";
+        return [row, { support, throughPackdeck: support === "loads" && PACKDECK_WRITES_FOR[id].includes(row.part) }];
+      });
+      const fit = (count: number) => (scopes.length === 0 || count === 0 ? "no" : count === scopes.length ? "yes" : "partial");
+      const works = fit(scopes.filter((row) => row.support === "loads" || row.support === "as-skill").length);
+      return { agent: id, label, manifest, parts: rows, works, worksThroughPackdeck: fit(scopes.filter((row) => row.throughPackdeck).length) };
     }),
   };
 }
