@@ -40,7 +40,7 @@ Just before it asks Codex to install or remove a copy, Packdeck checks once more
 
 These checks follow one another and hold nothing in place: the copy is last looked at before the settings file's version is checked, and the version before its place, so each can be out of date by the time Codex acts, and so can all of them while Codex itself carries out the command. When a check finds a change, a switch sends no install and says so, and a restore sends no removal, keeps the edit and the record, and stops with an error, so a later restore can finish.
 
-With agent commands on, a switch writes no Codex settings while the Codex home they are about to be written in holds such a copy of a profile's plugin, even if the home led elsewhere when the switch began.
+With agent commands on, a switch writes no Codex settings while the Codex home they are about to be written in holds a copy of a profile's plugin this library cannot verify it installed, as described under [Plugins Packdeck cannot verify](#plugins-packdeck-cannot-verify), even if the home led elsewhere when the switch began.
 
 ## Plugins Packdeck cannot verify
 
