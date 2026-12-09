@@ -305,7 +305,7 @@ export function Reader() {
                     <div className="mt-1">
                       {p?.libraryOnly
                         ? "Library-only manifest pack: cannot be switched on in agents."
-                        : "Library pack skill: switches across Claude Code, Codex, and Antigravity via profiles or skill overrides."}
+                        : "Library pack skill: switches across Claude Code, Codex, Antigravity, and Grok Build via profiles or skill overrides."}
                     </div>
                   </div>
                 )}
