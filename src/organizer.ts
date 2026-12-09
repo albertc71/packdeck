@@ -102,7 +102,7 @@ export function libraryListing(home: string, skills: OrganizerSkill[], limit: nu
 
 // The first 16 hex digits of the sha256 over each file's own sha256 and path, read inside the skill folder only: a
 // link, an unreadable entry or a skill past the limits gives "" so the audit leaves it out instead of treating it as
-// an empty skill. The reads are small and bounded, and each file's size is checked before it is read.
+// an empty skill. The reads are bounded by the bytes actually read.
 export function boundedFingerprint(root: string): string {
   const lines: string[] = [];
   let bytes = 0;
@@ -116,10 +116,11 @@ export function boundedFingerprint(root: string): string {
       if (entry.isDirectory()) { if (!visit(file, depth + 1)) return false; continue; }
       if (!entry.isFile()) return false;
       try {
-        const size = fs.lstatSync(file).size;
-        bytes += size;
-        if (lines.length >= ORGANIZER_LIMITS.fingerprintFiles || bytes > ORGANIZER_LIMITS.fingerprintBytes) return false;
-        lines.push(`${createHash("sha256").update(fs.readFileSync(file)).digest("hex")}  ${path.relative(root, file).replaceAll("\\", "/")}`);
+        if (lines.length >= ORGANIZER_LIMITS.fingerprintFiles) return false;
+        const content = readBounded(file, ORGANIZER_LIMITS.fingerprintBytes - bytes);
+        if (content === null) return false;
+        bytes += content.length;
+        lines.push(`${createHash("sha256").update(content).digest("hex")}  ${path.relative(root, file).replaceAll("\\", "/")}`);
       } catch { return false; }
     }
     return true;
@@ -129,9 +130,27 @@ export function boundedFingerprint(root: string): string {
   return createHash("sha256").update(lines.sort().join("\n")).digest("hex").slice(0, 16);
 }
 
-// A walk that follows no link and hashes every file's content with its path, within the fingerprint's byte and depth
-// limits and an entry limit. It answers "" when the root is a link or any part could not be read in full (a link inside, an unreadable folder, a
-// walk past the limits), because an equal digest of part of a skill proves nothing about the rest.
+// Reads at most `limit` bytes of a file and answers null when it holds more, so the limit counts bytes actually read
+// and not the size a stat reported before the read.
+function readBounded(file: string, limit: number): Buffer | null {
+  const fd = fs.openSync(file, "r");
+  try {
+    const buffer = Buffer.alloc(limit + 1);
+    let filled = 0;
+    for (;;) {
+      const n = fs.readSync(fd, buffer, filled, buffer.length - filled, null);
+      if (n === 0) break;
+      filled += n;
+      if (filled > limit) return null;
+    }
+    return buffer.subarray(0, filled);
+  } finally { fs.closeSync(fd); }
+}
+
+// A walk that follows no link and hashes every file's content with its exact path components, within the
+// fingerprint's byte and depth limits and an entry limit. It answers "" when the root is a link or any part could not
+// be read in full (a link inside, an unreadable folder, a walk past a limit), because an equal digest of part of a
+// skill proves nothing about the rest.
 export function treeRevision(root: string): string {
   const parts: string[] = [];
   let complete = true;
@@ -147,14 +166,12 @@ export function treeRevision(root: string): string {
       try {
         const stat = fs.lstatSync(file);
         if (!stat.isDirectory() && !stat.isFile()) { complete = false; return; }
-        const relative = path.relative(root, file).replaceAll("\\", "/");
-        if (stat.isDirectory()) { parts.push(`${relative}:d`); visit(file, depth + 1); continue; }
-        // The content is hashed, so a change that keeps a file's size and time still moves the revision; the bytes
-        // actually read are counted against the same limit as a fingerprint.
-        if (bytes + stat.size > ORGANIZER_LIMITS.fingerprintBytes) { complete = false; return; }
-        const content = fs.readFileSync(file);
+        const components = path.relative(root, file).split(path.sep);
+        if (stat.isDirectory()) { parts.push(JSON.stringify([components, "directory"])); visit(file, depth + 1); continue; }
+        const content = readBounded(file, ORGANIZER_LIMITS.fingerprintBytes - bytes);
+        if (content === null) { complete = false; return; }
         bytes += content.length;
-        parts.push(`${relative}:${createHash("sha256").update(content).digest("hex")}`);
+        parts.push(JSON.stringify([components, "file", createHash("sha256").update(content).digest("hex")]));
       } catch { complete = false; return; }
       if (!complete) return;
     }
