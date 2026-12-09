@@ -705,7 +705,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           // The whole-list snapshot does not: once other plugins' items are undone it no longer describes the list, so
           // a retry must undo item by item rather than put it over an edit the person makes meanwhile.
           const snapshot = entry.pointer.startsWith("tarr-raw:");
-          if (slug === undefined ? !snapshot : foreign.has(slug)) left.unshift(entry);
+          if (slug !== undefined && foreign.has(slug)) left.unshift(entry);
           if (slug === undefined ? snapshot : foreign.has(slug)) continue;
         }
         if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) {
@@ -729,6 +729,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           if (assignmentValue(next, `[${section}]`, key) === entry.wrote) listRestored.add(`${section}/${key}`);
         }
         next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
+        // The record of a table or list Packdeck made stays only while that table or list is still there to take out.
+        if (grokJournal && foreign.size > 0) {
+          const made = /^tarr-key:plugins\/(.+)$/.exec(entry.pointer)?.[1];
+          if (made !== undefined ? tomlKeyExists(next, "plugins", made) : entry.pointer === "toml-present:[plugins]" && tableExists(next, "[plugins]")) left.unshift(entry);
+        }
       }
       if (journal.backup && fs.existsSync(journal.backup)) {
         const original = fs.readFileSync(journal.backup, "utf8");
@@ -2633,13 +2638,14 @@ function removeGrokPlugin(options: ApplyOptions, state: StateFile, dest: string,
     const { [key]: _gone, ...rest } = state.grokPlugins ?? {};
     state.grokPlugins = rest;
   };
+  // Whether the folder is gone is only known on a route that has been checked, so that comes first.
+  const checked = grokPluginsFolder(options);
+  if ("refusal" in checked || path.dirname(dest) !== checked.folder) return { gone: false, notice: `Packdeck left ${dest}: the folder holding it now leads outside Grok Build's own folder or the folders Packdeck writes to, or cannot be checked` };
   if (!pathExists(dest)) {
     forget();
     return { gone: true };
   }
   if (!sameCustody(antigravityCopy(dest), recorded)) return { gone: false, notice: `Packdeck left ${dest} in Grok Build's plugins: it is no longer exactly what Packdeck published there` };
-  const checked = grokPluginsFolder(options);
-  if ("refusal" in checked || path.dirname(dest) !== checked.folder) return { gone: false, notice: `Packdeck left ${dest}: the folder holding it now leads outside Grok Build's own folder or the folders Packdeck writes to` };
   assertGrokDest(options, dest, recorded);
   if (changes) {
     const aside = path.join(checked.folder, `.${path.basename(dest)}.packdeck-${randomBytes(6).toString("hex")}.old`);

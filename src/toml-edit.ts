@@ -109,6 +109,9 @@ export function editTomlStringArray(
   const assignment = findAssignment(working.slice(bodyAt, block.end), key);
   if (!assignment) {
     if (add.length === 0) return working === terminate(text, newline) ? text : working;
+    if (redeclares(working, block, section, key)) {
+      throw new Error(`${key} in [${section}] is written as a dotted key or a table of its own, which Packdeck does not edit`);
+    }
     const spellings = add.filter((item, at) => add.findIndex((other) => other.value === item.value) === at).map(spell);
     const inserted = `${key} = [${spellings.join(", ")}]${lineEnding(working.slice(block.start, block.headerEnd))}`;
     return working.slice(0, bodyAt) + inserted + working.slice(bodyAt);
@@ -140,6 +143,27 @@ function declaresAsKey(text: string, section: string): boolean {
       if (normalizedHeader(line) !== null) return false;
       const found = /^[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*(?:=|\.)/.exec(line);
       if (found && keyName(found[1]) === section) return true;
+    }
+    quote = multilineQuoteAfter(line, quote);
+    if (lineEnd < 0) break;
+    start = lineEnd + 1;
+  }
+  return false;
+}
+
+// True when the key is already declared another way than as an assignment in its table: a dotted key in the table, or a
+// table of its own below it. A second declaration would be invalid TOML.
+function redeclares(text: string, block: TableBlock, section: string, key: string): boolean {
+  const below = [`[${section}.${key}]`, `[[${section}.${key}]]`, `[${section}.${key}.`, `[[${section}.${key}.`];
+  let quote: MultilineQuote = null;
+  for (let start = 0; start <= text.length; ) {
+    const lineEnd = text.indexOf("\n", start);
+    const line = text.slice(start, lineEnd < 0 ? text.length : lineEnd);
+    if (quote === null) {
+      const header = normalizedHeader(line);
+      if (header !== null && below.some((prefix) => header === prefix || (prefix.endsWith(".") && header.startsWith(prefix)))) return true;
+      const found = start >= block.headerEnd && start < block.end ? /^[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*\./.exec(line) : null;
+      if (found && keyName(found[1]) === key) return true;
     }
     quote = multilineQuoteAfter(line, quote);
     if (lineEnd < 0) break;
@@ -187,12 +211,15 @@ function removeArrayItem(raw: string, value: string): string {
       const lineFrom = rest.lastIndexOf("\n", at) + 1;
       const lineTo = rest.indexOf("\n", at);
       const whole = rest.slice(lineFrom, lineTo < 0 ? rest.length : lineTo);
+      // A comma-only line goes with the comma; a comment on it stays on a line of its own.
       rest =
         /^[ \t]*,[ \t]*(?:#[^\r\n]*)?\r?$/.test(whole) && lineTo >= 0
-          ? rest.slice(0, lineFrom) + rest.slice(lineTo + 1)
+          ? rest.slice(0, lineFrom) + (/#/.test(whole) ? `${whole.replace(/^([ \t]*),[ \t]*/, "$1")}\n` : "") + rest.slice(lineTo + 1)
           : rest.slice(0, at) + rest.slice(at + 1).replace(/^[ \t]+/, "");
     }
-    return raw.slice(0, lineStart) + rest;
+    // A comment beside the item, whoever wrote it, stays on a line of its own.
+    const kept = /#/.test(after) ? `${raw.slice(0, item.start)}${after.replace(/^[ \t]*,?[ \t]*/, "")}\n` : raw.slice(0, lineStart);
+    return kept + rest;
   }
   if (commaAt >= 0) {
     const between = raw.slice(item.end, commaAt);
@@ -249,7 +276,7 @@ function appendArrayItem(raw: string, spelling: string, newline: string): string
   const commaAt = nextComma(raw, last.end);
   const comma = commaAt >= 0;
   // A closing bracket on the item's own line takes the new item before it, never after it.
-  const closesHere = !raw.slice(last.end, close).includes("\n");
+  const closesHere = !raw.slice(last.end, close).includes("\n") || (comma && !raw.slice(commaAt, close).includes("\n"));
   if (!ownLine || closesHere) return raw.slice(0, last.end) + `, ${spelling}` + raw.slice(last.end);
   const lineEndAt = raw.indexOf("\n", comma ? commaAt : last.end);
   const eol = lineEndAt < 0 ? raw.length : lineEndAt;

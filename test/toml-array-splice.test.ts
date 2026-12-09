@@ -15,11 +15,11 @@ test("a multiline array gets a new item on its own line, copying the last item's
   );
 });
 
-test("removing an item deletes its whole line with its own comment and leaves the neighbours untouched", () => {
+test("removing an item deletes the item and its comma, keeps its comment and leaves the neighbours untouched", () => {
   const before = `[plugins]\nenabled = [\n  'keep-me', # keep\n  "pd-daily-mix", # packdeck\n  "other"\n]\n`;
   assert.equal(
     editTomlStringArray(before, "plugins", "enabled", [], ["pd-daily-mix"]),
-    `[plugins]\nenabled = [\n  'keep-me', # keep\n  "other"\n]\n`,
+    `[plugins]\nenabled = [\n  'keep-me', # keep\n  # packdeck\n  "other"\n]\n`,
   );
 });
 
@@ -95,4 +95,21 @@ test("a table written as a dotted key or an inline table is refused rather than 
   for (const text of [`plugins.enabled = ["a"]\n`, `plugins = { enabled = ["a"] }\n`]) {
     assert.throws(() => editTomlStringArray(text, "plugins", "enabled", [basic("b")], []), /dotted key or an inline table/);
   }
+});
+
+// Intent: the edit result is always a valid config.toml a person's own file can keep using.
+test("an item appended where the trailing comma shares the bracket's line goes before the bracket", () => {
+  const before = `[plugins]\nenabled = [\n  "a",]\n`;
+  assert.equal(editTomlStringArray(before, "plugins", "enabled", [basic("b")], []), `[plugins]\nenabled = [\n  "a", "b",]\n`);
+});
+
+test("a key already declared as a dotted path or a child table is refused instead of declared a second time", () => {
+  for (const text of [`[plugins]\nenabled.x = 1\n`, `[plugins]\n[plugins.enabled]\nk = 1\n`]) {
+    assert.throws(() => editTomlStringArray(text, "plugins", "enabled", [basic("b")], []), /dotted key or a table of its own/, text);
+  }
+});
+
+test("removing items keeps a comment that trails the item and one on a line of its own beside the delimiter", () => {
+  const before = `[plugins]\nenabled = [\n  "a", # one\n  "b" # two\n]\n`;
+  assert.equal(editTomlStringArray(before, "plugins", "enabled", [], ["a"]), `[plugins]\nenabled = [\n  # one\n  "b" # two\n]\n`);
 });

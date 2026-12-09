@@ -133,7 +133,8 @@ test("restore puts a removed item back in its own quotes and comment, and keeps 
   const original = `${CONFIG}\n[plugins]\ndisabled = [\n  'other', # keep me\n  'pd-daily-mix', # mine\n]\n`;
   const { engine, file, read } = setup(t, original);
   engine.on(profile);
-  assert.doesNotMatch(read(), /# mine/);
+  assert.doesNotMatch(read(), /pd-daily-mix.*# mine/);
+  assert.match(read(), /^  # mine$/m);
   engine.restore();
   assert.equal(read(), original);
 

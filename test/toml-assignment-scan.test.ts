@@ -51,7 +51,7 @@ test("seeded arrays keep the kept items, their comments and the text around them
     assert.deepEqual(names(after).sort(), [...held.filter((value) => !remove.includes(value)), ...add].sort(), `round ${round}`);
     assert.ok(after.startsWith("# head\n[other]\nk = 1\n\n[skills]\ndisabled = "), `round ${round}: text before the array`);
     assert.ok(after.endsWith('\nignore = ["z"]\n# tail\n'), `round ${round}: text after the array`);
-    if (multiline) for (const value of held) assert.equal(after.includes(`# c-${value}`), !remove.includes(value), `round ${round}: comment of ${value}`);
+    if (multiline) for (const value of held) assert.ok(after.includes(`# c-${value}`), `round ${round}: comment of ${value} stays when its item goes`);
   }
 });
 
