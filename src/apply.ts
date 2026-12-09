@@ -698,6 +698,16 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           }
         }
       }
+      // Lists in which every journaled item belongs to a foreign folder: this pass undoes nothing in them.
+      const deferredWhole = new Set<string>();
+      if (grokJournal) {
+        const items = new Map<string, boolean>();
+        for (const entry of journal.entries) {
+          const m = /^tarr:(plugins\.(?:enabled|disabled))\/(.+)$/.exec(entry.pointer);
+          if (m) items.set(m[1], (items.get(m[1]) ?? true) && foreign.has(m[2]));
+        }
+        for (const [list, all] of items) if (all) deferredWhole.add(list);
+      }
       for (const entry of [...journal.entries].reverse()) {
         if (grokJournal && foreign.size > 0 && /^(?:tarr(?:-raw|-key)?:plugins[./]|toml-present:\[plugins\]$)/.test(entry.pointer)) {
           const slug = /^tarr:plugins\.(?:enabled|disabled)\/(.+)$/.exec(entry.pointer)?.[1];
@@ -705,6 +715,12 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           // The whole-list snapshot does not: once other plugins' items are undone it no longer describes the list, so
           // a retry must undo item by item rather than put it over an edit the person makes meanwhile.
           const snapshot = entry.pointer.startsWith("tarr-raw:");
+          // A list whose every item is deferred is untouched by this pass, so its snapshot still describes it and stays.
+          const list = snapshot ? entry.pointer.slice("tarr-raw:".length).replace("/", ".") : "";
+          if (snapshot && deferredWhole.has(list)) {
+            left.unshift(entry);
+            continue;
+          }
           if (slug !== undefined && foreign.has(slug)) left.unshift(entry);
           if (slug === undefined ? snapshot : foreign.has(slug)) continue;
         }

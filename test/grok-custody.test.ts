@@ -361,13 +361,16 @@ test("a file where Grok's plugins folder should be is not a route: nothing is pu
 });
 
 test("a copy that stopped part way is left and named, not deleted", (t) => {
-  const { engine } = setup(t);
+  const engineHomes = setup(t);
+  const { engine } = engineHomes;
   const copy = fs.copyFileSync;
   t.mock.method(fs, "copyFileSync", (from: fs.PathLike, to: fs.PathLike, ...rest: unknown[]) => {
     if (String(to).includes(".packdeck-")) throw new Error("disk full");
     return (copy as (...args: unknown[]) => void)(from, to, ...rest);
   });
+  const { homes } = engineHomes;
   assert.throws(() => engine.on(profile), /disk full.*Packdeck left .*\.packdeck-/s);
+  assert.ok(fs.readdirSync(path.join(homes.grok, "plugins")).some((name) => name.startsWith(`.${slug}.packdeck-`)), "the partial stage is still on disk");
 });
 
 test("restore stops when the folder is replaced after its entries were read, and changes no setting", (t) => {
@@ -407,5 +410,62 @@ test("a route that runs through a file is unverified, not absent: switching off 
   fs.renameSync(`${plugins}-moved`, plugins);
   assert.ok(fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")));
   engine.off(profile);
+  assert.deepEqual(listed(read(), "plugins", "enabled"), []);
+});
+
+// Intent: Restore puts a person's untouched config back byte for byte, also when an earlier pass refused every item of
+// the list because another folder had taken the plugin's place.
+test("a list whose only item was refused keeps its snapshot, so the retry restores the original bytes", (t) => {
+  const original = `${CONFIG}\n[plugins]\nenabled = [\n  'mine'\n]\n`;
+  const { engine, plugin, read } = setup(t, original);
+  engine.on(profile);
+  fs.rmSync(plugin, { recursive: true, force: true });
+  fs.mkdirSync(plugin);
+  fs.writeFileSync(path.join(plugin, "mine.txt"), "mine");
+  engine.restore();
+  assert.deepEqual(listed(read(), "plugins", "enabled"), ["mine", slug]);
+  fs.rmSync(plugin, { recursive: true, force: true });
+  engine.restore();
+  assert.equal(read(), original);
+});
+
+// Intent: a recorded copy behind a route Packdeck cannot check is neither deleted nor forgotten, and a stage left by a
+// failed copy stays where it can be found.
+test("a recorded copy behind a blocked route keeps its settings and its record", (t) => {
+  const { engine, homes, plugin, read } = setup(t);
+  engine.on(profile);
+  const before = read();
+  const plugins = path.join(homes.grok, "plugins");
+  fs.renameSync(plugins, `${plugins}-moved`);
+  fs.writeFileSync(plugins, "a file where the folder was");
+  engine.restore();
+  assert.equal(read(), before);
+  fs.rmSync(plugins);
+  fs.renameSync(`${plugins}-moved`, plugins);
+  assert.ok(fs.existsSync(plugin));
+  engine.restore();
+  assert.deepEqual(listed(read(), "plugins", "enabled"), []);
+});
+
+// Intent: a plugins folder that is a link to nowhere is an unchecked route, not proof the copy is gone.
+test("a plugins folder that is a dangling link keeps the copy's settings and record on restore", (t) => {
+  const { engine, homes, plugin, read } = setup(t);
+  engine.on(profile);
+  const before = read();
+  const plugins = path.join(homes.grok, "plugins");
+  fs.renameSync(plugins, `${plugins}-moved`);
+  try {
+    fs.symlinkSync(path.join(homes.grok, "nowhere"), plugins, "junction");
+  } catch {
+    t.skip("links cannot be made here");
+    fs.renameSync(`${plugins}-moved`, plugins);
+    return;
+  }
+  engine.restore();
+  assert.equal(read(), before);
+  fs.rmSync(plugins, { recursive: true, force: true });
+  fs.renameSync(`${plugins}-moved`, plugins);
+  assert.ok(fs.existsSync(plugin));
+  engine.restore();
   assert.deepEqual(listed(read(), "plugins", "enabled"), []);
 });

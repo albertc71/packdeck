@@ -101,6 +101,9 @@ export function editTomlStringArray(
     if (declaresAsKey(working, section)) {
       throw new Error(`[${section}] is written as a dotted key or an inline table, which Packdeck does not edit`);
     }
+    for (const other of tableBlocks(working)) {
+      if (other.header === `[[${section}]]`) throw new Error(`[${section}] is written as an array of tables, which Packdeck does not edit`);
+    }
     working = appendBlock(working, [header], newline);
     block = findTable(working, header);
   }
@@ -135,16 +138,16 @@ export function editTomlStringArray(
 // True when the top level, before the first table header, declares the section as a key: a dotted key or an inline
 // table. A line inside a multiline string is not a declaration, and a key is read by what it names.
 function declaresAsKey(text: string, section: string): boolean {
-  let quote: MultilineQuote = null;
+  let lex: Lex = { quote: null, depth: 0 };
   for (let start = 0; start <= text.length; ) {
     const lineEnd = text.indexOf("\n", start);
     const line = text.slice(start, lineEnd < 0 ? text.length : lineEnd);
-    if (quote === null) {
+    if (!inValue(lex)) {
       if (normalizedHeader(line) !== null) return false;
       const found = /^[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*(?:=|\.)/.exec(line);
       if (found && keyName(found[1]) === section) return true;
     }
-    quote = multilineQuoteAfter(line, quote);
+    lex = lexAfter(line, lex);
     if (lineEnd < 0) break;
     start = lineEnd + 1;
   }
@@ -155,17 +158,17 @@ function declaresAsKey(text: string, section: string): boolean {
 // table of its own below it. A second declaration would be invalid TOML.
 function redeclares(text: string, block: TableBlock, section: string, key: string): boolean {
   const below = [`[${section}.${key}]`, `[[${section}.${key}]]`, `[${section}.${key}.`, `[[${section}.${key}.`];
-  let quote: MultilineQuote = null;
+  let lex: Lex = { quote: null, depth: 0 };
   for (let start = 0; start <= text.length; ) {
     const lineEnd = text.indexOf("\n", start);
     const line = text.slice(start, lineEnd < 0 ? text.length : lineEnd);
-    if (quote === null) {
+    if (!inValue(lex)) {
       const header = normalizedHeader(line);
       if (header !== null && below.some((prefix) => header === prefix || (prefix.endsWith(".") && header.startsWith(prefix)))) return true;
       const found = start >= block.headerEnd && start < block.end ? /^[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*\./.exec(line) : null;
       if (found && keyName(found[1]) === key) return true;
     }
-    quote = multilineQuoteAfter(line, quote);
+    lex = lexAfter(line, lex);
     if (lineEnd < 0) break;
     start = lineEnd + 1;
   }
@@ -349,38 +352,50 @@ function normalizedHeader(line: string): string | null {
 }
 
 const multilineEnd = { '"""': /\\.|"{3,5}/, "'''": /'{3,5}/ };
-const lineQuoteToken = /#|"""|'''|"(?:\\.|[^"\\])*"|'[^']*'/;
+const valueToken = /#|"""|'''|"(?:\\.|[^"\\])*"|'[^']*'|[[\]]/;
 type MultilineQuote = keyof typeof multilineEnd | null;
 
-function multilineQuoteAfter(line: string, quote: MultilineQuote): MultilineQuote {
+// A line is part of a value, not a table header or a key, while a multiline string or an array is still open.
+type Lex = { quote: MultilineQuote; depth: number };
+
+function inValue({ quote, depth }: Lex): boolean {
+  return quote !== null || depth > 0;
+}
+
+function lexAfter(line: string, lex: Lex): Lex {
+  let { quote, depth } = lex;
   while (line.length > 0) {
-    const token = (quote ? multilineEnd[quote] : lineQuoteToken).exec(line);
+    const token = (quote ? multilineEnd[quote] : valueToken).exec(line);
     if (!token || token[0] === "#") break;
     line = line.slice(token.index + token[0].length);
     if (quote) {
       if (!token[0].startsWith("\\")) quote = null;
     } else if (token[0] === '"""' || token[0] === "'''") {
       quote = token[0];
+    } else if (token[0] === "[") {
+      depth += 1;
+    } else if (token[0] === "]") {
+      depth = Math.max(0, depth - 1);
     }
   }
-  return quote;
+  return { quote, depth };
 }
 
 type TableBlock = { header: string; start: number; headerEnd: number; end: number };
 
 function* tableBlocks(text: string): IterableIterator<TableBlock> {
   let block: Omit<TableBlock, "end"> | undefined;
-  let quote: MultilineQuote = null;
+  let lex: Lex = { quote: null, depth: 0 };
   let start = 0;
   for (const line of text.split("\n")) {
     const headerEnd = Math.min(start + line.length + 1, text.length);
     // Multiline settings such as Codex instructions can contain examples of these same headers.
-    const header = quote === null ? normalizedHeader(line) : null;
+    const header = !inValue(lex) ? normalizedHeader(line) : null;
     if (header !== null) {
       if (block) yield { ...block, end: start };
       block = { header, start, headerEnd };
     } else {
-      quote = multilineQuoteAfter(line, quote);
+      lex = lexAfter(line, lex);
     }
     start = headerEnd;
   }
@@ -406,17 +421,17 @@ function keyName(spelling: string): string | null {
 
 // A key is matched by what it names, however it is spelled, and only on a line that is not inside a multiline string.
 function findAssignment(body: string, key: string): { start: number; end: number; indent: string; raw: string } | null {
-  let quote: MultilineQuote = null;
+  let lex: Lex = { quote: null, depth: 0 };
   for (let start = 0; start <= body.length; ) {
     const lineEnd = body.indexOf("\n", start);
     const line = body.slice(start, lineEnd < 0 ? body.length : lineEnd);
-    const found = quote === null ? assignmentStart.exec(line) : null;
+    const found = !inValue(lex) ? assignmentStart.exec(line) : null;
     if (found && keyName(found[2]) === key) {
       const valueStart = start + found[0].length;
       const raw = readTomlValue(body, valueStart);
       return { start, end: valueStart + raw.length, indent: found[1], raw };
     }
-    quote = multilineQuoteAfter(line, quote);
+    lex = lexAfter(line, lex);
     if (lineEnd < 0) break;
     start = lineEnd + 1;
   }
