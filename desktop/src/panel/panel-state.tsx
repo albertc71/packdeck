@@ -80,7 +80,7 @@ export type State = {
 
 type OrganizerGroup = { keys: string[]; why: string }
 export type OrganizerReply = { tags: Array<{ key: string; add: string[] }>; duplicates: OrganizerGroup[]; drift: OrganizerGroup[] }
-export type OrganizerRequest = { sha256: string; bytes: number; skills: number; omitted: number; unaudited: number; total: number; page: number; pages: number; sendable: string[]; prompt: { id: string; version: number; text: string }; audit: { duplicates: OrganizerGroup[]; drift: OrganizerGroup[] } }
+export type OrganizerRequest = { sha256: string; snapshot: string; bytes: number; skills: number; omitted: number; unaudited: number; total: number; page: number; pages: number; sendable: string[]; prompt: { id: string; version: number; text: string }; audit: { duplicates: OrganizerGroup[]; drift: OrganizerGroup[] } }
 export const organizerPicks = (reply: OrganizerReply) => reply.tags.flatMap((t) => t.add.map((tag) => `${t.key}\n${tag}`))
 
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
@@ -421,7 +421,7 @@ function usePanelState() {
     },
     // The Library Organizer's Send runs as a Send named "organizer": it shows the same progress and Cancel. It answers
     // the checked reply, or null when the Send failed or was cancelled.
-    sendOrganizer: async (sha256: string, page: number, route: SendRoute) => {
+    sendOrganizer: async (sha256: string, snapshot: string, page: number, route: SendRoute) => {
       const send = `send-${Date.now()}-${++sendCount.current}`
       set((s) => ({ error: "", notice: "", sending: { ...s.sending, organizer: { send, label: route.label, model: route.model, startedAt: Date.now(), cancelling: false, stage: null } } }))
       const poll = setInterval(() => {
@@ -430,7 +430,7 @@ function usePanelState() {
       const done: Partial<State> = {}
       let result: unknown = null
       try {
-        result = await request("packdeck.organize.send", { agent: route.agent, request: sha256, page, send })
+        result = await request("packdeck.organize.send", { agent: route.agent, request: sha256, snapshot, page, send })
         done.notice = `Sent to ${route.label}. The reply was checked; nothing changes until you apply tags.`
       } catch (error) {
         const text = (error as Error)?.message || String(error)

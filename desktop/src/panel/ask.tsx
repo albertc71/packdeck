@@ -15,7 +15,7 @@ import { Cap, Note } from "./parts"
 import { sendRoutes, type SendRoute } from "./send-rule"
 
 type Message = { role: "you" | "ai"; at: number; text: string; route?: string }
-type Conversation = { id: string; title: string; messages: Message[] }
+type Conversation = { id: string; title: string; leftOut?: number; messages: Message[] }
 type Summary = { id: string; title: string; updatedAt: number; messages: number }
 type Asked = { sha256: string; bytes: number; history: number; library: number; sendable: string[]; prompt: { id: string; version: number; text: string } }
 
@@ -24,7 +24,7 @@ export function Ask() {
   const [list, setList] = React.useState<Summary[]>([])
   const [current, setCurrent] = React.useState<Conversation | null>(null)
   const [text, setText] = React.useState("")
-  const [library, setLibrary] = React.useState(false)
+  const [library, setLibrary] = React.useState(true)
   const [asked, setAsked] = React.useState<Asked | null>(null)
   const [pasted, setPasted] = React.useState("")
   const [sending, setSending] = React.useState<{ send: string; label: string; cancelling: boolean } | null>(null)
@@ -56,7 +56,10 @@ export function Ask() {
     if (!pasted.trim()) throw new Error("Paste the AI's reply first.")
     await kept(await request("packdeck.ask.reply", { conversation: current?.id ?? null, text, library, request: asked!.sha256, reply: pasted }))
   })
-  const forget = (id: string) => void run(async () => { await request("packdeck.ask.forget", { id }); if (current?.id === id) setCurrent(null); await refresh() })
+  // Forget leaves the history out of later requests and keeps the thread; the request on screen was built with that
+  // history, so it is dropped and shown again. Delete removes the thread.
+  const forget = (id: string) => void run(async () => { await request("packdeck.ask.forget", { id }); setAsked(null); setCurrent(await request("packdeck.ask.get", { id })); await refresh() })
+  const remove = (id: string) => void run(async () => { await request("packdeck.ask.delete", { id }); if (current?.id === id) { setCurrent(null); setAsked(null) } await refresh() })
 
   return (
     <section aria-label="Ask" className="flex flex-col gap-3">
@@ -70,10 +73,11 @@ export function Ask() {
       {current ? (
         <Card size="sm" aria-label="Conversation" className="gap-2 px-3.5 py-3">
           <div className="flex items-center gap-2"><Cap>{current.title}</Cap>
-            <Button variant="outline" size="sm" className="ml-auto" disabled={state.busy || Boolean(sending)} onClick={() => forget(current.id)}><Trash2Icon data-icon="inline-start" />Forget</Button>
+            <Button variant="outline" size="sm" className="ml-auto" disabled={state.busy || Boolean(sending)} onClick={() => forget(current.id)}>Forget history</Button>
+            <Button variant="outline" size="sm" disabled={state.busy || Boolean(sending)} onClick={() => remove(current.id)}><Trash2Icon data-icon="inline-start" />Delete conversation</Button>
           </div>
           {current.messages.map((m, i) => (
-            <div key={i} className="text-xs"><span className="font-semibold">{m.role === "you" ? "You" : "AI"}</span>{m.route ? <span className="text-muted-foreground">{` · ${m.route}`}</span> : null}<div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.text}</div></div>
+            <div key={i} className={`text-xs${i < (current.leftOut ?? 0) ? " opacity-60" : ""}`}><span className="font-semibold">{m.role === "you" ? "You" : "AI"}</span>{m.route ? <span className="text-muted-foreground">{` · ${m.route}`}</span> : null}<div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.text}</div></div>
           ))}
         </Card>
       ) : null}
@@ -82,14 +86,14 @@ export function Ask() {
         <Textarea aria-label="Your question" rows={3} value={text} disabled={state.busy || Boolean(sending)} onChange={(e) => { setText(e.target.value); setAsked(null) }} />
       </label>
       <label className="flex items-center gap-1.5 text-xs">
-        <Checkbox aria-label="Share my skill names" checked={library} disabled={state.busy || Boolean(sending)} onCheckedChange={(on) => { setLibrary(Boolean(on)); setAsked(null) }} />Share the names of my skills with this question
+        <Checkbox aria-label="Share my skill list" checked={library} disabled={state.busy || Boolean(sending)} onCheckedChange={(on) => { setLibrary(Boolean(on)); setAsked(null) }} />Share my skills' names, tags and short descriptions with this question
       </label>
       <div><Button data-focus-key="show-ask" disabled={state.busy || Boolean(sending) || !text.trim()} onClick={show}>Show request</Button></div>
       {asked ? (
         <Card size="sm" aria-label="Request" className="gap-2.5 px-3.5 py-3">
           <div className="flex flex-wrap items-center gap-2">
             <Cap>Request</Cap>
-            <span className="text-xs text-muted-foreground">{`${asked.bytes} bytes · ${asked.history} earlier messages · ${asked.library} skill names`}</span>
+            <span className="text-xs text-muted-foreground">{`${asked.bytes} bytes · ${asked.history} earlier messages · ${asked.library} skills listed`}</span>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               {sending ? <span role="status" className="text-xs text-muted-foreground">{`Waiting for ${sending.label}…`}</span> : offered.map((route) => (
                 <Button key={route.agent} size="sm" onClick={() => void send(route)}><SendIcon data-icon="inline-start" />{`Send to ${route.label}`}</Button>

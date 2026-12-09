@@ -45,6 +45,9 @@ export interface OrganizerRequest {
   kind: "organize";
   prompt: { id: "organize"; version: number; text: string };
   sha256: string;
+  // The sha256 covers only what leaves, so this one covers what the ids stand for here (each target's key, folder,
+  // name, tags and fingerprint); a skill swapped for a look-alike keeps the first and changes this.
+  snapshot: string;
   bytes: number;
   skills: number;
   // The key of each skill the request carries, in line order; a reply may name only their ids.
@@ -65,7 +68,10 @@ export interface OrganizerRequest {
 function describe(directory: string): string {
   let head = "";
   try {
-    const fd = fs.openSync(path.join(directory, "SKILL.md"), "r");
+    // A linked SKILL.md or folder could point outside the skill, so it gives no description, as it gives no fingerprint.
+    const file = path.join(directory, "SKILL.md");
+    if (fs.lstatSync(directory).isSymbolicLink() || !fs.lstatSync(file).isFile()) return "";
+    const fd = fs.openSync(file, "r");
     try {
       const buffer = Buffer.alloc(8192);
       head = buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.length, 0)).toString("utf8");
@@ -78,6 +84,20 @@ function describe(directory: string): string {
 // by the limit cannot slip past the screening.
 function shown(text: string, home: string, chars: number): string {
   return [...withoutLocalPaths(text.replace(/\s+/g, " ").trim(), home)].slice(0, chars).join("");
+}
+
+// One line per skill for Ask's optional library list: name, tags and a short description, screened whole before they
+// are shortened, in key order and capped. A skill with a credential in any field is left out.
+export function libraryListing(home: string, skills: OrganizerSkill[], limit: number): string[] {
+  const lines: string[] = [];
+  for (const skill of [...skills].sort((a, b) => a.key.localeCompare(b.key))) {
+    const whole = describe(skill.directory);
+    try { assertNoCredential([skill.name, ...skill.tags, whole].join(" "), "the request"); } catch { continue; }
+    const tags = skill.tags.slice(0, 10).map((tag) => shown(tag, home, ORGANIZER_LIMITS.tagChars)).join(", ");
+    lines.push(`${shown(skill.name, home, ORGANIZER_LIMITS.nameChars)}${tags ? ` [${tags}]` : ""}: ${shown(whole, home, ORGANIZER_LIMITS.descriptionChars)}`);
+    if (lines.length >= limit) break;
+  }
+  return lines;
 }
 
 // The first 16 hex digits of the sha256 over each file's own sha256 and path, read inside the skill folder only: a
@@ -115,13 +135,13 @@ export function boundedFingerprint(root: string): string {
 // and the offline audit always covers every skill, whichever batch is selected.
 export interface AuditEntry { key: string; name: string; fingerprint: string }
 
-export function organizerLines(home: string, skills: OrganizerSkill[], page = 0): { entries: Array<{ line: OrganizerLine; key: string }>; omitted: number; audited: AuditEntry[]; total: number; pages: number } {
+export function organizerLines(home: string, skills: OrganizerSkill[], page = 0): { entries: Array<{ line: OrganizerLine; key: string; directory: string; name: string; tags: string[] }>; omitted: number; audited: AuditEntry[]; total: number; pages: number } {
   const sorted = [...skills].sort((a, b) => a.key.localeCompare(b.key));
   const pages = Math.max(1, Math.ceil(sorted.length / ORGANIZER_LIMITS.skills));
   if (!Number.isInteger(page) || page < 0 || page >= pages) throw new PackdeckError(`this library has ${pages} batch${pages === 1 ? "" : "es"} of skills; batch ${page + 1} does not exist`);
   const prints = new Map(sorted.map((skill) => [skill.key, boundedFingerprint(skill.directory)]));
   const audited = sorted.map((skill) => ({ key: skill.key, name: skill.name, fingerprint: prints.get(skill.key)! }));
-  const entries: Array<{ line: OrganizerLine; key: string }> = [];
+  const entries: Array<{ line: OrganizerLine; key: string; directory: string; name: string; tags: string[] }> = [];
   let omitted = 0;
   let bytes = 0;
   for (const skill of sorted.slice(page * ORGANIZER_LIMITS.skills, (page + 1) * ORGANIZER_LIMITS.skills)) {
@@ -133,14 +153,16 @@ export function organizerLines(home: string, skills: OrganizerSkill[], page = 0)
       description: shown(describe(skill.directory), home, ORGANIZER_LIMITS.descriptionChars),
       fingerprint: prints.get(skill.key)!,
     };
-    // A credential in a description leaves the description out; one in any other field leaves the skill out.
-    try { assertNoCredential(JSON.stringify(line), "the request"); } catch {
+    // Credentials are looked for in the whole decoded fields before they are shortened, so a cut cannot hide one.
+    // One in the description leaves the description out; one in any other field leaves the skill out.
+    try { assertNoCredential(`${skill.name}\n${skill.tags.join("\n")}`, "the request"); } catch { omitted++; continue; }
+    try { assertNoCredential(describe(skill.directory), "the request"); assertNoCredential(JSON.stringify(line), "the request"); } catch {
       line.description = "";
       try { assertNoCredential(JSON.stringify(line), "the request"); } catch { omitted++; continue; }
     }
     bytes += Buffer.byteLength(JSON.stringify(line), "utf8") + 1;
     if (bytes > ORGANIZER_LIMITS.bytes) { omitted++; continue; }
-    entries.push({ line, key: skill.key });
+    entries.push({ line, key: skill.key, directory: skill.directory, name: skill.name, tags: skill.tags });
   }
   return { entries, omitted, audited, total: sorted.length, pages };
 }
@@ -164,8 +186,13 @@ export function localAudit(all: AuditEntry[]): OrganizerRequest["audit"] {
 export function organizerRequest(home: string, skills: OrganizerSkill[], page = 0): OrganizerRequest {
   const { entries, omitted, audited, total, pages } = organizerLines(home, skills, page);
   if (entries.length === 0) throw new PackdeckError("the library has no skills to organize");
-  const rendered = renderPrompt("organize", { skills: entries.map((entry) => JSON.stringify(entry.line)).join("\n") });
+  // The limit is on the whole prompt as it is sent, so lines are dropped from the end until the rendered text fits.
+  const render = () => renderPrompt("organize", { skills: entries.map((entry) => JSON.stringify(entry.line)).join("\n") });
+  let rendered = render();
+  let cut = 0;
+  while (entries.length > 1 && Buffer.byteLength(visible(rendered.text), "utf8") > ORGANIZER_LIMITS.bytes) { entries.pop(); cut++; rendered = render(); }
   const text = visible(rendered.text);
+  if (Buffer.byteLength(text, "utf8") > ORGANIZER_LIMITS.bytes) throw new PackdeckError("the request is larger than the limit even for one skill");
   assertNoCredential(text, "the request");
   return {
     kind: "organize",
@@ -173,9 +200,10 @@ export function organizerRequest(home: string, skills: OrganizerSkill[], page = 
     sha256: createHash("sha256").update(text, "utf8").digest("hex"),
     bytes: Buffer.byteLength(text, "utf8"),
     skills: entries.length,
+    snapshot: createHash("sha256").update(entries.map((entry) => JSON.stringify([entry.key, entry.directory, entry.line.fingerprint, entry.name, entry.tags])).join("\n")).digest("hex"),
     keys: entries.map((entry) => entry.key),
     ids: Object.fromEntries(entries.map((entry) => [entry.line.id, entry.key])),
-    omitted,
+    omitted: omitted + cut,
     unaudited: audited.filter((entry) => entry.fingerprint === "").length,
     audit: localAudit(audited),
     total,

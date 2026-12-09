@@ -223,7 +223,7 @@ export function Reader() {
                 <Button variant="outline" size="sm" disabled={busy} title="Copy this skill to a new thread under a new name; the original is never changed" onClick={() => actions.improve(r.pack, r.skill, installedMatch?.relativePath ?? r.relativePath, "fork")}>
                   Fork
                 </Button>
-                {state.copyFailed && state.copyFailed.pack === r.pack && state.copyFailed.skill === r.skill ? (
+                {state.copyFailed && state.copyFailed.pack === r.pack && state.copyFailed.skill === r.skill && state.copyFailed.relativePath === (installedMatch?.relativePath ?? r.relativePath) ? (
                   <form className="flex items-center gap-1.5" aria-label="Name the copy" onSubmit={(e) => { e.preventDefault(); const f = state.copyFailed!; actions.improve(f.pack, f.skill, f.relativePath, f.mode, copyName.trim()) }}>
                     <Input aria-label="Name for the copy" placeholder="a-new-name" className="h-8 w-40 text-xs" value={copyName} onChange={(e) => setCopyName(e.target.value)} />
                     <Button type="submit" size="sm" disabled={busy || !copyName.trim()}>Copy under this name</Button>
