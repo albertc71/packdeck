@@ -10,6 +10,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { sendableAgents } from "../src/ai-runner.ts";
+import { antigravityAllows } from "../src/antigravity.ts";
 import { openEngine } from "../src/engine.ts";
 import { lineDiff } from "../src/line-diff.ts";
 import { loadTags } from "../src/store.ts";
@@ -70,7 +71,19 @@ test("Improve copies a skill under a new name, shows the diff, takes a revise Se
   const request = engine.draftRequest(draft.id, words, { revise: true }) as { sha256: string; prompt: { text: string } };
   assert.ok(request.prompt.text.includes(words));
   assert.deepEqual(sendableAgents({ prompt: "revise", draft: "build" }).sort(), ["claude", "codex", "grok"]);
+  // A copy's files came from a skill someone may have written, so no request of it goes to Antigravity, fixes included.
+  assert.ok(sendableAgents({ prompt: "fix-findings", draft: "build" }).includes("antigravity"));
+  assert.deepEqual(sendableAgents({ prompt: "fix-findings", draft: "build", copied: true }).sort(), ["claude", "codex", "grok"]);
+  assert.equal(antigravityAllows({ prompt: "fix-findings", draft: "build" }), true);
+  assert.equal(antigravityAllows({ prompt: "fix-findings", draft: "build", copied: true }), false, "the backend refuses a copy's request too");
+
   const revised = { fix: true, name: "tdd-improved", description: "Test-driven development.", files: [{ path: "tdd-improved/SKILL.md", text: originalText.replace("name: tdd", "name: tdd-improved") + "\nRun the tests last.\n" }] };
+  // A revise reply must carry the fix mark, or it would take the whole-build path and could replace the name.
+  const { fix: _, ...unmarked } = revised;
+  fs.writeFileSync(replyFile, JSON.stringify(unmarked));
+  await assert.rejects(engine.send(draft.id, { agent: "claude", sha256: request.sha256, text: words, revise: true }), /must be marked "fix": true/);
+  assert.equal(engine.inspectDraft(draft.id).preview.hash, first.hash, "the refused reply changed nothing");
+  assert.throws(() => engine.validateDraft(draft.id, unmarked, { marked: true }), /must be marked "fix": true/);
   fs.writeFileSync(replyFile, JSON.stringify(revised));
   await assert.rejects(engine.send(draft.id, { agent: "claude", sha256: sha("another request"), text: words, revise: true }), /the request differs from the one shown/);
   const sent = await engine.send(draft.id, { agent: "claude", sha256: request.sha256, text: words, revise: true }) as { draft: { rounds: number }; send: { route: string } };
@@ -79,13 +92,22 @@ test("Improve copies a skill under a new name, shows the diff, takes a revise Se
   const second = engine.improveDiff(draft.id);
   assert.ok(second.files.find((file) => file.path === "SKILL.md")!.rows!.some((row) => row.kind === "added" && row.right!.text === "Run the tests last."));
 
-  const saved = engine.confirmDraft(draft.id, { person: true, via: "app" }) as { id: string; builtWithAi: { improvedFrom: unknown } };
+  assert.notEqual(second.hash, first.hash);
+  assert.throws(() => engine.improveDiff(draft.id, first.hash), /changed after it was shown/);
+  assert.equal(engine.improveDiff(draft.id, second.hash).hash, second.hash);
+
+  const saved = engine.confirmDraft(draft.id, { person: true, via: "app" }) as { id: string; builtWithAi: { improvedFrom: unknown; aiSends?: Array<{ route: string; requestSha256: string }>; localCopy?: boolean } };
   assert.equal(saved.id, "built:tdd-improved");
+  assert.deepEqual(saved.builtWithAi.aiSends?.map((item) => [item.route, item.requestSha256]), [["claude-code", request.sha256]], "the saved copy records which AI wrote its files");
+  assert.equal(saved.builtWithAi.localCopy, undefined);
   assert.deepEqual(saved.builtWithAi.improvedFrom, { name: "tdd", pack, mode: "improve" });
   assert.equal(fs.readFileSync(path.join(original.directory, "SKILL.md"), "utf8"), originalText, "saving the copy leaves the original as it was");
   assert.throws(() => engine.stageImprove({ pack, skill: "tdd", relativePath: original.relativePath, mode: "improve" }), /already has a pack built with AI named tdd-improved/);
   const fork = engine.stageImprove({ pack, skill: "tdd", relativePath: original.relativePath, mode: "fork", name: "tdd-mine" }) as { preview: { name: string } };
   assert.equal(fork.preview.name, "tdd-mine");
+  const local = engine.confirmDraft((fork as { id: string }).id, { person: true, via: "app" }) as { builtWithAi: { localCopy?: boolean; aiSends?: unknown } };
+  assert.equal(local.builtWithAi.localCopy, true, "a copy saved with no AI reply says no AI wrote it");
+  assert.equal(local.builtWithAi.aiSends, undefined);
   assert.throws(() => engine.stageImprove({ pack, skill: "tdd", mode: "fork", name: "Not Valid" }), /lowercase letters, digits and single hyphens/);
 });
 
@@ -107,10 +129,12 @@ test("the Library Organizer sends names, bounded descriptions and fingerprints, 
   assert.equal(request.prompt.text.includes("SECRET-BODY-LINE"), false, "no skill file text leaves");
   assert.equal(request.prompt.text.includes("Read the docs, then ask what is still unclear."), false);
   assert.equal(request.prompt.text.includes(root), false, "no local path leaves");
-  const lines = request.prompt.text.split("\n").filter((line) => line.startsWith("{\"key\"")).map((line) => JSON.parse(line) as { key: string; name: string; description: string; fingerprint: string });
+  const lines = request.prompt.text.split("\n").filter((line) => line.startsWith("{\"id\"")).map((line) => JSON.parse(line) as { id: string; name: string; description: string; fingerprint: string });
   assert.equal(lines.length, 4);
   assert.ok(lines.every((line) => /^[0-9a-f]{16}$/.test(line.fingerprint) && [...line.description].length <= 160));
-  assert.equal(lines.find((line) => line.key === `${second}:tdd`)!.description.length, 160);
+  assert.equal(lines.find((line) => request.ids[line.id] === `${second}:tdd`)!.description.length, 160);
+  assert.equal(request.prompt.text.includes(`${first}:`), false, "pack-relative keys stay on this computer; the request names skills by id");
+  const idOf = (key: string) => Object.keys(request.ids).find((id) => request.ids[id] === key)!;
 
   const keyOf = (pack: string, rel: string) => `${pack}:${rel}`;
   assert.deepEqual(request.audit.duplicates.map((group) => group.keys), [[keyOf(second, "grill-with-docs"), keyOf(first, "grill-with-docs")]]);
@@ -118,24 +142,86 @@ test("the Library Organizer sends names, bounded descriptions and fingerprints, 
 
   // A reply may name only skills the request carried, and only lowercase tags.
   const target = keyOf(first, "tdd");
-  assert.throws(() => engine.organizerCheck({ tags: [{ key: "nope:x", add: ["testing"] }], duplicates: [], drift: [] }), /names a skill that was not in the request/);
-  assert.throws(() => engine.organizerCheck({ tags: [{ key: target, add: ["Not A Tag"] }], duplicates: [], drift: [] }), /lowercase letters, digits and hyphens/);
-  assert.throws(() => engine.organizerCheck({ tags: [], duplicates: [{ keys: [target], why: "alone" }], drift: [] }), /needs at least two skills/);
-  assert.throws(() => engine.organizerCheck({ tags: [], duplicates: [], drift: [], extra: 1 }), /has a key other than/);
+  const check = (reply: unknown) => engine.organizerCheck(reply, request.sha256);
+  assert.throws(() => check({ tags: [{ id: "nope", add: ["testing"] }], duplicates: [], drift: [] }), /names a skill that was not in the request/);
+  assert.throws(() => check({ tags: [{ id: idOf(target), add: ["Not A Tag"] }], duplicates: [], drift: [] }), /lowercase letters, digits and hyphens/);
+  assert.throws(() => check({ tags: [], duplicates: [{ ids: [idOf(target)], why: "alone" }], drift: [] }), /needs at least two skills/);
+  assert.throws(() => check({ tags: [], duplicates: [], drift: [], extra: 1 }), /has a key other than/);
+  assert.throws(() => check({ tags: [{ id: idOf(target), add: ["a"] }, { id: idOf(target), add: ["b"] }], duplicates: [], drift: [] }), /names a skill twice/);
+  assert.throws(() => engine.organizerCheck({ tags: [], duplicates: [], drift: [] }, sha("stale")), /library changed since the request was shown/);
 
   // The Send is bound to the sha256 shown and takes the reply through the same strict reading.
-  const answer = { tags: [{ key: target, add: ["testing", "workflow"] }], duplicates: [], drift: [{ keys: [target, keyOf(second, "tdd")], why: "Two versions of tdd" }] };
+  const answer = { tags: [{ id: idOf(target), add: ["testing", "workflow"] }], duplicates: [], drift: [{ ids: [idOf(target), idOf(keyOf(second, "tdd"))], why: "Two versions of tdd" }] };
+  const expected = { tags: [{ key: target, add: ["testing", "workflow"] }], duplicates: [], drift: [{ keys: [target, keyOf(second, "tdd")], why: "Two versions of tdd" }] };
   fs.writeFileSync(replyFile, JSON.stringify(answer));
   await assert.rejects(engine.organizerSend({ agent: "claude", sha256: sha("stale") }), /library changed since the request was shown/);
   const stages: string[] = [];
   const sent = await engine.organizerSend({ agent: "claude", sha256: request.sha256, onStage: (stage) => stages.push(stage) });
-  assert.deepEqual(sent.reply, { ...answer, duplicates: [] });
+  assert.deepEqual(sent.reply, expected);
   assert.equal(sent.send.route, "claude-code");
   assert.deepEqual(stages, ["starting", "waiting", "checking"]);
   assert.deepEqual(loadTags(path.join(root, "library")), {}, "nothing is tagged until the person applies tags");
 
-  assert.throws(() => engine.organizerApply([{ key: "nope:x", add: ["testing"] }]), /no longer in the library/);
-  engine.organizerApply([{ key: target, add: ["testing"] }]);
+  assert.throws(() => engine.organizerApply([{ key: "nope:x", add: ["testing"] }], request.sha256), /not in the request that was reviewed/);
+  assert.throws(() => engine.organizerApply([{ key: target, add: ["testing"] }], sha("stale")), /library changed since the request was shown/);
+  assert.throws(() => engine.organizerApply([{ key: target, add: ["testing"] }, { key: "nope:x", add: ["x"] }], request.sha256), /not in the request/);
+  assert.deepEqual(loadTags(path.join(root, "library")), {}, "a refused pick leaves every tag as it was");
+  engine.organizerApply([{ key: target, add: ["testing"] }], request.sha256);
   assert.deepEqual(loadTags(path.join(root, "library"))[target], ["testing"]);
   assert.deepEqual(sendableAgents({ prompt: "organize", draft: "organize" }).sort(), ["claude", "codex", "grok"]);
+});
+
+// Intent: the approved Ask flow: a private conversation that remembers, every request read first, kept until forgotten.
+test("Ask keeps each question and answer, shows the conversation so far in the next request, binds a Send to its sha256 and forgets on request", async (t) => {
+  const { engine, replyFile, addPack } = workspace(t);
+  addPack(path.join(here, "fixtures", "matt"));
+  const first = engine.converseRequest({ conversation: null, text: "How do I tag my skills?", library: false });
+  assert.equal(first.sha256, sha(first.prompt.text));
+  assert.equal(first.history, 0);
+  assert.equal(first.prompt.text.includes("Skill names the person shared"), false, "skill names leave only when chosen");
+  assert.equal(engine.converseRequest({ conversation: null, text: "How do I tag my skills?", library: true }).prompt.text.includes("tdd"), true);
+  assert.throws(() => engine.converseRequest({ conversation: null, text: "  ", library: false }), /write your question first/);
+  assert.throws(() => engine.converseRequest({ conversation: null, text: "my key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789", library: false }), /./);
+
+  fs.writeFileSync(replyFile, JSON.stringify({ answer: "Open a skill in the Inspector and add a tag." }));
+  await assert.rejects(engine.converseSend({ agent: "claude", conversation: null, text: "How do I tag my skills?", library: false, sha256: sha("stale") }), /conversation changed since the request was shown/);
+  const sent = await engine.converseSend({ agent: "claude", conversation: null, text: "How do I tag my skills?", library: false, sha256: first.sha256 });
+  assert.deepEqual(sent.conversation.messages.map((message) => [message.role, message.text]), [["you", "How do I tag my skills?"], ["ai", "Open a skill in the Inspector and add a tag."]]);
+  assert.equal(sent.conversation.messages[1].route, "claude-code");
+
+  const next = engine.converseRequest({ conversation: sent.conversation.id, text: "And remove one?", library: false });
+  assert.equal(next.history, 2);
+  assert.ok(next.prompt.text.includes("Assistant: Open a skill in the Inspector and add a tag."), "the earlier answer is in the request the person reads");
+  assert.throws(() => engine.converseReply({ conversation: sent.conversation.id, text: "And remove one?", library: false, sha256: first.sha256, reply: { answer: "x" } }), /conversation changed since the request was shown/);
+  const pasted = engine.converseReply({ conversation: sent.conversation.id, text: "And remove one?", library: false, sha256: next.sha256, reply: { answer: "Untick it." } });
+  assert.equal(pasted.messages.length, 4);
+  assert.throws(() => engine.converseReply({ conversation: null, text: "q", library: false, sha256: engine.converseRequest({ conversation: null, text: "q", library: false }).sha256, reply: { answer: "a", extra: 1 } }), /only "answer"/);
+
+  assert.deepEqual(engine.conversations.list().map((item) => [item.id, item.messages]), [[sent.conversation.id, 4]]);
+  engine.conversations.forget(sent.conversation.id);
+  assert.deepEqual(engine.conversations.list(), []);
+  assert.deepEqual(sendableAgents({ prompt: "converse", draft: "converse" }).sort(), ["claude", "codex", "grok"]);
+});
+
+test("the Organizer leaves a skill out of the audit when its folder cannot be fingerprinted completely, and an Improve refuses a skill with a link", async (t) => {
+  const { root, engine, addPack } = workspace(t);
+  const crowded = path.join(root, "crowded");
+  fs.mkdirSync(path.join(crowded, "skills", "wide"), { recursive: true });
+  fs.writeFileSync(path.join(crowded, "skills", "wide", "SKILL.md"), "---\nname: wide\ndescription: Many files.\n---\n\nBody.\n");
+  for (let index = 0; index < 401; index++) fs.writeFileSync(path.join(crowded, "skills", "wide", `f${index}.md`), `file ${index}\n`);
+  const pack = addPack(crowded);
+  const request = engine.organizerRequest();
+  assert.equal(request.skills, 1);
+  assert.equal(request.unaudited, 1, "past the file limit the skill is not fingerprinted, never hashed as if empty");
+  assert.match(request.prompt.text, /"fingerprint":""/);
+  assert.deepEqual(request.audit, { duplicates: [], drift: [] });
+
+  const linked = path.join(root, "linked");
+  fs.mkdirSync(path.join(linked, "skills", "sneaky"), { recursive: true });
+  fs.writeFileSync(path.join(linked, "skills", "sneaky", "SKILL.md"), "---\nname: sneaky\ndescription: Has a link.\n---\n\nBody.\n");
+  try { fs.symlinkSync(path.join(linked, "skills", "sneaky", "SKILL.md"), path.join(linked, "skills", "sneaky", "alias.md")); } catch { t.skip("this computer cannot make links"); return; }
+  const second = addPack(linked);
+  const skill = skillDir(engine, second, "sneaky");
+  assert.throws(() => engine.stageImprove({ pack: second, skill: "sneaky", relativePath: skill.relativePath, mode: "improve" }), /a copy must carry every file of the skill/);
+  assert.ok(pack);
 });

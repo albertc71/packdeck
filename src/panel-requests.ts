@@ -129,7 +129,7 @@ function requestMessage(request: unknown, ask: RequestAsk, draft: string | undef
     shared: shown.shared ?? [],
     omitted: shown.omitted ?? [],
     ask,
-    sendable: draft ? sendableAgents({ prompt: shown.prompt.id, draft }) : [],
+    sendable: draft ? sendableAgents({ prompt: shown.prompt.id, draft, copied }) : [],
   };
 }
 
@@ -286,16 +286,27 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.threads.add(draft.id, { role: "event", text: `Copied ${skill} to ${draft.preview?.name ?? "a new skill"}; the original is untouched` });
       return draft;
     },
-    "packdeck.draft.diff": ({ id }: { id: string }) => engine.improveDiff(id),
+    "packdeck.draft.diff": ({ id, hash }: { id: string; hash?: string }) => engine.improveDiff(id, hash),
     // The Library Organizer: one request of names, short descriptions, tags and fingerprints, shown whole before it
     // is copied or sent. Nothing changes until the person applies the tags they pick.
     "packdeck.organize.request": () => ({ ...engine.organizerRequest(), sendable: sendableAgents({ prompt: "organize", draft: "organize" }) }),
-    "packdeck.organize.check": ({ reply }: { reply: unknown }) => engine.organizerCheck(reply),
+    "packdeck.organize.check": ({ reply, request }: { reply: unknown; request: string }) => engine.organizerCheck(reply, request),
     "packdeck.organize.send": async ({ agent, request, model, send }: { agent: string; request: string; model?: string; send?: string }) => {
       return tracked((signal) => engine.organizerSend({ agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
         .finally(() => { if (send !== undefined) stages.delete(send); });
     },
-    "packdeck.organize.apply": ({ picks }: { picks: Array<{ key: string; add: string[] }> }) => engine.organizerApply(picks),
+    // Ask: a private conversation that remembers. Each question is a request shown whole before it is copied or sent.
+    "packdeck.ask.list": () => engine.conversations.list(),
+    "packdeck.ask.get": ({ id }: { id: string }) => engine.conversations.get(id),
+    "packdeck.ask.forget": ({ id }: { id: string }) => engine.conversations.forget(id),
+    "packdeck.ask.request": ({ conversation, text, library }: { conversation?: string | null; text: string; library?: boolean }) =>
+      ({ ...engine.converseRequest({ conversation: conversation ?? null, text, library: library === true }), sendable: sendableAgents({ prompt: "converse", draft: "converse" }) }),
+    "packdeck.ask.reply": ({ conversation, text, library, request, reply }: { conversation?: string | null; text: string; library?: boolean; request: string; reply: unknown }) =>
+      engine.converseReply({ conversation: conversation ?? null, text, library: library === true, sha256: request, reply }),
+    "packdeck.ask.send": async ({ agent, conversation, text, library, request, model, send }: { agent: string; conversation?: string | null; text: string; library?: boolean; request: string; model?: string; send?: string }) =>
+      tracked((signal) => engine.converseSend({ agent, conversation: conversation ?? null, text, library: library === true, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
+        .finally(() => { if (send !== undefined) stages.delete(send); }),
+    "packdeck.organize.apply": ({ picks, request }: { picks: Array<{ key: string; add: string[] }>; request: string }) => engine.organizerApply(picks, request),
     "packdeck.draft.import":({ source, entry }: { source: string; entry?: string }) => imports.start(source, entry),
     "packdeck.draft.wait": ({ id }: { id: string }) => imports.wait(id),
     "packdeck.draft.folder": ({ path }: { path: string }) => {
@@ -316,11 +327,13 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.threads.ensure(id);
       const request = engine.draftRequest(id, text, { fix, revise, review });
       const ask: RequestAsk = { ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}) };
-      const message = requestMessage(request, ask, engine.threads.get(id)?.kind);
+      const kind = engine.threads.get(id)?.kind;
+      const copied = kind === "build" && (engine.inspectDraft(id) as { improvedFrom?: unknown }).improvedFrom !== undefined;
+      const message = requestMessage(request, ask, kind, copied);
       if (message) engine.threads.add(id, message);
       return request;
     },
-    "packdeck.draft.validate": ({ id, reply }: { id: string; reply: unknown }) => keepReply(id, "reply", reply, () => engine.validateDraft(id, reply)),
+    "packdeck.draft.validate": ({ id, reply, revise }: { id: string; reply: unknown; revise?: boolean }) => keepReply(id, "reply", reply, () => engine.validateDraft(id, reply, revise === true ? { marked: true } : {})),
     "packdeck.draft.check": ({ id, review }: { id: string; review?: { kind: "security" | "compatibility"; reply: unknown } }) => {
       if (review) return keepReply(id, review.kind, review.reply, () => engine.check(id, review));
       engine.threads.ensure(id);

@@ -21,6 +21,7 @@ import { usePanel, type Compose, type Sending, viewOn } from "./panel-state"
 import { saveAllowed } from "./save-rule"
 import { routeLabel, sendMenu, sendRoutes, type SendRoute } from "./send-rule"
 import { DiffCard } from "./improve-diff"
+import { Ask } from "./ask"
 import { Organizer } from "./organizer"
 import { menuState, SendProgress } from "./send-progress"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
@@ -38,6 +39,7 @@ const COMPOSE: Array<[Compose, string, React.ComponentType]> = [
   ["review", "Review link or folder", LinkIcon],
   ["mix", "Mix profile", ShuffleIcon],
   ["organize", "Organize library", TagIcon],
+  ["ask", "Ask", SparklesIcon],
 ]
 // A path on this computer is staged as a folder; anything else is a link the engine fetches. A path relative to the
 // current folder is not one: the engine's process has no folder the person chose.
@@ -147,7 +149,7 @@ function Composer() {
     }
   }
   const building = mode === "build-skill" || mode === "build-plugin"
-  if (mode === "organize") {
+  if (mode === "organize" || mode === "ask") {
     return (
       <div className="flex max-w-[760px] flex-col gap-3.5">
         <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
@@ -157,7 +159,7 @@ function Composer() {
             </Button>
           ))}
         </div>
-        <Organizer />
+        {mode === "ask" ? <Ask /> : <Organizer />}
       </div>
     )
   }
@@ -239,6 +241,8 @@ function ThreadView({ id }: { id: string }) {
   const [draft, setDraft] = React.useState<any>(null)
   const [asking, setAsking] = React.useState<string | null>(null)
   const [saved, setSaved] = React.useState<{ id?: string; name?: string } | null>(null)
+  // The preview hash of the comparison on screen; Save of a copy waits for it to match the preview being saved.
+  const [comparedHash, setComparedHash] = React.useState<string | null>(null)
   const waiting = React.useRef(false)
   const open = summary ? OPEN_DRAFT.has(summary.status) : false
 
@@ -321,10 +325,11 @@ function ThreadView({ id }: { id: string }) {
         </Card>
       ) : null}
 
-      {summary.kind === "build" && open && draft?.improvedFrom && preview?.hash ? <DiffCard id={id} hash={preview.hash} /> : null}
+      {summary.kind === "build" && open && draft?.improvedFrom && preview?.hash ? <DiffCard id={id} hash={preview.hash} onShown={setComparedHash} /> : null}
 
       {(checks || (summary.kind === "mix" && draft)) && open ? (
         <ReviewCard id={id} kind={summary.kind} draft={draft} checks={checks} busy={busy}
+          compared={!draft?.improvedFrom || comparedHash === preview?.hash}
           onFiles={() => actions.openDraftFiles(id, summary.title || KIND_LABEL[summary.kind])}
           onAsk={ask} onSave={save} />
       ) : null}
@@ -371,7 +376,7 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
   const check = () => void run(async () => {
     if (!reply.trim()) throw new Error("Paste the AI's reply first.")
     if (review) await request("packdeck.draft.check", { id, review: { kind: message.kind, reply } })
-    else await request("packdeck.draft.validate", { id, reply })
+    else await request("packdeck.draft.validate", { id, reply, revise: message.ask?.revise === true })
     setReply("")
     onChecked()
   })
@@ -440,7 +445,8 @@ function MixAsk({ onAsk, busy }: { onAsk: (text: string) => void; busy: boolean 
 
 const NO_CHECKS: Checks = { findings: [], aiFindings: [], blockers: 0, warnings: 0, blocked: false, aiCompatibility: [] }
 
-function ReviewCard({ id, kind, draft, checks: report, busy, onFiles, onAsk, onSave }: {
+function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, onFiles, onAsk, onSave }: {
+  compared?: boolean
   id: string; kind: DraftSummary["kind"]; draft: any; checks: Checks | null; busy: boolean
   onFiles: () => void; onAsk: (input: Record<string, unknown>, kind: string) => void; onSave: () => void
 }) {
@@ -457,7 +463,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, onFiles, onAsk, onS
   const selectionKey = JSON.stringify(checkedSelection)
   React.useEffect(() => { if (checkedSelection) setChosen(checkedSelection) }, [selectionKey])
   const choicesChecked = saveAllowed(kind, NO_CHECKS, checkedSelection, chosen)
-  const canSave = saveAllowed(kind, report, checkedSelection, chosen)
+  const canSave = compared && saveAllowed(kind, report, checkedSelection, chosen)
   const findings = [...checks.findings, ...checks.aiFindings.map((f) => ({ ...f, source: "ai" as const }))]
   const files = [...new Set(findings.map((f) => f.file ?? ""))]
   const commit = kind === "import" ? (draft.commit ? String(draft.commit).slice(0, 12) : draft.version ?? (draft.publicSource ? "" : "local folder, not pinned")) : ""

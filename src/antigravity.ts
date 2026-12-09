@@ -27,6 +27,9 @@ export interface AgyProgram {
 export interface SendPurpose {
   prompt: string;
   draft: string;
+  // True for a draft that is a copy of an existing skill: its files came from a library or installed skill, not from
+  // an AI the person asked, so Antigravity never reads them.
+  copied?: boolean;
 }
 
 // The only requests Antigravity may take. A build draft's files come from an AI the person asked, a mix
@@ -39,7 +42,7 @@ export const ANTIGRAVITY_SENDS: readonly SendPurpose[] = [
 ];
 
 export function antigravityAllows(purpose: SendPurpose | undefined): boolean {
-  return purpose !== undefined && ANTIGRAVITY_SENDS.some((allowed) => allowed.prompt === purpose.prompt && allowed.draft === purpose.draft);
+  return purpose !== undefined && purpose.copied !== true && ANTIGRAVITY_SENDS.some((allowed) => allowed.prompt === purpose.prompt && allowed.draft === purpose.draft);
 }
 
 export const ANTIGRAVITY_AGENT = "packdeck-send";

@@ -39,6 +39,11 @@ export interface PackRecord {
     built: string;
     // The person's own agent wrote the files through the packdeck command, and a person saved them.
     agentMade?: boolean;
+    // One entry per Send whose reply the saved files came from: the route, the model and the digests of the request
+    // and the reply.
+    aiSends?: Array<{ route: string; model?: string; requestSha256: string; replySha256: string }>;
+    // True for a copy of a skill saved with no AI reply and no agent: Packdeck copied it and no AI wrote any file.
+    localCopy?: boolean;
     // Set when the pack is a copy of another skill that Improve or Fork started from.
     improvedFrom?: { name: string; pack: string; mode: "improve" | "fork" };
   };

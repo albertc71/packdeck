@@ -377,8 +377,8 @@ export function openEngine(options: EngineOptions) {
       const found = installed ?? findSkill(options.home, input.pack, input.skill, input.relativePath);
       return stageImprove(options.home, { directory: found.directory, name: found.name, pack: input.pack }, input.mode, input.name);
     },
-    improveDiff(id: string) {
-      return improveDiff(options.home, id);
+    improveDiff(id: string, hash?: string) {
+      return improveDiff(options.home, id, hash);
     },
     // Every installed skill and every library pack's skill, by the key its tags are kept under.
     organizerSkills(): OrganizerSkill[] {
@@ -398,17 +398,22 @@ export function openEngine(options: EngineOptions) {
     organizerRequest() {
       return organizerRequest(options.home, engine.organizerSkills());
     },
-    // A pasted reply goes through the same strict reading as a sent one.
-    organizerCheck(reply: unknown) {
-      return parseOrganizerReply(reply, new Set(engine.organizerRequest().keys));
+    // A pasted reply goes through the same strict reading as a sent one, against the request that was shown: if the
+    // library has changed since, the ids could stand for other skills, so it is refused.
+    organizerCheck(reply: unknown, sha256: string) {
+      const request = engine.organizerRequest();
+      if (request.sha256 !== sha256) throw new PackdeckError("the library changed since the request was shown; read the new request and paste the reply to it");
+      return parseOrganizerReply(reply, request.ids);
     },
     // Sends the request that was shown for this sha256 and reads the reply; nothing is changed until the person
     // applies the tags they pick.
     async organizerSend(input: { agent: string; sha256: string; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
+      // The request is read under the library lock, as the preview is, because reading it scans installed skills; the
+      // lock is never held across the call.
       const shown = () => {
-        const request = engine.organizerRequest();
+        const request = withWriteLock(options.home, () => engine.organizerRequest());
         if (request.sha256 !== input.sha256) throw new PackdeckError("the library changed since the request was shown; read the new request and send it");
         return request;
       };
@@ -422,20 +427,68 @@ export function openEngine(options: EngineOptions) {
       });
       input.onReply?.(result.text);
       input.onStage?.("checking");
-      const reply = parseOrganizerReply(result.text, new Set(request.keys));
+      const reply = parseOrganizerReply(result.text, request.ids);
       const send = { route: result.route, model: result.model, request: { prompt: { id: request.prompt.id, version: request.prompt.version }, sha256: input.sha256 }, replySha256: sha256(result.text), usage: result.usage, sentAt: Date.now() };
       return { reply, send, audit: request.audit };
     },
-    // Adds the tags a person picked, each to a skill the library still has.
-    organizerApply(picks: Array<{ key: string; add: string[] }>) {
+    // Ask: a private conversation that remembers. The request is the conversation so far plus the new question, shown
+    // whole; a Send or a pasted reply keeps the question and the answer together, and nothing in an answer runs.
+    conversations: {
+      list: () => listConversations(options.home),
+      get: (id: string) => readConversation(options.home, id),
+      forget: (id: string) => forgetConversation(options.home, id),
+    },
+    converseRequest(input: { conversation: string | null; text: string; library: boolean }) {
+      return converseRequest(options.home, input.conversation, input.text, input.library ? engine.organizerSkills().map((skill) => skill.name) : null);
+    },
+    // A pasted answer is accepted only for the request that was shown, so the kept exchange is the one the person read.
+    converseReply(input: { conversation: string | null; text: string; library: boolean; sha256: string; reply: unknown }) {
+      const request = engine.converseRequest(input);
+      if (request.sha256 !== input.sha256) throw new PackdeckError("the conversation changed since the request was shown; read the new request and paste its reply");
+      return keepExchange(options.home, input.conversation, input.text, parseConverseReply(input.reply), { sha256: request.sha256, promptVersion: request.prompt.version });
+    },
+    async converseSend(input: { agent: string; conversation: string | null; text: string; library: boolean; sha256: string; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void }) {
+      const backend = runner().backend(input.agent);
+      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
+      const shown = () => {
+        const request = withWriteLock(options.home, () => engine.converseRequest(input));
+        if (request.sha256 !== input.sha256) throw new PackdeckError("the conversation changed since the request was shown; read the new request and send it");
+        return request;
+      };
+      const request = shown();
+      const system = getPrompt("send");
+      input.onStage?.("starting");
+      const result = await backend.send({
+        system: system.text, request: request.prompt.text, model: input.model, signal: input.signal, timeoutMs: input.timeoutMs,
+        maxOutputBytes: CONVERSATION_LIMITS.replyBytes, purpose: { prompt: "converse", draft: "converse" },
+        beforeCall: () => { shown(); input.onStage?.("waiting"); },
+      });
+      input.onStage?.("checking");
+      const answer = parseConverseReply(result.text);
+      shown();
+      return { conversation: keepExchange(options.home, input.conversation, input.text, answer, { sha256: request.sha256, promptVersion: request.prompt.version, route: result.route }), route: result.route, model: result.model };
+    },
+    // Adds the tags a person picked, each to a skill of the request they reviewed, in one write: a refused pick
+    // leaves every tag as it was. A library that changed since the request was shown is refused.
+    organizerApply(picks: Array<{ key: string; add: string[] }>, sha256: string) {
       if (!Array.isArray(picks) || picks.length === 0) throw new PackdeckError("pick at least one tag to add");
-      const known = new Set(engine.organizerSkills().map((skill) => skill.key));
+      const request = engine.organizerRequest();
+      if (request.sha256 !== sha256) throw new PackdeckError("the library changed since the request was shown; read the new request and check the reply again");
+      const reviewed = new Set(request.keys);
+      const merged = new Map<string, string[]>();
       for (const pick of picks) {
-        if (!pick || typeof pick.key !== "string" || !known.has(pick.key)) throw new PackdeckError("a picked skill is no longer in the library");
-        if (!Array.isArray(pick.add)) throw new PackdeckError("tags must be a list");
+        if (!pick || typeof pick.key !== "string" || !reviewed.has(pick.key)) throw new PackdeckError("a picked skill is not in the request that was reviewed");
+        if (!Array.isArray(pick.add) || pick.add.some((tag) => typeof tag !== "string" || !new RegExp(`^[a-z0-9][a-z0-9-]{0,${ORGANIZER_LIMITS.tagChars - 1}}$`).test(tag))) throw new PackdeckError("tags are lowercase letters, digits and hyphens");
+        merged.set(pick.key, [...(merged.get(pick.key) ?? []), ...pick.add]);
       }
-      for (const pick of picks) engine.batchTags([pick.key], { add: pick.add });
-      return { applied: picks.length, allTags: loadTags(options.home) };
+      const current = loadTags(options.home);
+      for (const [key, add] of merged) {
+        const next = normalizeTags([...(current[key] ?? []), ...add]);
+        if (next.length - (current[key] ?? []).length > ORGANIZER_LIMITS.tagsPerSkill) throw new PackdeckError(`a skill takes at most ${ORGANIZER_LIMITS.tagsPerSkill} new tags in one Apply`);
+        current[key] = next;
+      }
+      saveTags(options.home, current);
+      return { applied: merged.size, allTags: loadTags(options.home) };
     },
     // The desktop app's threads, kept beside the drafts until the person deletes them. A thread records the steps
     // taken on its draft, so its writes never throw: a full disk or a refused write loses that line of the record
@@ -1378,6 +1431,8 @@ export function openEngine(options: EngineOptions) {
     stageBuild: (...args: Parameters<typeof engine.stageBuild>) => draftStep("stage the build", () => engine.stageBuild(...args)),
     stageImprove: (...args: Parameters<typeof engine.stageImprove>) => draftStep("copy the skill", () => engine.stageImprove(...args)),
     improveDiff: (...args: Parameters<typeof engine.improveDiff>) => draftStep("compare the copy", () => engine.improveDiff(...args)),
+    converseRequest: (...args: Parameters<typeof engine.converseRequest>) => withWriteLock(options.home, () => engine.converseRequest(...args)),
+    converseReply: (...args: Parameters<typeof engine.converseReply>) => withWriteLock(options.home, () => engine.converseReply(...args)),
     organizerRequest: () => withWriteLock(options.home, () => engine.organizerRequest()),
     organizerCheck: (...args: Parameters<typeof engine.organizerCheck>) => withWriteLock(options.home, () => engine.organizerCheck(...args)),
     organizerApply: (...args: Parameters<typeof engine.organizerApply>) => withWriteLock(options.home, () => engine.organizerApply(...args)),

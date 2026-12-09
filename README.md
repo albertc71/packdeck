@@ -548,11 +548,14 @@ A tool server started through a package runner such as `npx` or `uvx` is listed 
 | An import's own request | No: it is a list of choices with no prompt to send |
 | AI Studio's revise requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity, because a revised skill's files may be untrusted |
 | AI Studio's Library Organizer request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+| AI Studio's Ask request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+
+Ask is a private conversation that remembers: each request shows the conversation so far (the last 20 messages) and, only if you tick it, the names of your skills; a Send or a pasted reply keeps the question and the answer on this computer until you press Forget. An answer is text only; nothing in it runs.
 
 ### Improve, Fork and the Library Organizer
 
 - **Improve with AI** and **Fork** in the desktop Inspector copy an installed or library skill into a build draft named `<name>-improved` or `<name>-fork`. The original is never written; the thread shows a side-by-side diff against the original's files, and Save adds the result as a new local `built:` pack.
-- **Organize library** in AI Studio sends one line per skill (key, name, agents, tags, description of at most 160 characters with local paths and credentials removed, and a 16-hex fingerprint) for at most 300 skills. No skill file leaves. Packdeck first shows an offline audit: the same fingerprint is a duplicate, the same name with different fingerprints is drift. The reply may add tags and group duplicates; only keys from the request are accepted, and nothing is tagged until you press Apply for the tags you left ticked.
+- **Organize library** in AI Studio sends one line per skill (an id local to the request, name, agents, tags, description of at most 160 characters with local paths removed, and a 16-hex fingerprint) for at most 300 skills and 100 KB; the rest are counted as left out. A skill with a link or an unreadable or oversized file gets no fingerprint and is left out of the audit. No skill file leaves. Packdeck first shows an offline audit: the same fingerprint is a duplicate, the same name with different fingerprints is drift. The reply may add tags and group duplicates; only keys from the request are accepted, and nothing is tagged until you press Apply for the tags you left ticked.
 
 ### Sending a request
 
