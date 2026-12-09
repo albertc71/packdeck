@@ -361,6 +361,8 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
   const { state, set, run, actions } = usePanel()
   const [reply, setReply] = React.useState("")
   const sendable = Boolean(message.ask && message.sendable?.length)
+  // A reply pasted for one request never carries over to a refreshed one.
+  React.useEffect(() => { setReply("") }, [message.sha256, message.revision])
   React.useEffect(() => { if (sendable) void actions.loadRoutes() }, [sendable])
   // A retired last route requires an explicit new choice rather than selecting a replacement.
   const lastRoute = state.drafts.reduce<DraftSummary | null>((last, d) => (d.sentAt !== null && (last === null || d.sentAt > last.sentAt!) ? d : last), null)?.route

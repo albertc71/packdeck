@@ -337,8 +337,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       const ask: RequestAsk = { ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}) };
       const kind = engine.threads.get(id)?.kind;
       const copied = kind === "build" && (engine.inspectDraft(id) as { improvedFrom?: unknown }).improvedFrom !== undefined;
-      const revision = (engine.inspectDraft(id) as { preview?: { hash?: string } }).preview?.hash;
-      const message = requestMessage(request, ask, kind, copied, revision);
+      const message = requestMessage(request, ask, kind, copied, (request as { revision?: string }).revision);
       if (message) engine.threads.add(id, message);
       return request;
     },

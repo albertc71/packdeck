@@ -69,7 +69,7 @@ test("Improve copies a skill under a new name, shows the diff, takes a revise Se
 
   // A revise request goes to Claude Code, bound to its sha256; Antigravity is never offered it.
   const words = "Add a step that runs the tests last.";
-  const request = engine.draftRequest(draft.id, words, { revise: true }) as { sha256: string; prompt: { text: string } };
+  const request = engine.draftRequest(draft.id, words, { revise: true }) as { sha256: string; revision: string; prompt: { text: string } };
   assert.ok(request.prompt.text.includes(words));
   assert.deepEqual(sendableAgents({ prompt: "revise", draft: "build" }).sort(), ["claude", "codex", "grok"]);
   // A copy's files came from a skill someone may have written, so no request of it goes to Antigravity, fixes included.
@@ -82,20 +82,22 @@ test("Improve copies a skill under a new name, shows the diff, takes a revise Se
   // A revise reply must carry the fix mark, or it would take the whole-build path and could replace the name.
   const { fix: _, ...unmarked } = revised;
   fs.writeFileSync(replyFile, JSON.stringify(unmarked));
-  await assert.rejects(engine.send(draft.id, { agent: "claude", sha256: request.sha256, text: words, revise: true }), /must be marked "fix": true/);
+  await assert.rejects(engine.send(draft.id, { agent: "claude", sha256: request.sha256, revision: request.revision, text: words, revise: true }), /must be marked "fix": true/);
   assert.equal(engine.inspectDraft(draft.id).preview.hash, first.hash, "the refused reply changed nothing");
   assert.throws(() => engine.validateDraft(draft.id, unmarked, { marked: true }), /must be marked "fix": true/);
   // Intent: a pasted marked reply is accepted only for the request that was shown, checked where it is applied.
-  assert.throws(() => engine.validateDraft(draft.id, revised, { marked: true }, { request: sha("another request"), text: words }), /the skill changed since the request was shown/);
+  assert.throws(() => engine.validateDraft(draft.id, revised, { marked: true }, { request: sha("another request"), revision: request.revision, text: words }), /the skill changed since the request was shown/);
   assert.equal(engine.inspectDraft(draft.id).preview.hash, first.hash, "the stale paste changed nothing");
   // Intent: the shown request's local revision is checked beside its digest, so an unchanged digest does not accept a reply to an older revision.
   const olderRevision = sha("an older revision of the skill");
   assert.throws(() => engine.validateDraft(draft.id, revised, { marked: true }, { request: request.sha256, revision: olderRevision, text: words }), /the skill changed since the request was shown/);
   fs.writeFileSync(replyFile, JSON.stringify(revised));
+  assert.throws(() => engine.validateDraft(draft.id, revised, { marked: true }, { request: request.sha256, text: words }), /the skill changed since the request was shown/);
+  await assert.rejects(engine.send(draft.id, { agent: "claude", sha256: request.sha256, text: words, revise: true }), /the skill changed since the request was shown/);
   await assert.rejects(engine.send(draft.id, { agent: "claude", sha256: request.sha256, revision: olderRevision, text: words, revise: true }), /the skill changed since the request was shown/);
   assert.equal(engine.inspectDraft(draft.id).preview.hash, first.hash, "neither stale revision changed the draft");
   await assert.rejects(engine.send(draft.id, { agent: "claude", sha256: sha("another request"), text: words, revise: true }), /the request differs from the one shown/);
-  const sent = await engine.send(draft.id, { agent: "claude", sha256: request.sha256, text: words, revise: true }) as { draft: { rounds: number }; send: { route: string } };
+  const sent = await engine.send(draft.id, { agent: "claude", sha256: request.sha256, revision: request.revision, text: words, revise: true }) as { draft: { rounds: number }; send: { route: string } };
   assert.equal(sent.send.route, "claude-code");
   assert.equal(sent.draft.rounds, 2);
   const second = engine.improveDiff(draft.id);
