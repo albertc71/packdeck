@@ -507,6 +507,13 @@ export function openEngine(options: EngineOptions) {
         throw new PackdeckError(`${name} names more than one skill; pass --pack`);
       }
       if (opts?.harness) {
+        // An installed skill is switched for one harness only where the inventory says that harness can switch it.
+        const inventory = skills.some((skill) => skill.packId.startsWith("installed:")) ? engine.installed() : [];
+        for (const skill of skills) {
+          const item = inventory.find((entry) => entry.packId === skill.packId && entry.relativePath === skill.relativePath);
+          const state = item?.states.find((s) => s.harness === opts.harness);
+          if (state && !state.canToggle) throw new PackdeckError(state.detail ?? `${name} is read-only for ${opts.harness}`);
+        }
         return engine.skillSwitchMany(
           skills.map((skill) => ({
             packId: skill.packId,

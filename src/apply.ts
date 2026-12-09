@@ -6,6 +6,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { readersOfRoot } from "./harnesses.ts";
+import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
@@ -2662,9 +2663,13 @@ function undoTomlArray(text: string, pointer: string, before: string): string {
     : editTomlStringArray(text, section, key, [{ value: item, literal: false }], []);
 }
 
-function grokSettings(home: string, state: StateFile, options: ApplyOptions, enabled: Map<string, boolean>, skills: { off: string[]; on: string[] }): void {
-  if (enabled.size === 0 && skills.off.length === 0 && skills.on.length === 0) return;
+function grokSettings(home: string, state: StateFile, options: ApplyOptions, enabled: Map<string, boolean>, wanted: { off: string[]; on: string[]; library: string[] }): void {
+  if (enabled.size === 0 && wanted.off.length === 0 && wanted.on.length === 0) return;
   editOwned(home, state, grokConfigFile(options), options, (text, place) => {
+    // A name Packdeck's own switch put in the list may be taken out again; one already there, or put there by the
+    // person, stays for a library skill, whose switch has no say over it.
+    const ownEntry = (name: string) => journal(state, place).entries.some((entry) => entry.pointer === `tarr:skills.disabled/${name}` && entry.before === "absent");
+    const skills = { off: wanted.off, on: wanted.on.filter((name) => !wanted.library.includes(name) || ownEntry(name)) };
     let next = text;
     for (const [slug, on] of enabled) {
       next = rememberTomlArray(state, place, next, "plugins", "enabled", on ? [slug] : [], on ? [] : [slug]);
@@ -2673,6 +2678,15 @@ function grokSettings(home: string, state: StateFile, options: ApplyOptions, ena
     if (skills.off.length > 0 || skills.on.length > 0) next = rememberTomlArray(state, place, next, "skills", "disabled", skills.off, skills.on);
     return next;
   });
+}
+
+function piSkillEntries(text: string): string[] {
+  try {
+    const list = (JSON.parse(text) as { skills?: unknown }).skills;
+    return Array.isArray(list) ? list.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 function writeAgentSettings(
@@ -2760,15 +2774,26 @@ function writeAgentSettings(
   // Pi switches a skill off with a "-<folder>" entry in its settings.json skills list.
   const piSettings = options.homes.pi ? path.join(options.homes.pi, "settings.json") : null;
   if (piSettings && (routed.pi.off.length > 0 || routed.pi.on.length > 0)) {
-    editOwned(home, state, piSettings, options, (text, place) =>
-      rememberJsonArray(state, place, text, [], "skills", routed.pi.off.map((dir) => `-${dir}`), routed.pi.on.map((dir) => `-${dir}`), true));
+    editOwned(home, state, piSettings, options, (text, place) => {
+      // The reader matches a folder however its entry is spelled, so switching on removes the spelling it matched.
+      const entries = piSkillEntries(text);
+      const spelled = (dir: string) => entries.filter((entry) => entry.startsWith("-") && normalizePath(entry.slice(1)) === normalizePath(dir));
+      const add = routed.pi.off.filter((dir) => spelled(dir).length === 0).map((dir) => `-${dir}`);
+      const remove = routed.pi.on.flatMap((dir) => [`-${dir}`, ...spelled(dir)]);
+      return rememberJsonArray(state, place, text, [], "skills", add, [...new Set(remove)], true);
+    });
   }
 
-  // Grok Build takes part once its home exists or a skill is switched for it.
-  if (fs.existsSync(options.homes.grok) || routed.grok.off.length > 0 || routed.grok.on.length > 0) {
-    const synced = fs.existsSync(options.homes.grok) ? syncGrokPlugins(home, options, state, profiles, grok) : { enabled: new Map<string, boolean>(), notices: [] as string[] };
+  // Grok Build takes part once its home exists; before then only a skill the person switched for Grok itself, never a
+  // library switch, creates its folder and config.
+  const grokHere = fs.existsSync(options.homes.grok);
+  const grokWanted = grokHere
+    ? routed.grok
+    : { ...routed.grok, off: routed.grok.off.filter((name) => !routed.grok.library.includes(name)), on: routed.grok.on.filter((name) => !routed.grok.library.includes(name)) };
+  if (grokHere || grokWanted.off.length > 0 || grokWanted.on.length > 0) {
+    const synced = grokHere ? syncGrokPlugins(home, options, state, profiles, grok) : { enabled: new Map<string, boolean>(), notices: [] as string[] };
     grok.notices.push(...synced.notices);
-    grokSettings(home, state, options, synced.enabled, routed.grok);
+    grokSettings(home, state, options, synced.enabled, grokWanted);
   }
   return codexPlace;
 }
@@ -3709,18 +3734,23 @@ function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): 
 
 // A skill of that name in a folder Grok Build reads that Packdeck does not manage: Grok's switch is by name, so it would
 // switch that one off too.
-function unmanagedGrokSkill(homes: Homes, name: string): boolean {
-  return homes.skillRoots.some((root) => readersOfRoot(root.id).includes("grok") && fs.existsSync(path.join(root.path, name)));
+// Grok switches by skill name, so a skill another folder it reads holds under that name, by its folder or by the name in
+// its SKILL.md, would go off with it.
+function unmanagedGrokSkill(homes: Homes, packs: PackRecord[], name: string): boolean {
+  const folder = homes.skillRoots.some((root) => readersOfRoot(root.id).includes("grok") && fs.existsSync(path.join(root.path, name)));
+  const named = packs.some((pack) => pack.id.startsWith("installed:") && pack.skills.some((skill) => (skill.name === name || skill.folderName === name) && skill.rootId !== undefined && readersOfRoot(skill.rootId).includes("grok")));
+  return folder || named;
 }
 
 function routeSwitches(switches: SkillSwitch[], packs: PackRecord[], homes: Homes): {
   claude: { off: string[]; on: string[] };
   codex: Array<{ skillMd: string; enabled: boolean }>;
   antigravity: { off: string[]; on: string[] };
-  grok: { off: string[]; on: string[]; held: string[] };
+  grok: { off: string[]; on: string[]; held: string[]; library: string[] };
   pi: { off: string[]; on: string[] };
 } {
   const heldGrok = new Set<string>();
+  const libraryGrok = new Set<string>();
   const grokStates = new Map<string, boolean>();
   const piStates = new Map<string, boolean>();
   const claudeStates = new Map<string, boolean>();
@@ -3749,7 +3779,8 @@ function routeSwitches(switches: SkillSwitch[], packs: PackRecord[], homes: Home
       }
     }
 
-    if (targets.includes("grok") && library && !sw.enabled && unmanagedGrokSkill(homes, sw.name)) heldGrok.add(sw.name);
+    if (targets.includes("grok") && library) libraryGrok.add(sw.name);
+    if (targets.includes("grok") && library && !sw.enabled && unmanagedGrokSkill(homes, packs, sw.name)) heldGrok.add(sw.name);
     else if (targets.includes("grok")) {
       const prev = grokStates.get(sw.name);
       grokStates.set(sw.name, prev === undefined ? sw.enabled : prev && sw.enabled);
@@ -3785,6 +3816,7 @@ function routeSwitches(switches: SkillSwitch[], packs: PackRecord[], homes: Home
       off: [...grokStates.entries()].filter(([, enabled]) => !enabled).map(([name]) => name),
       on: [...grokStates.entries()].filter(([, enabled]) => enabled).map(([name]) => name),
       held: [...heldGrok],
+      library: [...libraryGrok],
     },
     pi: {
       off: [...piStates.entries()].filter(([, enabled]) => !enabled).map(([dir]) => dir),
