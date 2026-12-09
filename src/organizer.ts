@@ -139,7 +139,9 @@ function hashBounded(file: string, limit: number): { hash: string; bytes: number
     const hash = createHash("sha256");
     let total = 0;
     for (;;) {
-      const n = fs.readSync(fd, chunk, 0, chunk.length, null);
+      // The last read asks for no more than the remaining budget plus one byte, so a file past the limit is seen as such
+      // without reading a whole chunk beyond it.
+      const n = fs.readSync(fd, chunk, 0, Math.min(chunk.length, limit - total + 1), null);
       if (n === 0) break;
       total += n;
       if (total > limit) return null;
