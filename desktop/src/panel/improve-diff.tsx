@@ -9,7 +9,7 @@ import { request } from "./model"
 import { Cap, Note } from "./parts"
 
 type Row = { kind: "same" | "removed" | "added"; left?: { n: number; text: string }; right?: { n: number; text: string } }
-type Diff = { name: string; from: { name: string; pack: string; mode: "improve" | "fork" }; files: Array<{ path: string; status: "same" | "changed" | "added" | "removed"; rows: Row[] | null; endingsOnly?: boolean; excerpt?: { before: string; after: string; beforeBytes: number; afterBytes: number } }> }
+type Diff = { name: string; from: { name: string; pack: string; mode: "improve" | "fork" }; files: Array<{ path: string; status: "same" | "changed" | "added" | "removed"; rows: Row[] | null; endingsOnly?: boolean; excerpt?: { before: string; after: string; from: number; beforeBytes: number; afterBytes: number } }> }
 
 const STATUS = { same: "Unchanged", changed: "Changed", added: "Added", removed: "Removed" } as const
 const SIDE = { removed: "bg-warning-soft text-warning-foreground", added: "bg-success-soft text-success-foreground", same: "" } as const
@@ -57,10 +57,10 @@ export function DiffCard({ id, hash, onShown }: { id: string; hash: string; onSh
             </div>
           ) : (
             <div className="px-2.5 py-1.5 text-muted-foreground">
-              <div>{`Too long to compare line by line (${file.excerpt?.beforeBytes ?? 0} bytes before, ${file.excerpt?.afterBytes ?? 0} after). The start of each side:`}</div>
+              <div>{`Too long to compare line by line (${file.excerpt?.beforeBytes ?? 0} bytes before, ${file.excerpt?.afterBytes ?? 0} after). The first difference is at character ${file.excerpt?.from ?? 0}; this is each side from there:`}</div>
               <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
-                <pre aria-label={`Start of the original ${file.path}`} className="max-h-40 overflow-auto whitespace-pre-wrap">{file.excerpt?.before}</pre>
-                <pre aria-label={`Start of the copy ${file.path}`} className="max-h-40 overflow-auto whitespace-pre-wrap">{file.excerpt?.after}</pre>
+                <pre aria-label={`Excerpt of the original ${file.path}`} className="max-h-40 overflow-auto whitespace-pre-wrap">{file.excerpt?.before}</pre>
+                <pre aria-label={`Excerpt of the copy ${file.path}`} className="max-h-40 overflow-auto whitespace-pre-wrap">{file.excerpt?.after}</pre>
               </div>
             </div>
           )}

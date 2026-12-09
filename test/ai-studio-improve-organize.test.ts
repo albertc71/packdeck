@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { sendableAgents } from "../src/ai-runner.ts";
 import { antigravityAllows } from "../src/antigravity.ts";
 import { openEngine } from "../src/engine.ts";
-import { organizerRequest } from "../src/organizer.ts";
+import { organizerRequest, parseOrganizerReply } from "../src/organizer.ts";
 import { lineDiff } from "../src/line-diff.ts";
 import { loadTags } from "../src/store.ts";
 
@@ -143,31 +143,31 @@ test("the Library Organizer sends names, bounded descriptions and fingerprints, 
 
   // A reply may name only skills the request carried, and only lowercase tags.
   const target = keyOf(first, "tdd");
-  const check = (reply: unknown) => engine.organizerCheck(reply, request.sha256);
+  const check = (reply: unknown) => engine.organizerCheck(reply, request.sha256, 0, request.snapshot);
   assert.throws(() => check({ tags: [{ id: "nope", add: ["testing"] }], duplicates: [], drift: [] }), /names a skill that was not in the request/);
   assert.throws(() => check({ tags: [{ id: idOf(target), add: ["Not A Tag"] }], duplicates: [], drift: [] }), /lowercase letters, digits and hyphens/);
   assert.throws(() => check({ tags: [], duplicates: [{ ids: [idOf(target)], why: "alone" }], drift: [] }), /needs at least two skills/);
   assert.throws(() => check({ tags: [], duplicates: [], drift: [], extra: 1 }), /has a key other than/);
   assert.throws(() => check({ tags: [{ id: idOf(target), add: ["a"] }, { id: idOf(target), add: ["b"] }], duplicates: [], drift: [] }), /names a skill twice/);
-  assert.throws(() => engine.organizerCheck({ tags: [], duplicates: [], drift: [] }, sha("stale")), /library changed since the request was shown/);
+  assert.throws(() => engine.organizerCheck({ tags: [], duplicates: [], drift: [] }, sha("stale"), 0, request.snapshot), /library changed since the request was shown/);
 
   // The Send is bound to the sha256 shown and takes the reply through the same strict reading.
   const answer = { tags: [{ id: idOf(target), add: ["testing", "workflow"] }], duplicates: [], drift: [{ ids: [idOf(target), idOf(keyOf(second, "tdd"))], why: "Two versions of tdd" }] };
   const expected = { tags: [{ key: target, add: ["testing", "workflow"] }], duplicates: [], drift: [{ keys: [target, keyOf(second, "tdd")], why: "Two versions of tdd" }] };
   fs.writeFileSync(replyFile, JSON.stringify(answer));
-  await assert.rejects(engine.organizerSend({ agent: "claude", sha256: sha("stale") }), /library changed since the request was shown/);
+  await assert.rejects(engine.organizerSend({ agent: "claude", sha256: sha("stale"), snapshot: request.snapshot }), /library changed since the request was shown/);
   const stages: string[] = [];
-  const sent = await engine.organizerSend({ agent: "claude", sha256: request.sha256, onStage: (stage) => stages.push(stage) });
+  const sent = await engine.organizerSend({ agent: "claude", sha256: request.sha256, snapshot: request.snapshot, onStage: (stage) => stages.push(stage) });
   assert.deepEqual(sent.reply, expected);
   assert.equal(sent.send.route, "claude-code");
   assert.deepEqual(stages, ["starting", "waiting", "checking"]);
   assert.deepEqual(loadTags(path.join(root, "library")), {}, "nothing is tagged until the person applies tags");
 
-  assert.throws(() => engine.organizerApply([{ key: "nope:x", add: ["testing"] }], request.sha256), /not in the request that was reviewed/);
-  assert.throws(() => engine.organizerApply([{ key: target, add: ["testing"] }], sha("stale")), /library changed since the request was shown/);
-  assert.throws(() => engine.organizerApply([{ key: target, add: ["testing"] }, { key: "nope:x", add: ["x"] }], request.sha256), /not in the request/);
+  assert.throws(() => engine.organizerApply([{ key: "nope:x", add: ["testing"] }], request.sha256, 0, request.snapshot), /not in the request that was reviewed/);
+  assert.throws(() => engine.organizerApply([{ key: target, add: ["testing"] }], sha("stale"), 0, request.snapshot), /library changed since the request was shown/);
+  assert.throws(() => engine.organizerApply([{ key: target, add: ["testing"] }, { key: "nope:x", add: ["x"] }], request.sha256, 0, request.snapshot), /not in the request/);
   assert.deepEqual(loadTags(path.join(root, "library")), {}, "a refused pick leaves every tag as it was");
-  engine.organizerApply([{ key: target, add: ["testing"] }], request.sha256);
+  engine.organizerApply([{ key: target, add: ["testing"] }], request.sha256, 0, request.snapshot);
   assert.deepEqual(loadTags(path.join(root, "library"))[target], ["testing"]);
   assert.deepEqual(sendableAgents({ prompt: "organize", draft: "organize" }).sort(), ["claude", "codex", "grok"]);
 });
@@ -277,4 +277,24 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
   const guarded = organizerRequest(root, [make("c", secret)], 0);
   assert.equal(guarded.prompt.text.includes("sk-ant"), false);
   assert.equal(guarded.prompt.text.includes("x x x"), false, "the whole description is left out, not its harmless start");
+});
+
+// Intent: PACK-85 review: a reply to one batch must not propose tags in another, and a changed target must refuse a
+// check or Apply even when the outbound text still matches.
+test("a reply written for one batch is refused in another and every eligible skill lands in exactly one batch", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-batchid-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const skills = Array.from({ length: 301 }, (_, index) => {
+    const directory = path.join(root, `skill-${String(index).padStart(3, "0")}`);
+    fs.mkdirSync(directory);
+    fs.writeFileSync(path.join(directory, "SKILL.md"), `---\nname: skill-${index}\ndescription: Skill ${index}.\n---\n\nBody ${index}.\n`);
+    return { key: `p:skill-${String(index).padStart(3, "0")}`, name: `skill-${index}`, harnesses: [], directory, tags: [] };
+  });
+  const first = organizerRequest(root, skills, 0);
+  const second = organizerRequest(root, skills, 1);
+  assert.equal(first.skills + second.skills, 301, "every eligible skill is in one batch");
+  assert.equal(Object.keys(first.ids).some((id) => Object.hasOwn(second.ids, id)), false, "ids are not reused across batches");
+  const reply = JSON.stringify({ tags: [{ id: Object.keys(first.ids)[0], add: ["testing"] }], duplicates: [], drift: [] });
+  assert.doesNotThrow(() => parseOrganizerReply(reply, first.ids));
+  assert.throws(() => parseOrganizerReply(reply, second.ids), /not in the request/);
 });
