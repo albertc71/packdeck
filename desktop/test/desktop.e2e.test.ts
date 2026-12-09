@@ -1176,7 +1176,7 @@ test("a refused command time limit shows its reason in the panel", { timeout: 60
 // here waits for its sign-in's refresh, held by this test process, with no network call, so without the stop
 // it would keep its claim on the lock until the lock's own one-minute limit; the quit must end that claim sooner.
 // Its claim on the lock is gone after the quit, so the engine finished its own cleanup before it was stopped.
-test("quitting during a running Send stops it at once and applies nothing", { timeout: 180_000 }, async (t) => {
+test("quitting during a running Send stops it at once and applies nothing", { timeout: 240_000 }, async (t) => {
   const root = scratchRoot(t);
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const engine = engineFromEnv({ ...inherited, ...env });
@@ -1196,9 +1196,10 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
   const main = await mainPid(app);
   const sentAt = Date.now();
   const sending = app.page.evaluate(([id, sha256]) => (window as any).packdeckRequest("packdeck.send", { id, agent: "codex", request: sha256, text: "Only testing skills" }), [mix.id, shown.sha256!]).catch(() => undefined);
-  // The Send's own claim on the lock, waiting beside the test's, shows it reached the refresh.
+  // The Send's own claim on the lock, waiting beside the test's, shows it reached the refresh. On a busy Windows PC
+  // the app took a minute to start and the Send then more than 20 s to reach the lock.
   let claimed: string | undefined;
-  await until("the Send to wait for the sign-in's lock", Date.now() + 20_000, () => (claimed = fs.readdirSync(env.PACKDECK_ACCOUNTS_HOME!).find((name) => name.startsWith(".codex-claim-"))) !== undefined);
+  await until("the Send to wait for the sign-in's lock", Date.now() + 60_000, () => (claimed = fs.readdirSync(env.PACKDECK_ACCOUNTS_HOME!).find((name) => name.startsWith(".codex-claim-"))) !== undefined);
   const claim = path.join(env.PACKDECK_ACCOUNTS_HOME!, claimed!);
   // A claim that waits out the lock's limit is removed no sooner than that limit after it was made. Where the file
   // system keeps no creation time, birthtimeMs is 0 and the Send's start, which came before the claim, stands in.
