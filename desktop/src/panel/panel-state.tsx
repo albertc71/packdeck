@@ -402,7 +402,7 @@ function usePanelState() {
       let checked = false
       try {
         const { text, fix, revise, review } = message.ask ?? {}
-        await request("packdeck.send", { id, agent: route.agent, request: message.sha256, ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}), send })
+        await request("packdeck.send", { id, agent: route.agent, request: message.sha256, ...(message.revision === undefined ? {} : { revision: message.revision }), ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}), send })
         done.notice = `Sent to ${route.label}. The reply was checked as a pasted one would be.`
         checked = true
       } catch (error) {
