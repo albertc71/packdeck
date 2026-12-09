@@ -131,25 +131,31 @@ export function boundedFingerprint(root: string): string {
 
 // A stat-only walk that follows no link and reads no content: each entry's path, kind, size and time, hashed. Past the
 // entry limit the walk stops and says so, so the result still changes when a visited entry changes.
+// It answers "" when the root is a link or any part could not be read in full (a link inside, an unreadable folder, a
+// walk past the limits), because an equal digest of part of a skill proves nothing about the rest.
 export function treeRevision(root: string): string {
   const parts: string[] = [];
+  let complete = true;
   const visit = (folder: string, depth: number) => {
-    if (depth > ORGANIZER_LIMITS.fingerprintDepth || parts.length >= 2000) { parts.push("limit"); return; }
+    if (depth > ORGANIZER_LIMITS.fingerprintDepth) { complete = false; return; }
     let names: string[];
-    try { names = fs.readdirSync(folder).sort(); } catch { parts.push(`unreadable:${path.relative(root, folder)}`); return; }
+    try { names = fs.readdirSync(folder).sort(); } catch { complete = false; return; }
     for (const name of names) {
       if (name === ".git") continue;
+      if (parts.length >= 2000) { complete = false; return; }
       const file = path.join(folder, name);
       try {
         const stat = fs.lstatSync(file);
-        parts.push(`${path.relative(root, file).replaceAll("\\", "/")}:${stat.isDirectory() ? "d" : stat.isFile() ? "f" : "x"}:${stat.size}:${stat.mtimeMs}`);
+        if (!stat.isDirectory() && !stat.isFile()) { complete = false; return; }
+        parts.push(`${path.relative(root, file).replaceAll("\\", "/")}:${stat.isDirectory() ? "d" : "f"}:${stat.size}:${stat.mtimeMs}`);
         if (stat.isDirectory()) visit(file, depth + 1);
-      } catch { parts.push(`unreadable:${name}`); }
-      if (parts.length >= 2000) { parts.push("limit"); return; }
+      } catch { complete = false; return; }
+      if (!complete) return;
     }
   };
+  try { if (!fs.lstatSync(root).isDirectory()) return ""; } catch { return ""; }
   visit(root, 0);
-  return createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 16);
+  return complete ? createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 16) : "";
 }
 
 // The lines are built from the skills in key order, so the same library always renders the same request. A library
@@ -184,6 +190,8 @@ export function organizerLines(home: string, skills: OrganizerSkill[], page = 0)
     // Every file's size and time stand in for its content when the skill has no fingerprint, so a changed companion
     // file moves the snapshot as well as SKILL.md.
     const revision = prints.get(skill.key) ? "" : treeRevision(skill.directory);
+    // A skill whose whole tree cannot be read has no revision to bind a review to, so it is not sent or tagged.
+    if (!prints.get(skill.key) && revision === "") { omitted++; continue; }
     eligible.push({ line, key: skill.key, directory: skill.directory, name: skill.name, tags: skill.tags, revision });
   }
   const envelope = Buffer.byteLength(renderPrompt("organize", { skills: "" }).text, "utf8");
