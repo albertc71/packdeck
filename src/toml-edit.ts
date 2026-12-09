@@ -87,7 +87,7 @@ export function editTomlStringArray(
   if (!block) {
     if (add.length === 0) return text;
     // A table written as a dotted key or an inline table cannot be given a second [section] header.
-    if (new RegExp(`^[ \\t]*(?:${section}|"${section}"|'${section}')[ \\t]*(?:=|\\.)`, "m").test(working)) {
+    if (declaresAsKey(working, section)) {
       throw new Error(`[${section}] is written as a dotted key or an inline table, which Packdeck does not edit`);
     }
     working = appendBlock(working, [header], newline);
@@ -111,6 +111,25 @@ export function editTomlStringArray(
     if (!arrayItems(array).some(({ value }) => value === item.value)) array = appendArrayItem(array, spell(item), newline);
   }
   return working.slice(0, valueAt) + array + working.slice(valueAt + assignment.raw.length);
+}
+
+// True when the top level, before the first table header, declares the section as a key: a dotted key or an inline
+// table. A line inside a multiline string is not a declaration, and a key is read by what it names.
+function declaresAsKey(text: string, section: string): boolean {
+  let quote: MultilineQuote = null;
+  for (let start = 0; start <= text.length; ) {
+    const lineEnd = text.indexOf("\n", start);
+    const line = text.slice(start, lineEnd < 0 ? text.length : lineEnd);
+    if (quote === null) {
+      if (normalizedHeader(line) !== null) return false;
+      const found = /^[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*(?:=|\.)/.exec(line);
+      if (found && keyName(found[1]) === section) return true;
+    }
+    quote = multilineQuoteAfter(line, quote);
+    if (lineEnd < 0) break;
+    start = lineEnd + 1;
+  }
+  return false;
 }
 
 function spell({ value, literal }: TomlStringAddition): string {
@@ -142,13 +161,23 @@ function removeArrayItem(raw: string, value: string): string {
   const lineStart = raw.lastIndexOf("\n", item.start - 1) + 1;
   const lineEndAt = raw.indexOf("\n", item.end);
   const after = raw.slice(item.end, lineEndAt < 0 ? raw.length : lineEndAt);
-  // A lone item on its line, with only its comma and its own comment after it, goes with its whole line.
-  if (lineStart > 0 && /^[ \t]*$/.test(raw.slice(lineStart, item.start)) && /^[ \t]*,?[ \t]*(?:#[^\r\n]*)?\r?$/.test(after) && lineEndAt >= 0) {
-    const ownComma = /^[ \t]*,[ \t]*(?:#[^\r\n]*)?\r?(?:\n|$)/.exec(raw.slice(lineEndAt + 1));
-    if (!/,/.test(after) && ownComma) return raw.slice(0, lineStart) + raw.slice(lineEndAt + 1 + ownComma[0].length);
-    return raw.slice(0, lineStart) + raw.slice(lineEndAt + 1);
-  }
   const commaAt = nextComma(raw, item.end);
+  // A lone item on its line, with only its comma and its own comment after it, goes with its whole line. A comma that
+  // follows on a later line goes with it: its whole line when it holds nothing else, otherwise the comma alone.
+  if (lineStart > 0 && /^[ \t]*$/.test(raw.slice(lineStart, item.start)) && /^[ \t]*,?[ \t]*(?:#[^\r\n]*)?\r?$/.test(after) && lineEndAt >= 0) {
+    let rest = raw.slice(lineEndAt + 1);
+    if (commaAt > lineEndAt) {
+      const at = commaAt - (lineEndAt + 1);
+      const lineFrom = rest.lastIndexOf("\n", at) + 1;
+      const lineTo = rest.indexOf("\n", at);
+      const whole = rest.slice(lineFrom, lineTo < 0 ? rest.length : lineTo);
+      rest =
+        /^[ \t]*,[ \t]*(?:#[^\r\n]*)?\r?$/.test(whole) && lineTo >= 0
+          ? rest.slice(0, lineFrom) + rest.slice(lineTo + 1)
+          : rest.slice(0, at) + rest.slice(at + 1).replace(/^[ \t]+/, "");
+    }
+    return raw.slice(0, lineStart) + rest;
+  }
   if (commaAt >= 0) {
     const between = raw.slice(item.end, commaAt);
     const after = raw.slice(commaAt + 1).replace(/^[ \t]+/, "");

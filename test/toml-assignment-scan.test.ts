@@ -54,3 +54,75 @@ test("seeded arrays keep the kept items, their comments and the text around them
     if (multiline) for (const value of held) assert.equal(after.includes(`# c-${value}`), !remove.includes(value), `round ${round}: comment of ${value}`);
   }
 });
+
+// An independent reader of the array grammar (strings, commas, comments, brackets), so a valid result is judged by
+// code the editor does not share.
+function readArray(text: string, key: string): string[] | null {
+  const start = new RegExp(`^${key} = `, "m").exec(text);
+  if (!start) return null;
+  let at = start.index + start[0].length;
+  const skip = () => {
+    for (;;) {
+      if (/\s/.test(text[at] ?? "x")) at += 1;
+      else if (text[at] === "#") at = text.indexOf("\n", at) < 0 ? text.length : text.indexOf("\n", at);
+      else return;
+    }
+  };
+  skip();
+  if (text[at] !== "[") return null;
+  at += 1;
+  const items: string[] = [];
+  for (;;) {
+    skip();
+    if (text[at] === "]") return items;
+    const quote = text[at];
+    if (quote !== '"' && quote !== "'") return null;
+    const end = text.indexOf(quote, at + 1);
+    if (end < 0) return null;
+    items.push(text.slice(at + 1, end));
+    at = end + 1;
+    skip();
+    if (text[at] === ",") at += 1;
+    else if (text[at] !== "]") return null;
+  }
+}
+
+// Seeded: separators between items include a comma on its own line and commas inside comments; every edit of every
+// subset must leave an array the independent reader accepts, with exactly the expected items.
+test("edits leave a valid array whatever separates the items (seed 20261210, 120 layouts)", () => {
+  let state = 20261210;
+  const pick = <T,>(list: T[]): T => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return list[Math.floor((state / 0x100000000) * list.length)];
+  };
+  const separators = [", ", ",\n  ", "\n  ,\n  ", ", # note, with commas\n  ", " # note, x\n  , ", ",\n  # between, items\n  "];
+  const tails = ["", ",", ",\n", "\n", " # end, tail\n"];
+  const pool = ["a", "b", "c", "d"];
+  for (let round = 0; round < 120; round += 1) {
+    const held = pool.filter(() => pick([true, false]) || round % 4 === 0);
+    if (held.length === 0) continue;
+    const quoted = held.map((value) => { const q = pick(['"', "'"]); return `${q}${value}${q}`; });
+    let joined = quoted[0];
+    for (const item of quoted.slice(1)) joined += pick(separators) + item;
+    const tail = pick(tails);
+    const multi = joined.includes("\n") || tail.includes("\n");
+    const array = `[${multi ? "\n  " : ""}${joined}${tail}${multi && !tail.endsWith("\n") ? "\n" : ""}]`;
+    const before = `[skills]\ndisabled = ${array}\nignore = ["z"]\n`;
+    assert.deepEqual(readArray(before, "disabled"), held, `round ${round}: layout is valid: ${JSON.stringify(before)}`);
+    for (const remove of [held.slice(0, 1), held.slice(-1), held]) {
+      const add = pool.filter((value) => !held.includes(value)).slice(0, 2);
+      const after = editTomlStringArray(before, "skills", "disabled", add.map(basic), remove);
+      const expected = [...held.filter((value) => !remove.includes(value)), ...add];
+      assert.deepEqual(readArray(after, "disabled")?.sort(), expected.sort(), `round ${round}, remove ${remove}: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+      assert.ok(after.endsWith('\nignore = ["z"]\n'));
+    }
+  }
+});
+
+test("a table written as a dotted key is refused however the key is spelled, and a string that looks like one is not", () => {
+  for (const line of ['skills.disabled = ["a"]', '"skills".disabled = ["a"]', '"sk\\u0069lls" = { disabled = ["a"] }']) {
+    assert.throws(() => editTomlStringArray(`${line}\n`, "skills", "disabled", [basic("b")], []), /dotted key or an inline table/, line);
+  }
+  const quoted = `note = """\nskills.disabled = 1\n"""\n`;
+  assert.equal(editTomlStringArray(quoted, "skills", "disabled", [basic("b")], []), `${quoted}\n[skills]\ndisabled = ["b"]\n`);
+});
