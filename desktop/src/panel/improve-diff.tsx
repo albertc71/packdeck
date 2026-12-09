@@ -1,0 +1,59 @@
+// Improve and Fork: the copy of a skill beside the original, line by line. The original is never written; Save adds
+// the copy as a new local pack.
+import * as React from "react"
+
+import { Badge } from "@/components/ui/badge"
+import { Card } from "@/components/ui/card"
+
+import { request } from "./model"
+import { Cap, Note } from "./parts"
+
+type Row = { kind: "same" | "removed" | "added"; left?: { n: number; text: string }; right?: { n: number; text: string } }
+type Diff = { name: string; from: { name: string; pack: string; mode: "improve" | "fork" }; files: Array<{ path: string; status: "same" | "changed" | "added" | "removed"; rows: Row[] | null }> }
+
+const STATUS = { same: "Unchanged", changed: "Changed", added: "Added", removed: "Removed" } as const
+const SIDE = { removed: "bg-warning-soft text-warning-foreground", added: "bg-success-soft text-success-foreground", same: "" } as const
+
+// hash is the checked preview's hash: a new reply changes it, and the comparison is read again.
+export function DiffCard({ id, hash }: { id: string; hash: string }) {
+  const [diff, setDiff] = React.useState<Diff | null>(null)
+  const [error, setError] = React.useState("")
+  React.useEffect(() => {
+    let live = true
+    request("packdeck.draft.diff", { id }).then((d) => { if (live) { setDiff(d); setError("") } }, (e) => { if (live) setError((e as Error)?.message || String(e)) })
+    return () => { live = false }
+  }, [id, hash])
+  if (error) return <Note>{`The comparison could not be read: ${error}`}</Note>
+  if (!diff) return null
+  const changed = diff.files.filter((f) => f.status !== "same")
+  return (
+    <Card size="sm" aria-label="Changes from the original" className="gap-2.5 px-3.5 py-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Cap>{`Changes from ${diff.from.name}`}</Cap>
+        <Badge variant="secondary">{changed.length ? `${changed.length} of ${diff.files.length} files differ` : "No changes yet"}</Badge>
+        <span className="text-xs text-muted-foreground">{`${diff.from.mode === "fork" ? "Forked" : "Improved"} copy ${diff.name}. The original stays as it is.`}</span>
+      </div>
+      {changed.map((file) => (
+        <details key={file.path} open={changed.length === 1} className="rounded-md border text-xs">
+          <summary className="cursor-pointer px-2.5 py-1.5"><span className="font-mono text-[11px] font-semibold">{file.path}</span> <span className="text-muted-foreground">{STATUS[file.status]}</span></summary>
+          {file.rows ? (
+            <div role="table" aria-label={`Side by side: ${file.path}`} className="max-h-72 overflow-auto font-mono text-[11px]">
+              {file.rows.map((row, i) => (
+                <div role="row" key={i} className="grid grid-cols-2 border-t">
+                  {(["left", "right"] as const).map((side) => {
+                    const line = row[side]
+                    return (
+                      <div role="cell" key={side} className={`flex min-w-0 gap-2 px-2 py-px whitespace-pre-wrap [overflow-wrap:anywhere] ${line && row.kind !== "same" && (side === "left") === (row.kind === "removed") ? SIDE[row.kind] : ""}`}>
+                        <span className="w-8 shrink-0 text-right text-muted-foreground">{line?.n ?? ""}</span><span>{line?.text ?? ""}</span>
+                      </div>
+                    )
+                  })}
+                </div>
+              ))}
+            </div>
+          ) : <div className="px-2.5 py-1.5 text-muted-foreground">Too long to compare line by line.</div>}
+        </details>
+      ))}
+    </Card>
+  )
+}

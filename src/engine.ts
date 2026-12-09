@@ -370,6 +370,73 @@ export function openEngine(options: EngineOptions) {
       if (named.length === 0 && chosen.length === 0) throw new PackdeckError("every agent is switched off in Plugins");
       return stageBuild(options.home, text, chosen, kind, made);
     },
+    // Improve and Fork: a build draft that is a copy of an existing skill, found among the installed skills first and
+    // then the library's packs. The original is only read.
+    stageImprove(input: { pack: string; skill: string; relativePath?: string; mode: "improve" | "fork"; name?: string }) {
+      const installed = engine.installed().find((item) => item.packId === input.pack && (input.relativePath ? item.relativePath === input.relativePath : item.name === input.skill));
+      const found = installed ?? findSkill(options.home, input.pack, input.skill, input.relativePath);
+      return stageImprove(options.home, { directory: found.directory, name: found.name, pack: input.pack }, input.mode, input.name);
+    },
+    improveDiff(id: string) {
+      return improveDiff(options.home, id);
+    },
+    // Every installed skill and every library pack's skill, by the key its tags are kept under.
+    organizerSkills(): OrganizerSkill[] {
+      const tags = loadTags(options.home);
+      const skills = new Map<string, OrganizerSkill>();
+      for (const item of engine.installed()) skills.set(item.key, { key: item.key, name: item.name, harnesses: item.harnesses, directory: item.directory, tags: tags[item.key] ?? [] });
+      for (const pack of loadPacks(options.home)) {
+        if (pack.origin === "installed" || pack.id.startsWith("installed:")) continue;
+        for (const skill of pack.skills) {
+          const key = `${pack.id}:${skill.relativePath ?? skill.name}`;
+          if (!skills.has(key)) skills.set(key, { key, name: skill.name, harnesses: [], directory: skill.directory, tags: tags[key] ?? [] });
+        }
+      }
+      return [...skills.values()];
+    },
+    // The one request that leaves with an organize Send: names, short descriptions, tags and fingerprints.
+    organizerRequest() {
+      return organizerRequest(options.home, engine.organizerSkills());
+    },
+    // A pasted reply goes through the same strict reading as a sent one.
+    organizerCheck(reply: unknown) {
+      return parseOrganizerReply(reply, new Set(engine.organizerRequest().keys));
+    },
+    // Sends the request that was shown for this sha256 and reads the reply; nothing is changed until the person
+    // applies the tags they pick.
+    async organizerSend(input: { agent: string; sha256: string; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
+      const backend = runner().backend(input.agent);
+      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
+      const shown = () => {
+        const request = engine.organizerRequest();
+        if (request.sha256 !== input.sha256) throw new PackdeckError("the library changed since the request was shown; read the new request and send it");
+        return request;
+      };
+      const request = shown();
+      const system = getPrompt("send");
+      input.onStage?.("starting");
+      const result = await backend.send({
+        system: system.text, request: request.prompt.text, model: input.model, signal: input.signal, timeoutMs: input.timeoutMs,
+        maxOutputBytes: REVIEW_REPLY_LIMITS.replyBytes, purpose: { prompt: "organize", draft: "organize" },
+        beforeCall: () => { shown(); input.onStage?.("waiting"); },
+      });
+      input.onReply?.(result.text);
+      input.onStage?.("checking");
+      const reply = parseOrganizerReply(result.text, new Set(request.keys));
+      const send = { route: result.route, model: result.model, request: { prompt: { id: request.prompt.id, version: request.prompt.version }, sha256: input.sha256 }, replySha256: sha256(result.text), usage: result.usage, sentAt: Date.now() };
+      return { reply, send, audit: request.audit };
+    },
+    // Adds the tags a person picked, each to a skill the library still has.
+    organizerApply(picks: Array<{ key: string; add: string[] }>) {
+      if (!Array.isArray(picks) || picks.length === 0) throw new PackdeckError("pick at least one tag to add");
+      const known = new Set(engine.organizerSkills().map((skill) => skill.key));
+      for (const pick of picks) {
+        if (!pick || typeof pick.key !== "string" || !known.has(pick.key)) throw new PackdeckError("a picked skill is no longer in the library");
+        if (!Array.isArray(pick.add)) throw new PackdeckError("tags must be a list");
+      }
+      for (const pick of picks) engine.batchTags([pick.key], { add: pick.add });
+      return { applied: picks.length, allTags: loadTags(options.home) };
+    },
     // The desktop app's threads, kept beside the drafts until the person deletes them. A thread records the steps
     // taken on its draft, so its writes never throw: a full disk or a refused write loses that line of the record
     // but leaves the step's own result, and a started import still answers with its id.
@@ -506,7 +573,7 @@ export function openEngine(options: EngineOptions) {
       if (routeOf !== undefined) assertOn(`route:${routeOf}`, `Send through ${input.agent}`);
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
-      const ask = { fix: input.fix, review: input.review };
+      const ask = { fix: input.fix, revise: input.revise, review: input.review };
       const shown = () => {
         const kind = draftKind(options.home, id);
         const request = engine.draftRequest(id, input.text, ask) as { prompt?: { id: string; version: number; text: string }; sha256?: string; sendSystem?: ReturnType<typeof getPrompt> };
@@ -1309,6 +1376,11 @@ export function openEngine(options: EngineOptions) {
     stageMix: (...args: Parameters<typeof engine.stageMix>) => draftStep("stage the mix", () => engine.stageMix(...args)),
     stageFolder: (...args: Parameters<typeof engine.stageFolder>) => draftStep("stage the folder", () => engine.stageFolder(...args)),
     stageBuild: (...args: Parameters<typeof engine.stageBuild>) => draftStep("stage the build", () => engine.stageBuild(...args)),
+    stageImprove: (...args: Parameters<typeof engine.stageImprove>) => draftStep("copy the skill", () => engine.stageImprove(...args)),
+    improveDiff: (...args: Parameters<typeof engine.improveDiff>) => draftStep("compare the copy", () => engine.improveDiff(...args)),
+    organizerRequest: () => withWriteLock(options.home, () => engine.organizerRequest()),
+    organizerCheck: (...args: Parameters<typeof engine.organizerCheck>) => withWriteLock(options.home, () => engine.organizerCheck(...args)),
+    organizerApply: (...args: Parameters<typeof engine.organizerApply>) => withWriteLock(options.home, () => engine.organizerApply(...args)),
     inspectDraft: (...args: Parameters<typeof engine.inspectDraft>) => draftStep("read the draft", () => engine.inspectDraft(...args)),
     readDraft: (...args: Parameters<typeof engine.readDraft>) => fileStep("read the draft's files", () => engine.readDraft(...args)),
     draftRequest: (...args: Parameters<typeof engine.draftRequest>) => draftStep("make the request", () => engine.draftRequest(...args)),

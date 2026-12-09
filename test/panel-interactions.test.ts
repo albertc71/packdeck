@@ -1815,8 +1815,8 @@ test('Antigravity is never offered and a revise request has no Send', async t =>
   type(doc.querySelector<HTMLInputElement>('input[aria-label="What to change"]')!, 'Add a step that runs the tests');
   button('Ask for changes').click();
   await until('the revise request shows', () => /revise v\d/.test(doc.querySelector('[aria-label=Request]')?.textContent ?? ''));
-  assert.deepEqual(sendButtons(), []);
-  assert.equal([...doc.querySelectorAll('button')].some(node => node.getAttribute('aria-label') === 'Other ways to send'), false);
+  await until('Send is offered for the revise request', () => sendButtons().length);
+  assert.deepEqual(await menu(), ['Send to Claude Code: Ready · sonnet', ...off, 'Send to Antigravity: Not offered for this request (off)', 'Copy prompt instead'], 'a revise request carries skill files, so it offers no Antigravity Send');
   assert.ok(button('Copy prompt'));
   assert.equal(fs.existsSync(path.join(dir, 'agy.log')), false, 'no Antigravity program started');
 });
