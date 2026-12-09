@@ -276,7 +276,7 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
   const lookAlike = organizerRequest(root, [make("b", "Short.")], 0);
   assert.equal(lookAlike.sha256, original.sha256, "the outbound text is identical");
   assert.notEqual(lookAlike.snapshot, original.snapshot, "the target is not");
-  // Intent: a skill too large to fingerprint is still bound by every file's size and time, not SKILL.md alone.
+  // Intent: a skill too large to fingerprint is still bound by the content of every file, not SKILL.md alone.
   const big = make("big", "Short.");
   for (let index = 0; index < 401; index++) fs.writeFileSync(path.join(big.directory, `extra-${index}.md`), "x\n");
   const before = organizerRequest(root, [big], 0);
@@ -289,6 +289,10 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
   fs.writeFileSync(path.join(big.directory, "extra-7.md"), "y\n");
   fs.utimesSync(path.join(big.directory, "extra-7.md"), kept.atime, kept.mtime);
   assert.notEqual(organizerRequest(root, [big], 0).snapshot, sameSize, "other bytes of the same size and time");
+  // The byte limit counts bytes read: a companion file past it leaves the skill out of tagging.
+  const heavy = make("heavy", "Short.");
+  fs.writeFileSync(path.join(heavy.directory, "blob.bin"), Buffer.alloc(8 * 1024 * 1024 + 1));
+  assert.deepEqual([organizerRequest(root, [heavy], 0).skills, organizerRequest(root, [heavy], 0).omitted], [0, 1]);
   // A tree that cannot be read in full has no revision, so the skill is left out instead of bound by part of itself.
   const deep = make("deep", "Short.");
   fs.mkdirSync(path.join(deep.directory, ...Array.from({ length: 10 }, (_, level) => `d${level}`)), { recursive: true });

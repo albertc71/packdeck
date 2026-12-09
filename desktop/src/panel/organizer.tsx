@@ -74,7 +74,7 @@ export function Organizer() {
   )
   return (
     <section aria-label="Library organizer" className="flex flex-col gap-3">
-      <Note>Sends names, the start of each description, tags and a short fingerprint of each skill. No skill files leave. Antigravity is not offered here.</Note>
+      <Note>Sends names, the start of each description, tags and, where a skill can be read in full within the limits, a short fingerprint of it. No skill files leave. Antigravity is not offered here.</Note>
       {!shown ? <div><Button data-focus-key="show-organizer" disabled={state.busy} onClick={() => show()}>Show request</Button></div> : (
         <Card size="sm" aria-label="Request" className="gap-2.5 px-3.5 py-3">
           <div className="flex flex-wrap items-center gap-2">
