@@ -469,3 +469,40 @@ test("a plugins folder that is a dangling link keeps the copy's settings and rec
   engine.restore();
   assert.deepEqual(listed(read(), "plugins", "enabled"), []);
 });
+
+// Intent: Restore puts an untouched list back byte for byte, whether or not a different list still waits on a foreign folder.
+test("a list with no refused item is restored whole even while another list waits on a replaced folder", (t) => {
+  const original = `${CONFIG}\n[plugins]\ndisabled = [\n  'x', # mine\n  "pd-other"\n]\n`;
+  const { engine, pack, file, read } = setup(t, original);
+  engine.createProfile("Other");
+  engine.addToProfile("Other", pack.id, "tdd");
+  engine.on(profile);
+  engine.on("Other");
+  const folder = path.join(path.dirname(file), "plugins", slug);
+  fs.rmSync(folder, { recursive: true, force: true });
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "mine.txt"), "mine");
+  engine.restore();
+  assert.match(read(), /^  "pd-other"$/m);
+  fs.rmSync(folder, { recursive: true, force: true });
+  engine.restore();
+  assert.equal(read(), original);
+});
+
+// Intent: a snapshot dropped by a partial Restore is never taken again from a list that still holds what Packdeck left.
+test("a switch after a partial restore does not make the left-over item part of the original list", (t) => {
+  const { engine, pack, file, read } = setup(t);
+  engine.createProfile("Other");
+  engine.addToProfile("Other", pack.id, "tdd");
+  engine.on(profile);
+  engine.on("Other");
+  const folder = path.join(path.dirname(file), "plugins", slug);
+  fs.rmSync(folder, { recursive: true, force: true });
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "mine.txt"), "mine");
+  engine.restore();
+  engine.on("Other");
+  fs.rmSync(folder, { recursive: true, force: true });
+  engine.restore();
+  assert.equal(read(), CONFIG);
+});
