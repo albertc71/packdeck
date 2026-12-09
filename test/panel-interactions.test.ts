@@ -1738,15 +1738,68 @@ test('a running Send shows the reply written so far under its request, and Cance
   await until('the reply so far shows', () => doc.querySelector('[aria-label="Live reply"]')?.textContent === '{"selection":["S1"],');
   assert.equal(doc.querySelector('#nav [data-focus-key="nav:live"]'), null, 'no Live tab until the setting asks for one');
   assert.ok(doc.querySelector('[aria-label=Request] [aria-label="Live reply"]'), 'the text is under the request');
+  assert.match(doc.querySelector('#nav [data-focus-key="nav:studio"]')!.textContent!, /Sending/, 'the sidebar item says Sending');
+  assert.match(doc.querySelector('[data-focus-key^="thread:"]')!.textContent!, /Sending · /, 'the thread row says Sending');
   button('Cancel').click();
   await until('the Send is cancelled', () => /Send to Claude Code cancelled\./.test(doc.querySelector('#messages')?.textContent ?? ''));
   assert.equal(doc.querySelector('[aria-label="Live reply"]'), null);
+  assert.match(doc.querySelector('[aria-label=Request] [aria-label="Send result"]')!.textContent!, /Send to Claude Code · not applied · Send to Claude Code cancelled\./, 'the card reads why nothing was applied');
   await until('the history keeps the partial reply', () => /Partial reply, never checked/.test(doc.querySelector('[aria-label="Thread history"]')?.textContent ?? ''));
   const [draft] = requests['packdeck.draft.list']();
   const kept = requests['packdeck.thread.get']({ id: draft.id }).messages.find((m: { role: string }) => m.role === 'reply');
   assert.deepEqual([kept.text, kept.accepted, kept.partial], ['{"selection":["S1"],', false, true]);
   assert.equal(requests['packdeck.draft.inspect']({ id: draft.id }).selection, null);
   assert.ok(nav);
+});
+
+// Intent: PACK-163, a build reply lists its files as they are written, with the file being written shown in full and a
+// Raw reply switch for the reply as received.
+test('a running build Send lists the files written so far and shows the current one, and Raw reply shows the reply as received', async t => {
+  const { dir, doc, button, until, tick, nav, row, sendButtons } = await studioWith(t, undefined, claudeIn('streams-files-hang'));
+  const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
+  openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }).stageBuild('A skill that writes release notes from the git log', [], 'skill');
+  button('Refresh').click(); await tick();
+  nav('studio');
+  row('A skill that writes release notes from the git log').click();
+  await until('the waiting build offers its request', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Show request'));
+  button('Show request').click();
+  await until('Send is offered', () => sendButtons().length);
+  button('Send to Claude Code').click();
+  await until('the files show', () => doc.querySelector('[aria-label="Files in the reply"]')?.querySelectorAll('li').length === 2);
+  const items = [...doc.querySelectorAll('[aria-label="Files in the reply"] li')].map(li => li.textContent);
+  assert.deepEqual(items, ['skills/a/SKILL.md9 bytes so far · done', 'skills/a/notes.md9 bytes so far · writing']);
+  assert.equal(doc.querySelector('[aria-label="Live text of skills/a/notes.md"]')!.textContent, 'Second fi');
+  assert.equal(doc.querySelector('[aria-label="Live reply"]'), null);
+  const raw = [...doc.querySelectorAll('label')].find(label => label.textContent === 'Raw reply')!.querySelector('input')!;
+  raw.click();
+  await until('the raw reply shows', () => doc.querySelector('[aria-label="Live reply"]')?.textContent === '{"files":[{"path":"skills/a/SKILL.md","text":"Line one\\n"},{"path":"skills/a/notes.md","text":"Second fi');
+  assert.equal(doc.querySelector('[aria-label="Files in the reply"]'), null);
+  button('Cancel').click();
+  await until('the Send ends', () => !doc.querySelector('[aria-label="Send progress"]'));
+});
+
+// Intent: PACK-163, the text follows new text until the person scrolls up, then holds and offers Jump to latest.
+test('scrolling up in the live reply holds it and offers Jump to latest, which returns to the newest text', async t => {
+  const { doc, button, until, sendButtons, stageMix } = await studioWith(t, undefined, claudeIn('streams-then-hang'));
+  await stageMix();
+  await until('Send is offered', () => sendButtons().length);
+  button('Send to Claude Code').click();
+  await until('the reply so far shows', () => doc.querySelector('[aria-label="Live reply"]'));
+  const box = doc.querySelector<HTMLElement>('[aria-label="Live reply"]')!;
+  const win = doc.defaultView!;
+  Object.defineProperty(box, 'scrollHeight', { configurable: true, value: 1000 });
+  Object.defineProperty(box, 'clientHeight', { configurable: true, value: 300 });
+  box.scrollTop = 100;
+  box.dispatchEvent(new win.Event('scroll'));
+  await until('Jump to latest is offered', () => [...doc.querySelectorAll('button')].some(node => node.textContent === 'Jump to latest'));
+  button('Jump to latest').click();
+  await until('the offer goes', () => ![...doc.querySelectorAll('button')].some(node => node.textContent === 'Jump to latest'));
+  assert.equal(box.scrollTop, 1000);
+  box.scrollTop = 690;
+  box.dispatchEvent(new win.Event('scroll'));
+  assert.ok(![...doc.querySelectorAll('button')].some(node => node.textContent === 'Jump to latest'), 'near the end it still follows');
+  button('Cancel').click();
+  await until('the Send ends', () => !doc.querySelector('[aria-label="Send progress"]'));
 });
 
 // Intent: PACK-163 and the captain's answer, both placements with a Settings choice: choosing a Live tab moves the

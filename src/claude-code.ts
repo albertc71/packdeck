@@ -170,13 +170,10 @@ export interface ClaudeSend {
 export async function sendWithClaude(program: ClaudeProgram, spec: ClaudeSend): Promise<{ model: string; text: string; usage: Record<string, number> | null }> {
   if (!/^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,99}$/.test(spec.model)) throw new PackdeckError("--model needs a Claude model name or alias, such as sonnet");
   spec.signal.throwIfAborted();
-  // The stream carries the reply twice, as partial events and in the result line, and JSON escaping can at most
-  // sextuple each copy (\u0000 for each byte); each event's own fields come on top.
-  const stdoutLimit = spec.maxOutputBytes * 16 + 1024 * 1024;
   try {
-    const onOutput = spec.onText ? textLines(spec.onText) : undefined;
+    const stream = claudeStream(spec);
     const run = await inScratch((cwd) => {
-      const start = () => runProgram(program, claudeArgs(spec.system, spec.model), { cwd, stdin: spec.request, signal: spec.signal, stdoutLimit, onOutput });
+      const start = () => runProgram(program, claudeArgs(spec.system, spec.model), { cwd, stdin: spec.request, signal: spec.signal, stdoutLimit: 0, sink: stream });
       return spec.dispatch ? spec.dispatch(start) : start();
     });
     return readResult(run, spec);
@@ -223,33 +220,60 @@ interface RunOptions {
   stdin: string;
   signal: AbortSignal;
   stdoutLimit: number;
-  // Given each piece of standard output as it arrives, before the run ends.
-  onOutput?: (chunk: Buffer) => void;
+  // Reads standard output as it arrives instead of gathering it under stdoutLimit: write says whether the output has
+  // gone over what is allowed, and text answers with what the run reports as its output.
+  sink?: { write(chunk: Buffer): boolean; text(): string };
 }
 
-// Passes on the text of each partial-message event in claude's stream-json lines. A chunk can end inside a line or
-// inside a multi-byte character, so bytes are decoded and split only at line ends. Only the reply's text and
-// thinking deltas are shown; the result line stays the one reply that is checked.
-function textLines(onText: OnText): (chunk: Buffer) => void {
+// Reads claude's stream-json output line by line. A chunk can end inside a line or inside a multi-byte character,
+// so bytes go through one decoder and split only at line ends. The reply's bytes are counted as its text deltas
+// arrive, so the cap holds against the reply and not against the stream's own envelope, and one line may not pass
+// what a reply of that size could take once escaped. Text and thinking deltas are passed on for showing; only the
+// result line is kept, and it is the reply that is checked.
+function claudeStream(spec: ClaudeSend) {
   const decoder = new StringDecoder("utf8");
+  const lineLimit = spec.maxOutputBytes * 6 + 256 * 1024;
   let pending = "";
-  return (chunk) => {
-    pending += decoder.write(chunk);
-    let end: number;
-    while ((end = pending.indexOf("\n")) >= 0) {
-      const line = pending.slice(0, end);
-      pending = pending.slice(end + 1);
-      let event: Record<string, any> | null = null;
-      try {
-        event = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      const inner = event?.type === "stream_event" ? event.event : null;
-      if (inner?.type !== "content_block_delta") continue;
-      if (inner.delta?.type === "text_delta" && typeof inner.delta.text === "string") onText(inner.delta.text, "reply");
-      else if (inner.delta?.type === "thinking_delta" && typeof inner.delta.thinking === "string") onText(inner.delta.thinking, "thinking");
+  let replyBytes = 0;
+  let result = "";
+  const line = (text: string): boolean => {
+    if (text.length > lineLimit) return true;
+    let event: Record<string, any> | null = null;
+    try {
+      event = JSON.parse(text);
+    } catch {
+      return false;
     }
+    if (event?.type === "result") result = text;
+    const inner = event?.type === "stream_event" ? event.event : null;
+    if (inner?.type !== "content_block_delta") return false;
+    if (inner.delta?.type === "text_delta" && typeof inner.delta.text === "string") {
+      replyBytes += Buffer.byteLength(inner.delta.text, "utf8");
+      if (replyBytes > spec.maxOutputBytes) return true;
+      spec.onText?.(inner.delta.text, "reply");
+    } else if (inner.delta?.type === "thinking_delta" && typeof inner.delta.thinking === "string") {
+      spec.onText?.(inner.delta.thinking, "thinking");
+    }
+    return false;
+  };
+  return {
+    write(chunk: Buffer): boolean {
+      pending += decoder.write(chunk);
+      let end: number;
+      while ((end = pending.indexOf("\n")) >= 0) {
+        const done = pending.slice(0, end);
+        pending = pending.slice(end + 1);
+        if (line(done)) return true;
+      }
+      return pending.length > lineLimit;
+    },
+    // A last line the program ended without a line break still counts.
+    text(): string {
+      pending += decoder.end();
+      if (pending.trim()) line(pending);
+      pending = "";
+      return result;
+    },
   };
 }
 
@@ -270,20 +294,21 @@ function unconfirmed(): StopNotConfirmed {
   return new StopNotConfirmed("Packdeck could not confirm that Claude Code and the programs it started have stopped");
 }
 
-// Gathers standard output up to its limit; over is called once when the limit is passed.
-function collect(stream: NodeJS.ReadableStream, limit: number, over: () => void, onOutput?: (chunk: Buffer) => void) {
+// Gathers standard output up to its limit, or hands it to the sink, which decides when it is too much; over is
+// called once when the output is.
+function collect(stream: NodeJS.ReadableStream, options: RunOptions, over: () => void) {
   const chunks: Buffer[] = [];
   let bytes = 0;
-  const state = { tooLong: false, text: () => Buffer.concat(chunks).toString("utf8") };
+  const state = { tooLong: false, text: () => (options.sink ? options.sink.text() : Buffer.concat(chunks).toString("utf8")) };
   stream.on("data", (chunk: Buffer) => {
+    if (state.tooLong) return;
     bytes += chunk.length;
-    if (bytes <= limit) onOutput?.(chunk);
-    if (bytes > limit) {
-      if (!state.tooLong) over();
+    if (options.sink ? options.sink.write(chunk) : bytes > options.stdoutLimit) {
       state.tooLong = true;
+      over();
       return;
     }
-    chunks.push(chunk);
+    if (!options.sink) chunks.push(chunk);
   });
   return state;
 }
@@ -331,7 +356,7 @@ function runInJob(program: ClaudeProgram, args: string[], options: RunOptions): 
       // A launcher that never acts on the cancel is ended; its job then ends with it, but unconfirmed.
       backstop = setTimeout(() => launcher.kill(), 2 * STOP_CONFIRM_MS);
     };
-    const output = collect(launcher.stdout, options.stdoutLimit, stop, options.onOutput);
+    const output = collect(launcher.stdout, options, stop);
     const settle = (finish: () => void) => {
       if (settled) return;
       settled = true;
@@ -475,7 +500,7 @@ function runInGroup(program: ClaudeProgram, args: string[], options: RunOptions)
       }
       poll();
     }
-    const output = collect(child.stdout, options.stdoutLimit, endGroup, options.onOutput);
+    const output = collect(child.stdout, options, endGroup);
     signal.addEventListener("abort", endGroup, { once: true });
     child.on("error", (error: NodeJS.ErrnoException) => {
       failed = error;

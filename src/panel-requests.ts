@@ -6,7 +6,7 @@ import { EFFECTS } from "./apply.ts";
 import { AskRequestChanged } from "./conversation.ts";
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
-import { AGENT_LABELS, sendableAgents, type AgentId } from "./ai-runner.ts";
+import { AGENT_LABELS, SEND_OUTPUT_BYTES, sendableAgents, type AgentId } from "./ai-runner.ts";
 import type { RequestAsk } from "./threads.ts";
 import type { HarnessId } from "./types.ts";
 
@@ -457,7 +457,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       let label = route ?? AGENT_LABELS[agent as AgentId] ?? agent;
       const kind: ReplyKind = review ?? "reply";
       let reply: string | null = null;
-      const live = liveText();
+      const live = liveText(SEND_OUTPUT_BYTES);
       if (send !== undefined) lives.set(send, live);
       try {
         const result = await tracked("packdeck.send", { agent, route }, (signal) => engine.send(id, {
@@ -465,6 +465,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
           onStage: (stage) => { if (send !== undefined) stages.set(send, stage); },
           onReply: (text) => { reply = text; },
           onText: live.push,
+          onCap: live.capReply,
         }), send);
         engine.threads.add(id, { role: "reply", kind, text: reply ?? "", accepted: true, ...(live.thinking() ? { thinking: live.thinking() } : {}) });
         if (route !== undefined) label = result.send.route === "claude-code" ? AGENT_LABELS.claude : AGENT_LABELS.codex;
@@ -473,7 +474,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       } catch (error) {
         // A Send that stopped after the route had written some of its reply keeps that text, marked never checked.
         if (reply !== null) engine.threads.add(id, { role: "reply", kind, text: reply, accepted: false, error: failure(error), ...(live.thinking() ? { thinking: live.thinking() } : {}) });
-        else if (live.reply()) engine.threads.add(id, { role: "reply", kind, text: live.reply(), accepted: false, partial: true, error: failure(error), ...(live.thinking() ? { thinking: live.thinking() } : {}) });
+        else if (live.reply() || live.thinking()) engine.threads.add(id, { role: "reply", kind, text: live.reply(), accepted: false, partial: true, error: failure(error), ...(live.thinking() ? { thinking: live.thinking() } : {}) });
         engine.threads.add(id, { role: "event", text: `Send to ${label} stopped: ${failure(error)}` });
         throw error;
       } finally {
@@ -489,7 +490,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     // only what is new; end is what to pass next.
     "packdeck.send.status": ({ send, since }: { send: string; since?: { reply?: number; thinking?: number } }) => {
       const read = lives.get(send)?.read(since);
-      return { stage: stages.get(send) ?? null, reply: read?.reply ?? "", thinking: read?.thinking ?? "", end: read?.end ?? { reply: since?.reply ?? 0, thinking: since?.thinking ?? 0 } };
+      return { stage: stages.get(send) ?? null, reply: read?.reply ?? "", thinking: read?.thinking ?? "", end: read?.end ?? { reply: since?.reply ?? 0, thinking: since?.thinking ?? 0 }, replyBytes: read?.replyBytes ?? 0, thinkingBytes: read?.thinkingBytes ?? 0 };
     },
     "packdeck.account.antigravity": () => engine.antigravityStatus(new AbortController().signal),
     // Asked when the app quits: a Send, sign-in or import stops at once and applies nothing. The answer comes only

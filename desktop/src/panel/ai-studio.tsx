@@ -26,7 +26,7 @@ import { AskPackdeck } from "./ask-packdeck"
 import { Organizer } from "./organizer"
 import { SendControls } from "./send-controls"
 import { SendProgress } from "./send-progress"
-import { LiveText } from "./live-reply"
+import { SendCard } from "./live-reply"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
 import { HARNESSES } from "../../../src/harness-registry"
 
@@ -71,7 +71,7 @@ const WORKS = { yes: "Works", partial: "Partly", no: "Does not work" } as const
 export function Studio() {
   const { state, actions } = usePanel()
   const rows = state.drafts.map((d) => (
-    <Row key={d.id} selected={state.thread === d.id} title={d.title || KIND_LABEL[d.kind]} sub={statusLine(d)} focusKey={`thread:${d.id}`} onSelect={() => actions.openThread(d.id)} />
+    <Row key={d.id} selected={state.thread === d.id} title={d.title || KIND_LABEL[d.kind]} sub={state.sending[d.id] ? `Sending · ${statusLine(d)}` : statusLine(d)} focusKey={`thread:${d.id}`} onSelect={() => actions.openThread(d.id)} />
   ))
   return (
     <>
@@ -439,8 +439,7 @@ function RequestCard({ id, message, progress, onChecked }: { id: string; message
             send({ agent: routeChoice.agent, label: routeLabel(routeChoice.backend), route: routeChoice.backend, state: "ready", model: routeChoice.model }, { route: routeChoice.plugin.id, destination: routeChoice.destination })
           }} />
       ) : null}
-      {progress}
-      {sending && state.data?.liveReply !== "tab" ? <LiveText sending={sending} /> : null}
+      <SendCard id={id} request={message.sha256} />
       <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${message.sha256}`}</div>
       <div className="text-xs">
         <b>What leaves: </b>

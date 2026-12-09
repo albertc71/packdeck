@@ -1092,7 +1092,7 @@ export function openEngine(options: EngineOptions) {
     // library lock is held only to read the request and to apply the reply, never across the call, so cancel can
     // remove the draft while it runs. A code route's choice takes the place of the agent and model, and its approval
     // is held again as the call starts and before the reply is applied.
-    async send(id: string, input: { agent?: string; route?: string; destination?: string; sha256: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void; onText?: OnText }) {
+    async send(id: string, input: { agent?: string; route?: string; destination?: string; sha256: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void; onText?: OnText; onCap?: (replyBytes: number) => void }) {
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
       let chosen: Awaited<ReturnType<typeof routed>> | undefined;
       if (input.route !== undefined) {
@@ -1131,6 +1131,7 @@ export function openEngine(options: EngineOptions) {
       const maker: DraftMaker = input.revise ? { ...input.made, marked: true } : input.made ?? {};
       // Each reply is held to its paste step's own size while it streams.
       const maxOutputBytes = input.review ? REVIEW_REPLY_LIMITS.replyBytes : kind === "build" ? FILES_REPLY_LIMITS.replyBytes : PASTED_DRAFT_BYTES;
+      input.onCap?.(maxOutputBytes);
       const controller = new AbortController();
       const forward = () => controller.abort();
       input.signal?.addEventListener("abort", forward, { once: true });

@@ -19,7 +19,7 @@ const PARTS = ["a", "word ", "héllo", "日本語", "🙂", "\n", "{\"k\":1}", "
 test("reading a Send's live text by offsets joins back to exactly the text the route sent, for every read schedule", () => {
   const next = generator(163);
   for (let round = 0; round < 300; round += 1) {
-    const live = liveText();
+    const live = liveText(1000000, 1000000);
     const sent = { reply: "", thinking: "" };
     const got = { reply: "", thinking: "" };
     let end = { reply: 0, thinking: 0 };
@@ -47,8 +47,20 @@ test("reading a Send's live text by offsets joins back to exactly the text the r
 });
 
 test("a read from an offset at or past the end of the text gives nothing", () => {
-  const live = liveText();
+  const live = liveText(1000000, 1000000);
   live.push("héllo 🙂", "reply");
   assert.deepEqual(live.read({ reply: 8, thinking: 0 }).reply, "");
-  assert.deepEqual(live.read({ reply: 500, thinking: 7 }), { reply: "", thinking: "", end: { reply: 8, thinking: 0 } });
+  assert.deepEqual(live.read({ reply: 500, thinking: 7 }), { reply: "", thinking: "", end: { reply: 8, thinking: 0 }, replyBytes: 11, thinkingBytes: 0 });
+});
+
+// Intent: PACK-163 review, the live buffers are capped in bytes and never keep half a character.
+test("live text stops at its byte cap on a whole character, and thinking has its own cap", () => {
+  const live = liveText(10, 5);
+  live.push("héllo ", "reply");
+  live.push("日本語", "reply");
+  assert.equal(live.reply(), "héllo 日");
+  assert.equal(live.read({ reply: 0, thinking: 0 }).replyBytes, 10);
+  live.push("🙂🙂", "thinking");
+  assert.equal(live.thinking(), "🙂");
+  assert.equal(live.read({ reply: 0, thinking: 0 }).thinkingBytes, 4);
 });
