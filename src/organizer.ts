@@ -53,8 +53,12 @@ export interface OrganizerRequest {
   ids: Record<string, string>;
   // Skills left out of this request because of a limit or a credential in their line.
   omitted: number;
-  // Skills in the request whose files could not be read completely, so the audit leaves them out.
+  // Skills of the whole library whose files could not be read completely, so the audit leaves them out.
   unaudited: number;
+  // The library's skill count, and which batch of it this request carries (0-based) out of how many.
+  total: number;
+  page: number;
+  pages: number;
   audit: { duplicates: AuditGroup[]; drift: AuditGroup[] };
 }
 
@@ -107,20 +111,27 @@ export function boundedFingerprint(root: string): string {
 
 // The lines are built from the skills in key order, so the same library always renders the same request. Each line
 // gets an id of its own, and the request holds at most the limits' skills and bytes.
-export function organizerLines(home: string, skills: OrganizerSkill[]): { entries: Array<{ line: OrganizerLine; key: string }>; omitted: number } {
+// A library larger than one request is read in batches: page n holds the n-th run of the limit's skills in key order,
+// and the offline audit always covers every skill, whichever batch is selected.
+export interface AuditEntry { key: string; name: string; fingerprint: string }
+
+export function organizerLines(home: string, skills: OrganizerSkill[], page = 0): { entries: Array<{ line: OrganizerLine; key: string }>; omitted: number; audited: AuditEntry[]; total: number; pages: number } {
   const sorted = [...skills].sort((a, b) => a.key.localeCompare(b.key));
+  const pages = Math.max(1, Math.ceil(sorted.length / ORGANIZER_LIMITS.skills));
+  if (!Number.isInteger(page) || page < 0 || page >= pages) throw new PackdeckError(`this library has ${pages} batch${pages === 1 ? "" : "es"} of skills; batch ${page + 1} does not exist`);
+  const prints = new Map(sorted.map((skill) => [skill.key, boundedFingerprint(skill.directory)]));
+  const audited = sorted.map((skill) => ({ key: skill.key, name: skill.name, fingerprint: prints.get(skill.key)! }));
   const entries: Array<{ line: OrganizerLine; key: string }> = [];
   let omitted = 0;
   let bytes = 0;
-  for (const skill of sorted) {
-    if (entries.length >= ORGANIZER_LIMITS.skills) { omitted++; continue; }
+  for (const skill of sorted.slice(page * ORGANIZER_LIMITS.skills, (page + 1) * ORGANIZER_LIMITS.skills)) {
     const line: OrganizerLine = {
       id: `s${entries.length + 1}`,
       name: shown(skill.name, home, ORGANIZER_LIMITS.nameChars),
       agents: [...skill.harnesses].sort(),
       tags: skill.tags.slice(0, 10).map((tag) => shown(tag, home, ORGANIZER_LIMITS.tagChars)),
       description: shown(describe(skill.directory), home, ORGANIZER_LIMITS.descriptionChars),
-      fingerprint: boundedFingerprint(skill.directory),
+      fingerprint: prints.get(skill.key)!,
     };
     // A credential in a description leaves the description out; one in any other field leaves the skill out.
     try { assertNoCredential(JSON.stringify(line), "the request"); } catch {
@@ -131,27 +142,27 @@ export function organizerLines(home: string, skills: OrganizerSkill[]): { entrie
     if (bytes > ORGANIZER_LIMITS.bytes) { omitted++; continue; }
     entries.push({ line, key: skill.key });
   }
-  return { entries, omitted };
+  return { entries, omitted, audited, total: sorted.length, pages };
 }
 
-// Offline duplicate and drift groups from the lines alone: the same fingerprint is a duplicate, the same name with
-// different fingerprints is drift.
-export function localAudit(all: Array<{ line: OrganizerLine; key: string }>): OrganizerRequest["audit"] {
-  const entries = all.filter((entry) => entry.line.fingerprint !== "");
-  const group = (by: (entry: { line: OrganizerLine; key: string }) => string) => {
-    const groups = new Map<string, Array<{ line: OrganizerLine; key: string }>>();
+// Offline duplicate and drift groups over the whole library from fingerprints alone: the same fingerprint is a
+// duplicate, the same name with different fingerprints is drift. A skill with no fingerprint is left out.
+export function localAudit(all: AuditEntry[]): OrganizerRequest["audit"] {
+  const entries = all.filter((entry) => entry.fingerprint !== "");
+  const group = (by: (entry: AuditEntry) => string) => {
+    const groups = new Map<string, AuditEntry[]>();
     for (const entry of entries) groups.set(by(entry), [...(groups.get(by(entry)) ?? []), entry]);
     return groups;
   };
-  const duplicates = [...group((entry) => entry.line.fingerprint)].filter(([, items]) => items.length > 1)
-    .map(([, items]) => ({ keys: items.map((item) => item.key), why: `Identical files under ${[...new Set(items.map((item) => item.line.name))].join(", ")}` }));
-  const drift = [...group((entry) => entry.line.name)].filter(([, items]) => new Set(items.map((item) => item.line.fingerprint)).size > 1)
-    .map(([name, items]) => ({ keys: items.map((item) => item.key), why: `${name} has ${new Set(items.map((item) => item.line.fingerprint)).size} different versions` }));
+  const duplicates = [...group((entry) => entry.fingerprint)].filter(([, items]) => items.length > 1)
+    .map(([, items]) => ({ keys: items.map((item) => item.key), why: `Identical files under ${[...new Set(items.map((item) => item.name))].join(", ")}` }));
+  const drift = [...group((entry) => entry.name)].filter(([, items]) => new Set(items.map((item) => item.fingerprint)).size > 1)
+    .map(([name, items]) => ({ keys: items.map((item) => item.key), why: `${name} has ${new Set(items.map((item) => item.fingerprint)).size} different versions` }));
   return { duplicates, drift };
 }
 
-export function organizerRequest(home: string, skills: OrganizerSkill[]): OrganizerRequest {
-  const { entries, omitted } = organizerLines(home, skills);
+export function organizerRequest(home: string, skills: OrganizerSkill[], page = 0): OrganizerRequest {
+  const { entries, omitted, audited, total, pages } = organizerLines(home, skills, page);
   if (entries.length === 0) throw new PackdeckError("the library has no skills to organize");
   const rendered = renderPrompt("organize", { skills: entries.map((entry) => JSON.stringify(entry.line)).join("\n") });
   const text = visible(rendered.text);
@@ -165,8 +176,11 @@ export function organizerRequest(home: string, skills: OrganizerSkill[]): Organi
     keys: entries.map((entry) => entry.key),
     ids: Object.fromEntries(entries.map((entry) => [entry.line.id, entry.key])),
     omitted,
-    unaudited: entries.filter((entry) => entry.line.fingerprint === "").length,
-    audit: localAudit(entries),
+    unaudited: audited.filter((entry) => entry.fingerprint === "").length,
+    audit: localAudit(audited),
+    total,
+    page,
+    pages,
   };
 }
 

@@ -39,22 +39,22 @@ export function Organizer() {
   const take = (value: OrganizerReply) => set((s) => (s.organizer ? { organizer: { ...s.organizer, reply: value, picked: organizerPicks(value) } } : {}))
   // A request, its reply and its ticked tags belong together: reading the library again starts a new review, and a
   // refusal because the library changed drops the old one so the person reads the new request first.
-  const show = () => void run(async () => { set({ organizer: { shown: await request("packdeck.organize.request"), reply: null, picked: [] } }); setPasted("") })
+  const show = (page = 0) => void run(async () => { set({ organizer: { shown: await request("packdeck.organize.request", { page }), reply: null, picked: [] } }); setPasted("") })
   const stale = (error: unknown) => { if (/library changed/.test((error as Error)?.message ?? "")) set({ organizer: null }); throw error }
-  const send = (route: SendRoute) => void actions.sendOrganizer(shown!.sha256, route)
+  const send = (route: SendRoute) => void actions.sendOrganizer(shown!.sha256, shown!.page, route)
   const copy = async () => {
     try { await navigator.clipboard.writeText(shown!.prompt.text); set({ notice: "Copied the request. Paste the AI's whole reply below." }) }
     catch (error) { set({ error: (error as Error)?.message || String(error) }) }
   }
   const check = () => void run(async () => {
     if (!pasted.trim()) throw new Error("Paste the AI's reply first.")
-    take(await request("packdeck.organize.check", { reply: pasted, request: shown!.sha256 }).catch(stale))
+    take(await request("packdeck.organize.check", { reply: pasted, request: shown!.sha256, page: shown!.page }).catch(stale))
     setPasted("")
   })
   const apply = () => void run(async () => {
     const byKey = new Map<string, string[]>()
     for (const item of picked) { const [key, tag] = item.split("\n"); byKey.set(key, [...(byKey.get(key) ?? []), tag]) }
-    const result = await request("packdeck.organize.apply", { picks: [...byKey].map(([key, add]) => ({ key, add })), request: shown!.sha256 }).catch(stale)
+    const result = await request("packdeck.organize.apply", { picks: [...byKey].map(([key, add]) => ({ key, add })), request: shown!.sha256, page: shown!.page }).catch(stale)
     // The tags changed the library's request, so it is read again before another review.
     set({ organizer: null })
     return { effects: [`Added ${count(picked.length, "tag")} to ${count(byKey.size, "skill")}.`], applied: result.applied }
@@ -74,7 +74,7 @@ export function Organizer() {
   return (
     <section aria-label="Library organizer" className="flex flex-col gap-3">
       <Note>Sends names, the start of each description, tags and a short fingerprint of each skill. No skill files leave. Antigravity is not offered here.</Note>
-      {!shown ? <div><Button data-focus-key="show-organizer" disabled={state.busy} onClick={show}>Show request</Button></div> : (
+      {!shown ? <div><Button data-focus-key="show-organizer" disabled={state.busy} onClick={() => show()}>Show request</Button></div> : (
         <Card size="sm" aria-label="Request" className="gap-2.5 px-3.5 py-3">
           <div className="flex flex-wrap items-center gap-2">
             <Cap>Request</Cap>
@@ -103,6 +103,13 @@ export function Organizer() {
               <Button variant={offered.length ? "outline" : "default"} size="sm" data-focus-key="copy-prompt" disabled={Boolean(sending)} onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy prompt</Button>
             </div>
           </div>
+          {shown.pages > 1 ? (
+            <div role="group" aria-label="Batch" className="flex flex-wrap items-center gap-2 text-xs">
+              <span>{`Batch ${shown.page + 1} of ${shown.pages}: ${count(shown.total, "skill")} in the library. The audit below covers all of them; this request tags one batch.`}</span>
+              <Button size="sm" variant="outline" disabled={state.busy || Boolean(sending) || shown.page === 0} onClick={() => show(shown.page - 1)}>Previous batch</Button>
+              <Button size="sm" variant="outline" disabled={state.busy || Boolean(sending) || shown.page >= shown.pages - 1} onClick={() => show(shown.page + 1)}>Next batch</Button>
+            </div>
+          ) : null}
           {sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend("organizer")} /> : null}
           <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${shown.sha256}`}</div>
           <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{shown.prompt.text}</pre>
