@@ -1820,6 +1820,96 @@ test('returning to a running Send by the AI Studio item shows its card, text and
   await until('the Send ends', () => !doc.querySelector('[aria-label="Send progress"]'));
 });
 
+// The next piece a streams-gated stand-in writes, put in place whole.
+const pieceWriter = (dir: string) => {
+  let steps = 0;
+  return (kind: 'reply' | 'thinking', text: string) => {
+    const record = path.join(dir, 'claude-run.json');
+    fs.writeFileSync(`${record}.tmp`, JSON.stringify({ delta: [kind, text] }));
+    fs.renameSync(`${record}.tmp`, `${record}.step-${steps++}`);
+  };
+};
+
+// Intent: PACK-163, each request's Send is its own. Choosing another request while a Send runs keeps that choice when
+// the Send ends, and the earlier outcome still shows, named for the request it belongs to.
+test('choosing a compatibility review while a security review Send runs keeps that choice when the Send succeeds or is refused', async t => {
+  let release!: () => void;
+  let gate = new Promise<void>(resolve => { release = resolve; });
+  let succeed = true;
+  const { doc, button, until, sendButtons, nav, type } = await studioWith(t, (name, result) => {
+    if (name !== 'packdeck.send' || !succeed) return result;
+    void Promise.resolve(result).catch(() => undefined);
+    return gate.then(() => ({}));
+  }, claudeIn('signed-in'));
+  const request = () => doc.querySelector('[aria-label=Request]')?.textContent ?? '';
+  const outcome = () => doc.querySelector('[aria-label="Send result"]')?.textContent ?? '';
+  nav('studio');
+  type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
+  button('Make request').click();
+  await until('Send is offered for the build request', () => sendButtons().length);
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify(RELEASE_NOTES));
+  button('Check reply').click();
+  await until('the review shows', () => doc.querySelector('[aria-label=Review]') && !doc.querySelector('[aria-label=Request]'));
+
+  button('AI security review').click();
+  await until('the security request shows', () => /security-review v\d/.test(request()) && sendButtons().length);
+  button('Send to Claude Code').click();
+  await until('the Send runs', () => doc.querySelector('[aria-label="Send progress"]'));
+  button('AI compatibility review').click();
+  release();
+  await until('the Send ends', () => !doc.querySelector('[aria-label="Send progress"]'));
+  await until('the compatibility request stays chosen', () => /compatibility-review v\d/.test(request()));
+  assert.match(outcome(), /Sent to Claude Code · reply checked · security-review request/);
+
+  succeed = false;
+  button('Send to Claude Code').click();
+  await until('the compatibility Send ends refused', () => /Send to Claude Code · not applied/.test(outcome()));
+  button('AI security review').click();
+  await until('the security request shows again with the earlier refusal named', () => /security-review v\d/.test(request()) && /compatibility-review request/.test(outcome()));
+});
+
+// Intent: PACK-163, scrolled up the text holds where the person is reading, while more text and new files arrive,
+// from the reply as received before any file's path to a file being read.
+test('a held build reply keeps its place as the first file and the next one arrive, and Jump to latest shows the newest file', async t => {
+  const { dir, doc, button, until, sendButtons, nav, type } = await studioWith(t, undefined, claudeIn('streams-gated'));
+  const write = pieceWriter(dir);
+  nav('studio');
+  type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
+  button('Make request').click();
+  await until('Send is offered', () => sendButtons().length);
+  button('Send to Claude Code').click();
+  const shownText = (label: string) => doc.querySelector<HTMLElement>(`[aria-label="${label}"]`);
+  const jumpOffered = () => [...doc.querySelectorAll('button')].some(node => node.textContent === 'Jump to latest');
+  const scrollUp = (box: HTMLElement) => {
+    Object.defineProperty(box, 'scrollHeight', { configurable: true, value: 1000 });
+    Object.defineProperty(box, 'clientHeight', { configurable: true, value: 300 });
+    box.scrollTop = 100;
+    box.dispatchEvent(new doc.defaultView!.Event('scroll'));
+  };
+  write('reply', '{"description":"Release notes. ');
+  await until('the reply as received shows', () => shownText('Live reply'));
+  const box = shownText('Live reply')!;
+  scrollUp(box);
+  await until('Jump to latest is offered', jumpOffered);
+  write('reply', 'More about it.","files":[{"path":"skills/a/SKILL.md","text":"One');
+  await until('the first file is listed', () => /skills\/a\/SKILL\.md/.test(shownText('Files in the reply')?.textContent ?? ''));
+  assert.equal(shownText('Live reply'), box, 'the same text box, so the place is kept');
+  assert.match(box.textContent!, /More about it/);
+  assert.equal(box.scrollTop, 100);
+  button('Jump to latest').click();
+  await until('the first file shows', () => shownText('Live text of skills/a/SKILL.md'));
+  scrollUp(shownText('Live text of skills/a/SKILL.md')!);
+  await until('the file is held', jumpOffered);
+  write('reply', ' two"},{"path":"skills/a/notes.md","text":"Second"}');
+  await until('the next file is listed', () => /skills\/a\/notes\.md/.test(shownText('Files in the reply')!.textContent!));
+  assert.equal(shownText('Live text of skills/a/SKILL.md')!.textContent, 'One two');
+  assert.equal(shownText('Live text of skills/a/SKILL.md')!.scrollTop, 100);
+  button('Jump to latest').click();
+  await until('the newest file shows', () => shownText('Live text of skills/a/notes.md'));
+  button('Cancel').click();
+  await until('the Send ends', () => !doc.querySelector('[aria-label="Send progress"]'));
+});
+
 // Intent: PACK-163 and the captain's answer, both placements with a Settings choice: choosing a Live tab moves the
 // text there, adds the tab, and the choice is saved.
 test('Settings can put the live reply in a Live tab, which shows it instead of the thread and is saved', async t => {
@@ -1838,6 +1928,14 @@ test('Settings can put the live reply in a Live tab, which shows it instead of t
   assert.equal(doc.querySelector('[aria-label="Live reply"]'), null, 'the thread shows no live text');
   nav('live');
   await until('the Live tab shows the reply so far', () => doc.querySelector('[aria-label="Live reply"]')?.textContent === '{"selection":["S1"],');
+  // With the Live tab chosen, the AI Studio item keeps what was on screen there: its Live card has Open thread.
+  nav('studio');
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="new-thread"]')!.click();
+  nav('profiles');
+  nav('studio');
+  await until('the composer is still there', () => doc.querySelector('form[aria-label="New thread"]'));
+  assert.equal(doc.querySelector('[aria-label="Send progress"]'), null);
+  nav('live');
   button('Cancel').click();
   await until('the tab empties', () => /No Send is running/.test(doc.querySelector('#content')?.textContent ?? ''));
 });

@@ -57,6 +57,24 @@ if (args[0] === "--help" && mode === "hang-help") {
   if (mode === "hang") {
     record(stdin, startDescendant(false));
     setInterval(() => undefined, 1000);
+  } else if (mode === "streams-gated") {
+    // Writes only what the test has asked for, so what a status read or the window has seen decides what comes next:
+    // each file <record>.step-N holds {"delta": [kind, text]} for one more piece, or {"result": text} to finish.
+    record(stdin);
+    void (async () => {
+      for (let step = 0; ; step += 1) {
+        const file = `${process.env.CLAUDE_STAND_IN_RECORD}.step-${step}`;
+        while (!fs.existsSync(file)) await new Promise((resolve) => setTimeout(resolve, 20));
+        const next = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (next.result !== undefined) {
+          process.stdout.write(`${JSON.stringify({ ...reply(), result: next.result })}\n`);
+          return;
+        }
+        const [kind, text] = next.delta;
+        const delta = kind === "thinking" ? { type: "thinking_delta", thinking: text } : { type: "text_delta", text };
+        process.stdout.write(`${JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta } })}\n`);
+      }
+    })();
   } else if (mode.startsWith("streams")) {
     // claude's stream-json: an init line, a partial-message line per piece of the reply and the result line. Each
     // line goes out in two writes cut at its first byte inside a multi-byte character, or in its middle when it has
@@ -69,13 +87,12 @@ if (args[0] === "--help" && mode === "hang-help") {
     let out: string[] = [JSON.stringify({ type: "system", subtype: "init" })];
     if (mode === "streams-oversized") out.push(delta("text", "x".repeat(40)), delta("text", "y".repeat(40)), JSON.stringify({ ...reply(), result: "short" }));
     else if (mode === "streams-thinking-flood") {
-      for (let index = 0; index < 400; index += 1) out.push(delta("thinking", "t".repeat(200)));
+      for (let index = 0; index < 800; index += 1) out.push(delta("thinking", "t".repeat(2000)));
       out.push(delta("text", "ok"), JSON.stringify({ ...reply(), result: "ok" }));
     } else if (mode === "streams-files-hang") out.push(delta("text", '{"files":[{"path":"skills/a/SKILL.md","text":"Line one\\n"},'), delta("text", '{"path":"skills/a/notes.md","text":"Second fi'));
     else if (mode === "streams-thinking-only-hang") out.push(delta("thinking", "hmm 🤔 "));
     else if (mode === "streams-thinking-hang") out.push(delta("thinking", "hmm 🤔 "), delta("text", pieces[0]));
     else if (mode === "streams-then-hang") out.push(delta("text", pieces[0]));
-    else if (mode === "streams-two-hang") out.push(delta("text", pieces[0]), delta("text", pieces[1]));
     else {
       out.push(...pieces.map((piece) => delta("text", piece)));
       out.push(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: pieces.join("") }] } }));
@@ -84,6 +101,8 @@ if (args[0] === "--help" && mode === "hang-help") {
     const hang = mode.endsWith("-hang");
     const pause = () => new Promise((resolve) => setTimeout(resolve, 40));
     void (async () => {
+      // The flood is far over a megabyte in hundreds of lines, so it goes out at once rather than line by line.
+      if (mode === "streams-thinking-flood") return void process.stdout.write(out.map((line) => `${line}\n`).join(""));
       for (const line of out) {
         const bytes = Buffer.from(`${line}\n`, "utf8");
         const inside = bytes.findIndex((byte) => (byte & 0xc0) === 0x80);

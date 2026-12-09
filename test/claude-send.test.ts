@@ -571,11 +571,11 @@ test("the reply cap counts the reply's bytes as they arrive, not the bytes of th
   await assert.rejects(over.sending, /20 bytes/);
 });
 
-// 400 thinking events of 200 bytes are far over a 64-byte cap and a cumulative limit on the stream; only the reply counts.
+// 800 thinking events of 2,000 bytes are over 1.6 MB of stream, past the megabyte a whole stream was once limited to.
 test("a reply within its cap is accepted however much thinking surrounds it, and oversized text deltas are refused even when the final result is short", async (t) => {
   const flood = streamed(t, "streams-thinking-flood", 64);
   assert.equal((await flood.sending).text, "ok");
-  assert.equal(flood.seen.filter(([kind]) => kind === "thinking").length, 400);
+  assert.equal(flood.seen.filter(([kind]) => kind === "thinking").length, 800);
   const oversized = streamed(t, "streams-oversized", 64);
   await assert.rejects(oversized.sending, /64 bytes/);
   assert.deepEqual(oversized.seen, [["reply", "x".repeat(40)]]);
@@ -617,28 +617,64 @@ test("packdeck.send.status gives reply and thinking by offset across polls, and 
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
-test("packdeck.send.status reads the same field more than once, each read giving only what came after the last", { timeout: 150_000 }, async (t) => {
-  const { engine, record } = scratch(t, "streams-two-hang");
+// A wait that ends with the Send or the test, so a Send that never shows what is waited for fails the test instead of
+// leaving timers running.
+async function waitFor(t: import("node:test").TestContext, sending: Promise<unknown>, done: () => boolean) {
+  let ended = false;
+  void sending.then(() => { ended = true; }, () => { ended = true; });
+  while (!done()) {
+    assert.ok(!ended && !t.signal.aborted, "the Send ended, or the test was stopped, before what was waited for");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+// Intent: PACK-163, each status read gives only what came after the offsets passed, in whole characters, up to the
+// byte caps: the reply's is the Send's own, thinking's is 256 KiB, and a field that is full takes nothing more.
+// A mix draft's reply is capped at 64 KiB.
+const MIX_REPLY_BYTES = 64 * 1024;
+test("packdeck.send.status gives each new piece once, in whole characters, up to the reply and thinking byte caps", { timeout: 150_000 }, async (t) => {
+  const { engine, record } = scratch(t, "streams-gated");
   const requests = createPanelRequests(engine);
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
   const sending = requests["packdeck.send"]({ id: mix.id, agent: "claude", request: shown.sha256!, text: "Only testing skills", send: "send-1" });
-  const settled = assert.rejects(sending, /Send cancelled/);
-  const whole = '{"selection":["S1"],"name":"Testing mix"}';
+  const settled = assert.rejects(sending, new RegExp(`over ${MIX_REPLY_BYTES} bytes`));
+  t.after(() => { requests["packdeck.send.cancel"]({ send: "send-1" }); });
+  let steps = 0;
+  const write = (kind: "reply" | "thinking", text: string) => {
+    fs.writeFileSync(`${record}.tmp`, JSON.stringify({ delta: [kind, text] }));
+    fs.renameSync(`${record}.tmp`, `${record}.step-${steps++}`);
+  };
   let end = { reply: 0, thinking: 0 };
-  const reads: string[] = [];
-  const deadline = Date.now() + 100_000;
-  while (reads.join("") !== whole) {
-    assert.ok(Date.now() < deadline, `no live text, got ${JSON.stringify(reads)}`);
-    const read = requests["packdeck.send.status"]({ send: "send-1", since: end });
-    if (read.reply) reads.push(read.reply);
-    assert.equal(read.end.reply, end.reply + read.reply.length);
+  const next = async () => {
+    let read = requests["packdeck.send.status"]({ send: "send-1", since: end });
+    await waitFor(t, sending, () => {
+      read = requests["packdeck.send.status"]({ send: "send-1", since: end });
+      return Boolean(read.reply || read.thinking);
+    });
     end = read.end;
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  assert.ok(reads.length >= 2, `the reply came in ${reads.length} nonempty read(s)`);
-  endAfter(t, (JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number }).pid);
-  requests["packdeck.send.cancel"]({ send: "send-1" });
+    return read;
+  };
+  const filler = "t".repeat(256 * 1024 - 4);
+  write("thinking", filler);
+  assert.equal((await next()).thinking, filler);
+  // é takes two of the four bytes left, so 🙂 does not fit and the x after it is not let in either.
+  write("thinking", "é🙂");
+  const atCap = await next();
+  assert.deepEqual([atCap.thinking, atCap.thinkingBytes], ["é", 256 * 1024 - 2]);
+  write("thinking", "x");
+  write("reply", "héllo ");
+  const first = await next();
+  assert.deepEqual([first.reply, first.thinking, first.replyBytes], ["héllo ", "", 7]);
+  write("reply", "日本語 🙂");
+  const second = await next();
+  assert.deepEqual([second.reply, second.thinking, second.replyBytes], ["日本語 🙂", "", 21]);
+  const rest = "a".repeat(MIX_REPLY_BYTES - 21 - 4) + "🙂";
+  write("reply", rest);
+  const full = await next();
+  assert.deepEqual([full.reply === rest, full.replyBytes], [true, MIX_REPLY_BYTES]);
+  assert.deepEqual(full.end, { reply: "héllo 日本語 🙂".length + rest.length, thinking: filler.length + 1 });
+  write("reply", "!");
   await settled;
 });
 
@@ -650,8 +686,9 @@ test("a Send cancelled after only thinking keeps that thinking as a reply never 
     const shown = engine.draftRequest(mix.id, "Only testing skills");
     const sending = requests["packdeck.send"]({ id: mix.id, agent: "claude", request: shown.sha256!, text: "Only testing skills", send: "send-1" });
     const settled = assert.rejects(sending, /Send cancelled/);
-    while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
-    if (mode !== "hang") while (!requests["packdeck.send.status"]({ send: "send-1" }).thinking) await new Promise((resolve) => setTimeout(resolve, 20));
+    t.after(() => { requests["packdeck.send.cancel"]({ send: "send-1" }); });
+    await waitFor(t, sending, () => fs.existsSync(record) && fs.readFileSync(record, "utf8") !== "");
+    if (mode !== "hang") await waitFor(t, sending, () => Boolean(requests["packdeck.send.status"]({ send: "send-1" }).thinking));
     endAfter(t, (JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number }).pid);
     requests["packdeck.send.cancel"]({ send: "send-1" });
     await settled;
