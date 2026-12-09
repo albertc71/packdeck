@@ -57,22 +57,32 @@ if (args[0] === "--help" && mode === "hang-help") {
   if (mode === "hang") {
     record(stdin, startDescendant(false));
     setInterval(() => undefined, 1000);
-  } else if (mode === "streams" || mode === "streams-multibyte" || mode === "streams-then-hang") {
+  } else if (mode.startsWith("streams")) {
     // claude's stream-json: an init line, a partial-message line per piece of the reply and the result line. Each
-    // line goes out in two writes cut at a byte in its middle, so a piece with a multi-byte character is split.
+    // line goes out in two writes cut at its first byte inside a multi-byte character, or in its middle when it has
+    // none, so a character is split between writes. streams-differs ends with a result unlike the pieces; -no-result
+    // ends cleanly without one; -thinking-hang sends thinking then a first piece and stops answering; -then-hang
+    // sends one piece and stops answering.
     record(stdin);
-    const pieces = mode === "streams-multibyte" ? ["héllo ", "日本語 ", "🙂"] : ["{\"selection\":[\"S1\"],", "\"name\":\"Testing mix\"}"];
-    const lines: string[] = [JSON.stringify({ type: "system", subtype: "init" })];
-    for (const piece of pieces) lines.push(JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: piece } } }));
-    lines.push(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: pieces.join("") }] } }));
-    const hang = mode === "streams-then-hang";
-    const out = hang ? lines.slice(0, 2) : [...lines, JSON.stringify({ ...reply(), result: pieces.join("") })];
+    const pieces = mode === "streams-multibyte" ? ["héllo ", "日本語 ", "🙂"] : mode === "streams-differs" ? ["draft ", "text"] : ["{\"selection\":[\"S1\"],", "\"name\":\"Testing mix\"}"];
+    const delta = (kind: string, text: string) => JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: kind === "thinking" ? { type: "thinking_delta", thinking: text } : { type: "text_delta", text } } });
+    let out: string[] = [JSON.stringify({ type: "system", subtype: "init" })];
+    if (mode === "streams-files-hang") out.push(delta("text", '{"files":[{"path":"skills/a/SKILL.md","text":"Line one\\n"},'), delta("text", '{"path":"skills/a/notes.md","text":"Second fi'));
+    else if (mode === "streams-thinking-only-hang") out.push(delta("thinking", "hmm 🤔 "));
+    else if (mode === "streams-thinking-hang") out.push(delta("thinking", "hmm 🤔 "), delta("text", pieces[0]));
+    else if (mode === "streams-then-hang") out.push(delta("text", pieces[0]));
+    else {
+      out.push(...pieces.map((piece) => delta("text", piece)));
+      out.push(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: pieces.join("") }] } }));
+      if (mode !== "streams-no-result") out.push(JSON.stringify({ ...reply(), result: mode === "streams-differs" ? "final text" : pieces.join("") }));
+    }
+    const hang = mode.endsWith("-hang");
     const pause = () => new Promise((resolve) => setTimeout(resolve, 40));
     void (async () => {
       for (const line of out) {
-        const bytes = Buffer.from(`${line}
-`, "utf8");
-        const cut = Math.floor(bytes.length / 2);
+        const bytes = Buffer.from(`${line}\n`, "utf8");
+        const inside = bytes.findIndex((byte) => (byte & 0xc0) === 0x80);
+        const cut = inside > 0 ? inside : Math.floor(bytes.length / 2);
         process.stdout.write(bytes.subarray(0, cut));
         await pause();
         process.stdout.write(bytes.subarray(cut));

@@ -72,6 +72,7 @@ export function PanelSidebar() {
                   >
                     <Icon />
                     <span className="group-data-[collapsible=icon]:hidden">{name}</span>
+                    {id === "studio" && state.data?.liveReply !== "tab" && Object.keys(state.sending).length ? <span className="text-[11px] text-sidebar-foreground group-data-[collapsible=icon]:hidden">Sending</span> : null}
                     <span className="count ml-auto text-xs font-normal tabular-nums group-data-[collapsible=icon]:hidden">{n}</span>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
