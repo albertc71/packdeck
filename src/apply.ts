@@ -676,6 +676,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       const read = fs.readFileSync(journal.path, "utf8");
       let next = read;
       const undone: string[] = [];
+      const listRestored = new Set<string>();
       for (const entry of [...journal.entries].reverse()) {
         if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) {
           left.unshift(entry);
@@ -690,6 +691,13 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           continue;
         }
         if (plugin && path.basename(journal.path) === "config.json") undone.push(plugin);
+        const list = tomlArrayOf(entry.pointer);
+        // A list put back whole from its snapshot needs no item-by-item reversal over it.
+        if (list !== null && listRestored.has(list)) continue;
+        if (entry.pointer.startsWith("tarr-raw:")) {
+          const [section, key] = entry.pointer.slice("tarr-raw:".length).split("/");
+          if (assignmentValue(next, `[${section}]`, key) === entry.wrote) listRestored.add(`${section}/${key}`);
+        }
         next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
       }
       if (journal.backup && fs.existsSync(journal.backup)) {
@@ -2618,8 +2626,23 @@ function rememberTomlArray(state: StateFile, file: string, text: string, section
   const rawPointer = `tarr-raw:${section}/${key}`;
   const first = book.entries.find((entry) => entry.pointer === rawPointer);
   book.entries = book.entries.filter((entry) => entry !== first);
-  book.entries.push({ pointer: rawPointer, before: first?.before ?? assignmentValue(text, header, key), wrote: assignmentValue(result, header, key) });
+  // A list changed by someone between two switches is no longer what Packdeck last left, so restore must not put the
+  // earlier snapshot over it: only Packdeck's own items are taken out then.
+  const untouched = first === undefined || first.wrote === assignmentValue(text, header, key);
+  book.entries.push({ pointer: rawPointer, before: first?.before ?? assignmentValue(text, header, key), wrote: untouched ? assignmentValue(result, header, key) : DIVERGED_LIST });
   return result;
+}
+
+const DIVERGED_LIST = " changed since Packdeck wrote it";
+
+// "section/key" of the list a tarr: or tarr-key: entry belongs to, or null for any other entry.
+function tomlArrayOf(pointer: string): string | null {
+  if (pointer.startsWith("tarr-key:")) return pointer.slice("tarr-key:".length);
+  if (!pointer.startsWith("tarr:")) return null;
+  const body = pointer.slice("tarr:".length);
+  const slash = body.indexOf("/");
+  const dot = body.lastIndexOf(".", slash);
+  return `${body.slice(0, dot)}/${body.slice(dot + 1, slash)}`;
 }
 
 function undoTomlArray(text: string, pointer: string, before: string): string {
