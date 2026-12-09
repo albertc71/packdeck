@@ -8,7 +8,7 @@ import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packF
 import { readersOfRoot } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
-import { listSkillFiles } from "./skills.ts";
+import { discoverSkills, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
 import { assignmentValue, editTomlStringArray, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsEmpty, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -18,7 +18,7 @@ export const EFFECTS = [
   "Codex: start a new session",
   "Antigravity: start a new conversation",
 ];
-const GROK_EFFECT = "Grok Build: start a new session";
+export const GROK_EFFECT = "Grok Build: start a new session";
 
 const writes = Symbol("agent settings writes");
 // confirm is the check the write passed just before it, run again before the write is undone, so rollback writes a
@@ -420,6 +420,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
 }
 
 function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, verified: Verified[], notices: string[], unverified: string[] = [], profiles?: Profile[], unfinished: string[] = []): string[] {
+  let grokTouched = false;
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
   // wrote and not from the disk after; a copy holding exactly that is clean, and a copy holding anything else, a
   // changed or moved reference included, is not. No entry from the writer, or one that cannot be read, is no verified
@@ -729,9 +730,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         // Edits can add a missing final line ending; restore the backup bytes if only trailing endings differ.
         if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
       }
-      // Undoing Packdeck's entries leaves an emptied object on lines of its own, such as {\n}, so a file that held no
+      // Undoing Packdeck's entries leaves an emptied object on lines of its own, such as {
+}, so a file that held no
       // settings gets its own bytes back once nothing is left in it.
       if (journal.emptyOriginal !== undefined && jsonFileEmpty(next)) next = journal.emptyOriginal;
+      if (grokJournal && next !== read) grokTouched = true;
       commitWrite(journal.path, journal.path, next, writeOptions, read, () => confirmAntigravity(path.dirname(journal.path), state, undone));
       if (journal.created && (jsonFileEmpty(next) || ([path.join(options.homes.codex, "config.toml"), grokConfigFile(options)].some((file) => sameFile(journal.path, file)) && !next.trim()))) {
         // Removed only while it is still at its place and holds what was just written, so an edit made since is kept as
@@ -749,9 +752,12 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   });
   // Each plugin folder Packdeck published for Grok Build goes only while it is still exactly what Packdeck left there.
   for (const dest of Object.keys(state.grokPlugins ?? {})) {
+    const existed = pathExists(dest);
     const taken = removeGrokPlugin(options, state, dest);
     if (taken.notice) notices.push(taken.notice);
+    if (taken.gone && existed) grokTouched = true;
   }
+  if (grokTouched) notices.push(GROK_EFFECT);
   saveState(home, state);
   // A copy named above also appears among the still active ones; each line is said once.
   return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, verified, unverified, unfinished)])];
@@ -1891,7 +1897,9 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     // home no longer in use, makes another place than the ones above.
     for (const recorded of Object.keys(state.grokPlugins ?? {})) {
       if (path.basename(recorded) !== slug || folders.some(({ folder }) => placeKey(folder) === recorded)) continue;
-      if (there(recorded, path.dirname(recorded))) folders.push({ folder: recorded, moved: false });
+      // The route is checked from the Grok home down, so a link anywhere on the way is named, not followed.
+      const within = grokHomes.find((grokHome) => insideRoot(recorded, [grokHome])) ?? path.dirname(path.dirname(recorded));
+      if (there(recorded, within)) folders.push({ folder: recorded, moved: false });
     }
     for (const { folder, moved } of folders) {
       // What the copy holds is checked whatever its list says, since an agent runs the files, not the list.
@@ -3793,10 +3801,11 @@ function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): 
 // switch that one off too.
 // Grok switches by skill name, so a skill another folder it reads holds under that name, by its folder or by the name in
 // its SKILL.md, would go off with it.
-function unmanagedGrokSkill(homes: Homes, packs: PackRecord[], name: string): boolean {
-  const folder = homes.skillRoots.some((root) => readersOfRoot(root.id).includes("grok") && fs.existsSync(path.join(root.path, name)));
-  const named = packs.some((pack) => pack.id.startsWith("installed:") && pack.skills.some((skill) => (skill.name === name || skill.folderName === name) && skill.rootId !== undefined && readersOfRoot(skill.rootId).includes("grok")));
-  return folder || named;
+// The folders are read now, not from the last scan, since a skill added since would go off with this one.
+function unmanagedGrokSkill(homes: Homes, name: string): boolean {
+  return homes.skillRoots.some(
+    (root) => readersOfRoot(root.id).includes("grok") && (fs.existsSync(path.join(root.path, name)) || discoverSkills(root.path, `installed:${root.id}`, "", true).some((skill) => skill.name === name || skill.folderName === name)),
+  );
 }
 
 function routeSwitches(switches: SkillSwitch[], packs: PackRecord[], homes: Homes): {
@@ -3837,7 +3846,7 @@ function routeSwitches(switches: SkillSwitch[], packs: PackRecord[], homes: Home
     }
 
     if (targets.includes("grok") && library) libraryGrok.add(sw.name);
-    if (targets.includes("grok") && library && !sw.enabled && unmanagedGrokSkill(homes, packs, sw.name)) heldGrok.add(sw.name);
+    if (targets.includes("grok") && library && !sw.enabled && unmanagedGrokSkill(homes, sw.name)) heldGrok.add(sw.name);
     else if (targets.includes("grok")) {
       const prev = grokStates.get(sw.name);
       grokStates.set(sw.name, prev === undefined ? sw.enabled : prev && sw.enabled);

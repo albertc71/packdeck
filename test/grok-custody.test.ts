@@ -78,7 +78,6 @@ test("a library switch is held for a skill another Grok folder holds under that 
   engine.on(profile);
   const other = path.join(agents, "renamed-folder");
   fs.cpSync(skillFixture, other, { recursive: true });
-  engine.scan();
   const report = engine.skillSwitch("tdd", false, pack.id);
   assert.deepEqual(listed(read(), "skills", "disabled"), []);
   assert.match(report.effects.join("\n"), /another skill with that name/);
@@ -135,5 +134,5 @@ test("a hook left in a Grok copy reached through a link inside Grok's own folder
   fs.writeFileSync(path.join(copy, "hooks", "hooks.json"), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "echo hi" }] }] } }));
   const report = engine.off(profile);
   assert.ok(fs.existsSync(path.join(copy, "hooks", "hooks.json")), "an edited copy is left");
-  assert.ok(report.effects.some((line) => line.includes(copy)), `the real place is named: ${report.effects.join(" | ")}`);
+  assert.ok(report.effects.some((line) => line.includes(copy) && /hook/i.test(line)), `the real place is named: ${report.effects.join(" | ")}`);
 });
