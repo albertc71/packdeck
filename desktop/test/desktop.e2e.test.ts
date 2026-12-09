@@ -17,6 +17,7 @@ import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { LOCK_WAIT_MS, openAccounts } from "../../src/accounts.ts";
+import { CHECK_TIMEOUT_MS } from "../../src/claude-code.ts";
 import { engineFromEnv } from "../../src/engine.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
 
@@ -1526,6 +1527,11 @@ function programStandIns(root: string, env: NodeJS.ProcessEnv) {
   };
 }
 
+// The request card's first routes check, and the one Settings, Disconnect and a sign-in's end each start again, wait for
+// Claude Code to answer, up to Claude Code's own check limit, before the routes reach the panel. On a busy Windows PC
+// the Connect button after Disconnect took longer than Playwright's default 30 s to show.
+const ROUTES_CHECK_MS = CHECK_TIMEOUT_MS + 30_000;
+
 // The split Send button's menu, each route row as "label: state" with "(off)" when it cannot be picked, then Escape
 // to close it.
 async function sendMenu(page: Page): Promise<string[]> {
@@ -1573,7 +1579,7 @@ test("quitting during a Send to Claude Code started from the request card stops 
   await stageMixInWindow(page);
   const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
   // Codex and Grok Build have no sign-in, so the split button's own action is Claude Code.
-  await page.locator("[aria-label=Request]").getByRole("button", { name: "Send to Claude Code" }).click();
+  await page.locator("[aria-label=Request]").getByRole("button", { name: "Send to Claude Code" }).click({ timeout: ROUTES_CHECK_MS });
   await page.locator('[aria-label="Send progress"]').getByText(/Request sent, waiting for the reply/).waitFor({ timeout: 30_000 });
   await until("Claude Code to record its process and the one it started", Date.now() + 30_000, () => fs.existsSync(programs.record) && Boolean(JSON.parse(fs.readFileSync(programs.record, "utf8") || "{}").descendant));
   const hung = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number };
@@ -1591,7 +1597,8 @@ test("quitting during a Send to Claude Code started from the request card stops 
 // reply in the same check view as a paste; Antigravity is never offered on a review and an off route never; Settings
 // disconnects and connects Codex with its sign-in link shown as text, and says whether Claude Code and Antigravity
 // are found and signed in. The programs are stand-ins, so no real model or sign-in is used.
-test("the window sends a mix request to Claude Code, cancels a Send, keeps Antigravity off reviews, and disconnects and connects Codex in Settings", { timeout: 300_000 }, async (t) => {
+// Each of its four routes checks may wait out Claude Code's own check limit on a busy PC.
+test("the window sends a mix request to Claude Code, cancels a Send, keeps Antigravity off reviews, and disconnects and connects Codex in Settings", { timeout: 300_000 + 4 * CHECK_TIMEOUT_MS }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const programs = programStandIns(root, env);
@@ -1613,7 +1620,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   const sha256 = createHash("sha256").update(text, "utf8").digest("hex");
   assert.match((await card.textContent())!, new RegExp(`sha256 ${sha256}`));
   // Codex has a saved sign-in, so it comes first; Claude Code is signed in; Grok Build has none and Antigravity takes mixes.
-  await card.getByRole("button", { name: "Send to Codex" }).waitFor();
+  await card.getByRole("button", { name: "Send to Codex" }).waitFor({ timeout: ROUTES_CHECK_MS });
   const grokOff = "Send to Grok Build: Off: see AI connections in Settings (off)";
   assert.deepEqual(await sendMenu(page), ["Send to Codex: Ready · gpt-6.1-terra", "Send to Claude Code: Ready · sonnet", "Send to Antigravity: Ready · Antigravity chooses the model", grokOff, "Copy prompt instead"]);
   await shot(page, "send-split-button");
@@ -1690,7 +1697,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await tab(page, "Settings");
   const section = page.locator('[aria-label="AI connections"]');
   const row = (label: string) => section.locator(`tr[aria-label="${label}"]`);
-  await row("Antigravity").waitFor();
+  await row("Antigravity").waitFor({ timeout: ROUTES_CHECK_MS });
   assert.match((await row("Claude Code").textContent())!, /Found and signed in as person@example\.com/);
   assert.match((await row("Codex").textContent())!, /readyperson@example\.com/);
   assert.deepEqual(await row("Claude Code").getByRole("button").allTextContents(), []);
@@ -1701,7 +1708,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await shot(page, "settings-ai-connections");
 
   await row("Codex").getByRole("button", { name: "Disconnect" }).click();
-  await row("Codex").getByRole("button", { name: "Connect", exact: true }).waitFor();
+  await row("Codex").getByRole("button", { name: "Connect", exact: true }).waitFor({ timeout: ROUTES_CHECK_MS });
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false, "Disconnect removed the saved sign-in");
   await row("Codex").getByRole("button", { name: "Connect", exact: true }).click();
   const signIn = page.locator('[aria-label="Codex sign-in"]');
@@ -1713,7 +1720,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await signIn.getByRole("button", { name: "Cancel" }).click();
   await messages.getByText("Codex sign-in cancelled. No account was saved.").waitFor({ timeout: 30_000 });
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false, "the cancelled sign-in saved no account");
-  await row("Codex").getByRole("button", { name: "Connect", exact: true }).waitFor();
+  await row("Codex").getByRole("button", { name: "Connect", exact: true }).waitFor({ timeout: ROUTES_CHECK_MS });
 
   // With Codex disconnected, the security review request no longer offers it.
   await tab(page, "AI Studio");
