@@ -95,7 +95,7 @@ export function addMessage(home: string, id: string, message: NewMessage): void 
   const thread = readThread(home, id);
   if (!thread) return;
   const last = [...thread.messages].reverse().find((item) => item.role === "request");
-  if (message.role === "request" && last?.role === "request" && last.sha256 === message.sha256 && thread.messages.at(-1) === last) return;
+  if (message.role === "request" && last?.role === "request" && last.sha256 === message.sha256 && last.revision === (message as { revision?: string }).revision && thread.messages.at(-1) === last) return;
   thread.messages.push({ ...message, at: Date.now() } as ThreadMessage);
   thread.updatedAt = Date.now();
   save(home, thread);
