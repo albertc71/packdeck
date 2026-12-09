@@ -96,8 +96,8 @@ export interface SendRecord {
 // pasted one would be.
 export type SendStage = "starting" | "waiting" | "checking";
 
-// The one place tags are added to a skill, whether a batch edit or an Organizer Apply picks them: removals apply first,
-// then additions are normalized together with what stays.
+// Removals apply to the tags a skill already has, then additions join what stays, so a tag both added and removed
+// in one batch is kept.
 function mergeTags(existing: string[], add: string[], remove: Set<string> = new Set()): string[] {
   return normalizeTags([...existing.filter((item) => !remove.has(item.toLowerCase())), ...add]);
 }
