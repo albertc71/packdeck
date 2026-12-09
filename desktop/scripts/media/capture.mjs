@@ -320,7 +320,7 @@ async function record(page) {
   await recordScene("cli", async () => {
     const started = Date.now();
     await overlay(terminal, terminalCss);
-    // Settings opens under the terminal so its AI routes check, which waits on Claude Code, is done before the next scene.
+    // Settings opens under the terminal so its AI connections check, which waits on Claude Code, is done before the next scene.
     await section("Settings").evaluate((button) => button.click());
     await wait(700);
     for (let index = 1; index <= command.length; index++) {
@@ -336,8 +336,8 @@ async function record(page) {
 
   await recordScene("restore-and-end", async () => {
     const started = Date.now();
-    // The AI routes table fills in once Claude Code answers, which moves everything below it; scroll after that.
-    await page.locator('[aria-label="AI routes"] [role="status"]').waitFor({ state: "detached", timeout: 60_000 });
+    // The AI connections table fills in once Claude Code answers, which moves everything below it; scroll after that.
+    await page.locator('[aria-label="AI connections"] [role="status"]').waitFor({ state: "detached", timeout: 60_000 });
     const restore = page.getByRole("button", { name: "Restore settings", exact: true });
     await restore.evaluate((button) => button.scrollIntoView({ block: "center", behavior: "instant" }));
     await wait(400);

@@ -21,10 +21,10 @@ export const CLAUDE_DEFAULT_MODEL = "sonnet";
 // Each flag a Send passes. A program whose help lacks one would ignore it or refuse to start, and without
 // --tools "" the model would have its built-in tools.
 const SEND_FLAGS = ["--print", "--output-format", "--tools", "--setting-sources", "--strict-mcp-config", "--no-session-persistence", "--system-prompt", "--model"];
-const CHECK_TIMEOUT_MS = 30_000;
+export const CHECK_TIMEOUT_MS = 30_000;
 const CHECK_OUTPUT_BYTES = 4 * 1024 * 1024;
 const STOP_GRACE_MS = 2_000;
-const STOP_CONFIRM_MS = 10_000;
+export const STOP_CONFIRM_MS = 10_000;
 
 const SIGN_IN = "open Claude Code and sign in there with your Claude account (/login), then try again";
 const NOT_FOUND = "Claude Code was not found on this computer; install it, or copy the request instead";
