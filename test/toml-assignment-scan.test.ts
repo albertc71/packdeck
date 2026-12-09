@@ -142,3 +142,9 @@ test("a managed array that holds something other than strings is refused before 
   }
   assert.equal(editTomlStringArray(`[skills]\ndisabled = [ # none yet\n]\n`, "skills", "disabled", [basic("b")], []).includes('"b"'), true);
 });
+
+test("a nested empty array in a managed list is refused too", () => {
+  for (const raw of ["[[]]", '["a", []]']) {
+    assert.throws(() => editTomlStringArray(`[skills]\ndisabled = ${raw}\n`, "skills", "disabled", [basic("b")], []), /something other than strings|not supported/, raw);
+  }
+});

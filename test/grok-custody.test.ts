@@ -326,3 +326,70 @@ test("a staged copy that changed before a failed move is left and named in the e
   const left = fs.readdirSync(path.dirname(plugin)).filter((name) => name.startsWith(`.${slug}.packdeck-`));
   assert.equal(left.length, 1);
 });
+
+test("a retried restore leaves the config exactly as it was before Packdeck once the replaced folder is gone", (t) => {
+  const { engine, pack, file, read } = setup(t);
+  engine.createProfile("Other");
+  engine.addToProfile("Other", pack.id, "tdd");
+  engine.on(profile);
+  engine.on("Other");
+  const folder = path.join(path.dirname(file), "plugins", slug);
+  fs.rmSync(folder, { recursive: true, force: true });
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "mine.txt"), "mine");
+  engine.restore();
+  assert.deepEqual(listed(read(), "plugins", "enabled"), [slug]);
+  fs.rmSync(folder, { recursive: true, force: true });
+  engine.restore();
+  assert.equal(read(), CONFIG);
+});
+
+test("restore keeps a comment the person put on the header line of a table Packdeck created", (t) => {
+  const { engine, file, read } = setup(t);
+  engine.on(profile);
+  fs.writeFileSync(file, read().replace("[plugins]", "[plugins] # mine"));
+  engine.restore();
+  assert.match(read(), /\[plugins\] # mine/);
+});
+
+test("a file where Grok's plugins folder should be is not a route: nothing is published and no setting changes", (t) => {
+  const { engine, homes, file, read } = setup(t);
+  fs.writeFileSync(path.join(homes.grok, "plugins"), "not a folder");
+  engine.on(profile);
+  assert.equal(read(), CONFIG);
+  assert.equal(fs.readFileSync(path.join(homes.grok, "plugins"), "utf8"), "not a folder");
+});
+
+test("a copy that stopped part way is left and named, not deleted", (t) => {
+  const { engine } = setup(t);
+  const copy = fs.copyFileSync;
+  t.mock.method(fs, "copyFileSync", (from: fs.PathLike, to: fs.PathLike, ...rest: unknown[]) => {
+    if (String(to).includes(".packdeck-")) throw new Error("disk full");
+    return (copy as (...args: unknown[]) => void)(from, to, ...rest);
+  });
+  assert.throws(() => engine.on(profile), /disk full.*Packdeck left .*\.packdeck-/s);
+});
+
+test("restore stops when the folder is replaced after its entries were read, and changes no setting", (t) => {
+  const { root, homes, plugin, file, read } = setup(t);
+  let swap = false;
+  const engine = openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: [root],
+    registerWithCli: false,
+    beforeWrite: (written) => {
+      if (swap && path.resolve(written) === path.resolve(file)) {
+        fs.rmSync(plugin, { recursive: true, force: true });
+        fs.mkdirSync(plugin);
+        fs.writeFileSync(path.join(plugin, "mine.txt"), "mine");
+      }
+    },
+  });
+  engine.on(profile);
+  const before = read();
+  swap = true;
+  assert.throws(() => engine.restore(), /changed while Grok Build's settings were being restored/);
+  assert.equal(read(), before);
+  assert.ok(fs.existsSync(path.join(plugin, "mine.txt")));
+});

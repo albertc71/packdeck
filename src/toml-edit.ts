@@ -52,7 +52,7 @@ export function arrayIsBare(text: string, section: string, key: string): boolean
 // A table with nothing in it at all, not even a comment of the person's.
 export function tableIsBare(text: string, header: string): boolean {
   const block = findTable(text, header);
-  return block !== null && text.slice(block.headerEnd, block.end).trim() === "";
+  return block !== null && text.slice(block.start, block.headerEnd).trim() === header && text.slice(block.headerEnd, block.end).trim() === "";
 }
 
 export function tableIsEmpty(text: string, header: string): boolean {
@@ -117,7 +117,8 @@ export function editTomlStringArray(
   if (!assignment.raw.startsWith("[")) throw new Error(`${key} in [${section}] is not an array`);
   let array = assignment.raw;
   // Only strings are items Packdeck can tell apart; any other element is refused rather than written around.
-  if (array.replace(arrayToken, "").replace(/[\s,[\]]/g, "") !== "") {
+  const brackets = Array.from(array.matchAll(arrayToken), ([token]) => token).filter((token) => token === "[" || token === "]").length;
+  if (brackets !== 2 || array.replace(arrayToken, "").replace(/[\s,[\]]/g, "") !== "") {
     throw new Error(`${key} in [${section}] holds something other than strings, which Packdeck does not edit`);
   }
   // Every copy of a removed value goes, so none is left behind to keep the item on.
