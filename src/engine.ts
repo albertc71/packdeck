@@ -756,6 +756,7 @@ export function openEngine(options: EngineOptions) {
         options.homes.codex,
         options.homes.gemini,
         options.homes.grok,
+        ...(options.homes.pi ? [options.homes.pi] : []),
         ...options.homes.skillRoots.map((r) => path.resolve(r.path)),
       ];
       if (existingRoots.some((root) => pathsOverlap(resolved, root))) {
@@ -1074,7 +1075,7 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: Ne
 // The engine options the environment and the settings give. settingsRoots keeps the homes before the settings' own
 // skill folders are added, so Restore can add the folders the settings name when it reads them under its lock.
 function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: PackdeckSettings, network?: NetworkOptions): EngineOptions {
-  const allowRootsOf = (homes: Homes) => [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...homes.skillRoots.map((root) => root.path)];
+  const allowRootsOf = (homes: Homes) => [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...(homes.pi ? [homes.pi] : []), ...homes.skillRoots.map((root) => root.path)];
   const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
   return {
     home: homes.packdeck,

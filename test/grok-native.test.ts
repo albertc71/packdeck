@@ -27,7 +27,7 @@ function setup(t: TestContext, config?: string) {
   fs.mkdirSync(homes.grok, { recursive: true });
   const file = path.join(homes.grok, "config.toml");
   if (config !== undefined) fs.writeFileSync(file, config);
-  return { root, homes, engine, file, plugin: path.join(homes.grok, "plugins", slug), read: () => fs.readFileSync(file, "utf8") };
+  return { root, homes, engine, pack, file, plugin: path.join(homes.grok, "plugins", slug), read: () => fs.readFileSync(file, "utf8") };
 }
 
 test("switching a profile on publishes its plugin to Grok's plugins folder and lists it as enabled, in the person's own layout", (t) => {
@@ -76,14 +76,14 @@ test("a plugin folder Packdeck did not publish is left as it is, and Grok's conf
 });
 
 test("a plugins folder that is a link leading outside Packdeck's folders is refused", (t) => {
-  const { engine, homes, root } = setup(t, "[cli]\ninstaller = 'internal'\n");
+  const { engine, homes, read } = setup(t, "[cli]\ninstaller = 'internal'\n");
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-outside-"));
   t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
   fs.symlinkSync(outside, path.join(homes.grok, "plugins"), process.platform === "win32" ? "junction" : "dir");
   const report = engine.on(profile);
   assert.deepEqual(fs.readdirSync(outside), []);
-  assert.match(report.effects.join("\n"), /outside the folders Packdeck writes to/);
-  assert.ok(root);
+  assert.match(report.effects.join("\n"), /outside Grok Build's own folder/);
+  assert.equal(read(), "[cli]\ninstaller = 'internal'\n");
 });
 
 test("a plugin folder someone edited after Packdeck published it is not removed", (t) => {
@@ -132,7 +132,7 @@ test("Pi's skills are switched off with a -folder entry in its settings.json, le
   assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).skills, []);
 });
 
-test("every harness that reads ~/.agents/skills is registered as a reader, so a plugin never repeats it", () => {
+test("the registry lists every harness that reads ~/.agents/skills, in the order Packdeck reports them", () => {
   assert.deepEqual(readersOfRoot("agents"), ["codex", "antigravity", "grok", "pi", "copilot", "kimi", "opencode"]);
   assert.deepEqual(HARNESSES.filter((spec) => spec.infinitary).map((spec) => spec.id), ["claude", "codex", "antigravity", "grok", "pi", "copilot", "kimi", "opencode"]);
 });
@@ -142,8 +142,14 @@ test("the harness report finds each harness by its own folders and marks shared 
   fs.mkdirSync(path.join(path.dirname(homes.grok), ".copilot", "skills"), { recursive: true });
   const reports = harnessReports(homes);
   const copilot = reports.find((item) => item.id === "copilot")!;
-  assert.equal(copilot.present, true);
-  assert.deepEqual(copilot.roots.map((root) => [root.id, root.shared]), [["copilot", false], ["agents", true]]);
-  assert.equal(reports.find((item) => item.id === "opencode")!.present, false);
-  assert.equal(reports.find((item) => item.id === "grok")!.present, true);
+  assert.equal(copilot.folderFound, true);
+  assert.deepEqual(copilot.roots.map((root) => [root.id, root.shared, root.switch]), [["copilot", false, "folders"], ["agents", true, "folders"]]);
+  assert.equal(reports.find((item) => item.id === "opencode")!.folderFound, false);
+  assert.equal(reports.find((item) => item.id === "grok")!.folderFound, true);
+  // Antigravity switches only its own folder by settings; the shared root it reads is moved.
+  assert.deepEqual(reports.find((item) => item.id === "antigravity")!.roots.map((root) => [root.id, root.switch]), [["agents", "folders"], ["gemini", "settings"]]);
+  // Another harness reading Claude's folder does not hide that Claude's own folder is there.
+  fs.mkdirSync(path.join(path.dirname(homes.grok), ".claude", "skills"), { recursive: true });
+  assert.equal(harnessReports(homes).find((item) => item.id === "claude")!.folderFound, true);
+  assert.ok(readersOfRoot("config-agents").includes("kimi"), "Kimi's ~/.config/agents/skills is a registered root");
 });

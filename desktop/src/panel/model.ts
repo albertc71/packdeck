@@ -106,10 +106,9 @@ export const request = (name: string, input?: unknown) => window.packdeckRequest
 
 export const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`
 
-// The engine reports each agent's reload step as "Agent: run …" or "Agent: start a …", and the three agents Packdeck
+// The engine reports each agent's reload step as "Agent: run …" or "Agent: start a …", and the four agents Packdeck
 // switches get a chip each. Other lines it starts with an agent's name, such as a Codex plugin it cannot manage,
-// are long warnings that go to the plain notice, where they wrap. The sidebar always shows Grok as Installed-only,
-// so the engine's fixed Grok line is not repeated.
+// are long warnings that go to the plain notice, where they wrap.
 export const RELOAD_AGENTS = ["Claude Code", "Codex", "Antigravity", "Grok Build"]
 export function report(result: any): { reload: Reload[]; notice: string } {
   const value = result?.report ?? result

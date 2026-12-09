@@ -25,6 +25,7 @@ const SKILL_ROOT_SPECS: SkillRootSpec[] = [
   { id: "copilot", relPath: [".copilot", "skills"], envVar: "PACKDECK_COPILOT_SKILLS" },
   { id: "kimi", relPath: [".kimi", "skills"], envVar: "PACKDECK_KIMI_SKILLS" },
   { id: "kimi-code", relPath: [".kimi-code", "skills"], envVar: "PACKDECK_KIMI_CODE_SKILLS" },
+  { id: "config-agents", relPath: [".config", "agents", "skills"], envVar: "PACKDECK_CONFIG_AGENTS_SKILLS" },
   { id: "opencode", relPath: [".config", "opencode", "skills"], envVar: "PACKDECK_OPENCODE_SKILLS" },
 ];
 
@@ -38,7 +39,7 @@ export function harnessesForRoot(rootId: string): HarnessId[] {
 }
 
 export function configHarnessesForRoot(packId: string): HarnessId[] {
-  if (!packId.startsWith("installed:")) return ["claude", "codex", "antigravity"];
+  if (!packId.startsWith("installed:")) return ["claude", "codex", "antigravity", "grok"];
   const rootId = packId.slice("installed:".length);
   return rootConfigHarnesses(rootId);
 }
@@ -49,7 +50,7 @@ export function skillRootMeta(skill: { packId: string; rootId?: string; harnesse
   configHarnesses: HarnessId[];
 } {
   const rootId = skill.rootId ?? (skill.packId.startsWith("installed:") ? skill.packId.slice("installed:".length) : "library");
-  const harnesses = skill.harnesses ?? (skill.packId.startsWith("installed:") ? harnessesForRoot(rootId) : ["claude", "codex", "antigravity"]);
+  const harnesses = skill.harnesses ?? (skill.packId.startsWith("installed:") ? harnessesForRoot(rootId) : ["claude", "codex", "antigravity", "grok"]);
   const configHarnesses = configHarnessesForRoot(skill.packId);
   return { rootId, harnesses, configHarnesses };
 }

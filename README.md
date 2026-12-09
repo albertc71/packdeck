@@ -89,14 +89,17 @@ The `packdeck` command and the desktop app share the same engine.
 
 Profiles stack: each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack.
 
-`packdeck harnesses` lists every harness Packdeck knows (the eight Infinitary harnesses plus Cursor), whether it is on this computer, the skill folders it reads and how a skill is switched for it. A folder several harnesses read, such as `~/.agents/skills`, is marked shared: it holds one copy that each of them loads, so Packdeck never adds a second copy of its skills anywhere those harnesses read.
+`packdeck harnesses` lists every harness Packdeck knows (the eight Infinitary harnesses plus Cursor), whether its own folder is found on this computer (Packdeck does not look for the program), the skill folders it reads and, for each, whether a skill is switched off through the harness's settings or by moving the folder. A folder several harnesses read, such as `~/.agents/skills`, is marked shared: it holds one copy that each of them loads. This version only records which harnesses share each folder; a profile's plugin can still carry a skill a harness already reads from a shared folder, and keeping that from loading twice is a later step.
 
 Grok Build is switched natively. When a profile is on, Packdeck copies the profile's plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`; when it is off, the folder goes and the name moves to `[plugins].disabled`. A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
 
 - Packdeck takes part in Grok only when its home folder exists.
 - A plugin folder Packdeck did not publish, one that is a link, or a `plugins` folder that links outside Packdeck's folders is left as it is and named; Packdeck does not enable it.
 - A folder Packdeck published is replaced or removed only while it still matches what Packdeck recorded. One edited by hand is left.
-- `config.toml` edits change only the items named, in place: layout, comments, line endings and single-quoted entries stay as they were.
+- `config.toml` edits change only the items named, in place: layout, comments, line endings and single-quoted entries stay as they were. A file that writes `[plugins]` or `[skills]` as a dotted key or an inline table is not edited, and the switch stops. Restore puts a list back byte for byte while it is still as Packdeck left it; after a later edit it undoes only Packdeck's own items.
+- Packdeck rereads `config.toml` just before it writes, so an edit landing in that last moment can still be lost.
+- A folder is replaced only after a copy of the new one is complete; the old one is kept aside until the switch's settings are written, and put back if that fails.
+- Packdeck publishes only inside `$GROK_HOME`; a `plugins` link that leads anywhere else, even into another folder Packdeck writes to, is refused. A hook or tool server left in a Grok copy after its yes is taken back is named, as for the other agents.
 
 ### How a skill is switched
 
@@ -433,8 +436,8 @@ This mark keeps an agent from saving its own draft as one of its ordinary steps;
 A profile that holds a pack whole also carries the pack's plugin parts. One generated plugin folder serves every agent, and each agent reads the parts it knows:
 
 - Commands go to Claude Code as commands; Codex and Antigravity get each command as a skill.
-- Subagents go to Claude Code and Antigravity.
-- Hooks and tool servers go to Claude Code, Codex and Antigravity only after their own yes, typed in a terminal with `packdeck parts allow <part-id>`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts, so a change to any of them needs a new yes.
+- Subagents go to Claude Code, Antigravity and Grok Build.
+- Hooks and tool servers go to Claude Code, Codex, Antigravity and Grok Build only after their own yes, typed in a terminal with `packdeck parts allow <part-id>`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts, so a change to any of them needs a new yes.
 - Packdeck refuses a part that starts through a package runner or runs a program that is neither inside the pack nor installed on this computer.
 
 A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify.
