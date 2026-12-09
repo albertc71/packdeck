@@ -506,3 +506,89 @@ test("a switch after a partial restore does not make the left-over item part of 
   engine.restore();
   assert.equal(read(), CONFIG);
 });
+
+// Intent: whatever settings writes fail and in whatever order switches and Restore are retried, a refused write changes
+// nothing of Grok's, settings never name a published plugin without its folder, and once writes succeed again Restore
+// gives back the original bytes and removes every folder Packdeck made.
+// Bounded check: every order of three steps out of switching either profile on, switching one off and Restore, each with
+// the settings write succeeding or refused, then one Restore that succeeds.
+const STEPS = ["on", "on other", "off", "restore"].flatMap((action) => [false, true].map((refused) => ({ action, refused })));
+const ORIGINAL = `${CONFIG}\n[plugins]\ndisabled = [\n  'x', # mine\n  "pd-other"\n]\n`;
+type Step = (typeof STEPS)[number];
+
+function runOrder(t: TestContext, order: Step[], trace?: string[]): void {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-orders-"));
+  try {
+    const homes = defaultHomes(root);
+    const file = path.join(homes.grok, "config.toml");
+    let refuse = false;
+    const engine = openEngine({
+      home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false,
+      beforeWrite: (target) => {
+        if (refuse && path.resolve(target) === path.resolve(file)) throw new Error("settings write refused");
+      },
+    });
+    const pack = engine.add(packFixture);
+    for (const name of [profile, "Other"]) {
+      engine.createProfile(name);
+      engine.addToProfile(name, pack.id, "tdd");
+    }
+    fs.mkdirSync(homes.grok, { recursive: true });
+    fs.writeFileSync(file, ORIGINAL);
+    const plugins = path.join(homes.grok, "plugins");
+    const journal = path.join(homes.packdeck, "state.json");
+    const state = () => (fs.existsSync(journal) ? JSON.parse(fs.readFileSync(journal, "utf8")) : {});
+    const folders = () => (fs.existsSync(plugins) ? fs.readdirSync(plugins).sort() : []);
+    const grok = () => ({ settings: fs.readFileSync(file, "utf8"), folders: folders(), record: state().grokPlugins ?? {} });
+    const seen = trace ? events(t, file) : [];
+    for (const [at, step] of order.entries()) {
+      const before = grok();
+      const label = `step ${at + 1}: ${step.action}${step.refused ? " with the settings write refused" : ""}`;
+      refuse = step.refused;
+      let failed = false;
+      try {
+        if (step.action === "off") engine.off(profile);
+        else if (step.action === "restore") engine.restore();
+        else engine.on(step.action === "on" ? profile : "Other");
+      } catch (error) {
+        assert.match(String(error), /settings write refused/, label);
+        failed = true;
+      }
+      refuse = false;
+      trace?.push(`${label}${failed ? " (failed)" : ""}`, ...seen.splice(0));
+      const after = grok();
+      if (failed) assert.deepEqual(after, before, `${label}: a refused write changed something of Grok's`);
+      assert.deepEqual(after.folders.filter((name) => name.includes(".packdeck-")), [], `${label}: a staging folder was left`);
+      for (const name of listed(after.settings, "plugins", "enabled")) assert.ok(after.folders.includes(name), `${label}: settings name ${name} without its folder`);
+    }
+    engine.restore();
+    assert.deepEqual(grok(), { settings: ORIGINAL, folders: [], record: {} }, "after the last Restore");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("every order of three switches and restores, with refused settings writes, keeps Grok's settings and folders consistent", (t) => {
+  // All 512 orders take about half an hour on Windows, so the suite runs those that start from a profile switched on and
+  // then refuse a write; PACKDECK_ALL_ORDERS=1 runs the whole bound.
+  const all = process.env.PACKDECK_ALL_ORDERS === "1";
+  const firsts = all ? STEPS : STEPS.filter((step) => step.action === "on" && !step.refused);
+  const seconds = all ? STEPS : STEPS.filter((step) => step.refused);
+  let ran = 0;
+  for (const first of firsts) {
+    for (const second of seconds) {
+      for (const third of STEPS) {
+        const order = [first, second, third];
+        try {
+          runOrder(t, order);
+        } catch (error) {
+          const trace: string[] = [];
+          assert.throws(() => runOrder(t, order, trace));
+          assert.fail(`${String(error)}\nreplayed against the real writes:\n${trace.join("\n")}`);
+        }
+        ran += 1;
+      }
+    }
+  }
+  assert.equal(ran, all ? STEPS.length ** 3 : 32);
+});
