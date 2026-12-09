@@ -699,14 +699,14 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         }
       }
       for (const entry of [...journal.entries].reverse()) {
-        if (grokJournal && foreign.size > 0 && /^tarr(?:-raw|-key)?:plugins[./]/.test(entry.pointer)) {
+        if (grokJournal && foreign.size > 0 && /^(?:tarr(?:-raw|-key)?:plugins[./]|toml-present:\[plugins\]$)/.test(entry.pointer)) {
           const slug = /^tarr:plugins\.(?:enabled|disabled)\/(.+)$/.exec(entry.pointer)?.[1];
           // A plugin's own entries stay on record, so a later restore can finish once its folder is Packdeck's or gone.
           // The whole-list snapshot does not: once other plugins' items are undone it no longer describes the list, so
           // a retry must undo item by item rather than put it over an edit the person makes meanwhile.
-          if (slug !== undefined && foreign.has(slug)) left.unshift(entry);
-          if (slug === undefined || foreign.has(slug)) continue;
-          if (entry.pointer.startsWith("tarr-raw:") || entry.pointer.startsWith("tarr-key:")) continue;
+          const snapshot = entry.pointer.startsWith("tarr-raw:");
+          if (slug === undefined ? !snapshot : foreign.has(slug)) left.unshift(entry);
+          if (slug === undefined ? snapshot : foreign.has(slug)) continue;
         }
         if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) {
           left.unshift(entry);
@@ -2500,7 +2500,7 @@ function pathExists(target: string): boolean {
   } catch (error) {
     // Only a name that is not there is absent; one that cannot be read is unchecked, so it counts as taken.
     const code = (error as NodeJS.ErrnoException).code;
-    return code !== "ENOENT" && code !== "ENOTDIR";
+    return code !== "ENOENT";
   }
 }
 
@@ -2512,6 +2512,12 @@ function grokPluginsFolder(options: ApplyOptions): { folder: string } | { refusa
   if (folder === null) return { refusal: `${plugins} is a link that leads nowhere or cannot be read` };
   if (!insideRoot(folder, [placeKey(options.homes.grok)])) return { refusal: `${plugins} is a link to ${folder}, outside Grok Build's own folder` };
   if (!insideRoot(folder, options.allowRoots.map(placeKey))) return { refusal: `${plugins} is a link to ${folder}, outside the folders Packdeck writes to` };
+  // A missing folder is fine, but a file where a folder should be, in it or above it, is not a verified route.
+  try {
+    if (!fs.statSync(folder).isDirectory()) return { refusal: `${folder} is not a folder` };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { refusal: `${folder} cannot be checked: ${errorMessage(error)}` };
+  }
   return { folder };
 }
 
@@ -2600,10 +2606,13 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
     state.grokPlugins = { ...state.grokPlugins, [key]: record! };
     return null;
   } finally {
-    // A staged copy that changed after it was checked is not Packdeck's to delete.
-    const now = madeId !== undefined && pathExists(stage) ? antigravityCopy(stage) : null;
-    if (now && now.identity === madeId && (staged === null || sameCustody(now, staged))) removeTree(stage, true);
-    else if (madeId !== undefined && pathExists(stage)) changes.stages.push(`Packdeck left ${stage}: it could not be shown to be the copy Packdeck staged`);
+    // Only a stage whose identity and contents are the recorded ones is deleted; one whose contents cannot be shown to be
+    // Packdeck's, a half-made copy included, is left and named.
+    if (pathExists(stage)) {
+      const now = antigravityCopy(stage);
+      if (staged !== null && now !== null && now.identity === madeId && sameCustody(now, staged)) removeTree(stage, true);
+      else changes.stages.push(`Packdeck left ${stage}: it could not be shown to be the copy Packdeck staged`);
+    }
   }
 }
 
