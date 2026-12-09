@@ -150,6 +150,9 @@ test("the Library Organizer sends names, bounded descriptions and fingerprints, 
   assert.throws(() => check({ tags: [], duplicates: [], drift: [], extra: 1 }), /has a key other than/);
   assert.throws(() => check({ tags: [{ id: idOf(target), add: ["a"] }, { id: idOf(target), add: ["b"] }], duplicates: [], drift: [] }), /names a skill twice/);
   assert.throws(() => engine.organizerCheck({ tags: [], duplicates: [], drift: [] }, sha("stale"), 0, request.snapshot), /library changed since the request was shown/);
+  // Intent: a reviewed later batch that has vanished is a changed library, not a missing page.
+  assert.throws(() => engine.organizerCheck({ tags: [], duplicates: [], drift: [] }, request.sha256, 3, request.snapshot), /library changed since the request was shown/);
+  assert.throws(() => engine.organizerApply([{ key: target, add: ["testing"] }], request.sha256, 3, request.snapshot), /library changed since the request was shown/);
 
   // The Send is bound to the sha256 shown and takes the reply through the same strict reading.
   const answer = { tags: [{ id: idOf(target), add: ["testing", "workflow"] }], duplicates: [], drift: [{ ids: [idOf(target), idOf(keyOf(second, "tdd"))], why: "Two versions of tdd" }] };
