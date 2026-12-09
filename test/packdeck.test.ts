@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { loadProfiles, parseSource, saveProfiles } from "../src/store.ts";
+import { tomlStringArrayItems } from "../src/toml-edit.ts";
 import type { Homes } from "../src/types.ts";
 import { localGitTransport } from "./local-git-transport.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -169,7 +170,10 @@ test("two on profiles write both plugins and leave an off profile and unmanaged 
   const grok = fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8");
   assert.match(grok, /# grok comment stays/);
   assert.match(grok, /installer = "internal"/);
-  assert.doesNotMatch(grok, /pd-daily-mix|pd-matt-pocock/);
+  assert.deepEqual(tomlStringArrayItems(grok, "plugins", "enabled").map((item) => item.value), ["pd-daily-mix", "pd-matt-pocock"]);
+  assert.deepEqual(tomlStringArrayItems(grok, "plugins", "disabled").map((item) => item.value), []);
+  assert.ok(fs.existsSync(path.join(homes.grok, "plugins", "pd-daily-mix", ".claude-plugin", "plugin.json")));
+  assert.equal(fs.existsSync(path.join(homes.grok, "plugins", "pd-parked")), false);
   assert.match(calls.join("\n"), /claude plugin enable pd-matt-pocock@packdeck/);
   assert.match(calls.join("\n"), /agy plugin enable pd-daily-mix/);
   assert.doesNotMatch(calls.join("\n"), /grok plugin/);
@@ -739,7 +743,8 @@ test("Claude settings use a directory marketplace and do not rewrite the plugin 
   const state = JSON.parse(fs.readFileSync(path.join(homes.packdeck, "state.json"), "utf8"));
   const codexBackup = state.files[path.join(homes.codex, "config.toml")].backup;
   assert.equal(fs.readFileSync(codexBackup, "utf8"), fs.readFileSync(path.join(fixtures, "settings", "codex-config.toml"), "utf8"));
-  assert.equal(state.files[path.join(homes.grok, "config.toml")], undefined);
+  const grokBackup = state.files[path.join(homes.grok, "config.toml")].backup;
+  assert.equal(fs.readFileSync(grokBackup, "utf8"), fs.readFileSync(path.join(fixtures, "settings", "grok-config.toml"), "utf8"));
 });
 
 test("restore keeps a later entry in a section Packdeck created and a plugin note that was already there", (t) => {
