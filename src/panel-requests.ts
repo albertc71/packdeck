@@ -1,4 +1,5 @@
 import os from "node:os";
+import { startsProgram } from "./ai-programs.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
 import { EFFECTS } from "./apply.ts";
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
@@ -8,6 +9,45 @@ import type { RequestAsk } from "./threads.ts";
 import type { HarnessId } from "./types.ts";
 
 type Engine = ReturnType<typeof engineFromEnv>;
+
+// Counts the AI work that can run a program of its own, as startsProgram says, from before its program can start
+// until the work has finished stopping. changed hears each time whether any runs, or a stop that could not be
+// confirmed is kept, changes. The desktop engine process passes that on as it happens, so the main process still
+// knows whether a program may run after the engine process itself is gone.
+function programCount(kept: () => boolean, changed: (running: boolean) => void) {
+  let count = 0;
+  let last = false;
+  const report = () => {
+    const now = count > 0 || kept();
+    if (now !== last) changed((last = now));
+  };
+  const begin = (): (() => void) => {
+    count++;
+    report();
+    return () => {
+      count--;
+      report();
+    };
+  };
+  return {
+    begin,
+    // Counts start's work until the promise it returns settles; an error start throws at once ends it at once.
+    counted<T>(start: () => Promise<T>): Promise<T> {
+      const finished = begin();
+      let running: Promise<T>;
+      try {
+        running = start();
+      } catch (error) {
+        finished();
+        throw error;
+      }
+      running.then(finished, finished);
+      return running;
+    },
+  };
+}
+
+type Counted = ReturnType<typeof programCount>["counted"];
 
 // The panel asks in single requests, so a sign-in is a session: start answers with the link or device code,
 // paste hands over an address from the browser, wait answers once the account is saved, cancel stops it.
@@ -95,7 +135,7 @@ function requestMessage(request: unknown, ask: RequestAsk, draft: string | undef
 // The panel asks in single requests, so staging an import is a session too: start answers with the draft id as soon
 // as the folder exists, wait answers with the staged draft. A quit cancels each import still running and waits for
 // it to stop, so a wait never holds the quit for the length of a download.
-function importSessions(engine: Engine) {
+function importSessions(engine: Engine, counted: Counted) {
   const running = new Map<string, Promise<unknown>>();
   return {
     start(source: string, entry?: string): Promise<unknown> {
@@ -103,13 +143,13 @@ function importSessions(engine: Engine) {
         let id: string | null = null;
         let settled: Promise<unknown> | undefined;
         // The engine names the draft before its first wait, so this can run before stageImport has returned.
-        const done = engine.stageImport(source, (started) => {
+        const done = counted(() => engine.stageImport(source, (started) => {
           id = started;
           if (settled) running.set(started, settled);
           resolve({ id: started });
           engine.threads.create(started, "import", entry ? `${source} (${entry})` : source);
           engine.threads.add(started, { role: "event", text: "Staging started" });
-        }, entry);
+        }, entry));
         settled = done.catch(() => undefined);
         if (id !== null) running.set(id, settled);
         done.then((draft) => {
@@ -133,28 +173,34 @@ function importSessions(engine: Engine) {
   };
 }
 
-export function createPanelRequests(engine = engineFromEnv()) {
+// programs hears whether a program AI work started may still run, as programCount says, before any such program
+// starts.
+export function createPanelRequests(engine = engineFromEnv(), options: { programs?: (running: boolean) => void } = {}) {
+  // Kept for the quit whenever it comes, even after its Send has already answered: a program may still run.
+  let unconfirmed: StopNotConfirmed | null = null;
+  const programs = programCount(() => unconfirmed !== null, options.programs ?? (() => undefined));
   const signIns = signInSessions(engine);
-  const imports = importSessions(engine);
+  const imports = importSessions(engine, programs.counted);
   const sends = new Map<AbortController, Promise<unknown>>();
   // A Send the panel named, so its Cancel stops that Send alone and leaves the draft for another try.
   const named = new Map<string, AbortController>();
   // The stage each named Send has reached, for packdeck.send.status.
   const stages = new Map<string, SendStage>();
-  // Kept for the quit whenever it comes, even after its Send has already answered: a program may still run.
-  let unconfirmed: StopNotConfirmed | null = null;
-  async function tracked<T>(work: (signal: AbortSignal) => Promise<T>, name?: string): Promise<T> {
+  async function tracked<T>(name: string, input: unknown, work: (signal: AbortSignal) => Promise<T>, send?: string): Promise<T> {
     const controller = new AbortController();
-    if (name !== undefined) named.set(name, controller);
-    const running = work(controller.signal);
-    sends.set(controller, running.catch((error) => {
-      if (error instanceof StopNotConfirmed) unconfirmed ??= error;
-    }));
+    if (send !== undefined) named.set(send, controller);
+    const finished = startsProgram(name, input) ? programs.begin() : () => undefined;
     try {
+      const running = work(controller.signal);
+      // Attached before the await below, so a stop that could not be confirmed is kept before finished reports.
+      sends.set(controller, running.catch((error) => {
+        if (error instanceof StopNotConfirmed) unconfirmed ??= error;
+      }));
       return await running;
     } finally {
       sends.delete(controller);
-      if (name !== undefined && named.get(name) === controller) named.delete(name);
+      if (send !== undefined && named.get(send) === controller) named.delete(send);
+      finished();
     }
   }
   // Each pasted or sent reply is kept on its thread whether the engine takes it or refuses it, with the reason.
@@ -265,7 +311,7 @@ export function createPanelRequests(engine = engineFromEnv()) {
     },
     "packdeck.prompts": ({ id }: { id?: string } = {}) => engine.prompts(id),
     // Asks the installed Claude Code, so a quit stops it as it stops a Send.
-    "packdeck.routes": () => tracked((signal) => engine.routes(signal)),
+    "packdeck.routes": () => tracked("packdeck.routes", {}, (signal) => engine.routes(signal)),
     "packdeck.account.list": () => engine.accounts(),
     "packdeck.account.disconnect": ({ id }: { id: string }) => engine.disconnect(id),
     // Starts a sign-in and answers with its first event: the ChatGPT link or the Grok device code.
@@ -283,7 +329,7 @@ export function createPanelRequests(engine = engineFromEnv()) {
       const kind: ReplyKind = review ?? "reply";
       let reply: string | null = null;
       try {
-        const result = await tracked((signal) => engine.send(id, {
+        const result = await tracked("packdeck.send", { agent }, (signal) => engine.send(id, {
           agent, sha256: request, text, fix, review, model, signal,
           onStage: (stage) => { if (send !== undefined) stages.set(send, stage); },
           onReply: (text) => { reply = text; },
@@ -306,7 +352,7 @@ export function createPanelRequests(engine = engineFromEnv()) {
     },
     "packdeck.send.status": ({ send }: { send: string }) => ({ stage: stages.get(send) ?? null }),
     // Asks the installed Antigravity program whether it is signed in, so a quit stops it as it stops a Send.
-    "packdeck.account.antigravity": () => tracked((signal) => engine.antigravityStatus(signal)),
+    "packdeck.account.antigravity": () => tracked("packdeck.account.antigravity", {}, (signal) => engine.antigravityStatus(signal)),
     // Asked when the app quits: a Send, sign-in or import stops at once and applies nothing. The answer comes only
     // after each has finished stopping, so the quit never ends one halfway through writing an account or
     // draft; settings changes, which must not be cut off, keep the quit waiting on their own. When Packdeck

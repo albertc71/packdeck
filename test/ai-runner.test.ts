@@ -1560,7 +1560,7 @@ test("packdeck account connect codex ends when its input ends while the return p
   assert.equal(fs.existsSync(path.join(root, "accounts", "codex.json")), false);
 });
 
-test("the panel reports a taken ChatGPT return port and quitting stops a running Send and sign-in", async (t) => {
+test("the panel reports a taken ChatGPT return port, quitting stops a running Send and sign-in, and neither makes the panel say a program may run", async (t) => {
   const { homes, accountsHome } = scratch(t);
   let held = false;
   const provider = await providerStandIn({
@@ -1569,13 +1569,18 @@ test("the panel reports a taken ChatGPT return port and quitting stops a running
   });
   t.after(provider.close);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
-  const requests = createPanelRequests(engine);
+  // Whether a program AI work started may still run, as the desktop engine process passes it to the main process for a
+  // quit after the engine process stopped. A sign-in and a Send through a Packdeck sign-in are calls the engine makes
+  // itself, which end with it, so they never say one may.
+  const reports: boolean[] = [];
+  const requests = createPanelRequests(engine, { programs: (running) => reports.push(running) });
   const blocker = net.createServer();
   await new Promise<void>((resolve) => blocker.once("error", () => resolve()).listen(1455, "127.0.0.1", resolve));
   t.after(() => blocker.close());
   const codex = await requests["packdeck.account.connect"]({ route: "codex" });
   assert.equal(codex.portBusy, true);
   assert.equal(codex.event.event, "link");
+  assert.deepEqual(reports, []);
   requests["packdeck.account.connect.cancel"]({ session: codex.session });
   await assert.rejects(requests["packdeck.account.connect.wait"]({ session: codex.session }), /sign-in cancelled/);
 
@@ -1585,6 +1590,7 @@ test("the panel reports a taken ChatGPT return port and quitting stops a running
   const sending = requests["packdeck.send"]({ id: mix.id, agent: "codex", request: shown.sha256!, text: "Only testing skills" });
   const grok = await requests["packdeck.account.connect"]({ route: "grok" });
   while (!held) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(reports, []);
   const stoppedAt = Date.now();
   const settled: string[] = [];
   sending.catch(() => settled.push("send"));
@@ -1592,6 +1598,7 @@ test("the panel reports a taken ChatGPT return port and quitting stops a running
   // The quit goes ahead once stop-ai answers, so by then both must have finished stopping.
   assert.deepEqual(await requests["packdeck.stop-ai"](), { stopped: true });
   assert.deepEqual(settled.sort(), ["grok", "send"]);
+  assert.deepEqual(reports, []);
   await assert.rejects(sending, /Send cancelled/);
   await assert.rejects(requests["packdeck.account.connect.wait"]({ session: grok.session }), /sign-in cancelled/);
   assert.ok(Date.now() - stoppedAt < 2000);
