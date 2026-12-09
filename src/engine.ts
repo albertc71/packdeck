@@ -1,12 +1,16 @@
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { apply, clashes, restore, type ApplyOptions } from "./apply.ts";
+import { activeCopies, activeLine, apply, clashes, discoverTakeovers, restore, stillActive, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
+import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
-import { configHarnessesForRoot, homesFromEnv, packDir, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
-import { quarantineSkill, restoreQuarantinedSkill } from "./quarantine.ts";
+import { quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
+import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
+import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
+import { packParts, shownEntries, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
   commandLimit,
@@ -18,6 +22,7 @@ import {
   fileStep,
   loadPacks,
   loadProfiles,
+  profilesVersion,
   loadQuarantine,
   loadSettings,
   loadState,
@@ -32,6 +37,7 @@ import {
   saveSwitches,
   scanInstalled,
   StopNotConfirmed,
+  type PackdeckSettings,
 } from "./store.ts";
 import type { AgentId, ApplyReport, HarnessId, Homes, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 import { withWriteLock } from "./transaction.ts";
@@ -62,6 +68,8 @@ export interface EngineOptions extends ApplyOptions {
   claude?: ClaudeProgram;
   // How imports reach the internet; tests hand in a local transport, everything else uses the real one.
   network?: NetworkOptions;
+  // Set when the homes come from Packdeck's settings: the homes and writable places those settings give.
+  settingsRoots?: (settings: PackdeckSettings) => Pick<ApplyOptions, "homes" | "allowRoots">;
 }
 
 export interface SendRecord {
@@ -384,7 +392,8 @@ export function openEngine(options: EngineOptions) {
       saveProfiles(options.home, profiles);
       return { profile, report };
     },
-    removePack(packId: string): void {
+    // Returns notices for agent copies that still hold one of its hooks or tool servers.
+    removePack(packId: string): string[] {
       const pack = loadPacks(options.home).find((item) => item.id === packId);
       if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
       const used = loadProfiles(options.home).find((profile) => profile.members.some((member) => member.packId === packId));
@@ -392,7 +401,10 @@ export function openEngine(options: EngineOptions) {
       if (loadSwitches(options.home).some((item) => item.packId === packId)) throw new PackdeckError(`restore settings before removing ${packId}`);
       const target = path.resolve(packDir(options.home, packId));
       if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
+      const approvals = loadApprovals(options.home).filter((approval) => approval.packId !== packId);
+      saveApprovals(options.home, approvals);
       removeTree(target);
+      return stillActive(options.home, options.homes, approvals);
     },
     on(name: string): ApplyReport {
       return setProfile(options, name, true);
@@ -845,13 +857,104 @@ export function openEngine(options: EngineOptions) {
     fingerprint() {
       return fingerprint(options.homes.skillRoots.map((root) => root.path));
     },
-    restore() {
-      const failed = restore(options.home, options);
-      saveProfiles(options.home, loadProfiles(options.home).map((profile) => ({ ...profile, on: false })));
-      saveSwitches(options.home, []);
-      if (failed.length > 0) {
-        throw new PackdeckError(`Restored settings, but ${failed.length} quarantined folder(s) stayed in disabled: ${failed.map((f) => `${f.entry.name} (${f.error})`).join("; ")}`);
+    // Every plugin part of the library's packs, or of the whole packs one profile holds, with what each needs to run.
+    parts(profileName?: string) {
+      const packs = loadPacks(options.home);
+      let chosen = packs;
+      if (profileName !== undefined) {
+        const profile = loadProfiles(options.home).find((item) => item.name === profileName);
+        if (!profile) throw new PackdeckError(`no profile ${profileName}`);
+        chosen = packs.filter((pack) => profile.members.some((member) => member.packId === pack.id && member.skillName === undefined));
       }
+      const approvals = loadApprovals(options.home);
+      const inventory: Inventory = new Map();
+      const audited = activeCopies(options.home, options.homes, approvals, inventory);
+      const active = audited.filter((item) => !item.kept);
+      const takeovers = discoverTakeovers(options.homes, packs);
+      const listed = new Set<string>();
+      const rows = chosen.flatMap((pack) => {
+        const filesRoot = packFilesRoot(options.home, pack.id);
+        // An agent can run the pack's own installed plugin, parts included, without any yes given here.
+        const native = takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
+        return packParts(filesRoot, pack, inventory).flatMap((parts) => {
+          for (const part of [...parts.hooks, ...parts.servers]) listed.add(part.id);
+          const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
+          const text = [...parts.commands, ...parts.agents].map((part) => ({
+            kind: part.kind,
+            packId: pack.id,
+            root,
+            name: part.name,
+            file: part.file,
+            // Declarations Packdeck can read are listed as hooks and tool servers of their own; the rest are left out.
+            ...(part.written === null ? { notWritten: "its front matter is in a form Packdeck does not read" } : part.unreadable.length > 0 ? { leftOut: part.unreadable } : {}),
+            loadedBy: PACKDECK_WRITES[part.kind],
+          }));
+          return [...text, ...[...parts.hooks, ...parts.servers].map((part) => describePart(part, approvals, active, native))];
+        });
+      });
+      // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
+      // nothing an agent may run is missing from the list. A profile's list names only copies of that profile's plugin.
+      const slug = profileName === undefined ? null : pluginSlug(profileName);
+      const unknown = new Map<string, string[]>();
+      for (const { id, where } of active) {
+        if (listed.has(id)) continue;
+        if (slug !== null && !where.split(/[\\/]/).includes(slug)) continue;
+        unknown.set(id, [...(unknown.get(id) ?? []), where]);
+      }
+      // What is at a generated plugin's staging name is no copy agents load: it is listed as kept, with the
+      // profile whose plugin that name is for.
+      const kept = audited.filter((item) => item.kept && (slug === null || item.slug === slug));
+      return [...rows, ...[...unknown].map(([id, activeIn]) => ({ id, kind: "unknown" as const, status: "still-active" as const, activeIn })), ...kept.map(({ id, where, unchecked }) => ({ id, kind: "kept" as const, status: "kept" as const, keptIn: [where], ...(unchecked ? { unchecked: true } : {}) }))];
+    },
+    // Records a person's yes to one hook or tool server, for the exact hash they were shown.
+    allowPart(id: string, hash: string): ApplyReport | { effects: string[] } {
+      const part = findPart(options.home, id);
+      if (part.refused) throw new PackdeckError(`the ${part.label} cannot be switched on: ${part.refused}`);
+      if (part.hash !== hash) throw new PackdeckError(`the ${part.label} changed since it was shown; list it again`);
+      const approvals = loadApprovals(options.home).filter((approval) => approval.id !== id);
+      approvals.push({ id, packId: part.packId, kind: part.kind, config: part.config, key: part.key, hash: part.hash, command: part.command, at: new Date().toISOString() });
+      return reapply(options, part.packId, approvals);
+    },
+    denyPart(id: string): ApplyReport | { effects: string[] } {
+      const approvals = loadApprovals(options.home);
+      const found = approvals.find((approval) => approval.id === id);
+      if (!found) throw new PackdeckError(`no yes recorded for ${id}`);
+      return reapply(options, found.packId, approvals.filter((approval) => approval.id !== id));
+    },
+    // Returns notices for agent copies that still hold a hook or tool server. Quarantined skill folders go back after
+    // the settings and plugins; a failure in any step after the settings and plugins keeps their notices beside it.
+    restore(): string[] {
+      // An engine opened from settings takes its homes and the places it may write from the settings Restore reads
+      // under the lock; one opened with its own homes keeps exactly those.
+      let current: ApplyOptions = options;
+      const { notices, profiles, version } = restore(options.home, (settings) => (current = options.settingsRoots ? { ...options, ...options.settingsRoots(settings) } : options));
+      let failed: ReturnType<typeof restoreAllQuarantined>["failed"];
+      try {
+        // The profiles are switched off only while the file still holds the very profiles Restore checked and cleaned
+        // from; otherwise the cleanup above stands and the rest is said to be undone. The check runs once the switched-off
+        // profiles are written aside, just before they replace the file, so only an edit landing between that read and
+        // the replacement itself can still be lost.
+        const partial = (why: string) => new PackdeckError(`every yes for hooks and tool servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: ${why}`);
+        saveProfiles(options.home, profiles.map((profile) => ({ ...profile, on: false })), () => {
+          // The file itself is compared, not what it reads as, so a profiles file removed since is not written back.
+          let now: string | null;
+          try {
+            now = profilesVersion(options.home);
+          } catch (error) {
+            throw partial(`Packdeck could not read its profiles again (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))})`);
+          }
+          if (now !== version) throw partial("its profiles changed while Restore ran");
+        });
+        saveSwitches(options.home, []);
+        failed = restoreAllQuarantined(options.home, current.allowRoots).failed;
+      } catch (error) {
+        if (notices.length > 0 && error instanceof Error) error.message += `; ${notices.join("; ")}`;
+        throw error;
+      }
+      if (failed.length > 0) {
+        throw new PackdeckError(`Restored settings, but ${failed.length} quarantined folder(s) stayed in disabled: ${failed.map((f) => `${f.entry.name} (${f.error})`).join("; ")}${notices.length > 0 ? `; ${notices.join("; ")}` : ""}`);
+      }
+      return notices;
     },
   };
   return {
@@ -890,6 +993,8 @@ export function openEngine(options: EngineOptions) {
     confirmDraft: (...args: Parameters<typeof engine.confirmDraft>) => draftStep("save the draft as a pack", () => engine.confirmDraft(...args)),
     cancelDraft: (...args: Parameters<typeof engine.cancelDraft>) => draftStep("cancel the draft", () => engine.cancelDraft(...args)),
     check: (...args: Parameters<typeof engine.check>) => draftStep("check the draft", () => engine.check(...args)),
+    allowPart: (...args: Parameters<typeof engine.allowPart>) => withWriteLock(options.home, () => engine.allowPart(...args)),
+    denyPart: (...args: Parameters<typeof engine.denyPart>) => withWriteLock(options.home, () => engine.denyPart(...args)),
   };
 }
 
@@ -944,21 +1049,64 @@ function reviewRequest(home: string, id: string, kind: "import" | "build" | "mix
 export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: NetworkOptions) {
   commandLimit(env);
   const baseHomes = homesFromEnv(env);
-  const settings = loadSettings(baseHomes.packdeck);
+  let settings: ReturnType<typeof loadSettings>;
+  try {
+    settings = loadSettings(baseHomes.packdeck);
+  } catch {
+    return settingsUnread(env, baseHomes.packdeck, network);
+  }
+  return openEngine(envOptions(env, baseHomes, settings, network));
+}
+
+// The engine options the environment and the settings give. settingsRoots keeps the homes before the settings' own
+// skill folders are added, so Restore can add the folders the settings name when it reads them under its lock.
+function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: PackdeckSettings, network?: NetworkOptions): EngineOptions {
+  const allowRootsOf = (homes: Homes) => [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...homes.skillRoots.map((root) => root.path)];
   const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
-  const allowRoots = [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...homes.skillRoots.map((root) => root.path)];
-  return openEngine({
+  return {
     home: homes.packdeck,
     accountsHome: accountsHomeFromEnv(env),
     agy: () => findAgy(env),
     // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
     claude: installedClaude(env, env.PACKDECK_CLAUDE_HOME ? path.resolve(homes.claude) : undefined),
     homes,
-    allowRoots,
+    allowRoots: allowRootsOf(homes),
+    settingsRoots: (current) => {
+      const now = withCustomSkillRoots(baseHomes, current.customSkillRoots ?? []);
+      return { homes: now, allowRoots: allowRootsOf(now) };
+    },
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
+    agyOpensCheckedHome: !agyElsewhere(env),
     runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes),
     ...(network ? { network } : {}),
-  });
+  };
+}
+
+// Settings that cannot be read are never taken as defaults: without them Packdeck cannot know every folder it may
+// have changed. Each step stops on the read error, except Restore, which goes the one way every Restore goes: under
+// the write lock and once no agent command Packdeck started is running, it takes back every yes, then reads the
+// settings and either cleans within the folders they name or says what it did not do. Each other step reads the
+// settings again, so once the file is repaired the next step opens Packdeck as usual without a restart.
+// Packdeck opened that way is kept: work it started, such as an import and its thread notes, Cancel and the quit's
+// stop, goes on with it even if the file becomes unreadable again, as it does in a worker that opened as usual,
+// whose own steps read the settings when they need them.
+function settingsUnread(env: NodeJS.ProcessEnv, home: string, network?: NetworkOptions): ReturnType<typeof openEngine> {
+  let engine: ReturnType<typeof openEngine> | undefined;
+  const opened = () => {
+    if (engine) return engine;
+    const settings = loadSettings(home);
+    return (engine = openEngine(envOptions(env, homesFromEnv(env), settings, network)));
+  };
+  // Opened with no skill folders of the settings' own: Restore takes the ones it may write from its own read.
+  const restore = () => (engine ?? openEngine(envOptions(env, homesFromEnv(env), { singleSkillSwitch: "off" }, network))).restore();
+  // A member that is an object, such as threads, is the opened engine's own, so its methods keep their shape.
+  const member = (key: PropertyKey) => {
+    const found = opened();
+    const value = (found as unknown as Record<PropertyKey, unknown>)[key];
+    return typeof value === "function" ? (...args: unknown[]) => (value as (...args: unknown[]) => unknown).apply(found, args) : value;
+  };
+  // "then" stays unset so the engine is never taken for a promise.
+  return new Proxy({} as ReturnType<typeof openEngine>, { get: (_target, key) => (key === "restore" ? restore : key === "then" ? undefined : member(key)) });
 }
 
 function pause(ms: number): void {
@@ -1371,6 +1519,10 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
   return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
 }
 
+function agyElsewhere(env: NodeJS.ProcessEnv): boolean {
+  return env.PACKDECK_GEMINI_HOME !== undefined && path.resolve(env.PACKDECK_GEMINI_HOME) !== path.resolve(defaultHomes(os.homedir()).gemini);
+}
+
 export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   const homeEnv = (override: string, native: string, home: string) =>
     env[override] ? { ...env, [native]: path.resolve(home) } : env;
@@ -1380,10 +1532,19 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   ]);
   // The folder each agent's command writes its settings in.
   const agentHomes = new Map([["claude", homes.claude], ["codex", homes.codex]]);
+  // agy reads no setting for its home and keeps the one under the account's home folder, so when Packdeck looks at
+  // another Antigravity home, agy would change copies Packdeck neither checks nor records; it is not run then.
+  const elsewhere = agyElsewhere(env);
   return {
-    run(command: string, args: string[]): Result {
+    run(command: string, args: string[], home?: string): Result {
+      if (command === "agy" && elsewhere) {
+        return { code: 1, stdout: "", stderr: `Packdeck did not run agy ${args.join(" ")}: agy changes the Antigravity home under your home folder, while PACKDECK_GEMINI_HOME points Packdeck at ${path.resolve(env.PACKDECK_GEMINI_HOME!)}, so Packdeck could not check what it did` };
+      }
       const run = process.platform === "win32" ? runInJob : runInGroup;
-      return run(command, args, agentEnvs.get(command) ?? process.env, commandLimit(env), agentHomes.get(command) ?? homes.gemini, homes.packdeck);
+      // A Codex command given the home Packdeck checked is pointed at that place, so a home spelling that leads
+      // elsewhere by now cannot send it to another home, and a command left running is known by that place.
+      const agentEnv = command === "codex" && home ? { ...env, CODEX_HOME: home } : agentEnvs.get(command) ?? process.env;
+      return run(command, args, agentEnv, commandLimit(env), (command === "codex" && home) || (agentHomes.get(command) ?? homes.gemini), homes.packdeck);
     },
   };
 }
@@ -1396,6 +1557,97 @@ function setProfile(options: EngineOptions, name: string, on: boolean): ApplyRep
   const report = apply(options.home, options, { profiles });
   saveProfiles(options.home, profiles);
   return report;
+}
+
+function describePart(part: ExecPart, approvals: Approval[], active: { id: string; where: string }[], native: { agent: string; pluginId: string }[]) {
+  const agreed = approvals.some((approval) => approval.id === part.id);
+  const activeIn = active.filter((item) => item.id === part.id).map((item) => item.where);
+  // A copy an agent still loads outranks every other state: the part can run there whatever else this says.
+  const status = activeIn.length > 0 ? "still-active" : part.refused ? "refused" : approvedNow(approvals, part) ? "allowed" : agreed ? "changed" : "needs-yes";
+  return {
+    id: part.id,
+    kind: part.kind,
+    packId: part.packId,
+    root: part.root,
+    label: part.label,
+    config: part.config,
+    command: part.command,
+    ...(part.launch ? { launch: part.launch } : {}),
+    ...(part.program ? { program: part.program } : {}),
+    ...(part.runWith ? { runWith: part.runWith } : {}),
+    ...(part.refused ? {} : { writes: shownEntries(part) }),
+    ...(part.host !== null ? { host: part.host } : {}),
+    files: [...part.support.keys()],
+    hash: part.hash,
+    status,
+    ...(part.refused ? { refused: part.refused } : {}),
+    ...(activeIn.length > 0 ? { activeIn } : {}),
+    ...(native.length > 0 ? { nativePlugins: native } : {}),
+    ...(part.inText ? { declaredIn: part.config } : {}),
+    loadedBy: part.ignored ? [] : part.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES[part.kind],
+  };
+}
+
+function findPart(home: string, id: string): ExecPart {
+  for (const pack of loadPacks(home)) {
+    for (const parts of packParts(packFilesRoot(home, pack.id), pack)) {
+      const found = [...parts.hooks, ...parts.servers].find((part) => part.id === id);
+      if (found) return found;
+    }
+  }
+  throw new PackdeckError(`no hook or tool server ${id}`);
+}
+
+// A yes given is saved before any plugin holding it is written, so it is on record whenever an agent can run the part.
+// When writing fails part way, an installer may already have left a copy holding the part, so the plugins and the
+// agents' copies are first put back without it, and the yes is withdrawn only when no copy still holds the part;
+// otherwise it stays recorded and the copies holding it are named. A yes taken back is withdrawn on record first, so a
+// failure on the way can never bring the part back with a later switch, and the copies still holding it are named.
+function reapply(options: EngineOptions, packId: string, approvals: Approval[]): ApplyReport | { effects: string[] } {
+  const previous = loadApprovals(options.home);
+  const holds = loadProfiles(options.home).some((profile) => profile.on && profile.members.some((member) => member.packId === packId && member.skillName === undefined));
+  const grants = approvals.some((approval) => !previous.some((item) => item.id === approval.id && item.hash === approval.hash));
+  const inventory: Inventory = new Map();
+  const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+  if (grants) {
+    saveApprovals(options.home, approvals);
+    try {
+      if (holds) return apply(options.home, options, { approvals });
+      const effects = writeProfilePlugins(options.home, approvals, inventory);
+      return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
+    } catch (error) {
+      const problems: string[] = [];
+      try {
+        if (holds) apply(options.home, options, { approvals: previous });
+        else writeProfilePlugins(options.home, previous);
+      } catch (reconcileError) {
+        problems.push(`the plugins could not all be put back without it: ${message(reconcileError)}`);
+      }
+      // Only the copies that hold a part because of this yes keep it; a copy that was already stale says nothing here,
+      // and one that cannot be checked may hold it, so it keeps the yes too. A kept staging name is no copy an
+      // agent loads, so it holds no yes back however its two observations here differ.
+      let held: string[];
+      try {
+        const before = new Set(activeCopies(options.home, options.homes, approvals).map(activeLine));
+        held = activeCopies(options.home, options.homes, previous).filter((item) => !item.kept && (item.unverified || !before.has(activeLine(item)))).map(activeLine);
+      } catch (auditError) {
+        held = [`the agents' copies could not be checked: ${message(auditError)}`];
+      }
+      if (held.length === 0) saveApprovals(options.home, previous);
+      else problems.push(`the yes stays recorded while these copies hold it: ${held.join("; ")}`);
+      if (problems.length > 0 && error instanceof Error) error.message += `; ${problems.join("; ")}`;
+      throw error;
+    }
+  }
+  saveApprovals(options.home, approvals);
+  let effects: string[] = [];
+  try {
+    effects = writeProfilePlugins(options.home, approvals, inventory);
+    if (holds) return apply(options.home, options, { approvals });
+  } catch (error) {
+    return { effects: [...effects, `Packdeck took the yes back, but could not refresh the agents' copies: ${message(error)}`, ...stillActive(options.home, options.homes, approvals)] };
+  }
+  return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
 }
 
 function findSkill(home: string, packId: string, skillName: string, relativePath?: string): SkillRecord {

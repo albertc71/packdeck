@@ -195,7 +195,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
       {state.confirmPack === p.id ? (
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="min-w-0 flex-1 text-destructive-foreground [overflow-wrap:anywhere]">{`Remove ${title} from the library? Its source files stay.`}</span>
-          <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { await request("packdeck.pack.remove", { pack: p.id }); set({ confirmPack: "", pack: "" }) })}>Confirm remove</Button>
+          <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { const removed = await request("packdeck.pack.remove", { pack: p.id }); set({ confirmPack: "", pack: "" }); return removed })}>Confirm remove</Button>
           <Button variant="outline" size="sm" disabled={busy} onClick={() => set({ confirmPack: "" })}>Cancel</Button>
         </div>
       ) : (

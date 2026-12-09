@@ -1,0 +1,5 @@
+{
+  "name": "embedded",
+  "version": "0.3.0",
+  "description": "Release helpers whose parts declare their own hooks and tool servers"
+}

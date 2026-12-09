@@ -5,7 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
-import { parseSource } from "../src/store.ts";
+import { loadProfiles, parseSource, saveProfiles } from "../src/store.ts";
 import type { Homes } from "../src/types.ts";
 import { localGitTransport } from "./local-git-transport.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -199,6 +199,21 @@ test("a whole-pack profile switches the existing plugin on and off", (t) => {
   };
   assert.equal(off.enabledPlugins["pstack@cursor-plugins"], false);
   assert.equal(engine.status().profiles.find((profile) => profile.name === "Lauren Tan")?.on, false);
+});
+
+// A profile listing its one pack whole twice still holds just that pack, so its installed plugin is the one switched on.
+test("a profile listing its one pack whole twice still switches the existing plugin", (t) => {
+  const { engine, homes } = engineFor(t, { calls: [] });
+  engine.add(path.join(fixtures, "pstack"));
+  engine.createProfile("Lauren Tan");
+  engine.addToProfile("Lauren Tan", "pstack");
+  const profiles = loadProfiles(homes.packdeck);
+  profiles[0].members.push({ packId: "pstack" });
+  saveProfiles(homes.packdeck, profiles);
+  engine.on("Lauren Tan");
+  const claude = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as { enabledPlugins: Record<string, boolean> };
+  assert.equal(claude.enabledPlugins["pstack@cursor-plugins"], true);
+  assert.equal(claude.enabledPlugins["pd-lauren-tan@packdeck"], false);
 });
 
 test("a marketplace pack does not steal the switch from the plugin's own pack", (t) => {
@@ -671,6 +686,28 @@ test("turning single-skill-switch off restores the installed plugin's original s
   assert.deepEqual(JSON.parse(fs.readFileSync(geminiPath, "utf8")).plugins.pstack, { enabled: true, note: "kept" });
   assert.match(calls.join("\n"), /claude plugin enable pstack@cursor-plugins/);
   assert.match(calls.join("\n"), /agy plugin enable pstack/);
+});
+
+// An installed Antigravity plugin has its own folder; a profile that takes it over still switches its setting, and
+// restore puts that setting back, since only a profile's generated copy is guarded as Packdeck's.
+test("an installed Antigravity plugin with its folder present is switched and restored", (t) => {
+  const calls: string[] = [];
+  const { engine, homes } = engineFor(t, { calls });
+  const geminiPath = path.join(homes.gemini, "config.json");
+  const geminiBefore = JSON.parse(fs.readFileSync(geminiPath, "utf8"));
+  geminiBefore.plugins.pstack = { enabled: true, note: "kept" };
+  fs.writeFileSync(geminiPath, JSON.stringify(geminiBefore));
+  fs.mkdirSync(path.join(homes.gemini, "plugins", "pstack"), { recursive: true });
+  fs.copyFileSync(path.join(fixtures, "pstack", "plugin.json"), path.join(homes.gemini, "plugins", "pstack", "plugin.json"));
+  engine.add(path.join(fixtures, "pstack"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", "pstack", "blast-radius");
+  engine.on("Daily mix");
+  engine.setSingleSkillSwitch(true);
+  assert.equal(JSON.parse(fs.readFileSync(geminiPath, "utf8")).plugins.pstack.enabled, false);
+  assert.match(calls.join("\n"), /agy plugin disable pstack/);
+  engine.restore();
+  assert.deepEqual(JSON.parse(fs.readFileSync(geminiPath, "utf8")).plugins.pstack, { enabled: true, note: "kept" });
 });
 
 test("restore keeps a blank line at the end of a settings file", (t) => {
