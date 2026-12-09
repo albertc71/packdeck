@@ -96,6 +96,12 @@ export interface SendRecord {
 // pasted one would be.
 export type SendStage = "starting" | "waiting" | "checking";
 
+// The one place tags are added to a skill, whether a batch edit or an Organizer Apply picks them: removals apply first,
+// then additions are normalized together with what stays.
+function mergeTags(existing: string[], add: string[], remove: Set<string> = new Set()): string[] {
+  return normalizeTags([...existing.filter((item) => !remove.has(item.toLowerCase())), ...add]);
+}
+
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
@@ -503,7 +509,7 @@ export function openEngine(options: EngineOptions) {
       }
       const current = loadTags(options.home);
       for (const [key, add] of merged) {
-        const next = normalizeTags([...(current[key] ?? []), ...add]);
+        const next = mergeTags(current[key] ?? [], add);
         if (next.length - (current[key] ?? []).length > ORGANIZER_LIMITS.tagsPerSkill) throw new PackdeckError(`a skill takes at most ${ORGANIZER_LIMITS.tagsPerSkill} new tags in one Apply`);
         current[key] = next;
       }
@@ -1242,8 +1248,7 @@ export function openEngine(options: EngineOptions) {
         const toAdd = normalizeTags(ops.add ?? []);
         const toRemove = new Set(normalizeTags(ops.remove ?? []).map((item) => item.toLowerCase()));
         for (const k of uniqueKeys) {
-          const existing = (current[k] ?? []).filter((item) => !toRemove.has(item.toLowerCase()));
-          const next = normalizeTags([...existing, ...toAdd]);
+          const next = mergeTags(current[k] ?? [], toAdd, toRemove);
           if (next.length > 0) current[k] = next;
           else delete current[k];
         }
