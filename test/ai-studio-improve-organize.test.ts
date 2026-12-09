@@ -283,6 +283,11 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
   assert.equal(before.unaudited, 1);
   fs.writeFileSync(path.join(big.directory, "extra-200.md"), "changed and longer\n");
   assert.notEqual(organizerRequest(root, [big], 0).snapshot, before.snapshot, "a companion file changed");
+  // A tree that cannot be read in full has no revision, so the skill is left out instead of bound by part of itself.
+  const deep = make("deep", "Short.");
+  fs.mkdirSync(path.join(deep.directory, ...Array.from({ length: 10 }, (_, level) => `d${level}`)), { recursive: true });
+  const deepRequest = organizerRequest(root, [deep], 0);
+  assert.deepEqual([deepRequest.skills, deepRequest.omitted], [0, 1]);
   const secret = `${"x ".repeat(100)}sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789`;
   const guarded = organizerRequest(root, [make("c", secret)], 0);
   assert.equal(guarded.prompt.text.includes("sk-ant"), false);
