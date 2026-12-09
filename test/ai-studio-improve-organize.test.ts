@@ -270,8 +270,8 @@ test("a library past one request is tagged in selectable batches while the offli
   assert.throws(() => organizerRequest(root, skills, 2), /batch 3 does not exist/);
 });
 
-// Intent: PACK-85 review: the request's hash covers only what leaves, so a look-alike skill in another folder must
-// change the separate snapshot; a credential past the shortened description must keep the description out.
+// Intent: PACK-85 review: a look-alike skill in another folder must change both the request, through its row ids, and
+// the separate snapshot; a credential past the shortened description must keep the description out.
 test("the Organizer snapshot changes when a look-alike skill replaces a target, and a credential past the cut keeps the description out", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-snapshot-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
@@ -284,8 +284,8 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
   };
   const original = organizerRequest(root, [make("a", "Short.")], 0);
   const lookAlike = organizerRequest(root, [make("b", "Short.")], 0);
-  assert.equal(lookAlike.sha256, original.sha256, "the outbound text is identical");
-  assert.notEqual(lookAlike.snapshot, original.snapshot, "the target is not");
+  assert.notEqual(lookAlike.sha256, original.sha256, "the row id carries the folder, so a reply to the earlier request cannot match");
+  assert.notEqual(lookAlike.snapshot, original.snapshot, "the target moved");
   // Intent: a skill too large to fingerprint is still bound by the content of every file, not SKILL.md alone.
   const big = make("big", "Short.");
   for (let index = 0; index < 401; index++) fs.writeFileSync(path.join(big.directory, `extra-${index}.md`), "x\n");
