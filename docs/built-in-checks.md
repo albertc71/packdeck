@@ -1,0 +1,135 @@
+# Built-in checks in full
+
+The README's [Built-in checks](../README.md#built-in-checks) section says when Packdeck scans and lists every blocker and warning. This page holds the longer blocker rules, the tool server rules, how a scan reads files, and the built-in prompts. Findings and AI review replies are described in the README.
+
+## Blocker details
+
+The README lists every blocker. Two of them have longer rules.
+
+### References outside the skill
+
+References from a skill's instructions to files outside the skill block. This covers:
+
+- Markdown links and reference definitions, `src` and `href`;
+- absolute paths and `file:` links;
+- references into a nested skill that is left out;
+- a folder reference such as `docs/`, which counts as that folder.
+
+References are matched with the case rules of the source's file system. Links inside fenced code blocks are examples and do not count.
+
+### `SKILL.md` front matter
+
+A `SKILL.md` must open and close its frontmatter block with `---` lines; a line such as `----` does not close it.
+
+These block:
+
+- a `SKILL.md` without front matter;
+- a front matter line that is not a key and value;
+- a `name` that is not 1 to 64 lowercase letters, digits and single hyphens matching its folder;
+- a `description` that is not 1 to 1,024 characters of text;
+- a `name` or `description` given twice;
+- a `name` or `description` quoted in a way that is not a valid YAML quoted value: an unclosed quote, an unknown escape or an unescaped quote inside;
+- a `name` or `description` written unquoted in a way YAML refuses: starting with an indicator such as `@`, `%` or `|`, or holding a colon followed by a space;
+- a `name` or `description` written as a block whose header or indentation YAML refuses.
+
+The `description` is measured as YAML decodes it. A `|` or `>` block keeps its line breaks, blank lines, extra indentation, `#` lines at its own indentation and final line break as its header says, and ends at a comment indented less than its text.
+
+An anchor, alias or tag is not read as text.
+
+## Tool servers
+
+Hooks and tool servers are listed as warnings, each with the exact command it starts. Packdeck also keeps some tool servers from being switched on.
+
+### `switchOnBlocked`
+
+A tool server started through a package runner is listed under `switchOnBlocked` by its config file, kind and server name, and Packdeck will not switch it on. Package runners include `npx`, `uvx`, `bunx`, `pnpm dlx`, `npm exec`, `uv tool run`, `pipx run` and a `create` subcommand, started directly or through `env`, `sh -c`, `cmd /c` or PowerShell `-Command`.
+
+### `unverified`
+
+These tool servers are listed under `switchOnBlocked` too, and are marked `unverified`:
+
+- one started through a shell script;
+- one started with a launcher option Packdeck does not know;
+- one using shell syntax Packdeck does not follow, such as:
+  - variables, subshells, redirections and comments;
+  - control flow (`if`, `for`, `eval` and the like);
+  - commands that change what later words run (`export`, `alias`, `cd`, `set` and the like);
+  - a variable set before the program or in a statement of its own, as in `PATH=./bin node`, `env PATH=./bin node` or `PATH=./bin; node`;
+- one whose `env` entry in the server's config sets:
+  - `PATH`, `PATHEXT`, `COMSPEC`, `BASH_ENV`, `ENV`, `ZDOTDIR`, `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `SHELLOPTS`, `BASHOPTS` or `PSModulePath`;
+  - or what the program's runtime loads before it, such as `NODE_OPTIONS`, `NODE_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`, `PERL5OPT`, `RUBYOPT`, `JAVA_TOOL_OPTIONS`, `CLASSPATH`, `LD_PRELOAD` or `DYLD_INSERT_LIBRARIES`;
+- one started through a shell that runs its own startup commands before the inline one: `cmd /c` without `/d`, PowerShell `-Command` without `-NoProfile`, and every `zsh -c`, since `-f` and `--no-rcs` do not skip the system `zshenv`;
+- one started through a Fish shell;
+- one with a shell option before `-c`, `/c` or `-Command` that Packdeck does not know; for `sh`-style shells it knows only `-e`, `-u`, `-x`, `-v`, `-f`, `--norc`, `--noprofile` and `--no-rcs`;
+- a `cmd /c` line whose words read differently depending on whether words with spaces arrive quoted;
+- a package runner subcommand that follows a launcher option Packdeck does not know;
+- an `args` value that is not a list of text.
+
+Only the program and its subcommand count, never its other arguments.
+
+## How a scan reads files
+
+- A scan reads only regular files within the size limits, never through a link, and reads plugin configs from those same files.
+- A mix also compares and fingerprints library skills only through that same inventory. So a linked skill folder, or any linked folder between it and the library folder, is reported and never read.
+- A library folder, pack folder or `pack.json` reached through a link is not listed or loaded.
+- A mix compares copies of a same-named skill only when each `SKILL.md` is a regular file within the 256 KB limit.
+
+### Which folder a path is inside
+
+- A path counts as inside a folder only when every folder on its way is that folder or a plain folder under it.
+- So a linked folder whose name differs only in case is outside it, while another spelling of the same plain folder is inside when no folder on that spelling's way is a link.
+- A file belongs to the skill whose folder holds it by exact name.
+- A link that differs from a file's name only in case counts as that file only when the source's file system opens it.
+- A `SKILL.md` at the top of a source has no folder of its own, so its name is not compared with a folder, under any plain spelling of the library.
+
+### Skills already on this computer
+
+A skill already on this computer is held to the same rules against the agent skills folder it was found in. When that folder is set blank or is no longer configured, nothing is read for its skills and they block.
+
+A pack counts as already on this computer only when `packdeck scan` registered it, never by its name or where its files sit.
+
+- A record an earlier version's scan saved is known by the author, commit and branch scan always writes, unless it is plainly a copy.
+- It is plainly a copy when none of its skills sits under its recorded source, relative or not, and each sits in its own library folder, reached through no link, even when the library is opened under another spelling of the same folder.
+- Any other record with those labels, such as one scanned from its own library folder or a folder above it, is held to the agent skills folder.
+
+Each pack that registers a folder is checked against its own boundary. So the same folder saved in the library and found in an agent skills folder can pass for one and block for the other.
+
+## Compatibility rules
+
+Each draft also stores compatibility rules for Claude Code, Codex, Antigravity and Grok Build. For every plugin part the draft holds (skills, commands, subagents, hooks, tool servers and language servers), it records whether the agent:
+
+- loads it;
+- loads it as a skill;
+- loads it only in its desktop app;
+- does not load it;
+- or is unconfirmed.
+
+## Prompts
+
+`packdeck prompts` lists the built-in prompts with their versions:
+
+- build a skill
+- build a plugin
+- fix findings
+- revise
+- security review
+- compatibility review
+- mix
+- Send, the system prompt of every Send
+
+`packdeck prompts <prompt-id>` prints one in full.
+
+Which versions are recorded:
+
+- Imports record the versions of the review prompts.
+- Builds record their build prompt, the fix and revise prompts and the review prompts.
+- Mixes record the mix prompt version.
+
+What a request holds:
+
+- A mix `request` includes the full mix prompt.
+- A build, fix, revise or review request is the full prompt.
+- A revise request carries the person's follow-up words with the build's skill files, and its reply takes the same path back in as a fix reply.
+- Only AI Studio in the desktop app makes a revise request; the `packdeck` command has no option for one.
+
+Each prompt treats the files and the request it carries as data, not instructions, and asks for one JSON object with no other text.
