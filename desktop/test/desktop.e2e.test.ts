@@ -1252,13 +1252,20 @@ test("quitting during a sign-in the panel is not waiting on stops it at once, cl
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false);
 });
 
-// Whether something accepts a connection on a local TCP port.
+// Whether something accepts a connection on a local TCP port. Only a refused connection means nothing listens there:
+// on a busy Windows PC a connect to a listening port also failed now and then with EADDRINUSE, when the local port
+// Windows chose for it was still in use, so a read that fails any other way is taken again, and one that keeps
+// failing fails the test with its error instead of answering either way.
 async function answers(port: number): Promise<boolean> {
-  const socket = net.connect(port, "127.0.0.1");
-  // once() rejects when the socket reports an error first, as a refused connection does.
-  const result = await once(socket, "connect").then(() => true, () => false);
-  socket.destroy();
-  return result;
+  for (let attempt = 1; ; attempt++) {
+    const socket = net.connect(port, "127.0.0.1");
+    const error = await once(socket, "connect").then(() => null, (error: NodeJS.ErrnoException) => error);
+    socket.destroy();
+    if (!error) return true;
+    if (error.code === "ECONNREFUSED") return false;
+    if (attempt === 20) throw new Error(`could not read local port ${port}: ${error.message}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }
 
 // Reads a local TCP port every 50 ms until the work settles, failed or not, then answers whether anything accepted a
