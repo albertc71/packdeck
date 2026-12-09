@@ -304,13 +304,13 @@ export function gateFrontMatter(bytes: Buffer, checkpoint?: () => void): { bytes
     // Front matter must open the file; one opened after blank lines is refused rather than guessed about.
     return lines.find((line) => plain(line).trim() !== "")?.replace(/^﻿/, "").trim() === "---" ? null : { bytes, removed: [], values: new Map() };
   }
-  const end = lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)\s*$/.test(plain(line)));
-  if (end < 0) return null;
   // A YAML reader breaks a line at a lone CR too, so a key after one would be a key this LF split never sees.
-  if (lines.slice(0, end + 1).some((line) => {
-    tick();
-    return /\r(?!\n)/.test(line);
-  })) return null;
+  let loneCr = false;
+  const end = lines.findIndex((line, index) => {
+    if (/\r(?!\n)/.test(line)) loneCr = true;
+    return index > 0 && /^(?:---|\.\.\.)\s*$/.test(plain(line));
+  });
+  if (end < 0 || loneCr) return null;
   const continues = (line: string) => {
     tick();
     return /^[ \t]/.test(line) || /^-(?:[ \t]|$)/.test(plain(line)) || plain(line).trim() === "";
