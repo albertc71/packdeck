@@ -99,8 +99,7 @@ test("a library switch creates no Grok home or config when Grok is not installed
   const report = engine.skillSwitch("tdd", false, pack.id);
   engine.skillSwitch("tdd", true, pack.id);
   assert.equal(fs.existsSync(homes.grok), false);
-  assert.doesNotMatch(report.effects.join("
-"), /Grok Build/);
+  assert.doesNotMatch(report.effects.join("\n"), /Grok Build/);
 });
 
 test("switching a Pi skill back on removes the entry however its folder was spelled", (t) => {

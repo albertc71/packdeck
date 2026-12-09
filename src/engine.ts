@@ -507,13 +507,6 @@ export function openEngine(options: EngineOptions) {
         throw new PackdeckError(`${name} names more than one skill; pass --pack`);
       }
       if (opts?.harness) {
-        // An installed skill is switched for one harness only where the inventory says that harness can switch it.
-        const inventory = skills.some((skill) => skill.packId.startsWith("installed:")) ? engine.installed() : [];
-        for (const skill of skills) {
-          const item = inventory.find((entry) => entry.packId === skill.packId && entry.relativePath === skill.relativePath);
-          const state = item?.states.find((s) => s.harness === opts.harness);
-          if (state && !state.canToggle) throw new PackdeckError(state.detail ?? `${name} is read-only for ${opts.harness}`);
-        }
         return engine.skillSwitchMany(
           skills.map((skill) => ({
             packId: skill.packId,
@@ -556,6 +549,7 @@ export function openEngine(options: EngineOptions) {
       const allPackSkills = packs.flatMap((pack) => pack.skills);
       const quarantineEntries = loadQuarantine(options.home);
 
+      let inventory: ReturnType<typeof engine.installed> | undefined;
       const configOps: SkillSwitch[] = [];
       const quarantineOps: Array<{ skill: SkillRecord; enabled: boolean }> = [];
 
@@ -570,6 +564,13 @@ export function openEngine(options: EngineOptions) {
           const { harnesses, configHarnesses: allowedConfig } = skillRootMeta(skill);
           if (harness && !harnesses.includes(harness)) {
             throw new PackdeckError(`${skill.name} in ${skill.packId} is not loaded by ${harness}`);
+          }
+          // Every route that switches an installed skill for one harness ends here, so the inventory's read-only
+          // decision is enforced once, where the switch is executed.
+          if (harness && skill.packId.startsWith("installed:")) {
+            inventory ??= engine.installed();
+            const state = inventory.find((entry) => entry.packId === skill.packId && entry.relativePath === skill.relativePath)?.states.find((s) => s.harness === harness);
+            if (state && !state.canToggle) throw new PackdeckError(state.detail ?? `${skill.name} is read-only for ${harness}`);
           }
           const isQuarantined = quarantineEntries.some((e) => e.packId === skill.packId && e.relativePath === rel);
           if (target.enabled && isQuarantined) {

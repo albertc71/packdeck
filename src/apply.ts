@@ -115,6 +115,7 @@ export function apply(
     });
   } catch (error) {
     // A folder this switch published, replaced or took away goes back as it was; one changed since is left alone.
+    const noticesBefore = grok.notices.length;
     for (const undo of grok.undo.reverse()) {
       try {
         const left = undo();
@@ -130,6 +131,9 @@ export function apply(
     } catch (rebuildError) {
       throw new AggregateError([error, rebuildError], `Could not restore generated profiles: ${errorMessage(error)}; ${errorMessage(rebuildError)}`);
     }
+    // What rollback could not put back is part of the failure, since no report follows it.
+    const retained = grok.notices.slice(noticesBefore);
+    if (retained.length > 0) throw new PackdeckError(`${errorMessage(error)}. ${retained.join(". ")}`);
     throw error;
   }
   for (const settle of grok.settle) {
@@ -678,7 +682,26 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       let next = read;
       const undone: string[] = [];
       const listRestored = new Set<string>();
+      // A plugin's activation in Grok's settings is undone only while the folder at its name is still the one Packdeck
+      // published or is gone; one that is another folder keeps its setting, and so does the list holding it.
+      const grokJournal = sameFile(journal.path, grokConfigFile(options));
+      const foreign = new Set<string>();
+      if (grokJournal) {
+        for (const entry of journal.entries) {
+          const slug = /^tarr:plugins\.(?:enabled|disabled)\/(.+)$/.exec(entry.pointer)?.[1];
+          const refusal = slug === undefined ? null : foreignGrokFolder(options, state, slug);
+          if (slug !== undefined && refusal) {
+            foreign.add(slug);
+            notices.push(refusal);
+          }
+        }
+      }
       for (const entry of [...journal.entries].reverse()) {
+        if (grokJournal && foreign.size > 0 && /^tarr(?:-raw|-key)?:plugins[./]/.test(entry.pointer)) {
+          const slug = /^tarr:plugins\.(?:enabled|disabled)\/(.+)$/.exec(entry.pointer)?.[1];
+          if (slug === undefined || foreign.has(slug)) continue;
+          if (entry.pointer.startsWith("tarr-raw:") || entry.pointer.startsWith("tarr-key:")) continue;
+        }
         if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) {
           left.unshift(entry);
           continue;
@@ -732,6 +755,17 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   saveState(home, state);
   // A copy named above also appears among the still active ones; each line is said once.
   return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, verified, unverified, unfinished)])];
+}
+
+// A line saying why a plugin's setting in Grok must stay, or null when the folder at its name is gone or is the one
+// Packdeck published.
+function foreignGrokFolder(options: ApplyOptions, state: StateFile, slug: string): string | null {
+  const checked = grokPluginsFolder(options);
+  const folder = "folder" in checked ? checked.folder : path.resolve(options.homes.grok, "plugins");
+  const dest = path.join(folder, slug);
+  if (!pathExists(dest)) return null;
+  if (sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null)) return null;
+  return `Packdeck left ${slug} as Grok Build has it in config.toml: the folder at ${dest} is not one Packdeck published`;
 }
 
 // Why restore writes nothing at the place Packdeck recorded for a settings file, or null when it can write there. A
@@ -2510,7 +2544,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
     let placed = false;
     changes.undo.push(() => {
       if (pathExists(dest)) {
-        if (!placed) return null;
+        if (!placed) return moved ? `Packdeck left ${dest}: something else is there, so the earlier copy stays at ${aside}` : null;
         if (!sameCustody(antigravityCopy(dest), staged)) return `Packdeck left ${dest}: it is no longer the plugin this switch published${moved ? `, so the earlier copy stays at ${aside}` : ""}`;
         removeTree(dest, true);
       }
@@ -2535,7 +2569,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
     state.grokPlugins = { ...state.grokPlugins, [key]: record! };
     return null;
   } finally {
-    if (pathExists(stage) && antigravityCopy(stage)?.identity === madeId) removeTree(stage, true);
+    if (madeId !== undefined && pathExists(stage) && antigravityCopy(stage)?.identity === madeId) removeTree(stage, true);
   }
 }
 
@@ -2687,7 +2721,20 @@ function grokSettings(home: string, state: StateFile, options: ApplyOptions, ena
     if (skills.off.length > 0 || skills.on.length > 0) next = rememberTomlArray(state, place, next, "skills", "disabled", skills.off, skills.on);
     if (next !== text) changes.changed = true;
     return next;
-  });
+  }, () => confirmGrokFolders(options, state, enabled));
+}
+
+// Run just before Grok's settings are written, and again before they are undone: each plugin the settings name is still
+// the folder Packdeck published, or is gone when the settings say it is off, on the route checked for the folders.
+function confirmGrokFolders(options: ApplyOptions, state: StateFile, enabled: Map<string, boolean>): void {
+  if (enabled.size === 0) return;
+  const checked = grokPluginsFolder(options);
+  if ("refusal" in checked) throw new PackdeckError(`Grok Build's plugins folder changed while its settings were being written: ${checked.refusal}`);
+  for (const [slug, on] of enabled) {
+    const dest = path.join(checked.folder, slug);
+    const ok = on ? sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null) : !pathExists(dest);
+    if (!ok) throw new PackdeckError(`${dest} changed while Grok Build's settings were being written, so they were not changed`);
+  }
 }
 
 function piSkillEntries(text: string): string[] {
