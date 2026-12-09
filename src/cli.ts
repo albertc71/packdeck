@@ -235,8 +235,8 @@ async function main(): Promise<void> {
     const reports = engine.harnesses();
     if (asJson) return emit(reports);
     for (const item of reports) {
-      console.log(`${item.present ? "found    " : "not found"}  ${item.label}${item.infinitary ? "" : " (Packdeck only)"}  switches skills by ${item.toggle === "settings" ? "its settings" : "moving folders"}`);
-      for (const root of item.roots) console.log(`           ${root.exists ? "+" : "-"} ${root.path}${root.shared ? "  (shared: loads in every harness that reads it)" : ""}`);
+      console.log(`${item.folderFound ? "folder found   " : "no folder found"}  ${item.label}${item.infinitary ? "" : " (Packdeck only)"}`);
+      for (const root of item.roots) console.log(`                 ${root.exists ? "+" : "-"} ${root.path}  (switched by ${root.switch === "settings" ? "its settings" : "moving the folder"}${root.shared ? "; shared: loads in every harness that reads it" : ""})`);
     }
     return;
   }

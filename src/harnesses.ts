@@ -14,41 +14,36 @@ export interface HarnessSpec {
   command?: string;
   reads: string[];
   configRoots: string[];
-  // How a skill is switched off for it when its settings cannot do that.
-  toggle: "settings" | "quarantine";
+  // The roots only this harness reads: finding one on this computer shows the harness has been used here.
+  own: string[];
 }
 
 export const HARNESSES: HarnessSpec[] = [
-  { id: "claude", label: "Claude Code", infinitary: true, command: "claude", reads: ["claude"], configRoots: ["claude"], toggle: "settings" },
-  { id: "codex", label: "Codex", infinitary: true, command: "codex", reads: ["agents", "codex"], configRoots: ["agents", "codex"], toggle: "settings" },
-  { id: "antigravity", label: "Antigravity", infinitary: true, command: "agy", reads: ["agents", "gemini"], configRoots: ["gemini"], toggle: "settings" },
-  { id: "grok", label: "Grok Build CLI", infinitary: true, command: "grok", reads: ["grok", "agents", "claude", "cursor"], configRoots: ["grok", "agents", "claude", "cursor"], toggle: "settings" },
-  { id: "pi", label: "Pi", infinitary: true, command: "pi", reads: ["pi", "agents"], configRoots: ["pi", "agents"], toggle: "settings" },
-  { id: "copilot", label: "GitHub Copilot CLI", infinitary: true, command: "copilot", reads: ["copilot", "agents"], configRoots: [], toggle: "quarantine" },
-  { id: "kimi", label: "Kimi Code CLI", infinitary: true, command: "kimi", reads: ["kimi", "kimi-code", "agents", "claude", "codex"], configRoots: [], toggle: "quarantine" },
-  { id: "opencode", label: "OpenCode", infinitary: true, command: "opencode", reads: ["opencode", "agents"], configRoots: [], toggle: "quarantine" },
-  { id: "cursor", label: "Cursor", infinitary: false, reads: ["cursor", "cursor-system"], configRoots: [], toggle: "quarantine" },
-  { id: "custom", label: "Custom folders", infinitary: false, reads: [], configRoots: [], toggle: "quarantine" },
+  { id: "claude", label: "Claude Code", infinitary: true, command: "claude", reads: ["claude"], configRoots: ["claude"], own: ["claude"] },
+  { id: "codex", label: "Codex", infinitary: true, command: "codex", reads: ["agents", "codex"], configRoots: ["agents", "codex"], own: ["codex"] },
+  { id: "antigravity", label: "Antigravity", infinitary: true, command: "agy", reads: ["agents", "gemini"], configRoots: ["gemini"], own: ["gemini"] },
+  { id: "grok", label: "Grok Build CLI", infinitary: true, command: "grok", reads: ["grok", "agents", "claude", "cursor"], configRoots: ["grok", "agents", "claude", "cursor"], own: ["grok"] },
+  { id: "pi", label: "Pi", infinitary: true, command: "pi", reads: ["pi", "agents"], configRoots: ["pi", "agents"], own: ["pi"] },
+  { id: "copilot", label: "GitHub Copilot CLI", infinitary: true, command: "copilot", reads: ["copilot", "agents"], configRoots: [], own: ["copilot"] },
+  { id: "kimi", label: "Kimi Code CLI", infinitary: true, command: "kimi", reads: ["kimi", "kimi-code", "config-agents", "agents", "claude", "codex"], configRoots: [], own: ["kimi", "kimi-code", "config-agents"] },
+  { id: "opencode", label: "OpenCode", infinitary: true, command: "opencode", reads: ["opencode", "agents"], configRoots: [], own: ["opencode"] },
+  { id: "cursor", label: "Cursor", infinitary: false, reads: ["cursor", "cursor-system"], configRoots: [], own: ["cursor", "cursor-system"] },
+  { id: "custom", label: "Custom folders", infinitary: false, reads: [], configRoots: [], own: [] },
 ];
-
-const BY_ID = new Map(HARNESSES.map((spec) => [spec.id, spec]));
-
-export const harnessSpec = (id: HarnessId): HarnessSpec | undefined => BY_ID.get(id);
-
-export const harnessLabel = (id: HarnessId): string => BY_ID.get(id)?.label ?? id;
 
 // Harnesses that load skills from a root, in registry order.
 export function readersOfRoot(rootId: string): HarnessId[] {
   return HARNESSES.filter((spec) => spec.reads.includes(rootId)).map((spec) => spec.id);
 }
 
+// Harnesses that can switch a skill of a root off through their own settings.
 export function configReadersOfRoot(rootId: string): HarnessId[] {
   return HARNESSES.filter((spec) => spec.configRoots.includes(rootId)).map((spec) => spec.id);
 }
 
-// The harnesses that read a root other harnesses read too: a copy placed there loads once in each of them, so a
-// second copy of the same skill anywhere those harnesses read would load twice.
-export function sharedRoots(): string[] {
+// Roots more than one harness reads: a copy placed there loads once in each of them, so a second copy of the same
+// skill anywhere those harnesses read would load twice.
+function sharedRoots(): string[] {
   const counts = new Map<string, number>();
   for (const spec of HARNESSES) for (const root of spec.reads) counts.set(root, (counts.get(root) ?? 0) + 1);
   return [...counts].filter(([, count]) => count > 1).map(([root]) => root);
@@ -59,11 +54,13 @@ export interface HarnessReport {
   label: string;
   infinitary: boolean;
   command?: string;
-  // True when the harness's own folder or any skill root it reads exists on this computer.
-  present: boolean;
+  // True when the harness's own folder, or a skill folder only it reads, exists on this computer. Packdeck does not look
+  // for the program itself.
+  folderFound: boolean;
   settingsFile?: string;
-  toggle: HarnessSpec["toggle"];
-  roots: { id: string; path: string; exists: boolean; shared: boolean }[];
+  // switch says how Packdeck turns a skill in that root off for this harness: through the harness's settings, or by moving
+  // the folder, which every harness that reads the root sees.
+  roots: { id: string; path: string; exists: boolean; shared: boolean; switch: "settings" | "folders" }[];
 }
 
 // What Packdeck sees of each harness on this computer, from the folders it already resolves; it runs nothing.
@@ -82,7 +79,7 @@ export function harnessReports(homes: Homes): HarnessReport[] {
   return HARNESSES.filter((spec) => spec.id !== "custom").map((spec) => {
     const roots = spec.reads.flatMap((id) => {
       const root = rootsById.get(id);
-      return root ? [{ id, path: root.path, exists: fs.existsSync(root.path), shared: shared.has(id) }] : [];
+      return root ? [{ id, path: root.path, exists: fs.existsSync(root.path), shared: shared.has(id), switch: spec.configRoots.includes(id) ? ("settings" as const) : ("folders" as const) }] : [];
     });
     const home = homeFor(spec.id);
     return {
@@ -90,9 +87,8 @@ export function harnessReports(homes: Homes): HarnessReport[] {
       label: spec.label,
       infinitary: spec.infinitary,
       ...(spec.command ? { command: spec.command } : {}),
-      present: (home !== undefined && fs.existsSync(home)) || roots.some((root) => root.exists && !root.shared),
+      folderFound: (home !== undefined && fs.existsSync(home)) || roots.some((root) => root.exists && spec.own.includes(root.id)),
       ...(settingsFor(spec.id) ? { settingsFile: settingsFor(spec.id) } : {}),
-      toggle: spec.toggle,
       roots,
     };
   });

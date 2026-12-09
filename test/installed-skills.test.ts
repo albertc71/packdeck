@@ -54,10 +54,10 @@ test("scanner skips .trash/.staging, tags .system and symlinks, prunes empty roo
   const inv = engine.installed();
   assert.equal(inv.some((s) => s.relativePath.includes(".trash") || s.relativePath.includes(".staging")), false);
   const alpha = inv.find((s) => s.packId === "installed:claude" && s.relativePath === "alpha")!;
-  assert.deepEqual(alpha.harnesses, ["claude", "grok"]);
+  assert.deepEqual(alpha.harnesses, ["claude", "grok", "kimi"]);
   assert.equal(alpha.states[0].status, "off-external");
   assert.equal(alpha.states[1].harness, "grok");
-  assert.equal(alpha.states[1].mode, "quarantine");
+  assert.equal(alpha.states[1].mode, "config");
 
   const linked = inv.find((s) => s.packId === "installed:claude" && s.relativePath === "linked-skill")!;
   assert.equal(linked.isSymlink, true);
@@ -71,7 +71,7 @@ test("scanner skips .trash/.staging, tags .system and symlinks, prunes empty roo
   assert.deepEqual(curSys.harnesses, ["cursor"]);
 
   const curSkill = inv.find((s) => s.packId === "installed:cursor" && s.relativePath === "cur-link")!;
-  assert.deepEqual(curSkill.harnesses, ["cursor", "grok"]);
+  assert.deepEqual(curSkill.harnesses, ["grok", "cursor"]);
 
   const grokSkill = inv.find((s) => s.packId === "installed:grok" && s.relativePath === "grok-skill")!;
   assert.equal(grokSkill.states[0].status, "off-external");
@@ -141,7 +141,7 @@ test("per-harness toggling isolates harnesses, preserves external off on restore
   assert.match(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /enabled = false/);
 });
 
-test("legacy switches.json entries without harness or relativePath are cleared on enable", (t) => {
+test("legacy switches.json entries without harness or relativePath become per-harness offs for the harnesses left off when one is enabled", (t) => {
   const { homes, engine } = setup(t);
   const claudeRoot = homes.skillRoots.find((r) => r.id === "claude")!.path;
   const agentsRoot = homes.skillRoots.find((r) => r.id === "agents")!.path;
@@ -165,7 +165,10 @@ test("legacy switches.json entries without harness or relativePath are cleared o
 
   engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "leg-agents", harness: "codex", enabled: true });
   assert.equal(skillsConfigValue(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), legCodexMd), "absent");
-  assert.deepEqual(engine.status().switches, []);
+  assert.deepEqual(engine.status().switches.map((s) => ({ name: s.name, packId: s.packId, enabled: s.enabled, harness: s.harness })), [
+    { name: "leg-agents", packId: "installed:agents", enabled: false, harness: "grok" },
+    { name: "leg-agents", packId: "installed:agents", enabled: false, harness: "pi" },
+  ]);
 });
 
 test("legacy library switch without harness splits into per-harness offs when enabling one agent", (t) => {
@@ -202,6 +205,7 @@ test("legacy library switch without harness splits into per-harness offs when en
     [
       { name: "tdd", packId: pack.id, enabled: false, harness: "codex" },
       { name: "tdd", packId: pack.id, enabled: false, harness: "antigravity" },
+      { name: "tdd", packId: pack.id, enabled: false, harness: "grok" },
     ],
   );
 });
@@ -226,8 +230,8 @@ test("safe quarantine refuses .system, nested parents, and active symlink target
   writeSkill(path.join(cursorRoot, "cur-parent"), "cur-parent");
   writeSkill(path.join(cursorRoot, "cur-parent", "cur-child"), "cur-child");
   engine.scan();
-  assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "parent-skill", harness: "grok", enabled: false }), /nested|read-only/i);
-  assert.throws(() => engine.skillSwitch("cur-parent", false, "installed:cursor"), /nested|read-only/i);
+  assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "parent-skill", harness: "kimi", enabled: false }), /nested|read-only/i);
+  assert.throws(() => engine.skillSwitch("cur-parent", false, "installed:cursor", { harness: "cursor" }), /nested|read-only/i);
 
   // No-harness skillSwitch on a Codex .system skill still toggles Codex config (matching main)
   const codexRoot = homes.skillRoots.find((r) => r.id === "codex")!.path;
@@ -240,7 +244,7 @@ test("safe quarantine refuses .system, nested parents, and active symlink target
   assert.equal(skillsConfigValue(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), sysSkillMd), "absent");
 
   // Refuses to quarantine agents/shared-target because cursor/linked-copy links to it
-  assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "shared-target", harness: "grok", enabled: false }), /Targeted by linked skill|links to it|read-only/i);
+  assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "shared-target", harness: "kimi", enabled: false }), /Targeted by linked skill|links to it|read-only/i);
 
   // Quarantining the link itself (cursor/linked-copy) succeeds and restores exact junction
   engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "linked-copy", harness: "cursor", enabled: false });

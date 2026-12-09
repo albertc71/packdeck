@@ -86,6 +86,10 @@ export function editTomlStringArray(
   let block = findTable(working, header);
   if (!block) {
     if (add.length === 0) return text;
+    // A table written as a dotted key or an inline table cannot be given a second [section] header.
+    if (new RegExp(`^[ \\t]*(?:${section}|"${section}"|'${section}')[ \\t]*(?:=|\\.)`, "m").test(working)) {
+      throw new Error(`[${section}] is written as a dotted key or an inline table, which Packdeck does not edit`);
+    }
     working = appendBlock(working, [header], newline);
     block = findTable(working, header);
   }
@@ -101,7 +105,8 @@ export function editTomlStringArray(
   const valueAt = bodyAt + assignment.end - assignment.raw.length;
   if (!assignment.raw.startsWith("[")) throw new Error(`${key} in [${section}] is not an array`);
   let array = assignment.raw;
-  for (const value of new Set(remove)) array = removeArrayItem(array, value);
+  // Every copy of a removed value goes, so none is left behind to keep the item on.
+  for (const value of new Set(remove)) while (arrayItems(array).some((item) => item.value === value)) array = removeArrayItem(array, value);
   for (const item of add) {
     if (!arrayItems(array).some(({ value }) => value === item.value)) array = appendArrayItem(array, spell(item), newline);
   }
@@ -144,11 +149,24 @@ function removeArrayItem(raw: string, value: string): string {
   const comma = /^[ \t]*,[ \t]*/.exec(raw.slice(item.end));
   if (comma) return raw.slice(0, item.start) + raw.slice(item.end + comma[0].length);
   if (at > 0) {
-    const between = raw.slice(items[at - 1].end, item.start);
-    const commaAt = items[at - 1].end + between.lastIndexOf(",");
-    return raw.slice(0, commaAt) + raw.slice(item.end);
+    // Only the comma that separated it from the item before goes; a comment between the two stays.
+    const before = items[at - 1].end;
+    const commaAt = before + separatorComma(raw.slice(before, item.start));
+    const kept = raw.slice(commaAt + 1, item.start);
+    return raw.slice(0, commaAt) + (kept.trim() === "" ? "" : kept) + raw.slice(item.end);
   }
   return raw.slice(0, item.start) + raw.slice(item.end);
+}
+
+// Where the comma between two items is, skipping a comment that may hold commas of its own.
+function separatorComma(between: string): number {
+  for (let at = 0; at < between.length; at += 1) {
+    if (between[at] === "#") {
+      const lineEnd = between.indexOf("\n", at);
+      at = lineEnd < 0 ? between.length : lineEnd;
+    } else if (between[at] === ",") return at;
+  }
+  return 0;
 }
 
 function appendArrayItem(raw: string, spelling: string, newline: string): string {
@@ -166,7 +184,9 @@ function appendArrayItem(raw: string, spelling: string, newline: string): string
   const indentText = raw.slice(lineStart, last.start);
   const ownLine = lineStart > 0 && /^[ \t]*$/.test(indentText);
   const comma = /^[ \t]*,/.exec(raw.slice(last.end));
-  if (!ownLine) return raw.slice(0, last.end) + `, ${spelling}` + raw.slice(last.end);
+  // A closing bracket on the item's own line takes the new item before it, never after it.
+  const closesHere = !raw.slice(last.end, close).includes("\n");
+  if (!ownLine || closesHere) return raw.slice(0, last.end) + `, ${spelling}` + raw.slice(last.end);
   const lineEndAt = raw.indexOf("\n", last.end);
   const eol = lineEndAt < 0 ? raw.length : lineEndAt;
   const crlf = eol > 0 && raw[eol - 1] === "\r";
@@ -229,7 +249,11 @@ const headerLine = new RegExp(String.raw`^\uFEFF?[ \t]*(?:\[\[(${headerPath})\]\
 function normalizedHeader(line: string): string | null {
   const match = headerLine.exec(line);
   if (!match) return null;
-  const keys = Array.from((match[1] ?? match[2]).matchAll(headerKey), ([key]) => key).join(".");
+  // A quoted key that a bare one could spell names the same table.
+  const keys = Array.from((match[1] ?? match[2]).matchAll(headerKey), ([key]) => {
+    const name = unquote(key);
+    return /^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name);
+  }).join(".");
   return match[1] ? `[[${keys}]]` : `[${keys}]`;
 }
 
@@ -280,7 +304,8 @@ function findTable(text: string, header: string): TableBlock | null {
 }
 
 function findAssignment(body: string, key: string): { start: number; end: number; indent: string; raw: string } | null {
-  const pattern = new RegExp(`(^|\\n)([ \\t]*)${key}[ \\t]*=[ \\t]*`);
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`(^|\\n)([ \\t]*)(?:${escaped}|"${escaped}"|'${escaped}')[ \\t]*=[ \\t]*`);
   const found = pattern.exec(body);
   if (!found) return null;
   const start = found.index + found[1].length;
@@ -334,4 +359,15 @@ function quoteToml(value: string): string {
 
 function pathsEqual(left: string, right: string): boolean {
   return left.replaceAll("\\", "/").toLowerCase() === right.replaceAll("\\", "/").toLowerCase();
+}
+
+// Puts one key's value back exactly as it was written, every other byte of the file untouched; text unchanged when
+// the key is not there.
+export function replaceAssignmentValue(text: string, section: string, key: string, raw: string): string {
+  const block = findTable(text, `[${section}]`);
+  if (!block) return text;
+  const assignment = findAssignment(text.slice(block.headerEnd, block.end), key);
+  if (!assignment) return text;
+  const valueAt = block.headerEnd + assignment.end - assignment.raw.length;
+  return text.slice(0, valueAt) + raw + text.slice(valueAt + assignment.raw.length);
 }

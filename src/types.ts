@@ -115,7 +115,7 @@ export interface StateFile {
   antigravityCopies?: Record<string, string | { identity: string; hash: string }>;
   // Every Codex and Antigravity home Packdeck has written plugins for, so copies there are still checked when the
   // library is opened with other homes.
-  agentHomes?: { codex: string[]; gemini: string[] };
+  agentHomes?: { codex: string[]; gemini: string[]; grok?: string[] };
   // Each Grok Build plugin folder Packdeck published, by its full path, as its publish left it. A folder not recorded
   // here, or one that no longer matches, is not Packdeck's to replace or remove.
   grokPlugins?: Record<string, { identity: string; hash: string }>;

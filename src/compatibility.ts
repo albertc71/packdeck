@@ -18,7 +18,7 @@ export const AGENTS: { id: AgentId; label: string; manifest: string }[] = [
   { id: "claude", label: "Claude Code", manifest: "Reads .claude-plugin/plugin.json." },
   { id: "codex", label: "Codex", manifest: "Reads .codex-plugin/plugin.json before a root plugin.json." },
   { id: "antigravity", label: "Antigravity", manifest: "Reads a root plugin.json, agents/, hooks.json and mcp_config.json." },
-  { id: "grok", label: "Grok Build", manifest: "Loads Claude Code plugins; its own plugin manifest path is unconfirmed." },
+  { id: "grok", label: "Grok Build", manifest: "Loads the Claude Code plugin Packdeck publishes to its plugins folder; its own manifest path is unconfirmed." },
 ];
 
 // Sources: Agent Skills specification and each agent's plugin documentation, read 2026-12-04; Antigravity's rows

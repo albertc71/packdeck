@@ -237,8 +237,10 @@ function evaluateHarnessState(ctx: {
   }
 
   if (harness === "grok") {
+    // The switch writes and removes the skill's name in [skills].disabled, so only that spelling is offered as a switch;
+    // a folder-name match, or a skill also listed in ignore, is shown off and left to the person.
     const named = (set: Set<string>) => set.has(skill.name) || set.has(folderName);
-    if (named(ctx.grokDisabled.disabled) && usesConfig) {
+    if (ctx.grokDisabled.disabled.has(skill.name) && !named(ctx.grokDisabled.ignored) && usesConfig) {
       const ours = hasPackdeckSwitch("grok");
       return {
         harness,

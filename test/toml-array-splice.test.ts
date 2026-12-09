@@ -66,3 +66,33 @@ test("an empty multiline array takes its first item on a new line before the clo
     `[plugins]\nenabled = [\n  "p",\n]\n`,
   );
 });
+
+test("a new item goes before a closing bracket that shares the last item's line", () => {
+  assert.equal(
+    editTomlStringArray(`[plugins]\nenabled = [\n  "a",\n  "b"]\n`, "plugins", "enabled", [basic("c")], []),
+    `[plugins]\nenabled = [\n  "a",\n  "b", "c"]\n`,
+  );
+});
+
+test("a quoted table header or key is the same table and key as a bare one, so nothing is assigned twice", () => {
+  const before = `["plugins"]\n"enabled" = ["a"]\n`;
+  assert.equal(editTomlStringArray(before, "plugins", "enabled", [basic("b")], []), `["plugins"]\n"enabled" = ["a", "b"]\n`);
+});
+
+test("removing the last item keeps a comment that sat between it and the item before", () => {
+  const before = `[plugins]\nenabled = [\n  "a", # one, two\n  # kept note\n  "b"\n]\n`;
+  assert.equal(
+    editTomlStringArray(before, "plugins", "enabled", [], ["b"]),
+    `[plugins]\nenabled = [\n  "a", # one, two\n  # kept note\n]\n`,
+  );
+});
+
+test("every copy of a removed item goes", () => {
+  assert.equal(editTomlStringArray(`[plugins]\nenabled = ["a", "b", "a"]\n`, "plugins", "enabled", [], ["a"]), `[plugins]\nenabled = ["b"]\n`);
+});
+
+test("a table written as a dotted key or an inline table is refused rather than given a second header", () => {
+  for (const text of [`plugins.enabled = ["a"]\n`, `plugins = { enabled = ["a"] }\n`]) {
+    assert.throws(() => editTomlStringArray(text, "plugins", "enabled", [basic("b")], []), /dotted key or an inline table/);
+  }
+});
