@@ -50,6 +50,31 @@ test("a line diff lines up the same, removed and added lines on both sides", () 
   assert.deepEqual(lineDiff("", "")!, []);
 });
 
+// Intent: the approved side-by-side comparison shows every change before Save, line endings included.
+test("a line diff names a changed line ending or final line break, also beside a text edit", () => {
+  const rows = lineDiff("a\r\nb\nc\n", "a\nB\nc")!;
+  assert.deepEqual(rows.map((row) => [row.kind, row.left?.text, row.left?.end, row.right?.text, row.right?.end]), [
+    ["same", "a", "CRLF", "a", undefined], ["removed", "b", undefined, undefined, undefined], ["added", undefined, undefined, "B", undefined], ["same", "c", undefined, "c", "no line break"],
+  ]);
+});
+
+test("the comparison of a file too long to line up carries both sides whole", (t) => {
+  const { engine, addPack, root } = workspace(t);
+  const source = path.join(root, "long-source");
+  fs.cpSync(path.join(here, "fixtures", "matt"), source, { recursive: true });
+  const pack = addPack(source);
+  const file = path.join(skillDir(engine, pack, "tdd").directory, "SKILL.md");
+  fs.appendFileSync(file, Array.from({ length: 3500 }, (_, i) => `Step ${i + 1}: run the tests.`).join("\n") + "\nThe last line of a long skill.\n");
+  const original = skillDir(engine, pack, "tdd");
+  const text = fs.readFileSync(path.join(original.directory, "SKILL.md"), "utf8");
+
+  const draft = engine.stageImprove({ pack, skill: "tdd", relativePath: original.relativePath, mode: "improve" }) as { id: string };
+  const long = engine.improveDiff(draft.id).files.find((item) => item.path === "SKILL.md")!;
+  assert.equal(long.rows, null);
+  assert.equal(long.sides!.before, text);
+  assert.equal(long.sides!.after, text.replace("name: tdd", "name: tdd-improved"));
+});
+
 test("Improve copies a skill under a new name, shows the diff, takes a revise Send and saves a local pack without writing the original", async (t) => {
   const { engine, replyFile, addPack } = workspace(t);
   const pack = addPack(path.join(here, "fixtures", "matt"));

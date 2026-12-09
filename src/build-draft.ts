@@ -209,21 +209,10 @@ export type ImproveDiff = {
     path: string; status: "same" | "changed" | "added" | "removed"; rows: DiffRow[] | null;
     // The file differs, yet no line does: only its line endings or final line break changed.
     endingsOnly?: boolean;
-    // For a file too long to compare line by line: the start of each side, so the change can still be read.
-    excerpt?: { before: string; after: string; from: number; beforeBytes: number; afterBytes: number };
+    // For a file too long to compare line by line: both sides whole, so no change is out of sight.
+    sides?: { before: string; after: string };
   }>;
 };
-
-const EXCERPT_CHARS = 4000;
-
-// A window of each side that starts a little before the first character where the two differ, so a change deep in a
-// long file is the part that is shown.
-function excerptAround(left: string, right: string): { before: string; after: string; from: number } {
-  let at = 0;
-  while (at < left.length && at < right.length && left[at] === right[at]) at++;
-  const from = Math.max(0, at - 200);
-  return { before: left.slice(from, from + EXCERPT_CHARS), after: right.slice(from, from + EXCERPT_CHARS), from };
-}
 
 // The copy compared with the original it was made from, file by file. A file the copy dropped shows as removed, and
 // one it added as added; rows is null for a file too long to compare line by line.
@@ -244,7 +233,7 @@ export function improveDiff(home: string, id: string, hash?: string): ImproveDif
     return {
       path: file, status: status as ImproveDiff["files"][number]["status"], rows,
       ...(status === "changed" && rows !== null && rows.every((row) => row.kind === "same") ? { endingsOnly: true } : {}),
-      ...(rows === null ? { excerpt: { ...excerptAround(left ?? "", right ?? ""), beforeBytes: Buffer.byteLength(left ?? ""), afterBytes: Buffer.byteLength(right ?? "") } } : {}),
+      ...(rows === null ? { sides: { before: left ?? "", after: right ?? "" } } : {}),
     };
   });
   return { name: preview.name, hash: preview.hash, from: { name: draft.improvedFrom.name, pack: draft.improvedFrom.pack, mode: draft.improvedFrom.mode }, files };
