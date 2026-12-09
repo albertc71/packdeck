@@ -698,31 +698,33 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           }
         }
       }
-      // Lists in which every journaled item belongs to a foreign folder: this pass undoes nothing in them.
+      // Per list: which have an item of a foreign folder, and which have nothing else. A list with no foreign item is
+      // restored whole from its snapshot as usual; one with only foreign items is untouched by this pass, so its snapshot
+      // stays; one with both no longer matches its snapshot once the other items are undone, so the snapshot goes.
       const deferredWhole = new Set<string>();
+      const deferredSome = new Set<string>();
       if (grokJournal) {
         const items = new Map<string, boolean>();
         for (const entry of journal.entries) {
           const m = /^tarr:(plugins\.(?:enabled|disabled))\/(.+)$/.exec(entry.pointer);
-          if (m) items.set(m[1], (items.get(m[1]) ?? true) && foreign.has(m[2]));
+          if (!m) continue;
+          items.set(m[1], (items.get(m[1]) ?? true) && foreign.has(m[2]));
+          if (foreign.has(m[2])) deferredSome.add(m[1]);
         }
         for (const [list, all] of items) if (all) deferredWhole.add(list);
       }
       for (const entry of [...journal.entries].reverse()) {
-        if (grokJournal && foreign.size > 0 && /^(?:tarr(?:-raw|-key)?:plugins[./]|toml-present:\[plugins\]$)/.test(entry.pointer)) {
+        const snapshotOf = entry.pointer.startsWith("tarr-raw:") ? entry.pointer.slice("tarr-raw:".length).replace("/", ".") : null;
+        const wholeList = snapshotOf !== null && !deferredSome.has(snapshotOf);
+        if (grokJournal && foreign.size > 0 && !wholeList && /^(?:tarr(?:-raw|-key)?:plugins[./]|toml-present:\[plugins\]$)/.test(entry.pointer)) {
           const slug = /^tarr:plugins\.(?:enabled|disabled)\/(.+)$/.exec(entry.pointer)?.[1];
           // A plugin's own entries stay on record, so a later restore can finish once its folder is Packdeck's or gone.
-          // The whole-list snapshot does not: once other plugins' items are undone it no longer describes the list, so
-          // a retry must undo item by item rather than put it over an edit the person makes meanwhile.
-          const snapshot = entry.pointer.startsWith("tarr-raw:");
-          // A list whose every item is deferred is untouched by this pass, so its snapshot still describes it and stays.
-          const list = snapshot ? entry.pointer.slice("tarr-raw:".length).replace("/", ".") : "";
-          if (snapshot && deferredWhole.has(list)) {
+          if (snapshotOf !== null && deferredWhole.has(snapshotOf)) {
             left.unshift(entry);
             continue;
           }
           if (slug !== undefined && foreign.has(slug)) left.unshift(entry);
-          if (slug === undefined ? snapshot : foreign.has(slug)) continue;
+          if (slug === undefined ? snapshotOf !== null : foreign.has(slug)) continue;
         }
         if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) {
           left.unshift(entry);
@@ -2720,6 +2722,9 @@ function syncGrokPlugins(home: string, options: ApplyOptions, state: StateFile, 
 function rememberTomlArray(state: StateFile, file: string, text: string, section: string, key: string, add: string[], remove: string[]): string {
   const header = `[${section}]`;
   const book = journal(state, file);
+  // Read before this edit adds its own items: when the snapshot was dropped while items of this list are still on record, the list holds what Packdeck left undone,
+  // so a snapshot taken now would pass it off as the original.
+  const itemsOnRecord = book.entries.some((entry) => entry.pointer.startsWith(`tarr:${section}.${key}/`));
   const keyPointer = `tarr-key:${section}/${key}`;
   const items = tomlStringArrayItems(text, section, key);
   const held = (item: string) => items.some(({ value }) => value === item);
@@ -2743,7 +2748,7 @@ function rememberTomlArray(state: StateFile, file: string, text: string, section
   book.entries = book.entries.filter((entry) => entry !== first);
   // A list changed by someone between two switches is no longer what Packdeck last left, so restore must not put the
   // earlier snapshot over it: only Packdeck's own items are taken out then.
-  const untouched = first === undefined || first.wrote === assignmentValue(text, header, key);
+  const untouched = first === undefined ? !itemsOnRecord : first.wrote === assignmentValue(text, header, key);
   book.entries.push({ pointer: rawPointer, before: first?.before ?? assignmentValue(text, header, key), wrote: untouched ? assignmentValue(result, header, key) : DIVERGED_LIST });
   return result;
 }

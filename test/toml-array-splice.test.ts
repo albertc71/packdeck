@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { editTomlStringArray } from "../src/toml-edit.ts";
+import { editTomlStringArray, tomlStringArrayItems } from "../src/toml-edit.ts";
 
 // Intent: Grok's config.toml is a person's own file, so editing [plugins].enabled changes only the items asked for
 // and leaves layout, comments, line endings and quote style as written.
@@ -130,4 +130,11 @@ test("an array of tables with the managed name is refused instead of getting a t
 test("an item appended where the trailing comma is on a later line shared with the bracket stays inside the array", () => {
   const before = `[plugins]\nenabled = [\n  "a"\n  ,]\n`;
   assert.equal(editTomlStringArray(before, "plugins", "enabled", [basic("b")], []), `[plugins]\nenabled = [\n  "a", "b"\n  ,]\n`);
+});
+
+test("removing an item keeps a comment that sits on a line with only the delimiter", () => {
+  const before = `[plugins]\nenabled = [\n  "a"\n  , # why a\n  "b"\n]\n`;
+  const after = editTomlStringArray(before, "plugins", "enabled", [], ["a"]);
+  assert.match(after, /# why a/);
+  assert.deepEqual(tomlStringArrayItems(after, "plugins", "enabled").map((item) => item.value), ["b"]);
 });
