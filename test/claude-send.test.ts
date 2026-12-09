@@ -183,7 +183,7 @@ test("a Claude Code Send that claude answers as not signed in tells the person t
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
-test("cancelling a Claude Code Send, by its signal or by cancelling the draft, ends the claude program and applies nothing", { timeout: 150_000 }, async (t) => {
+test("cancelling a Claude Code Send, by its signal or by cancelling the draft, ends the claude program and applies nothing", { timeout: 60_000 }, async (t) => {
   for (const how of ["signal", "cancel draft"]) {
     const { engine, record } = scratch(t, "hang");
     const mix = mixDraft(engine);
@@ -208,7 +208,7 @@ test("cancelling a Claude Code Send, by its signal or by cancelling the draft, e
 // Intent: the AI Studio plan's "Sending shows route, model, elapsed time, stages and Cancel": the engine reports
 // checking the route and sign-in, then waiting once claude has the request, then checking the reply, in that order,
 // and a cancelled Send never reaches checking.
-test("a Claude Code Send reports starting, waiting and checking in order, and a cancelled Send stops before checking", { timeout: 150_000 }, async (t) => {
+test("a Claude Code Send reports starting, waiting and checking in order, and a cancelled Send stops before checking", { timeout: 60_000 }, async (t) => {
   const { engine } = scratch(t);
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
@@ -231,7 +231,7 @@ test("a Claude Code Send reports starting, waiting and checking in order, and a 
 });
 
 // Intent: Cancel ends the child, and a cancelled Send never applies a reply, even one claude wrote in full.
-test("cancelling a Claude Code Send after claude wrote its whole reply ends the program and applies nothing", { timeout: 150_000 }, async (t) => {
+test("cancelling a Claude Code Send after claude wrote its whole reply ends the program and applies nothing", { timeout: 60_000 }, async (t) => {
   const { engine, record } = scratch(t, "reply-then-hang");
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
@@ -415,7 +415,7 @@ test("a Claude Code Send that claude does not answer in time ends the program an
 });
 
 // Intent: Cancel ends the child, the check's program included, and claude reads nothing beside it.
-test("cancelling a Claude Code Send while claude is being checked ends the check's program, and the check runs in an empty folder", { timeout: 150_000 }, async (t) => {
+test("cancelling a Claude Code Send while claude is being checked ends the check's program, and the check runs in an empty folder", { timeout: 60_000 }, async (t) => {
   const { engine, record } = scratch(t, "hang-help");
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
@@ -476,7 +476,7 @@ test("a Claude home Packdeck sets replaces CLAUDE_CONFIG_DIR in any spelling", (
 });
 
 // Intent: Cancel ends the child; nothing claude started outlives its Send, even after claude itself has answered.
-test("a Claude Code Send ends what claude left running when it exited, even a program holding its output, and applies the reply", { timeout: 150_000 }, async (t) => {
+test("a Claude Code Send ends what claude left running when it exited, even a program holding its output, and applies the reply", { timeout: 60_000 }, async (t) => {
   for (const mode of ["leaves-descendant", "descendant-holds-output"]) {
     const { engine, record } = scratch(t, mode);
     const mix = mixDraft(engine);
