@@ -61,14 +61,18 @@ test("a line diff names a changed line ending or final line break, also beside a
 
 // Intent (AI Studio goal): the comparison before Save shows every character of both sides, with each line ending named.
 // Rule, checked for every text of up to 6 of these characters: splitting into lines keeps every character in order,
-// and a line holds at most one ending, at its end.
+// and cuts after each complete line ending and nowhere else.
 test("splitting a text into lines loses nothing and leaves one ending to a line", () => {
   let texts = [""];
   for (let length = 0; length <= 6; length++) {
     for (const text of texts) {
       const parts = splitLines(text);
       assert.equal(parts.join(""), text, JSON.stringify(text));
-      for (const part of parts) assert.match(part, /^[^\r\n]*(?:\r\n|\r|\n)?$/, JSON.stringify(text));
+      for (const [i, part] of parts.entries()) {
+        const last = i === parts.length - 1;
+        assert.match(part, last ? /^(?=[\s\S])[^\r\n]*(?:\r\n|\r|\n)?$/ : /^[^\r\n]*(?:\r\n|\r|\n)$/, JSON.stringify(text));
+        assert.ok(last || !(part.endsWith("\r") && parts[i + 1].startsWith("\n")), `CRLF cut in two: ${JSON.stringify(text)}`);
+      }
     }
     texts = texts.flatMap((text) => ["a", "\r", "\n", "␍"].map((next) => text + next));
   }
