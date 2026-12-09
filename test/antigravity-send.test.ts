@@ -236,23 +236,26 @@ test("a tool call or a file read the program reports stops the Send", async (t) 
 test("a tool report or a permission question while the session opens sends no prompt, nor does a cancel just before it, and one while the program stops saves no reply", async (t) => {
   const { accountsHome, homes, program, engine, entries, reads, write, exited } = setUp(t, { openAsk: "tool" });
   const { mix, send } = mixDraft(engine);
-  await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity tried to use a tool/);
+  // These Sends take the default time limit, since the limit is not what this test checks: on Windows each Send's
+  // folder checks start PowerShell twice before the program starts, which on a loaded machine can outlast a short
+  // limit. A Send that goes on past a tool report still fails here at once, as the stand-in answers every step.
+  await assert.rejects(send(), /^PackdeckError: Antigravity tried to use a tool/);
   write({ openAsk: "permission" });
-  await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity tried to use a tool/);
+  await assert.rejects(send(), /^PackdeckError: Antigravity tried to use a tool/);
   write({});
   const runner = createRunner({ accounts: () => openAccounts(accountsHome, homes.packdeck), agy: () => program });
   const cancelling = new AbortController();
   await assert.rejects(runner.backend("antigravity").send({ system: "s", request: "r", purpose: { prompt: "mix", draft: "mix" }, signal: cancelling.signal, beforeCall: () => cancelling.abort() }), /^PackdeckError: Send cancelled$/);
   assert.ok(!reads().some((message) => message.method === "session/prompt"), "no prompt is written");
   write({ lateTool: true });
-  await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity tried to use a tool/);
+  await assert.rejects(send(), /^PackdeckError: Antigravity tried to use a tool/);
 
   // Output a helper keeps open past the wait may still hold a tool report, so neither a Send nor a sign-in
   // check takes its answer. On Windows the output ends when the program exits, whoever else holds it, so
   // only macOS and Linux can show this.
   if (process.platform !== "win32") {
     write({ holdOutput: 15_000 });
-    await assert.rejects(send({ timeoutMs: 8000 }), /^PackdeckError: Antigravity kept its output open after it stopped; Packdeck stopped reading it and used nothing$/);
+    await assert.rejects(send(), /^PackdeckError: Antigravity kept its output open after it stopped; Packdeck stopped reading it and used nothing$/);
     await assert.rejects(engine.connectAntigravity(new AbortController().signal), /^PackdeckError: Antigravity kept its output open after it stopped/);
   }
   assert.ok(exited(), "each program has exited");
