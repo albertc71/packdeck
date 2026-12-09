@@ -65,14 +65,13 @@ function alive(pid: number): boolean {
   }
 }
 
-// The stand-in's record of the run, once whole; eachLook runs before every look for it. The wait fails at once when
-// the Send ends first, with its outcome, or when the test's own time limit has passed: the record may then never
-// come, and looking on would keep the test file running.
-async function claudeRun<T>(t: import("node:test").TestContext, record: string, sending: Promise<unknown>, eachLook = () => {}): Promise<T> {
+// The stand-in's record of the run, once whole. The wait fails at once when the Send ends first, with its outcome, or
+// when the test's own time limit has passed: the record may then never come, and looking on would keep the test file
+// running.
+async function claudeRun<T>(t: import("node:test").TestContext, record: string, sending: Promise<unknown>): Promise<T> {
   let ended: string | undefined;
   sending.then(() => { ended = "it finished"; }, (error: unknown) => { ended = String(error); });
   for (;;) {
-    eachLook();
     if (fs.existsSync(record) && fs.readFileSync(record, "utf8")) return JSON.parse(fs.readFileSync(record, "utf8")) as T;
     if (ended !== undefined) assert.fail(`the Send ended before claude started: ${ended}`);
     if (t.signal.aborted) assert.fail("the test's time limit passed before claude started");
@@ -334,29 +333,29 @@ test("when Packdeck cannot confirm claude stopped, a cancelled Send, a cancelled
 
 // Intent: docs/ai-routes.md, the Send's time limit ends claude and everything in its job or group. The route check
 // and, on Windows, PowerShell's job launches come before claude starts and can outlast both the Send's limit and the
-// route check's own on a busy PC, so the test restarts both timers at each look until claude has started: the
-// Send's limit counts from there. The check's timer is cleared once the check ends, and refreshing a cleared timer
-// does nothing. The test's own time limit cancels the Send, so a Send its 8-second limit fails to end cannot keep the
-// test file running.
+// route check's own on a busy PC. Restarting those timers while waiting for claude is not enough: when the main
+// thread is held past the limit just as the limit's timer list comes due, Node runs the limit before the wait can
+// restart it. So the test holds back both timers' callbacks until claude has started, then restarts the Send's
+// limit, which counts from there; restarting a timer whose held-back callback already ran sets it again. The check's
+// timer is cleared once the check ends, so it cannot run after claude starts. The test's own time limit cancels the
+// Send, so a Send its 8-second limit fails to end cannot keep the test file running.
 test("a Claude Code Send that claude does not answer in time ends the program and reports the time limit", { timeout: 180_000 }, async (t) => {
   const { engine, record } = scratch(t, "hang");
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
-  const setTimer = t.mock.method(globalThis, "setTimeout");
-  const timerFor = (ms: number) => setTimer.mock.calls.find((call) => call.arguments[1] === ms)?.result as NodeJS.Timeout | undefined;
+  let claudeStarted = false;
+  const realSetTimeout = globalThis.setTimeout;
+  const setTimer = t.mock.method(globalThis, "setTimeout", ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+    realSetTimeout(ms === 8000 || ms === CHECK_TIMEOUT_MS ? () => { if (claudeStarted) callback(...args); } : callback, ms, ...args)) as typeof setTimeout);
   const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 8000, signal: t.signal });
-  let limit: NodeJS.Timeout | undefined;
-  let check: NodeJS.Timeout | undefined;
-  const run = await claudeRun<{ pid: number; descendant: number }>(t, record, sending, () => {
-    limit ??= timerFor(8000);
-    check ??= timerFor(CHECK_TIMEOUT_MS);
-    limit?.refresh();
-    check?.refresh();
-  });
+  const run = await claudeRun<{ pid: number; descendant: number }>(t, record, sending);
+  const limit = setTimer.mock.calls.find((call) => call.arguments[1] === 8000)?.result as NodeJS.Timeout | undefined;
   setTimer.mock.restore();
   endAfter(t, run.pid);
   endAfter(t, run.descendant);
   assert.ok(limit, "the Send set a timer for its 8-second limit by the time claude started");
+  claudeStarted = true;
+  limit.refresh();
   await assert.rejects(sending, /Send timed out after 8 seconds$/);
   assert.equal(alive(run.pid), false);
   assert.equal(alive(run.descendant), false);
