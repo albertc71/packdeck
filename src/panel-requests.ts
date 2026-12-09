@@ -289,10 +289,10 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.draft.diff": ({ id, hash }: { id: string; hash?: string }) => engine.improveDiff(id, hash),
     // The Library Organizer: one request of names, short descriptions, tags and fingerprints, shown whole before it
     // is copied or sent. Nothing changes until the person applies the tags they pick.
-    "packdeck.organize.request": () => ({ ...engine.organizerRequest(), sendable: sendableAgents({ prompt: "organize", draft: "organize" }) }),
-    "packdeck.organize.check": ({ reply, request }: { reply: unknown; request: string }) => engine.organizerCheck(reply, request),
-    "packdeck.organize.send": async ({ agent, request, model, send }: { agent: string; request: string; model?: string; send?: string }) => {
-      return tracked((signal) => engine.organizerSend({ agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
+    "packdeck.organize.request": ({ page }: { page?: number } = {}) => ({ ...engine.organizerRequest(page ?? 0), sendable: sendableAgents({ prompt: "organize", draft: "organize" }) }),
+    "packdeck.organize.check": ({ reply, request, page }: { reply: unknown; request: string; page?: number }) => engine.organizerCheck(reply, request, page ?? 0),
+    "packdeck.organize.send": async ({ agent, request, page, model, send }: { agent: string; request: string; page?: number; model?: string; send?: string }) => {
+      return tracked((signal) => engine.organizerSend({ agent, sha256: request, page, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
         .finally(() => { if (send !== undefined) stages.delete(send); });
     },
     // Ask: a private conversation that remembers. Each question is a request shown whole before it is copied or sent.
@@ -306,7 +306,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.ask.send": async ({ agent, conversation, text, library, request, model, send }: { agent: string; conversation?: string | null; text: string; library?: boolean; request: string; model?: string; send?: string }) =>
       tracked((signal) => engine.converseSend({ agent, conversation: conversation ?? null, text, library: library === true, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
         .finally(() => { if (send !== undefined) stages.delete(send); }),
-    "packdeck.organize.apply": ({ picks, request }: { picks: Array<{ key: string; add: string[] }>; request: string }) => engine.organizerApply(picks, request),
+    "packdeck.organize.apply": ({ picks, request, page }: { picks: Array<{ key: string; add: string[] }>; request: string; page?: number }) => engine.organizerApply(picks, request, page ?? 0),
     "packdeck.draft.import":({ source, entry }: { source: string; entry?: string }) => imports.start(source, entry),
     "packdeck.draft.wait": ({ id }: { id: string }) => imports.wait(id),
     "packdeck.draft.folder": ({ path }: { path: string }) => {

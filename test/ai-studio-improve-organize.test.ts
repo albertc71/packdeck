@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { sendableAgents } from "../src/ai-runner.ts";
 import { antigravityAllows } from "../src/antigravity.ts";
 import { openEngine } from "../src/engine.ts";
+import { organizerRequest } from "../src/organizer.ts";
 import { lineDiff } from "../src/line-diff.ts";
 import { loadTags } from "../src/store.ts";
 
@@ -224,4 +225,27 @@ test("the Organizer leaves a skill out of the audit when its folder cannot be fi
   const skill = skillDir(engine, second, "sneaky");
   assert.throws(() => engine.stageImprove({ pack: second, skill: "sneaky", relativePath: skill.relativePath, mode: "improve" }), /a copy must carry every file of the skill/);
   assert.ok(pack);
+});
+
+// Intent: the captain's choice for libraries past one request: selectable batches for tagging, one offline audit of the
+// whole library.
+test("a library past one request is tagged in selectable batches while the offline audit covers every skill", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-batches-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const skills = Array.from({ length: 305 }, (_, index) => {
+    const directory = path.join(root, `skill-${String(index).padStart(3, "0")}`);
+    fs.mkdirSync(directory);
+    // The last skill repeats the first one's files under another folder, so the duplicate spans both batches.
+    const same = index === 304 ? 0 : index;
+    fs.writeFileSync(path.join(directory, "SKILL.md"), `---\nname: skill-${same}\ndescription: Skill number ${same}.\n---\n\nBody ${same}.\n`);
+    return { key: `p:skill-${String(index).padStart(3, "0")}`, name: `skill-${same}`, harnesses: [], directory, tags: [] };
+  });
+  const first = organizerRequest(root, skills, 0);
+  const second = organizerRequest(root, skills, 1);
+  assert.deepEqual([first.skills, first.page, first.pages, first.total], [300, 0, 2, 305]);
+  assert.deepEqual([second.skills, second.page], [5, 1]);
+  assert.deepEqual(first.keys.filter((key) => second.keys.includes(key)), [], "a skill is in one batch only");
+  assert.deepEqual(second.audit, first.audit, "the audit is the same whichever batch is selected");
+  assert.deepEqual(first.audit.duplicates.map((group) => group.keys), [["p:skill-000", "p:skill-304"]]);
+  assert.throws(() => organizerRequest(root, skills, 2), /batch 3 does not exist/);
 });

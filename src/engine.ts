@@ -395,25 +395,25 @@ export function openEngine(options: EngineOptions) {
       return [...skills.values()];
     },
     // The one request that leaves with an organize Send: names, short descriptions, tags and fingerprints.
-    organizerRequest() {
-      return organizerRequest(options.home, engine.organizerSkills());
+    organizerRequest(page = 0) {
+      return organizerRequest(options.home, engine.organizerSkills(), page);
     },
     // A pasted reply goes through the same strict reading as a sent one, against the request that was shown: if the
     // library has changed since, the ids could stand for other skills, so it is refused.
-    organizerCheck(reply: unknown, sha256: string) {
-      const request = engine.organizerRequest();
+    organizerCheck(reply: unknown, sha256: string, page = 0) {
+      const request = engine.organizerRequest(page);
       if (request.sha256 !== sha256) throw new PackdeckError("the library changed since the request was shown; read the new request and paste the reply to it");
       return parseOrganizerReply(reply, request.ids);
     },
     // Sends the request that was shown for this sha256 and reads the reply; nothing is changed until the person
     // applies the tags they pick.
-    async organizerSend(input: { agent: string; sha256: string; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
+    async organizerSend(input: { agent: string; sha256: string; page?: number; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
       // The request is read under the library lock, as the preview is, because reading it scans installed skills; the
       // lock is never held across the call.
       const shown = () => {
-        const request = withWriteLock(options.home, () => engine.organizerRequest());
+        const request = withWriteLock(options.home, () => engine.organizerRequest(input.page ?? 0));
         if (request.sha256 !== input.sha256) throw new PackdeckError("the library changed since the request was shown; read the new request and send it");
         return request;
       };
@@ -470,9 +470,9 @@ export function openEngine(options: EngineOptions) {
     },
     // Adds the tags a person picked, each to a skill of the request they reviewed, in one write: a refused pick
     // leaves every tag as it was. A library that changed since the request was shown is refused.
-    organizerApply(picks: Array<{ key: string; add: string[] }>, sha256: string) {
+    organizerApply(picks: Array<{ key: string; add: string[] }>, sha256: string, page = 0) {
       if (!Array.isArray(picks) || picks.length === 0) throw new PackdeckError("pick at least one tag to add");
-      const request = engine.organizerRequest();
+      const request = engine.organizerRequest(page);
       if (request.sha256 !== sha256) throw new PackdeckError("the library changed since the request was shown; read the new request and check the reply again");
       const reviewed = new Set(request.keys);
       const merged = new Map<string, string[]>();
@@ -1433,7 +1433,7 @@ export function openEngine(options: EngineOptions) {
     improveDiff: (...args: Parameters<typeof engine.improveDiff>) => draftStep("compare the copy", () => engine.improveDiff(...args)),
     converseRequest: (...args: Parameters<typeof engine.converseRequest>) => withWriteLock(options.home, () => engine.converseRequest(...args)),
     converseReply: (...args: Parameters<typeof engine.converseReply>) => withWriteLock(options.home, () => engine.converseReply(...args)),
-    organizerRequest: () => withWriteLock(options.home, () => engine.organizerRequest()),
+    organizerRequest: (...args: Parameters<typeof engine.organizerRequest>) => withWriteLock(options.home, () => engine.organizerRequest(...args)),
     organizerCheck: (...args: Parameters<typeof engine.organizerCheck>) => withWriteLock(options.home, () => engine.organizerCheck(...args)),
     organizerApply: (...args: Parameters<typeof engine.organizerApply>) => withWriteLock(options.home, () => engine.organizerApply(...args)),
     inspectDraft: (...args: Parameters<typeof engine.inspectDraft>) => draftStep("read the draft", () => engine.inspectDraft(...args)),
