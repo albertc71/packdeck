@@ -335,7 +335,8 @@ test("when Packdeck cannot confirm claude stopped, a cancelled Send, a cancelled
   const taskkill = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
   for (const how of ["signal", "cancel draft", "check", "stop-ai", "stop-ai after the Send settled"]) {
     const { engine, record } = scratch(t, how === "check" ? "hang-help" : "hang");
-    const requests = createPanelRequests(engine);
+    const reports: boolean[] = [];
+    const requests = createPanelRequests(engine, { programs: (running) => reports.push(running) });
     const mix = mixDraft(engine);
     const shown = engine.draftRequest(mix.id, "Only testing skills");
     const controller = new AbortController();
@@ -354,6 +355,9 @@ test("when Packdeck cannot confirm claude stopped, a cancelled Send, a cancelled
     // A quit can begin while a Send is ending; its stop still names a program that may still run.
     if (how === "stop-ai after the Send settled") await assert.rejects(requests["packdeck.stop-ai"](), unconfirmed, how);
     if (how !== "cancel draft") assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null, how);
+    // A Send through the panel whose stop could not be confirmed stays reported as running, so a quit after the engine
+    // process stopped still says so.
+    assert.deepEqual(reports, how.startsWith("stop-ai") ? [true] : [], how);
   }
 });
 
@@ -408,6 +412,25 @@ test("cancelling a Claude Code Send while claude is being checked ends the check
   assert.equal(alive(run.pid), false);
   assert.equal(fs.existsSync(run.cwd), false);
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
+});
+
+// Intent: a quit after the engine process stopped says Packdeck could not confirm its AI work stopped only when a
+// program the engine started may still run. The engine says a program may run before the routes check can start
+// claude, and says none may only once the quit's stop has ended it, so the main process never hears none while claude
+// runs.
+test("the panel says a program may run while a routes check's claude may run, and says none may only once the quit's stop has ended it", { timeout: 60_000 }, async (t) => {
+  const { engine, record } = scratch(t, "hang-help");
+  const claudeRuns = () => fs.existsSync(record) && alive((JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number }).pid);
+  const reports: { running: boolean; claudeRuns: boolean }[] = [];
+  const requests = createPanelRequests(engine, { programs: (running) => reports.push({ running, claudeRuns: claudeRuns() }) });
+  const checking = requests["packdeck.routes"]();
+  while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
+  endAfter(t, (JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number }).pid);
+  assert.equal(claudeRuns(), true);
+  assert.deepEqual(reports, [{ running: true, claudeRuns: false }]);
+  assert.deepEqual(await requests["packdeck.stop-ai"](), { stopped: true });
+  await assert.rejects(checking);
+  assert.deepEqual(reports, [{ running: true, claudeRuns: false }, { running: false, claudeRuns: false }]);
 });
 
 // Intent: a reply is applied only when claude answered in full, and an error names its cause.

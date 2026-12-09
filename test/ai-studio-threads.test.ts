@@ -18,7 +18,7 @@ function workspace(t: import("node:test").TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-threads-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
   const env = { ...process.env, PACKDECK_HOME: path.join(dir, "library"), PACKDECK_CLAUDE_HOME: path.join(dir, "claude"), PACKDECK_CODEX_HOME: path.join(dir, "codex"), PACKDECK_GEMINI_HOME: path.join(dir, "gemini"), PACKDECK_GROK_HOME: path.join(dir, "grok"), PACKDECK_AGENTS_SKILLS: path.join(dir, "agents"), PACKDECK_GEMINI_SKILLS: path.join(dir, "gemini-skills"), PACKDECK_CURSOR_SKILLS: path.join(dir, "cursor"), PACKDECK_CURSOR_SYSTEM_SKILLS: path.join(dir, "cursor-system"), PACKDECK_PI_SKILLS: path.join(dir, "pi"), PACKDECK_REGISTER_CLI: "0" };
-  const panel = (network?: NetworkOptions) => createPanelRequests(engineFromEnv(env, network)) as unknown as Record<string, (input?: unknown) => any>;
+  const panel = (network?: NetworkOptions, options?: Parameters<typeof createPanelRequests>[1]) => createPanelRequests(engineFromEnv(env, network), options) as unknown as Record<string, (input?: unknown) => any>;
   return { dir, env, home: env.PACKDECK_HOME, engine: engineFromEnv(env), panel };
 }
 
@@ -331,7 +331,7 @@ test("imports a repaired worker started finish, cancel and stop on a quit when s
   }
 });
 
-test("Add from link answers with the draft at once, wait answers with the staged draft, and Cancel or a quit stops a running import", async (t) => {
+test("Add from link answers with the draft at once, wait answers with the staged draft, Cancel or a quit stops a running import, and the panel says a program may run until it has stopped", async (t) => {
   const { dir, home, panel } = workspace(t);
   const bytes = gitArchive(plainRepository(dir), "zip");
   const link = "https://example.com/skills.zip";
@@ -351,17 +351,24 @@ test("Add from link answers with the draft at once, wait answers with the staged
       signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
     }),
   };
-  const slow = panel(hanging);
+  // Whether a program AI work started may still run, as the desktop engine process passes it to the main process for a
+  // quit after the engine process stopped: a link import may run git.
+  const reports: boolean[] = [];
+  const slow = panel(hanging, { programs: (running) => reports.push(running) });
   const cancelled = await slow["packdeck.draft.import"]({ source: link });
+  assert.deepEqual(reports, [true]);
   assert.equal(slow["packdeck.draft.list"]().find((item: { id: string }) => item.id === cancelled.id).status, "staging");
   slow["packdeck.draft.cancel"]({ id: cancelled.id });
   await assert.rejects(slow["packdeck.draft.wait"]({ id: cancelled.id }), /no such draft/);
   assert.equal(fs.existsSync(path.join(home, "drafts", cancelled.id)), false);
   assert.equal(slow["packdeck.thread.get"]({ id: cancelled.id }).closed.how, "cancelled");
+  assert.deepEqual(reports, [true, false]);
 
   const quitting = await slow["packdeck.draft.import"]({ source: link });
   const waiting = slow["packdeck.draft.wait"]({ id: quitting.id }).catch((error: Error) => error);
+  assert.deepEqual(reports, [true, false, true]);
   assert.deepEqual(await slow["packdeck.stop-ai"](), { stopped: true });
+  assert.deepEqual(reports, [true, false, true, false]);
   // Read the moment stop-ai answers: the import is stopped by the quit, not by its own deadline later.
   assert.equal(fs.existsSync(path.join(home, "drafts", quitting.id)), false);
   assert.match(String(await waiting), /no such draft/);
