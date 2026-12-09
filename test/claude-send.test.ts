@@ -65,6 +65,20 @@ function alive(pid: number): boolean {
   }
 }
 
+// The stand-in's record of the run, once whole; eachLook runs before every look for it. A Send that ends first
+// fails the wait at once with its outcome: the record can then never come, and looking on would keep the test file
+// running.
+async function claudeRun<T>(record: string, sending: Promise<unknown>, eachLook = () => {}): Promise<T> {
+  let ended: string | undefined;
+  sending.then(() => { ended = "it finished"; }, (error: unknown) => { ended = String(error); });
+  for (;;) {
+    eachLook();
+    if (fs.existsSync(record) && fs.readFileSync(record, "utf8")) return JSON.parse(fs.readFileSync(record, "utf8")) as T;
+    if (ended !== undefined) assert.fail(`the Send ended before claude started: ${ended}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 test("a Claude Code Send runs claude once with tools, settings and tool servers off, the request on standard input, and validates and records the reply", async (t) => {
   const { engine, record } = scratch(t, "signed-in", {
     ANTHROPIC_API_KEY: "sk-ant-test-key",
@@ -317,15 +331,24 @@ test("when Packdeck cannot confirm claude stopped, a cancelled Send, a cancelled
   }
 });
 
-test("a Claude Code Send that claude does not answer in time ends the program and reports the time limit", { timeout: 60_000 }, async (t) => {
+// Intent: docs/ai-routes.md, the Send's time limit ends claude and everything in its job or group. The route check
+// and, on Windows, PowerShell's job launches come before claude starts and can outlast the limit on a busy PC, so
+// the test restarts the Send's own timer at each look until claude has started: the limit counts from there.
+test("a Claude Code Send that claude does not answer in time ends the program and reports the time limit", { timeout: 180_000 }, async (t) => {
   const { engine, record } = scratch(t, "hang");
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const setTimer = t.mock.method(globalThis, "setTimeout");
   const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 8000 });
-  while (!fs.existsSync(record) || !fs.readFileSync(record, "utf8")) await new Promise((resolve) => setTimeout(resolve, 20));
-  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; descendant: number };
+  let limit: NodeJS.Timeout | undefined;
+  const run = await claudeRun<{ pid: number; descendant: number }>(record, sending, () => {
+    limit ??= setTimer.mock.calls.find((call) => call.arguments[1] === 8000)?.result as NodeJS.Timeout | undefined;
+    limit?.refresh();
+  });
+  setTimer.mock.restore();
   endAfter(t, run.pid);
   endAfter(t, run.descendant);
+  assert.ok(limit, "the Send set a timer for its 8-second limit by the time claude started");
   await assert.rejects(sending, /Send timed out after 8 seconds$/);
   assert.equal(alive(run.pid), false);
   assert.equal(alive(run.descendant), false);
