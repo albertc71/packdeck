@@ -113,3 +113,21 @@ test("removing items keeps a comment that trails the item and one on a line of i
   const before = `[plugins]\nenabled = [\n  "a", # one\n  "b" # two\n]\n`;
   assert.equal(editTomlStringArray(before, "plugins", "enabled", [], ["a"]), `[plugins]\nenabled = [\n  # one\n  "b" # two\n]\n`);
 });
+
+// Intent: a line that only looks like a table header inside another table's array is data, so the real table is found
+// and a conflicting table kind is refused rather than given a second declaration.
+test("a header-looking line inside an unrelated multiline array is not the managed table", () => {
+  const before = `[other]\nlist = [\n  ["plugins"]\n]\n`;
+  assert.equal(editTomlStringArray(before, "plugins", "enabled", [basic("b")], []), `${before}\n[plugins]\nenabled = ["b"]\n`);
+  const own = `[other]\nlist = [\n  ["plugins"]\n]\n[plugins]\nenabled = ["a"]\n`;
+  assert.equal(editTomlStringArray(own, "plugins", "enabled", [basic("b")], []), `[other]\nlist = [\n  ["plugins"]\n]\n[plugins]\nenabled = ["a", "b"]\n`);
+});
+
+test("an array of tables with the managed name is refused instead of getting a table of the same name", () => {
+  assert.throws(() => editTomlStringArray(`[[plugins]]\nname = "x"\n`, "plugins", "enabled", [basic("b")], []), /array of tables/);
+});
+
+test("an item appended where the trailing comma is on a later line shared with the bracket stays inside the array", () => {
+  const before = `[plugins]\nenabled = [\n  "a"\n  ,]\n`;
+  assert.equal(editTomlStringArray(before, "plugins", "enabled", [basic("b")], []), `[plugins]\nenabled = [\n  "a", "b"\n  ,]\n`);
+});
