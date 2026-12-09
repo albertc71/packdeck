@@ -270,8 +270,6 @@ test("a library past one request is tagged in selectable batches while the offli
   assert.throws(() => organizerRequest(root, skills, 2), /batch 3 does not exist/);
 });
 
-// Intent: PACK-85 review: a look-alike skill in another folder must change both the request, through its row ids, and
-// the separate snapshot; a credential past the shortened description must keep the description out.
 test("the Organizer snapshot changes when a look-alike skill replaces a target, and a credential past the cut keeps the description out", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-snapshot-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
@@ -340,8 +338,6 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
   assert.equal(guarded.prompt.text.includes("x x x"), false, "the whole description is left out, not its harmless start");
 });
 
-// Intent: PACK-85 review: a reply to one batch must not propose tags in another, and a changed target must refuse a
-// check or Apply even when the outbound text still matches.
 test("a reply written for one batch is refused in another and every eligible skill lands in exactly one batch", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-batchid-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
@@ -359,14 +355,12 @@ test("a reply written for one batch is refused in another and every eligible ski
   assert.doesNotThrow(() => parseOrganizerReply(reply, first.ids));
   assert.throws(() => parseOrganizerReply(reply, second.ids), /not in the request/);
 
-  // Page 0 rebuilt after its first skill is replaced by another: the old reply's first id must not name the newcomer.
   const replaced = [{ ...skills[0], key: "p:newcomer", name: "newcomer" }, ...skills.slice(1)];
   fs.writeFileSync(path.join(skills[0].directory, "SKILL.md"), "---\nname: newcomer\ndescription: A different skill.\n---\n\nOther body.\n");
   const rebuilt = organizerRequest(root, replaced, 0);
   assert.equal(Object.keys(first.ids).some((id) => Object.hasOwn(rebuilt.ids, id)), false, "a rebuilt page shares no ids with its earlier request");
   assert.throws(() => parseOrganizerReply(reply, rebuilt.ids), /not in the request/);
 
-  // Same keys and files, one tag edited in the Inspector: the earlier reply must not apply to the refreshed request.
   const before = organizerRequest(root, skills, 0);
   const retagged = skills.map((skill, index) => index === 1 ? { ...skill, tags: ["edited"] } : skill);
   const refreshed = organizerRequest(root, retagged, 0);

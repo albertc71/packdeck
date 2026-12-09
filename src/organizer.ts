@@ -45,8 +45,8 @@ export interface OrganizerRequest {
   kind: "organize";
   prompt: { id: "organize"; version: number; text: string };
   sha256: string;
-  // The sha256 covers only what leaves, so this one covers what the ids stand for here (each target's key, folder,
-  // name, tags and fingerprint); a skill swapped for a look-alike keeps the first and changes this.
+  // What the ids stand for here: each target's key, folder, name, tags, fingerprint and exact revision. The row ids
+  // digest the same facts, so a look-alike changes sha256 as well; Check, Send and Apply compare this one.
   snapshot: string;
   bytes: number;
   skills: number;
