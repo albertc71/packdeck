@@ -11,8 +11,8 @@ class Engine extends EventEmitter {
   postMessage(message: { id: number; name: string; input: unknown }): void { this.sent.push(message); }
   kill(): boolean { this.killed = true; return true; }
   answer(id: number, answer: Answer): void { this.emit("message", { ...answer, id }); }
-  // As the engine process says, whenever it changes, whether AI work it started may still run.
-  report(aiWork: boolean): void { this.emit("message", { aiWork }); }
+  // As the engine process says, whenever it changes, whether a program its AI work started may still run.
+  report(programs: boolean): void { this.emit("message", { programs }); }
 }
 
 function setup() {
@@ -116,10 +116,10 @@ test("a quit whose stop of AI work could not be confirmed shows the engine's mes
   for (const order of [[0, 1], [1, 0]]) {
     const { requests, resolveEnv, engines, quits, shown } = setup();
     resolveEnv({});
-    const sending = requests.request("packdeck.send", { draftId: "d1" });
+    const sending = requests.request("packdeck.send", { draftId: "d1", agent: "claude" });
     await tick();
     const engine = engines[0];
-    // The Send's work starts, and a stop that could not be confirmed keeps it reported as running.
+    // The Send's program starts, and a stop that could not be confirmed keeps it reported as running.
     engine.report(true);
     assert.equal(requests.beginQuit(), true);
     const message = "Packdeck could not confirm that Claude Code and the programs it started have stopped";
@@ -134,35 +134,43 @@ test("a quit whose stop of AI work could not be confirmed shows the engine's mes
 // say Packdeck could not confirm its AI work stopped only when a program the engine started may really still run;
 // otherwise nothing holds the quit open behind that message.
 // Rule: quitting says it, once and before the quit goes ahead, exactly when an engine answers the quit's stop that it
-// could not confirm its AI work stopped, or an engine stopped before answering while a Send, routes check, sign-in or
-// link import it was asked for had not finished, whatever order the engine's exit, the quit and the engine's messages
-// come in.
+// could not confirm its AI work stopped, or an engine stopped before answering while work it was asked for that can run
+// a program of its own had not finished: a routes check, a Send through Claude Code or Antigravity, or a link import.
+// A sign-in, or a Send through a Packdeck sign-in, which the engine process makes itself, never makes it say so. This
+// holds whatever order the engine's exit, the quit and the engine's messages come in.
 // Bounded check: every order of one engine's messages for one piece of work of each kind, one quit and one exit, with
 // no later engine, and with a later engine that a settings request started after the exit, whose own stop is confirmed
 // or not.
-test("the quit says Packdeck could not confirm its AI work stopped exactly when AI work the engine started may still run, in every order", async (t) => {
+test("the quit says Packdeck could not confirm its AI work stopped exactly when a program the engine started may still run, in every order", async (t) => {
   const UNCONFIRMED = "Packdeck could not confirm that Claude Code and the programs it started have stopped";
   const REFUSED = "PACKDECK_COMMAND_TIMEOUT_MS must be a whole number of milliseconds above zero";
   const EXITED = "The Packdeck engine stopped (exit code 15).";
   const stopped: Answer = { ok: true, value: { stopped: true } };
   type Event = "running" | "ended" | "answered" | "quit" | "exit" | "stop answered" | "restart" | "later stop answered";
-  // messages: the engine's own, in the order it sends them: its AI work reports ("running", "ended") and its answer to
-  // the request. Its answer to the quit's stop comes only after stopAfter, as it waits for the work to finish stopping.
-  // finishedBy: the message after which the work can no longer run anything; null when its stop was never confirmed.
-  type Work = { request: string | null; messages: Event[]; stopAfter: Event | null; finishedBy: Event | null; answer: Answer; stopAnswer: Answer; unconfirmed: boolean };
-  const send = (request: string): Work => ({ request, messages: ["running", "ended", "answered"], stopAfter: "ended", finishedBy: "answered", answer: { ok: false, message: "Send cancelled" }, stopAnswer: stopped, unconfirmed: false });
-  // A sign-in answers with its link and a link import with its draft, and each runs on until it ends.
-  const session = (request: string): Work => ({ request, messages: ["running", "answered", "ended"], stopAfter: "ended", finishedBy: "ended", answer: { ok: true, value: { session: "s1" } }, stopAnswer: stopped, unconfirmed: false });
+  // program: whether the work can run a program of its own, as the rule lists.
+  // messages: the engine's own, in the order it sends them: its reports that a program may run ("running", "ended")
+  // and its answer to the request. Its answer to the quit's stop comes only after stopAfter, as it waits for the work to
+  // finish stopping. finishedBy: the message after which the work can no longer run anything; null when its stop was
+  // never confirmed.
+  type Work = { request: string | null; input: unknown; program: boolean; messages: Event[]; stopAfter: Event | null; finishedBy: Event | null; answer: Answer; stopAnswer: Answer; unconfirmed: boolean };
+  const send = (request: string, input: unknown): Work => ({ request, input, program: true, messages: ["running", "ended", "answered"], stopAfter: "ended", finishedBy: "answered", answer: { ok: false, message: "Send cancelled" }, stopAnswer: stopped, unconfirmed: false });
+  // A link import answers with its draft and runs on until it ends.
+  const imported: Work = { request: "packdeck.draft.import", input: { source: "https://github.com/example/ponytail" }, program: true, messages: ["running", "answered", "ended"], stopAfter: "ended", finishedBy: "ended", answer: { ok: true, value: { id: "d1" } }, stopAnswer: stopped, unconfirmed: false };
+  // The engine never reports a program for work that runs none; its answer to the quit's stop comes after the work's.
+  const programFree = (request: string, input: unknown, answer: Answer): Work => ({ request, input, program: false, messages: ["answered"], stopAfter: "answered", finishedBy: "answered", answer, stopAnswer: stopped, unconfirmed: false });
   const kinds: Record<string, Work> = {
-    "no AI work": { request: null, messages: [], stopAfter: null, finishedBy: null, answer: stopped, stopAnswer: stopped, unconfirmed: false },
-    "a Send": send("packdeck.send"),
-    "a routes check": send("packdeck.routes"),
-    "a sign-in": session("packdeck.account.connect"),
-    "a link import": session("packdeck.draft.import"),
-    // Its work stays reported as running, and the engine answers both the Send and the quit's stop with that error.
-    "a Send whose stop could not be confirmed": { request: "packdeck.send", messages: ["running", "answered"], stopAfter: "running", finishedBy: null, answer: { ok: false, message: UNCONFIRMED }, stopAnswer: { ok: false, message: UNCONFIRMED }, unconfirmed: true },
+    "no AI work": { request: null, input: {}, program: false, messages: [], stopAfter: null, finishedBy: null, answer: stopped, stopAnswer: stopped, unconfirmed: false },
+    "a Claude Code Send": send("packdeck.send", { draftId: "d1", agent: "claude" }),
+    "an Antigravity Send": send("packdeck.send", { draftId: "d1", agent: "antigravity" }),
+    "a routes check": send("packdeck.routes", {}),
+    "a link import": imported,
+    "a Codex Send": programFree("packdeck.send", { draftId: "d1", agent: "codex" }, { ok: false, message: "Send cancelled" }),
+    // A sign-in answers with its link and waits on for the person, inside the engine process.
+    "a ChatGPT sign-in": programFree("packdeck.account.connect", { route: "codex" }, { ok: true, value: { session: "s1" } }),
+    // Its program stays reported as running, and the engine answers both the Send and the quit's stop with that error.
+    "a Claude Code Send whose stop could not be confirmed": { request: "packdeck.send", input: { draftId: "d1", agent: "claude" }, program: true, messages: ["running", "answered"], stopAfter: "running", finishedBy: null, answer: { ok: false, message: UNCONFIRMED }, stopAnswer: { ok: false, message: UNCONFIRMED }, unconfirmed: true },
     // An engine that refused to start runs nothing and answers every request, in the order asked, with its refusal.
-    "an engine that refused to start": { request: "packdeck.send", messages: ["answered"], stopAfter: "answered", finishedBy: "answered", answer: { ok: false, message: REFUSED }, stopAnswer: { ok: false, message: REFUSED }, unconfirmed: false },
+    "an engine that refused to start": { request: "packdeck.send", input: { draftId: "d1", agent: "claude" }, program: true, messages: ["answered"], stopAfter: "answered", finishedBy: "answered", answer: { ok: false, message: REFUSED }, stopAnswer: { ok: false, message: REFUSED }, unconfirmed: false },
   };
 
   type Later = "none" | "stop confirmed" | "stop not confirmed";
@@ -191,7 +199,7 @@ test("the quit says Packdeck could not confirm its AI work stopped exactly when 
   function expected(work: Work, events: Event[], later: Later): string | null {
     if (events.includes("stop answered")) return work.unconfirmed ? UNCONFIRMED : null;
     const finished = work.finishedBy !== null && events.includes(work.finishedBy) && events.indexOf(work.finishedBy) < events.indexOf("exit");
-    if (work.request !== null && !finished) return EXITED;
+    if (work.program && !finished) return EXITED;
     return later === "stop not confirmed" && events.includes("later stop answered") ? UNCONFIRMED : null;
   }
 
@@ -203,7 +211,7 @@ test("the quit says Packdeck could not confirm its AI work stopped exactly when 
         const label = `${kind}, later engine ${later}: ${events.join(", ")}`;
         const { requests, resolveEnv, engines, quits, shown } = setup();
         resolveEnv({});
-        void requests.request(work.request ?? "packdeck.snapshot", {});
+        void requests.request(work.request ?? "packdeck.snapshot", work.input);
         await tick();
         const engine = engines[0];
         const asked = engine.sent[0].id;

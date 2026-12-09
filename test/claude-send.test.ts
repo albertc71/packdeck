@@ -322,7 +322,7 @@ test("when Packdeck cannot confirm claude stopped, a cancelled Send, a cancelled
   for (const how of ["signal", "cancel draft", "check", "stop-ai", "stop-ai after the Send settled"]) {
     const { engine, record } = scratch(t, how === "check" ? "hang-help" : "hang");
     const reports: boolean[] = [];
-    const requests = createPanelRequests(engine, { aiWork: (running) => reports.push(running) });
+    const requests = createPanelRequests(engine, { programs: (running) => reports.push(running) });
     const mix = mixDraft(engine);
     const shown = engine.draftRequest(mix.id, "Only testing skills");
     const controller = new AbortController();
@@ -385,13 +385,14 @@ test("cancelling a Claude Code Send while claude is being checked ends the check
 });
 
 // Intent: a quit after the engine process stopped says Packdeck could not confirm its AI work stopped only when a
-// program the engine started may still run. The engine says AI work runs before the routes check can start claude,
-// and says none runs only once the quit's stop has ended it, so the main process never hears none while claude runs.
-test("the panel says AI work runs while a routes check's claude may run, and says none runs only once the quit's stop has ended it", { timeout: 60_000 }, async (t) => {
+// program the engine started may still run. The engine says a program may run before the routes check can start
+// claude, and says none may only once the quit's stop has ended it, so the main process never hears none while claude
+// runs.
+test("the panel says a program may run while a routes check's claude may run, and says none may only once the quit's stop has ended it", { timeout: 60_000 }, async (t) => {
   const { engine, record } = scratch(t, "hang-help");
   const claudeRuns = () => fs.existsSync(record) && alive((JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number }).pid);
   const reports: { running: boolean; claudeRuns: boolean }[] = [];
-  const requests = createPanelRequests(engine, { aiWork: (running) => reports.push({ running, claudeRuns: claudeRuns() }) });
+  const requests = createPanelRequests(engine, { programs: (running) => reports.push({ running, claudeRuns: claudeRuns() }) });
   const checking = requests["packdeck.routes"]();
   while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
   endAfter(t, (JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number }).pid);
