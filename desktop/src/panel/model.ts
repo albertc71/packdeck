@@ -328,7 +328,7 @@ export function buildCatalogSkills(
     for (const skill of pack.skills) {
       const key = skillTagKey(pack.id, skill.name, skill.relativePath)
       const isOn = !pack.libraryOnly && enabled(pack.id, skill.name)
-      const harnesses: HarnessId[] = ["claude", "codex", "antigravity"]
+      const harnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok"]
       const states: HarnessSkillState[] = harnesses.map((h) => ({
         harness: h,
         status: pack.libraryOnly ? "read-only" : isOn ? "on" : "off-packdeck",

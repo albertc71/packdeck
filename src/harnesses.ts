@@ -3,8 +3,8 @@ import path from "node:path";
 import type { HarnessId, Homes } from "./types.ts";
 
 // One entry per harness Packdeck knows. `reads` lists, in the harness's own precedence order, every skill root it
-// loads skills from; a root two harnesses both read (such as ~/.agents/skills) holds one copy that both load, so
-// a plugin must never carry a skill a harness already reads from such a root. `configRoots` are the roots whose skills
+// loads skills from; a root two harnesses both read (such as ~/.agents/skills) holds one copy that both load.
+// This registry only says which harness reads which root; it does not keep a plugin from also carrying such a skill. `configRoots` are the roots whose skills
 // the harness can switch off through its own settings, without moving a folder both sides read.
 export interface HarnessSpec {
   id: HarnessId;
