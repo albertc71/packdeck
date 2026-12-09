@@ -363,6 +363,8 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
   // so a refreshed request never renders, or checks, an earlier reply.
   const pasteKey = `${message.sha256}:${message.revision ?? ""}`
   const [pasted, setPasted] = React.useState({ key: pasteKey, text: "" })
+  // Showing a different request discards the stored text, so returning to an earlier one does not revive it.
+  if (pasted.key !== pasteKey) setPasted({ key: pasteKey, text: "" })
   const reply = pasted.key === pasteKey ? pasted.text : ""
   const setReply = (text: string) => setPasted({ key: pasteKey, text })
   const sendable = Boolean(message.ask && message.sendable?.length)
