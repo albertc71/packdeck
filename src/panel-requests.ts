@@ -129,6 +129,7 @@ function requestMessage(request: unknown, ask: RequestAsk, draft: string | undef
     kind: shown.kind ?? shown.prompt.id,
     prompt: { id: shown.prompt.id, version: shown.prompt.version },
     sha256: shown.sha256,
+    ...(revision === undefined ? {} : { revision }),
     bytes: Buffer.byteLength(shown.prompt.text, "utf8"),
     text: shown.prompt.text,
     ...(shown.sendSystem ? { sendSystem: { version: shown.sendSystem.version, text: shown.sendSystem.text } } : {}),
@@ -336,12 +337,13 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       const ask: RequestAsk = { ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}) };
       const kind = engine.threads.get(id)?.kind;
       const copied = kind === "build" && (engine.inspectDraft(id) as { improvedFrom?: unknown }).improvedFrom !== undefined;
-      const message = requestMessage(request, ask, kind, copied);
+      const revision = (engine.inspectDraft(id) as { preview?: { hash?: string } }).preview?.hash;
+      const message = requestMessage(request, ask, kind, copied, revision);
       if (message) engine.threads.add(id, message);
       return request;
     },
-    "packdeck.draft.validate": ({ id, reply, revise, request, text }: { id: string; reply: unknown; revise?: boolean; request?: string; text?: string }) => keepReply(id, "reply", reply, () => {
-      return revise === true ? engine.validateDraft(id, reply, { marked: true }, { request, ...(text === undefined ? {} : { text }) }) : engine.validateDraft(id, reply, {});
+    "packdeck.draft.validate": ({ id, reply, revise, request, revision, text }: { id: string; reply: unknown; revise?: boolean; request?: string; revision?: string; text?: string }) => keepReply(id, "reply", reply, () => {
+      return revise === true ? engine.validateDraft(id, reply, { marked: true }, { request, revision, ...(text === undefined ? {} : { text }) }) : engine.validateDraft(id, reply, {});
     }),
     "packdeck.draft.check": ({ id, review }: { id: string; review?: { kind: "security" | "compatibility"; reply: unknown } }) => {
       if (review) return keepReply(id, review.kind, review.reply, () => engine.check(id, review));
@@ -390,7 +392,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       let reply: string | null = null;
       try {
         const result = await tracked("packdeck.send", { agent }, (signal) => engine.send(id, {
-          agent, sha256: request, text, fix, revise, review, model, signal,
+          agent, sha256: request, revision, text, fix, revise, review, model, signal,
           onStage: (stage) => { if (send !== undefined) stages.set(send, stage); },
           onReply: (text) => { reply = text; },
         }), send);
