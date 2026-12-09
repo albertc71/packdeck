@@ -216,6 +216,14 @@ export interface AccountHooks extends PrivacyHooks {
   cleanup?: (leftover: string) => void;
 }
 
+// A folder of this account's own files inside the accounts folder, under the same checks as the sign-ins.
+export interface PrivateFiles {
+  // The named files that exist, or every .json file, all checked before any is read.
+  read(names?: string[]): Array<{ name: string; text: string }>;
+  write(name: string, text: string): void;
+  remove(name: string): void;
+}
+
 export function openAccounts(home: string, library: string, hooks?: AccountHooks) {
   const file = (route: RouteId) => path.join(home, `${route}.json`);
 
@@ -311,13 +319,17 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     if (fs.existsSync(target)) {
       assertPrivate([[target, `the ${account.route} account file`]], hooks);
     }
-    const temporary = path.join(home, `.${account.route}.${randomUUID()}.tmp`);
+    replacePrivately(target, JSON.stringify(account), `${account.route} account file`);
+  }
+
+  function replacePrivately(target: string, text: string, what: string): void {
+    const temporary = path.join(path.dirname(target), `.${path.basename(target, ".json")}.${randomUUID()}.tmp`);
     try {
       const fd = fs.openSync(temporary, "wx", 0o600);
       try {
-        takeOwnership(temporary, `the new ${account.route} account file`);
-        assertPrivate([[temporary, `the new ${account.route} account file`]], hooks);
-        fs.writeFileSync(fd, JSON.stringify(account));
+        takeOwnership(temporary, `the new ${what}`);
+        assertPrivate([[temporary, `the new ${what}`]], hooks);
+        fs.writeFileSync(fd, text);
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
@@ -462,8 +474,65 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     assertPrivate([[home, `the accounts folder ${home}`], ...(exists ? [[antigravityPath, antigravityWhat] as [string, string]] : [])], hooks);
   }
 
+  function privateFiles(name: string): PrivateFiles {
+    const folder = path.join(home, name);
+    const what = `the ${name} folder ${folder}`;
+    const whatFile = (file: string) => `the file ${path.join(folder, file)}`;
+    function assertPlain(): void {
+      if (!fs.lstatSync(folder).isDirectory()) throw new PackdeckError(`${what} is a link; remove it`);
+    }
+
+    // Checks the accounts folder, this folder and each of the files that exists, and answers those files.
+    function present(names?: string[]): string[] {
+      try {
+        assertPlainFolder();
+        assertPlain();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        check([]);
+        return [];
+      }
+      const found = (names ?? fs.readdirSync(folder).filter((file) => file.endsWith(".json"))).filter((file) => {
+        try {
+          if (!fs.lstatSync(path.join(folder, file)).isFile()) throw new PackdeckError(`${whatFile(file)} is not a plain file; remove it`);
+          return true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+          throw error;
+        }
+      });
+      assertPrivate([[home, `the accounts folder ${home}`], [folder, what], ...found.map((file): [string, string] => [path.join(folder, file), whatFile(file)])], hooks);
+      return found;
+    }
+
+    return {
+      read: (names) => present(names).map((file) => ({ name: file, text: fs.readFileSync(path.join(folder, file), "utf8") })),
+      write(file, text) {
+        // A folder already there is checked, with the accounts folder, by the one check below.
+        if (!fs.existsSync(folder)) {
+          secureFolder();
+          let made = true;
+          try {
+            fs.mkdirSync(folder, { mode: 0o700 });
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+            made = false;
+          }
+          assertPlain();
+          if (made) makePrivate(folder, what);
+        }
+        present([file]);
+        replacePrivately(path.join(folder, file), text, `file ${path.join(folder, file)}`);
+      },
+      remove(file) {
+        if (present([file]).length) fs.rmSync(path.join(folder, file));
+      },
+    };
+  }
+
   return {
     home,
+    privateFiles,
     check,
     read,
     save,
