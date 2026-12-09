@@ -6,11 +6,15 @@ import { createHash } from "node:crypto";
 import { assertNoCredential, visible, withoutLocalPaths } from "./draft-requests.ts";
 import { renderPrompt } from "./prompts.ts";
 import { parseReplyText, REVIEW_REPLY_LIMITS } from "./replies.ts";
-import { fingerprint, frontmatter } from "./skills.ts";
+import { frontmatter } from "./skills.ts";
 import { PackdeckError } from "./store.ts";
 
-// What one Send carries at most: a request past this many skills leaves the rest out and says how many.
-export const ORGANIZER_LIMITS = { skills: 300, descriptionChars: 160, tagsPerSkill: 5, groups: 50, tagChars: 32 };
+// What one Send carries at most: a request past this many skills or bytes leaves the rest out and says how many.
+// The fingerprint limits keep the offline audit from reading far outside a skill or for long.
+export const ORGANIZER_LIMITS = {
+  skills: 300, descriptionChars: 160, nameChars: 64, tagsPerSkill: 5, groups: 50, tagChars: 32, bytes: 100_000,
+  fingerprintFiles: 400, fingerprintBytes: 8 * 1024 * 1024, fingerprintDepth: 8,
+};
 
 export interface OrganizerSkill {
   key: string;
@@ -21,12 +25,14 @@ export interface OrganizerSkill {
 }
 
 export interface OrganizerLine {
-  key: string;
+  // Local to this request, so a skill's pack-relative key and folder names never leave.
+  id: string;
   name: string;
   agents: string[];
   tags: string[];
   description: string;
   // The first 16 hex digits of the sha256 over every file's own sha256 and path, so equal files give equal values.
+  // Empty when the skill could not be read completely inside its own folder; such a skill is left out of the audit.
   fingerprint: string;
 }
 
@@ -41,10 +47,14 @@ export interface OrganizerRequest {
   sha256: string;
   bytes: number;
   skills: number;
-  // The key of each skill the request carries; a reply may name only these.
+  // The key of each skill the request carries, in line order; a reply may name only their ids.
   keys: string[];
-  // Skills left out of this request because of the limit or a credential in their line.
+  // Each line's request-local id and the key it stands for.
+  ids: Record<string, string>;
+  // Skills left out of this request because of a limit or a credential in their line.
   omitted: number;
+  // Skills in the request whose files could not be read completely, so the audit leaves them out.
+  unaudited: number;
   audit: { duplicates: AuditGroup[]; drift: AuditGroup[] };
 }
 
@@ -57,54 +67,93 @@ function describe(directory: string): string {
       head = buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.length, 0)).toString("utf8");
     } finally { fs.closeSync(fd); }
   } catch { return ""; }
-  const text = (frontmatter(head, "description") ?? "").replace(/\s+/g, " ").trim();
-  return [...text].slice(0, ORGANIZER_LIMITS.descriptionChars).join("");
+  return (frontmatter(head, "description") ?? "").replace(/\s+/g, " ").trim();
 }
 
-// The lines are built from the skills in key order, so the same library always renders the same request.
-export function organizerLines(home: string, skills: OrganizerSkill[]): { lines: OrganizerLine[]; omitted: number } {
+// A field leaves with local paths replaced first, on the whole decoded text, and only then shortened, so a path cut
+// by the limit cannot slip past the screening.
+function shown(text: string, home: string, chars: number): string {
+  return [...withoutLocalPaths(text.replace(/\s+/g, " ").trim(), home)].slice(0, chars).join("");
+}
+
+// The first 16 hex digits of the sha256 over each file's own sha256 and path, read inside the skill folder only: a
+// link, an unreadable entry or a skill past the limits gives "" so the audit leaves it out instead of treating it as
+// an empty skill. The reads are small and bounded, and each file's size is checked before it is read.
+export function boundedFingerprint(root: string): string {
+  const lines: string[] = [];
+  let bytes = 0;
+  const visit = (folder: string, depth: number): boolean => {
+    if (depth > ORGANIZER_LIMITS.fingerprintDepth) return false;
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(folder, { withFileTypes: true }); } catch { return false; }
+    for (const entry of entries) {
+      if (entry.name === ".git") continue;
+      const file = path.join(folder, entry.name);
+      if (entry.isDirectory()) { if (!visit(file, depth + 1)) return false; continue; }
+      if (!entry.isFile()) return false;
+      try {
+        const size = fs.lstatSync(file).size;
+        bytes += size;
+        if (lines.length >= ORGANIZER_LIMITS.fingerprintFiles || bytes > ORGANIZER_LIMITS.fingerprintBytes) return false;
+        lines.push(`${createHash("sha256").update(fs.readFileSync(file)).digest("hex")}  ${path.relative(root, file).replaceAll("\\", "/")}`);
+      } catch { return false; }
+    }
+    return true;
+  };
+  try { if (!fs.lstatSync(root).isDirectory() || !visit(root, 0)) return ""; } catch { return ""; }
+  if (lines.length === 0) return "";
+  return createHash("sha256").update(lines.sort().join("\n")).digest("hex").slice(0, 16);
+}
+
+// The lines are built from the skills in key order, so the same library always renders the same request. Each line
+// gets an id of its own, and the request holds at most the limits' skills and bytes.
+export function organizerLines(home: string, skills: OrganizerSkill[]): { entries: Array<{ line: OrganizerLine; key: string }>; omitted: number } {
   const sorted = [...skills].sort((a, b) => a.key.localeCompare(b.key));
-  const lines: OrganizerLine[] = [];
+  const entries: Array<{ line: OrganizerLine; key: string }> = [];
   let omitted = 0;
+  let bytes = 0;
   for (const skill of sorted) {
-    if (lines.length >= ORGANIZER_LIMITS.skills) { omitted++; continue; }
+    if (entries.length >= ORGANIZER_LIMITS.skills) { omitted++; continue; }
     const line: OrganizerLine = {
-      key: skill.key,
-      name: skill.name,
+      id: `s${entries.length + 1}`,
+      name: shown(skill.name, home, ORGANIZER_LIMITS.nameChars),
       agents: [...skill.harnesses].sort(),
-      tags: skill.tags,
-      description: withoutLocalPaths(describe(skill.directory), home),
-      fingerprint: fingerprint([skill.directory]).hash.slice(0, 16),
+      tags: skill.tags.slice(0, 10).map((tag) => shown(tag, home, ORGANIZER_LIMITS.tagChars)),
+      description: shown(describe(skill.directory), home, ORGANIZER_LIMITS.descriptionChars),
+      fingerprint: boundedFingerprint(skill.directory),
     };
     // A credential in a description leaves the description out; one in any other field leaves the skill out.
     try { assertNoCredential(JSON.stringify(line), "the request"); } catch {
       line.description = "";
       try { assertNoCredential(JSON.stringify(line), "the request"); } catch { omitted++; continue; }
     }
-    lines.push(line);
+    bytes += Buffer.byteLength(JSON.stringify(line), "utf8") + 1;
+    if (bytes > ORGANIZER_LIMITS.bytes) { omitted++; continue; }
+    entries.push({ line, key: skill.key });
   }
-  return { lines, omitted };
+  return { entries, omitted };
 }
 
 // Offline duplicate and drift groups from the lines alone: the same fingerprint is a duplicate, the same name with
 // different fingerprints is drift.
-export function localAudit(lines: OrganizerLine[]): OrganizerRequest["audit"] {
-  const group = (by: (line: OrganizerLine) => string) => {
-    const groups = new Map<string, OrganizerLine[]>();
-    for (const line of lines) groups.set(by(line), [...(groups.get(by(line)) ?? []), line]);
+export function localAudit(all: Array<{ line: OrganizerLine; key: string }>): OrganizerRequest["audit"] {
+  const entries = all.filter((entry) => entry.line.fingerprint !== "");
+  const group = (by: (entry: { line: OrganizerLine; key: string }) => string) => {
+    const groups = new Map<string, Array<{ line: OrganizerLine; key: string }>>();
+    for (const entry of entries) groups.set(by(entry), [...(groups.get(by(entry)) ?? []), entry]);
     return groups;
   };
-  const duplicates = [...group((line) => line.fingerprint)].filter(([, items]) => items.length > 1)
-    .map(([, items]) => ({ keys: items.map((item) => item.key), why: `Identical files under ${[...new Set(items.map((item) => item.name))].join(", ")}` }));
-  const drift = [...group((line) => line.name)].filter(([, items]) => new Set(items.map((item) => item.fingerprint)).size > 1)
-    .map(([name, items]) => ({ keys: items.map((item) => item.key), why: `${name} has ${new Set(items.map((item) => item.fingerprint)).size} different versions` }));
+  const duplicates = [...group((entry) => entry.line.fingerprint)].filter(([, items]) => items.length > 1)
+    .map(([, items]) => ({ keys: items.map((item) => item.key), why: `Identical files under ${[...new Set(items.map((item) => item.line.name))].join(", ")}` }));
+  const drift = [...group((entry) => entry.line.name)].filter(([, items]) => new Set(items.map((item) => item.line.fingerprint)).size > 1)
+    .map(([name, items]) => ({ keys: items.map((item) => item.key), why: `${name} has ${new Set(items.map((item) => item.line.fingerprint)).size} different versions` }));
   return { duplicates, drift };
 }
 
 export function organizerRequest(home: string, skills: OrganizerSkill[]): OrganizerRequest {
-  const { lines, omitted } = organizerLines(home, skills);
-  if (lines.length === 0) throw new PackdeckError("the library has no skills to organize");
-  const rendered = renderPrompt("organize", { skills: lines.map((line) => JSON.stringify(line)).join("\n") });
+  const { entries, omitted } = organizerLines(home, skills);
+  if (entries.length === 0) throw new PackdeckError("the library has no skills to organize");
+  const rendered = renderPrompt("organize", { skills: entries.map((entry) => JSON.stringify(entry.line)).join("\n") });
   const text = visible(rendered.text);
   assertNoCredential(text, "the request");
   return {
@@ -112,10 +161,12 @@ export function organizerRequest(home: string, skills: OrganizerSkill[]): Organi
     prompt: { id: "organize", version: rendered.version, text },
     sha256: createHash("sha256").update(text, "utf8").digest("hex"),
     bytes: Buffer.byteLength(text, "utf8"),
-    skills: lines.length,
-    keys: lines.map((line) => line.key),
+    skills: entries.length,
+    keys: entries.map((entry) => entry.key),
+    ids: Object.fromEntries(entries.map((entry) => [entry.line.id, entry.key])),
     omitted,
-    audit: localAudit(lines),
+    unaudited: entries.filter((entry) => entry.line.fingerprint === "").length,
+    audit: localAudit(entries),
   };
 }
 
@@ -145,24 +196,27 @@ function list(value: unknown, where: string, max: number): unknown[] {
 
 // Strict like every reply: one JSON object, only the three keys, and only keys that were in the request. A refusal
 // never repeats the reply's own words.
-export function parseOrganizerReply(raw: unknown, validKeys: ReadonlySet<string>): OrganizerReply {
+export function parseOrganizerReply(raw: unknown, ids: Readonly<Record<string, string>>): OrganizerReply {
   const value = typeof raw === "string" || Buffer.isBuffer(raw) ? parseReplyText(raw, REVIEW_REPLY_LIMITS.replyBytes) : parseReplyText(JSON.stringify(raw) ?? "", REVIEW_REPLY_LIMITS.replyBytes);
   const reply = only(value, "the reply", ["tags", "duplicates", "drift"]);
+  // The reply names request-local ids; the result names the skills' keys.
   const key = (item: unknown, where: string): string => {
-    if (typeof item !== "string" || !validKeys.has(item)) fail(`${where} names a skill that was not in the request`);
-    return item;
+    if (typeof item !== "string" || !Object.hasOwn(ids, item)) fail(`${where} names a skill that was not in the request`);
+    return ids[item];
   };
+  const named = new Set<string>();
   const tags = list(reply.tags, "tags", ORGANIZER_LIMITS.skills).map((entry, index) => {
-    const row = only(entry, `tags[${index}]`, ["key", "add"]);
+    const row = only(entry, `tags[${index}]`, ["id", "add"]);
+    if (typeof row.id === "string") { if (named.has(row.id)) fail(`tags[${index}] names a skill twice`); named.add(row.id); }
     const add = list(row.add, `tags[${index}].add`, ORGANIZER_LIMITS.tagsPerSkill).map((tag) => {
       if (typeof tag !== "string" || !new RegExp(`^[a-z0-9][a-z0-9-]{0,${ORGANIZER_LIMITS.tagChars - 1}}$`).test(tag)) fail(`tags[${index}].add holds a tag that is not lowercase letters, digits and hyphens`);
       return tag;
     });
-    return { key: key(row.key, `tags[${index}]`), add: [...new Set(add)] };
+    return { key: key(row.id, `tags[${index}]`), add: [...new Set(add)] };
   });
   const groups = (name: "duplicates" | "drift"): AuditGroup[] => list(reply[name], name, ORGANIZER_LIMITS.groups).map((entry, index) => {
-    const row = only(entry, `${name}[${index}]`, ["keys", "why"]);
-    const keys = [...new Set(list(row.keys, `${name}[${index}].keys`, ORGANIZER_LIMITS.skills).map((item) => key(item, `${name}[${index}]`)))];
+    const row = only(entry, `${name}[${index}]`, ["ids", "why"]);
+    const keys = [...new Set(list(row.ids, `${name}[${index}].ids`, ORGANIZER_LIMITS.skills).map((item) => key(item, `${name}[${index}]`)))];
     if (keys.length < 2) fail(`${name}[${index}] needs at least two skills`);
     if (typeof row.why !== "string" || row.why.length < 1 || row.why.length > 300 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(row.why)) fail(`${name}[${index}].why must be 1 to 300 characters of text`);
     return { keys, why: row.why };

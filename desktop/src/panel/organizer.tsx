@@ -13,23 +13,22 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Textarea } from "@/components/ui/textarea"
 
 import { count, request } from "./model"
-import { usePanel } from "./panel-state"
+import { organizerPicks, usePanel, type OrganizerReply } from "./panel-state"
 import { Cap, Note } from "./parts"
 import { menuState, SendProgress } from "./send-progress"
 import { sendMenu, sendRoutes, type SendRoute } from "./send-rule"
 
 type Group = { keys: string[]; why: string }
-type Organize = { sha256: string; bytes: number; skills: number; omitted: number; sendable: string[]; prompt: { id: string; version: number; text: string }; audit: { duplicates: Group[]; drift: Group[] } }
-type Reply = { tags: Array<{ key: string; add: string[] }>; duplicates: Group[]; drift: Group[] }
 
 const bytes = (n: number) => (n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(1)} KB`)
 
 export function Organizer() {
   const { state, set, run, actions } = usePanel()
-  const [shown, setShown] = React.useState<Organize | null>(null)
   const [pasted, setPasted] = React.useState("")
-  const [reply, setReply] = React.useState<Reply | null>(null)
-  const [picked, setPicked] = React.useState<string[]>([])
+  const shown = state.organizer?.shown ?? null
+  const reply = state.organizer?.reply ?? null
+  const picked = state.organizer?.picked ?? []
+  const setPicked = (next: string[]) => set((s) => (s.organizer ? { organizer: { ...s.organizer, picked: next } } : {}))
   const sending = state.sending.organizer
   const message = shown ? { ask: {}, sendable: shown.sendable } : null
   React.useEffect(() => { if (shown) void actions.loadRoutes() }, [shown !== null])
@@ -37,26 +36,27 @@ export function Organizer() {
   const offered = message ? sendRoutes(message, state.routes, lastRoute) : []
   const menu = message ? sendMenu(message, state.routes, lastRoute) : []
 
-  const take = (value: Reply) => {
-    setReply(value)
-    setPicked(value.tags.flatMap((t) => t.add.map((tag) => `${t.key}\n${tag}`)))
-  }
-  const show = () => void run(async () => { setShown(await request("packdeck.organize.request")); setReply(null); setPasted("") })
-  const send = (route: SendRoute) => void actions.sendOrganizer(shown!.sha256, route).then((result) => { if (result) take((result as { reply: Reply }).reply) })
+  const take = (value: OrganizerReply) => set((s) => (s.organizer ? { organizer: { ...s.organizer, reply: value, picked: organizerPicks(value) } } : {}))
+  // A request, its reply and its ticked tags belong together: reading the library again starts a new review, and a
+  // refusal because the library changed drops the old one so the person reads the new request first.
+  const show = () => void run(async () => { set({ organizer: { shown: await request("packdeck.organize.request"), reply: null, picked: [] } }); setPasted("") })
+  const stale = (error: unknown) => { if (/library changed/.test((error as Error)?.message ?? "")) set({ organizer: null }); throw error }
+  const send = (route: SendRoute) => void actions.sendOrganizer(shown!.sha256, route)
   const copy = async () => {
     try { await navigator.clipboard.writeText(shown!.prompt.text); set({ notice: "Copied the request. Paste the AI's whole reply below." }) }
     catch (error) { set({ error: (error as Error)?.message || String(error) }) }
   }
   const check = () => void run(async () => {
     if (!pasted.trim()) throw new Error("Paste the AI's reply first.")
-    take(await request("packdeck.organize.check", { reply: pasted }))
+    take(await request("packdeck.organize.check", { reply: pasted, request: shown!.sha256 }).catch(stale))
     setPasted("")
   })
   const apply = () => void run(async () => {
     const byKey = new Map<string, string[]>()
     for (const item of picked) { const [key, tag] = item.split("\n"); byKey.set(key, [...(byKey.get(key) ?? []), tag]) }
-    const result = await request("packdeck.organize.apply", { picks: [...byKey].map(([key, add]) => ({ key, add })) })
-    setReply(null)
+    const result = await request("packdeck.organize.apply", { picks: [...byKey].map(([key, add]) => ({ key, add })), request: shown!.sha256 }).catch(stale)
+    // The tags changed the library's request, so it is read again before another review.
+    set({ organizer: null })
     return { effects: [`Added ${count(picked.length, "tag")} to ${count(byKey.size, "skill")}.`], applied: result.applied }
   })
   const groups = (title: string, items: Group[], from: string) => (
@@ -79,7 +79,7 @@ export function Organizer() {
           <div className="flex flex-wrap items-center gap-2">
             <Cap>Request</Cap>
             <Badge variant="secondary" className="font-mono text-[10.5px]">{`organize v${shown.prompt.version}`}</Badge>
-            <span className="text-xs text-muted-foreground">{`${bytes(shown.bytes)} · ${count(shown.skills, "skill")}${shown.omitted ? ` · ${shown.omitted} left out` : ""}`}</span>
+            <span className="text-xs text-muted-foreground">{`${bytes(shown.bytes)} · ${count(shown.skills, "skill")}${shown.omitted ? ` · ${shown.omitted} left out` : ""}${shown.unaudited ? ` · ${shown.unaudited} not audited` : ""}`}</span>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               {state.routes === null && !state.routesError ? <span role="status" className="text-xs text-muted-foreground">Checking Send routes…</span> : null}
               {offered.length && !sending ? (

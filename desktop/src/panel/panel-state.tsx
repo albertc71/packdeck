@@ -71,7 +71,17 @@ export type State = {
   // A Codex or Grok Build sign-in in progress, kept here so leaving Settings keeps its link, code and Cancel. event is
   // null until the engine answers with the link or code.
   signIn: SignIn | null
+  // The Improve or Fork the engine refused with its default name, so the reader can offer another name.
+  copyFailed: { pack: string; skill: string; relativePath?: string; mode: "improve" | "fork" } | null
+  // The Library Organizer's request, reply and ticked tags, kept here so leaving AI Studio keeps them and a Send that
+  // finishes meanwhile still lands.
+  organizer: { shown: OrganizerRequest; reply: OrganizerReply | null; picked: string[] } | null
 }
+
+type OrganizerGroup = { keys: string[]; why: string }
+export type OrganizerReply = { tags: Array<{ key: string; add: string[] }>; duplicates: OrganizerGroup[]; drift: OrganizerGroup[] }
+export type OrganizerRequest = { sha256: string; bytes: number; skills: number; omitted: number; unaudited: number; sendable: string[]; prompt: { id: string; version: number; text: string }; audit: { duplicates: OrganizerGroup[]; drift: OrganizerGroup[] } }
+export const organizerPicks = (reply: OrganizerReply) => reply.tags.flatMap((t) => t.add.map((tag) => `${t.key}\n${tag}`))
 
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
 export type Sending = { send: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null }
@@ -89,7 +99,7 @@ const initial: State = {
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
-  routes: null, routesError: "", sending: {}, signIn: null,
+  routes: null, routesError: "", sending: {}, signIn: null, copyFailed: null, organizer: null,
 }
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
@@ -429,14 +439,26 @@ function usePanelState() {
       } finally {
         clearInterval(poll)
         cancelled.current.delete(send)
-        set((s) => { const { organizer: _, ...rest } = s.sending; return { ...done, sending: rest } })
+        // The reply lands in the panel's state, not the Organizer's, so a Send that finishes while another view is open
+        // still shows its reply when the person comes back.
+        set((s) => {
+          const { organizer: _, ...rest } = s.sending
+          const reply = (result as { reply?: OrganizerReply } | null)?.reply
+          const keep = reply && s.organizer?.shown.sha256 === sha256 ? { organizer: { ...s.organizer, reply, picked: organizerPicks(reply) } } : {}
+          return { ...done, ...keep, sending: rest }
+        })
       }
       return result
     },
     // Improve and Fork copy a skill into a new thread; the original is never written.
-    improve: (pack: string, skill: string, relativePath: string | undefined, mode: "improve" | "fork") => void run(async () => {
-      const draft = await request("packdeck.draft.improve", { pack, skill, ...(relativePath ? { relativePath } : {}), mode })
-      set({ view: "studio", thread: draft.id, reader: null })
+    improve: (pack: string, skill: string, relativePath: string | undefined, mode: "improve" | "fork", name?: string) => void run(async () => {
+      try {
+        const draft = await request("packdeck.draft.improve", { pack, skill, ...(relativePath ? { relativePath } : {}), mode, ...(name ? { name } : {}) })
+        set({ view: "studio", thread: draft.id, reader: null, copyFailed: null })
+      } catch (error) {
+        set({ copyFailed: { pack, skill, ...(relativePath ? { relativePath } : {}), mode } })
+        throw error
+      }
     }),
     cancelSend: (id: string) => {
       const sending = state.sending[id]

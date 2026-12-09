@@ -15,12 +15,16 @@ const STATUS = { same: "Unchanged", changed: "Changed", added: "Added", removed:
 const SIDE = { removed: "bg-warning-soft text-warning-foreground", added: "bg-success-soft text-success-foreground", same: "" } as const
 
 // hash is the checked preview's hash: a new reply changes it, and the comparison is read again.
-export function DiffCard({ id, hash }: { id: string; hash: string }) {
+// onShown names the hash of the comparison on screen, or null while none is, so Save is offered only for the build
+// whose comparison the person is looking at.
+export function DiffCard({ id, hash, onShown }: { id: string; hash: string; onShown: (hash: string | null) => void }) {
   const [diff, setDiff] = React.useState<Diff | null>(null)
   const [error, setError] = React.useState("")
   React.useEffect(() => {
     let live = true
-    request("packdeck.draft.diff", { id }).then((d) => { if (live) { setDiff(d); setError("") } }, (e) => { if (live) setError((e as Error)?.message || String(e)) })
+    setDiff(null)
+    onShown(null)
+    request("packdeck.draft.diff", { id, hash }).then((d: Diff & { hash: string }) => { if (live) { setDiff(d); setError(""); onShown(d.hash) } }, (e) => { if (live) setError((e as Error)?.message || String(e)) })
     return () => { live = false }
   }, [id, hash])
   if (error) return <Note>{`The comparison could not be read: ${error}`}</Note>

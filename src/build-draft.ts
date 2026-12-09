@@ -64,6 +64,9 @@ export interface ImprovedFrom {
 // Who started a step: agent true when it may have come from an agent, as every step through the packdeck command may.
 export interface DraftMaker {
   agent?: boolean;
+  // A revise reply must be marked "fix": true, so it can only rewrite the skill files the request showed and never
+  // replace the name or a plugin's unseen parts through the whole-build path.
+  marked?: boolean;
 }
 
 // Saving an agent-made build draft needs a person: the desktop app's Save, or, when the app's Settings allow it, a
@@ -155,6 +158,9 @@ export function stageImprove(home: string, source: { directory: string; name: st
   if (name.length > 64 || !SKILL_NAME.test(name)) throw new PackdeckError("the copy's name must be 1 to 64 lowercase letters, digits and single hyphens");
   if (loadPacks(home).some((pack) => pack.id === builtPackId(name))) throw new PackdeckError(`the library already has a pack built with AI named ${name}; choose another name`);
   const relatives = listSkillFiles(source.directory);
+  const everything = strictInventory(source.directory);
+  const missing = everything.find((file) => !relatives.includes(file));
+  if (missing !== undefined) throw new PackdeckError(`a copy must carry every file of the skill; ${safePathLabel(home, path.join(source.directory, missing))} is a link or cannot be read`);
   const { shared, omitted } = shareFiles(source.directory, relatives);
   if (omitted.length > 0) throw new PackdeckError(`a copy must carry every file of the skill; ${safePathLabel(home, omitted[0].path)} cannot be shared (${omitted[0].reason})`);
   const skillMd = shared.find((file) => file.path === "SKILL.md");
@@ -176,18 +182,39 @@ export function stageImprove(home: string, source: { directory: string; name: st
   }
 }
 
+// Every entry of a skill folder by relative path, links and unreadable entries included, so a copy can tell that the
+// shared list left something out. A .git folder is skipped as everywhere else.
+function strictInventory(root: string): string[] {
+  const found: string[] = [];
+  const visit = (folder: string) => {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(folder, { withFileTypes: true }); } catch { found.push(path.relative(root, folder).replaceAll("\\", "/") || "."); return; }
+    for (const entry of entries) {
+      if (entry.name === ".git") continue;
+      const file = path.join(folder, entry.name);
+      if (entry.isDirectory()) visit(file);
+      else found.push(path.relative(root, file).replaceAll("\\", "/"));
+    }
+  };
+  visit(root);
+  return found.sort();
+}
+
 export type ImproveDiff = {
   name: string;
+  // The preview this comparison describes; Save is offered only while it is the preview on screen.
+  hash: string;
   from: { name: string; pack: string; mode: "improve" | "fork" };
   files: Array<{ path: string; status: "same" | "changed" | "added" | "removed"; rows: DiffRow[] | null }>;
 };
 
 // The copy compared with the original it was made from, file by file. A file the copy dropped shows as removed, and
 // one it added as added; rows is null for a file too long to compare line by line.
-export function improveDiff(home: string, id: string): ImproveDiff {
+export function improveDiff(home: string, id: string, hash?: string): ImproveDiff {
   const draft = readCurrent(home, id);
   if (!draft.improvedFrom) throw new PackdeckError("this draft is not a copy of a skill");
   const preview = currentPreview(home, draft);
+  if (hash !== undefined && hash !== preview.hash) throw new PackdeckError("the draft changed after it was shown; compare it again");
   const root = filesOf(home, preview);
   const prefix = `${preview.name}/`;
   const after = new Map(listTree(root).filter((file) => file.startsWith(prefix)).map((file) => [file.slice(prefix.length), fs.readFileSync(path.join(root, ...file.split("/")), "utf8")]));
@@ -198,7 +225,7 @@ export function improveDiff(home: string, id: string): ImproveDiff {
     const status = left === undefined ? "added" : right === undefined ? "removed" : left === right ? "same" : "changed";
     return { path: file, status: status as ImproveDiff["files"][number]["status"], rows: status === "same" ? [] : lineDiff(left ?? "", right ?? "") };
   });
-  return { name: preview.name, from: { name: draft.improvedFrom.name, pack: draft.improvedFrom.pack, mode: draft.improvedFrom.mode }, files };
+  return { name: preview.name, hash: preview.hash, from: { name: draft.improvedFrom.name, pack: draft.improvedFrom.pack, mode: draft.improvedFrom.mode }, files };
 }
 
 export function inspectBuild(home: string, id: string): BuildDraft {
@@ -381,6 +408,7 @@ function sentPrompt(send: unknown): { id: string; version: number } | null {
 export function validateBuild(home: string, id: string, raw: unknown, send?: unknown, made: DraftMaker = {}): BuildDraft {
   const draft = readCurrent(home, id);
   const reply = parseFilesReply(replyValue(raw));
+  if (made.marked === true && reply.fix !== true) throw new PackdeckError('invalid reply: a revise reply must be marked "fix": true and keep the skill\'s name');
   checkReply(reply, draft.buildKind);
   const packId = builtPackId(reply.name);
   if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("the library already has a pack built with AI under the reply's name");
@@ -500,6 +528,21 @@ export function reviewFilesOfBuild(home: string, id: string) {
   return { draft, preview, ...shareFiles(files, shareable) };
 }
 
+// Which AI wrote the saved files: each Send's route, model and request and reply digests. A copy saved with no Send,
+// agent or pasted reply is a local copy and says so, rather than being attributed to an AI.
+function sendProvenance(draft: BuildDraft): Pick<BuiltWithAi, "aiSends" | "localCopy"> {
+  const sends = (draft.sends ?? []).flatMap((item) => {
+    const send = item as { route?: string; model?: string; request?: { sha256?: string }; replySha256?: string };
+    return typeof send.route === "string" && typeof send.request?.sha256 === "string" && typeof send.replySha256 === "string"
+      ? [{ route: send.route, ...(typeof send.model === "string" ? { model: send.model } : {}), requestSha256: send.request.sha256, replySha256: send.replySha256 }]
+      : [];
+  });
+  return {
+    ...(sends.length > 0 ? { aiSends: sends } : {}),
+    ...(draft.improvedFrom && sends.length === 0 && draft.rounds <= 1 && draft.agentMade !== true ? { localCopy: true } : {}),
+  };
+}
+
 export function confirmBuild(home: string, id: string, confirmation: PersonConfirmation = {}): PackRecord & { builtWithAi: BuiltWithAi } {
   const draft = readCurrent(home, id);
   // The preview comes first, so a draft with nothing validated yet says so to everyone, a person included.
@@ -525,6 +568,7 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
     rounds: draft.rounds,
     built: new Date().toISOString(),
     ...(draft.agentMade === true ? { agentMade: true } : {}),
+    ...sendProvenance(draft),
     ...(draft.improvedFrom ? { improvedFrom: { name: draft.improvedFrom.name, pack: draft.improvedFrom.pack, mode: draft.improvedFrom.mode } } : {}),
   };
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
