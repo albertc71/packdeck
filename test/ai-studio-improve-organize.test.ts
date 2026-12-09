@@ -299,10 +299,19 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
   const plainAfter = organizerRequest(root, [plain], 0);
   assert.equal(boundedFingerprint(plain.directory), printBefore);
   assert.notEqual(plainAfter.snapshot, plainBefore.snapshot, "the folder is part of the reviewed target");
-  // The byte limit counts bytes read: a companion file past it leaves the skill out of tagging.
+  // The byte limit counts bytes actually read: a skill whose files total one byte past it is left out, and the walk
+  // stops reading at that byte even when the file is far larger than the budget.
   const heavy = make("heavy", "Short.");
-  fs.writeFileSync(path.join(heavy.directory, "blob.bin"), Buffer.alloc(8 * 1024 * 1024 + 1));
+  const heavyUsed = fs.readdirSync(heavy.directory).reduce((sum, name) => sum + fs.statSync(path.join(heavy.directory, name)).size, 0);
+  fs.writeFileSync(path.join(heavy.directory, "blob.bin"), Buffer.alloc(8 * 1024 * 1024 + 1 - heavyUsed));
   assert.deepEqual([organizerRequest(root, [heavy], 0).skills, organizerRequest(root, [heavy], 0).omitted], [0, 1]);
+  const huge = make("huge", "Short.");
+  fs.writeFileSync(path.join(huge.directory, "blob.bin"), Buffer.alloc(9 * 1024 * 1024));
+  const realRead = fs.readSync;
+  let bytesRead = 0;
+  (fs as any).readSync = (...args: any[]) => { const n = (realRead as any)(...args); bytesRead += n; return n; };
+  try { assert.equal(boundedFingerprint(huge.directory), ""); } finally { (fs as any).readSync = realRead; }
+  assert.ok(bytesRead <= 8 * 1024 * 1024 + 1, `read ${bytesRead} bytes for a budget of 8 MiB`);
   // A skill whose files total exactly the limit is read in full and accepted; one byte more is refused above.
   const exact = make("exact", "Short.");
   const used = fs.readdirSync(exact.directory).reduce((sum, name) => sum + fs.statSync(path.join(exact.directory, name)).size, 0);
