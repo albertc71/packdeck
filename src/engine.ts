@@ -400,21 +400,21 @@ export function openEngine(options: EngineOptions) {
     },
     // A pasted reply goes through the same strict reading as a sent one, against the request that was shown: if the
     // library has changed since, the ids could stand for other skills, so it is refused.
-    organizerCheck(reply: unknown, sha256: string, page = 0, snapshot?: string) {
+    organizerCheck(reply: unknown, sha256: string, page: number, snapshot: string) {
       const request = engine.organizerRequest(page);
-      if (request.sha256 !== sha256 || (snapshot !== undefined && request.snapshot !== snapshot)) throw new PackdeckError("the library changed since the request was shown; read the new request and paste the reply to it");
+      if (request.sha256 !== sha256 || request.snapshot !== snapshot) throw new PackdeckError("the library changed since the request was shown; read the new request and paste the reply to it");
       return parseOrganizerReply(reply, request.ids);
     },
     // Sends the request that was shown for this sha256 and reads the reply; nothing is changed until the person
     // applies the tags they pick.
-    async organizerSend(input: { agent: string; sha256: string; snapshot?: string; page?: number; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
+    async organizerSend(input: { agent: string; sha256: string; snapshot: string; page?: number; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
       // The request is read under the library lock, as the preview is, because reading it scans installed skills; the
       // lock is never held across the call.
       const shown = () => {
         const request = withWriteLock(options.home, () => engine.organizerRequest(input.page ?? 0));
-        if (request.sha256 !== input.sha256 || (input.snapshot !== undefined && request.snapshot !== input.snapshot)) throw new PackdeckError("the library changed since the request was shown; read the new request and send it");
+        if (request.sha256 !== input.sha256 || request.snapshot !== input.snapshot) throw new PackdeckError("the library changed since the request was shown; read the new request and send it");
         return request;
       };
       const request = shown();
@@ -468,15 +468,21 @@ export function openEngine(options: EngineOptions) {
       });
       input.onStage?.("checking");
       const answer = parseConverseReply(result.text);
-      shown();
-      return { conversation: keepExchange(options.home, input.conversation, input.text, answer, { sha256: request.sha256, promptVersion: request.prompt.version, route: result.route }), route: result.route, model: result.model };
+      // The last check and the append are one locked step, and a cancelled Send appends nothing.
+      const conversation = withWriteLock(options.home, () => {
+        if (input.signal?.aborted) throw new PackdeckError("Send cancelled; nothing was kept");
+        const again = engine.converseRequest(input);
+        if (again.sha256 !== input.sha256) throw new PackdeckError("the conversation changed since the request was shown; read the new request and send it");
+        return keepExchange(options.home, input.conversation, input.text, answer, { sha256: request.sha256, promptVersion: request.prompt.version, route: result.route });
+      });
+      return { conversation, route: result.route, model: result.model };
     },
     // Adds the tags a person picked, each to a skill of the request they reviewed, in one write: a refused pick
     // leaves every tag as it was. A library that changed since the request was shown is refused.
-    organizerApply(picks: Array<{ key: string; add: string[] }>, sha256: string, page = 0, snapshot?: string) {
+    organizerApply(picks: Array<{ key: string; add: string[] }>, sha256: string, page: number, snapshot: string) {
       if (!Array.isArray(picks) || picks.length === 0) throw new PackdeckError("pick at least one tag to add");
       const request = engine.organizerRequest(page);
-      if (request.sha256 !== sha256 || (snapshot !== undefined && request.snapshot !== snapshot)) throw new PackdeckError("the library changed since the request was shown; read the new request and check the reply again");
+      if (request.sha256 !== sha256 || request.snapshot !== snapshot) throw new PackdeckError("the library changed since the request was shown; read the new request and check the reply again");
       const reviewed = new Set(request.keys);
       const merged = new Map<string, string[]>();
       for (const pick of picks) {

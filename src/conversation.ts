@@ -105,11 +105,11 @@ export function converseRequest(home: string, id: string | null, text: string, l
   const earlier = kept ? kept.messages.slice(kept.leftOut ?? 0).slice(-CONVERSATION_LIMITS.keptMessages) : [];
   const clean = (value: string) => withoutLocalPaths(value, home);
   const history = earlier.map((message) => `${message.role === "you" ? "Person" : "Assistant"}: ${clean(message.text)}`).join("\n");
-  const names = libraryNames === null ? [] : [...new Set(libraryNames.map((name) => clean(name).slice(0, 64)))].sort().slice(0, CONVERSATION_LIMITS.libraryNames);
+  const names = libraryNames === null ? [] : [...new Set(libraryNames.map((row) => clean(row)))].sort().slice(0, CONVERSATION_LIMITS.libraryNames);
   const rendered = renderPrompt("converse", {
     history: history || "(no earlier messages)",
     message: clean(text.trim()),
-    library: libraryNames === null ? "" : `Skill names the person shared: ${names.join(", ") || "(none)"}`,
+    library: libraryNames === null ? "" : `Skills the person shared, one per line as name [tags]: description\n${names.join("\n") || "(none)"}`,
   });
   const body = visible(rendered.text);
   assertNoCredential(body, "the request");
@@ -138,7 +138,7 @@ export function keepExchange(home: string, id: string | null, question: string, 
   let found = id === null ? null : readConversation(home, id);
   if (id !== null && !found) throw new PackdeckError("no such conversation");
   if (!found) {
-    if (listConversations(home).length >= CONVERSATION_LIMITS.conversations) throw new PackdeckError(`keep at most ${CONVERSATION_LIMITS.conversations} conversations; forget one first`);
+    if (listConversations(home).length >= CONVERSATION_LIMITS.conversations) throw new PackdeckError(`keep at most ${CONVERSATION_LIMITS.conversations} conversations; delete one first`);
     found = { v: 1, id: randomUUID(), title: question.trim().split(/\r?\n/)[0].slice(0, 80), createdAt: now, updatedAt: now, messages: [] };
   }
   const messages = [...found.messages, { role: "you" as const, at: now, text: question.trim() }, { role: "ai" as const, at: now, text: answer, request: { sha256: sent.sha256, promptVersion: sent.promptVersion }, ...(sent.route ? { route: sent.route } : {}) }];

@@ -129,41 +129,53 @@ export function boundedFingerprint(root: string): string {
   return createHash("sha256").update(lines.sort().join("\n")).digest("hex").slice(0, 16);
 }
 
-// The lines are built from the skills in key order, so the same library always renders the same request. Each line
-// gets an id of its own, and the request holds at most the limits' skills and bytes.
-// A library larger than one request is read in batches: page n holds the n-th run of the limit's skills in key order,
-// and the offline audit always covers every skill, whichever batch is selected.
+// The lines are built from the skills in key order, so the same library always renders the same request. A library
+// larger than one request is read in batches: eligible skills are split in key order by count and by the bytes of the
+// rendered prompt, so every eligible skill is in exactly one batch, and the offline audit always covers every skill.
+// Each batch numbers its own ids with the batch in them, so a reply to another batch names ids this one lacks.
 export interface AuditEntry { key: string; name: string; fingerprint: string }
+type OrganizerEntry = { line: OrganizerLine; key: string; directory: string; name: string; tags: string[]; revision: string };
 
-export function organizerLines(home: string, skills: OrganizerSkill[], page = 0): { entries: Array<{ line: OrganizerLine; key: string; directory: string; name: string; tags: string[] }>; omitted: number; audited: AuditEntry[]; total: number; pages: number } {
+export function organizerLines(home: string, skills: OrganizerSkill[], page = 0): { entries: OrganizerEntry[]; omitted: number; audited: AuditEntry[]; total: number; pages: number } {
   const sorted = [...skills].sort((a, b) => a.key.localeCompare(b.key));
-  const pages = Math.max(1, Math.ceil(sorted.length / ORGANIZER_LIMITS.skills));
-  if (!Number.isInteger(page) || page < 0 || page >= pages) throw new PackdeckError(`this library has ${pages} batch${pages === 1 ? "" : "es"} of skills; batch ${page + 1} does not exist`);
   const prints = new Map(sorted.map((skill) => [skill.key, boundedFingerprint(skill.directory)]));
   const audited = sorted.map((skill) => ({ key: skill.key, name: skill.name, fingerprint: prints.get(skill.key)! }));
-  const entries: Array<{ line: OrganizerLine; key: string; directory: string; name: string; tags: string[] }> = [];
   let omitted = 0;
-  let bytes = 0;
-  for (const skill of sorted.slice(page * ORGANIZER_LIMITS.skills, (page + 1) * ORGANIZER_LIMITS.skills)) {
+  const eligible: OrganizerEntry[] = [];
+  for (const skill of sorted) {
+    // Credentials are looked for in the whole decoded fields, read once, before they are shortened, so a cut cannot
+    // hide one. One in the description leaves the description out; one in any other field leaves the skill out.
+    const whole = describe(skill.directory);
+    try { assertNoCredential(`${skill.name}\n${skill.tags.join("\n")}`, "the request"); } catch { omitted++; continue; }
+    let description = shown(whole, home, ORGANIZER_LIMITS.descriptionChars);
+    try { assertNoCredential(whole, "the request"); } catch { description = ""; }
     const line: OrganizerLine = {
-      id: `s${entries.length + 1}`,
+      id: "",
       name: shown(skill.name, home, ORGANIZER_LIMITS.nameChars),
       agents: [...skill.harnesses].sort(),
       tags: skill.tags.slice(0, 10).map((tag) => shown(tag, home, ORGANIZER_LIMITS.tagChars)),
-      description: shown(describe(skill.directory), home, ORGANIZER_LIMITS.descriptionChars),
+      description,
       fingerprint: prints.get(skill.key)!,
     };
-    // Credentials are looked for in the whole decoded fields before they are shortened, so a cut cannot hide one.
-    // One in the description leaves the description out; one in any other field leaves the skill out.
-    try { assertNoCredential(`${skill.name}\n${skill.tags.join("\n")}`, "the request"); } catch { omitted++; continue; }
-    try { assertNoCredential(describe(skill.directory), "the request"); assertNoCredential(JSON.stringify(line), "the request"); } catch {
-      line.description = "";
-      try { assertNoCredential(JSON.stringify(line), "the request"); } catch { omitted++; continue; }
-    }
-    bytes += Buffer.byteLength(JSON.stringify(line), "utf8") + 1;
-    if (bytes > ORGANIZER_LIMITS.bytes) { omitted++; continue; }
-    entries.push({ line, key: skill.key, directory: skill.directory, name: skill.name, tags: skill.tags });
+    try { assertNoCredential(JSON.stringify(line), "the request"); } catch { omitted++; continue; }
+    // The file's size and time stand in for its content when the skill has no fingerprint.
+    let revision = "";
+    try { const stat = fs.lstatSync(path.join(skill.directory, "SKILL.md")); revision = `${stat.size}:${stat.mtimeMs}`; } catch { revision = "unreadable"; }
+    eligible.push({ line, key: skill.key, directory: skill.directory, name: skill.name, tags: skill.tags, revision });
   }
+  const envelope = Buffer.byteLength(renderPrompt("organize", { skills: "" }).text, "utf8");
+  const batches: OrganizerEntry[][] = [[]];
+  let bytes = envelope;
+  for (const entry of eligible) {
+    const size = Buffer.byteLength(JSON.stringify({ ...entry.line, id: "s999" }), "utf8") + 1;
+    const current = batches[batches.length - 1];
+    if (current.length > 0 && (current.length >= ORGANIZER_LIMITS.skills || bytes + size > ORGANIZER_LIMITS.bytes)) { batches.push([]); bytes = envelope; }
+    batches[batches.length - 1].push(entry);
+    bytes += size;
+  }
+  const pages = batches.length;
+  if (!Number.isInteger(page) || page < 0 || page >= pages) throw new PackdeckError(`this library has ${pages} batch${pages === 1 ? "" : "es"} of skills; batch ${page + 1} does not exist`);
+  const entries = batches[page].map((entry, index) => ({ ...entry, line: { ...entry.line, id: `b${page + 1}s${index + 1}` } }));
   return { entries, omitted, audited, total: sorted.length, pages };
 }
 
@@ -200,7 +212,7 @@ export function organizerRequest(home: string, skills: OrganizerSkill[], page = 
     sha256: createHash("sha256").update(text, "utf8").digest("hex"),
     bytes: Buffer.byteLength(text, "utf8"),
     skills: entries.length,
-    snapshot: createHash("sha256").update(entries.map((entry) => JSON.stringify([entry.key, entry.directory, entry.line.fingerprint, entry.name, entry.tags])).join("\n")).digest("hex"),
+    snapshot: createHash("sha256").update(entries.map((entry) => JSON.stringify([entry.key, entry.directory, entry.line.fingerprint, entry.revision, entry.name, entry.tags])).join("\n")).digest("hex"),
     keys: entries.map((entry) => entry.key),
     ids: Object.fromEntries(entries.map((entry) => [entry.line.id, entry.key])),
     omitted: omitted + cut,

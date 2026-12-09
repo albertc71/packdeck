@@ -550,7 +550,7 @@ A tool server started through a package runner such as `npx` or `uvx` is listed 
 | AI Studio's Library Organizer request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
 | AI Studio's Ask request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
 
-Ask is a private conversation that remembers: each request shows the conversation so far (the last 20 messages) and, only if you tick it, the names of your skills; a Send or a pasted reply keeps the question and the answer on this computer until you press Forget. An answer is text only; nothing in it runs.
+Ask is a private conversation that remembers: each request shows the conversation so far (the last 20 messages) and, unless you untick it, a list of your skills (each name, tags and a short description, with paths and credentials screened out); a Send or a pasted reply keeps the question and the answer on this computer until you press Delete conversation. Forget history keeps the thread but leaves what was said so far out of every later request. An answer is text only; nothing in it runs.
 
 ### Improve, Fork and the Library Organizer
 
