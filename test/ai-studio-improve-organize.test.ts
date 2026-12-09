@@ -311,7 +311,8 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
   let bytesRead = 0;
   (fs as any).readSync = (...args: any[]) => { const n = (realRead as any)(...args); bytesRead += n; return n; };
   try { assert.equal(boundedFingerprint(huge.directory), ""); } finally { (fs as any).readSync = realRead; }
-  // Exactly the budget plus the one overflow byte: fewer would mean the refusal came from metadata, more that the cap is loose.
+  // Exactly the budget plus the one overflow byte: more means the cap is loose; fewer means the walk stopped early
+  // (a size-only refusal or a read error), so a short count is no proof of a bounded read.
   assert.equal(bytesRead, 8 * 1024 * 1024 + 1, `read ${bytesRead} bytes for a budget of 8 MiB`);
   // A skill whose files total exactly the limit is read in full and accepted; one byte more is refused above.
   const exact = make("exact", "Short.");
