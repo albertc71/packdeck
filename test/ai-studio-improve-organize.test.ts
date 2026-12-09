@@ -56,6 +56,7 @@ test("a line diff names a changed line ending or final line break, also beside a
   assert.deepEqual(rows.map((row) => [row.kind, row.left?.text, row.left?.end, row.right?.text, row.right?.end]), [
     ["same", "a", "CRLF", "a", undefined], ["removed", "b", undefined, undefined, undefined], ["added", undefined, undefined, "B", undefined], ["same", "c", undefined, "c", "no line break"],
   ]);
+  assert.deepEqual(lineDiff("a\rb\n", "a\nb\n")!.map((row) => [row.left?.text, row.left?.end, row.right?.end]), [["a", "CR", undefined], ["b", undefined, undefined]]);
 });
 
 test("the comparison of a file too long to line up carries both sides whole", (t) => {
