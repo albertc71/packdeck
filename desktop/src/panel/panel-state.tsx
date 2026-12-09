@@ -445,7 +445,7 @@ function usePanelState() {
         set((s) => {
           const { organizer: _, ...rest } = s.sending
           const reply = (result as { reply?: OrganizerReply } | null)?.reply
-          const keep = reply && s.organizer?.shown.sha256 === sha256 ? { organizer: { ...s.organizer, reply, picked: organizerPicks(reply) } } : {}
+          const keep = reply && s.organizer?.shown.sha256 === sha256 && s.organizer.shown.snapshot === snapshot && s.organizer.shown.page === page ? { organizer: { ...s.organizer, reply, picked: organizerPicks(reply) } } : {}
           return { ...done, ...keep, sending: rest }
         })
       }
