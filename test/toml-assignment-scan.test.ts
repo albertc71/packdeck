@@ -133,3 +133,12 @@ test("a key spelled with TOML's eight-digit escape is the same key, and a dotted
   assert.throws(() => editTomlStringArray(`"sk\\U00000069lls".disabled = ["a"]\n`, "skills", "disabled", [basic("b")], []));
   assert.equal(tomlStringArrayItems(`[skills]\n"disabled" = ["caf\\U000000E9"]\n`, "skills", "disabled")[0].value, "caf\u00e9");
 });
+
+test("a managed array that holds something other than strings is refused before anything is written", () => {
+  for (const raw of ["[1]", '["a", 1]', "[true]", '[["a"]]', "[{ a = 1 }]"]) {
+    const before = `[skills]\ndisabled = ${raw}\n`;
+    assert.throws(() => editTomlStringArray(before, "skills", "disabled", [basic("b")], []), /something other than strings|not supported/, raw);
+    assert.throws(() => editTomlStringArray(before, "skills", "disabled", [], ["a"]), /something other than strings|not supported/, raw);
+  }
+  assert.equal(editTomlStringArray(`[skills]\ndisabled = [ # none yet\n]\n`, "skills", "disabled", [basic("b")], []).includes('"b"'), true);
+});

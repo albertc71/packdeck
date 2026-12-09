@@ -10,7 +10,7 @@ import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
-import { assignmentValue, editTomlStringArray, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsEmpty, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
+import { assignmentValue, editTomlStringArray, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export const EFFECTS = [
@@ -84,7 +84,7 @@ export function apply(
   // be replaced meanwhile; one found foreign stays so for the rest of the switch.
   const foreignNotices: string[] = [];
   // Grok Build plugin folders this switch changed, put back when it fails, and what it left alone.
-  const grok: GrokChanges = { notices: [], changed: false, undo: [], settle: [] };
+  const grok: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
   const foreign = new Set<string>();
   // The Antigravity home's place as the switch starts: every check, command and record of its copies is for it.
   const gemini = placeKey(options.homes.gemini);
@@ -125,7 +125,7 @@ export function apply(
       }
     }
     // What rollback could not put back is part of the failure, since no report follows it.
-    const retained = grok.notices.slice(noticesBefore);
+    const retained = [...grok.stages, ...grok.notices.slice(noticesBefore)];
     try {
       const saved = loadProfiles(home);
       writeMarketplace(home, saved, packs);
@@ -701,11 +701,12 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       for (const entry of [...journal.entries].reverse()) {
         if (grokJournal && foreign.size > 0 && /^tarr(?:-raw|-key)?:plugins[./]/.test(entry.pointer)) {
           const slug = /^tarr:plugins\.(?:enabled|disabled)\/(.+)$/.exec(entry.pointer)?.[1];
-          // Entries left alone stay on record, so a later restore can finish once the folder is Packdeck's or gone.
-          if (slug === undefined || foreign.has(slug) || entry.pointer.startsWith("tarr-raw:") || entry.pointer.startsWith("tarr-key:")) {
-            left.unshift(entry);
-            continue;
-          }
+          // A plugin's own entries stay on record, so a later restore can finish once its folder is Packdeck's or gone.
+          // The whole-list snapshot does not: once other plugins' items are undone it no longer describes the list, so
+          // a retry must undo item by item rather than put it over an edit the person makes meanwhile.
+          if (slug !== undefined && foreign.has(slug)) left.unshift(entry);
+          if (slug === undefined || foreign.has(slug)) continue;
+          if (entry.pointer.startsWith("tarr-raw:") || entry.pointer.startsWith("tarr-key:")) continue;
         }
         if (kept.some((header) => entry.pointer === `toml-present:${header}` || entry.pointer.startsWith(`toml-key:${header}/`))) {
           left.unshift(entry);
@@ -2487,7 +2488,7 @@ function copyPlainTree(from: string, to: string): void {
 // What a switch changed in Grok's plugins folder. Each closure is registered the moment its move has happened, so a
 // later failure can reverse exactly that move: undo puts a folder back when the switch fails, settle drops what was
 // kept aside once it has not. Both give back a line for anything they had to leave.
-type GrokChanges = { notices: string[]; changed: boolean; undo: Array<() => string | null>; settle: Array<() => string | null> };
+type GrokChanges = { stages: string[]; notices: string[]; changed: boolean; undo: Array<() => string | null>; settle: Array<() => string | null> };
 
 type Custody = { identity: string; hash: string };
 const sameCustody = (a: Custody | null, b: Custody | null): boolean => a !== null && b !== null && a.identity === b.identity && a.hash === b.hash;
@@ -2496,8 +2497,10 @@ function pathExists(target: string): boolean {
   try {
     fs.lstatSync(target);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    // Only a name that is not there is absent; one that cannot be read is unchecked, so it counts as taken.
+    const code = (error as NodeJS.ErrnoException).code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
   }
 }
 
@@ -2600,6 +2603,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
     // A staged copy that changed after it was checked is not Packdeck's to delete.
     const now = madeId !== undefined && pathExists(stage) ? antigravityCopy(stage) : null;
     if (now && now.identity === madeId && (staged === null || sameCustody(now, staged))) removeTree(stage, true);
+    else if (madeId !== undefined && pathExists(stage)) changes.stages.push(`Packdeck left ${stage}: it could not be shown to be the copy Packdeck staged`);
   }
 }
 
@@ -2693,7 +2697,7 @@ function rememberTomlArray(state: StateFile, file: string, text: string, section
   // Whether Packdeck made the list is what was recorded when it first did, else whether it is there now.
   const keyBefore = book.entries.find((entry) => entry.pointer === keyPointer)?.before ?? (tomlKeyExists(text, section, key) ? "present" : "absent");
   // A list Packdeck made and has emptied again is taken out rather than left as an empty one.
-  const result = keyBefore === "absent" && tomlKeyExists(edited, section, key) && tomlStringArrayItems(edited, section, key).length === 0 ? removeAssignment(edited, header, key) : edited;
+  const result = keyBefore === "absent" && tomlKeyExists(edited, section, key) && arrayIsBare(edited, section, key) ? removeAssignment(edited, header, key) : edited;
   // An edit that changes nothing leaves no entry, so restore never touches what Packdeck did not change: a table or list
   // is journaled only when this edit made it, an item only when this edit added or removed it.
   if (result === text) return result;
@@ -2728,7 +2732,7 @@ function tomlArrayOf(pointer: string): string | null {
 function undoTomlArray(text: string, pointer: string, before: string): string {
   if (pointer.startsWith("tarr-key:")) {
     const [section, key] = pointer.slice("tarr-key:".length).split("/");
-    if (before === "absent" && tomlKeyExists(text, section, key) && tomlStringArrayItems(text, section, key).length === 0) return removeAssignment(text, `[${section}]`, key);
+    if (before === "absent" && tomlKeyExists(text, section, key) && arrayIsBare(text, section, key)) return removeAssignment(text, `[${section}]`, key);
     return text;
   }
   const body = pointer.slice("tarr:".length);
@@ -3181,7 +3185,7 @@ function rememberSkillsConfig(state: StateFile, file: string, text: string, skil
 function undoEntry(text: string, pointer: string, before: string, wrote?: string): string {
   if (pointer.startsWith("toml-present:")) {
     const header = pointer.slice("toml-present:".length);
-    if (before === "absent" && tableIsEmpty(text, header)) return upsertTable(text, header, null);
+    if (before === "absent" && tableIsBare(text, header)) return upsertTable(text, header, null);
     return text;
   }
   if (pointer.startsWith("toml-key:")) {
