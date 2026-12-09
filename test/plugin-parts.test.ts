@@ -415,7 +415,7 @@ test("restore cleans from the profiles it checked and leaves them switched on, s
   assert.equal(fs.readFileSync(profilesFile, "utf8"), before);
 });
 
-// Source: the README's promise that Restore leaves the profiles as they are when they changed by the time it switches
+// Source: docs/plugin-parts.md's promise that Restore leaves the profiles as they are when they changed by the time it switches
 // them off. A valid edit that lands after the switched-off profiles are prepared, just before they replace the file,
 // is kept, a profiles file removed then stays removed, and Restore says the profiles were not switched off. When the
 // copy it wrote aside cannot be removed either, that refusal is still what Restore says, with the copy named beside it.
@@ -5807,7 +5807,7 @@ test("restore reads and changes a plugin only after an accepted route check, and
   assert.ok(leftover > 0, "a refusal left a file Restore made and could not record, and the next Restore finished around it");
 });
 
-// Source: README, Parts and Restore: whatever is at a generated plugin's staging name is named as kept and unchecked,
+// Source: docs/plugin-parts.md, Parts and Restore: whatever is at a generated plugin's staging name is named as kept and unchecked,
 // never read as a copy agents load nor counted as one to remove, while an agent's own copy under a name of that form is
 // still read.
 test("staging names in the generated plugins are kept rows in Deny and Parts, never copies to remove", (t) => {
@@ -5910,7 +5910,7 @@ const leaveUncompared = (t: TestContext, how: keyof typeof UNCOMPARED, spelled: 
   t.mock.method(fs, "lstatSync", (file: fs.PathLike, ...rest: []) => (path.resolve(String(file)) === written ? answer(written) : lstat(file, ...rest)));
 };
 
-// Source: README, Parts and Restore: a name Packdeck cannot compare with the staging name it writes is named as kept and
+// Source: docs/plugin-parts.md, Parts and Restore: a name Packdeck cannot compare with the staging name it writes is named as kept and
 // unchecked, never audited as a copy or given removal advice.
 for (const how of Object.keys(UNCOMPARED) as (keyof typeof UNCOMPARED)[]) test(`a staging-form name Packdeck cannot compare with its own spelling is kept as unchecked when ${how}`, (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
@@ -5932,7 +5932,7 @@ for (const how of Object.keys(UNCOMPARED) as (keyof typeof UNCOMPARED)[]) test(`
   }
 });
 
-// Source: README, Allow: a kept staging name is no agent copy, so it holds no yes back after a failed Allow even
+// Source: docs/plugin-parts.md, Allow: a kept staging name is no agent copy, so it holds no yes back after a failed Allow even
 // when the two audits made after the failure, one with the new yes and one without it, see it differently.
 test("a kept name observed differently by the two audits of a failed Allow holds no yes back", (t) => {
   let failing = false;
@@ -5965,7 +5965,7 @@ test("a kept name observed differently by the two audits of a failed Allow holds
   assert.equal(notes().status, "needs-yes");
 });
 
-// Source: README, Allow and Restore: a kept name whose spelling could not be compared is no copy Packdeck could not read,
+// Source: docs/plugin-parts.md, Allow and Restore: a kept name whose spelling could not be compared is no copy Packdeck could not read,
 // so it holds no yes back after a failed Allow and Restore names it as kept, not as a copy it could not check.
 test("an uncompared staging-form name neither holds a failed yes back nor reads as an unchecked copy on Restore", (t) => {
   let failing = false;
@@ -5993,7 +5993,7 @@ test("an uncompared staging-form name neither holds a failed yes back nor reads 
   assert.deepEqual(effects.filter((item) => item.includes(spelled) && item !== line), []);
 });
 
-// Source: README, Parts: a staging name is kept in any spelling the volume treats as that name.
+// Source: docs/plugin-parts.md, Parts: a staging name is kept in any spelling the volume treats as that name.
 test("a staging name spelled in other letter case is kept where the volume treats it as the same name", (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
   const part = notes();

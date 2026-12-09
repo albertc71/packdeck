@@ -22,12 +22,25 @@ A Codex plugin counts as Packdeck's, so that `packdeck restore` uninstalls it, o
 
 A copy removed and installed again by hand is no longer Packdeck's.
 
-Packdeck tells copies apart by the identity of each cached version folder, which needs a file system that reports a folder's creation time. Where Codex's home has none, such as a Windows drive mounted in WSL:
+Packdeck tells copies apart by the identity of each cached version folder, which needs a file system that reports a folder's creation time. It reads that folder only while the Codex home still leads to the place Packdeck recorded and nothing from it down to each version folder is a link; a copy reached otherwise, or whose plugin folder in the cache cannot be listed, is one Packdeck cannot verify. Where Codex's home has none, such as a Windows drive mounted in WSL:
 
 - no Codex plugin counts as Packdeck's, and `packdeck restore` leaves each one installed;
 - when Packdeck installs a Codex plugin there, it says so in its notices.
 
 When Codex reports an install succeeded but leaves no copy in its cache, the notices say that instead, and Packdeck does not manage that plugin.
+
+`packdeck restore` leaves a copy it cannot check installed, with its Codex settings and its record, and says so; a later restore removes it only once Packdeck can read it again and it is still the copy Packdeck's install left.
+
+## Checks before Codex installs or removes a copy
+
+Just before it asks Codex to install or remove a copy, Packdeck checks once more that Codex's settings file is still where it wrote it; it opens that settings file only once its place is confirmed and only as a plain file, and reads it only from the file it found at that place. It reads the settings, looks at the copy in Codex's cache, reads the settings again and looks at the copy once more, and last checks that the settings file's place still holds the same file, with the same size and modification times as at that last reading.
+
+- Before an install, the settings it read must still name, in Packdeck's marketplace table, the marketplace it wrote, while other settings in that file may have changed before that reading.
+- Before a removal, `packdeck restore` compares the settings with the reading that decided the removal.
+
+These checks follow one another and hold nothing in place: the copy is last looked at before the settings file's version is checked, and the version before its place, so each can be out of date by the time Codex acts, and so can all of them while Codex itself carries out the command. When a check finds a change, a switch sends no install and says so, and a restore sends no removal, keeps the edit and the record, and stops with an error, so a later restore can finish.
+
+With agent commands on, a switch writes no Codex settings while the Codex home they are about to be written in holds such a copy of a profile's plugin, even if the home led elsewhere when the switch began.
 
 ## Plugins Packdeck cannot verify
 
