@@ -18,10 +18,13 @@ export function Cap({ children, className = "" }: { children: React.ReactNode; c
   return <div className={`text-[11px] font-semibold tracking-[.06em] text-muted-foreground uppercase ${className}`}>{children}</div>
 }
 
+// A saved Improve or Fork copy with no AI Send behind it is a local copy; only a pack an AI's reply produced is Built with AI.
+export const builtLabel = (built: { localCopy?: boolean }) => (built.localCopy ? "Local copy" : "Built with AI")
+
 export function PackBadge({ pack }: { pack: Pack }) {
   if (pack.id.startsWith("installed:")) return null
   if (pack.libraryOnly) return <Badge variant="secondary">Library-only</Badge>
-  if (pack.builtWithAi) return <Badge variant="brand">Built with AI</Badge>
+  if (pack.builtWithAi) return <Badge variant="brand">{builtLabel(pack.builtWithAi)}</Badge>
   if (pack.commit) return <Badge variant="secondary" className="font-mono text-[10.5px]">@{pack.commit.slice(0, 7)}</Badge>
   return <Badge variant="secondary">Local</Badge>
 }

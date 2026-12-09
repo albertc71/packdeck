@@ -199,7 +199,7 @@ export function Reader() {
               {r.pack.startsWith("installed:") ? <HarnessIcon packId={r.pack} className="size-4 shrink-0 text-foreground" /> : null}
               <DialogTitle className="truncate text-base font-semibold [overflow-wrap:anywhere]">{r.skill}</DialogTitle>
               {installedMatch?.system ? <Badge variant="secondary">System</Badge> : null}
-              {p?.builtWithAi ? <Badge variant="brand" title={`Written by an AI from Packdeck's ${p.builtWithAi.prompt} prompt, version ${p.builtWithAi.promptVersion}`}>Built with AI</Badge> : null}
+              {p?.builtWithAi ? <Badge variant="brand" title={`Written by an AI from Packdeck's ${p.builtWithAi.prompt} prompt, version ${p.builtWithAi.promptVersion}`}>{builtLabel(p.builtWithAi)}</Badge> : null}
               {r.draft ? <Badge variant="secondary">Draft, not saved</Badge> : null}
               {installedMatch?.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
             </div>
