@@ -31,7 +31,8 @@ export function Organizer() {
   const setPicked = (next: string[]) => set((s) => (s.organizer ? { organizer: { ...s.organizer, picked: next } } : {}))
   const sending = state.sending.organizer
   const message = shown ? { ask: {}, sendable: shown.sendable } : null
-  React.useEffect(() => { if (shown) void actions.loadRoutes() }, [shown !== null])
+  const sendable = Boolean(shown && shown.skills > 0)
+  React.useEffect(() => { if (sendable) void actions.loadRoutes() }, [sendable])
   const lastRoute = state.drafts.reduce<{ at: number; route: string } | null>((last, d) => (d.sentAt !== null && (last === null || d.sentAt > last.at) ? { at: d.sentAt, route: d.route } : last), null)?.route
   const offered = message ? sendRoutes(message, state.routes, lastRoute) : []
   const menu = message ? sendMenu(message, state.routes, lastRoute) : []
@@ -81,8 +82,9 @@ export function Organizer() {
             <Badge variant="secondary" className="font-mono text-[10.5px]">{`organize v${shown.prompt.version}`}</Badge>
             <span className="text-xs text-muted-foreground">{`${bytes(shown.bytes)} · ${count(shown.skills, "skill")}${shown.omitted ? ` · ${shown.omitted} left out` : ""}${shown.unaudited ? ` · ${shown.unaudited} not audited` : ""}`}</span>
             <div className="ml-auto flex flex-wrap items-center gap-2">
-              {state.routes === null && !state.routesError ? <span role="status" className="text-xs text-muted-foreground">Checking Send routes…</span> : null}
-              {offered.length && !sending ? (
+              {!sendable ? <Button size="sm" data-focus-key="refresh-organizer" disabled={state.busy} onClick={() => show(shown.page)}>Read the library again</Button> : null}
+              {sendable && state.routes === null && !state.routesError ? <span role="status" className="text-xs text-muted-foreground">Checking Send routes…</span> : null}
+              {sendable && offered.length && !sending ? (
                 <ButtonGroup aria-label="Send">
                   <Button size="sm" data-focus-key="send" onClick={() => send(offered[0])}><SendIcon data-icon="inline-start" />{`Send to ${offered[0].label}`}</Button>
                   <DropdownMenu>
@@ -100,7 +102,7 @@ export function Organizer() {
                   </DropdownMenu>
                 </ButtonGroup>
               ) : null}
-              <Button variant={offered.length ? "outline" : "default"} size="sm" data-focus-key="copy-prompt" disabled={Boolean(sending) || shown.skills === 0} onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy prompt</Button>
+              {sendable ? <Button variant={offered.length ? "outline" : "default"} size="sm" data-focus-key="copy-prompt" disabled={Boolean(sending)} onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy prompt</Button> : null}
             </div>
           </div>
           {shown.pages > 1 ? (
@@ -112,12 +114,16 @@ export function Organizer() {
           ) : null}
           {sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend("organizer")} /> : null}
           <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${shown.sha256}`}</div>
-          <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{shown.prompt.text}</pre>
-          <label className="flex flex-col gap-1.5 text-xs font-medium">
-            Paste the reply
-            <Textarea rows={4} value={pasted} disabled={state.busy || Boolean(sending)} onChange={(e) => setPasted(e.target.value)} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />
-          </label>
-          <div><Button size="sm" data-focus-key="check-reply" disabled={state.busy || Boolean(sending)} onClick={check}>Check reply</Button></div>
+          {sendable ? (
+            <>
+              <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{shown.prompt.text}</pre>
+              <label className="flex flex-col gap-1.5 text-xs font-medium">
+                Paste the reply
+                <Textarea rows={4} value={pasted} disabled={state.busy || Boolean(sending)} onChange={(e) => setPasted(e.target.value)} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />
+              </label>
+              <div><Button size="sm" data-focus-key="check-reply" disabled={state.busy || Boolean(sending)} onClick={check}>Check reply</Button></div>
+            </>
+          ) : <span className="text-xs text-muted-foreground">No skill can be sent for tagging right now. The audit below still covers the whole library.</span>}
         </Card>
       )}
       {shown ? (

@@ -436,6 +436,7 @@ function usePanelState() {
         const text = (error as Error)?.message || String(error)
         if (cancelled.current.has(send) && /^Send cancelled\b/.test(text)) done.notice = `Send to ${route.label} cancelled. Nothing was applied.`
         else done.error = text
+        if (/library changed/.test(text)) done.organizer = null
       } finally {
         clearInterval(poll)
         cancelled.current.delete(send)

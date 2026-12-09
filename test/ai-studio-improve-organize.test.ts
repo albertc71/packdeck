@@ -353,8 +353,14 @@ test("the offline audit is returned when every skill is left out of the request"
     fs.writeFileSync(path.join(directory, "SKILL.md"), "---\nname: same\ndescription: Same.\n---\n\nBody.\n");
     return { key: `p:${folder}`, name: "same", harnesses: [], directory, tags: ["sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"] };
   };
-  const request = organizerRequest(root, [make("a"), make("b")], 0);
+  const rows = [make("a"), make("b")];
+  const request_row = (folder: string) => rows.find((row) => row.key === `p:${folder}`)!;
+  const request = organizerRequest(root, rows, 0);
   assert.equal(request.skills, 0);
   assert.equal(request.omitted, 2);
   assert.deepEqual(request.audit.duplicates.map((group) => group.keys), [["p:a", "p:b"]]);
+  // A batch that was sendable and then emptied must read as changed, so Send and Check report the stale review first.
+  const sendable = organizerRequest(root, [{ ...request_row("a"), tags: [] }], 0);
+  assert.equal(sendable.skills, 1);
+  assert.ok(sendable.sha256 !== request.sha256 && sendable.snapshot !== request.snapshot);
 });
