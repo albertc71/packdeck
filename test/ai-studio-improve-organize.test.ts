@@ -85,6 +85,9 @@ test("Improve copies a skill under a new name, shows the diff, takes a revise Se
   await assert.rejects(engine.send(draft.id, { agent: "claude", sha256: request.sha256, text: words, revise: true }), /must be marked "fix": true/);
   assert.equal(engine.inspectDraft(draft.id).preview.hash, first.hash, "the refused reply changed nothing");
   assert.throws(() => engine.validateDraft(draft.id, unmarked, { marked: true }), /must be marked "fix": true/);
+  // Intent: a pasted marked reply is accepted only for the request that was shown, checked where it is applied.
+  assert.throws(() => engine.validateDraft(draft.id, revised, { marked: true }, { request: sha("another request"), text: words }), /the skill changed since the request was shown/);
+  assert.equal(engine.inspectDraft(draft.id).preview.hash, first.hash, "the stale paste changed nothing");
   fs.writeFileSync(replyFile, JSON.stringify(revised));
   await assert.rejects(engine.send(draft.id, { agent: "claude", sha256: sha("another request"), text: words, revise: true }), /the request differs from the one shown/);
   const sent = await engine.send(draft.id, { agent: "claude", sha256: request.sha256, text: words, revise: true }) as { draft: { rounds: number }; send: { route: string } };

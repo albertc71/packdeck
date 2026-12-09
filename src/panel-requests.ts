@@ -341,13 +341,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       return request;
     },
     "packdeck.draft.validate": ({ id, reply, revise, request, text }: { id: string; reply: unknown; revise?: boolean; request?: string; text?: string }) => keepReply(id, "reply", reply, () => {
-      if (revise === true) {
-        // A marked reply replaces skill files, so it is accepted only for the revision that was shown: the request is
-        // read again now and must be the one whose sha256 the person saw.
-        const shown = engine.draftRequest(id, text, { revise: true }) as { sha256?: string };
-        if (typeof request !== "string" || shown.sha256 !== request) throw new PackdeckError("the skill changed since the request was shown; read the new request and paste the reply to it");
-      }
-      return engine.validateDraft(id, reply, revise === true ? { marked: true } : {});
+      return revise === true ? engine.validateDraft(id, reply, { marked: true }, { request, ...(text === undefined ? {} : { text }) }) : engine.validateDraft(id, reply, {});
     }),
     "packdeck.draft.check": ({ id, review }: { id: string; review?: { kind: "security" | "compatibility"; reply: unknown } }) => {
       if (review) return keepReply(id, review.kind, review.reply, () => engine.check(id, review));
