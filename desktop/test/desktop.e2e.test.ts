@@ -86,29 +86,20 @@ function scratch(root: string): NodeJS.ProcessEnv {
     GIT_CONFIG_COUNT: "1",
     GIT_CONFIG_KEY_0: `url.${transport.url}.insteadOf`,
     GIT_CONFIG_VALUE_0: "https://github.com/example/ponytail.git",
-    GIT_TRACE2: gitTrace(root),
+    GIT_TRACE2_EVENT: gitTrace(root),
   });
   return env;
 }
 
 function gitTrace(root: string): string {
-  return path.join(root, "git-trace.txt");
+  return path.join(root, "git-trace.json");
 }
 
-// The messages of git's error events written to its trace from the given offset on; an event's message can run over
-// several lines.
+// The messages of the error events git wrote to its trace from the given offset on.
 function gitErrors(trace: string, from: number): string[] {
   if (!fs.existsSync(trace)) return [];
-  const messages: string[] = [];
-  let inError = false;
-  for (const line of fs.readFileSync(trace).subarray(from).toString("utf8").split(/\r?\n/)) {
-    const event = /^\d\d:\d\d:\d\d\.\d+ +\S+ +(\S+) ?(.*)$/.exec(line);
-    if (event) {
-      inError = event[1] === "error";
-      if (inError) messages.push(event[2]);
-    } else if (inError && line.trim()) messages[messages.length - 1] += ` ${line.trim()}`;
-  }
-  return messages;
+  const events = fs.readFileSync(trace).subarray(from).toString("utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+  return events.filter((event) => event.event === "error").map((event) => event.msg);
 }
 
 // An app opened from the Finder or a menu gets a short PATH; the login shell has the user's.
@@ -1228,24 +1219,30 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
 // Intent: the AI runner's plan: a sign-in can be cancelled, and quitting stops it at once, also when the panel
 // has asked for no answer since it showed the link, so no request of the panel's keeps the quit waiting. The
 // ChatGPT return address was free before the app started and answers once the sign-in starts, so Packdeck
-// opened it; after the quit nothing answers there. A sign-in the quit did not stop would hold the quit for the
-// sign-in's own 15-minute limit, so the test's time limit tells the two apart. That the quit waits for the
-// engine's acknowledgement is owned by test/desktop-requests.test.ts.
+// opened it; the quit closes it before the app has finished exiting. A sign-in the quit did not stop would keep it
+// open and hold the quit for the sign-in's own 15-minute limit, so the test's time limit tells the two apart. That
+// the quit waits for the engine's acknowledgement is owned by test/desktop-requests.test.ts.
+// The return port is fixed and other Packdeck test runs on the same computer open it too, for as little as a second,
+// so the test reads it only while this app's use of it is in question: while the sign-in starts and until it closes.
 test("quitting during a sign-in the panel is not waiting on stops it at once, closes its return address and saves nothing", { timeout: 180_000 }, async (t) => {
   if (await answers(1455)) return t.skip("another program holds the ChatGPT return port 1455");
   const root = scratchRoot(t);
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const app = await launch(root, env);
   const main = await mainPid(app);
+  const watch = watchPort(1455);
   const started = await app.page.evaluate(() => (window as any).packdeckRequest("packdeck.account.connect", { route: "codex" }));
+  const takenMeanwhile = await watch.stop();
   assert.match(started.event.url, /^https:\/\/auth\.openai\.com\/oauth\/authorize\?/);
-  // The return port is fixed and other Packdeck test runs on the same computer use it too, so one can take it
-  // between the check above and the sign-in. Packdeck then rightly reports it busy, and this test has nothing left to show.
-  if (started.portBusy && (await answers(1455))) return t.skip("another program took the ChatGPT return port 1455 while the app started");
+  // A Packdeck that reports the port busy opened nothing there, so whatever answered was another program, and
+  // Packdeck rightly reported it busy; this test then has nothing left to show.
+  if (started.portBusy && takenMeanwhile) return t.skip("another program took the ChatGPT return port 1455 while the app started");
   assert.equal(started.portBusy, false);
   assert.equal(await answers(1455), true, "the sign-in opened its return address");
-  await quit(t, app, main);
-  assert.equal(await answers(1455), false, "the return address closed with the quit");
+  const askedAt = askToQuit(app, main);
+  while (await answers(1455)) await new Promise((resolve) => setTimeout(resolve, 50));
+  t.diagnostic(`the sign-in closed its return address ${Date.now() - askedAt} ms after the quit was asked`);
+  await waitForQuit(t, main, askedAt);
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false);
 });
 
@@ -1256,6 +1253,26 @@ async function answers(port: number): Promise<boolean> {
   const result = await once(socket, "connect").then(() => true, () => false);
   socket.destroy();
   return result;
+}
+
+// Reads a local TCP port every 50 ms until stopped, then answers whether anything accepted a connection there at any
+// read, the last one taken at the stop.
+function watchPort(port: number): { stop(): Promise<boolean> } {
+  let seen = false;
+  let watching = true;
+  const reads = (async () => {
+    while (watching) {
+      if (await answers(port)) seen = true;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  })();
+  return {
+    async stop() {
+      watching = false;
+      await reads;
+      return (await answers(port)) || seen;
+    },
+  };
 }
 
 // Asks the app to quit as each system's Quit does: closing the last window on Windows, and on macOS and Linux the
@@ -1269,8 +1286,8 @@ function askToQuit(app: App, main: number): number {
 
 // Waits for the app to exit with no bound of its own. On a Windows PC under heavy load a quit took from 2 to over 50
 // seconds, even when Packdeck stopped its waiting Send within a fraction of a second, so its length is reported, not
-// judged; each test checks what its quit must stop by that work's own signs, and an app that never exits fails at the
-// test's time limit.
+// judged; a test whose quit must stop some work checks that by the work's own signs, and an app that never exits fails
+// at the test's time limit.
 async function waitForQuit(t: import("node:test").TestContext, main: number, askedAt: number): Promise<void> {
   await until("the app to quit", Infinity, () => !alive(main));
   t.diagnostic(`the app quit ${Date.now() - askedAt} ms after it was asked`);
