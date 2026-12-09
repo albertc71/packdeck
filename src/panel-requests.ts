@@ -279,7 +279,24 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.threads.create(draft.id, "build", text.trim().split(/\r?\n/)[0] ?? "");
       return draft;
     },
-    "packdeck.draft.import": ({ source, entry }: { source: string; entry?: string }) => imports.start(source, entry),
+    // Improve and Fork start a thread on a copy of an existing skill, so the original is never written.
+    "packdeck.draft.improve": ({ pack, skill, relativePath, mode, name }: { pack: string; skill: string; relativePath?: string; mode: "improve" | "fork"; name?: string }) => {
+      const draft = engine.stageImprove({ pack, skill, relativePath, mode, name });
+      engine.threads.create(draft.id, "build", `${mode === "fork" ? "Fork" : "Improve"} ${skill}`);
+      engine.threads.add(draft.id, { role: "event", text: `Copied ${skill} to ${draft.preview?.name ?? "a new skill"}; the original is untouched` });
+      return draft;
+    },
+    "packdeck.draft.diff": ({ id }: { id: string }) => engine.improveDiff(id),
+    // The Library Organizer: one request of names, short descriptions, tags and fingerprints, shown whole before it
+    // is copied or sent. Nothing changes until the person applies the tags they pick.
+    "packdeck.organize.request": () => ({ ...engine.organizerRequest(), sendable: sendableAgents({ prompt: "organize", draft: "organize" }) }),
+    "packdeck.organize.check": ({ reply }: { reply: unknown }) => engine.organizerCheck(reply),
+    "packdeck.organize.send": async ({ agent, request, model, send }: { agent: string; request: string; model?: string; send?: string }) => {
+      return tracked((signal) => engine.organizerSend({ agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
+        .finally(() => { if (send !== undefined) stages.delete(send); });
+    },
+    "packdeck.organize.apply": ({ picks }: { picks: Array<{ key: string; add: string[] }> }) => engine.organizerApply(picks),
+    "packdeck.draft.import":({ source, entry }: { source: string; entry?: string }) => imports.start(source, entry),
     "packdeck.draft.wait": ({ id }: { id: string }) => imports.wait(id),
     "packdeck.draft.folder": ({ path }: { path: string }) => {
       // A path typed into the app reaches no shell, so ~ is expanded here as a shell would.
@@ -351,7 +368,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       let reply: string | null = null;
       try {
         const result = await tracked("packdeck.send", { agent }, (signal) => engine.send(id, {
-          agent, sha256: request, text, fix, review, model, signal,
+          agent, sha256: request, text, fix, revise, review, model, signal,
           onStage: (stage) => { if (send !== undefined) stages.set(send, stage); },
           onReply: (text) => { reply = text; },
         }), send);

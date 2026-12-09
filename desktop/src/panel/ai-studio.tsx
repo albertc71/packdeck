@@ -4,7 +4,7 @@
 import { joinNotices } from "./notice-rule"
 import * as React from "react"
 
-import { ChevronDownIcon, CopyIcon, FileIcon, LinkIcon, PlusIcon, SendIcon, ShuffleIcon, SparklesIcon, Trash2Icon, XIcon } from "@/components/icons"
+import { ChevronDownIcon, CopyIcon, FileIcon, LinkIcon, PlusIcon, SendIcon, ShuffleIcon, SparklesIcon, TagIcon, Trash2Icon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ButtonGroup } from "@/components/ui/button-group"
@@ -19,7 +19,10 @@ import { Textarea } from "@/components/ui/textarea"
 import { count, OPEN_DRAFT, request, timeLeft, type DraftSummary } from "./model"
 import { usePanel, type Compose, type Sending, viewOn } from "./panel-state"
 import { saveAllowed } from "./save-rule"
-import { routeLabel, sendMenu, sendRoutes, type MenuRoute, type SendRoute } from "./send-rule"
+import { routeLabel, sendMenu, sendRoutes, type SendRoute } from "./send-rule"
+import { DiffCard } from "./improve-diff"
+import { Organizer } from "./organizer"
+import { menuState, SendProgress } from "./send-progress"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
 import { HARNESSES } from "../../../src/harness-registry"
 
@@ -34,6 +37,7 @@ const COMPOSE: Array<[Compose, string, React.ComponentType]> = [
   ["build-plugin", "Build plugin", SparklesIcon],
   ["review", "Review link or folder", LinkIcon],
   ["mix", "Mix profile", ShuffleIcon],
+  ["organize", "Organize library", TagIcon],
 ]
 // A path on this computer is staged as a folder; anything else is a link the engine fetches. A path relative to the
 // current folder is not one: the engine's process has no folder the person chose.
@@ -143,6 +147,20 @@ function Composer() {
     }
   }
   const building = mode === "build-skill" || mode === "build-plugin"
+  if (mode === "organize") {
+    return (
+      <div className="flex max-w-[760px] flex-col gap-3.5">
+        <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
+          {COMPOSE.map(([id, label, Icon]) => (
+            <Button key={id} type="button" variant={mode === id ? "secondary" : "outline"} size="sm" aria-pressed={mode === id} data-focus-key={`compose:${id}`} disabled={busy} onClick={() => set({ compose: id })}>
+              <Icon data-icon="inline-start" />{label}
+            </Button>
+          ))}
+        </div>
+        <Organizer />
+      </div>
+    )
+  }
   return (
     <form aria-label="New thread" className="flex max-w-[760px] flex-col gap-4" onSubmit={(e) => { e.preventDefault(); submit() }}>
       <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
@@ -303,6 +321,8 @@ function ThreadView({ id }: { id: string }) {
         </Card>
       ) : null}
 
+      {summary.kind === "build" && open && draft?.improvedFrom && preview?.hash ? <DiffCard id={id} hash={preview.hash} /> : null}
+
       {(checks || (summary.kind === "mix" && draft)) && open ? (
         <ReviewCard id={id} kind={summary.kind} draft={draft} checks={checks} busy={busy}
           onFiles={() => actions.openDraftFiles(id, summary.title || KIND_LABEL[summary.kind])}
@@ -404,37 +424,6 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
       </label>
       <div><Button size="sm" data-focus-key="check-reply" disabled={state.busy || Boolean(sending)} onClick={check}>Check reply</Button></div>
     </Card>
-  )
-}
-
-// A Send menu row's state: ready routes name their model, and the last one used says so; the rest say why they
-// cannot be picked.
-function menuState(r: MenuRoute): string {
-  if (r.status === "off") return "Off: see AI connections in Settings"
-  if (r.status === "not offered") return "Not offered for this request"
-  return [r.last ? "Ready, used last" : "Ready", r.model ?? `${r.label} chooses the model`].join(" · ")
-}
-
-const STAGES: Record<NonNullable<Sending["stage"]>, string> = {
-  starting: "Checking the route and sign-in",
-  waiting: "Request sent, waiting for the reply",
-  checking: "Checking the reply as a pasted one would be",
-}
-
-// A running Send: where it went, the model, how long it has run and the stage the engine reports.
-function SendProgress({ sending, onCancel }: { sending: Sending; onCancel: () => void }) {
-  const [now, setNow] = React.useState(Date.now())
-  React.useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer) }, [])
-  const seconds = Math.max(0, Math.floor((now - sending.startedAt) / 1000))
-  return (
-    <div role="status" aria-label="Send progress" className="flex flex-wrap items-center gap-2.5 rounded-md bg-muted px-3 py-2 text-xs">
-      <Spinner className="size-4" />
-      <span className="min-w-0 flex-1">
-        <b className="font-semibold">{`Sending to ${sending.label}`}</b>
-        {` · ${sending.model ?? `${sending.label} chooses the model`} · ${seconds} s · ${sending.cancelling ? "Cancelling…" : STAGES[sending.stage ?? "starting"]}`}
-      </span>
-      <Button variant="outline" size="sm" data-focus-key="cancel-send" disabled={sending.cancelling} onClick={onCancel}>Cancel</Button>
-    </div>
   )
 }
 
@@ -572,7 +561,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, onFiles, onAsk, onS
       ) : null}
 
       <div className="flex flex-wrap items-center gap-2 border-t pt-2.5">
-        <Button data-focus-key="save-draft" disabled={busy || !canSave} onClick={onSave}>{kind === "mix" ? "Save profile" : "Save to library"}</Button>
+        <Button data-focus-key="save-draft" disabled={busy || !canSave} onClick={onSave}>{kind === "mix" ? "Save profile" : draft?.improvedFrom ? "Save as a local pack" : "Save to library"}</Button>
         <span className="text-xs text-muted-foreground">
           {checks.blocked ? "Save stays off while a blocker stands." : !choicesChecked ? "Check your choices before saving." : kind === "mix" ? "Saves a new profile, switched off." : "Saves to the library, switched off."}
         </span>

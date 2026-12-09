@@ -39,6 +39,8 @@ export interface PackRecord {
     built: string;
     // The person's own agent wrote the files through the packdeck command, and a person saved them.
     agentMade?: boolean;
+    // Set when the pack is a copy of another skill that Improve or Fork started from.
+    improvedFrom?: { name: string; pack: string; mode: "improve" | "fork" };
   };
   version?: string;
   provenance?: string;

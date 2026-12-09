@@ -381,7 +381,7 @@ function usePanelState() {
     loadRoutes,
     // A Send carries the same text, fix or review the request on screen was rendered with, and its sha256, so the
     // engine refuses it if the request it would send is not that one. It answers true once the reply was checked.
-    send: async (id: string, message: { sha256: string; ask?: { text?: string; fix?: boolean; review?: string } }, route: SendRoute) => {
+    send: async (id: string, message: { sha256: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute) => {
       const send = `send-${Date.now()}-${++sendCount.current}`
       set((s) => ({ error: "", notice: "", sending: { ...s.sending, [id]: { send, label: route.label, model: route.model, startedAt: Date.now(), cancelling: false, stage: null } } }))
       // The engine reports how far the Send has got; the row shows it while the Send runs.
@@ -391,8 +391,8 @@ function usePanelState() {
       const done: Partial<State> = {}
       let checked = false
       try {
-        const { text, fix, review } = message.ask ?? {}
-        await request("packdeck.send", { id, agent: route.agent, request: message.sha256, ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(review ? { review } : {}), send })
+        const { text, fix, revise, review } = message.ask ?? {}
+        await request("packdeck.send", { id, agent: route.agent, request: message.sha256, ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}), send })
         done.notice = `Sent to ${route.label}. The reply was checked as a pasted one would be.`
         checked = true
       } catch (error) {
@@ -409,6 +409,35 @@ function usePanelState() {
       }
       return checked
     },
+    // The Library Organizer's Send runs as a Send named "organizer": it shows the same progress and Cancel. It answers
+    // the checked reply, or null when the Send failed or was cancelled.
+    sendOrganizer: async (sha256: string, route: SendRoute) => {
+      const send = `send-${Date.now()}-${++sendCount.current}`
+      set((s) => ({ error: "", notice: "", sending: { ...s.sending, organizer: { send, label: route.label, model: route.model, startedAt: Date.now(), cancelling: false, stage: null } } }))
+      const poll = setInterval(() => {
+        request("packdeck.send.status", { send }).then(({ stage }) => set((s) => (s.sending.organizer?.send === send ? { sending: { ...s.sending, organizer: { ...s.sending.organizer, stage } } } : {})), () => undefined)
+      }, 400)
+      const done: Partial<State> = {}
+      let result: unknown = null
+      try {
+        result = await request("packdeck.organize.send", { agent: route.agent, request: sha256, send })
+        done.notice = `Sent to ${route.label}. The reply was checked; nothing changes until you apply tags.`
+      } catch (error) {
+        const text = (error as Error)?.message || String(error)
+        if (cancelled.current.has(send) && /^Send cancelled\b/.test(text)) done.notice = `Send to ${route.label} cancelled. Nothing was applied.`
+        else done.error = text
+      } finally {
+        clearInterval(poll)
+        cancelled.current.delete(send)
+        set((s) => { const { organizer: _, ...rest } = s.sending; return { ...done, sending: rest } })
+      }
+      return result
+    },
+    // Improve and Fork copy a skill into a new thread; the original is never written.
+    improve: (pack: string, skill: string, relativePath: string | undefined, mode: "improve" | "fork") => void run(async () => {
+      const draft = await request("packdeck.draft.improve", { pack, skill, ...(relativePath ? { relativePath } : {}), mode })
+      set({ view: "studio", thread: draft.id, reader: null })
+    }),
     cancelSend: (id: string) => {
       const sending = state.sending[id]
       if (!sending) return

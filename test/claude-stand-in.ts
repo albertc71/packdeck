@@ -108,6 +108,9 @@ if (args[0] === "--help" && mode === "hang-help") {
       process.exitCode = 1;
     } else if (mode === "cut-off") {
       process.stdout.write(JSON.stringify({ ...reply(), result: "{\"selection\":[\"S1\"],\"name\":\"Test", stop_reason: "max_tokens" }));
+    } else if (process.env.CLAUDE_STAND_IN_REPLY_FILE) {
+      // The model's answer text comes from a file, so a test can reply to a request other than a mix.
+      process.stdout.write(JSON.stringify({ ...reply(), result: fs.readFileSync(process.env.CLAUDE_STAND_IN_REPLY_FILE, "utf8") }));
     } else {
       process.stdout.write(JSON.stringify(reply()));
     }

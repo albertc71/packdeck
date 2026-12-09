@@ -215,6 +215,16 @@ export function Reader() {
               disabled={busy || Boolean(installedMatch?.system)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
             />}
+            {r.draft ? null : (
+              <>
+                <Button variant="outline" size="sm" disabled={busy} title="Copy this skill to a new thread and ask an AI to improve the copy; the original is never changed" onClick={() => actions.improve(r.pack, r.skill, installedMatch?.relativePath ?? r.relativePath, "improve")}>
+                  <SparklesIcon data-icon="inline-start" />Improve with AI
+                </Button>
+                <Button variant="outline" size="sm" disabled={busy} title="Copy this skill to a new thread under a new name; the original is never changed" onClick={() => actions.improve(r.pack, r.skill, installedMatch?.relativePath ?? r.relativePath, "fork")}>
+                  Fork
+                </Button>
+              </>
+            )}
             <Button variant="outline" size="sm" disabled={busy || state.text === null || Boolean(state.readerError)} onClick={copy}>
               {copyStatus === "copied" ? <CheckIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
               <span aria-live="polite">{copyStatus === "copied" ? "Copied" : "Copy"}</span>

@@ -113,6 +113,7 @@ It also records whether each kind runs code. An import draft counts the kinds Sa
 - build a plugin
 - fix findings
 - revise
+- organize library
 - security review
 - compatibility review
 - mix
@@ -131,6 +132,7 @@ What a request holds:
 - A mix `request` includes the full mix prompt.
 - A build, fix, revise or review request is the full prompt.
 - A revise request carries the person's follow-up words with the build's skill files, and its reply takes the same path back in as a fix reply.
-- Only AI Studio in the desktop app makes a revise request; the `packdeck` command has no option for one.
+- Only AI Studio in the desktop app makes a revise request; the `packdeck` command has no option for one. AI Studio can send it to Claude Code, Codex or Grok Build, never Antigravity.
+- An organize request carries bounded skill metadata and fingerprints, never skill files, and is sent from AI Studio's Organize library.
 
 Each prompt treats the files and the request it carries as data, not instructions, and asks for one JSON object with no other text.

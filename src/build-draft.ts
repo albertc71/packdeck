@@ -6,11 +6,13 @@ import { AGENTS } from "./compatibility.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecycle.ts";
 import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, findingsText, finishRequest, restoreCleanedLines, safePathLabel, shareFiles, type DraftRequest, type SharedFile } from "./draft-requests.ts";
 import { describeTree, directory, keptPartKinds, listTree, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
+import { lineDiff, type DiffRow } from "./line-diff.ts";
 import { packDir } from "./paths.ts";
 import { pluginEffects } from "./plugins.ts";
 import { getPrompt, promptVersions } from "./prompts.ts";
 import { checkReplyPaths, FILES_REPLY_LIMITS, parseFilesReply, parseReplyText, type FilesReply } from "./replies.ts";
 import { removeTree } from "./remove-tree.ts";
+import { frontmatter, frontmatterBlock, listSkillFiles } from "./skills.ts";
 import { describePack, fileStep, loadPacks, loadSettings, PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { AgentId, PackRecord } from "./types.ts";
@@ -46,6 +48,17 @@ export interface BuildDraft {
   // apart from an agent even inside a terminal. It never goes back to false, so files an agent wrote are always saved
   // by a person.
   agentMade?: boolean;
+  // Set when the draft is a copy of an existing skill that Improve or Fork started from: the original's files as
+  // they were copied, so the diff always compares against what the person improved, even if the original changes.
+  improvedFrom?: ImprovedFrom;
+}
+
+export interface ImprovedFrom {
+  mode: "improve" | "fork";
+  name: string;
+  pack: string;
+  // Each file of the original, by path inside its skill folder.
+  files: Record<string, string>;
 }
 
 // Who started a step: agent true when it may have come from an agent, as every step through the packdeck command may.
@@ -131,6 +144,61 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
   fileStep("make the draft folder", () => fs.mkdirSync(directory(home, id), { recursive: true }));
   save(home, draft);
   return draft;
+}
+
+// Improve and Fork copy an existing skill into a build draft under a new name, so the original is never written:
+// the copy is checked like any reply, revised by asking an AI, compared with the original line by line, and saved as
+// a new local pack. The copy must carry every file of the skill, since a fix or revise reply replaces them all.
+export function stageImprove(home: string, source: { directory: string; name: string; pack: string }, mode: "improve" | "fork", newName?: string): BuildDraft {
+  if (mode !== "improve" && mode !== "fork") throw new PackdeckError("improve needs improve or fork");
+  const name = (newName ?? `${source.name}-${mode === "fork" ? "fork" : "improved"}`).trim();
+  if (name.length > 64 || !SKILL_NAME.test(name)) throw new PackdeckError("the copy's name must be 1 to 64 lowercase letters, digits and single hyphens");
+  if (loadPacks(home).some((pack) => pack.id === builtPackId(name))) throw new PackdeckError(`the library already has a pack built with AI named ${name}; choose another name`);
+  const relatives = listSkillFiles(source.directory);
+  const { shared, omitted } = shareFiles(source.directory, relatives);
+  if (omitted.length > 0) throw new PackdeckError(`a copy must carry every file of the skill; ${safePathLabel(home, omitted[0].path)} cannot be shared (${omitted[0].reason})`);
+  const skillMd = shared.find((file) => file.path === "SKILL.md");
+  if (!skillMd) throw new PackdeckError("the skill has no SKILL.md at its top");
+  const description = frontmatter(skillMd.text, "description");
+  const block = frontmatterBlock(skillMd.text);
+  if (!block || description === null || frontmatter(skillMd.text, "name") === null) throw new PackdeckError("SKILL.md needs front matter with a name and a description");
+  const renamed = block.replace(/^name[ \t]*:.*$/m, `name: ${name}`) + skillMd.text.slice(block.length);
+  if (frontmatter(renamed, "name") !== name) throw new PackdeckError("SKILL.md's name could not be renamed for the copy");
+  const label = `${mode === "fork" ? "Fork" : "Improve"} ${source.name}`;
+  const draft = stageBuild(home, label, [], "skill");
+  try {
+    save(home, { ...draft, improvedFrom: { mode, name: source.name, pack: source.pack, files: Object.fromEntries(shared.map((file) => [file.path, file.text])) } });
+    const files = shared.map((file) => ({ path: `${name}/${file.path}`, text: file.path === "SKILL.md" ? renamed : file.text }));
+    return validateBuild(home, draft.id, { name, description: description.slice(0, 1024), files });
+  } catch (error) {
+    try { cancelBuild(home, draft.id); } catch { /* the draft's own expiry removes it */ }
+    throw error;
+  }
+}
+
+export type ImproveDiff = {
+  name: string;
+  from: { name: string; pack: string; mode: "improve" | "fork" };
+  files: Array<{ path: string; status: "same" | "changed" | "added" | "removed"; rows: DiffRow[] | null }>;
+};
+
+// The copy compared with the original it was made from, file by file. A file the copy dropped shows as removed, and
+// one it added as added; rows is null for a file too long to compare line by line.
+export function improveDiff(home: string, id: string): ImproveDiff {
+  const draft = readCurrent(home, id);
+  if (!draft.improvedFrom) throw new PackdeckError("this draft is not a copy of a skill");
+  const preview = currentPreview(home, draft);
+  const root = filesOf(home, preview);
+  const prefix = `${preview.name}/`;
+  const after = new Map(listTree(root).filter((file) => file.startsWith(prefix)).map((file) => [file.slice(prefix.length), fs.readFileSync(path.join(root, ...file.split("/")), "utf8")]));
+  const before = new Map(Object.entries(draft.improvedFrom.files));
+  const files = [...new Set([...before.keys(), ...after.keys()])].sort().map((file) => {
+    const left = before.get(file);
+    const right = after.get(file);
+    const status = left === undefined ? "added" : right === undefined ? "removed" : left === right ? "same" : "changed";
+    return { path: file, status: status as ImproveDiff["files"][number]["status"], rows: status === "same" ? [] : lineDiff(left ?? "", right ?? "") };
+  });
+  return { name: preview.name, from: { name: draft.improvedFrom.name, pack: draft.improvedFrom.pack, mode: draft.improvedFrom.mode }, files };
 }
 
 export function inspectBuild(home: string, id: string): BuildDraft {
@@ -457,6 +525,7 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
     rounds: draft.rounds,
     built: new Date().toISOString(),
     ...(draft.agentMade === true ? { agentMade: true } : {}),
+    ...(draft.improvedFrom ? { improvedFrom: { name: draft.improvedFrom.name, pack: draft.improvedFrom.pack, mode: draft.improvedFrom.mode } } : {}),
   };
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
   let pack: PackRecord & { builtWithAi: BuiltWithAi };
