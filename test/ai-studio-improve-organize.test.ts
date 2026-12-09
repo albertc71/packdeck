@@ -276,6 +276,13 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
   const lookAlike = organizerRequest(root, [make("b", "Short.")], 0);
   assert.equal(lookAlike.sha256, original.sha256, "the outbound text is identical");
   assert.notEqual(lookAlike.snapshot, original.snapshot, "the target is not");
+  // Intent: a skill too large to fingerprint is still bound by every file's size and time, not SKILL.md alone.
+  const big = make("big", "Short.");
+  for (let index = 0; index < 401; index++) fs.writeFileSync(path.join(big.directory, `extra-${index}.md`), "x\n");
+  const before = organizerRequest(root, [big], 0);
+  assert.equal(before.unaudited, 1);
+  fs.writeFileSync(path.join(big.directory, "extra-200.md"), "changed and longer\n");
+  assert.notEqual(organizerRequest(root, [big], 0).snapshot, before.snapshot, "a companion file changed");
   const secret = `${"x ".repeat(100)}sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789`;
   const guarded = organizerRequest(root, [make("c", secret)], 0);
   assert.equal(guarded.prompt.text.includes("sk-ant"), false);

@@ -129,6 +129,29 @@ export function boundedFingerprint(root: string): string {
   return createHash("sha256").update(lines.sort().join("\n")).digest("hex").slice(0, 16);
 }
 
+// A stat-only walk that follows no link and reads no content: each entry's path, kind, size and time, hashed. Past the
+// entry limit the walk stops and says so, so the result still changes when a visited entry changes.
+export function treeRevision(root: string): string {
+  const parts: string[] = [];
+  const visit = (folder: string, depth: number) => {
+    if (depth > ORGANIZER_LIMITS.fingerprintDepth || parts.length >= 2000) { parts.push("limit"); return; }
+    let names: string[];
+    try { names = fs.readdirSync(folder).sort(); } catch { parts.push(`unreadable:${path.relative(root, folder)}`); return; }
+    for (const name of names) {
+      if (name === ".git") continue;
+      const file = path.join(folder, name);
+      try {
+        const stat = fs.lstatSync(file);
+        parts.push(`${path.relative(root, file).replaceAll("\\", "/")}:${stat.isDirectory() ? "d" : stat.isFile() ? "f" : "x"}:${stat.size}:${stat.mtimeMs}`);
+        if (stat.isDirectory()) visit(file, depth + 1);
+      } catch { parts.push(`unreadable:${name}`); }
+      if (parts.length >= 2000) { parts.push("limit"); return; }
+    }
+  };
+  visit(root, 0);
+  return createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 16);
+}
+
 // The lines are built from the skills in key order, so the same library always renders the same request. A library
 // larger than one request is read in batches: eligible skills are split in key order by count and by the bytes of the
 // rendered prompt, so every eligible skill is in exactly one batch, and the offline audit always covers every skill.
@@ -158,9 +181,9 @@ export function organizerLines(home: string, skills: OrganizerSkill[], page = 0)
       fingerprint: prints.get(skill.key)!,
     };
     try { assertNoCredential(JSON.stringify(line), "the request"); } catch { omitted++; continue; }
-    // The file's size and time stand in for its content when the skill has no fingerprint.
-    let revision = "";
-    try { const stat = fs.lstatSync(path.join(skill.directory, "SKILL.md")); revision = `${stat.size}:${stat.mtimeMs}`; } catch { revision = "unreadable"; }
+    // Every file's size and time stand in for its content when the skill has no fingerprint, so a changed companion
+    // file moves the snapshot as well as SKILL.md.
+    const revision = prints.get(skill.key) ? "" : treeRevision(skill.directory);
     eligible.push({ line, key: skill.key, directory: skill.directory, name: skill.name, tags: skill.tags, revision });
   }
   const envelope = Buffer.byteLength(renderPrompt("organize", { skills: "" }).text, "utf8");
