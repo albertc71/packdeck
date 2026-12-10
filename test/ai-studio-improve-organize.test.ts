@@ -340,7 +340,6 @@ test("Ask previews only the attached skill and refuses a reply after its files c
   assert.deepEqual(await engine.conversations.list(), []);
 });
 
-// Intent: PACK-99 shows the whole request and binds Send to what was read.
 test("the Ask Send handler marks an attachment that can no longer be shared as stale without dispatch", async (t) => {
   const { root, engine, addPack } = workspace(t);
   const pack = addPack(path.join(here, "fixtures", "matt"));
@@ -657,6 +656,65 @@ test("Ask serializes changes across libraries, and a Send cancelled while checki
   await Promise.allSettled([late, removed]);
   await removed;
   assert.deepEqual(await engine.conversations.list(), [], "a deleted thread stays deleted whichever change ran first");
+});
+
+// PACK-99: Ask keeps only the exchange it can save to the private thread that was reviewed.
+test("Ask refuses publication when the saved thread changes after the temporary reply is written", async (t) => {
+  const { root, engine, replyFile } = workspace(t);
+  const first = { conversation: null, text: "How do I tag a skill?", library: false };
+  const request = await engine.converseRequest(first);
+  const kept = await engine.converseReply({ ...first, sha256: request.sha256, reply: { answer: "Use the Inspector." } });
+  const folder = path.join(root, "accounts", "conversations");
+  const transcript = path.join(folder, `${kept.id}.json`);
+  const next = { ...first, conversation: kept.id, text: "Where can I remove a tag?" };
+  const shown = await engine.converseRequest(next);
+  const saved = `${fs.readFileSync(transcript, "utf8")}\n`;
+  fs.writeFileSync(replyFile, '{"answer":"Untick the tag in the Inspector."}');
+  let intervened = false;
+  const sync = fs.fsyncSync;
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    sync(fd);
+    if (!intervened && fs.readdirSync(folder).some((name) => name.endsWith(".tmp"))) {
+      // A local editor saves the existing thread after the new temporary file was checked and written.
+      fs.writeFileSync(transcript, saved);
+      intervened = true;
+    }
+  });
+  await assert.rejects(engine.converseSend({ ...next, agent: "claude", sha256: shown.sha256 }), /changed after it was checked/);
+  assert.equal(intervened, true);
+  assert.equal(fs.readFileSync(transcript, "utf8"), saved);
+  assert.equal((await engine.conversations.get(kept.id))!.messages.length, 2);
+  assert.deepEqual(fs.readdirSync(folder), [`${kept.id}.json`]);
+  assert.match(fs.readFileSync(path.join(root, "claude-run.json.launches"), "utf8"), /^\d+\r?\n$/);
+});
+
+test("Ask Cancel interrupts a Windows transcript publication retry without keeping the answer", { skip: process.platform !== "win32" && "Windows retries transient sharing errors" }, async (t) => {
+  const { root, engine, replyFile } = workspace(t);
+  const first = { conversation: null, text: "How do I tag a skill?", library: false };
+  const request = await engine.converseRequest(first);
+  const kept = await engine.converseReply({ ...first, sha256: request.sha256, reply: { answer: "Use the Inspector." } });
+  const folder = path.join(root, "accounts", "conversations");
+  const transcript = path.join(folder, `${kept.id}.json`);
+  const before = fs.readFileSync(transcript, "utf8");
+  const next = { ...first, conversation: kept.id, text: "Where can I remove a tag?" };
+  const shown = await engine.converseRequest(next);
+  fs.writeFileSync(replyFile, '{"answer":"Untick the tag in the Inspector."}');
+  const controller = new AbortController();
+  const rename = fs.renameSync;
+  let publications = 0;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    // Reproduce a transient sharing error on the publication itself, not on the store lock.
+    if (to === transcript && ++publications === 1) {
+      queueMicrotask(() => controller.abort());
+      throw Object.assign(new Error("file busy"), { code: "EBUSY" });
+    }
+    return rename(from, to);
+  });
+  await assert.rejects(engine.converseSend({ ...next, agent: "claude", sha256: shown.sha256, signal: controller.signal }), /Send cancelled/);
+  assert.equal(publications, 1);
+  assert.equal(fs.readFileSync(transcript, "utf8"), before);
+  assert.deepEqual(fs.readdirSync(folder), [`${kept.id}.json`]);
+  assert.match(fs.readFileSync(path.join(root, "claude-run.json.launches"), "utf8"), /^\d+\r?\n$/);
 });
 
 // The descriptor hook runs as the privacy check answers, so the fixture can change an object after its check.

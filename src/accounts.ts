@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { PackdeckError } from "./store.ts";
 
 export type RouteId = "codex" | "grok";
@@ -82,14 +83,32 @@ function system32(program: string): string {
 }
 
 let userSid: string | undefined;
+const userSidArgs = ["/user", "/fo", "csv", "/nh"];
+const privacyRunOptions = { encoding: "utf8" as const, windowsHide: true, timeout: CHECK_TIMEOUT_MS };
+
+function rememberUserSid(output: string | null): string {
+  const sid = output?.match(/"(S-1-[0-9-]+)"/)?.[1];
+  if (!sid) throw new PackdeckError("cannot read this Windows account's security ID to protect the accounts folder");
+  return userSid = sid;
+}
 
 function windowsUserSid(): string {
   if (userSid) return userSid;
-  const run = spawnSync(system32("whoami"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true });
-  const sid = run.stdout?.match(/"(S-1-[0-9-]+)"/)?.[1];
-  if (run.status !== 0 || !sid) throw new PackdeckError("cannot read this Windows account's security ID to protect the accounts folder");
-  userSid = sid;
-  return sid;
+  const run = spawnSync(system32("whoami"), userSidArgs, privacyRunOptions);
+  return rememberUserSid(run.status === 0 ? run.stdout : null);
+}
+
+async function privacyCommand(file: string, args: string[], signal?: AbortSignal, env?: NodeJS.ProcessEnv): Promise<string | null> {
+  throwIfCancelled(signal);
+  const output = await new Promise<string | null>((resolve) => {
+    execFile(file, args, { ...privacyRunOptions, signal, env }, (error, stdout) => resolve(error ? null : stdout));
+  });
+  throwIfCancelled(signal);
+  return output;
+}
+
+async function windowsUserSidYielding(signal?: AbortSignal): Promise<string> {
+  return userSid ?? rememberUserSid(await privacyCommand(system32("whoami"), userSidArgs, signal));
 }
 
 // Whether `ls -lde` on macOS shows anything but deny entries: an allow entry grants access the mode bits do
@@ -136,7 +155,7 @@ function windowsDescriptorLines(targets: string[], output: string, hooks?: Priva
 
 function windowsDescriptors(targets: string[], hooks?: PrivacyHooks): string[] {
   const { file, args, options } = windowsDescriptorCommand(targets);
-  const run = spawnSync(file, args, options);
+  const run = spawnSync(file, args, { ...options, timeout: CHECK_TIMEOUT_MS });
   return run.status === 0 ? windowsDescriptorLines(targets, run.stdout ?? "", hooks) : [];
 }
 
@@ -147,21 +166,28 @@ function windowsDescriptors(targets: string[], hooks?: PrivacyHooks): string[] {
 // owned by this user with no group or other bits, and on macOS no access entry that allows anything. Nothing is changed here, so a folder someone else opened is refused as it is.
 function assertPrivate(items: [target: string, what: string][], hooks?: PrivacyHooks): void {
   for (const [target] of items) hooks?.checking?.(target);
-  if (process.platform === "win32") return judgeWindows(items, windowsDescriptors(items.map(([target]) => target), hooks));
+  if (process.platform === "win32") return judgeWindows(items, windowsDescriptors(items.map(([target]) => target), hooks), windowsUserSid());
   for (const [target, what] of items) {
-    const stat = fs.lstatSync(target);
-    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new PackdeckError(`${what} belongs to another user`);
-    if ((stat.mode & 0o077) !== 0) throw new PackdeckError(`${what} can be opened by other users; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+    assertPrivateMode(target, what);
     if (process.platform === "darwin") {
-      const run = spawnSync("/bin/ls", ["-lde", target], { encoding: "utf8" });
-      if (run.status !== 0) throw new PackdeckError(`cannot read who may open ${what}`);
-      if (macAclAllows(run.stdout)) throw new PackdeckError(`${what} can be opened by other users through an access entry; remove it or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+      const run = spawnSync("/bin/ls", ["-lde", target], privacyRunOptions);
+      judgeMac(what, run.status === 0 ? run.stdout : null);
     }
   }
 }
 
-function judgeWindows(items: [target: string, what: string][], descriptors: string[]): void {
-  const sid = windowsUserSid();
+function assertPrivateMode(target: string, what: string): void {
+  const stat = fs.lstatSync(target);
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new PackdeckError(`${what} belongs to another user`);
+  if ((stat.mode & 0o077) !== 0) throw new PackdeckError(`${what} can be opened by other users; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+}
+
+function judgeMac(what: string, output: string | null): void {
+  if (output === null) throw new PackdeckError(`cannot read who may open ${what}`);
+  if (macAclAllows(output)) throw new PackdeckError(`${what} can be opened by other users through an access entry; remove it or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+}
+
+function judgeWindows(items: [target: string, what: string][], descriptors: string[], sid: string): void {
   items.forEach(([target, what], index) => {
     if (descriptors[index] === undefined) throw new PackdeckError(`cannot read who owns or may open ${what}`);
     const sddl = descriptors[index];
@@ -173,39 +199,52 @@ function judgeWindows(items: [target: string, what: string][], descriptors: stri
   });
 }
 
-// The same check for a caller that must keep answering while it runs, such as one a Cancel may reach: Windows
-// reads the access lists in a program awaited here, which the signal stops.
 async function assertPrivateYielding(items: [target: string, what: string][], hooks?: PrivacyHooks, signal?: AbortSignal): Promise<void> {
   throwIfCancelled(signal);
-  if (process.platform !== "win32") return assertPrivate(items, hooks);
   for (const [target] of items) hooks?.checking?.(target);
-  const targets = items.map(([target]) => target);
-  const { file, args, options } = windowsDescriptorCommand(targets);
-  const output = await new Promise<string | null>((resolve) => {
-    execFile(file, args, { ...options, signal, timeout: CHECK_TIMEOUT_MS }, (error, stdout) => resolve(error ? null : stdout));
-  });
+  if (process.platform === "win32") {
+    const sid = await windowsUserSidYielding(signal);
+    const targets = items.map(([target]) => target);
+    const { file, args, options } = windowsDescriptorCommand(targets);
+    const output = await privacyCommand(file, args, signal, options.env);
+    judgeWindows(items, output === null ? [] : windowsDescriptorLines(targets, output, hooks), sid);
+  } else {
+    for (const [target, what] of items) {
+      assertPrivateMode(target, what);
+      if (process.platform === "darwin") judgeMac(what, await privacyCommand("/bin/ls", ["-lde", target], signal));
+    }
+  }
   throwIfCancelled(signal);
-  judgeWindows(items, output === null ? [] : windowsDescriptorLines(targets, output, hooks));
 }
 
 function throwIfCancelled(signal?: AbortSignal): void {
   if (signal?.aborted) throw signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError("Send cancelled; nothing was kept");
 }
 
-// What a file or folder was when it was checked. A folder's change time moves when entries are added or removed,
-// together with its modification time; moving alone, it means who may open the folder changed.
-function unchanged(before: fs.BigIntStats, after: fs.BigIntStats): boolean {
-  if (before.dev !== after.dev || before.ino !== after.ino || before.mode !== after.mode || before.uid !== after.uid) return false;
-  if (before.isDirectory()) return before.ctimeNs === after.ctimeNs || before.mtimeNs !== after.mtimeNs;
-  return before.ctimeNs === after.ctimeNs && before.mtimeNs === after.mtimeNs && before.size === after.size;
+function sameObject(before: fs.BigIntStats, after: fs.BigIntStats | undefined): boolean {
+  return !!after && before.ino !== 0n && before.ino === after.ino && before.dev === after.dev;
+}
+
+function unchanged(before: fs.BigIntStats, after: fs.BigIntStats | undefined): boolean {
+  if (!after || !sameObject(before, after) || before.mode !== after.mode || before.uid !== after.uid) return false;
+  return before.nlink === after.nlink && before.ctimeNs === after.ctimeNs && before.mtimeNs === after.mtimeNs && before.size === after.size;
 }
 
 // A new file or folder belongs to the default owner the process token names, which for an elevated
 // administrator is the Administrators group, so Packdeck names this account owner of what it makes.
 function takeOwnership(target: string, what: string): void {
   if (process.platform !== "win32") return;
-  const run = spawnSync(system32("icacls"), [target, "/setowner", `*${windowsUserSid()}`, "/q"], { encoding: "utf8", windowsHide: true });
+  const run = spawnSync(system32("icacls"), [target, "/setowner", `*${windowsUserSid()}`, "/q"], privacyRunOptions);
   if (run.status !== 0) throw new PackdeckError(`cannot make this account the owner of ${what}`);
+}
+
+async function takeOwnershipYielding(target: string, what: string, signal?: AbortSignal, verify?: () => void): Promise<void> {
+  if (process.platform !== "win32") return;
+  const sid = await windowsUserSidYielding(signal);
+  verify?.();
+  if (await privacyCommand(system32("icacls"), [target, "/setowner", `*${sid}`, "/q"], signal) === null) {
+    throw new PackdeckError(`cannot make this account the owner of ${what}`);
+  }
 }
 
 function pause(ms: number): void {
@@ -214,15 +253,40 @@ function pause(ms: number): void {
 
 // Windows refuses to rename a file or folder while another process has it, or a file inside it, open; a
 // reader holds one only for a moment, so the rename is tried again for up to two seconds.
+function retryableRename(error: unknown): boolean {
+  return process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "");
+}
+
 export function renameRetrying(from: string, to: string): void {
   for (let attempt = 0; ; attempt++) {
     try {
       fs.renameSync(from, to);
       return;
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(code ?? "") || attempt >= 100) throw error;
+      if (!retryableRename(error) || attempt >= 100) throw error;
       pause(20);
+    }
+  }
+}
+
+async function renameYielding(from: string, to: string, signal?: AbortSignal, verify?: () => Promise<() => void>): Promise<void> {
+  let retryUntil: number | undefined;
+  for (;;) {
+    throwIfCancelled(signal);
+    const current = verify && await verify();
+    throwIfCancelled(signal);
+    current?.();
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      if (!retryableRename(error)) throw error;
+      // The first privacy inspection is not part of the sharing-violation retry window.
+      const now = performance.now();
+      retryUntil ??= now + 2000;
+      if (now >= retryUntil) throw error;
+      try { await delay(20, undefined, { signal }); }
+      catch (error) { throwIfCancelled(signal); throw error; }
     }
   }
 }
@@ -285,7 +349,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     assertPrivate([[home, `the accounts folder ${home}`]], hooks);
   }
 
-  function makeHome(): void {
+  function createHome(): boolean {
     assertOutsideLibrary();
     fs.mkdirSync(path.dirname(home), { recursive: true });
     let made = true;
@@ -296,15 +360,52 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       made = false;
     }
     assertPlainFolder();
-    if (made) makePrivate(home, `the accounts folder ${home}`);
+    return made;
+  }
+
+  const privateDirectoryArgs = (folder: string, sid: string) => [folder, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`];
+
+  function makeHome(): void {
+    if (createHome()) makePrivate(home, `the accounts folder ${home}`);
   }
 
   function makePrivate(folder: string, what: string): void {
     if (process.platform !== "win32") return;
-    const sid = windowsUserSid();
-    const run = spawnSync(system32("icacls"), [folder, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`], { encoding: "utf8", windowsHide: true });
+    const run = spawnSync(system32("icacls"), privateDirectoryArgs(folder, windowsUserSid()), privacyRunOptions);
     if (run.status !== 0) throw new PackdeckError(`cannot make ${what} private`);
     takeOwnership(folder, what);
+  }
+
+  async function makePrivateYielding(folder: string, what: string, signal?: AbortSignal): Promise<void> {
+    if (process.platform !== "win32") return;
+    const made = fs.lstatSync(folder, { bigint: true });
+    const verify = () => {
+      if (!made.isDirectory() || !sameObject(made, fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false }))) throw new PackdeckError(`${what} changed while it was being prepared`);
+    };
+    try {
+      const sid = await windowsUserSidYielding(signal);
+      verify();
+      if (await privacyCommand(system32("icacls"), privateDirectoryArgs(folder, sid), signal) === null) throw new PackdeckError(`cannot make ${what} private`);
+      await takeOwnershipYielding(folder, what, signal, verify);
+      verify();
+    } catch (error) {
+      // An interrupted setup contains no account data. Remove only the empty directory this call made.
+      try { verify(); fs.rmdirSync(folder); } catch { throw error; }
+      throw error;
+    }
+  }
+
+  async function secureHomeYielding(signal?: AbortSignal): Promise<void> {
+    throwIfCancelled(signal);
+    const what = `the accounts folder ${home}`;
+    if (createHome()) await makePrivateYielding(home, what, signal);
+    const seen = fs.lstatSync(home, { bigint: true });
+    if (!seen.isDirectory() || seen.ino === 0n) throw changed(what);
+    await assertPrivateYielding([[home, what]], hooks, signal);
+    assertPlainFolder();
+    const current = plainStat(home);
+    // Contenders publish their lock claims here. The transcript adapter takes a fresh privacy reading after locking.
+    if (!current?.isDirectory() || !sameObject(seen, current) || seen.mode !== current.mode || seen.uid !== current.uid) throw changed(what);
   }
 
   // The folder and each of these account files that exist, checked as they stand; answers which exist. Run
@@ -359,45 +460,45 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     }
     const temporary = openTemporary(target, `${account.route} account file`);
     try {
+      takeOwnership(...temporary.item);
+      const checked = temporary.check();
       assertPrivate([temporary.item], hooks);
-      temporary.publish(JSON.stringify(account));
+      temporary.check(checked);
+      temporary.write(JSON.stringify(account));
+      temporary.check();
+      renameRetrying(temporary.item[0], target);
+      temporary.check(undefined, target);
     } finally {
       temporary.close();
     }
   }
 
-  // A new empty file beside the target, held open: it is checked before any byte is written to it, and publish
-  // refuses to write or rename anything but that same file.
+  const plainStat = (target: string) => fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+  const changed = (what: string) => new PackdeckError(`${what} changed after it was checked; try again`);
+
   function openTemporary(target: string, what: string) {
-    const temporary = path.join(path.dirname(target), `.${path.basename(target, ".json")}.${randomUUID()}.tmp`);
-    const fd = fs.openSync(temporary, "wx", 0o600);
-    const close = () => {
-      fs.closeSync(fd);
-      fs.rmSync(temporary, { force: true });
-    };
-    try {
-      takeOwnership(temporary, `the new ${what}`);
-    } catch (error) {
-      close();
-      throw error;
-    }
-    const checked = fs.fstatSync(fd, { bigint: true });
-    const changed = () => new PackdeckError(`the new ${what} changed after it was checked; nothing was kept`);
-    const same = (at: string) => {
-      const now = fs.lstatSync(at, { bigint: true });
-      return now.dev === checked.dev && now.ino === checked.ino;
-    };
+    const folder = path.dirname(target);
+    const parent = fs.lstatSync(folder, { bigint: true });
+    const name = path.join(folder, `.${path.basename(target, ".json")}.${randomUUID()}.tmp`);
+    const fd = fs.openSync(name, "wx", 0o600);
+    const opened = fs.fstatSync(fd, { bigint: true });
+    const item: [string, string] = [name, `the new ${what}`];
+    const stillNamed = () => sameObject(parent, plainStat(folder)) && sameObject(opened, plainStat(name));
     return {
-      item: [temporary, `the new ${what}`] as [string, string],
-      publish(text: string): void {
-        if (!same(temporary) || !unchanged(checked, fs.fstatSync(fd, { bigint: true }))) throw changed();
+      item,
+      check(expected?: fs.BigIntStats, at = name): fs.BigIntStats {
+        const stat = fs.fstatSync(fd, { bigint: true });
+        if (!stat.isFile() || stat.nlink !== 1n || !sameObject(parent, plainStat(folder)) || !unchanged(stat, plainStat(at)) || (expected && !unchanged(expected, stat))) throw changed(item[1]);
+        return stat;
+      },
+      write(text: string): void {
         fs.writeFileSync(fd, text);
         fs.fsyncSync(fd);
-        if (!same(temporary)) throw changed();
-        renameRetrying(temporary, target);
-        if (!same(target)) throw changed();
       },
-      close,
+      close(): void {
+        fs.closeSync(fd);
+        if (stillNamed()) fs.unlinkSync(name);
+      },
     };
   }
 
@@ -411,8 +512,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
   //      no one else can retire it, so it is renamed away. Another token means the folder changed meanwhile;
   //      the marker stays in that folder under the old token, where it blocks no one, and goes when it does.
   async function withLock<T>(route: string, signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
-    makeHome();
-    await assertPrivateYielding([[home, `the accounts folder ${home}`]], hooks, signal);
+    await secureHomeYielding(signal);
     const lock = path.join(home, `${route}.lock`);
     const candidate = fs.mkdtempSync(path.join(home, `.${route}-claim-`));
     const marker = path.join(home, `.${route}-recovery-${randomUUID()}`);
@@ -433,9 +533,10 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
           // being retired at that moment; either way the next round looks again.
           if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
         }
-        if (await recoverDeadHolder(lock, marker)) continue;
+        if (await recoverDeadHolder(lock, marker, signal)) continue;
         if (Date.now() > deadline) throw new PackdeckError(isRoute(route) ? `another Packdeck process is refreshing or changing the ${route} sign-in; try again` : `another Packdeck process is changing the ${route}; try again`);
-        await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
+        try { await delay(LOCK_POLL_MS, undefined, { signal }); }
+        catch (error) { throwIfCancelled(signal); throw error; }
       }
       return await operation();
     } catch (error) {
@@ -447,7 +548,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       try {
         if (held) {
           const retired = path.join(home, `.retired-${route}-lock-${randomUUID()}`);
-          renameRetrying(lock, retired);
+          await renameYielding(lock, retired);
           removeLeftover(retired);
         }
       } catch (error) {
@@ -471,7 +572,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     }
   }
 
-  async function recoverDeadHolder(lock: string, marker: string): Promise<boolean> {
+  async function recoverDeadHolder(lock: string, marker: string, signal?: AbortSignal): Promise<boolean> {
     const owner = readRecord(path.join(lock, "owner.json"));
     if (!owner || typeof owner.token !== "string" || !processGone(owner.pid)) return false;
     await hooks?.recovery?.("judged");
@@ -488,8 +589,10 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     await hooks?.recovery?.("claimed");
     if (readRecord(path.join(lock, "owner.json"))?.token !== owner.token) return false;
     const retired = path.join(home, `.retired-lock-${randomUUID()}`);
-    renameRetrying(lock, retired);
+    // Once the recovery claim is made, retiring it must finish even if its caller cancelled.
+    await renameYielding(lock, retired);
     removeLeftover(retired);
+    throwIfCancelled(signal);
     return true;
   }
 
@@ -540,22 +643,46 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     const folder = path.join(home, name);
     const what = `the ${name} folder ${folder}`;
     const whatFile = (file: string) => `the file ${path.join(folder, file)}`;
+    const parents: [string, string][] = [[home, `the accounts folder ${home}`], [folder, what]];
     function assertPlain(): void {
       if (!fs.lstatSync(folder).isDirectory()) throw new PackdeckError(`${what} is a link; remove it`);
     }
 
-    const changed = (item: string) => new PackdeckError(`${item} changed after it was checked; try again`);
+    async function inspect(items: [string, string][], signal?: AbortSignal) {
+      assertPlainFolder();
+      const seen = new Map(items.map(([target]) => [target, fs.lstatSync(target, { bigint: true })]));
+      for (const [target, label] of items) {
+        const stat = seen.get(target)!;
+        if (stat.ino === 0n || !(target === home || target === folder ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n)) throw changed(label);
+      }
+      const verify = () => {
+        assertPlainFolder();
+        for (const [target, label] of items) {
+          if (!unchanged(seen.get(target)!, plainStat(target))) throw changed(label);
+        }
+      };
+      for (let retry = 0; ; retry++) {
+        await assertPrivateYielding(items, hooks, signal);
+        assertPlainFolder();
+        const prior = seen.get(home)!;
+        const now = plainStat(home);
+        if (unchanged(prior, now)) break;
+        // A competing lock claim changes the accounts directory. Re-read privacy instead of inferring it from file times.
+        if (retry === 2 || !now?.isDirectory() || !sameObject(prior, now) || prior.mode !== now.mode || prior.uid !== now.uid) throw changed(parents[0][1]);
+        seen.set(home, now);
+      }
+      verify();
+      return { seen, verify };
+    }
 
-    // Checks the accounts folder, this folder and each of the files that exists, and answers those files, with
-    // what each was when checked. verify refuses when one of them, or a folder above a file, is no longer that.
     async function present(names?: string[], signal?: AbortSignal) {
       try {
         assertPlainFolder();
         assertPlain();
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        // With no folder there is nothing of its own to check; an accounts folder that exists is still checked.
-        if (fs.existsSync(home)) await assertPrivateYielding([[home, `the accounts folder ${home}`]], hooks, signal);
+        // Even with no transcript folder, an existing accounts folder must pass its privacy check.
+        if (plainStat(home)) return { found: [] as string[], ...await inspect([parents[0]], signal) };
         return { found: [] as string[], seen: new Map<string, fs.BigIntStats>(), verify: () => {} };
       }
       const found = (names ?? fs.readdirSync(folder).filter((file) => file.endsWith(".json"))).filter((file) => {
@@ -567,39 +694,31 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
           throw error;
         }
       });
-      const items: [string, string][] = [[home, `the accounts folder ${home}`], [folder, what], ...found.map((file): [string, string] => [path.join(folder, file), whatFile(file)])];
-      const seen = new Map(items.map(([target]) => [target, fs.lstatSync(target, { bigint: true })]));
-      await assertPrivateYielding(items, hooks, signal);
-      const verify = () => {
-        assertPlainFolder();
-        for (const [target, name] of items) {
-          if (!unchanged(seen.get(target)!, fs.lstatSync(target, { bigint: true }))) throw changed(name);
-        }
-      };
-      verify();
-      return { found, seen, verify };
+      const items: [string, string][] = [...parents, ...found.map((file): [string, string] => [path.join(folder, file), whatFile(file)])];
+      return { found, ...await inspect(items, signal) };
+    }
+
+    function withCheckedFile<T>(file: string, seen: fs.BigIntStats, use: (fd: number) => T): T {
+      const target = path.join(folder, file);
+      const fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      try {
+        if (!unchanged(seen, fs.fstatSync(fd, { bigint: true }))) throw changed(whatFile(file));
+        return use(fd);
+      } finally { fs.closeSync(fd); }
     }
 
     return {
       async read(names, signal) {
         const { found, seen, verify } = await present(names, signal);
-        const texts = found.map((file) => {
-          const fd = fs.openSync(path.join(folder, file), "r");
-          try {
-            // The text comes from the very file that was checked, whatever its name leads to by now.
-            if (!unchanged(seen.get(path.join(folder, file))!, fs.fstatSync(fd, { bigint: true }))) throw changed(whatFile(file));
-            return { name: file, text: fs.readFileSync(fd, "utf8") };
-          } finally {
-            fs.closeSync(fd);
-          }
-        });
+        const texts = found.map((file) => withCheckedFile(file, seen.get(path.join(folder, file))!, (fd) => ({ name: file, text: fs.readFileSync(fd, "utf8") })));
+        throwIfCancelled(signal);
         verify();
         return texts;
       },
       async write(file, text, signal) {
-        // A folder already there is checked, with the accounts folder, by the one check below.
-        if (!fs.existsSync(folder)) {
-          secureFolder();
+        throwIfCancelled(signal);
+        if (!plainStat(folder)) {
+          await secureHomeYielding(signal);
           let made = true;
           try {
             fs.mkdirSync(folder, { mode: 0o700 });
@@ -608,27 +727,49 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
             made = false;
           }
           assertPlain();
-          if (made) makePrivate(folder, what);
+          if (made) await makePrivateYielding(folder, what, signal);
         }
         const before = await present([file], signal);
-        const temporary = openTemporary(path.join(folder, file), `file ${path.join(folder, file)}`);
-        try {
-          // The temporary file is a new entry, so the folders are read again before it is checked.
-          const parents = new Map([home, folder].map((target) => [target, fs.lstatSync(target, { bigint: true })]));
-          await assertPrivateYielding([temporary.item], hooks, signal);
-          for (const [target, stat] of parents) {
-            if (!unchanged(before.seen.get(target) ?? stat, stat) || !unchanged(stat, fs.lstatSync(target, { bigint: true }))) throw changed(target);
+        const target = path.join(folder, file);
+        const prior = before.seen.get(target);
+        const assertBefore = () => {
+          for (const [parent, label] of parents) {
+            const seen = before.seen.get(parent);
+            if (!seen || !sameObject(seen, plainStat(parent))) throw changed(label);
           }
-          temporary.publish(text);
+          const now = plainStat(target);
+          if (prior ? !unchanged(prior, now) : now !== undefined) throw changed(whatFile(file));
+        };
+        before.verify();
+        const temporary = openTemporary(target, `file ${target}`);
+        try {
+          await takeOwnershipYielding(...temporary.item, signal, () => { assertBefore(); temporary.check(); });
+          const check = async (expected: fs.BigIntStats) => {
+            assertBefore();
+            temporary.check(expected);
+            const { verify } = await inspect([...parents, ...(prior ? [[target, whatFile(file)] as [string, string]] : []), temporary.item], signal);
+            return () => { verify(); assertBefore(); temporary.check(expected); };
+          };
+          // Fresh ACL reads, not directory timestamps, bind both the first write and every commit attempt.
+          const ready = await check(temporary.check());
+          throwIfCancelled(signal);
+          ready();
+          temporary.write(text);
+          const written = temporary.check();
+          await renameYielding(temporary.item[0], target, signal, () => check(written));
+          temporary.check(undefined, target);
         } finally {
           temporary.close();
         }
       },
       async remove(file) {
-        const { found, verify } = await present([file]);
+        const { found, seen, verify } = await present([file]);
         if (found.length) {
-          verify();
-          fs.rmSync(path.join(folder, file));
+          const target = path.join(folder, file);
+          withCheckedFile(file, seen.get(target)!, () => {
+            verify();
+            fs.unlinkSync(target);
+          });
         }
       },
       locked: (signal, operation) => withLock(name, signal, operation),
