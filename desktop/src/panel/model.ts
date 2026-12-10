@@ -53,6 +53,8 @@ export type Snapshot = {
   customSkillRoots?: CustomSkillRoot[]
   // The names Grok Build's settings switch off; packdeck is true for an entry switching a library skill on takes out.
   grokSkillsOff?: Array<{ name: string; packdeck: boolean }>
+  // Ids of the plugins switched off in the plugin list, so the panel hides a view or an agent that is off.
+  pluginsOff?: string[]
 }
 export type Reload = { agent: string; step: string }
 

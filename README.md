@@ -147,7 +147,7 @@ The desktop app in `desktop` runs on Windows, macOS and Linux, and follows the s
 
 Its window has:
 
-- a sidebar with Profiles, Skills, AI Studio and Settings;
+- a sidebar with Profiles, Skills, AI Studio, Plugins and Settings;
 - a unified Skills hub, By Harness / Pack or All Skills, as a card grid or a compact list;
 - a multi-select batch toolbar;
 - a slide-over Inspector drawer for skill files, agents, security, and tags;
@@ -232,6 +232,11 @@ packdeck skill on <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath>
 packdeck skill off <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath>]
 packdeck setting single-skill-switch on
 packdeck setting single-skill-switch off
+packdeck plugins [list] [--kind <kind>]
+packdeck plugins on|off <id>
+packdeck plugins check|apply <file>
+packdeck plugins history
+packdeck plugins undo
 packdeck parts [<profile>]
 packdeck parts allow <part-id>
 packdeck parts deny <part-id>
@@ -440,6 +445,12 @@ A saved agent-made pack records `agentMade` under `builtWithAi`.
 Engine callers pass `{ person: true }`, and optionally the preview `hash` the person saw, to confirm one. A caller that asked for a typed name also passes `via: "typed-name"`, which counts only while the switch is on.
 
 This mark keeps an agent from saving its own draft as one of its ordinary steps; it is not a sandbox. A program that runs as you, an agent among them, can change your files, Packdeck's `settings.json` included. With the switch on, an agent that runs commands inside a terminal could type the name.
+
+## Plugins
+
+Packdeck keeps one list of what it is made of: views, agents, link sources, warnings, AI routes, prompts, packs and profiles, and a locked core that cannot be switched off. `packdeck plugins` lists it, and the desktop app's Plugins view shows it with a change card and History. A change is a set of operations that Packdeck checks as a whole, applies in one step and can undo with `packdeck plugins undo`.
+
+[Plugins](docs/plugins.md) gives the list, the operations, what each switch does, what Undo restores and when it cannot.
 
 ## Plugin parts
 

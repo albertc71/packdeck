@@ -5,7 +5,7 @@ import { frontMatter, report, request, type DraftSummary, type HarnessId, type P
 import { indexSkillSwitches } from "./skill-switches"
 import type { SendRoute } from "./send-rule"
 
-export type View = "profiles" | "skills" | "studio" | "settings"
+export type View = "profiles" | "skills" | "studio" | "plugins" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
 export type Compose = "build-skill" | "build-plugin" | "review" | "mix"
 export type SkillsMode = "packs" | "all"

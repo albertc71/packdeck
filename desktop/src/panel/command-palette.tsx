@@ -8,6 +8,7 @@ import {
   LibraryIcon,
   LinkIcon,
   PlusIcon,
+  PuzzleIcon,
   RefreshCwIcon,
   ScanLineIcon,
   SearchIcon,
@@ -174,6 +175,15 @@ function CommandPaletteDialog() {
       badge: "Action",
       icon: <SlidersHorizontalIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); set({ view: "settings", reader: null, confirmRestore: true }) },
+    },
+    {
+      id: "action:plugins",
+      kind: "action",
+      title: "Go to Plugins",
+      subtitle: "Switch parts of Packdeck on or off and undo the change",
+      badge: "View",
+      icon: <PuzzleIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); actions.go("plugins") },
     },
     {
       id: "action:view-all",
