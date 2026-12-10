@@ -2,7 +2,7 @@
 
 import { harnessIconKeyFromPackId, type HarnessIconKey } from "@/components/harness-icons"
 
-export type HarnessId = "claude" | "codex" | "antigravity" | "grok" | "cursor" | "pi" | "custom"
+export type HarnessId = "claude" | "codex" | "antigravity" | "grok" | "cursor" | "pi" | "copilot" | "kimi" | "opencode" | "custom"
 export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "read-only"
 export type HarnessSkillState = {
   harness: HarnessId
@@ -86,6 +86,9 @@ export const HARNESS_LABELS: Record<HarnessId, string> = {
   grok: "Grok",
   cursor: "Cursor",
   pi: "Pi",
+  copilot: "Copilot",
+  kimi: "Kimi",
+  opencode: "OpenCode",
   custom: "Custom",
 }
 
@@ -103,11 +106,10 @@ export const request = (name: string, input?: unknown) => window.packdeckRequest
 
 export const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`
 
-// The engine reports each agent's reload step as "Agent: run …" or "Agent: start a …", and the three agents Packdeck
+// The engine reports each agent's reload step as "Agent: run …" or "Agent: start a …", and the four agents Packdeck
 // switches get a chip each. Other lines it starts with an agent's name, such as a Codex plugin it cannot manage,
-// are long warnings that go to the plain notice, where they wrap. The sidebar always shows Grok as Installed-only,
-// so the engine's fixed Grok line is not repeated.
-export const RELOAD_AGENTS = ["Claude Code", "Codex", "Antigravity"]
+// are long warnings that go to the plain notice, where they wrap.
+export const RELOAD_AGENTS = ["Claude Code", "Codex", "Antigravity", "Grok Build"]
 export function report(result: any): { reload: Reload[]; notice: string } {
   const value = result?.report ?? result
   const reload: Reload[] = [], lines: string[] = []
@@ -115,7 +117,7 @@ export function report(result: any): { reload: Reload[]; notice: string } {
     const agent = RELOAD_AGENTS.find((name) => effect.startsWith(`${name}: `))
     const step = agent && effect.slice(agent.length + 2)
     if (agent && step && /^(?:run |start a )/.test(step)) reload.push({ agent, step })
-    else if (!effect.startsWith("Grok Build: profiles and settings stay untouched")) lines.push(effect)
+    else lines.push(effect)
   }
   for (const item of (value?.commands ?? []) as Array<{ code: number; command: string; stderr?: string; stdout?: string }>) {
     if (item.code !== 0) lines.push(`${item.command}: ${item.stderr || item.stdout}`)
@@ -326,7 +328,7 @@ export function buildCatalogSkills(
     for (const skill of pack.skills) {
       const key = skillTagKey(pack.id, skill.name, skill.relativePath)
       const isOn = !pack.libraryOnly && enabled(pack.id, skill.name)
-      const harnesses: HarnessId[] = ["claude", "codex", "antigravity"]
+      const harnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok"]
       const states: HarnessSkillState[] = harnesses.map((h) => ({
         harness: h,
         status: pack.libraryOnly ? "read-only" : isOn ? "on" : "off-packdeck",
