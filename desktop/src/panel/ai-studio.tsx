@@ -358,7 +358,7 @@ function ThreadView({ id }: { id: string }) {
 
 // The request exactly as it leaves: its prompt and version, size, digest, the files it carries and its whole text.
 function RequestCard({ id, message, onChecked }: { id: string; message: RequestMessage; onChecked: () => void }) {
-  const { state, set, run, actions, lastRoute } = usePanel()
+  const { state, set, run, actions, recentRoutes } = usePanel()
   // The pasted text belongs to the request it was pasted for: it is read only while that digest and revision are shown,
   // so a refreshed request never renders, or checks, an earlier reply.
   const pasteKey = `${message.sha256}:${message.revision ?? ""}`

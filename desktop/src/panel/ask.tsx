@@ -18,7 +18,7 @@ import { SendControls } from "./send-controls"
 import { SendProgress } from "./send-progress"
 
 export function Ask() {
-  const { state, set, run, actions, lastRoute, installed, packs } = usePanel()
+  const { state, set, run, actions, recentRoutes, installed, packs } = usePanel()
   const { list, current, text, library, attachment, shown: asked, pasted, refused } = state.ask
   const choices = [...installed.filter((skill) => !skill.isSymlink).map((skill) => ({ key: skill.key, name: skill.name, source: `${skill.rootId}: ${skill.relativePath}` })),
     ...packs.filter((pack) => !pack.id.startsWith("installed:")).flatMap((pack) => pack.skills.map((skill) => ({ key: `${pack.id}:${skill.relativePath ?? skill.name}`, name: skill.name, source: pack.id })))]
@@ -49,7 +49,7 @@ export function Ask() {
   // Forget leaves the history out of later requests and keeps the thread; the request on screen was built with that
   // history, so it is dropped and shown again. Delete removes the thread.
   const forget = (id: string) => void run(async () => { await request("packdeck.ask.forget", { id }); updateAsk({ shown: null, pasted: "", current: await request("packdeck.ask.get", { id }) }); await refreshAsk() })
-  const remove = (id: string) => void run(async () => { await request("packdeck.ask.delete", { id }); updateAsk({ current: null, shown: null, pasted: "", text: "", attachment: "" }); await refreshAsk() })
+  const remove = (id: string) => void run(async () => { await request("packdeck.ask.delete", { id }); updateAsk({ current: null, shown: null, pasted: "", text: "", attachment: "" }); await refreshAsk(); await actions.refreshSendHistory() })
 
   const choose = (conversation: string, message: number, suggestion: string, decision: "switch-off" | "keep") => void run(async () => {
     const result = await request("packdeck.ask.suggestion", { conversation, message, suggestion, decision })
@@ -114,7 +114,7 @@ export function Ask() {
             <Badge variant="secondary" className="font-mono text-[10.5px]">{`${asked.prompt.id} v${asked.prompt.version}`}</Badge>
             <span className="text-xs text-muted-foreground">{`${asked.bytes} bytes · ${asked.history} earlier messages · ${asked.library} skills listed`}</span>
             <div className="ml-auto flex flex-wrap items-center gap-2">
-              <SendControls message={{ ask: {}, sendable: asked.sendable }} routes={state.routes} routesError={state.routesError} lastRoute={lastRoute}
+              <SendControls message={{ ask: {}, sendable: asked.sendable }} routes={state.routes} routesError={state.routesError} recentRoutes={recentRoutes}
                 sending={Boolean(sending)} disabled={state.busy || Boolean(refused)} onSend={(route) => void actions.sendAsk(route)} onCopy={() => void copy()} />
             </div>
           </div>

@@ -10,7 +10,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Textarea } from "@/components/ui/textarea"
 
 import { count, request } from "./model"
-import { organizerPicks, usePanel, type OrganizerReply } from "./panel-state"
+import { organizerPicks, usePanel, type OrganizerReply, type OrganizerRequest } from "./panel-state"
 import { Cap, Note } from "./parts"
 import { SendControls } from "./send-controls"
 import { SendProgress } from "./send-progress"
@@ -21,7 +21,7 @@ type Group = { keys: string[]; why: string }
 const bytes = (n: number) => (n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(1)} KB`)
 
 export function Organizer() {
-  const { state, set, run, actions, lastRoute } = usePanel()
+  const { state, set, run, actions, recentRoutes } = usePanel()
   const [pasted, setPasted] = React.useState("")
   const shown = state.organizer?.shown ?? null
   const reply = state.organizer?.reply ?? null
@@ -32,10 +32,23 @@ export function Organizer() {
   React.useEffect(() => { if (sendable) void actions.loadRoutes() }, [sendable])
 
   const take = (value: OrganizerReply) => set((s) => (s.organizer ? { organizer: { ...s.organizer, reply: value, picked: organizerPicks(value) } } : {}))
-  // A request, its reply and its ticked tags belong together: reading the library again starts a new review, and a
-  // refusal because the library changed drops the old one so the person reads the new request first.
-  const show = (page = 0) => void run(async () => { set({ organizer: { shown: await request("packdeck.organize.request", { page }), reply: null, picked: [] } }); setPasted("") })
-  const stale = (error: unknown) => { if (/library changed/.test((error as Error)?.message ?? "")) set({ organizer: null }); throw error }
+  const show = (page = 0) => void run(async () => {
+    const next: OrganizerRequest = await request("packdeck.organize.request", { page }).catch(stale)
+    const reply = next.reply ?? null
+    set((s) => {
+      const prior = s.organizer
+      const sameBatch = prior?.shown.snapshot === next.snapshot && prior.shown.sha256 === next.sha256 && prior.shown.page === next.page
+      return { organizer: { shown: next, reply, picked: sameBatch && JSON.stringify(prior.reply) === JSON.stringify(reply) ? prior.picked : reply ? organizerPicks(reply) : [] } }
+    })
+    if (shown?.snapshot !== next.snapshot || shown.sha256 !== next.sha256 || shown.page !== next.page) setPasted("")
+  })
+  const stale = (error: unknown) => {
+    if (/library changed|batch \d+ does not exist/.test((error as Error)?.message ?? "")) {
+      set({ organizer: null })
+      setPasted("")
+    }
+    throw error
+  }
   const send = (route: SendRoute) => void actions.sendOrganizer(shown!.sha256, shown!.snapshot, shown!.page, route)
   const copy = async () => {
     try { await navigator.clipboard.writeText(shown!.prompt.text); set({ notice: "Copied the request. Paste the AI's whole reply below." }) }
@@ -76,14 +89,15 @@ export function Organizer() {
             <Badge variant="secondary" className="font-mono text-[10.5px]">{`organize v${shown.prompt.version}`}</Badge>
             <span className="text-xs text-muted-foreground">{`${bytes(shown.bytes)} · ${count(shown.skills, "skill")}${shown.omitted ? ` · ${shown.omitted} left out` : ""}${shown.unaudited ? ` · ${shown.unaudited} not audited` : ""}`}</span>
             <div className="ml-auto flex flex-wrap items-center gap-2">
-              {!sendable ? <Button size="sm" data-focus-key="refresh-organizer" disabled={state.busy} onClick={() => show(shown.page)}>Read the library again</Button> : null}
-              {sendable ? <SendControls message={{ ask: {}, sendable: shown.sendable }} routes={state.routes} routesError={state.routesError} lastRoute={lastRoute}
+              <Button size="sm" variant="outline" data-focus-key="refresh-organizer" disabled={state.busy || Boolean(sending)} onClick={() => show(shown.page)}>Read the library again</Button>
+              {sendable ? <SendControls message={{ ask: {}, sendable: shown.sendable }} routes={state.routes} routesError={state.routesError} recentRoutes={recentRoutes}
                 sending={Boolean(sending)} disabled={state.busy} onSend={send} onCopy={() => void copy()} /> : null}
             </div>
           </div>
+          {shown.incompleteRoots?.length ? <Note>{`The audit is incomplete for ${shown.incompleteRoots.join(", ")}. It includes skills found within the scan limits and continues through the other roots.`}</Note> : null}
           {shown.pages > 1 ? (
             <div role="group" aria-label="Batch" className="flex flex-wrap items-center gap-2 text-xs">
-              <span>{`Batch ${shown.page + 1} of ${shown.pages}: ${count(shown.total, "skill")} in the library. The audit below covers all of them; this request tags one batch.`}</span>
+              <span>{`Batch ${shown.page + 1} of ${shown.pages}: ${count(shown.total, "skill")} found. This request tags one batch; the audit is independent.`}</span>
               <Button size="sm" variant="outline" disabled={state.busy || Boolean(sending) || shown.page === 0} onClick={() => show(shown.page - 1)}>Previous batch</Button>
               <Button size="sm" variant="outline" disabled={state.busy || Boolean(sending) || shown.page >= shown.pages - 1} onClick={() => show(shown.page + 1)}>Next batch</Button>
             </div>
@@ -99,7 +113,7 @@ export function Organizer() {
               </label>
               <div><Button size="sm" data-focus-key="check-reply" disabled={state.busy || Boolean(sending)} onClick={check}>Check reply</Button></div>
             </>
-          ) : <span className="text-xs text-muted-foreground">No skill can be sent for tagging right now. The audit below still covers the whole library.</span>}
+          ) : <span className="text-xs text-muted-foreground">No skill can be sent for tagging right now. The offline audit is still available below.</span>}
         </Card>
       )}
       {shown ? (
@@ -119,13 +133,13 @@ export function Organizer() {
                       const id = `${t.key}\n${tag}`
                       return (
                         <label key={tag} className="flex items-center gap-1.5">
-                          <Checkbox aria-label={`Add ${tag} to ${t.key}`} checked={picked.includes(id)} disabled={state.busy} onCheckedChange={(on) => setPicked(on ? [...picked, id] : picked.filter((p) => p !== id))} />{tag}
+                          <Checkbox aria-label={`Add ${tag} to ${t.key}`} checked={picked.includes(id)} disabled={state.busy || Boolean(sending)} onCheckedChange={(on) => setPicked(on ? [...picked, id] : picked.filter((p) => p !== id))} />{tag}
                         </label>
                       )
                     })}
                   </div>
                 )) : <span className="text-xs text-muted-foreground">No tags suggested.</span>}
-                <div className="flex items-center gap-2"><Button size="sm" data-focus-key="apply-tags" disabled={state.busy || !picked.length} onClick={apply}>{`Apply ${count(picked.length, "tag")}`}</Button><span className="text-xs text-muted-foreground">Only the ticked tags are added; nothing else changes.</span></div>
+                <div className="flex items-center gap-2"><Button size="sm" data-focus-key="apply-tags" disabled={state.busy || Boolean(sending) || !picked.length} onClick={apply}>{`Apply ${count(picked.length, "tag")}`}</Button><span className="text-xs text-muted-foreground">Only the ticked tags are added; nothing else changes.</span></div>
               </section>
             </>
           ) : null}

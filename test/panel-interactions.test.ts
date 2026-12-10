@@ -2115,6 +2115,37 @@ test('a notice a background read adds while an action runs stays beside the acti
   assert.ok(shown.indexOf('.plugin-kept-2') < shown.indexOf('.plugin-kept-1'), shown);
 });
 
+// A reviewed page that no longer exists cannot leave an old request or paste on screen.
+test('the Organizer drops a vanished batch and lets the person show the remaining library', async t => {
+  const { doc, dir, button, nav, until, type } = await studioWith(t, undefined, (dir) => {
+    const claude = path.join(dir, 'claude');
+    const root = path.join(claude, 'skills');
+    const fixture = path.join(fixtures, 'matt', 'skills', 'tdd', 'SKILL.md');
+    for (let copy = 0; copy <= 300; copy++) {
+      const folder = path.join(root, `tests-${copy}`);
+      fs.mkdirSync(folder, { recursive: true });
+      fs.copyFileSync(fixture, path.join(folder, 'SKILL.md'));
+    }
+    const homes = { packdeck: path.join(dir, 'packdeck'), claude, codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [{ id: 'claude', path: root }] };
+    return { homes, agy: () => null };
+  });
+  nav('studio');
+  button('Organize library').click();
+  button('Show request').click();
+  const page = () => doc.querySelector('[aria-label=Batch]')?.textContent ?? '';
+  await until('the first batch can be changed', () => /Batch 1 of [2-9]/.test(page()) && !button('Next batch').disabled);
+  button('Next batch').click();
+  await until('the second batch is on screen', () => /Batch 2 of [2-9]/.test(page()) && !button('Read the library again').disabled);
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, 'Reply for batch two');
+  fs.rmSync(path.join(dir, 'claude', 'skills'), { recursive: true });
+  button('Read the library again').click();
+  await until('the vanished batch leaves no request to send or check', () => /batch 2 does not exist/.test(doc.querySelector('#messages')?.textContent ?? '') && !doc.querySelector('[aria-label=Request]'));
+  button('Show request').click();
+  const paste = () => doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea');
+  await until('the remaining library shows a fresh request', () => paste() && page() === '');
+  assert.equal(paste()!.value, '');
+});
+
 // Intent: the approved Ask flow: the request is read whole, a Send keeps the answer, Forget leaves the history out and Delete removes the thread.
 test('Ask shows the request with the conversation so far, sends it, keeps the answer and forgets it on request', async t => {
   const { requests, doc, dir, button, nav, until, type, tick } = await studioWith(t, undefined, withReplyFile);
@@ -2145,6 +2176,7 @@ test('Ask shows the request with the conversation so far, sends it, keeps the an
   assert.ok(doc.querySelector('[aria-label="Send progress"]'), 'progress and Cancel are still available');
   await untilAsked('the answer is kept', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('Open it in the Inspector.'));
   assert.equal((await requests['packdeck.ask.list']()).length, 1);
+  assert.deepEqual((await requests['packdeck.routes.recent']()).map(({ route }) => route), ['claude-code']);
   button('Forget history').click();
   // The screen is what is waited on: reading the store in a loop would keep taking the lock the change waits for.
   await untilAsked('the history is forgotten but the thread stays', () => doc.querySelectorAll('[aria-label=Conversation] .opacity-60').length === 2);
@@ -2153,6 +2185,7 @@ test('Ask shows the request with the conversation so far, sends it, keeps the an
   button('Delete conversation').click();
   await untilAsked('the conversation is deleted', () => !doc.querySelector('[aria-label=Conversation]'));
   assert.deepEqual(await requests['packdeck.ask.list'](), []);
+  assert.deepEqual(await requests['packdeck.routes.recent'](), [], 'a deleted conversation no longer supplies a route preference');
   await tick();
 });
 test('Ask clears a pasted preview after the conversation is deleted, but keeps it after a malformed reply', async t => {
