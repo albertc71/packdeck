@@ -1,6 +1,8 @@
 /**
  * Codex keeps comments in its TOML settings; a rewrite would drop them.
  */
+import fs from "node:fs";
+import path from "node:path";
 
 export function upsertTable(text: string, header: string, assignments: Record<string, string> | null): string {
   const newline = lineEnding(text);
@@ -467,12 +469,16 @@ function parseStringArray(raw: string): { value: string; spelling: string }[] {
 }
 
 function findSkillConfig(text: string, skillPath: string): TableBlock | null {
+  let match: TableBlock | null = null;
   for (const block of tableBlocks(text)) {
     if (block.header !== "[[skills.config]]") continue;
     const assignment = findAssignment(text.slice(block.headerEnd, block.end), "path");
-    if (assignment && pathsEqual(unquote(assignment.raw), skillPath)) return block;
+    const literal = assignment?.raw.match(/^("(?:\\.|[^"\\])*"|'[^']*')[ \t]*(?:#.*)?$/)?.[1];
+    if (!literal || !pathsEqual(unquote(literal), skillPath)) continue;
+    if (match) throw new Error("more than one Codex setting names this skill file");
+    match = block;
   }
-  return null;
+  return match;
 }
 
 function unquote(literal: string): string {
@@ -505,7 +511,13 @@ function quoteToml(value: string, preferLiteral = true): string {
 }
 
 function pathsEqual(left: string, right: string): boolean {
-  return left.replaceAll("\\", "/").toLowerCase() === right.replaceAll("\\", "/").toLowerCase();
+  if (left === right) return true;
+  if (!path.isAbsolute(left) || !path.isAbsolute(right) || path.normalize(left).toLowerCase() !== path.normalize(right).toLowerCase()) return false;
+  // Path spelling is only a lookup hint: even a Windows or macOS folder may distinguish case.
+  const options = { bigint: true, throwIfNoEntry: false } as const;
+  const first = fs.statSync(left, options);
+  const second = fs.statSync(right, options);
+  return !!first?.isFile() && !!second?.isFile() && first.ino !== 0n && first.dev === second.dev && first.ino === second.ino;
 }
 
 // Puts one key's value back exactly as it was written, every other byte of the file untouched; text unchanged when
