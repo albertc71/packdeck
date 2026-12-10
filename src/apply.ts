@@ -3293,7 +3293,8 @@ function writeAgentSettings(
         next = enabled ? restoreCodexSkillConfig(state, place, next, skillMd) : rememberSkillsConfig(state, place, next, skillMd, false);
       } catch (error) {
         // An unrelated action need not end because an older switch's setting can no longer be identified.
-        if (!(error instanceof CodexSkillConfigError) || !selectedCodex || selectedCodex.has(skillMd)) throw error;
+        if (!(error instanceof CodexSkillConfigError) || selectedCodex?.has(skillMd)) throw error;
+        notices.push(unverifiedCodexSkill(skillMd, error));
       }
     }
     return next;
