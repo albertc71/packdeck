@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { assertNoCredential, visible, withoutLocalPaths } from "./draft-requests.ts";
+import { routeLeaf } from "./paths.ts";
 import { renderPrompt } from "./prompts.ts";
 import { parseReplyText, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import { frontmatter } from "./skills.ts";
@@ -13,7 +14,7 @@ import { PackdeckError } from "./store.ts";
 // The fingerprint limits keep the offline audit from reading far outside a skill or for long.
 export const ORGANIZER_LIMITS = {
   skills: 300, descriptionChars: 160, nameChars: 64, tagsPerSkill: 5, groups: 50, tagChars: 32, bytes: 100_000,
-  fingerprintFiles: 400, fingerprintBytes: 8 * 1024 * 1024, fingerprintDepth: 8,
+  fingerprintFiles: 400, fingerprintBytes: 8 * 1024 * 1024, fingerprintDepth: 8, inventoryEntries: 2000,
 };
 
 export interface OrganizerSkill {
@@ -21,6 +22,7 @@ export interface OrganizerSkill {
   name: string;
   harnesses: string[];
   directory: string;
+  boundary?: string;
   tags: string[];
 }
 
@@ -65,19 +67,45 @@ export interface OrganizerRequest {
   audit: { duplicates: AuditGroup[]; drift: AuditGroup[] };
 }
 
-function describe(directory: string): string {
-  let head = "";
+const HEAD_BYTES = 8192;
+const OPEN_PLAIN = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+function sameEntry(before: fs.BigIntStats, after: fs.BigIntStats | null): boolean {
+  return !!after && before.ino !== 0n && before.dev === after.dev && before.ino === after.ino && before.mode === after.mode &&
+    before.ctimeNs === after.ctimeNs && before.mtimeNs === after.mtimeNs && before.size === after.size;
+}
+
+function readPlain<T>(file: string, boundary: string, seen: fs.BigIntStats, read: (fd: number) => T): T {
+  if (!seen.isFile()) throw new PackdeckError("the skill file is not a plain file");
+  const fd = fs.openSync(file, OPEN_PLAIN);
+  const check = () => {
+    if (!sameEntry(seen, fs.fstatSync(fd, { bigint: true })) || !sameEntry(seen, routeLeaf(file, boundary))) {
+      throw new PackdeckError("the skill file changed while being read");
+    }
+  };
   try {
-    // A linked SKILL.md or folder could point outside the skill, so it gives no description, as it gives no fingerprint.
-    const file = path.join(directory, "SKILL.md");
-    if (fs.lstatSync(directory).isSymbolicLink() || !fs.lstatSync(file).isFile()) return "";
-    const fd = fs.openSync(file, "r");
-    try {
-      const buffer = Buffer.alloc(8192);
-      head = buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.length, 0)).toString("utf8");
-    } finally { fs.closeSync(fd); }
+    check();
+    const value = read(fd);
+    check();
+    return value;
+  } finally { fs.closeSync(fd); }
+}
+
+function descriptionOf(head: Buffer): string {
+  return (frontmatter(head.toString("utf8"), "description") ?? "").replace(/\s+/g, " ").trim();
+}
+
+function describe(skill: OrganizerSkill): string {
+  const boundary = skill.boundary ?? skill.directory;
+  const file = path.join(skill.directory, "SKILL.md");
+  try {
+    const seen = routeLeaf(file, boundary);
+    if (!seen) return "";
+    return readPlain(file, boundary, seen, (fd) => {
+      const bytes = Buffer.alloc(HEAD_BYTES);
+      return descriptionOf(bytes.subarray(0, fs.readSync(fd, bytes, 0, bytes.length, 0)));
+    });
   } catch { return ""; }
-  return (frontmatter(head, "description") ?? "").replace(/\s+/g, " ").trim();
 }
 
 // A field leaves with local paths replaced first, on the whole decoded text, and only then shortened, so a path cut
@@ -91,7 +119,7 @@ function shown(text: string, home: string, chars: number): string {
 export function libraryListing(home: string, skills: OrganizerSkill[], limit: number): string[] {
   const lines: string[] = [];
   for (const skill of [...skills].sort((a, b) => a.key.localeCompare(b.key))) {
-    const whole = describe(skill.directory);
+    const whole = describe(skill);
     try { assertNoCredential([skill.name, ...skill.tags, whole].join(" "), "the request"); } catch { continue; }
     const tags = skill.tags.slice(0, 10).map((tag) => shown(tag, home, ORGANIZER_LIMITS.tagChars)).join(", ");
     lines.push(`${shown(skill.name, home, ORGANIZER_LIMITS.nameChars)}${tags ? ` [${tags}]` : ""}: ${shown(whole, home, ORGANIZER_LIMITS.descriptionChars)}`);
@@ -100,89 +128,71 @@ export function libraryListing(home: string, skills: OrganizerSkill[], limit: nu
   return lines;
 }
 
-// The first 16 hex digits of the sha256 over each file's own sha256 and path, read inside the skill folder only: a
-// link, an unreadable entry or a skill past the limits gives "" so the audit leaves it out instead of treating it as
-// an empty skill. The reads are bounded by the bytes actually read.
-export function boundedFingerprint(root: string): string {
-  const lines: string[] = [];
+// An incomplete inventory cannot contribute a description, fingerprint or target revision from only part of a skill.
+function inventory(root: string, boundary = root) {
+  const files: string[] = [];
+  const directories: string[] = [];
+  const observed = new Map<string, fs.BigIntStats>();
+  const chunk = Buffer.alloc(64 * 1024);
   let bytes = 0;
-  const visit = (folder: string, depth: number): boolean => {
+  let entries = 0;
+  let description = "";
+  const walk = (folder: string, depth: number) => {
     if (depth > ORGANIZER_LIMITS.fingerprintDepth) return false;
-    let entries: fs.Dirent[];
-    try { entries = fs.readdirSync(folder, { withFileTypes: true }); } catch { return false; }
-    for (const entry of entries) {
-      if (entry.name === ".git") continue;
-      const file = path.join(folder, entry.name);
-      if (entry.isDirectory()) { if (!visit(file, depth + 1)) return false; continue; }
-      if (!entry.isFile()) return false;
-      try {
-        if (lines.length >= ORGANIZER_LIMITS.fingerprintFiles) return false;
-        const read = hashBounded(file, ORGANIZER_LIMITS.fingerprintBytes - bytes);
-        if (read === null) return false;
-        bytes += read.bytes;
-        lines.push(`${read.hash}  ${path.relative(root, file).replaceAll("\\", "/")}`);
-      } catch { return false; }
-    }
-    return true;
+    const before = routeLeaf(folder, boundary);
+    if (!before?.isDirectory()) return false;
+    observed.set(folder, before);
+    const dir = fs.opendirSync(folder);
+    try {
+      if (!sameEntry(before, routeLeaf(folder, boundary))) return false;
+      for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+        if (++entries > ORGANIZER_LIMITS.inventoryEntries) return false;
+        if (entry.name === ".git") continue;
+        const full = path.join(folder, entry.name);
+        const relative = path.relative(root, full).split(path.sep);
+        if (entry.isDirectory()) {
+          directories.push(JSON.stringify(relative));
+          if (!walk(full, depth + 1)) return false;
+          continue;
+        }
+        if (!entry.isFile()) return false;
+        const seen = routeLeaf(full, boundary);
+        if (!seen?.isFile()) return false;
+        observed.set(full, seen);
+        const hash = readPlain(full, boundary, seen, (fd) => {
+          const digest = createHash("sha256");
+          const head = relative.length === 1 && relative[0] === "SKILL.md" ? Buffer.alloc(HEAD_BYTES) : null;
+          let kept = 0;
+          for (;;) {
+            // Read at most one over-budget byte to distinguish an exact fit from a truncated hash.
+            const count = fs.readSync(fd, chunk, 0, Math.min(chunk.length, ORGANIZER_LIMITS.fingerprintBytes - bytes + 1), null);
+            if (count === 0) break;
+            bytes += count;
+            if (bytes > ORGANIZER_LIMITS.fingerprintBytes) return null;
+            digest.update(chunk.subarray(0, count));
+            if (head && kept < head.length) kept += chunk.copy(head, kept, 0, Math.min(count, head.length - kept));
+          }
+          if (head) description = descriptionOf(head.subarray(0, kept));
+          return digest.digest("hex");
+        });
+        if (!hash) return false;
+        files.push(JSON.stringify([relative, hash]));
+      }
+      return true;
+    } finally { dir.closeSync(); }
   };
-  try { if (!fs.lstatSync(root).isDirectory() || !visit(root, 0)) return ""; } catch { return ""; }
-  if (lines.length === 0) return "";
-  return createHash("sha256").update(lines.sort().join("\n")).digest("hex").slice(0, 16);
-}
-
-// Hashes a file in small chunks and answers null when it holds more than `limit` bytes, so the limit counts bytes
-// actually read and not the size a stat reported before the read, and no read holds more than one chunk in memory.
-const chunk = Buffer.alloc(64 * 1024);
-function hashBounded(file: string, limit: number): { hash: string; bytes: number } | null {
-  const fd = fs.openSync(file, "r");
   try {
-    const hash = createHash("sha256");
-    let total = 0;
-    for (;;) {
-      // The last read asks for no more than the remaining budget plus one byte, so a file past the limit is seen as such
-      // without reading a whole chunk beyond it.
-      const n = fs.readSync(fd, chunk, 0, Math.min(chunk.length, limit - total + 1), null);
-      if (n === 0) break;
-      total += n;
-      if (total > limit) return null;
-      hash.update(chunk.subarray(0, n));
-    }
-    return { hash: hash.digest("hex"), bytes: total };
-  } finally { fs.closeSync(fd); }
+    if (!walk(root, 0) || [...observed].some(([file, seen]) => !sameEntry(seen, routeLeaf(file, boundary)))) return null;
+    files.sort();
+    const fileHashes = files.join("\n");
+    const fingerprint = files.length > 0 && files.length <= ORGANIZER_LIMITS.fingerprintFiles ? createHash("sha256").update(fileHashes).digest("hex").slice(0, 16) : "";
+    const revision = createHash("sha256").update(JSON.stringify([directories.sort(), files])).digest("hex");
+    return { description, fingerprint, revision };
+  } catch { return null; }
 }
 
-// A walk that follows no link and hashes every file's content with its exact path components, within the
-// fingerprint's byte and depth limits and an entry limit. It answers "" when the root is a link or any part could not
-// be read in full (a link inside, an unreadable folder, a walk past a limit), because an equal digest of part of a
-// skill proves nothing about the rest.
-export function treeRevision(root: string): string {
-  const parts: string[] = [];
-  let complete = true;
-  let bytes = 0;
-  const visit = (folder: string, depth: number) => {
-    if (depth > ORGANIZER_LIMITS.fingerprintDepth) { complete = false; return; }
-    let names: string[];
-    try { names = fs.readdirSync(folder).sort(); } catch { complete = false; return; }
-    for (const name of names) {
-      if (name === ".git") continue;
-      if (parts.length >= 2000) { complete = false; return; }
-      const file = path.join(folder, name);
-      try {
-        const stat = fs.lstatSync(file);
-        if (!stat.isDirectory() && !stat.isFile()) { complete = false; return; }
-        const components = path.relative(root, file).split(path.sep);
-        if (stat.isDirectory()) { parts.push(JSON.stringify([components, "directory"])); visit(file, depth + 1); continue; }
-        const read = hashBounded(file, ORGANIZER_LIMITS.fingerprintBytes - bytes);
-        if (read === null) { complete = false; return; }
-        bytes += read.bytes;
-        parts.push(JSON.stringify([components, "file", read.hash]));
-      } catch { complete = false; return; }
-      if (!complete) return;
-    }
-  };
-  try { if (!fs.lstatSync(root).isDirectory()) return ""; } catch { return ""; }
-  visit(root, 0);
-  return complete ? createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 16) : "";
+export function boundedFingerprint(root: string): string {
+  return inventory(root)?.fingerprint ?? "";
 }
 
 // The lines are built from the skills in key order, so the same library always renders the same request. A library
@@ -195,14 +205,15 @@ type OrganizerEntry = { line: OrganizerLine; key: string; directory: string; nam
 
 export function organizerLines(home: string, skills: OrganizerSkill[], page = 0): { entries: OrganizerEntry[]; omitted: number; audited: AuditEntry[]; total: number; pages: number } {
   const sorted = [...skills].sort((a, b) => a.key.localeCompare(b.key));
-  const prints = new Map(sorted.map((skill) => [skill.key, boundedFingerprint(skill.directory)]));
-  const audited = sorted.map((skill) => ({ key: skill.key, name: skill.name, fingerprint: prints.get(skill.key)! }));
+  const audited: AuditEntry[] = [];
   let omitted = 0;
   const eligible: OrganizerEntry[] = [];
   for (const skill of sorted) {
-    // Credentials are looked for in the whole decoded fields, read once, before they are shortened, so a cut cannot
-    // hide one. One in the description leaves the description out; one in any other field leaves the skill out.
-    const whole = describe(skill.directory);
+    const checked = inventory(skill.directory, skill.boundary);
+    audited.push({ key: skill.key, name: skill.name, fingerprint: checked?.fingerprint ?? "" });
+    if (!checked) { omitted++; continue; }
+    // Check the whole decoded description before shortening it; a cut cannot hide a credential.
+    const whole = checked.description;
     try { assertNoCredential(`${skill.name}\n${skill.tags.join("\n")}`, "the request"); } catch { omitted++; continue; }
     let description = shown(whole, home, ORGANIZER_LIMITS.descriptionChars);
     try { assertNoCredential(whole, "the request"); } catch { description = ""; }
@@ -212,15 +223,10 @@ export function organizerLines(home: string, skills: OrganizerSkill[], page = 0)
       agents: [...skill.harnesses].sort(),
       tags: skill.tags.slice(0, 10).map((tag) => shown(tag, home, ORGANIZER_LIMITS.tagChars)),
       description,
-      fingerprint: prints.get(skill.key)!,
+      fingerprint: checked.fingerprint,
     };
     try { assertNoCredential(JSON.stringify(line), "the request"); } catch { omitted++; continue; }
-    // Every target is bound by an exact local revision of its whole tree, separate from the short outbound fingerprint,
-    // which hashes the same files but is only a similarity hint. A tree that cannot be read in full has no revision to
-    // bind a review to, so it is not sent or tagged.
-    const revision = treeRevision(skill.directory);
-    if (revision === "") { omitted++; continue; }
-    eligible.push({ line, key: skill.key, directory: skill.directory, name: skill.name, tags: skill.tags, revision });
+    eligible.push({ line, key: skill.key, directory: skill.directory, name: skill.name, tags: skill.tags, revision: checked.revision });
   }
   const envelope = Buffer.byteLength(renderPrompt("organize", { skills: "" }).text, "utf8");
   // Each row is measured with the id it will carry, and the prompt around the rows is counted once per batch, so a row

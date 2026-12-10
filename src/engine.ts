@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, apply, clashes, grokConfigFile, grokCustodyOf, grokPluginTargets, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsChecker, pluginOutput, profileSettingsFiles, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
-import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { HARNESSES, harnessReports } from "./harnesses.ts";
@@ -392,12 +392,17 @@ export function openEngine(options: EngineOptions) {
     organizerSkills(): OrganizerSkill[] {
       const tags = loadTags(options.home);
       const skills = new Map<string, OrganizerSkill>();
-      for (const item of engine.installed()) skills.set(item.key, { key: item.key, name: item.name, harnesses: item.harnesses, directory: item.directory, tags: tags[item.key] ?? [] });
+      const roots = new Map(options.homes.skillRoots.map((root) => [root.id, root.path]));
+      for (const item of engine.installed()) {
+        const boundary = roots.get(item.rootId);
+        if (boundary) skills.set(item.key, { key: item.key, name: item.name, harnesses: item.harnesses, directory: item.directory, boundary, tags: tags[item.key] ?? [] });
+      }
+      const library = libraryRoot(options.home);
       for (const pack of loadPacks(options.home)) {
         if (pack.origin === "installed" || pack.id.startsWith("installed:")) continue;
         for (const skill of pack.skills) {
           const key = `${pack.id}:${skill.relativePath ?? skill.name}`;
-          if (!skills.has(key)) skills.set(key, { key, name: skill.name, harnesses: [], directory: skill.directory, tags: tags[key] ?? [] });
+          if (!skills.has(key)) skills.set(key, { key, name: skill.name, harnesses: [], directory: skill.directory, boundary: library, tags: tags[key] ?? [] });
         }
       }
       return [...skills.values()];
