@@ -9,6 +9,7 @@ import { renderPrompt } from "./prompts.ts";
 import { parseReplyText, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import { frontmatter } from "./skills.ts";
 import { PackdeckError } from "./store.ts";
+import type { HarnessId } from "./types.ts";
 
 // What one Send carries at most: a request past this many skills or bytes leaves the rest out and says how many.
 // The fingerprint limits keep the offline audit from reading far outside a skill or for long.
@@ -24,6 +25,7 @@ export interface OrganizerSkill {
   directory: string;
   boundary?: string;
   tags: string[];
+  installed?: { packId: string; relativePath: string; harness: HarnessId };
 }
 
 export interface OrganizerLine {
@@ -137,14 +139,14 @@ function shown(text: string, home: string, chars: number): string {
 
 // One line per skill for Ask's optional library list: name, tags and a short description, screened whole before they
 // are shortened, in key order and capped. A skill with a credential in any field is left out.
-export function libraryListing(home: string, skills: OrganizerSkill[], limit: number): string[] {
-  const lines: string[] = [];
+export function libraryListing(home: string, skills: OrganizerSkill[], limit: number): Array<{ skill: OrganizerSkill; line: string }> {
+  const lines: Array<{ skill: OrganizerSkill; line: string }> = [];
   for (const skill of [...skills].sort((a, b) => a.key.localeCompare(b.key))) {
     const whole = describe(skill);
     if (whole === null) continue;
     try { assertNoCredential([skill.name, ...skill.tags, whole].join(" "), "the request"); } catch { continue; }
     const tags = skill.tags.slice(0, 10).map((tag) => shown(tag, home, ORGANIZER_LIMITS.tagChars)).join(", ");
-    lines.push(`${shown(skill.name, home, ORGANIZER_LIMITS.nameChars)}${tags ? ` [${tags}]` : ""}: ${shown(whole, home, ORGANIZER_LIMITS.descriptionChars)}`);
+    lines.push({ skill, line: `${shown(skill.name, home, ORGANIZER_LIMITS.nameChars)}${tags ? ` [${tags}]` : ""}: ${shown(whole, home, ORGANIZER_LIMITS.descriptionChars)}` });
     if (lines.length >= limit) break;
   }
   return lines;

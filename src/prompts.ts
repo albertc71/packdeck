@@ -247,8 +247,8 @@ At most 300 tag entries and 50 groups of each kind.`,
     title: "Ask",
     purpose: "A private conversation about skills and plugins: the person's words and earlier messages, optional skill metadata, and files only from a skill they attached.",
     inputs: ["history", "message", "library", "attachment"],
-    reply: `{"answer": "<your answer, plain text>"}`,
-    text: `You are helping a person who manages agent skills and plugins with Packdeck. Answer their newest message. You have no tools and cannot change anything; if they need something done, say what they could do themselves.
+    reply: `{"answer": "<your answer, plain text>", "suggestions": [{"action": "switch-off", "skill": "<target id from the list>"}]}`,
+    text: `You are helping a person who manages agent skills and plugins with Packdeck. Answer their newest message. You have no tools and cannot change anything. When useful, suggest switching off a listed skill marked with a switch-off identifier. Only the person can accept a suggestion.
 
 The conversation so far, their newest message, and the skills and files they chose to share:
 BEGIN DATA
@@ -260,8 +260,8 @@ END DATA
 ${UNTRUSTED}
 
 ${JSON_ONLY}
-{"answer": "<your answer, plain text>"}
-The answer is at most 8000 characters.`,
+{"answer": "<your answer, plain text>", "suggestions": [{"action": "switch-off", "skill": "<target id from the list>"}]}
+The answer is at most 8000 characters. Omit suggestions or give at most three, each using the exact id of a distinct switch-off target shown above.`,
   },
   {
     id: "send",

@@ -31,7 +31,7 @@ function workspace(t: import("node:test").TestContext, installedRoot?: "claude" 
   const replyFile = path.join(root, "reply.txt");
   const env = { ...process.env, CLAUDE_STAND_IN: "signed-in", CLAUDE_STAND_IN_RECORD: path.join(root, "claude-run.json"), CLAUDE_STAND_IN_REPLY_FILE: replyFile };
   const claude = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", standIn], env };
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: installedRoot ? [installed] : [], registerWithCli: false, accountsHome: path.join(root, "accounts"), claude });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: installedRoot ? [root] : [], registerWithCli: false, accountsHome: path.join(root, "accounts"), claude });
   // Adds a folder of skills to the library as a pack and answers its pack id.
   const addPack = (folder: string) => {
     const staged = engine.stageFolder(folder);
@@ -326,6 +326,28 @@ test("Ask previews only the attached skill and refuses a reply after its files c
   fs.writeFileSync(path.join(skill.directory, "notes.md"), notes.replace("first", "last"));
   await assert.rejects(engine.converseReply({ ...input, sha256: attached.sha256, reply: { answer: "Run the smallest test first." } }), /changed since the request was shown/);
   assert.deepEqual(await engine.conversations.list(), []);
+});
+
+// Intent: Ask can suggest switching off a skill identified in the reviewed request; keeping a reply does not switch it.
+test("Ask only switches off a reviewed skill when the person accepts its suggestion", async (t) => {
+  const { engine, installed } = workspace(t, "claude");
+  fs.cpSync(path.join(here, "fixtures", "matt", "skills"), installed, { recursive: true });
+  const input = { conversation: null, text: "Should I switch off the test-driven development skill?", library: true };
+  const request = await engine.converseRequest(input);
+  const id = request.prompt.text.match(/^tdd:.*\[can switch off: (s-[0-9a-f]{24})\]$/m)?.[1];
+  assert.ok(id, "the reviewed tdd entry has a suggestion identifier");
+  const reply = { answer: "You can switch off tdd if you are not using it.", suggestions: [{ action: "switch-off", skill: id }] };
+  const withoutLibrary = await engine.converseRequest({ ...input, library: false });
+  await assert.rejects(engine.converseReply({ ...input, library: false, sha256: withoutLibrary.sha256, reply }), /not in the request/);
+  const kept = await engine.converseReply({ ...input, sha256: request.sha256, reply });
+  const states = () => Object.fromEntries(engine.installed().map((skill) => [skill.name, skill.states[0].status]));
+  const enabled = { "grill-with-docs": "on", tdd: "on" };
+  assert.deepEqual(states(), enabled, "a kept suggestion has no effect");
+  await assert.rejects(engine.converseSuggestion({ conversation: kept.id, message: 1, suggestion: id }), /choose whether/);
+  await assert.rejects(engine.converseSuggestion({ conversation: kept.id, message: 0, suggestion: id, decision: "switch-off" }), /no such suggestion/);
+  assert.deepEqual(states(), enabled);
+  await engine.converseSuggestion({ conversation: kept.id, message: 1, suggestion: id, decision: "switch-off" });
+  assert.deepEqual(states(), { ...enabled, tdd: "off-packdeck" });
 });
 
 // Intent: the approved plan keeps Ask threads private, and the review of this change asked that the private boundary

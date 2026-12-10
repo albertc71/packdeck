@@ -80,7 +80,7 @@ export type State = {
   lastSend: { at: number; route: string } | null
 }
 
-export type AskMessage = { role: "you" | "ai"; at: number; text: string; route?: string }
+export type AskMessage = { role: "you" | "ai"; at: number; text: string; route?: string; suggestions?: Array<{ id: string; name: string; harness: HarnessId; decision?: "switch-off" | "keep" }> }
 export type AskConversation = { id: string; title: string; leftOut?: number; messages: AskMessage[] }
 type AskSummary = { id: string; title: string; updatedAt: number; messages: number }
 export type AskRequest = { sha256: string; bytes: number; history: number; library: number; sendable: string[]; prompt: { id: string; version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }

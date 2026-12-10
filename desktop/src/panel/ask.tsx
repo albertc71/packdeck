@@ -50,6 +50,12 @@ export function Ask() {
   const forget = (id: string) => void run(async () => { await request("packdeck.ask.forget", { id }); updateAsk({ shown: null, pasted: "", current: await request("packdeck.ask.get", { id }) }); await refreshAsk() })
   const remove = (id: string) => void run(async () => { await request("packdeck.ask.delete", { id }); updateAsk({ current: null, shown: null, pasted: "", text: "", attachment: "" }); await refreshAsk() })
 
+  const choose = (conversation: string, message: number, suggestion: string, decision: "switch-off" | "keep") => void run(async () => {
+    const result = await request("packdeck.ask.suggestion", { conversation, message, suggestion, decision })
+    updateAsk({ current: result.conversation, shown: null, pasted: "" })
+    return result.applied
+  })
+
   return (
     <section aria-label="Ask" className="flex flex-col gap-3">
       <Note>A private conversation that remembers. Each request shows the conversation so far and leaves only when you copy or send it. Antigravity is not offered here.</Note>
@@ -67,7 +73,18 @@ export function Ask() {
             <Button variant="outline" size="sm" disabled={state.busy || Boolean(sending)} onClick={() => remove(current.id)}><Trash2Icon data-icon="inline-start" />Delete conversation</Button>
           </div>
           {current.messages.map((m, i) => (
-            <div key={i} className={`text-xs${i < (current.leftOut ?? 0) ? " opacity-60" : ""}`}><span className="font-semibold">{m.role === "you" ? "You" : "AI"}</span>{m.route ? <span className="text-muted-foreground">{` · ${m.route}`}</span> : null}<div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.text}</div></div>
+            <div key={i} className={`text-xs${i < (current.leftOut ?? 0) ? " opacity-60" : ""}`}>
+              <span className="font-semibold">{m.role === "you" ? "You" : "AI"}</span>{m.route ? <span className="text-muted-foreground">{` · ${m.route}`}</span> : null}
+              <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.text}</div>
+              {m.suggestions?.map((suggestion) => (
+                <div key={suggestion.id} className="mt-1 flex flex-wrap items-center gap-2">
+                  {suggestion.decision ? <span className="text-muted-foreground">{`${suggestion.name} · ${suggestion.decision === "keep" ? "left as is" : "switched off"}`}</span> : <>
+                    <Button size="sm" variant="outline" disabled={state.busy || Boolean(sending)} onClick={() => choose(current.id, i, suggestion.id, "switch-off")}>{`Switch off ${suggestion.name} for ${suggestion.harness}`}</Button>
+                    <Button size="sm" variant="ghost" disabled={state.busy || Boolean(sending)} onClick={() => choose(current.id, i, suggestion.id, "keep")}>Keep as is</Button>
+                  </>}
+                </div>
+              ))}
+            </div>
           ))}
         </Card>
       ) : null}
