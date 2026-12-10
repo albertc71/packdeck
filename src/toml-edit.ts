@@ -301,9 +301,7 @@ function appendArrayItem(raw: string, spelling: string, newline: string): string
 
 export function skillsConfigValue(text: string, skillPath: string): string {
   const match = findSkillConfig(text, skillPath);
-  if (!match) return "absent";
-  const assignment = findAssignment(text.slice(match.headerEnd, match.end), "enabled");
-  return assignment?.raw.match(/^(true|false)(?=[ \t#]|$)/)?.[1] ?? "true";
+  return match ? match.enabled?.value ?? "true" : "absent";
 }
 
 export function upsertSkillsConfig(text: string, skillPath: string, enabled: boolean | null): string {
@@ -314,9 +312,12 @@ export function upsertSkillsConfig(text: string, skillPath: string, enabled: boo
   if (!match) {
     return appendBlock(normalized, ["[[skills.config]]", `path = ${quoteToml(skillPath)}`, `enabled = ${enabled}`], newline);
   }
+  if (match.enabled) {
+    const { start, value } = match.enabled;
+    return normalized.slice(0, start) + String(enabled) + normalized.slice(start + value.length);
+  }
   const blockNewline = lineEnding(normalized.slice(match.start, match.headerEnd));
-  const body = upsertAssignment(normalized.slice(match.headerEnd, match.end), "enabled", String(enabled), blockNewline);
-  return normalized.slice(0, match.headerEnd) + body + normalized.slice(match.end);
+  return normalized.slice(0, match.headerEnd) + `enabled = ${enabled}${blockNewline}` + normalized.slice(match.headerEnd);
 }
 
 function lineEnding(text: string): string {
@@ -468,16 +469,86 @@ function parseStringArray(raw: string): { value: string; spelling: string }[] {
     .map((spelling) => ({ value: unquote(spelling), spelling }));
 }
 
-function findSkillConfig(text: string, skillPath: string): TableBlock | null {
-  let match: TableBlock | null = null;
-  for (const block of tableBlocks(text)) {
-    if (block.header !== "[[skills.config]]") continue;
-    const assignment = findAssignment(text.slice(block.headerEnd, block.end), "path");
-    const literal = assignment?.raw.match(/^("(?:\\.|[^"\\])*"|'[^']*')[ \t]*(?:#.*)?$/)?.[1];
-    if (!literal || !pathsEqual(unquote(literal), skillPath)) continue;
-    if (match) throw new Error("more than one Codex setting names this skill file");
-    match = block;
+export class CodexSkillConfigError extends Error {}
+
+const assignmentLine = new RegExp(String.raw`^\uFEFF?(${headerPath})=[ \t]*`);
+const lineStructure = new RegExp(`${lineQuoteToken.source}|[\\[\\]{}]`);
+
+// A line inside a string or array can look like a header or assignment without defining either.
+function* statementLines(text: string) {
+  let quote: MultilineQuote = null;
+  let depth = 0;
+  let start = 0;
+  for (const line of text.split("\n")) {
+    const end = Math.min(start + line.length + 1, text.length);
+    if (quote === null && depth === 0) yield { line, start, end };
+    let rest = line;
+    while (rest.length > 0) {
+      const token = (quote ? multilineEnd[quote] : lineStructure).exec(rest);
+      if (!token || token[0] === "#") break;
+      const item = token[0];
+      rest = rest.slice(token.index + item.length);
+      if (quote) {
+        if (!item.startsWith("\\")) quote = null;
+      } else if (item === '"""' || item === "'''") quote = item;
+      else if (item === "[" || item === "{") depth++;
+      else if (item === "]" || item === "}") depth--;
+    }
+    start = end;
   }
+}
+
+type SkillConfigBlock = { start: number; headerEnd: number; end: number; path?: string; enabled?: { value: string; start: number } };
+
+function findSkillConfig(text: string, skillPath: string): SkillConfigBlock | null {
+  const unverified = () => new CodexSkillConfigError("the Codex skills configuration could not be checked for this file");
+  const keys = (dotted: string) => Array.from(dotted.matchAll(headerKey), ([key]) => {
+    try { return unquote(key); } catch { throw unverified(); }
+  });
+  let match: SkillConfigBlock | null = null;
+  let block: SkillConfigBlock | undefined;
+  let table: string[] = [];
+  const finish = (end: number) => {
+    if (!block) return;
+    if (block.path === undefined) throw unverified();
+    if (pathsEqual(block.path, skillPath)) {
+      if (match) throw new CodexSkillConfigError("more than one Codex setting names this skill file");
+      match = { ...block, end };
+    }
+  };
+  for (const { line, start, end } of statementLines(text)) {
+    const header = headerLine.exec(line);
+    if (header) {
+      finish(start);
+      block = undefined;
+      table = keys(header[1] ?? header[2]);
+      if (table[0] === "skills" && table[1] === "config") {
+        if (!header[1] || table.length !== 2) throw unverified();
+        block = { start, headerEnd: end, end: text.length };
+      } else if (table[0] === "skills" && table.length === 1 && header[1]) throw unverified();
+      continue;
+    }
+    const assignment = assignmentLine.exec(line);
+    if (!assignment) continue;
+    const key = keys(assignment[1]);
+    if (!block) {
+      const full = [...table, ...key];
+      // Appending an array table would conflict with an inline or dotted definition of the same setting.
+      if (full[0] === "skills" && (full.length === 1 || full[1] === "config")) throw unverified();
+      continue;
+    }
+    const raw = line.slice(assignment[0].length).trimEnd();
+    if (key[0] === "path") {
+      const literal = raw.match(/^("(?:\\.|[^"\\])*"|'[^']*')[ \t]*(?:#.*)?$/)?.[1];
+      if (!literal || key.length !== 1 || block.path !== undefined) throw unverified();
+      try { block.path = unquote(literal); } catch { throw unverified(); }
+    } else if (key[0] === "enabled") {
+      const value = /^(true|false)[ \t]*(?:#.*)?$/.exec(raw)?.[1];
+      if (!value || key.length !== 1 || block.enabled) throw unverified();
+      block.enabled = { value, start: start + assignment[0].length };
+    }
+  }
+  finish(text.length);
   return match;
 }
 

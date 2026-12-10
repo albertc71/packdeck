@@ -1110,7 +1110,7 @@ export function openEngine(options: EngineOptions) {
             }
           }
           const pending = [...remaining, ...configOps];
-          report = apply(options.home, options, { switches: pending });
+          report = apply(options.home, options, { switches: pending, selectedSwitches: configOps });
           const saved = pending.filter((item) => !item.enabled);
           saveSwitches(options.home, saved);
         }
