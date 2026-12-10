@@ -1200,6 +1200,46 @@ test("Ask can read a private transcript while earlier holders clean up their loc
   assert.ok(removed > 0, "a previous holder really removed its marker during the transcript inspection");
 });
 
+test("Ask can open the same private store during another Windows first-use setup", { skip: process.platform !== "win32" }, async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const transcript = { name: "release-checklist.json", text: '{"question":"Where is the release checklist?","answer":"Open the Skills view."}' };
+  const second = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
+  await second.write(transcript.name, transcript.text);
+  const waiting = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const first = openAccounts(accountsHome, homes.packdeck, { preparingPrivateLock: () => {
+    waiting.resolve();
+    return resume.promise;
+  } }).privateFiles("conversations");
+  const opening = first.locked(undefined, () => first.read([transcript.name]));
+  try {
+    await Promise.race([waiting.promise, opening.then(() => assert.fail("the first opener did not pause in setup"))]);
+    assert.deepEqual(await second.locked(undefined, () => second.read([transcript.name])), [transcript]);
+  } finally {
+    resume.resolve();
+    await opening;
+  }
+  assert.deepEqual(await opening, [transcript]);
+  assert.deepEqual(fs.readdirSync(accountsHome).filter((file) => file.includes("private-locks")), ["private-locks"]);
+});
+
+test("Ask refuses a replacement Windows private lock parent during first-use setup", { skip: process.platform !== "win32" }, async (t) => {
+  const { root, homes, accountsHome } = scratch(t);
+  const outside = path.join(root, "notes");
+  const published = path.join(accountsHome, "private-locks");
+  fs.mkdirSync(outside);
+  const checklist = path.join(outside, "checklist.md");
+  fs.writeFileSync(checklist, "Review the release notes.\n");
+  const replacement = openAccounts(accountsHome, homes.packdeck, { preparingPrivateLock: () => {
+    fs.symlinkSync(outside, published, "junction");
+  } }).privateFiles("conversations");
+  await assert.rejects(replacement.locked(undefined, async () => assert.fail("an unverified parent let Ask enter")), /private locks folder .* changed after it was checked/);
+  assert.equal(fs.lstatSync(published).isSymbolicLink(), true);
+  assert.deepEqual(fs.readdirSync(outside), ["checklist.md"]);
+  assert.equal(fs.readFileSync(checklist, "utf8"), "Review the release notes.\n");
+  assert.deepEqual(fs.readdirSync(accountsHome), ["private-locks"]);
+});
+
 test("a refused private operation leaves a replacement lock and its owner untouched", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const files = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");

@@ -310,10 +310,11 @@ export function isRoute(value: string): value is RouteId {
 
 // recovery lets a test stop one process between the steps of recovering a dead holder's lock and run
 // others there, to replay an order of steps exactly; cleanup runs just before each of a lock's leftovers is
-// removed, so a test can make that removal fail; the privacy hooks see each check.
+// removed, so a test can make that removal fail. preparingPrivateLock lets a second store start before setup finishes.
 export interface AccountHooks extends PrivacyHooks {
   recovery?: (step: "judged" | "claimed") => void | Promise<void>;
   cleanup?: (leftover: string) => void;
+  preparingPrivateLock?: (candidate: string) => void | Promise<void>;
 }
 
 // A folder of this account's own files inside the accounts folder, under the same checks as the sign-ins.
@@ -567,13 +568,16 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     const folder = path.join(home, "private-locks");
     const what = `the private locks folder ${folder}`;
     verifyHome(seenHome);
-    try {
-      fs.mkdirSync(folder, { mode: 0o700 });
-      await makePrivateYielding(folder, what, signal);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    let published: fs.BigIntStats | undefined;
+    if (!plainStat(folder)) {
+      if (process.platform === "win32") {
+        published = await publishPrivateLockParent(seenHome, folder, what, signal);
+      } else {
+        try { fs.mkdirSync(folder, { mode: 0o700 }); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      }
     }
-    const seen = plainStat(folder);
+    const seen = published ?? plainStat(folder);
     const verify = () => {
       verifyHome(seenHome);
       const current = plainStat(folder);
@@ -586,6 +590,42 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     };
     await check(signal);
     return { path: folder, verify, check };
+  }
+
+  // A Windows directory inherits access at mkdir. Publish only after securing it at a name nobody uses for locking.
+  async function publishPrivateLockParent(seenHome: fs.BigIntStats, folder: string, what: string, signal?: AbortSignal): Promise<fs.BigIntStats | undefined> {
+    const candidate = fs.mkdtempSync(path.join(home, ".private-locks-"));
+    const made = fs.lstatSync(candidate, { bigint: true });
+    const verify = () => {
+      verifyHome(seenHome);
+      const current = plainStat(candidate);
+      if (!current?.isDirectory() || !sameObject(made, current)) throw changed(what);
+      return current;
+    };
+    const occupied = Symbol();
+    let ready: fs.BigIntStats | undefined;
+    try {
+      await hooks?.preparingPrivateLock?.(candidate);
+      verify();
+      await makePrivateYielding(candidate, what, signal);
+      await renameYielding(candidate, folder, signal, async () => {
+        if (plainStat(folder)) throw occupied;
+        const checked = verify();
+        await assertPrivateYielding([[home, `the accounts folder ${home}`], [candidate, what]], hooks, signal);
+        return () => {
+          if (!unchanged(checked, verify())) throw changed(what);
+          if (plainStat(folder)) throw occupied;
+          ready = checked;
+        };
+      });
+      return ready;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (error !== occupied && !(ready && (code === "EEXIST" || code === "ENOTEMPTY") && plainStat(folder))) throw error;
+      return undefined;
+    } finally {
+      try { verify(); fs.rmdirSync(candidate); } catch { /* Leave an unverified or busy candidate alone. */ }
+    }
   }
 
   // Publish a claim with its owner record in one rename; a competing process never sees an ownerless lock.
