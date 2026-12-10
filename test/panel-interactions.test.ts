@@ -2122,9 +2122,16 @@ test('Ask shows the request with the conversation so far, sends it, keeps the an
   nav('studio');
   button('Ask').click();
   type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your question"]')!, 'How do I tag a skill?');
+  const attachment = doc.querySelector<HTMLSelectElement>('select[aria-label="Attach a skill"]')!;
+  attachment.value = [...attachment.options].find(option => option.text === 'tdd · pstack')!.value;
+  attachment.dispatchEvent(new doc.defaultView!.Event('change', { bubbles: true }));
   button('Show request').click();
   await untilAsked('the request shows', () => doc.querySelector('[aria-label="Request text"]'));
-  assert.match(doc.querySelector('[aria-label="Request text"]')!.textContent!, /Newest message: How do I tag a skill\?/);
+  const preview = doc.querySelector('[aria-label="Request text"]')!.textContent!;
+  assert.match(preview, /Newest message: How do I tag a skill\?/);
+  const file = fs.readFileSync(path.join(fixtures, 'pstack', 'skills', 'tdd', 'SKILL.md'), 'utf8');
+  const inPreview = preview.match(/Files from the skill the person attached \(JSON\):\n([\s\S]*?)\nEND DATA/)?.[1];
+  assert.deepEqual(JSON.parse(inPreview ?? 'null'), [{ path: 'SKILL.md', text: file }]);
   await untilAsked('Send is offered', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Send to Claude Code'));
   assert.ok(doc.querySelector('button[aria-label="Other ways to send"]'), 'Ask uses the approved split Send button');
   const shown = doc.querySelector('[aria-label="Request text"]')!.textContent;

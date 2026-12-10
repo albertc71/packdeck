@@ -83,8 +83,8 @@ export type State = {
 export type AskMessage = { role: "you" | "ai"; at: number; text: string; route?: string }
 export type AskConversation = { id: string; title: string; leftOut?: number; messages: AskMessage[] }
 type AskSummary = { id: string; title: string; updatedAt: number; messages: number }
-export type AskRequest = { sha256: string; bytes: number; history: number; library: number; sendable: string[]; prompt: { id: string; version: number; text: string } }
-type AskState = { current: AskConversation | null; list: AskSummary[]; text: string; library: boolean; shown: AskRequest | null; pasted: string; refused: string }
+export type AskRequest = { sha256: string; bytes: number; history: number; library: number; sendable: string[]; prompt: { id: string; version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
+type AskState = { current: AskConversation | null; list: AskSummary[]; text: string; library: boolean; attachment: string; shown: AskRequest | null; pasted: string; refused: string }
 
 type OrganizerGroup = { keys: string[]; why: string }
 export type OrganizerReply = { tags: Array<{ key: string; add: string[] }>; duplicates: OrganizerGroup[]; drift: OrganizerGroup[] }
@@ -108,7 +108,7 @@ const initial: State = {
   name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
   routes: null, routesError: "", sending: {}, signIn: null, copyFailed: null, organizer: null,
-  ask: { current: null, list: [], text: "", library: true, shown: null, pasted: "", refused: "" }, lastSend: null,
+  ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, lastSend: null,
 }
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
@@ -421,17 +421,17 @@ function usePanelState() {
     updateAsk,
     refreshAsk,
     keepAsk: async (current: AskConversation) => {
-      updateAsk({ current, shown: null, text: "", pasted: "" })
+      updateAsk({ current, shown: null, text: "", attachment: "", pasted: "" })
       await refreshAsk()
     },
     sendAsk: async (route: SendRoute) => {
-      const { current, shown, text, library } = state.ask
+      const { current, shown, text, library, attachment } = state.ask
       if (!shown || state.sending.ask) return
       const { send, stopPolling, routeUsed } = beginSend("ask", route)
       const done: Partial<State> = {}
       let conversation: AskConversation | undefined
       try {
-        const result = await request("packdeck.ask.send", { agent: route.agent, conversation: current?.id ?? null, text, library, request: shown.sha256, send })
+        const result = await request("packdeck.ask.send", { agent: route.agent, conversation: current?.id ?? null, text, library, attachment: attachment || undefined, request: shown.sha256, send })
         conversation = result.conversation
         done.notice = `Sent to ${route.label}. The answer was kept in this conversation.`
       } catch (error) {
@@ -442,7 +442,8 @@ function usePanelState() {
         stopPolling()
         set((s) => {
           const { ask: _, ...rest } = s.sending
-          const kept = conversation ? { ask: { ...s.ask, current: conversation, shown: null, text: "", pasted: "" }, ...routeUsed(s) } : {}
+          const kept = conversation ? { ask: { ...s.ask, current: conversation, shown: null, text: "", attachment: "", pasted: "" }, ...routeUsed(s) }
+            : /changed since the request was shown|attached skill is no longer/.test(done.error ?? "") ? { ask: { ...s.ask, shown: null, pasted: "" } } : {}
           return { ...done, ...kept, sending: rest }
         })
       }

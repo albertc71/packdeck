@@ -42,6 +42,7 @@ export type Pack = {
     localCopy?: boolean
     improvedFrom?: { name: string; pack: string; mode: "improve" | "fork" }
     aiSends?: Array<{ route: string; model?: string; requestSha256: string; replySha256: string }>
+    requestSha256?: string
   }
 }
 export type Member = { packId: string; skillName?: string; relativePath?: string }

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { assertNoCredential, visible, withoutLocalPaths } from "./draft-requests.ts";
-import { routeLeaf } from "./paths.ts";
+import { readPlain, routeLeaf, sameEntry } from "./paths.ts";
 import { renderPrompt } from "./prompts.ts";
 import { parseReplyText, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import { frontmatter } from "./skills.ts";
@@ -68,44 +68,65 @@ export interface OrganizerRequest {
 }
 
 const HEAD_BYTES = 8192;
-const OPEN_PLAIN = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
-
-function sameEntry(before: fs.BigIntStats, after: fs.BigIntStats | null): boolean {
-  return !!after && before.ino !== 0n && before.dev === after.dev && before.ino === after.ino && before.mode === after.mode &&
-    before.ctimeNs === after.ctimeNs && before.mtimeNs === after.mtimeNs && before.size === after.size;
-}
-
-function readPlain<T>(file: string, boundary: string, seen: fs.BigIntStats, read: (fd: number) => T): T {
-  if (!seen.isFile()) throw new PackdeckError("the skill file is not a plain file");
-  const fd = fs.openSync(file, OPEN_PLAIN);
-  const check = () => {
-    if (!sameEntry(seen, fs.fstatSync(fd, { bigint: true })) || !sameEntry(seen, routeLeaf(file, boundary))) {
-      throw new PackdeckError("the skill file changed while being read");
-    }
-  };
-  try {
-    check();
-    const value = read(fd);
-    check();
-    return value;
-  } finally { fs.closeSync(fd); }
-}
 
 function descriptionOf(head: Buffer): string {
   return (frontmatter(head.toString("utf8"), "description") ?? "").replace(/\s+/g, " ").trim();
 }
 
-function describe(skill: OrganizerSkill): string {
-  const boundary = skill.boundary ?? skill.directory;
-  const file = path.join(skill.directory, "SKILL.md");
+function plainHead(file: string, boundary: string): Buffer | null {
+  const seen = routeLeaf(file, boundary);
+  if (!seen?.isFile() || seen.nlink !== 1n) return null;
   try {
-    const seen = routeLeaf(file, boundary);
-    if (!seen) return "";
     return readPlain(file, boundary, seen, (fd) => {
       const bytes = Buffer.alloc(HEAD_BYTES);
-      return descriptionOf(bytes.subarray(0, fs.readSync(fd, bytes, 0, bytes.length, 0)));
+      let count = 0;
+      while (count < bytes.length) {
+        const read = fs.readSync(fd, bytes, count, bytes.length - count, null);
+        if (!read) break;
+        count += read;
+      }
+      return bytes.subarray(0, count);
     });
-  } catch { return ""; }
+  } catch { return null; }
+}
+
+const DISCOVERY_SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
+const DISCOVERY_ENTRIES = 20_000;
+const DISCOVERY_DEPTH = 24;
+
+// The ordinary Skills view follows links so they can be managed. Outbound requests need a read-only catalog that
+// never opens their targets. The walk counts entries even in folders where no skill is found.
+export function discoverOrganizerSkills(boundary: string): Array<{ directory: string; name: string; relativePath: string }> {
+  const results: Array<{ directory: string; name: string; relativePath: string }> = [];
+  let entries = 0;
+  const visit = (folder: string, depth: number) => {
+    if (depth > DISCOVERY_DEPTH) throw new PackdeckError(`an installed skill root exceeds ${DISCOVERY_DEPTH} folder levels`);
+    const before = routeLeaf(folder, boundary);
+    if (!before?.isDirectory()) return;
+    let dir: fs.Dir;
+    try { dir = fs.opendirSync(folder); } catch { return; }
+    try {
+      if (!sameEntry(before, routeLeaf(folder, boundary))) return;
+      for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+        if (++entries > DISCOVERY_ENTRIES) throw new PackdeckError(`an installed skill root exceeds ${DISCOVERY_ENTRIES} entries`);
+        if (DISCOVERY_SKIP.has(entry.name)) continue;
+        const target = path.join(folder, entry.name);
+        if (entry.isDirectory()) visit(target, depth + 1);
+        else if (entry.isFile() && entry.name === "SKILL.md") {
+          const head = plainHead(target, boundary);
+          if (!head) continue;
+          results.push({ directory: folder, name: frontmatter(head.toString("utf8"), "name") ?? path.basename(folder), relativePath: path.relative(boundary, folder).split(path.sep).join("/") || "." });
+        }
+      }
+    } finally { dir.closeSync(); }
+  };
+  visit(boundary, 0);
+  return results;
+}
+
+function describe(skill: OrganizerSkill): string | null {
+  const head = plainHead(path.join(skill.directory, "SKILL.md"), skill.boundary ?? skill.directory);
+  return head === null ? null : descriptionOf(head);
 }
 
 // A field leaves with local paths replaced first, on the whole decoded text, and only then shortened, so a path cut
@@ -120,6 +141,7 @@ export function libraryListing(home: string, skills: OrganizerSkill[], limit: nu
   const lines: string[] = [];
   for (const skill of [...skills].sort((a, b) => a.key.localeCompare(b.key))) {
     const whole = describe(skill);
+    if (whole === null) continue;
     try { assertNoCredential([skill.name, ...skill.tags, whole].join(" "), "the request"); } catch { continue; }
     const tags = skill.tags.slice(0, 10).map((tag) => shown(tag, home, ORGANIZER_LIMITS.tagChars)).join(", ");
     lines.push(`${shown(skill.name, home, ORGANIZER_LIMITS.nameChars)}${tags ? ` [${tags}]` : ""}: ${shown(whole, home, ORGANIZER_LIMITS.descriptionChars)}`);
@@ -157,7 +179,7 @@ function inventory(root: string, boundary = root) {
         }
         if (!entry.isFile()) return false;
         const seen = routeLeaf(full, boundary);
-        if (!seen?.isFile()) return false;
+        if (!seen?.isFile() || seen.nlink !== 1n) return false;
         observed.set(full, seen);
         const hash = readPlain(full, boundary, seen, (fd) => {
           const digest = createHash("sha256");

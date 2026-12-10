@@ -126,7 +126,7 @@ test("a build draft returns its whole build prompt, saves the checked reply and 
   assert.equal(engine.status().profiles[0].on, true);
 });
 
-// PACK-99: the saved record credits the reply that wrote the copy, never a review or a superseded reply.
+// Intent: the approved AI Studio plan credits the reply that wrote the copy, never a review or a superseded reply.
 test("saved Improve and Fork copies attribute only the reply that produced their current files", (t) => {
   const { dir, env, engine } = workspace(t);
   const source = path.join(dir, RELEASE_NOTES.name);
@@ -174,6 +174,24 @@ test("saved Improve and Fork copies attribute only the reply that produced their
   assert.equal(improved.builtWithAi.prompt, "revise");
   assert.equal(improved.builtWithAi.promptVersion, getPrompt("revise").version);
   assert.deepEqual(improved.builtWithAi.aiSends, [{ route: final.route, model: final.model, requestSha256: final.request.sha256, replySha256: final.replySha256 }]);
+});
+
+// Intent: a saved AI-assisted copy keeps the verified request digest without inventing a route for a pasted reply.
+test("a saved copy credits the verified pasted Revise request without naming a provider", (t) => {
+  const { dir, env, engine } = workspace(t);
+  const source = path.join(dir, RELEASE_NOTES.name);
+  fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, "SKILL.md"), RELEASE_NOTES.files[0].text);
+  const draft = stageImprove(env.PACKDECK_HOME, { directory: source, name: RELEASE_NOTES.name, pack: "local:release" }, "fork");
+  const words = "Explain how to verify the release notes.";
+  const shown = engine.draftRequest(draft.id, words, { revise: true }) as Request & { revision: string };
+  const name = draft.preview!.name;
+  const text = skillText(name, RELEASE_NOTES.description, "Compare each heading with the git log.\n");
+  engine.validateDraft(draft.id, { fix: true, name, description: RELEASE_NOTES.description, files: [{ path: `${name}/SKILL.md`, text }] }, { marked: true }, { request: shown.sha256, revision: shown.revision, text: words });
+  const saved = engine.confirmDraft(draft.id);
+  assert.equal(saved.builtWithAi?.requestSha256, createHash("sha256").update(shown.prompt.text).digest("hex"));
+  assert.equal(saved.builtWithAi?.aiSends, undefined);
+  assert.equal(fs.readFileSync(path.join(saved.skills[0].directory, "SKILL.md"), "utf8"), text);
 });
 
 test("a blocked reply cannot be saved, the fix request carries only the current files and findings, and a corrected reply saves", (t) => {

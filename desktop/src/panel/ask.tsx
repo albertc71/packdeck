@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Textarea } from "@/components/ui/textarea"
 
 import { request } from "./model"
@@ -17,28 +18,37 @@ import { SendControls } from "./send-controls"
 import { SendProgress } from "./send-progress"
 
 export function Ask() {
-  const { state, set, run, actions, lastRoute } = usePanel()
-  const { list, current, text, library, shown: asked, pasted, refused } = state.ask
+  const { state, set, run, actions, lastRoute, installed, packs } = usePanel()
+  const { list, current, text, library, attachment, shown: asked, pasted, refused } = state.ask
+  const choices = [...installed.filter((skill) => !skill.isSymlink).map((skill) => ({ key: skill.key, name: skill.name, source: `${skill.rootId}: ${skill.relativePath}` })),
+    ...packs.filter((pack) => !pack.id.startsWith("installed:")).flatMap((pack) => pack.skills.map((skill) => ({ key: `${pack.id}:${skill.relativePath ?? skill.name}`, name: skill.name, source: pack.id })))]
   const sending = state.sending.ask
   const { updateAsk, refreshAsk } = actions
   React.useEffect(() => { if (!sending) void refreshAsk() }, [refreshAsk])
   React.useEffect(() => { if (asked) void actions.loadRoutes() }, [asked !== null])
 
-  const open = (id: string | null) => void run(async () => updateAsk({ current: id ? await request("packdeck.ask.get", { id }) : null, shown: null, text: "", pasted: "" }))
-  const input = { conversation: current?.id ?? null, text, library }
-  const show = () => void run(async () => updateAsk({ shown: await request("packdeck.ask.request", input), pasted: "" }))
+  const open = (id: string | null) => void run(async () => updateAsk({ current: id ? await request("packdeck.ask.get", { id }) : null, shown: null, text: "", attachment: "", pasted: "" }))
+  const input = { conversation: current?.id ?? null, text, library, attachment: attachment || undefined }
+  const show = () => void run(async () => {
+    updateAsk({ shown: null, pasted: "" })
+    updateAsk({ shown: await request("packdeck.ask.request", input) })
+  })
   const copy = async () => {
     try { await navigator.clipboard.writeText(asked!.prompt.text); set({ notice: "Copied the request. Paste the AI's whole reply below." }) }
     catch (error) { set({ error: (error as Error)?.message || String(error) }) }
   }
   const addReply = () => void run(async () => {
     if (!pasted.trim()) throw new Error("Paste the AI's reply first.")
-    await actions.keepAsk(await request("packdeck.ask.reply", { ...input, request: asked!.sha256, reply: pasted }))
+    try { await actions.keepAsk(await request("packdeck.ask.reply", { ...input, request: asked!.sha256, reply: pasted })) }
+    catch (error) {
+      if (/changed since the request was shown|attached skill is no longer/.test((error as Error).message)) updateAsk({ shown: null, pasted: "" })
+      throw error
+    }
   })
   // Forget leaves the history out of later requests and keeps the thread; the request on screen was built with that
   // history, so it is dropped and shown again. Delete removes the thread.
   const forget = (id: string) => void run(async () => { await request("packdeck.ask.forget", { id }); updateAsk({ shown: null, pasted: "", current: await request("packdeck.ask.get", { id }) }); await refreshAsk() })
-  const remove = (id: string) => void run(async () => { await request("packdeck.ask.delete", { id }); updateAsk({ current: null, shown: null, pasted: "", text: "" }); await refreshAsk() })
+  const remove = (id: string) => void run(async () => { await request("packdeck.ask.delete", { id }); updateAsk({ current: null, shown: null, pasted: "", text: "", attachment: "" }); await refreshAsk() })
 
   return (
     <section aria-label="Ask" className="flex flex-col gap-3">
@@ -68,6 +78,15 @@ export function Ask() {
       <label className="flex items-center gap-1.5 text-xs">
         <Checkbox aria-label="Share my skill list" checked={library} disabled={state.busy || Boolean(sending)} onCheckedChange={(on) => updateAsk({ library: Boolean(on), shown: null, pasted: "" })} />Share my skills' names, tags and short descriptions with this question
       </label>
+      <label className="flex flex-wrap items-center gap-2 text-xs font-medium">
+        Attach a skill
+        <NativeSelect aria-label="Attach a skill" size="sm" className="max-w-full min-w-0" value={attachment} disabled={state.busy || Boolean(sending)}
+          onChange={(e) => updateAsk({ attachment: e.target.value, shown: null, pasted: "" })}>
+          <NativeSelectOption value="">No attachment</NativeSelectOption>
+          {attachment && !choices.some((item) => item.key === attachment) ? <NativeSelectOption value={attachment}>Skill no longer available</NativeSelectOption> : null}
+          {choices.map((item) => <NativeSelectOption key={item.key} value={item.key}>{`${item.name} · ${item.source}`}</NativeSelectOption>)}
+        </NativeSelect>
+      </label>
       <div><Button data-focus-key="show-ask" disabled={state.busy || Boolean(sending) || !text.trim()} onClick={show}>Show request</Button></div>
       {asked ? (
         <Card size="sm" aria-label="Request" className="gap-2.5 px-3.5 py-3">
@@ -82,6 +101,11 @@ export function Ask() {
           </div>
           {sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend("ask")} /> : null}
           <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${asked.sha256}`}</div>
+          <div className="text-xs">
+            <b>What leaves: </b>{asked.shared.length ? "This text includes the attached files below." : "This text only; no attached files."}
+            {asked.shared.length ? <ul className="mt-1 ml-4 list-disc font-mono text-[11px]">{asked.shared.map((file, i) => <li key={i}>{`${file.path} · ${file.bytes} bytes`}</li>)}</ul> : null}
+            {asked.omitted.length ? <details><summary className="cursor-pointer">Files left out</summary><ul className="ml-4 list-disc">{asked.omitted.map((file, i) => <li key={i}>{`${file.path}: ${file.reason}`}</li>)}</ul></details> : null}
+          </div>
           <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{asked.prompt.text}</pre>
           <label className="flex flex-col gap-1.5 text-xs font-medium">
             Paste the reply

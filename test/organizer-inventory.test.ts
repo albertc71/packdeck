@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { organizerRequest } from "../src/organizer.ts";
 
-// PACK-85 review: one verified read supplies the shown description, fingerprint and exact local revision.
+// Intent: the unshared local audit should not reread files to describe the same skill.
 test("Organizer reads each skill file only once to build its request and audit", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-inventory-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
@@ -30,7 +30,7 @@ test("Organizer reads each skill file only once to build its request and audit",
   assert.doesNotMatch(request.prompt.text, /Read the log after the last tag|Put fixes and features/);
 });
 
-// PACK-85 review: an Organizer row must not read a skill reached through a link from its library or harness root.
+// The link is above the skill folder: checking only the skill leaf would accept it.
 test("Organizer omits a skill under a linked parent without reading its files", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-inventory-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
