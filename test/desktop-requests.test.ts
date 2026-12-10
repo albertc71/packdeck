@@ -276,6 +276,8 @@ test("the quit says Packdeck could not confirm its AI work stopped exactly when 
     "an Antigravity sign-in check": programFree("packdeck.account.antigravity", {}, { ok: false, message: "Antigravity is disabled" }),
     "a link import": imported,
     "a Codex Send": programFree("packdeck.send", { draftId: "d1", agent: "codex" }, { ok: false, message: "Send cancelled" }),
+    "an Ask Send through Codex": programFree("packdeck.ask.send", { conversation: null, text: "Where can I add a tag?", agent: "codex" }, { ok: false, message: "Send cancelled" }),
+    "an Organizer Send through Grok Build": programFree("packdeck.organize.send", { page: 0, agent: "grok" }, { ok: false, message: "Send cancelled" }),
     // A sign-in answers with its link and waits on for the person, inside the engine process.
     "a ChatGPT sign-in": programFree("packdeck.account.connect", { route: "codex" }, { ok: true, value: { session: "s1" } }),
     // Its program stays reported as running, and the engine answers both the Send and the quit's stop with that error.
