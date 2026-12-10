@@ -1661,7 +1661,7 @@ test('a mix request offers Send to Claude Code beside Copy prompt, shows its pro
   release();
   await until('the picked profile may be saved', () => doc.querySelector('#messages .error') || (doc.querySelector('[aria-label=Review]') && !button('Save profile').disabled));
   assert.ok(!doc.querySelector('#messages .error'), doc.querySelector('#messages')?.textContent ?? '');
-  assert.ok(!doc.querySelector('[aria-label="Send progress"]'));
+  assert.ok(!doc.querySelector('[aria-label="Send progress"]'), 'the thread draws none of it');
   assert.ok(!doc.querySelector('[aria-label=Request]'), 'the answered request is put away, as after a paste');
   assert.match(doc.querySelector('[aria-label="Send result"]')!.textContent!, /Sent to Claude Code · reply checked/, 'the result stays after the request is put away');
   assert.match(doc.querySelector('#messages')!.textContent!, /Sent to Claude Code\. The reply was checked as a pasted one would be\./);
@@ -1718,7 +1718,7 @@ test('Cancel stops a running Send at the stage the engine reports without cancel
   button('Cancel').click();
   await until('the Send is cancelled', () => /Send to Claude Code cancelled\. Nothing was applied\./.test(doc.querySelector('#messages')?.textContent ?? ''));
   assert.ok(!doc.querySelector('#messages .error'));
-  assert.ok(!doc.querySelector('[aria-label="Send progress"]'));
+  assert.ok(!doc.querySelector('[aria-label="Send progress"]'), 'the thread draws none of it');
   assert.deepEqual(sendButtons(), ['Send to Claude Code']);
   assert.equal(button('Copy prompt').disabled, false);
   const [draft] = requests['packdeck.draft.list']();
@@ -1737,13 +1737,13 @@ test('a running Send shows the reply written so far under its request, and Cance
   await until('Send is offered', () => sendButtons().length);
   button('Send to Claude Code').click();
   await until('the reply so far shows', () => doc.querySelector('[aria-label="Live reply"]')?.textContent === '{"selection":["S1"],');
-  assert.equal(doc.querySelector('#nav [data-focus-key="nav:live"]'), null, 'no Live tab until the setting asks for one');
+  assert.ok(!doc.querySelector('#nav [data-focus-key="nav:live"]'), 'no Live tab until the setting asks for one');
   assert.ok(doc.querySelector('[aria-label="Live reply"]'), 'the text is under the request');
   assert.match(doc.querySelector('#nav [data-focus-key="nav:studio"]')!.textContent!, /Sending/, 'the sidebar item says Sending');
   assert.match(doc.querySelector('[data-focus-key^="thread:"]')!.textContent!, /Sending · /, 'the thread row says Sending');
   button('Cancel').click();
   await until('the Send is cancelled', () => /Send to Claude Code cancelled\./.test(doc.querySelector('#messages')?.textContent ?? ''));
-  assert.equal(doc.querySelector('[aria-label="Live reply"]'), null);
+  assert.ok(!doc.querySelector('[aria-label="Live reply"]'), 'the thread draws none of it');
   assert.match(doc.querySelector('[aria-label="Send result"]')!.textContent!, /Send to Claude Code · not applied · Send to Claude Code cancelled\./, 'the card reads why nothing was applied');
   await until('the history keeps the partial reply', () => /Partial reply, never checked/.test(doc.querySelector('[aria-label="Thread history"]')?.textContent ?? ''));
   const [draft] = requests['packdeck.draft.list']();
@@ -1770,18 +1770,18 @@ test('a running build Send lists the files written so far and shows the current 
   const items = [...doc.querySelectorAll('[aria-label="Files in the reply"] li')].map(li => li.textContent);
   assert.deepEqual(items, ['skills/a/SKILL.md9 bytes so far · done', 'skills/a/notes.md9 bytes so far · writing']);
   assert.equal(doc.querySelector('[aria-label="Live text of skills/a/notes.md"]')!.textContent, 'Second fi');
-  assert.equal(doc.querySelector('[aria-label="Live reply"]'), null);
+  assert.ok(!doc.querySelector('[aria-label="Live reply"]'), 'the thread draws none of it');
   const raw = [...doc.querySelectorAll('label')].find(label => label.textContent === 'Raw reply')!.querySelector('input')!;
   raw.click();
   await until('the raw reply shows', () => doc.querySelector('[aria-label="Live reply"]')?.textContent === '{"files":[{"path":"skills/a/SKILL.md","text":"Line one\\n"},{"path":"skills/a/notes.md","text":"Second fi');
-  assert.equal(doc.querySelector('[aria-label="Files in the reply"]'), null);
+  assert.ok(!doc.querySelector('[aria-label="Files in the reply"]'), 'the thread draws none of it');
   button('Cancel').click();
   await until('the Send ends', () => !doc.querySelector('[aria-label="Send progress"]'));
 });
 
 // Intent: PACK-163, the text follows new text until the person scrolls up, then holds and offers Jump to latest.
 test('scrolling up in the live reply holds it and offers Jump to latest, which returns to the newest text', async t => {
-  const { doc, button, until, sendButtons, stageMix } = await studioWith(t, undefined, claudeIn('streams-then-hang'));
+  const { doc, button, until, tick, sendButtons, stageMix } = await studioWith(t, undefined, claudeIn('streams-then-hang'));
   await stageMix();
   await until('Send is offered', () => sendButtons().length);
   button('Send to Claude Code').click();
@@ -1793,6 +1793,8 @@ test('scrolling up in the live reply holds it and offers Jump to latest, which r
   box.scrollTop = 100;
   box.dispatchEvent(new win.Event('scroll'));
   await until('Jump to latest is offered', () => [...doc.querySelectorAll('button')].some(node => node.textContent === 'Jump to latest'));
+  await tick();
+  assert.equal(box.scrollTop, 100, 'the place being read is held');
   button('Jump to latest').click();
   await until('the offer goes', () => ![...doc.querySelectorAll('button')].some(node => node.textContent === 'Jump to latest'));
   assert.equal(box.scrollTop, 1000);
@@ -1812,7 +1814,7 @@ test('returning to a running Send by the AI Studio item shows its card, text and
   button('Send to Claude Code').click();
   await until('the reply so far shows', () => doc.querySelector('[aria-label="Live reply"]'));
   nav('profiles');
-  assert.equal(doc.querySelector('[aria-label="Live reply"]'), null);
+  assert.ok(!doc.querySelector('[aria-label="Live reply"]'), 'the thread draws none of it');
   nav('studio');
   await until('the thread is back with its Send', () => doc.querySelector('[aria-label="Live reply"]') && doc.querySelector('[aria-label="Send progress"]'));
   assert.match(doc.querySelector('[aria-label="Send progress"]')!.textContent!, /Writing the reply/);
@@ -1862,10 +1864,12 @@ test('choosing another review while a review Send runs keeps that choice when th
   button('Send to Claude Code').click();
   await until('the Send runs', running);
   button('AI compatibility review').click();
-  await until('the compatibility request is recorded', () => asked.includes('compatibility'));
-  await tick();
+  // The panel takes a choice only once the request's answer reaches it, which frees the buttons.
+  await until('the compatibility request is chosen', () => asked.includes('compatibility') && !button('AI compatibility review').disabled);
   answer('{"findings":[]}');
   await until('the security Send ends', () => !running() && outcome());
+  // The result is drawn before the panel decides what stays chosen.
+  await tick();
   assert.match(outcome(), /Sent to Claude Code · reply checked · security-review request/);
   await until('the compatibility request stays chosen', () => /compatibility-review v\d/.test(request()));
 
@@ -1875,12 +1879,16 @@ test('choosing another review while a review Send runs keeps that choice when th
   await until('the compatibility Send runs', running);
   const before = asked.length;
   button('AI security review').click();
-  await until('the security request is recorded again', () => asked.length > before);
-  await tick();
+  await until('the security request is chosen again', () => asked.length > before && !button('AI security review').disabled);
   answer('not a review');
   await until('the compatibility Send ends refused', () => !running() && /not applied/.test(outcome()));
   assert.match(outcome(), /Send to Claude Code · not applied · .*compatibility-review request/);
   assert.match(request(), /security-review v\d/);
+  // Back from another view no request is chosen, so only its name says what the result belongs to.
+  nav('profiles');
+  nav('studio');
+  await until('the thread is back with its result and no request card', () => outcome() && !doc.querySelector('[aria-label=Request]'));
+  assert.match(outcome(), /compatibility-review request/);
 });
 
 // Intent: PACK-163, scrolled up the text holds where the person is reading, while more text and new files arrive,
@@ -1908,7 +1916,7 @@ test('a held build reply keeps its place as the first file and the next one arri
   await until('Jump to latest is offered', jumpOffered);
   write('reply', 'More about it.","files":[{"path":"skills/a/SKILL.md","text":"One');
   await until('the first file is listed', () => /skills\/a\/SKILL\.md/.test(shownText('Files in the reply')?.textContent ?? ''));
-  assert.equal(shownText('Live reply'), box, 'the same text box, so the place is kept');
+  assert.ok(shownText('Live reply') === box, 'the same text box, so the place is kept');
   assert.match(box.textContent!, /More about it/);
   assert.equal(box.scrollTop, 100);
   button('Jump to latest').click();
@@ -1940,7 +1948,7 @@ test('Settings can put the live reply in a Live tab, which shows it instead of t
   button('Send to Claude Code').click();
   await until('the Send runs', () => doc.querySelector('[aria-label="Send progress"]'));
   await new Promise(resolve => setTimeout(resolve, 1200));
-  assert.equal(doc.querySelector('[aria-label="Live reply"]'), null, 'the thread shows no live text');
+  assert.ok(!doc.querySelector('[aria-label="Live reply"]'), 'the thread shows no live text');
   nav('live');
   await until('the Live tab shows the reply so far', () => doc.querySelector('[aria-label="Live reply"]')?.textContent === '{"selection":["S1"],');
   // With the Live tab chosen, the AI Studio item keeps what was on screen there: its Live card has Open thread.
@@ -1949,7 +1957,7 @@ test('Settings can put the live reply in a Live tab, which shows it instead of t
   nav('profiles');
   nav('studio');
   await until('the composer is still there', () => doc.querySelector('form[aria-label="New thread"]'));
-  assert.equal(doc.querySelector('[aria-label="Send progress"]'), null);
+  assert.ok(!doc.querySelector('[aria-label="Send progress"]'), 'the thread draws none of it');
   nav('live');
   button('Cancel').click();
   await until('the tab empties', () => /No Send is running/.test(doc.querySelector('#content')?.textContent ?? ''));
