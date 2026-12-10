@@ -2523,8 +2523,8 @@ test("Undo retains verified Antigravity ownership when a copy cannot be read", (
   assert.equal(fs.existsSync(settings) ? enabled() : undefined, undefined);
 });
 
-// Undoing an older set from another agent home cannot discard the deferred settings that file still holds.
-test("Undo keeps a deferred Antigravity setting and backup across an older set in another home", (t) => {
+// Undo must preserve deferred Restore work and keep previous agent homes in the Parts audit (docs/plugin-parts.md).
+test("Undo keeps a deferred Antigravity setting, backup and audit across an older set in another home", (t) => {
   const { homes } = withRunner(t, () => {});
   const root = path.dirname(homes.packdeck);
   const first = { ...homes, gemini: path.join(root, "first-gemini") };
@@ -2562,7 +2562,12 @@ test("Undo keeps a deferred Antigravity setting and backup across an older set i
   later.plugins.undo(newest.id);
   const held = book();
   assert.ok(held?.entries.some(({ pointer, wrote }) => pointer === "json:plugins/pd-work" && wrote === '{"enabled":true}'));
-  earlier.plugins.undo(older.id);
+  const undone = earlier.plugins.undo(older.id);
+  const manifest = path.join(copy, "plugin.json");
+  const unreadable = "a plugin manifest Packdeck cannot read";
+  const namesUnreadable = (effect: string) => effect.includes(unreadable) && effect.includes(manifest);
+  assert.ok(undone.effects.some(namesUnreadable), undone.effects.join("\n"));
+  assert.ok((earlier.parts() as Part[]).some((part) => part.id === unreadable && part.status === "still-active" && part.activeIn?.includes(manifest)));
   assert.equal(fs.readFileSync(previousSettings, "utf8"), firstText);
   assert.deepEqual(book(), held);
   assert.deepEqual(state().antigravityCopies, priorOwnership);

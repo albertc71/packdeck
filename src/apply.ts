@@ -3713,7 +3713,7 @@ function foreignCodexCopy(book: FileJournal | undefined, codex: string, id: stri
 
 // Restore keeps a previously verified record when it cannot inspect the cache. Undo must keep that same record
 // and its backup for retry; it never promotes a different or previously unverified copy.
-export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies"> {
+export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies" | "agentHomes"> {
   const current = loadState(home);
   const files: StateFile["files"] = {};
   for (const [file, book] of Object.entries(current.files)) {
@@ -3744,7 +3744,17 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
     const seen = antigravityCopy(folder);
     return seen === null || (seen.identity === recorded.identity && seen.hash === recorded.hash);
   }));
-  return { files, antigravityCopies };
+  // Native copies outlive Undo. Keep auditing homes where a copy may remain, including ones Packdeck does not own.
+  const mayHoldCopies = (agentHome: string, ...parts: string[]) => {
+    const cache = path.join(agentHome, ...parts);
+    if (missingPlainly(cache, agentHome)) return false;
+    if (resolvedPlace(agentHome) !== agentHome || reachedThroughLink(cache, agentHome)) return true;
+    try { return !eachEntry(cache, () => false); }
+    catch { return true; }
+  };
+  const codex = (current.agentHomes?.codex ?? []).filter((place) => mayHoldCopies(place, "plugins", "cache", "packdeck"));
+  const gemini = (current.agentHomes?.gemini ?? []).filter((place) => mayHoldCopies(place, "plugins"));
+  return { files, antigravityCopies, ...(codex.length || gemini.length ? { agentHomes: { codex, gemini } } : {}) };
 }
 
 const CODEX_MARKETPLACE = "[marketplaces.packdeck]";
