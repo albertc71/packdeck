@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { credentialIn } from "./draft-requests.ts";
 import { pluginSlug } from "./paths.ts";
-import { checkWriteRoute, pluginRecoveryPending, replacePluginPath, withPluginWrites } from "./plugin-writes.ts";
+import { checkWriteRoute, pluginExpectedDigest, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
 import { assertUniqueNames, PackdeckError, profileSkills } from "./store.ts";
@@ -305,7 +305,7 @@ export interface Library {
   off: Set<string>;
   // Read only. A string says why the draft cannot be saved.
   draft(id: string): DraftView | string;
-  checkQuarantine(packId: string): string[];
+  checkQuarantine(packId: string): { destination: string; stamp: string }[];
   packStamp(packId: string): string;
 }
 
@@ -390,6 +390,10 @@ const nextVersion = (settings: Record<string, string>, prompt: string): number =
 // Reads every operation against a copy of the list, in order, so a name an earlier operation added is known to a later
 // one. Every refusal is collected: one refusal refuses the set, and the person sees them all at once.
 export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Library): Checked {
+  return inspectChangeSet(set, loaded, library, new Map());
+}
+
+function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, restores: Map<Operation, string[]>): Checked {
   const world = virtualWorld(loaded, library);
   const steps: Step[] = [];
   const refusals: Checked["refusals"] = [];
@@ -476,16 +480,21 @@ export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Librar
       }
       const yes = library.approved.get(pack);
       if (yes && library.withdrawFirst) return refuse(n, `${id} has a yes for hooks or tool servers; take it back first (${yes.map((part) => `packdeck parts deny ${part}`).join(", ")}), or switch off "Take back a yes before removing a pack" in Settings`);
-      const putBack = quarantined.has(pack);
-      if (putBack) {
+      let putBack = "";
+      if (quarantined.has(pack)) {
         try {
-          const destinations = library.checkQuarantine(pack);
+          const entries = library.checkQuarantine(pack);
           const occupied = new Set(restoredPaths);
-          for (const destination of destinations) {
-            if (occupied.has(destination)) throw new PackdeckError(`two quarantined skills would restore to ${destination}`);
-            occupied.add(destination);
+          for (const { destination } of entries) {
+            const place = process.platform === "win32" ? destination.toLowerCase() : destination;
+            if ([...occupied].some((other) => other === place || other.startsWith(place + path.sep) || place.startsWith(other + path.sep))) {
+              throw new PackdeckError(`quarantined skills would restore to overlapping locations at ${destination}`);
+            }
+            occupied.add(place);
           }
-          for (const destination of destinations) restoredPaths.add(destination);
+          for (const place of occupied) restoredPaths.add(place);
+          restores.set(op, entries.map(({ stamp }) => stamp));
+          putBack = ` (restore quarantined skills first: ${entries.map(({ destination }) => destination).join(", ")})`;
         } catch (error) {
           return refuse(n, error instanceof Error ? error.message : String(error));
         }
@@ -494,7 +503,7 @@ export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Librar
       affectedPacks.add(pack);
       world.packs.delete(pack);
       if (yes) withdrawals.push({ pack: id, parts: yes });
-      return step(`Remove pack ${pack}${putBack ? " (its quarantined skills are put back first)" : ""}`);
+      return step(`Remove pack ${pack}${putBack}`);
     }
     if (op.op === "switch") {
       if (kind === "profile") {
@@ -541,7 +550,7 @@ export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Librar
   for (const profile of profiles) for (const { packId } of profile.members) affectedPacks.add(packId);
   const packs = [...affectedPacks].sort().filter((id) => library.packs.some((pack) => pack.id === id))
     .map((id) => [id, library.packStamp(id), library.approved.get(id) ?? []]);
-  const seen = { operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, withdrawals, drafts: [...drafts], profiles, packs };
+  const seen = { operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, withdrawals, drafts: [...drafts], restores: [...restores], profiles, packs };
   return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, digest: createHash("sha256").update(JSON.stringify(seen)).digest("hex"), ...(note ? { note } : {}) };
 }
 
@@ -582,7 +591,7 @@ export interface Host {
   addMember(profile: string, member: { packId: string; skillName?: string; relativePath?: string }): ApplyReport | null;
   removeMember(profile: string, packId: string, skillName?: string): ApplyReport | null;
   switchProfile(name: string, on: boolean): ApplyReport;
-  restoreQuarantined(packId: string): number;
+  restoreQuarantined(packId: string, reviewed: string[]): void;
   removePack(packId: string): string[];
   confirmDraft(draftId: string): string[];
   refreshUndoPlugins(output: string): string[];
@@ -645,17 +654,16 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const loaded = loadPlugins(home);
   const history = readHistory(home);
   const historyText = readText(path.join(home, HISTORY_FILE));
-  const checked = checkChangeSet(set, loaded.plugins, library);
+  const restores = new Map<Operation, string[]>();
+  const checked = inspectChangeSet(set, loaded.plugins, library, restores);
   if (!checked.ok) throw new PackdeckError(`the set is refused and nothing changed: ${checked.refusals.map((item) => `operation ${item.n}: ${item.text}`).join("; ")}`);
   if (expected !== undefined && expected !== checked.digest) throw new PackdeckError("what this set would do differs from what was shown, so nothing changed; review it again");
   const id = newId();
   const folder = saves(home, id);
   const effects = new Set<string>();
   const commands: Applied["commands"] = [];
-  const keep = (report: ApplyReport | null) => {
-    for (const line of report?.effects ?? []) effects.add(line);
-    commands.push(...(report?.commands ?? []));
-  };
+  const reports: ApplyReport[] = [];
+  const keep = (report: ApplyReport | null) => { if (report) reports.push(report); };
   const pluginsPath = path.join(home, PLUGINS_FILE);
   const targets: Target[] = [{ path: pluginsPath }, ...host.targets(checked.steps.map((step) => step.op), checked.touchesSettings)];
   const after = structuredClone(loaded.plugins);
@@ -663,7 +671,13 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   try {
     const saved = capture(targets, path.join(folder, "before"));
     if (historyText !== null) fs.writeFileSync(path.join(folder, "history.json"), historyText);
-    withPluginWrites(home, () => writeSet(saved), saved.map((item) => [item.path, item.before] as const));
+    withPluginWrites(home, () => writeSet(saved), saved.map((item) => [item.path, item.before] as const), (error) => {
+      effects.add(`Apply committed, but agent registration stopped: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    for (const report of reports) {
+      for (const line of report.effects) effects.add(line);
+      commands.push(...report.commands);
+    }
   } catch (error) {
     if (!pluginRecoveryPending(home)) {
       try { fs.rmSync(folder, { recursive: true, force: true }); } catch { /* The next committed set prunes unused History copies. */ }
@@ -694,7 +708,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
         host.removeProfile(profileNameOf(op.id)!);
       } else if (op.op === "remove") {
         const packId = packIdOf(op.id)!;
-        host.restoreQuarantined(packId);
+        host.restoreQuarantined(packId, restores.get(op) ?? []);
         for (const line of host.removePack(packId)) effects.add(line);
       } else if (op.op === "switch" && op.id.startsWith("profile:")) {
         const name = profileNameOf(op.id)!;
@@ -715,7 +729,14 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
       at: now.toISOString(),
       ...(set.title ? { title: set.title } : {}),
       summary: checked.steps.map((step) => step.text),
-      targets: saved.map((item) => ({ ...item, after: digest(item.path) })),
+      targets: saved.map((item, index) => {
+        const after = pluginExpectedDigest(item.path);
+        if (!item.journal || item.before === after) return { ...item, after };
+        const beforeJournal = journalView(savedCopy(path.join(folder, "before"), item, index));
+        const afterJournal = journalView(item.path);
+        return { ...item, after, ...(beforeJournal?.digest === item.before ? { beforeJournal: beforeJournal.reversible } : {}),
+          ...(afterJournal?.digest === after ? { afterJournal: afterJournal.reversible } : {}) };
+      }),
       ...(checked.note ? { note: checked.note } : {}),
       touchesSettings: checked.touchesSettings,
     };
@@ -734,6 +755,36 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
 
 const changed = (item: Saved) => item.undo !== false && item.before !== item.after;
 
+// Registration after commit may change install ownership, but never grants Undo permission to replace other settings
+// journal entries. An ownership-only book can survive Undo even when the previous journal had no such book.
+function journalView(file: string): { digest: string; reversible: string } | null {
+  checkWriteRoute(file);
+  const named = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  const stamp = (state: unknown) => createHash("sha256").update(JSON.stringify(state)).digest("hex");
+  const empty = { version: 1, takeovers: [], files: {} };
+  if (!named) return { digest: "-", reversible: stamp(empty) };
+  if (!named.isFile()) return null;
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || opened.dev !== named.dev || opened.ino !== named.ino) return null;
+    const bytes = fs.readFileSync(fd);
+    const text = bytes.toString("utf8");
+    const state = JSON.parse(text) as StateFile;
+    if (!bytes.equals(Buffer.from(JSON.stringify(state, null, 2) + "\n"))) return null;
+    const { antigravityCopies, files, ...rest } = state;
+    const clean = Object.fromEntries(Object.entries(files).flatMap(([place, book]) => {
+      const { codexInstalls, codexCopies, ...owned } = book;
+      return codexInstalls?.length && owned.entries.length === 0 ? [] : [[place, owned]];
+    }));
+    return { digest: `f:${createHash("sha256").update(bytes).digest("hex")}`, reversible: stamp({ ...rest, files: clean }) };
+  } catch {
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 // Why the newest set cannot be taken back now, or null. Nothing is written before this answers null.
 function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | null {
   const copies = path.join(saves(home, entry.id), "before");
@@ -745,7 +796,12 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
     checkWriteRoute(item.path);
     const copy = savedCopy(copies, item, index);
     checkWriteRoute(copy);
-    if (digest(item.path) !== item.after) return `${path.basename(item.path)} changed after this set (${item.path}); Undo would overwrite that change`;
+    const found = digest(item.path);
+    if (found !== item.after) {
+      const view = item.afterJournal === undefined ? null : journalView(item.path);
+      if (!view || view.digest !== found || view.reversible !== item.afterJournal) return `${path.basename(item.path)} changed after this set (${item.path}); Undo would overwrite that change`;
+      item.after = found;
+    }
     if (item.before !== "-" && item.link === undefined && digest(copy) !== item.before) return `the saved copy of ${item.path} is gone or changed`;
     if (item.pack !== undefined) (item.before === "-" ? removed : restored).push(item.pack);
     if (path.basename(item.path) === "profiles.json" && item.before !== "-") profiles = fs.readFileSync(copy, "utf8");
@@ -769,8 +825,9 @@ function restoreJournal(copy: string | null, native: Pick<StateFile, "files" | "
 
 export function undoNewest(home: string, host: Host, expected?: string): { id: string; steps: string[]; effects: string[]; commands: ApplyReport["commands"] } {
   const history = readHistory(home);
-  const entry = history.sets.at(-1);
-  if (!entry) throw new PackdeckError("there is no set to undo");
+  const newest = history.sets.at(-1);
+  if (!newest) throw new PackdeckError("there is no set to undo");
+  const entry = structuredClone(newest);
   if (expected !== undefined && expected !== entry.id) throw new PackdeckError("a newer set was applied since this History was read, so nothing changed; look at it again");
   const trouble = undoTrouble(home, host, entry);
   if (trouble) throw new PackdeckError(`Undo is refused and nothing changed: ${trouble}`);
@@ -788,6 +845,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     putBack(entry.targets, copies, (item) => !changed(item) || item.consent !== true, (item, copy) => {
       if (item.before === "-") return undefined;
       // Only a checked or rebuilt tree ever reaches the path agents can read.
+      watchPluginCopy(copy, item.before);
       effects.push(...host.refreshUndoPlugins(path.dirname(copy)));
       return copy;
     });
@@ -827,19 +885,19 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     } else {
       const file = JSON.parse(earlier) as HistoryFile;
       const live = new Map(history.sets.map((saved) => [saved.id, saved]));
-      const replacements = entry.targets.filter((item) => changed(item) && settings(item)).map((item) => ({ ...item, restored: digest(item.path) }));
+      const replacements = entry.targets.filter((item) => changed(item) && settings(item)).map((item) => ({ ...item, restored: pluginExpectedDigest(item.path) }));
       const usable = file.sets.filter((item) => fs.existsSync(saves(home, item.id))).map((item) => ({
         ...item,
         targets: (live.get(item.id) ?? item).targets.map((target) => {
           // Rebasing a known safe adjustment must not bless edits that happened outside recorded sets.
-          const restored = replacements.find((one) => one.path === target.path && one.before === target.after)?.restored;
+          const restored = replacements.find((one) => one.path === target.path && (one.before === target.after || (one.beforeJournal !== undefined && one.beforeJournal === target.afterJournal)))?.restored;
           return restored === undefined || !changed(target) ? target : { ...target, after: restored };
         }),
       }));
       const unchanged = JSON.stringify(usable) === JSON.stringify(file.sets);
       atomicWrite(historyPath, unchanged ? earlier : JSON.stringify({ ...file, sets: usable }, null, 2) + "\n", guardHistory);
     }
-  });
+  }, entry.targets.filter(changed).map((item) => [item.path, item.after!] as const));
   if (pluginRecoveryPending(home)) effects.push("Undo finished; the next Packdeck write will retry recovery cleanup.");
   else try {
     fs.rmSync(folder, { recursive: true, force: true });

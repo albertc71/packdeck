@@ -10,7 +10,7 @@ import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
-import { ensurePluginDirectory, pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
+import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, editTomlStringArray, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -144,21 +144,53 @@ export function apply(
       grok.notices.push(`Packdeck could not remove a Grok Build plugin folder it set aside: ${errorMessage(settleError)}`);
     }
   }
-  const commands =
-    options.registerWithCli && options.runner
-      ? [
-          ...registerCodex(home, codexPlace, state, options.runner, profiles, singleSkillSwitch, notices, options.allowRoots, marketplace),
-          ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch),
-          ...released.flatMap(({ command, id, enabled }) =>
-            command === "agy" ? [] : [runAgentCommand(options.runner!, command, ["plugin", enabled ? "enable" : "disable", id])],
-          ),
-        ]
-      : [];
-  if (options.runner && options.registerWithCli) {
-    rememberHomes(state, options.homes);
-    saveState(home, state);
-  }
-  return { clashes: clashes(home, profiles), effects: [...EFFECTS, ...(grok.changed ? [GROK_EFFECT] : []), ...notices, ...foreignNotices, ...grok.notices, ...stillActive(home, options.homes, approvals, inventory, profiles)], commands };
+  const report: ApplyReport = { clashes: clashes(home, profiles), effects: [...EFFECTS, ...(grok.changed ? [GROK_EFFECT] : []), ...notices, ...foreignNotices, ...grok.notices], commands: [] };
+  const audit = (final = false) => report.effects.push(...stillActive(home, options.homes,
+    final ? loadApprovals(home) : approvals, final ? undefined : inventory, final ? loadProfiles(home) : profiles));
+  const { runner } = options;
+  if (options.registerWithCli && runner) {
+    const journal = path.join(home, "state.json");
+    const deferred = pluginWriteActive();
+    let expected = `f:${digest(JSON.stringify(state, null, 2) + "\n")}`;
+    const guard = () => {
+      checkWriteRoute(journal);
+      if (writeDigest(journal) !== expected) throw new PackdeckError("the settings journal changed outside Packdeck during agent registration");
+    };
+    const save = () => {
+      const text = JSON.stringify(state, null, 2) + "\n";
+      atomicWrite(journal, text, deferred ? guard : undefined);
+      expected = `f:${digest(text)}`;
+    };
+    const register = () => {
+      if (deferred) guard();
+      const written = new Set(profiles.map((profile) => JSON.stringify(profile)));
+      const ready = deferred ? loadProfiles(home).filter((profile) => written.has(JSON.stringify(profile))) : profiles;
+      report.commands.push(...registerCodex(codexPlace, state, runner, ready, singleSkillSwitch, notices, options.allowRoots, marketplace, save));
+      report.commands.push(...registerWithAgents(runner, marketplace, ready, state.takeovers, singleSkillSwitch));
+      rememberHomes(state, options.homes);
+      if (!deferred) save();
+    };
+    // Native commands are not part of the reversible write set. Use the last settings write's generated profiles, not
+    // the transient states the operations passed through on the way to committing History.
+    const runRegistration = () => {
+      const firstNotice = notices.length;
+      const firstForeign = foreignNotices.length;
+      try { register(); }
+      finally { report.effects.push(...notices.slice(firstNotice), ...foreignNotices.slice(firstForeign)); }
+    };
+    if (!afterPluginCommit("register agents", () => { runRegistration(); audit(true); })) runRegistration();
+    for (const { command, id, enabled } of released) {
+      // Antigravity is never launched; its copies stay where they are and the audit names them.
+      if (command === "agy") continue;
+      const run = () => {
+        if (deferred && desiredPlugins("claude", loadProfiles(home), loadState(home).takeovers, singleSkillSwitch).has(id)) return;
+        report.commands.push(runAgentCommand(runner, command, ["plugin", enabled ? "enable" : "disable", id]));
+      };
+      if (!afterPluginCommit(`release ${command} ${id}`, run)) run();
+    }
+    if (!deferred) audit();
+  } else audit();
+  return report;
 }
 
 // Notices naming each agent copy that still holds a hook or tool server without a current yes.
@@ -1714,8 +1746,13 @@ export function refreshUndoPlugins(home: string, output: string): string[] {
       } catch { recorded = false; }
     }
     if (recorded && unexpectedPayload(readPayload(source), readPayload(filesSource(expected))).length === 0) continue;
-    if (!profile) throw new PackdeckError(`Undo could not verify the saved plugin ${slot.name} without its profile`);
-    effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output));
+    if (!profile) {
+      replacePluginPath(folder);
+      replacePluginPath(publishedRecord(output, slot.name));
+      effects.push(`Left out the saved plugin ${slot.name}: its profile no longer exists and its hook or tool-server content could not be verified`);
+    } else {
+      effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output));
+    }
   }
   return effects;
 }
@@ -3689,7 +3726,6 @@ function readCodexSettings(place: string, roots: string[]): CodexSettings {
 // place is where this switch wrote Codex's settings: Codex runs there, and its copies there are checked and recorded,
 // however the Codex home is spelled or leads by now.
 function registerCodex(
-  home: string,
   place: string,
   state: StateFile,
   runner: CommandRunner,
@@ -3698,6 +3734,7 @@ function registerCodex(
   notices: string[],
   roots: string[],
   marketplace: string,
+  save: () => void,
 ): ApplyReport["commands"] {
   const desired = desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch);
   const book = state.files[place] ?? (state.files[place] = { path: place, backup: null, created: false, entries: [] });
@@ -3762,9 +3799,12 @@ function registerCodex(
       if (typeof copy === "string" && copy) {
         if (!book.codexInstalls?.includes(id)) book.codexInstalls = [...(book.codexInstalls ?? []), id];
         book.codexCopies = { ...book.codexCopies, [id]: copy };
-        saveState(home, state);
+        save();
       } else {
-        if (copy !== UNCHECKED && book.codexInstalls?.includes(id)) retireCodexInstall(home, state, book, id);
+        if (copy !== UNCHECKED && book.codexInstalls?.includes(id)) {
+          forgetCodexInstall(book, id);
+          save();
+        }
         // An empty listing means Codex left no cached copy at all, which a later switch does not refuse; null means a
         // copy is there but this file system gives it no lasting identity, and UNCHECKED that Packdeck could not read it,
         // both of which a later switch refuses.
@@ -3856,9 +3896,13 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
   return deferred;
 }
 
-function retireCodexInstall(home: string, state: StateFile, book: StateFile["files"][string], id: string): void {
+function forgetCodexInstall(book: FileJournal, id: string): void {
   book.codexInstalls = book.codexInstalls?.filter((item) => item !== id);
   if (book.codexCopies) delete book.codexCopies[id];
+}
+
+function retireCodexInstall(home: string, state: StateFile, book: FileJournal, id: string): void {
+  forgetCodexInstall(book, id);
   saveState(home, state);
 }
 

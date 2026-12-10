@@ -99,6 +99,58 @@ test("consecutive plugin Undos leave the verified native installs and their sett
   assert.equal(fs.readFileSync(config, "utf8"), baseline);
 });
 
+// A whole-set refusal cannot leave a native install that the reversible transaction cannot recover.
+test("a failure saving History leaves native registration unstarted", (t) => {
+  const { homes, config, baseline, commands, engine } = withEngine(t);
+  const pack = engine.add(path.join(fixtures, "matt"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", pack.id, "tdd");
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (path.basename(String(to)) === "plugin-history.json") throw new Error("could not commit History");
+    return rename(from, to);
+  });
+  assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily mix", enabled: true }] }), /could not commit History/);
+  assert.deepEqual(commands, []);
+  assert.equal(engine.plugins.history().sets.length, 0);
+  assert.equal(engine.status().profiles[0].on, false);
+  assert.equal(fs.readFileSync(config, "utf8"), baseline);
+  assert.ok(!fs.existsSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix")));
+});
+
+// The agent can write settings as it installs. Those bytes are not part of Apply's reversible replacements.
+test("a post-commit native install remains owned even when a later command stops and changes settings", (t) => {
+  const line = 'model_reasoning_effort = "high"\n';
+  const context = withEngine(t, (args) => {
+    if (args[1] !== "add" || args[2] !== "pd-matt-pocock@packdeck") return undefined;
+    fs.writeFileSync(context.config, line + fs.readFileSync(context.config, "utf8"));
+    throw new Error("second registration stopped");
+  });
+  const { homes, config, commands, engine } = context;
+  const pack = engine.add(path.join(fixtures, "matt"));
+  for (const [name, skill] of [["Daily mix", "tdd"], ["Matt Pocock", "grill-with-docs"]]) {
+    engine.createProfile(name);
+    engine.addToProfile(name, pack.id, skill);
+  }
+  const result = engine.plugins.apply({ operations: [
+    { op: "switch", id: "profile:Daily mix", enabled: true },
+    { op: "switch", id: "profile:Matt Pocock", enabled: true },
+  ] });
+  assert.ok(result.effects.some((effect) => /Apply committed.*second registration stopped/.test(effect)), result.effects.join("\n"));
+  assert.equal(engine.plugins.history().sets[0].id, result.id);
+  assert.ok(engine.status().profiles.every(({ on }) => on));
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix");
+  assert.ok(fs.existsSync(cache));
+  const edited = fs.readFileSync(config);
+  assert.throws(() => engine.plugins.undo(result.id), /config\.toml changed after this set/);
+  assert.deepEqual(fs.readFileSync(config), edited);
+  commands.length = 0;
+  engine.restore();
+  assert.deepEqual(commands, [["plugin", "remove", "pd-daily-mix@packdeck"]]);
+  assert.ok(!fs.existsSync(cache));
+  assert.ok(fs.readFileSync(config, "utf8").includes(line.trimEnd()));
+});
+
 // The mixed-set decision does not permit Undo to re-enable a native copy left stale by a failed refresh.
 test("mixed Undo restores the profile but leaves a stale cached Codex plugin disabled", (t) => {
   let refresh = true;

@@ -10,15 +10,27 @@ function stat(file: string): fs.Stats | undefined {
   return fs.lstatSync(file, { throwIfNoEntry: false });
 }
 
-export function writeDigest(file: string): string {
+type Tree = string | Map<string, Tree>;
+
+function readTree(file: string): Tree {
   const info = stat(file);
   if (!info) return ABSENT;
   const hash = createHash("sha256");
   if (info.isSymbolicLink()) return `l:${hash.update(fs.readlinkSync(file)).digest("hex")}`;
   if (info.isFile()) return `f:${hash.update(fs.readFileSync(file)).digest("hex")}`;
   if (!info.isDirectory()) throw new Error(`Packdeck cannot verify the file type at ${file}`);
-  for (const name of fs.readdirSync(file).sort()) hash.update(`${name}\0${writeDigest(path.join(file, name))}\0`);
+  return new Map(fs.readdirSync(file).map((name) => [name, readTree(path.join(file, name))]));
+}
+
+function treeDigest(tree: Tree): string {
+  if (typeof tree === "string") return tree;
+  const hash = createHash("sha256");
+  for (const name of [...tree.keys()].sort()) hash.update(`${name}\0${treeDigest(tree.get(name)!)}\0`);
   return `d:${hash.digest("hex")}`;
+}
+
+export function writeDigest(file: string): string {
+  return treeDigest(readTree(file));
 }
 
 function samePath(a: string, b: string): boolean {
@@ -34,7 +46,7 @@ export function checkWriteRoute(file: string): void {
   }
 }
 
-type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; returnTo?: string };
+type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; returnTo?: string; disposing?: Partial<Record<"backup" | "discard", string>> };
 
 function node(file: string): string | null {
   const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
@@ -45,8 +57,60 @@ type Pending = { version: 1; phase: "writing" | "committed"; steps: Step[] };
 const pendingPath = (home: string) => path.join(home, ".plugin-write.json");
 export const pluginRecoveryPending = (home: string) => stat(pendingPath(home)) !== undefined;
 
-let current: { home: string; pending: Pending; expected: Map<string, string> } | undefined;
+let current: { home: string; pending: Pending; expected: Map<string, Tree>; afterCommit: Map<string, () => void> } | undefined;
 export const pluginWriteActive = () => current !== undefined;
+
+export function afterPluginCommit(key: string, run: () => void): boolean {
+  if (!current) return false;
+  current.afterCommit.set(key, run);
+  return true;
+}
+
+function childrenOf(root: string, file: string): string[] | null {
+  const rel = path.relative(root, file);
+  if (rel === "") return [];
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+  return rel.split(path.sep);
+}
+
+function childKey(tree: Map<string, Tree>, part: string): string {
+  return tree.has(part) || process.platform !== "win32" ? part : [...tree.keys()].find((name) => samePath(name, part)) ?? part;
+}
+
+function subtree(tree: Tree, parts: string[]): Tree {
+  for (const part of parts) {
+    if (typeof tree === "string") return ABSENT;
+    tree = tree.get(childKey(tree, part)) ?? ABSENT;
+  }
+  return tree;
+}
+
+function withReplacement(tree: Tree, parts: string[], replacement: Tree): Tree {
+  if (parts.length === 0) return replacement;
+  const copy = new Map(typeof tree === "string" ? [] : tree);
+  const key = childKey(copy, parts[0]);
+  if (parts.length === 1 && replacement === ABSENT) copy.delete(key);
+  else copy.set(key, withReplacement(copy.get(key) ?? ABSENT, parts.slice(1), replacement));
+  return copy;
+}
+
+function checkedTree(file: string, hash: string): Tree {
+  checkWriteRoute(file);
+  const tree = readTree(file);
+  if (treeDigest(tree) !== hash) throw new Error(`${file} changed while Packdeck prepared the set`);
+  return tree;
+}
+
+export function watchPluginCopy(file: string, hash: string): void {
+  current?.expected.set(path.resolve(file), checkedTree(file, hash));
+}
+
+// History takes its ending state from the initial tree plus the replacements we made, not a rescan of the live files.
+export function pluginExpectedDigest(file: string): string {
+  const tree = current?.expected.get(path.resolve(file));
+  if (tree === undefined) throw new Error(`Packdeck did not track ${file} in this set`);
+  return treeDigest(tree);
+}
 
 function save(home: string, pending: Pending): void {
   const file = pendingPath(home);
@@ -78,9 +142,22 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   checkWriteRoute(file);
   if (source !== undefined) checkWriteRoute(source);
   const old = writeDigest(file);
-  const expected = options.expected ?? current.expected.get(file);
-  if (expected !== undefined && old !== expected) throw new Error(`${file} no longer matches the checked contents`);
-  const next = source === undefined ? ABSENT : writeDigest(source);
+  if (options.expected !== undefined && old !== options.expected) throw new Error(`${file} no longer matches the checked contents`);
+  const replacement = source === undefined ? ABSENT : readTree(source);
+  const next = treeDigest(replacement);
+  const trackedSource = source === undefined ? undefined : current.expected.get(path.resolve(source));
+  if (trackedSource !== undefined && treeDigest(trackedSource) !== next) throw new Error(`${source} no longer matches the checked contents`);
+  const updates = new Map<string, Tree>();
+  for (const [root, tree] of current.expected) {
+    const parts = childrenOf(root, file);
+    if (parts !== null) {
+      if (treeDigest(subtree(tree, parts)) !== old) throw new Error(`${file} no longer matches the checked contents`);
+      updates.set(root, withReplacement(tree, parts, replacement));
+    } else {
+      const below = childrenOf(file, root);
+      if (below !== null) updates.set(root, subtree(replacement, below));
+    }
+  }
   if (source !== undefined && next === ABSENT) throw new Error(`the replacement for ${file} is missing`);
   if (old === next && (source === undefined || old.startsWith("f:"))) {
     if (source !== undefined) fs.unlinkSync(source);
@@ -113,7 +190,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   if (source !== undefined) fs.renameSync(source, file);
   step.phase = "applied";
   save(current.home, current.pending);
-  if (current.expected.has(file)) current.expected.set(file, next);
+  for (const [root, tree] of updates) current.expected.set(root, tree);
 }
 
 export function ensurePluginDirectory(directory: string): void {
@@ -140,8 +217,8 @@ function restore(step: Step, record: () => void): void {
   const now = writeDigest(file);
   const identity = node(file);
   const savedNode = node(backup);
-  const sameBackup = old !== ABSENT && writeDigest(backup) === old && (!parked || savedNode === step.oldNode);
   if (now === old && (identity === step.oldNode || (!parked && savedNode === null))) return;
+  const sameBackup = old !== ABSENT && writeDigest(backup) === old && (!parked || savedNode === step.oldNode);
   const inTransit = now === ABSENT && parked && sameBackup && step.phase !== "applied";
   if ((now !== next || identity !== step.nextNode) && !inTransit) throw new Error(`${file} changed outside Packdeck; its recovery copy was kept`);
   if (old !== ABSENT && !sameBackup) throw new Error(`the recovery copy for ${file} is missing or changed`);
@@ -155,6 +232,25 @@ function restore(step: Step, record: () => void): void {
     fs.renameSync(file, retired);
   }
   if (old !== ABSENT) fs.renameSync(backup, file);
+}
+
+function dispose(step: Step, kind: "backup" | "discard", record: () => void): void {
+  const place = kind === "backup" ? step.backup : `${step.backup}.discard`;
+  if (!stat(place)) return;
+  checkWriteRoute(place);
+  const identity = node(place);
+  const checked = step.disposing?.[kind];
+  const expected = kind === "backup" ? step.old : step.next;
+  const expectedNode = kind === "backup" ? step.oldNode : step.nextNode;
+  if (checked !== undefined ? identity !== checked : writeDigest(place) !== expected || identity !== expectedNode) {
+    throw new Error(`Packdeck cannot verify the retired ${kind} for ${step.file}`);
+  }
+  // Once recursive deletion starts, only the root's identity can still be checked on a retry.
+  if (checked === undefined && identity !== null && stat(place)?.isDirectory()) {
+    (step.disposing ??= {})[kind] = identity;
+    record();
+  }
+  removeTree(place, true);
 }
 
 export function recoverPluginWrites(home: string): void {
@@ -172,18 +268,10 @@ export function recoverPluginWrites(home: string): void {
     const historyCopy = (place: string) => /^plugin-history[\\/]set-[a-z0-9]+-[a-z0-9]+[\\/]before[\\/]generated$/.test(path.relative(home, place));
     const ordinary = /^\.plugin-backup-[0-9a-f-]{36}$/.test(path.basename(step.backup)) && [home, path.dirname(step.file)].some((root) => samePath(path.dirname(step.backup), root));
     if (!path.isAbsolute(step.file) || !(step.retain ? historyCopy(step.backup) : ordinary) || (step.returnTo !== undefined && !historyCopy(step.returnTo))) throw new Error("Packdeck cannot locate a pending plugin recovery copy");
-    if (pending.phase === "writing") restore(step, () => save(home, pending));
-    checkWriteRoute(step.backup);
-    const backup = writeDigest(step.backup);
-    if (backup !== ABSENT && !(pending.phase === "committed" && step.retain)) {
-      if (backup !== step.old) throw new Error(`the recovery copy for ${step.file} changed outside Packdeck`);
-      removeTree(step.backup, true);
-    }
-    const discard = `${step.backup}.discard`;
-    if (stat(discard)) {
-      if (step.phase !== "restoring" || node(discard) !== step.nextNode) throw new Error(`Packdeck cannot verify the retired replacement for ${step.file}`);
-      removeTree(discard, true);
-    }
+    const record = () => save(home, pending);
+    if (pending.phase === "writing") restore(step, record);
+    if (!(pending.phase === "committed" && step.retain)) dispose(step, "backup", record);
+    if (step.phase === "restoring") dispose(step, "discard", record);
     pending.steps.pop();
     save(home, pending);
   }
@@ -191,12 +279,15 @@ export function recoverPluginWrites(home: string): void {
 }
 
 // The caller holds the library write lock for the entire transaction and recovery.
-export function withPluginWrites<T>(home: string, action: () => T, expected: Iterable<readonly [string, string]> = []): T {
+export function withPluginWrites<T>(home: string, action: () => T, expected: Iterable<readonly [string, string]> = [], nativeFailure?: (error: unknown) => void): T {
   if (current) throw new Error("a plugin write is already active");
   home = fs.realpathSync.native(home);
   recoverPluginWrites(home);
   const pending: Pending = { version: 1, phase: "writing", steps: [] };
-  current = { home, pending, expected: new Map([...expected].map(([file, hash]) => [path.resolve(file), hash])) };
+  const trees = new Map<string, Tree>();
+  for (const [file, hash] of expected) trees.set(path.resolve(file), checkedTree(file, hash));
+  const afterCommit = new Map<string, () => void>();
+  current = { home, pending, expected: trees, afterCommit };
   let result: T;
   try {
     result = action();
@@ -212,5 +303,10 @@ export function withPluginWrites<T>(home: string, action: () => T, expected: Ite
     current = undefined;
   }
   try { recoverPluginWrites(home); } catch { /* The next locked write finishes cleanup; the change was committed. */ }
+  try {
+    for (const run of afterCommit.values()) run();
+  } catch (error) {
+    nativeFailure?.(error);
+  }
   return result;
 }

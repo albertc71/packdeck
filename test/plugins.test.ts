@@ -10,6 +10,7 @@ import { openEngine, type EngineOptions } from "../src/engine.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { builtins, loadPlugins, parseChangeSet, PLUGINS_FILE } from "../src/plugins.ts";
 import { getPrompt } from "../src/prompts.ts";
+import { quarantineSkill } from "../src/quarantine.ts";
 import { PackdeckError } from "../src/store.ts";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -574,6 +575,76 @@ test("rollback preserves agent settings an external edit changed before the guar
   assert.deepEqual(tree(dir), { ...before, "codex/config.toml": createHash("sha256").update(edited).digest("hex") });
 });
 
+// The approved Undo protects work made even before the just-applied set has reached History.
+test("Undo refuses an edit after Apply's last write to a settings file or a generated folder", (t) => {
+  for (const target of ["settings", "generated"]) {
+    const later = target === "settings" ? '{"model":"sonnet"}\n' : "# Notes kept beside the generated plugin\n";
+    let edited: string;
+    const { dir, home, config, engine } = scratch(t, { beforeWrite(file) {
+      if (path.basename(file) === "config.toml") fs.writeFileSync(edited, later);
+    } });
+    edited = target === "settings" ? path.join(config.homes.claude, "settings.json")
+      : path.join(home, "generated", "marketplace", "plugins", "pd-daily", "notes.md");
+    addPack(engine, "matt");
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", "matt", "tdd");
+    const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
+    assert.ok(engine.status().profiles[0].on);
+    const beforeUndo = tree(dir);
+    refusal(() => engine.plugins.undo(set.id), /changed after this set/);
+    assert.equal(fs.readFileSync(edited, "utf8"), later);
+    assert.deepEqual(tree(dir), beforeUndo);
+  }
+});
+
+test("Undo leaves a settings file the set never wrote alone", (t) => {
+  const later = '{"exclude":["old-skill"]}\n';
+  let untouched: string;
+  const { config, engine } = scratch(t, { beforeWrite(file) {
+    if (path.basename(file) === "config.toml") {
+      fs.mkdirSync(path.dirname(untouched), { recursive: true });
+      fs.writeFileSync(untouched, later);
+    }
+  } });
+  untouched = path.join(config.homes.gemini, "skills.json");
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
+  engine.plugins.undo(set.id);
+  assert.equal(engine.status().profiles[0].on, false);
+  assert.equal(fs.readFileSync(untouched, "utf8"), later);
+});
+
+// A committed set remains in History and cannot leave unrelated writes blocked by an interrupted deletion.
+test("the next locked write finishes a committed backup deletion that stopped partway", (t) => {
+  const { home, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  engine.on("Daily");
+  const rm = fs.rmSync;
+  let interrupted: string | undefined;
+  t.mock.method(fs, "rmSync", (file: fs.PathLike, options: fs.RmOptions) => {
+    const place = String(file);
+    const manifest = path.join(place, ".codex-plugin", "plugin.json");
+    if (!interrupted && path.basename(place).startsWith(".plugin-backup-") && fs.existsSync(manifest)) {
+      rm(manifest);
+      interrupted = place;
+      throw new Error("stop after clearing only part of the backup");
+    }
+    rm(file, options);
+  });
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
+  assert.ok(interrupted && fs.existsSync(interrupted));
+  assert.equal(engine.plugins.history().sets[0].id, set.id);
+  engine.createProfile("Later");
+  assert.ok(!fs.existsSync(interrupted));
+  assert.ok(!fs.existsSync(path.join(home, ".plugin-write.json")));
+  assert.equal(engine.plugins.history().sets[0].id, set.id);
+  assert.deepEqual(engine.status().profiles.map(({ name, on }) => [name, on]), [["Daily", false], ["Later", false]]);
+});
+
 // Undo checks the route as well as the bytes; a linked replacement of an agent home is not the recorded place.
 test("Undo refuses a redirected settings directory even when the bytes still match", (t) => {
   const { dir, engine, config } = scratch(t);
@@ -606,6 +677,50 @@ test("preflight refuses an occupied quarantine destination and a second use of o
   assert.match(check.refusals[1].text, /already exists/);
   refusal(() => engine.plugins.apply(set), /already saved/);
   assert.deepEqual(tree(dir), start);
+});
+
+function quarantineTdd(dir: string, home: string, engine: Engine) {
+  const pack = engine.list().packs.find(({ id }) => id === "matt")!;
+  const skill = pack.skills.find(({ name }) => name === "tdd")!;
+  const original = path.join(dir, "skills", "claude", "tdd");
+  fs.cpSync(skill.directory, original, { recursive: true });
+  return quarantineSkill(home, { ...skill, directory: original, rootId: "claude", relativePath: "tdd" }, [], [dir]);
+}
+
+// Whole-set Check includes the saved skill's integrity, not just its presence.
+test("Check refuses a quarantined copy that no longer matches the recorded skill", (t) => {
+  const { dir, home, engine } = scratch(t);
+  addPack(engine, "matt");
+  const entry = quarantineTdd(dir, home, engine);
+  fs.appendFileSync(path.join(entry.quarantinePath, "SKILL.md"), "\nA later edit.\n");
+  const set = { operations: [{ op: "add", id: "profile:Early" }, { op: "remove", id: "pack:matt" }] };
+  const before = tree(dir);
+  const checked = engine.plugins.check(set);
+  assert.deepEqual(checked.refusals.map(({ n }) => n), [2]);
+  refusal(() => engine.plugins.apply(set), /no longer matches the recorded skill/);
+  assert.deepEqual(tree(dir), before);
+});
+
+// The same step text must not approve a write to a different destination.
+test("Apply binds a quarantine removal to the checked restore location", (t) => {
+  const { dir, home, engine } = scratch(t);
+  addPack(engine, "matt");
+  const entry = quarantineTdd(dir, home, engine);
+  const set = { operations: [{ op: "remove", id: "pack:matt" }] };
+  const earlier = engine.plugins.check(set);
+  assert.equal(earlier.ok, true);
+  assert.ok(earlier.steps[0].text.includes(entry.originalPath));
+  const originalPath = path.join(dir, "skills", "claude", "also-tdd");
+  const quarantinePath = `${entry.quarantinePath}-other`;
+  fs.cpSync(entry.quarantinePath, quarantinePath, { recursive: true });
+  const manifest = path.join(home, "disabled", "manifest.json");
+  for (const replacement of [{ originalPath }, { quarantinePath }]) {
+    fs.writeFileSync(manifest, JSON.stringify([{ ...entry, ...replacement }]));
+    assert.equal(engine.plugins.check(set).ok, true);
+    const before = tree(dir);
+    refusal(() => engine.plugins.apply(set, earlier.digest), /differs from what was shown/);
+    assert.deepEqual(tree(dir), before);
+  }
 });
 
 // Intent: "names exist or are added earlier ... one refusal refuses the set", for what the profile commands refuse.
@@ -739,6 +854,34 @@ test("Undo restores a mixed removal and active-profile edit without re-enabling 
   for (const { id } of [hook, server]) assert.equal(parts().find((part) => part.id === id)?.status, "needs-yes");
   assert.ok(!fs.existsSync(hookFile), "no Claude Code hooks were restored");
   assert.ok(!fs.existsSync(serverFile), "no Claude Code tool servers were restored");
+});
+
+// The captain's mixed Undo also restores both changes when the saved tree contains output for a deleted profile.
+test("mixed Undo keeps stale output from a deleted profile out of the marketplace", (t) => {
+  const { home, engine } = scratch(t);
+  const pack = engine.add(path.join(fixtures, "toolkit"));
+  for (const name of ["Daily", "Retired"]) {
+    engine.createProfile(name);
+    engine.addToProfile(name, pack.id);
+  }
+  engine.on("Daily");
+  const part = engine.parts().find((item) => "hash" in item && item.label === "hook on PostToolUse matching Edit|Write");
+  assert.ok(part && "hash" in part);
+  engine.allowPart(part.id, part.hash);
+  const retired = path.join(home, "generated", "marketplace", "plugins", "pd-retired");
+  engine.plugins.apply({ operations: [{ op: "remove", id: "profile:Retired" }] });
+  engine.denyPart(part.id);
+  assert.match(fs.readFileSync(path.join(retired, "hooks", "hooks.json"), "utf8"), /PostToolUse/);
+  const daily = engine.status().profiles[0];
+  const set = engine.plugins.apply({ operations: [
+    { op: "remove-member", profile: "profile:Daily", pack: `pack:${pack.id}` },
+    { op: "remove", id: `pack:${pack.id}` },
+  ] });
+  engine.plugins.undo(set.id);
+  assert.deepEqual(engine.status().profiles, [daily]);
+  assert.ok(engine.list().packs.some(({ id }) => id === pack.id));
+  assert.ok(!fs.existsSync(retired));
+  assert.equal(engine.parts().find(({ id }) => id === part.id)?.status, "needs-yes");
 });
 
 // The bytes are not enough for Restore: the generated folder must still be the one its ownership record identifies.

@@ -19,6 +19,8 @@ export interface Target {
 export interface Saved extends Target {
   before: string;
   after?: string;
+  beforeJournal?: string;
+  afterJournal?: string;
   link?: string;
 }
 
