@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { skillRootMeta } from "./paths.ts";
 import { loadQuarantine, loadSwitches } from "./store.ts";
-import { assignmentValue, skillsConfigValue } from "./toml-edit.ts";
+import { skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
 import type {
   HarnessId,
   HarnessSkillState,
@@ -31,6 +31,9 @@ const HARNESS_DISPLAY: Record<HarnessId, string> = {
   grok: "Grok",
   cursor: "Cursor",
   pi: "Pi",
+  copilot: "Copilot",
+  kimi: "Kimi",
+  opencode: "OpenCode",
   custom: "Custom",
 };
 
@@ -76,6 +79,7 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
   const codexText = readIf(path.join(homes.codex, "config.toml"));
   const geminiExcludes = readGeminiExcludes(path.join(homes.gemini, "skills.json"));
   const grokDisabled = readGrokDisabled(path.join(homes.grok, "config.toml"));
+  const piExcluded = readPiExcluded(homes.pi ? path.join(homes.pi, "settings.json") : "");
   const switches = loadSwitches(home);
   const quarantine = loadQuarantine(home);
   const quarantineByKey = new Map(quarantine.map((entry) => [skillKey(entry.packId, entry.relativePath), entry]));
@@ -110,6 +114,7 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
         codexText,
         geminiExcludes,
         grokDisabled,
+        piExcluded,
         switches,
       }),
     );
@@ -142,7 +147,8 @@ function evaluateHarnessState(ctx: {
   claudeOverrides: Record<string, unknown>;
   codexText: string;
   geminiExcludes: string[];
-  grokDisabled: Set<string>;
+  grokDisabled: { disabled: Set<string>; ignored: Set<string> };
+  piExcluded: Set<string>;
   switches: SkillSwitch[];
 }): HarnessSkillState {
   const { harness, harnesses, usesConfig, skill, relativePath, folderName, quarantinedEntry, linkedBy, hasNested } = ctx;
@@ -231,14 +237,39 @@ function evaluateHarnessState(ctx: {
   }
 
   if (harness === "grok") {
-    if (ctx.grokDisabled.has(skill.name) || ctx.grokDisabled.has(folderName)) {
+    // The switch writes and removes the skill's name in [skills].disabled, so only that spelling is offered as a switch;
+    // a folder-name match, a folder spelling beside the name, or a skill also listed in ignore, is shown off and left to
+    // the person.
+    const named = (set: Set<string>) => set.has(skill.name) || set.has(folderName);
+    const inName = ctx.grokDisabled.disabled.has(skill.name);
+    if (inName && (folderName === skill.name || !ctx.grokDisabled.disabled.has(folderName)) && !named(ctx.grokDisabled.ignored) && usesConfig) {
+      const ours = hasPackdeckSwitch("grok");
       return {
         harness,
-        status: "off-external",
-        detail: "Disabled in Grok config.toml",
-        canToggle: false,
+        status: ours ? "off-packdeck" : "off-external",
+        detail: ours ? "Disabled in Grok config.toml" : "Disabled externally in Grok config.toml",
+        canToggle: true,
+        mode: "config",
       };
     }
+    if (named(ctx.grokDisabled.ignored) || named(ctx.grokDisabled.disabled)) {
+      return { harness, status: "off-external", detail: "Disabled in Grok config.toml", canToggle: false };
+    }
+    if (usesConfig) return { harness, status: "on", canToggle: true, mode: "config" };
+  }
+
+  if (harness === "pi" && usesConfig) {
+    if (ctx.piExcluded.has(normalizePath(skill.directory))) {
+      const ours = hasPackdeckSwitch("pi");
+      return {
+        harness,
+        status: ours ? "off-packdeck" : "off-external",
+        detail: ours ? "Excluded in Pi settings.json" : "Excluded externally in Pi settings.json",
+        canToggle: true,
+        mode: "config",
+      };
+    }
+    return { harness, status: "on", canToggle: true, mode: "config" };
   }
 
   return quarantineState(harness, harnesses, skill, linkedBy, hasNested);
@@ -310,19 +341,27 @@ function readGeminiExcludes(file: string): string[] {
   }
 }
 
-function readGrokDisabled(file: string): Set<string> {
+function readGrokDisabled(file: string): { disabled: Set<string>; ignored: Set<string> } {
   const text = readIf(file);
-  if (!text.trim()) return new Set();
-  const out = new Set<string>();
-  for (const key of ["disabled", "ignore"]) {
-    const raw = assignmentValue(text, "[skills]", key);
-    if (raw === "absent" || !raw.startsWith("[")) continue;
-    for (const match of raw.matchAll(/"((?:\\.|[^"\\])*)"|'([^']*)'/g)) {
-      const value = match[1] !== undefined ? JSON.parse(`"${match[1]}"`) : match[2];
-      if (typeof value === "string") out.add(value);
-    }
+  const out = { disabled: new Set<string>(), ignored: new Set<string>() };
+  if (!text.trim()) return out;
+  for (const [key, set] of [["disabled", out.disabled], ["ignore", out.ignored]] as const) {
+    for (const { value } of tomlStringArrayItems(text, "skills", key)) set.add(value);
   }
   return out;
+}
+
+// Pi's settings.json skills list switches a skill off with a "-<folder>" entry.
+function readPiExcluded(file: string): Set<string> {
+  const text = file ? readIf(file) : "";
+  if (!text.trim()) return new Set();
+  try {
+    const parsed = JSON.parse(text) as { skills?: unknown };
+    const list = Array.isArray(parsed?.skills) ? parsed.skills : [];
+    return new Set(list.filter((item): item is string => typeof item === "string" && item.startsWith("-")).map((item) => normalizePath(item.slice(1))));
+  } catch {
+    return new Set();
+  }
 }
 
 function escapeRegex(value: string): string {
@@ -333,7 +372,7 @@ export function isExactExcludeMatch(pattern: string, folderName: string): boolea
   return pattern === folderName || pattern === `^${escapeRegex(folderName)}$`;
 }
 
-function normalizePath(target: string): string {
+export function normalizePath(target: string): string {
   const resolved = path.resolve(target);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }

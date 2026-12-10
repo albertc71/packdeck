@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
+import { tomlStringArrayItems } from "../src/toml-edit.ts";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const fixtures = path.join(root, "test", "fixtures");
@@ -70,25 +71,27 @@ test("packSwitch toggles installed:grok via lossless quarantine, protects .syste
   // Grok pack off/on via packSwitch
   engine.packSwitch("installed:grok", false);
   let inv = engine.installed({ harness: "grok" });
-  assert.equal(inv.every((i) => i.states.every((s) => s.status === "quarantined")), true);
-  assert.equal(fs.existsSync(path.join(dir, "skills", "grok", "g-one")), false);
-  // Grok config.toml remains untouched
-  assert.equal(
-    fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"),
-    fs.readFileSync(path.join(fixtures, "settings", "grok-config.toml"), "utf8"),
-  );
+  // Grok switches by name in its own config, so the folders stay where they are.
+  assert.equal(inv.every((i) => i.states.every((s) => s.status === "off-packdeck" && s.mode === "config")), true);
+  assert.equal(fs.existsSync(path.join(dir, "skills", "grok", "g-one")), true);
+  const grokConfig = path.join(homes.grok, "config.toml");
+  const disabled = tomlStringArrayItems(fs.readFileSync(grokConfig, "utf8"), "skills", "disabled").map((item) => item.value);
+  assert.deepEqual(disabled.sort(), ["g-one", "g-two"]);
 
   engine.packSwitch("installed:grok", true);
   inv = engine.installed({ harness: "grok" });
   assert.equal(inv.every((i) => i.states.every((s) => s.status === "on")), true);
-  assert.equal(fs.existsSync(path.join(dir, "skills", "grok", "g-one")), true);
+  assert.deepEqual(tomlStringArrayItems(fs.readFileSync(grokConfig, "utf8"), "skills", "disabled"), []);
+  engine.restore();
+  assert.equal(fs.readFileSync(grokConfig, "utf8"), fs.readFileSync(path.join(fixtures, "settings", "grok-config.toml"), "utf8"));
 
   // Codex pack off protects .system skill
   engine.packSwitch("installed:codex", false);
   const codexInv = engine.installed({ harness: "codex" });
   const cOne = codexInv.find((i) => i.name === "c-one")!;
   const sysOne = codexInv.find((i) => i.name === "sys-one")!;
-  assert.equal(cOne.states[0].status, "off-packdeck");
+  // Kimi reads Codex's folder too, so the folder itself moves aside for both.
+  assert.equal(cOne.states[0].status, "quarantined");
   assert.equal(sysOne.states[0].status, "on");
 
   // panel-requests packdeck.pack.switch
@@ -114,9 +117,11 @@ test("packSwitch toggles installed:grok via lossless quarantine, protects .syste
     PACKDECK_PI_SKILLS: path.join(dir, "skills", "pi"),
   };
   execFileSync(process.execPath, ["--experimental-strip-types", cli, "pack", "off", "installed:grok", "--json"], { env, encoding: "utf8" });
-  assert.equal(fs.existsSync(path.join(dir, "skills", "grok", "g-two")), false);
+  assert.equal(fs.existsSync(path.join(dir, "skills", "grok", "g-two")), true);
+  assert.ok(tomlStringArrayItems(fs.readFileSync(grokConfig, "utf8"), "skills", "disabled").some((item) => item.value === "g-two"));
   execFileSync(process.execPath, ["--experimental-strip-types", cli, "pack", "on", "installed:grok", "--json"], { env, encoding: "utf8" });
   assert.equal(fs.existsSync(path.join(dir, "skills", "grok", "g-two")), true);
+  assert.deepEqual(tomlStringArrayItems(fs.readFileSync(grokConfig, "utf8"), "skills", "disabled"), []);
 });
 
 // Intent: Formal verification property test — packSwitch atomically toggles all non-system toggleable skills,
@@ -173,7 +178,8 @@ test("property: packSwitch toggles non-system skills atomically and protects .sy
       for (const item of items) {
         if (item.system) {
           if (!targetEnabled) {
-            assert.equal(item.states.every((s) => s.status === "on"), true, `case ${c}: .system skill ${item.name} protected`);
+            // Kimi reads Codex's folder too and cannot move a built-in skill, so its state is read-only, never off.
+            assert.equal(item.states.every((s) => s.status === "on" || s.status === "read-only"), true, `case ${c}: .system skill ${item.name} protected`);
           }
         } else {
           const expectedOn = targetEnabled;

@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import { openEngine, type EngineOptions } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
-import { EFFECTS } from '../src/apply.ts';
+import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from '../src/claude-code.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
 
@@ -188,7 +188,7 @@ test('restore shows the reload guidance', async t => {
   const { doc, button, nav, tick } = await setup(t);
   nav('settings'); button('Restore settings').click(); button('Confirm restore').click(); await tick();
   const chips = [...doc.querySelectorAll('#messages .info .chip')].map(chip => `${chip.firstChild?.textContent}: ${chip.getAttribute('title')}`);
-  assert.deepEqual(chips, EFFECTS.filter(effect => !effect.startsWith('Grok Build: ')));
+  assert.deepEqual(chips, EFFECTS);
   button('Dismiss reload notice').click();
   assert.ok(!doc.querySelector('#messages .info'), 'no reload notice');
 });
@@ -238,7 +238,7 @@ test('switching keeps agent warnings out of the reload chips', async t => {
   doc.querySelector<HTMLButtonElement>('[aria-label="Refresh"]')!.click(); await tick();
   row('Daily').closest('li')!.querySelector<HTMLButtonElement>('[role=switch]')!.click(); await tick();
   const chips = [...doc.querySelectorAll('#messages .info .chip')].map(chip => `${chip.firstChild?.textContent}: ${chip.getAttribute('title')}`);
-  assert.deepEqual(chips, EFFECTS.filter(effect => !effect.startsWith('Grok Build: ')));
+  assert.deepEqual(chips, [...EFFECTS, GROK_EFFECT]);
   assert.equal(doc.querySelector('#messages .notice:not(.info):not(.warn):not(.error) .text')?.textContent, warning);
 });
 
@@ -514,16 +514,16 @@ for (const action of ['Scan', 'Add'] as const) {
 }
 
 // Intent: PACK-81 Part 1 — remove purple border/halo, show harness SVG icons beside clean names, search by harness/dot-folder/id,
-// master switches on Library rows/header/All off and Profiles All profiles off/per-pack switches, and unlock .grok quarantine.
+// master switches on Library rows/header/All off and Profiles All profiles off/per-pack switches, and unlock Grok's settings switch.
 test('Library shows harness icons without purple stripe or Installed badge, matches dot-folders, and toggles packs and profiles', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-part1-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const skillRoots = [
-    { id: 'claude', path: path.join(dir, 'skills', 'claude'), harnesses: ['claude', 'grok'] as const, configHarnesses: ['claude'] as const },
+    { id: 'claude', path: path.join(dir, 'skills', 'claude'), harnesses: ['claude', 'grok'] as const, configHarnesses: ['claude', 'grok'] as const },
     { id: 'codex', path: path.join(dir, 'skills', 'codex'), harnesses: ['codex'] as const, configHarnesses: ['codex'] as const },
     { id: 'gemini', path: path.join(dir, 'skills', 'gemini'), harnesses: ['antigravity'] as const, configHarnesses: ['antigravity'] as const },
-    { id: 'grok', path: path.join(dir, 'skills', 'grok'), harnesses: ['grok'] as const, configHarnesses: [] as const },
-    { id: 'agents', path: path.join(dir, 'skills', 'agents'), harnesses: ['codex', 'antigravity', 'grok'] as const, configHarnesses: ['codex'] as const },
+    { id: 'grok', path: path.join(dir, 'skills', 'grok'), harnesses: ['grok'] as const, configHarnesses: ['grok'] as const },
+    { id: 'agents', path: path.join(dir, 'skills', 'agents'), harnesses: ['codex', 'antigravity', 'grok'] as const, configHarnesses: ['codex', 'grok', 'pi'] as const },
   ];
   const homes = {
     packdeck: path.join(dir, 'packdeck'),
@@ -613,14 +613,15 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
   assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent), ['Grok Build']);
   type(search, '');
 
-  // Grok Build switch is unlocked in Library and toggles via quarantine
+  // Grok Build switch is unlocked in Library and switches by Grok's own settings, leaving the folder in place
   const grokRow = [...doc.querySelectorAll('.list .row-main')].find(n => n.querySelector('b')?.textContent === 'Grok Build') as HTMLButtonElement;
   grokRow.click();
   const grokSwitch = doc.querySelector<HTMLButtonElement>('.detail-head button[role="switch"]')!;
   assert.equal(grokSwitch.disabled, false);
   grokSwitch.click();
   await tick();
-  assert.equal(fs.existsSync(path.join(dir, 'skills', 'grok', 'grok-skill')), false);
+  assert.equal(fs.existsSync(path.join(dir, 'skills', 'grok', 'grok-skill')), true, 'the folder is not moved');
+  assert.match(fs.readFileSync(path.join(dir, 'grok', 'config.toml'), 'utf8'), /disabled = \[[^\]]*"grok-skill"/);
 
   // Library All off turns off remaining non-system skills while protecting .system
   doc.querySelector<HTMLButtonElement>('[data-focus-key="library-all-off"]')!.click();
