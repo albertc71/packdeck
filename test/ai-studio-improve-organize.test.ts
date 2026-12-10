@@ -406,7 +406,8 @@ test("Organizer handles a queued Cancel during reply publication without keeping
   const shown = await engine.organizerRequest();
   const answer = { tags: [{ id: Object.keys(shown.ids)[0], add: ["testing"] }], duplicates: [], drift: [] };
   fs.writeFileSync(replyFile, JSON.stringify(answer));
-  const panel = createPanelRequests(engine);
+  const programStates: boolean[] = [];
+  const panel = createPanelRequests(engine, { programs: (running) => programStates.push(running) });
   const send = "cancel-publication";
   const { port1, port2 } = new MessageChannel();
   t.after(() => { port1.close(); port2.close(); });
@@ -422,6 +423,7 @@ test("Organizer handles a queued Cancel during reply publication without keeping
   });
   await assert.rejects(() => panel["packdeck.organize.send"]({ agent: "claude", request: shown.sha256, snapshot: shown.snapshot, send }), /^PackdeckError: Send cancelled/);
   assert.deepEqual(cancelled, { cancelled: true });
+  assert.deepEqual(programStates, [true, false]);
   assert.equal(fs.existsSync(path.join(root, "claude-run.json.launches")), true);
   assert.deepEqual(fs.readdirSync(folder), []);
   assert.equal((await engine.organizerRequest()).reply, null);
@@ -898,7 +900,12 @@ test("Ask reads the latest route without reading the saved messages", async (t) 
   const { sha256 } = await engine.converseRequest(input);
   const answer = fs.readFileSync(path.join(here, "fixtures", "matt", "skills", "tdd", "SKILL.md"), "utf8").slice(0, 4000);
   fs.writeFileSync(replyFile, JSON.stringify({ answer }));
-  const { conversation } = await engine.converseSend({ ...input, agent: "claude", sha256 });
+  const programStates: boolean[] = [];
+  const panel = createPanelRequests(engine, { programs: (running) => programStates.push(running) });
+  const sent = await panel["packdeck.ask.send"]({ ...input, agent: "claude", request: sha256 });
+  assert.ok("conversation" in sent);
+  const { conversation } = sent;
+  assert.deepEqual(programStates, [true, false]);
   const transcript = path.join(root, "accounts", "conversations", `${conversation.id}.json`);
   const seen = fs.statSync(transcript, { bigint: true });
   let fullReads = 0;

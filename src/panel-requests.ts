@@ -314,7 +314,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.organize.request": async ({ page }: { page?: number } = {}) => { const request = await engine.organizerRequest(page ?? 0); return { ...request, sendable: request.skills === 0 ? [] : sendableAgents({ prompt: "organize", draft: "organize" }) }; },
     "packdeck.organize.check": ({ reply, request, page, snapshot }: { reply: unknown; request: string; page?: number; snapshot: string }) => engine.organizerCheck(reply, request, page ?? 0, needSnapshot(snapshot)),
     "packdeck.organize.send": async ({ agent, request, page, snapshot, model, send }: { agent: string; request: string; page?: number; snapshot: string; model?: string; send?: string }) => {
-      return tracked((signal) => engine.organizerSend({ agent, sha256: request, snapshot: needSnapshot(snapshot), page, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
+      return tracked("packdeck.organize.send", { agent }, (signal) => engine.organizerSend({ agent, sha256: request, snapshot: needSnapshot(snapshot), page, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
         .finally(() => { if (send !== undefined) stages.delete(send); });
     },
     // Ask: a private conversation that remembers. Each question is a request shown whole before it is copied or sent.
@@ -334,7 +334,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.ask.reply": ({ request, reply, ...input }: AskInput & { request: string; reply: unknown }) =>
       checkAskPreview(() => engine.converseReply({ ...askInput(input), sha256: request, reply })),
     "packdeck.ask.send": async ({ agent, request, model, send, ...input }: AskInput & { agent: string; request: string; model?: string; send?: string }) =>
-      checkAskPreview(() => tracked((signal) => engine.converseSend({ ...askInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send))
+      checkAskPreview(() => tracked("packdeck.ask.send", { agent }, (signal) => engine.converseSend({ ...askInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send))
         .finally(() => { if (send !== undefined) stages.delete(send); }),
     "packdeck.organize.apply": ({ picks, request, page, snapshot }: { picks: Array<{ key: string; add: string[] }>; request: string; page?: number; snapshot: string }) => engine.organizerApply(picks, request, page ?? 0, needSnapshot(snapshot)),
     "packdeck.draft.import":({ source, entry }: { source: string; entry?: string }) => imports.start(source, entry),
