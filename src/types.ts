@@ -25,7 +25,7 @@ export interface PackRecord {
   skills: SkillRecord[];
   installedPluginNames: string[];
   libraryOnly?: boolean;
-  // These copies start off without creating any harness overrides. An explicit library enable clears the entry.
+  // These skills default to off; their switches govern publication rather than editing harness overrides.
   disabledOnSave?: string[];
   // Set only by scanInstalled, for skills registered where they already are on this computer. Packdeck alone
   // writes pack.json, so a source cannot claim it.

@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, apply, clashes, grokConfigFile, grokCustodyOf, grokPluginTargets, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsChecker, pluginOutput, profileSettingsFiles, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
+import { isSavedCopy } from "./copy-switches.ts";
 import { configHarnessesForRoot, defaultHomes, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, routeLeaf, sameEntry, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
@@ -43,7 +44,6 @@ import {
   saveTagsYielding,
   profileSkills,
   removeTree,
-  savePack,
   saveProfiles,
   saveSwitches,
   scanInstalled,
@@ -996,9 +996,9 @@ export function openEngine(options: EngineOptions) {
       if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
       const used = loadProfiles(options.home).find((profile) => profile.members.some((member) => member.packId === packId));
       if (used) throw new PackdeckError(`remove ${packId} from profile ${used.name} first`);
-      if (loadSwitches(options.home).some((item) => item.packId === packId)) throw new PackdeckError(`restore settings before removing ${packId}`);
-      const inventory = packStorage(options.home, pack) === "inventory";
-      checkPackSlot(options.home, packId, inventory);
+      const switches = loadSwitches(options.home);
+      const ownSwitches = switches.filter((item) => item.packId === packId);
+      if (ownSwitches.some((item) => !isSavedCopy(pack, item.name))) throw new PackdeckError(`restore settings before removing ${packId}`);
       const target = path.resolve(packDir(options.home, packId));
       if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
       const standing = loadApprovals(options.home);
@@ -1024,7 +1024,8 @@ export function openEngine(options: EngineOptions) {
       return report;
     },
     packSwitch(packId: string, enabled: boolean): ApplyReport {
-      const pack = loadPacks(options.home).find((item) => item.id === packId);
+      const packs = loadPacks(options.home);
+      const pack = packs.find((item) => item.id === packId);
       if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
       if (pack.id.startsWith("installed:")) {
         const inventory = engine.installed().filter((item) => item.packId === packId);
@@ -1046,11 +1047,7 @@ export function openEngine(options: EngineOptions) {
       const changed = pack.skills
         .filter((s) => enabled || !s.system)
         .map((s) => ({ name: s.name, packId, enabled }));
-      const pending = [...remaining, ...changed];
-      const report = apply(options.home, options, { switches: pending, selectedSwitches: changed });
-      saveSwitches(options.home, enabled ? remaining : pending);
-      clearSavedCopyDefaults([pack], changed);
-      return report;
+      return applySwitches(packs, remaining, changed);
     },
     allPacksOff(): ApplyReport {
       const packs = loadPacks(options.home);
@@ -1070,9 +1067,7 @@ export function openEngine(options: EngineOptions) {
       if (libraryOff.length === 0) {
         return installedReport ?? { clashes: clashes(options.home), effects: [], commands: [] };
       }
-      const pending = [...remaining, ...libraryOff];
-      const libraryReport = apply(options.home, options, { switches: pending, selectedSwitches: libraryOff });
-      saveSwitches(options.home, pending);
+      const libraryReport = applySwitches(packs, remaining, libraryOff);
       if (!installedReport) return libraryReport;
       return {
         clashes: libraryReport.clashes,
@@ -1122,10 +1117,7 @@ export function openEngine(options: EngineOptions) {
       const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
       const remaining = loadSwitches(options.home).filter((item) => item.name !== name || !libraryPackIds.has(item.packId));
       const selected = [...libraryPackIds].map((id) => ({ name, packId: id, enabled }));
-      const pending = [...remaining, ...selected];
-      const report = apply(options.home, options, { switches: pending, selectedSwitches: selected });
-      saveSwitches(options.home, enabled ? remaining : pending);
-      clearSavedCopyDefaults(packs, selected);
+      const report = applySwitches(packs, remaining, selected);
       if (!installedReport) return report;
       return {
         clashes: report.clashes,
@@ -1228,8 +1220,10 @@ export function openEngine(options: EngineOptions) {
 
         if (configOps.length > 0) {
           const existingSwitches = loadSwitches(options.home);
+          const isCopy = copySwitch(packs);
           const matchesOp = (item: SkillSwitch, op: SkillSwitch) => {
             if (item.packId !== op.packId || item.name !== op.name) return false;
+            if (isCopy(op)) return !op.harness || item.harness === op.harness;
             if (op.enabled) {
               return (!item.relativePath || !op.relativePath || item.relativePath === op.relativePath) &&
                 (!item.harness || !op.harness || item.harness === op.harness);
@@ -1250,11 +1244,7 @@ export function openEngine(options: EngineOptions) {
               }
             }
           }
-          const pending = [...remaining, ...configOps];
-          report = apply(options.home, options, { switches: pending, selectedSwitches: configOps });
-          const saved = pending.filter((item) => !item.enabled);
-          saveSwitches(options.home, saved);
-          clearSavedCopyDefaults(packs, configOps);
+          report = applySwitches(packs, remaining, configOps);
         }
       } catch (error) {
         const rollbackErrors: unknown[] = [];
@@ -1620,7 +1610,7 @@ export function openEngine(options: EngineOptions) {
           }
           if (now !== version) throw partial("its profiles changed while Restore ran");
         });
-        saveSwitches(options.home, []);
+        saveSwitches(options.home, loadSwitches(options.home).filter(copySwitch(loadPacks(options.home))));
         failed = restoreAllQuarantined(options.home, current.allowRoots).failed;
       } catch (error) {
         if (notices.length > 0 && error instanceof Error) error.message += `; ${notices.join("; ")}`;

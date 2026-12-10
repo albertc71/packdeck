@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
+import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
@@ -35,22 +36,13 @@ export interface ApplyOptions {
   runner?: CommandRunner;
 }
 
-// Missing Agent files must block publication, not deactivation. Only filter the working copy:
-// once the source is repaired the saved profile must still name the same members.
-function availableMembers(profile: Profile, packs: PackRecord[]): Profile {
-  const members = profile.members.filter((member) => {
-    const pack = packs.find((item) => item.id === member.packId);
-    return !pack?.manifestHome || (!pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
-      skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath))));
-  });
-  return { ...profile, members };
-}
-
-export function clashes(home: string, profiles = loadProfiles(home)): Clash[] {
+export function clashes(home: string, profiles = loadProfiles(home), switches = loadSwitches(home)): Clash[] {
   const packs = loadPacks(home);
+  const packsById = new Map(packs.map((pack) => [pack.id, pack]));
   const names = new Map<string, string[]>();
   for (const profile of profiles.filter((item) => item.on)) {
-    for (const skill of profileSkills(availableMembers(profile, packs), packs)) {
+    for (const skill of profileSkills(profile, packs)) {
+      if (isSavedCopy(packsById.get(skill.packId), skill.name) && savedCopyHarnesses(switches, skill.packId, skill.name).length === 0) continue;
       const holders = names.get(skill.name) ?? [];
       if (!holders.includes(profile.name)) holders.push(profile.name);
       names.set(skill.name, holders);
@@ -101,7 +93,7 @@ export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd
 export function apply(
   home: string,
   options: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[] },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[] },
 ): ApplyReport {
   assertCommandsStopped(home);
   const profiles = pending?.profiles ?? loadProfiles(home);
@@ -140,7 +132,7 @@ export function apply(
     // Inside the rollback: when one plugin or the settings cannot be written, every plugin is written again from the
     // saved profiles and yeses.
     marketplace = writeMarketplace(home, profiles, packs);
-    notices = profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory));
+    notices = profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, switches));
     released = settingsTransaction(home, options, (writeOptions) => {
       state.takeovers = discoverTakeovers(options.homes, packs);
       const edit: EditAgentSettings = (file, mutate, confirm) => editOwned(home, state, file, writeOptions, mutate, confirm);
@@ -150,6 +142,7 @@ export function apply(
       codexPlace = writeAgentSettings(home, edit, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok);
       rememberHomes(state, options.homes);
       saveState(home, state);
+      if (pending?.keepSwitches) saveSwitches(home, pending.keepSwitches);
       return released;
     });
   } catch (error) {
@@ -1183,46 +1176,57 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     for (const { roots } of whole) for (const parts of roots) for (const text of parts.skills) skillTexts.set(path.resolve(parts.root, text.file), { text, root: parts.root });
     // A profile can list one pack twice; each skill folder is written once, since every file in the plugin is created afresh.
     const listed = new Set<string>();
-    const skills = profileSkills(profile, packs).filter((skill) => {
+    const packsById = new Map(packs.map((pack) => [pack.id, pack]));
+    const skills = profileSkills(profile, packs).flatMap((skill) => {
       const key = path.resolve(skill.directory);
-      if (listed.has(key)) return false;
+      if (listed.has(key)) return [];
       listed.add(key);
-      return true;
-    }).flatMap((skill) => {
+      const harnesses = isSavedCopy(packsById.get(skill.packId), skill.name)
+        ? savedCopyHarnesses(switches, skill.packId, skill.name) : COPY_HARNESSES;
+      if (harnesses.length === 0) return [];
       const file = path.join(skill.directory, "SKILL.md");
-      if (!fs.existsSync(file)) return [{ skill, text: null }];
+      if (!fs.existsSync(file)) return [{ skill, harnesses, text: null }];
       const known = skillTexts.get(path.resolve(file));
       const text = textFor(known?.text ?? null, known?.root ?? null, fs.readFileSync(file), `the skill ${skill.name}`, skill.packId);
-      return text ? [{ skill, text }] : [];
+      return text ? [{ skill, harnesses, text }] : [];
     });
     // Agent installers and skill discovery can skip junctions, even when the source directory is readable.
     const captured = { bytes: 0 };
-    for (const { skill, text } of skills) {
-      const folder = skillLinkName(skill.name);
-      if (dry) {
-        if (text) dry.set(`skills/${folder}/SKILL.md`, text);
-        skillFolders?.add(folder);
-        continue;
-      }
-      if (text) kept?.set(`skills/${folder}/SKILL.md`, text);
-      for (const file of listSkillFiles(skill.directory)) {
-        const target = path.join(staging, "skills", folder, file);
-        const relativeName = `skills/${folder}/${file.split(path.sep).join("/")}`;
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        if (file === "SKILL.md" && text) {
-          const fd = createFile(relativeName, target, 0o666);
-          try {
-            writeAll(fd, text);
-          } finally {
-            fs.closeSync(fd);
+    const scoped = new Set<Target>();
+    for (const { skill, text, harnesses } of skills) {
+      // All agents can scan the conventional skills/ folder. A scoped copy must live outside it.
+      const roots = harnesses.length === COPY_HARNESSES.length ? ["skills"] : harnesses.map((harness) => {
+        scoped.add(harness);
+        return `${harness}-skills`;
+      });
+      const files = dry ? [] : listSkillFiles(skill.directory);
+      for (const root of roots) {
+        const folder = `${root}/${skillLinkName(skill.name)}`;
+        if (dry) {
+          if (text) dry.set(`${folder}/SKILL.md`, text);
+          skillFolders?.add(folder);
+          continue;
+        }
+        if (text) kept?.set(`${folder}/SKILL.md`, text);
+        for (const file of files) {
+          const relativeName = `${folder}/${file.split(path.sep).join("/")}`;
+          const target = path.join(staging, relativeName);
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          if (file === "SKILL.md" && text) {
+            const fd = createFile(relativeName, target, 0o666);
+            try {
+              writeAll(fd, text);
+            } finally {
+              fs.closeSync(fd);
+            }
+            recordStaged(staged, relativeName, { sum: digest(text), len: text.length });
+          } else {
+            // The record holds the file's true digest and length; the copy audit's own limit only shapes what is kept.
+            const exact = { sum: "", len: 0 };
+            const sum = copyDigest(path.join(skill.directory, file), target, captured, undefined, exact, () => createFile(relativeName, target, 0o666));
+            if (kept) kept.set(relativeName, sum);
+            recordStaged(staged, relativeName, exact);
           }
-          recordStaged(staged, relativeName, { sum: digest(text), len: text.length });
-        } else {
-          // The record holds the file's true digest and length; the copy audit's own limit only shapes what is kept.
-          const exact = { sum: "", len: 0 };
-          const sum = copyDigest(path.join(skill.directory, file), target, captured, undefined, exact, () => createFile(relativeName, target, 0o666));
-          if (kept) kept.set(relativeName, sum);
-          recordStaged(staged, relativeName, exact);
         }
       }
     }
@@ -1271,14 +1275,18 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (antigravityHooks.size > 0) write("hooks.json", JSON.stringify(Object.fromEntries(antigravityHooks), null, 2) + "\n");
     if (antigravityServers.size > 0) write("mcp_config.json", JSON.stringify({ mcpServers: Object.fromEntries(antigravityServers) }, null, 2) + "\n");
     if (written.length > 0) write(PARTS_RECORD, JSON.stringify({ parts: written }, null, 2) + "\n");
-    const manifest = { name, version: "0.0.0", description: describe(profile, packs), skills: "./skills/" };
-    write(".claude-plugin/plugin.json", JSON.stringify(manifest, null, 2) + "\n");
-    // Codex and Antigravity load commands only as skills. Claude Code's manifest names no command-skills/, since it loads
-    // the commands themselves. Antigravity reads the root plugin.json, and with it its installer leaves commands as they are.
-    const withCommandSkills = taken.commandSkill.size > 0 ? ["./skills/", "./command-skills/"] : "./skills/";
-    write("plugin.json", JSON.stringify({ ...manifest, skills: withCommandSkills }, null, 2) + "\n");
+    const skillPaths = (harness: Target) => {
+      const paths = ["./skills/"];
+      if (scoped.has(harness)) paths.push(`./${harness}-skills/`);
+      if (harness !== "claude" && taken.commandSkill.size > 0) paths.push("./command-skills/");
+      return paths.length === 1 ? paths[0] : paths;
+    };
+    const manifest = { name, version: "0.0.0", description: describe(profile, packs) };
+    write(".claude-plugin/plugin.json", JSON.stringify({ ...manifest, skills: skillPaths("claude") }, null, 2) + "\n");
+    // Codex and Antigravity load commands only as skills. Claude Code loads the commands themselves.
+    write("plugin.json", JSON.stringify({ ...manifest, skills: skillPaths("antigravity") }, null, 2) + "\n");
     // Codex keeps its own copy of a plugin and replaces it only for a new version, so the version follows the content.
-    const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: withCommandSkills, ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
+    const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: skillPaths("codex"), ...(hooks.size > 0 ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
     const codexText = JSON.stringify(codexManifest, null, 2) + "\n";
     write(CODEX_MANIFEST, codexText);
     if (dry) return notices;
@@ -1441,7 +1449,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     };
     // A skill's other files are kept as published while the profile still has that skill.
     const keeps = (file: string) => {
-      const skill = /^skills\/([^/]+)\/(.+)$/.exec(file);
+      const skill = /^((?:(?:claude|codex|antigravity)-)?skills\/[^/]+)\/(.+)$/.exec(file);
       return skill !== null && skill[2] !== "SKILL.md" && skillFolders.has(skill[1]);
     };
     const remove: string[] = [];
@@ -1665,7 +1673,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     if (kept) {
       let copied = 0;
       for (const [file, wrote] of [...actual].sort(([one], [other]) => (one < other ? -1 : one > other ? 1 : 0))) {
-        const text = file === CODEX_MANIFEST || MANIFESTS.includes(file) || /^(?:commands|agents|command-skills)\//.test(file) || /^skills\/[^/]+\/SKILL\.md$/.test(file);
+        const text = file === CODEX_MANIFEST || MANIFESTS.includes(file) || /^(?:commands|agents|command-skills)\//.test(file) || /^(?:(?:claude|codex|antigravity)-)?skills\/[^/]+\/SKILL\.md$/.test(file);
         const bytes = file === CODEX_MANIFEST ? verifiedRead(() => readChecked(placeOf(file), wrote, inFolder)) : target.get(file);
         if (text && bytes !== undefined) kept.set(file, bytes);
         else if (keeps(file)) {
@@ -4423,14 +4431,14 @@ function routeSwitches(switches: SkillSwitch[], packs: PackRecord[], homes: Home
   const codexMap = new Map<string, boolean>();
   const agyStates = new Map<string, boolean>();
 
+  const packsById = new Map(packs.map((pack) => [pack.id, pack]));
   for (const sw of switches) {
-    const allowed = configHarnessesForRoot(sw.packId).filter((id) => !homes.inactiveAgents?.includes(id));
+    const pack = packsById.get(sw.packId);
+    if (isSavedCopy(pack, sw.name)) continue;
+    const allowed = configHarnessesForRoot(sw.packId);
     const library = !sw.packId.startsWith("installed:");
     const targets: HarnessId[] = sw.harness ? (allowed.includes(sw.harness) ? [sw.harness] : []) : allowed;
-    const records: SkillRecord[] = packs
-      .filter((pack) => pack.id === sw.packId)
-      .flatMap((pack) => pack.skills)
-      .filter((item) => item.name === sw.name && (!sw.relativePath || item.relativePath === sw.relativePath));
+    const records = (pack?.skills ?? []).filter((item) => item.name === sw.name && (!sw.relativePath || item.relativePath === sw.relativePath));
 
     if (targets.includes("claude")) {
       const prev = claudeStates.get(sw.name);

@@ -172,7 +172,7 @@ export function loadSwitches(home: string): SkillSwitch[] {
 }
 
 export function saveSwitches(home: string, switches: SkillSwitch[]): void {
-  fs.writeFileSync(path.join(home, "switches.json"), JSON.stringify(switches, null, 2) + "\n");
+  atomicWrite(path.join(home, "switches.json"), JSON.stringify(switches, null, 2) + "\n");
 }
 
 export function normalizeTags(tags: readonly string[]): string[] {
