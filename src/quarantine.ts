@@ -1,8 +1,9 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { activeLinkTargets } from "./harness-state.ts";
 import { insideRoot, skillRootMeta } from "./paths.ts";
+import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
 import { listSkillFiles } from "./skills.ts";
 import { loadQuarantine, PackdeckError, saveQuarantine } from "./store.ts";
@@ -118,8 +119,24 @@ export function checkQuarantineRestore(entry: QuarantineEntry, allowRoots: strin
 
 export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, allowRoots: string[]): void {
   checkQuarantineRestore(entry, allowRoots);
-  fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
-  if (entry.isSymlink) {
+  if (pluginWriteActive()) checkWriteRoute(entry.originalPath);
+  ensurePluginDirectory(path.dirname(entry.originalPath));
+  if (pluginWriteActive()) {
+    const staged = path.join(path.dirname(entry.originalPath), `.packdeck-restore-${randomUUID()}`);
+    try {
+      if (entry.isSymlink) fs.symlinkSync(entry.symlinkTarget!, staged, process.platform === "win32" ? "junction" : "dir");
+      else {
+        checkWriteRoute(entry.quarantinePath);
+        fs.cpSync(entry.quarantinePath, staged, { recursive: true, verbatimSymlinks: true });
+        if (entry.sha256 && hashSkill(staged) !== entry.sha256) throw new PackdeckError(`Restore copy verification failed for ${entry.name}; quarantined folder left intact`);
+      }
+      checkQuarantineRestore(entry, allowRoots);
+      replacePluginPath(entry.originalPath, staged);
+      if (!entry.isSymlink) replacePluginPath(entry.quarantinePath);
+    } finally {
+      removeTree(staged, true);
+    }
+  } else if (entry.isSymlink) {
     fs.symlinkSync(entry.symlinkTarget!, entry.originalPath, process.platform === "win32" ? "junction" : "dir");
   } else {
     try {
@@ -137,7 +154,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
   }
   const remaining = loadQuarantine(home).filter((item) => item.id !== entry.id);
   saveQuarantine(home, remaining);
-  pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
+  if (!pluginWriteActive()) pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
 }
 
 export function restoreAllQuarantined(

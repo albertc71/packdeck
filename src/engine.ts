@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { activeCopies, activeLine, apply, clashes, discoverTakeovers, grokSkillsOff, EFFECTS, restore, stillActive, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { activeCopies, activeLine, apply, clashes, discoverTakeovers, grokSkillsOff, EFFECTS, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
@@ -55,6 +55,7 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation } from "./plugins.ts";
+import { pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { setPromptCopies } from "./prompts.ts";
@@ -174,8 +175,7 @@ export function openEngine(options: EngineOptions) {
   const pluginTargets = (operations: Operation[], touchesSettings: boolean): Target[] => {
     const targets = new Map<string, Target>();
     const add = (file: string, extra: Omit<Target, "path"> = {}) => targets.set(file, { path: file, ...extra });
-    // A settings file that is a link is written through it, so the file it points at is what has to be kept.
-    const agentFile = (file: string) => add(fs.existsSync(file) ? fs.realpathSync(file) : file);
+    const agentFile = (file: string, agentSettings?: Target["agentSettings"]) => add(settingsPlace(file, options.allowRoots), { agentSettings });
     const quarantine = loadQuarantine(options.home);
     for (const op of operations) {
       if (op.op === "add-member" || op.op === "remove-member" || ((op.op === "add" || op.op === "remove" || op.op === "switch") && op.id.startsWith("profile:"))) add(path.join(options.home, "profiles.json"));
@@ -187,7 +187,7 @@ export function openEngine(options: EngineOptions) {
           add(path.join(options.home, "approvals.json"), { undo: false });
           for (const entry of quarantine.filter((item) => item.packId === packId)) {
             add(path.join(options.home, "disabled", "manifest.json"));
-            add(entry.originalPath);
+            add(entry.originalPath, { allowsLink: entry.isSymlink });
             add(entry.quarantinePath);
           }
         }
@@ -196,10 +196,10 @@ export function openEngine(options: EngineOptions) {
     if (touchesSettings) {
       add(path.join(options.home, "state.json"), { journal: true });
       add(path.join(options.home, "generated"), { consent: true });
-      add(path.join(options.home, "backups"));
+      add(path.join(options.home, "backups"), { backups: true });
       agentFile(path.join(options.homes.claude, "settings.json"));
-      agentFile(path.join(options.homes.codex, "config.toml"));
-      agentFile(path.join(options.homes.gemini, "config.json"));
+      agentFile(path.join(options.homes.codex, "config.toml"), "codex");
+      agentFile(path.join(options.homes.gemini, "config.json"), "antigravity");
       agentFile(path.join(options.homes.gemini, "skills.json"));
     }
     return [...targets.values()];
@@ -241,7 +241,9 @@ export function openEngine(options: EngineOptions) {
       const saved = engine.confirmDraft(draftId) as { cleanupWarning?: string };
       return saved.cleanupWarning ? [saved.cleanupWarning] : [];
     },
-    approvals: () => loadApprovals(options.home).map((approval) => `${approval.id}:${approval.hash}`),
+    refreshUndoPlugins: (output) => refreshUndoPlugins(options.home, output),
+    undoOwnership: () => undoNativeOwnership(options.home),
+    safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, options.homes, agent, file, text),
     undoTrouble: (removed, restored, profiles) => {
       for (const packId of removed) {
         if (loadSwitches(options.home).some((item) => item.packId === packId)) return `${packId} has switches in agent settings made since; use Restore settings first`;
@@ -576,7 +578,8 @@ export function openEngine(options: EngineOptions) {
       const standing = loadApprovals(options.home);
       const approvals = standing.filter((approval) => approval.packId !== packId);
       if (approvals.length !== standing.length) saveApprovals(options.home, approvals);
-      removeTree(target);
+      if (pluginWriteActive()) replacePluginPath(target);
+      else removeTree(target);
       return stillActive(options.home, options.homes, approvals);
     },
     on(name: string): ApplyReport {

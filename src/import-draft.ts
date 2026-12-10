@@ -5,6 +5,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { insideSource, packDir, skillLinkName } from "./paths.ts";
 import { describePack, loadPacks, PackdeckError } from "./store.ts";
+import { pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive, withSend } from "./draft-lifecycle.ts";
@@ -1216,14 +1217,15 @@ export function confirmImport(home: string, id: string) {
     if (treeHash(sourceFiles) !== valid.hash) throw new PackdeckError("preview changed; stage again");
     if (valid.originalHash !== null && treeHash(valid.source) !== valid.originalHash) throw new PackdeckError("source changed; stage again");
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
-    fs.renameSync(temporary, target);
+    replacePluginPath(target, temporary);
   } finally {
     removeTree(temporary, true);
   }
   try {
-    removeTree(dir, true);
+    replacePluginPath(dir);
     return pack;
   } catch {
+    if (pluginWriteActive()) throw new PackdeckError(`the draft ${id} could not be consumed`);
     return { ...pack, cleanupWarning: `Saved; cancel draft ${id} to remove its scratch` };
   }
 }

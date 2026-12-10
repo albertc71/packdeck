@@ -2,12 +2,13 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { credentialIn } from "./draft-requests.ts";
-import { insideRoot, pluginSlug } from "./paths.ts";
+import { pluginSlug } from "./paths.ts";
+import { checkWriteRoute, pluginRecoveryPending, replacePluginPath, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
-import { capture, digest, putBack, type Saved, type Target } from "./snapshot.ts";
-import { assertUniqueNames, CommandStillRunning, PackdeckError, profileSkills } from "./store.ts";
+import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
+import { assertUniqueNames, PackdeckError, profileSkills } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
-import type { ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord } from "./types.ts";
+import type { ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, StateFile } from "./types.ts";
 
 // One list of everything Packdeck is made of, kept in plugins.json. Built-in parts register from the tables below
 // every time the list is read, so a part this version adds appears with its default and a part the file names that this
@@ -530,12 +531,13 @@ export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Librar
     return step(`Keep your copy of ${id} as version ${known.settings.version}`);
   });
   const packsWithApprovals = withdrawals.map(({ pack }) => pack).join(", ");
-  const undoNote = touchesSettings ? "Undo refuses to put back generated plugins if they could restore withdrawn approval."
-    : `Undo restores ${withdrawals.length === 1 ? "the pack" : "the packs"}, not the approval.`;
+  const restoredPacks = withdrawals.length === 1 ? "the pack" : "the packs";
+  const undoNote = touchesSettings ? `Undo restores ${restoredPacks} and the profile changes, not the approval. It rebuilds affected generated plugins if needed.`
+    : `Undo restores ${restoredPacks}, not the approval.`;
   const note = withdrawals.length ? `Removing ${packsWithApprovals} withdraws hook or tool-server approval. ${undoNote}` : undefined;
-  // Settings writes rebuild active profiles together. Bind their starting membership and the bytes in every pack
-  // they can read, not just the operation label. A new pack's staged bytes are bound by the draft stamp instead.
-  const profiles = library.profiles.filter((profile) => affectedProfiles.has(profile.name) || (touchesSettings && profile.on));
+  // A settings write rebuilds every profile plugin, including ones currently off. A new pack's bytes are bound by
+  // the draft stamp instead of the library stamp.
+  const profiles = library.profiles.filter((profile) => touchesSettings || affectedProfiles.has(profile.name));
   for (const profile of profiles) for (const { packId } of profile.members) affectedPacks.add(packId);
   const packs = [...affectedPacks].sort().filter((id) => library.packs.some((pack) => pack.id === id))
     .map((id) => [id, library.packStamp(id), library.approved.get(id) ?? []]);
@@ -583,8 +585,9 @@ export interface Host {
   restoreQuarantined(packId: string): number;
   removePack(packId: string): string[];
   confirmDraft(draftId: string): string[];
-  // Each yes for a hook or tool server that stands now.
-  approvals(): string[];
+  refreshUndoPlugins(output: string): string[];
+  undoOwnership(): Pick<StateFile, "files" | "antigravityCopies">;
+  safeUndoAgentSettings(agent: NonNullable<Target["agentSettings"]>, file: string, text: string): { text: string; held: string[] };
   // Why taking some packs away, bringing others back and putting this older profiles.json in place would break something
   // made since the set, or null.
   undoTrouble(removed: string[], restored: string[], profiles: string | null): string | null;
@@ -598,8 +601,6 @@ export interface HistoryEntry {
   title?: string;
   summary: string[];
   targets: Saved[];
-  // The yeses standing before the set.
-  yes: string[];
   note?: string;
   touchesSettings: boolean;
 }
@@ -639,9 +640,7 @@ export interface Applied {
   commands: ApplyReport["commands"];
 }
 
-// The caller holds the write lock and has already read library for the check. The set is checked again here, since
-// the library may have changed between the person's look and Apply; a set that fails part way has every target put
-// back before the failure is thrown, so a failed Apply leaves no file different.
+// Check again under the caller's write lock: the library can change after the person sees the preview.
 export function applyChangeSet(home: string, host: Host, set: ChangeSet, library: Library, expected?: string, now = new Date()): Applied {
   const loaded = loadPlugins(home);
   const history = readHistory(home);
@@ -661,11 +660,27 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const targets: Target[] = [{ path: pluginsPath }, ...host.targets(checked.steps.map((step) => step.op), checked.touchesSettings)];
   const after = structuredClone(loaded.plugins);
   const byId = new Map(after.map((plugin) => [plugin.id, plugin]));
-  const yes = host.approvals();
-  let saved: Saved[] = [];
   try {
-    saved = capture(targets, path.join(folder, "before"));
+    const saved = capture(targets, path.join(folder, "before"));
     if (historyText !== null) fs.writeFileSync(path.join(folder, "history.json"), historyText);
+    withPluginWrites(home, () => writeSet(saved), saved.map((item) => [item.path, item.before] as const));
+  } catch (error) {
+    if (!pluginRecoveryPending(home)) {
+      try { fs.rmSync(folder, { recursive: true, force: true }); } catch { /* The next committed set prunes unused History copies. */ }
+    }
+    throw error;
+  }
+
+  function writeSet(saved: Saved[]) {
+    const generated = saved.findIndex((item) => item.consent && item.before.startsWith("d:"));
+    if (generated !== -1) {
+      const item = saved[generated];
+      const copy = savedCopy(path.join(folder, "before"), item, generated);
+      const staged = path.join(folder, ".generated-copy");
+      fs.renameSync(copy, staged);
+      // Keep the original directory instances for Restore's ownership checks. Apply writes to the working copy.
+      replacePluginPath(item.path, staged, { expected: item.before, retain: copy });
+    }
     for (const { op } of checked.steps) {
       if (op.op === "add-member") {
         keep(host.addMember(profileNameOf(op.profile)!, { packId: packIdOf(op.pack)!, ...(op.skill === undefined ? {} : { skillName: op.skill }), ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }));
@@ -701,23 +716,16 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
       ...(set.title ? { title: set.title } : {}),
       summary: checked.steps.map((step) => step.text),
       targets: saved.map((item) => ({ ...item, after: digest(item.path) })),
-      yes,
       ...(checked.note ? { note: checked.note } : {}),
       touchesSettings: checked.touchesSettings,
     };
-    atomicWrite(path.join(home, HISTORY_FILE), JSON.stringify({ ...history, sets: [...history.sets, entry].slice(-history.keep) }, null, 2) + "\n");
-  } catch (error) {
-    try {
-      // A command still running may write its agent's files, so those stay as they are.
-      putBack(saved, path.join(folder, "before"), (item) => error instanceof CommandStillRunning && insideRoot(item.path, [error.home]));
-      fs.rmSync(folder, { recursive: true, force: true });
-    } catch (restore) {
-      if (error instanceof Error) error.message += `; taking the set back also failed, and the earlier copies are kept in ${folder}: ${restore instanceof Error ? restore.message : String(restore)}`;
-    }
-    throw error;
+    atomicWrite(path.join(home, HISTORY_FILE), JSON.stringify({ ...history, sets: [...history.sets, entry].slice(-history.keep) }, null, 2) + "\n", () => {
+      if (readText(path.join(home, HISTORY_FILE)) !== historyText) throw new PackdeckError("History changed while this set ran");
+    });
   }
-  // The set stands once History is written. Copies that neither this History nor the one before it names can go.
-  try {
+  // Keep all recovery material while a pending record still names any of it.
+  if (pluginRecoveryPending(home)) effects.add("Apply finished; the next Packdeck write will retry recovery cleanup.");
+  else try {
     const kept = new Set([...history.sets.map((item) => item.id), id]);
     for (const name of fs.readdirSync(historyDir(home))) if (!kept.has(name)) fs.rmSync(saves(home, name), { recursive: true, force: true });
   } catch { /* the next set tries again */ }
@@ -734,15 +742,29 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
   let profiles: string | null = null;
   for (const [index, item] of entry.targets.entries()) {
     if (!changed(item)) continue;
+    checkWriteRoute(item.path);
+    const copy = savedCopy(copies, item, index);
+    checkWriteRoute(copy);
     if (digest(item.path) !== item.after) return `${path.basename(item.path)} changed after this set (${item.path}); Undo would overwrite that change`;
-    if (item.before !== "-" && item.link === undefined && digest(path.join(copies, String(index))) !== item.before) return `the saved copy of ${item.path} is gone or changed`;
+    if (item.before !== "-" && item.link === undefined && digest(copy) !== item.before) return `the saved copy of ${item.path} is gone or changed`;
     if (item.pack !== undefined) (item.before === "-" ? removed : restored).push(item.pack);
-    if (path.basename(item.path) === "profiles.json" && item.before !== "-") profiles = fs.readFileSync(path.join(copies, String(index)), "utf8");
+    if (path.basename(item.path) === "profiles.json" && item.before !== "-") profiles = fs.readFileSync(copy, "utf8");
   }
-  const standing = new Set(host.approvals());
-  // The generated plugins hold the hooks and tool servers a yes allowed, so an older copy would bring back one taken back.
-  if (entry.targets.some((item) => item.consent && changed(item)) && entry.yes.some((yes) => !standing.has(yes))) return "a yes for a hook or tool server was taken back after this set, or by it, and Undo would switch that part on again";
   return host.undoTrouble(removed, restored, profiles);
+}
+
+function restoreJournal(copy: string | null, native: Pick<StateFile, "files" | "antigravityCopies">): string | undefined {
+  if (Object.keys(native.files).length === 0 && Object.keys(native.antigravityCopies ?? {}).length === 0) return undefined;
+  const state = copy === null ? { version: 1, files: {}, takeovers: [] } as StateFile : JSON.parse(fs.readFileSync(copy, "utf8")) as StateFile;
+  const before = JSON.stringify(state);
+  for (const [file, nativeBook] of Object.entries(native.files)) {
+    const book = (state.files[file] ??= nativeBook);
+    book.backup ??= nativeBook.backup;
+    book.codexInstalls = [...new Set([...(book.codexInstalls ?? []), ...(nativeBook.codexInstalls ?? [])])];
+    book.codexCopies = { ...book.codexCopies, ...nativeBook.codexCopies };
+  }
+  if (Object.keys(native.antigravityCopies ?? {}).length) state.antigravityCopies = { ...state.antigravityCopies, ...native.antigravityCopies };
+  return JSON.stringify(state) === before ? undefined : JSON.stringify(state, null, 2) + "\n";
 }
 
 export function undoNewest(home: string, host: Host, expected?: string): { id: string; steps: string[]; effects: string[]; commands: ApplyReport["commands"] } {
@@ -756,31 +778,75 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
   const historyPath = path.join(home, HISTORY_FILE);
   const historyText = readText(historyPath);
   const earlier = readText(path.join(folder, "history.json"));
-  const present = capture(entry.targets, path.join(folder, "undo"));
-  try {
-    putBack(entry.targets, path.join(folder, "before"), (item) => !changed(item));
-    if (earlier === null) fs.rmSync(historyPath, { force: true });
-    else {
-      // History goes back to the very file this set found, less any set whose copies were dropped since.
+  const ownership = host.undoOwnership();
+  const backups = [...new Set(Object.values(ownership.files).flatMap((book) => book.backup ? [book.backup] : []))];
+  const effects: string[] = [];
+  withPluginWrites(home, () => {
+    const copies = path.join(folder, "before");
+    const settings = (item: Saved) => Boolean(item.journal || item.backups || item.consent || item.agentSettings);
+    putBack(entry.targets, copies, (item) => !changed(item) || settings(item));
+    putBack(entry.targets, copies, (item) => !changed(item) || item.consent !== true, (item, copy) => {
+      if (item.before === "-") return undefined;
+      // Only a checked or rebuilt tree ever reaches the path agents can read.
+      effects.push(...host.refreshUndoPlugins(path.dirname(copy)));
+      return copy;
+    });
+    putBack(entry.targets, copies, (item) => !changed(item) || !item.agentSettings, (item, copy, staged) => {
+      if (item.before === "-") return undefined;
+      const checked = host.safeUndoAgentSettings(item.agentSettings!, item.path, fs.readFileSync(copy, "utf8"));
+      if (checked.held.length === 0) return undefined;
+      effects.push(...checked.held);
+      fs.writeFileSync(staged, checked.text, { flag: "wx", mode: fs.statSync(copy).mode });
+      return staged;
+    });
+    putBack(entry.targets, copies, (item) => !changed(item) || !(item.journal || item.backups), (item, copy, staged) => {
+      if (item.journal) {
+        const text = restoreJournal(item.before === "-" ? null : copy, ownership);
+        if (text === undefined) return undefined;
+        fs.writeFileSync(staged, text, { flag: "wx" });
+        return staged;
+      }
+      if (backups.length === 0) return undefined;
+      if (item.before === "-") fs.mkdirSync(staged);
+      else fs.cpSync(copy, staged, { recursive: true, verbatimSymlinks: true });
+      for (const backup of backups) {
+        checkWriteRoute(backup);
+        if (path.dirname(backup) !== item.path || !digest(backup).startsWith("f:")) throw new PackdeckError(`the backup for a verified native install could not be checked: ${backup}`);
+        const target = path.join(staged, path.basename(backup));
+        if (digest(target) === "-") fs.copyFileSync(backup, target, fs.constants.COPYFILE_EXCL);
+        else if (digest(target) !== digest(backup)) throw new PackdeckError(`the older backup differs from the backup a native install needs: ${backup}`);
+      }
+      return staged;
+    });
+    const guardHistory = () => {
+      if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while Undo was running");
+    };
+    if (earlier === null) {
+      guardHistory();
+      replacePluginPath(historyPath);
+    } else {
       const file = JSON.parse(earlier) as HistoryFile;
-      const usable = file.sets.filter((item) => fs.existsSync(saves(home, item.id)));
-      atomicWrite(historyPath, usable.length === file.sets.length ? earlier : JSON.stringify({ ...file, sets: usable }, null, 2) + "\n");
+      const live = new Map(history.sets.map((saved) => [saved.id, saved]));
+      const replacements = entry.targets.filter((item) => changed(item) && settings(item)).map((item) => ({ ...item, restored: digest(item.path) }));
+      const usable = file.sets.filter((item) => fs.existsSync(saves(home, item.id))).map((item) => ({
+        ...item,
+        targets: (live.get(item.id) ?? item).targets.map((target) => {
+          // Rebasing a known safe adjustment must not bless edits that happened outside recorded sets.
+          const restored = replacements.find((one) => one.path === target.path && one.before === target.after)?.restored;
+          return restored === undefined || !changed(target) ? target : { ...target, after: restored };
+        }),
+      }));
+      const unchanged = JSON.stringify(usable) === JSON.stringify(file.sets);
+      atomicWrite(historyPath, unchanged ? earlier : JSON.stringify({ ...file, sets: usable }, null, 2) + "\n", guardHistory);
     }
-  } catch (error) {
-    try {
-      putBack(present, path.join(folder, "undo"), (item) => item.undo === false);
-      if (historyText !== null) atomicWrite(historyPath, historyText);
-    } catch (restore) {
-      if (error instanceof Error) error.message += `; taking Undo back also failed, and the copies are kept in ${folder}: ${restore instanceof Error ? restore.message : String(restore)}`;
-    }
-    throw error;
-  }
-  try {
+  });
+  if (pluginRecoveryPending(home)) effects.push("Undo finished; the next Packdeck write will retry recovery cleanup.");
+  else try {
     fs.rmSync(folder, { recursive: true, force: true });
     // A History with no set left is the state before the first set, which had no copies folder.
     if (earlier === null) fs.rmdirSync(historyDir(home));
   } catch { /* other copies remain */ }
-  return { id: entry.id, steps: entry.summary, effects: entry.touchesSettings ? host.notices() : [], commands: [] };
+  return { id: entry.id, steps: entry.summary, effects: [...effects, ...(entry.touchesSettings ? host.notices() : [])], commands: [] };
 }
 
 export function describeHistory(home: string): { keep: number; sets: Array<Pick<HistoryEntry, "id" | "at" | "title" | "summary" | "note" | "touchesSettings">> } {
