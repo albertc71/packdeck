@@ -164,11 +164,7 @@ export function openEngine(options: EngineOptions) {
       withdrawFirst: loadSettings(options.home).withdrawBeforeRemoval !== "off",
       off: new Set([...switches.filter((item) => !item.enabled && !item.harness), ...quarantine].map((item) => `${item.packId}\0${item.name}`)),
       draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
-      checkQuarantine: (id) => quarantine.filter((entry) => entry.packId === id).map((entry) => {
-        checkQuarantineRestore(entry, options.allowRoots);
-        const destination = path.resolve(entry.originalPath);
-        return process.platform === "win32" ? destination.toLowerCase() : destination;
-      }),
+      checkQuarantine: (id) => quarantine.filter((entry) => entry.packId === id).map((entry) => checkQuarantineRestore(entry, options.allowRoots)),
       packStamp: (id) => digest(packDir(options.home, id)),
     };
   };
@@ -231,10 +227,12 @@ export function openEngine(options: EngineOptions) {
       return engine.removeFromProfile(name, packId, skillName).report;
     },
     switchProfile: (name, on) => setProfile(options, name, on),
-    restoreQuarantined: (packId) => {
+    restoreQuarantined: (packId, reviewed) => {
       const held = loadQuarantine(options.home).filter((entry) => entry.packId === packId);
-      for (const entry of held) restoreQuarantinedSkill(options.home, entry, options.allowRoots);
-      return held.length;
+      if (held.length !== reviewed.length || held.some((entry, i) => checkQuarantineRestore(entry, options.allowRoots).stamp !== reviewed[i])) {
+        throw new PackdeckError("the checked quarantine restores changed; review the set again");
+      }
+      for (const [i, entry] of held.entries()) restoreQuarantinedSkill(options.home, entry, options.allowRoots, reviewed[i]);
     },
     removePack: (packId) => engine.removePack(packId),
     confirmDraft: (draftId) => {

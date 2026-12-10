@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { activeLinkTargets } from "./harness-state.ts";
 import { insideRoot, skillRootMeta } from "./paths.ts";
-import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
+import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
 import { listSkillFiles } from "./skills.ts";
 import { loadQuarantine, PackdeckError, saveQuarantine } from "./store.ts";
@@ -102,7 +102,7 @@ export function quarantineSkill(
   return entry;
 }
 
-export function checkQuarantineRestore(entry: QuarantineEntry, allowRoots: string[]): void {
+export function checkQuarantineRestore(entry: QuarantineEntry, allowRoots: string[], checkedSet = true): { destination: string; stamp: string; copy: string } {
   if (!insideRoot(entry.originalPath, allowRoots)) {
     throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`);
   }
@@ -112,14 +112,26 @@ export function checkQuarantineRestore(entry: QuarantineEntry, allowRoots: strin
   if (entry.isSymlink && !entry.symlinkTarget) {
     throw new PackdeckError(`Cannot restore linked skill ${entry.name}: missing symlink target`);
   }
-  if (!entry.isSymlink && !fs.existsSync(entry.quarantinePath)) {
-    throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is missing`);
+  if (checkedSet) checkWriteRoute(entry.originalPath);
+  let copy = "-";
+  if (!entry.isSymlink) {
+    if (checkedSet) checkWriteRoute(entry.quarantinePath);
+    if (!fs.existsSync(entry.quarantinePath)) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is missing`);
+    if (checkedSet) {
+      if (!fs.lstatSync(entry.quarantinePath).isDirectory()) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is not a plain directory`);
+      copy = writeDigest(entry.quarantinePath);
+      if (entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder no longer matches the recorded skill`);
+    }
   }
+  const destination = path.resolve(entry.originalPath);
+  const stamp = JSON.stringify([entry.id, destination, entry.quarantinePath, entry.isSymlink, entry.symlinkTarget, entry.sha256, copy]);
+  return { destination, stamp, copy };
 }
 
-export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, allowRoots: string[]): void {
-  checkQuarantineRestore(entry, allowRoots);
-  if (pluginWriteActive()) checkWriteRoute(entry.originalPath);
+export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, allowRoots: string[], reviewed?: string): void {
+  const journaled = pluginWriteActive();
+  const { stamp, copy } = checkQuarantineRestore(entry, allowRoots, journaled);
+  if (reviewed !== undefined && reviewed !== stamp) throw new PackdeckError(`the checked quarantine restore for ${entry.name} changed; review the set again`);
   ensurePluginDirectory(path.dirname(entry.originalPath));
   if (pluginWriteActive()) {
     const staged = path.join(path.dirname(entry.originalPath), `.packdeck-restore-${randomUUID()}`);
@@ -128,11 +140,12 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
       else {
         checkWriteRoute(entry.quarantinePath);
         fs.cpSync(entry.quarantinePath, staged, { recursive: true, verbatimSymlinks: true });
-        if (entry.sha256 && hashSkill(staged) !== entry.sha256) throw new PackdeckError(`Restore copy verification failed for ${entry.name}; quarantined folder left intact`);
       }
-      checkQuarantineRestore(entry, allowRoots);
-      replacePluginPath(entry.originalPath, staged);
-      if (!entry.isSymlink) replacePluginPath(entry.quarantinePath);
+      if (checkQuarantineRestore(entry, allowRoots).stamp !== stamp || (!entry.isSymlink && writeDigest(staged) !== copy)) {
+        throw new PackdeckError(`the quarantined copy for ${entry.name} changed before restore`);
+      }
+      replacePluginPath(entry.originalPath, staged, { expected: "-" });
+      if (!entry.isSymlink) replacePluginPath(entry.quarantinePath, undefined, { expected: copy });
     } finally {
       removeTree(staged, true);
     }
