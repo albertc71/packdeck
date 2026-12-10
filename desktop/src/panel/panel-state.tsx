@@ -77,18 +77,19 @@ export type State = {
   // finishes meanwhile still lands.
   organizer: { shown: OrganizerRequest; reply: OrganizerReply | null; picked: string[] } | null
   ask: AskState
-  lastSend: { at: number; route: string } | null
+  routeHistory: RouteUse[] | null
 }
 
 export type AskMessage = { role: "you" | "ai"; at: number; text: string; route?: string; suggestions?: Array<{ id: string; name: string; harness: HarnessId; location?: string; decision?: "switch-off" | "keep" | "unconfirmed" }> }
 export type AskConversation = { id: string; title: string; leftOut?: number; messages: AskMessage[] }
+type RouteUse = { at: number; route: string }
 type AskSummary = { id: string; title: string; updatedAt: number; messages: number }
 export type AskRequest = { sha256: string; bytes: number; history: number; library: number; sendable: string[]; prompt: { id: string; version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
 type AskState = { current: AskConversation | null; list: AskSummary[]; text: string; library: boolean; attachment: string; shown: AskRequest | null; pasted: string; refused: string }
 
 type OrganizerGroup = { keys: string[]; why: string }
 export type OrganizerReply = { tags: Array<{ key: string; add: string[] }>; duplicates: OrganizerGroup[]; drift: OrganizerGroup[] }
-export type OrganizerRequest = { sha256: string; snapshot: string; bytes: number; skills: number; omitted: number; unaudited: number; total: number; page: number; pages: number; sendable: string[]; prompt: { id: string; version: number; text: string }; audit: { duplicates: OrganizerGroup[]; drift: OrganizerGroup[] } }
+export type OrganizerRequest = { sha256: string; snapshot: string; bytes: number; skills: number; omitted: number; unaudited: number; incompleteRoots: string[]; total: number; page: number; pages: number; reply: OrganizerReply | null; sendable: string[]; prompt: { id: string; version: number; text: string }; audit: { duplicates: OrganizerGroup[]; drift: OrganizerGroup[] } }
 export const organizerPicks = (reply: OrganizerReply) => reply.tags.flatMap((t) => t.add.map((tag) => `${t.key}\n${tag}`))
 
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
@@ -108,7 +109,7 @@ const initial: State = {
   name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
   routes: null, routesError: "", sending: {}, signIn: null, copyFailed: null, organizer: null,
-  ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, lastSend: null,
+  ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
 }
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
@@ -226,9 +227,16 @@ function usePanelState() {
   // The routes check runs Claude Code, so AI Studio reuses the last answer; Settings, a sign-in and Disconnect ask
   // again. A second ask while one is in flight waits on that one, and a failed check is forgotten so the next ask
   // tries again.
+  const historyRead = React.useRef(0)
+  const refreshSendHistory = React.useCallback(async () => {
+    const read = ++historyRead.current
+    const routeHistory = await request("packdeck.routes.recent").catch(() => [])
+    if (read === historyRead.current) set({ routeHistory: Array.isArray(routeHistory) ? routeHistory : [] })
+  }, [set])
   const routesCheck = React.useRef<Promise<void> | null>(null)
   const loadRoutes = React.useCallback((again = false) => {
     if (routesCheck.current && !again) return routesCheck.current
+    void refreshSendHistory()
     const check: Promise<void> = request("packdeck.routes").then(
       (routes) => { if (routesCheck.current === check) set({ routes, routesError: "" }) },
       (error) => {
@@ -269,13 +277,12 @@ function usePanelState() {
       request("packdeck.send.status", { send }).then(({ stage }) => set((s) => (s.sending[id]?.send === send ? { sending: { ...s.sending, [id]: { ...s.sending[id], stage } } } : {})), () => undefined)
     }, 400)
     const stopPolling = () => { clearInterval(poll); cancelled.current.delete(send) }
-    const routeUsed = (s: State) => !s.lastSend || s.lastSend.at < startedAt ? { lastSend: { at: startedAt, route: route.route } } : {}
-    return { send, stopPolling, routeUsed }
+    return { send, stopPolling }
   }
 
-  const recent = [state.lastSend, ...state.drafts.map((d) => d.sentAt !== null ? { at: d.sentAt, route: d.route } : null),
-    ...(state.ask.current?.messages ?? []).map((m) => m.route ? { at: m.at, route: m.route } : null)]
-  const lastRoute = recent.reduce<{ at: number; route: string } | null>((last, entry) => entry && (!last || entry.at > last.at) ? entry : last, null)?.route
+  const recentRoutes = state.routeHistory === null ? null : [...new Set([...state.routeHistory, ...state.drafts.flatMap((d) => d.sentAt === null ? [] : [{ at: d.sentAt, route: d.route }]),
+    ...(state.ask.current?.messages ?? []).flatMap((m) => m.route ? [{ at: m.at, route: m.route }] : [])]
+    .sort((a, b) => b.at - a.at).map(({ route }) => route))]
   const profiles = state.data?.profiles ?? []
   const agents = React.useMemo(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data])
   const labels = React.useMemo(() => Object.fromEntries([...HARNESSES, ...agents].map((agent) => [agent.id, agent.short])), [agents])
@@ -420,6 +427,7 @@ function usePanelState() {
     loadRoutes,
     updateAsk,
     refreshAsk,
+    refreshSendHistory,
     keepAsk: async (current: AskConversation) => {
       updateAsk({ current, shown: null, text: "", attachment: "", pasted: "" })
       await refreshAsk()
@@ -427,7 +435,7 @@ function usePanelState() {
     sendAsk: async (route: SendRoute) => {
       const { current, shown, text, library, attachment } = state.ask
       if (!shown || state.sending.ask) return
-      const { send, stopPolling, routeUsed } = beginSend("ask", route)
+      const { send, stopPolling } = beginSend("ask", route)
       const done: Partial<State> = {}
       let conversation: AskConversation | undefined
       let stale = false
@@ -448,17 +456,17 @@ function usePanelState() {
         stopPolling()
         set((s) => {
           const { ask: _, ...rest } = s.sending
-          const kept = conversation ? { ask: { ...s.ask, current: conversation, shown: null, text: "", attachment: "", pasted: "" }, ...routeUsed(s) }
+          const kept = conversation ? { ask: { ...s.ask, current: conversation, shown: null, text: "", attachment: "", pasted: "" } }
             : stale && s.ask.shown === shown ? { ask: { ...s.ask, shown: null, pasted: "" } } : {}
           return { ...done, ...kept, sending: rest }
         })
       }
-      if (conversation) await refreshAsk()
+      if (conversation) { await refreshAsk(); await refreshSendHistory() }
     },
     // A Send carries the same text, fix or review the request on screen was rendered with, and its sha256, so the
     // engine refuses it if the request it would send is not that one. It answers true once the reply was checked.
     send: async (id: string, message: { sha256: string; revision?: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute) => {
-      const { send, stopPolling, routeUsed } = beginSend(id, route)
+      const { send, stopPolling } = beginSend(id, route)
       const done: Partial<State> = {}
       let checked = false
       try {
@@ -475,16 +483,18 @@ function usePanelState() {
       } finally {
         stopPolling()
         try { done.drafts = await request("packdeck.draft.list") } catch { /* the next request reads it again */ }
-        set((s) => { const { [id]: _, ...rest } = s.sending; return { ...done, ...(checked ? routeUsed(s) : {}), sending: rest } })
+        set((s) => { const { [id]: _, ...rest } = s.sending; return { ...done, sending: rest } })
       }
       return checked
     },
     // The Library Organizer's Send runs as a Send named "organizer": it shows the same progress and Cancel. It answers
     // the checked reply, or null when the Send failed or was cancelled.
     sendOrganizer: async (sha256: string, snapshot: string, page: number, route: SendRoute) => {
-      const { send, stopPolling, routeUsed } = beginSend("organizer", route)
+      if (state.sending.organizer) return null
+      const { send, stopPolling } = beginSend("organizer", route)
       const done: Partial<State> = {}
-      let result: unknown = null
+      let result: { reply: OrganizerReply } | null = null
+      let stale = false
       try {
         result = await request("packdeck.organize.send", { agent: route.agent, request: sha256, snapshot, page, send })
         done.notice = `Sent to ${route.label}. The reply was checked; nothing changes until you apply tags.`
@@ -492,18 +502,21 @@ function usePanelState() {
         const text = (error as Error)?.message || String(error)
         if (cancelled.current.has(send) && /^Send cancelled\b/.test(text)) done.notice = `Send to ${route.label} cancelled. Nothing was applied.`
         else done.error = text
-        if (/library changed/.test(text)) done.organizer = null
+        stale = /library changed/.test(text)
       } finally {
         stopPolling()
         // The reply lands in the panel's state, not the Organizer's, so a Send that finishes while another view is open
         // still shows its reply when the person comes back.
         set((s) => {
+          if (s.sending.organizer?.send !== send) return {}
           const { organizer: _, ...rest } = s.sending
-          const reply = (result as { reply?: OrganizerReply } | null)?.reply
-          const keep = reply && s.organizer?.shown.sha256 === sha256 && s.organizer.shown.snapshot === snapshot && s.organizer.shown.page === page ? { organizer: { ...s.organizer, reply, picked: organizerPicks(reply) } } : {}
-          return { ...done, ...keep, ...(result ? routeUsed(s) : {}), sending: rest }
+          const selected = s.organizer
+          const sameBatch = selected?.shown.sha256 === sha256 && selected.shown.snapshot === snapshot && selected.shown.page === page
+          const organizer = !sameBatch ? selected : result ? { ...selected, reply: result.reply, picked: organizerPicks(result.reply) } : stale ? null : selected
+          return { ...done, organizer, sending: rest }
         })
       }
+      if (result) await refreshSendHistory()
       return result
     },
     // Improve and Fork copy a skill into a new thread; the original is never written.
