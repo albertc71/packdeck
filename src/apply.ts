@@ -3745,15 +3745,20 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
     return seen === null || (seen.identity === recorded.identity && seen.hash === recorded.hash);
   }));
   // Native copies outlive Undo. Keep auditing homes where a copy may remain, including ones Packdeck does not own.
-  const mayHoldCopies = (agentHome: string, ...parts: string[]) => {
-    const cache = path.join(agentHome, ...parts);
-    if (missingPlainly(cache, agentHome)) return false;
-    if (resolvedPlace(agentHome) !== agentHome || reachedThroughLink(cache, agentHome)) return true;
-    try { return !eachEntry(cache, () => false); }
-    catch { return true; }
+  const mayHoldCopies = (agentHome: string, agent: "codex" | "antigravity") => {
+    // An absent cache at a redirected home says nothing about the place Packdeck recorded.
+    if (resolvedPlace(agentHome) !== agentHome) return true;
+    const folder = path.join(agentHome, "plugins", ...(agent === "codex" ? ["cache", "packdeck"] : []));
+    if (missingPlainly(folder, agentHome)) return false;
+    if (reachedThroughLink(folder, agentHome)) return true;
+    let remaining = SOURCE_LIMITS.files;
+    try {
+      // Codex has a separate cache for Packdeck. Antigravity shares its directory with unrelated plugins.
+      return !eachEntry(folder, (entry) => remaining-- > 0 && agent === "antigravity" && !isPluginSlug(entry.name.toLowerCase()));
+    } catch { return true; }
   };
-  const codex = (current.agentHomes?.codex ?? []).filter((place) => mayHoldCopies(place, "plugins", "cache", "packdeck"));
-  const gemini = (current.agentHomes?.gemini ?? []).filter((place) => mayHoldCopies(place, "plugins"));
+  const codex = (current.agentHomes?.codex ?? []).filter((place) => mayHoldCopies(place, "codex"));
+  const gemini = (current.agentHomes?.gemini ?? []).filter((place) => mayHoldCopies(place, "antigravity"));
   return { files, antigravityCopies, ...(codex.length || gemini.length ? { agentHomes: { codex, gemini } } : {}) };
 }
 
