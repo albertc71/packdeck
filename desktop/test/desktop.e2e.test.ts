@@ -18,7 +18,7 @@ import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { LOCK_WAIT_MS, openAccounts } from "../../src/accounts.ts";
 import { CHECK_WAIT_MS as ANTIGRAVITY_CHECK_MS } from "../../src/antigravity.ts";
-import { CHECK_TIMEOUT_MS } from "../../src/claude-code.ts";
+import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from "../../src/claude-code.ts";
 import { engineFromEnv } from "../../src/engine.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
 
@@ -1538,11 +1538,13 @@ function programStandIns(root: string, env: NodeJS.ProcessEnv) {
   };
 }
 
-// Claude Code's own check, which may take up to its check limit, runs before the routes reach the panel (the request
-// card's first routes check, and the one Settings, Disconnect and a sign-in's end each start again) and before a Send
-// to Claude Code reports "Request sent" and starts the program. On a busy Windows PC the Connect button after
-// Disconnect took longer than Playwright's default 30 s to show.
-const ROUTES_CHECK_MS = CHECK_TIMEOUT_MS + 30_000;
+// Claude Code's own check runs before the routes reach the panel (the request card's first routes check, and the one
+// Settings, Disconnect and a sign-in's end each start again) and before a Send to Claude Code reports "Request sent"
+// and starts the program. It may take up to its check limit, and a check that reaches it is then stopped, which may
+// take up to twice STOP_CONFIRM_MS before the check answers. On a busy Windows PC the Connect button after Disconnect
+// took longer than Playwright's default 30 s to show.
+const CLAUDE_CHECK_MS = CHECK_TIMEOUT_MS + 2 * STOP_CONFIRM_MS;
+const ROUTES_CHECK_MS = CLAUDE_CHECK_MS + 30_000;
 
 // The split Send button's menu, each route row as "label: state" with "(off)" when it cannot be picked, then Escape
 // to close it.
@@ -1574,7 +1576,9 @@ async function stageMixInWindow(page: Page): Promise<void> {
 
 // Intent: the AI Studio plan's "quitting stops AI work", for a Send started from the request card: quitting while
 // Claude Code is working on the request ends it and every program it started, and applies nothing.
-test("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
+// Its two Claude Code checks, the routes' and the Send's, may each wait out Claude Code's own check limit and its stop
+// on a busy PC.
+test("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 180_000 + 2 * CLAUDE_CHECK_MS + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const programs = programStandIns(root, env);
@@ -1610,8 +1614,8 @@ test("quitting during a Send to Claude Code started from the request card stops 
 // disconnects and connects Codex with its sign-in link shown as text, and says whether Claude Code and Antigravity
 // are found and signed in. The programs are stand-ins, so no real model or sign-in is used.
 // Each of its six Claude Code checks, four for the routes and one for each Send, may wait out Claude Code's own check
-// limit on a busy PC.
-test("the window sends a mix request to Claude Code, cancels a Send, keeps Antigravity off reviews, and disconnects and connects Codex in Settings", { timeout: 300_000 + 6 * CHECK_TIMEOUT_MS }, async (t) => {
+// limit and its stop on a busy PC.
+test("the window sends a mix request to Claude Code, cancels a Send, keeps Antigravity off reviews, and disconnects and connects Codex in Settings", { timeout: 300_000 + 6 * CLAUDE_CHECK_MS }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const programs = programStandIns(root, env);
