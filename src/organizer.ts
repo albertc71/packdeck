@@ -12,7 +12,7 @@ import { frontmatter } from "./skills.ts";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { PackdeckError } from "./store.ts";
 import { stopReason } from "./sign-in.ts";
-import { atomicWrite } from "./transaction.ts";
+import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import type { HarnessId } from "./types.ts";
 
 // What one Send carries at most: a request past this many skills or bytes leaves the rest out and says how many.
@@ -226,11 +226,6 @@ async function inventory(root: string, boundary = root, pause = inventoryPause()
   };
   try {
     if (!await walk(root, 0)) return null;
-    for (const [file, seen] of observed) {
-      await pause();
-      if (!sameEntry(seen, routeLeaf(file, boundary))) return null;
-    }
-    const current = () => [...observed].every(([file, seen]) => sameEntry(seen, routeLeaf(file, boundary)));
     const checkAfterYielding = async () => {
       for (const [file, seen] of observed) {
         await pause();
@@ -238,12 +233,13 @@ async function inventory(root: string, boundary = root, pause = inventoryPause()
       }
       return true;
     };
+    if (!await checkAfterYielding()) return null;
     files.sort();
     const fileHashes = files.join("\n");
     const fingerprint = files.length > 0 && files.length <= ORGANIZER_LIMITS.fingerprintFiles ? createHash("sha256").update(fileHashes).digest("hex").slice(0, 16) : "";
     const identities = [...observed].map(([file, seen]) => JSON.stringify([path.relative(root, file).split(path.sep), String(seen.dev), String(seen.ino)])).sort();
     const revision = createHash("sha256").update(JSON.stringify([directories.sort(), files, identities])).digest("hex");
-    return { metadata, fingerprint, revision, current, checkAfterYielding };
+    return { metadata, fingerprint, revision, checkAfterYielding };
   } catch {
     if (signal?.aborted) throw stopReason(signal, "Send cancelled");
     return null;
@@ -379,9 +375,12 @@ export async function recheckOrganizerBatch(home: string, skills: OrganizerSkill
     entries.push(entry);
     inventories.push(checked);
   }
-  for (const checked of inventories) if (!await checked.checkAfterYielding()) return null;
-  const batch = renderBatch(entries, page);
-  return { ...batch, current: () => inventories.every((checked) => checked.current()) };
+  const current = async () => {
+    for (const checked of inventories) if (!await checked.checkAfterYielding()) return false;
+    return true;
+  };
+  if (!await current()) return null;
+  return { ...renderBatch(entries, page), current };
 }
 
 export interface OrganizerReply {
@@ -392,51 +391,67 @@ export interface OrganizerReply {
 
 type RouteUse = { route: string; at: number };
 
-type OrganizerReviews = {
-  v: 1;
-  replies: Record<string, unknown>;
-  routes: Record<string, number>;
-};
+function repliesFolder(home: string) { return path.join(home, "organizer-replies"); }
+function replyFile(home: string, batch: string) {
+  return path.join(repliesFolder(home), `${createHash("sha256").update(batch).digest("hex")}.json`);
+}
+function routeHistoryFile(home: string) { return path.join(home, "organizer-routes.json"); }
 
-function reviewsFile(home: string) { return path.join(home, "organizer-reviews.json"); }
-
-function readOrganizerReviews(home: string): OrganizerReviews {
-  const file = reviewsFile(home);
+function readOrganizerRecord(file: string, home: string, limit: number): string | null {
   try { fs.lstatSync(file); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { v: 1, replies: {}, routes: {} };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
   const seen = routeLeaf(file, home);
-  if (!seen?.isFile() || seen.nlink !== 1n) throw new PackdeckError("the retained Organizer replies are not in a plain file");
-  const raw = readPlain(file, home, seen, (fd) => fs.readFileSync(fd, "utf8"));
-  try {
-    const data = JSON.parse(raw) as OrganizerReviews;
-    if (data?.v === 1 && data.replies && data.routes) return data;
-    throw new Error("unsupported Organizer record");
-  } catch (cause) { throw new PackdeckError("the retained Organizer replies could not be read", { cause }); }
+  if (!seen?.isFile() || seen.nlink !== 1n || seen.size > BigInt(limit)) throw new PackdeckError("the retained Organizer record is not a bounded plain file");
+  return readPlain(file, home, seen, (fd) => {
+    const bytes = Buffer.alloc(Math.min(Number(seen.size) + 1, limit + 1));
+    let count = 0;
+    while (count < bytes.length) {
+      const read = fs.readSync(fd, bytes, count, bytes.length - count, null);
+      if (!read) break;
+      count += read;
+    }
+    if (count !== Number(seen.size)) throw new PackdeckError("the retained Organizer record changed while it was read");
+    return bytes.toString("utf8", 0, count);
+  });
 }
 
 export function retainedOrganizerReply(home: string, batch: string, ids: OrganizerRequest["ids"]): OrganizerReply | null {
-  const saved = readOrganizerReviews(home).replies[batch];
-  return saved === undefined ? null : parseOrganizerReply(saved, ids);
+  const saved = readOrganizerRecord(replyFile(home, batch), home, REVIEW_REPLY_LIMITS.replyBytes);
+  return saved === null ? null : parseOrganizerReply(saved, ids);
 }
 
+const ORGANIZER_ROUTES = ["claude-code", "codex", "grok"];
 export function organizerRouteUses(home: string): RouteUse[] {
-  return Object.entries(readOrganizerReviews(home).routes).filter(([, at]) => Number.isSafeInteger(at)).map(([route, at]) => ({ route, at }));
+  const saved = readOrganizerRecord(routeHistoryFile(home), home, 256);
+  if (saved === null) return [];
+  const routes = JSON.parse(saved) as Record<string, number>;
+  return ORGANIZER_ROUTES.flatMap((route) => Number.isSafeInteger(routes?.[route]) ? [{ route, at: routes[route] }] : []);
 }
 
-export function keepOrganizerReply(home: string, batch: string, ids: OrganizerRequest["ids"], reply: OrganizerReply, used: RouteUse | undefined, confirm: () => void): void {
-  const reviews = readOrganizerReviews(home);
+export async function keepOrganizerReply(home: string, batch: string, ids: OrganizerRequest["ids"], reply: OrganizerReply, used: RouteUse | undefined, confirm: () => Promise<void>): Promise<string | undefined> {
+  const folder = repliesFolder(home);
+  fs.mkdirSync(folder, { recursive: true });
+  const seen = routeLeaf(folder, home);
+  if (!seen?.isDirectory()) throw new PackdeckError("the retained Organizer replies are not in a plain folder");
   const byKey = new Map(Object.entries(ids).map(([id, key]) => [key, id]));
   const groups = (items: AuditGroup[]) => items.map(({ keys, why }) => ({ ids: keys.map((key) => byKey.get(key)), why }));
-  reviews.replies[batch] = {
-    tags: reply.tags.map(({ key, add }) => ({ id: byKey.get(key), add })),
-    duplicates: groups(reply.duplicates),
-    drift: groups(reply.drift),
-  };
-  if (used) reviews.routes[used.route] = Math.max(used.at, reviews.routes[used.route] ?? 0);
-  atomicWrite(reviewsFile(home), JSON.stringify(reviews) + "\n", confirm);
+  const saved = JSON.stringify({ tags: reply.tags.map(({ key, add }) => ({ id: byKey.get(key), add })), duplicates: groups(reply.duplicates), drift: groups(reply.drift) });
+  await atomicWriteYielding(replyFile(home, batch), saved, async () => {
+    const prepared = routeLeaf(folder, home);
+    await confirm();
+    if (!prepared || !sameEntry(prepared, routeLeaf(folder, home))) throw new PackdeckError("the Organizer reply folder changed before the reply was saved");
+  });
+  if (!used || !ORGANIZER_ROUTES.includes(used.route)) return;
+  try {
+    const routes = Object.fromEntries(organizerRouteUses(home).map(({ route, at }) => [route, at]));
+    routes[used.route] = Math.max(used.at, routes[used.route] ?? 0);
+    atomicWrite(routeHistoryFile(home), JSON.stringify(routes));
+  } catch {
+    return "The reply was kept, but Packdeck could not record its route preference.";
+  }
 }
 
 function fail(message: string): never {

@@ -11,7 +11,7 @@ import { openEngine, type EngineOptions } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
 import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from '../src/claude-code.ts';
-import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS } from '../src/accounts.ts';
+import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS, openAccounts } from '../src/accounts.ts';
 import { skillsConfigValue } from '../src/toml-edit.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
 
@@ -2115,9 +2115,51 @@ test('a notice a background read adds while an action runs stays beside the acti
   assert.ok(shown.indexOf('.plugin-kept-2') < shown.indexOf('.plugin-kept-1'), shown);
 });
 
-// A reviewed page that no longer exists cannot leave an old request or paste on screen.
+test('Ask and Organizer offer ready Send routes during history loading and prefer the older eligible send on one kept thread', async t => {
+  let release!: () => void;
+  const loading = new Promise<void>(resolve => { release = resolve; });
+  t.after(release);
+  const { requests, doc, button, nav, until, sendButtons, menu, stageMix, type } = await studioWith(t, (name, result) => {
+    return name === 'packdeck.routes.recent' ? loading.then(() => result) : result;
+  }, (dir) => {
+    const accounts = openAccounts(path.join(dir, 'accounts'), path.join(dir, 'packdeck'));
+    accounts.save({ route: 'codex', access: codexAccess(), refresh: 'rt_first', accountId: '4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f', expires: Date.now() + 3_600_000, connectedAt: Date.now() });
+    const { program } = agyIn(dir, true);
+    const scenario = program.args[1];
+    const config = JSON.parse(fs.readFileSync(scenario, 'utf8'));
+    fs.writeFileSync(scenario, JSON.stringify({ ...config, chunks: [JSON.stringify({ selection: ['S1'] })] }));
+    return { ...claudeIn('signed-in')(dir), agy: () => program };
+  });
+  const ready = (text: string) => sendButtons().includes(text);
+  await stageMix();
+  await until('the split is ready before private history answers', () => ready('Send to Codex') || ready('Send to Claude Code'), 2 * STORAGE_CHECK_TIMEOUT_MS);
+  assert.ok((await menu()).some(item => item.startsWith('Send to Codex: Ready')));
+  const draft = requests['packdeck.draft.list']().find(({ kind }) => kind === 'mix')!;
+  const request = requests['packdeck.draft.request']({ id: draft.id, text: 'Reviewing pull requests' });
+  await requests['packdeck.send']({ id: draft.id, request: request.sha256, agent: 'claude', text: 'Reviewing pull requests' });
+  await requests['packdeck.send']({ id: draft.id, request: request.sha256, agent: 'antigravity', text: 'Reviewing pull requests' });
+  requests['packdeck.draft.confirm']({ id: draft.id });
+  const kept = requests['packdeck.draft.list']().find(({ id }) => id === draft.id)!;
+  assert.equal(kept.route, 'antigravity', 'Antigravity was the final Send on the retained thread');
+  button('Refresh').click();
+  await until('the refreshed panel is ready', () => doc.querySelector('#app[aria-busy=false]'));
+  nav('studio');
+  button('New thread').click();
+  button('Organize library').click();
+  button('Show request').click();
+  await until('the Organizer can send to the older eligible route', () => ready('Send to Claude Code'), 2 * STORAGE_CHECK_TIMEOUT_MS);
+  const offered = await menu();
+  assert.ok(offered.some(item => item.startsWith('Send to Codex: Ready')));
+  assert.ok(offered.some(item => item.includes('Antigravity: Not offered')));
+  button('Ask').click();
+  type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your question"]')!, 'Where can I add tags?');
+  button('Show request').click();
+  await until('Ask can also send to the older eligible route', () => ready('Send to Claude Code'), 3 * STORAGE_CHECK_TIMEOUT_MS);
+  release();
+});
+
 test('the Organizer drops a vanished batch and lets the person show the remaining library', async t => {
-  const { doc, dir, button, nav, until, type } = await studioWith(t, undefined, (dir) => {
+  const { requests, doc, dir, button, nav, until, type } = await studioWith(t, undefined, (dir) => {
     const claude = path.join(dir, 'claude');
     const root = path.join(claude, 'skills');
     const fixture = path.join(fixtures, 'matt', 'skills', 'tdd', 'SKILL.md');
@@ -2134,16 +2176,41 @@ test('the Organizer drops a vanished batch and lets the person show the remainin
   button('Show request').click();
   const page = () => doc.querySelector('[aria-label=Batch]')?.textContent ?? '';
   await until('the first batch can be changed', () => /Batch 1 of [2-9]/.test(page()) && !button('Next batch').disabled);
+  const paste = () => doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea');
+  const replyFor = async (page: number) => {
+    const { ids } = await requests['packdeck.organize.request']({ page });
+    const [id, key] = Object.entries(ids)[0];
+    return { key, reply: JSON.stringify({ tags: [{ id, add: ['testing'] }], duplicates: [], drift: [] }) };
+  };
+  const first = await replyFor(0);
+  type(paste()!, first.reply);
+  button('Check reply').click();
+  await until('the first batch has one checked tag', () => doc.querySelector('[aria-label="Suggested tags"]') && !button('Apply 1 tag').disabled);
+  const pick = () => doc.querySelector<HTMLElement>(`[aria-label="Add testing to ${first.key}"]`);
+  pick()!.click();
   button('Next batch').click();
-  await until('the second batch is on screen', () => /Batch 2 of [2-9]/.test(page()) && !button('Read the library again').disabled);
-  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, 'Reply for batch two');
+  await until('the second batch is on screen', () => /Batch 2 of [2-9]/.test(page()) && !button('Previous batch').disabled);
+  button('Previous batch').click();
+  await until('the first reply is restored', () => /Batch 1 of [2-9]/.test(page()) && pick() && !button('Next batch').disabled);
+  assert.equal(pick()!.getAttribute('aria-checked'), 'false', 'returning to the same checked reply keeps its tag unticked');
+  button('Next batch').click();
+  await until('the second batch is ready for a reply', () => /Batch 2 of [2-9]/.test(page()) && !button('Check reply').disabled);
+  const old = await replyFor(1);
+  type(paste()!, old.reply);
+  button('Check reply').click();
+  await until('the reply was checked against the now-current second batch', () => doc.querySelector('[aria-label="Suggested tags"]')?.textContent?.includes(old.key) && !button('Apply 1 tag').disabled);
+  type(paste()!, old.reply);
   fs.rmSync(path.join(dir, 'claude', 'skills'), { recursive: true });
   button('Read the library again').click();
   await until('the vanished batch leaves no request to send or check', () => /batch 2 does not exist/.test(doc.querySelector('#messages')?.textContent ?? '') && !doc.querySelector('[aria-label=Request]'));
   button('Show request').click();
-  const paste = () => doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea');
-  await until('the remaining library shows a fresh request', () => paste() && page() === '');
+  await until('the remaining library shows a fresh request', () => paste() && page() === '' && !button('Check reply').disabled);
   assert.equal(paste()!.value, '');
+  type(paste()!, old.reply);
+  button('Check reply').click();
+  await until('submitting the old reply is refused against the fresh request', () => doc.querySelector('#messages .error')?.textContent?.includes('not in the request'));
+  assert.equal(doc.querySelector('[aria-label="Suggested tags"]'), null);
+  assert.deepEqual(requests['packdeck.snapshot']().tags ?? {}, {});
 });
 
 // Intent: the approved Ask flow: the request is read whole, a Send keeps the answer, Forget leaves the history out and Delete removes the thread.

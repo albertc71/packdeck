@@ -203,7 +203,7 @@ export function loadTags(home: string): Record<string, string[]> {
   return out;
 }
 
-export function saveTags(home: string, tags: Record<string, string[]>, confirm?: () => void): void {
+function tagsText(tags: Record<string, string[]>): string {
   const clean: Record<string, string[]> = {};
   for (const key of Object.keys(tags).sort()) {
     const k = key.trim();
@@ -211,7 +211,15 @@ export function saveTags(home: string, tags: Record<string, string[]>, confirm?:
     const normalized = normalizeTags(tags[key] ?? []);
     if (normalized.length > 0) clean[k] = normalized;
   }
-  atomicWrite(path.join(home, "tags.json"), JSON.stringify(clean, null, 2) + "\n", confirm);
+  return JSON.stringify(clean, null, 2) + "\n";
+}
+
+export function saveTags(home: string, tags: Record<string, string[]>): void {
+  atomicWrite(path.join(home, "tags.json"), tagsText(tags));
+}
+
+export function saveTagsYielding(home: string, tags: Record<string, string[]>, confirm: () => Promise<void>): Promise<void> {
+  return atomicWriteYielding(path.join(home, "tags.json"), tagsText(tags), confirm);
 }
 
 export function loadState(home: string): StateFile {

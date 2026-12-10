@@ -40,6 +40,7 @@ import {
   normalizeTags,
   saveSettings,
   saveTags,
+  saveTagsYielding,
   profileSkills,
   removeTree,
   saveProfiles,
@@ -49,7 +50,7 @@ import {
   type PackdeckSettings,
 } from "./store.ts";
 import type { AgentId, ApplyReport, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
-import { withWriteLock } from "./transaction.ts";
+import { withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, inspectBuild, reviewFilesOfBuild, reviseRequest, stageBuild, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
@@ -323,17 +324,24 @@ export function openEngine(options: EngineOptions) {
       if (!matches(latest, skill)) throw organizerStale(next);
     }
     if (signal?.aborted) throw stopReason(signal, "Send cancelled");
-    const confirm = () => {
+    const confirm = async () => {
+      if (signal) {
+        // The first immediate can run before the next poll. The second gives a queued Cancel a poll turn.
+        await yieldTurn();
+        await yieldTurn();
+      }
       if (signal?.aborted) throw stopReason(signal, "Send cancelled");
+      if (!await batch.current()) throw organizerStale(next);
       const index = catalog();
-      if (!batch.current() || selected.some((skill) => !matches(index, skill))) throw organizerStale(next);
+      if (selected.some((skill) => !matches(index, skill))) throw organizerStale(next);
+      if (signal?.aborted) throw stopReason(signal, "Send cancelled");
     };
     return { request, confirm };
   };
   const keepOrganizer = (review: Awaited<ReturnType<typeof recheckOrganizer>>, reply: OrganizerReply, used?: { route: string; at: number }) =>
-    withWriteLock(options.home, () => {
+    withWriteLockYielding(options.home, () => {
       const { page, snapshot, sha256 } = review.request;
-      keepOrganizerReply(options.home, organizerPreviewKey(page, snapshot, sha256), review.request.ids, reply, used, review.confirm);
+      return keepOrganizerReply(options.home, organizerPreviewKey(page, snapshot, sha256), review.request.ids, reply, used, review.confirm);
     });
   // Opened only by the routes that keep a Packdeck sign-in or folder: Claude Code answers on its own sign-in,
   // whatever the state of Packdeck's accounts folder.
@@ -578,7 +586,7 @@ export function openEngine(options: EngineOptions) {
       const review = await recheckOrganizer(page, snapshot, sha256, "read the new request and paste the reply to it");
       if (review.request.skills === 0) throw new PackdeckError("there are no skills to tag in this batch");
       const reply = parseOrganizerReply(raw, review.request.ids);
-      keepOrganizer(review, reply);
+      await keepOrganizer(review, reply);
       return reply;
     },
     organizerRouteUses: () => organizerRouteUses(options.home),
@@ -606,8 +614,8 @@ export function openEngine(options: EngineOptions) {
       const review = await shown();
       const reply = parseOrganizerReply(result.text, request.ids);
       const send = { route: result.route, model: result.model, request: { prompt: { id: request.prompt.id, version: request.prompt.version }, sha256: input.sha256 }, replySha256: sha256(result.text), usage: result.usage, sentAt: Date.now() };
-      keepOrganizer(review, reply, { route: send.route, at: send.sentAt });
-      return { reply, send, audit: request.audit };
+      const warning = await keepOrganizer(review, reply, { route: send.route, at: send.sentAt });
+      return { reply, send, audit: request.audit, warning };
     },
     // Ask: a private conversation that remembers. The request is the conversation so far plus the new question, shown
     // whole; a Send or a pasted reply keeps the question and the answer together, and nothing in an answer runs.
@@ -695,7 +703,7 @@ export function openEngine(options: EngineOptions) {
         if (!Array.isArray(pick.add) || pick.add.some((tag) => typeof tag !== "string" || !new RegExp(`^[a-z0-9][a-z0-9-]{0,${ORGANIZER_LIMITS.tagChars - 1}}$`).test(tag))) throw new PackdeckError("tags are lowercase letters, digits and hyphens");
         merged.set(pick.key, [...(merged.get(pick.key) ?? []), ...pick.add]);
       }
-      return withWriteLock(options.home, () => {
+      return withWriteLockYielding(options.home, async () => {
         const current = loadTags(options.home);
         const before = JSON.stringify(current);
         for (const [key, add] of merged) {
@@ -703,8 +711,8 @@ export function openEngine(options: EngineOptions) {
           if (updated.length - (current[key] ?? []).length > ORGANIZER_LIMITS.tagsPerSkill) throw new PackdeckError(`a skill takes at most ${ORGANIZER_LIMITS.tagsPerSkill} new tags in one Apply`);
           current[key] = updated;
         }
-        saveTags(options.home, current, () => {
-          confirm();
+        await saveTagsYielding(options.home, current, async () => {
+          await confirm();
           if (JSON.stringify(loadTags(options.home)) !== before) throw organizerStale(next);
         });
         return { applied: merged.size, allTags: loadTags(options.home) };
@@ -1027,7 +1035,10 @@ export function openEngine(options: EngineOptions) {
       const changed = pack.skills
         .filter((s) => enabled || !s.system)
         .map((s) => ({ name: s.name, packId, enabled }));
-      return switchLibrary((item) => item.packId === packId, changed);
+      const pending = [...remaining, ...changed];
+      const report = apply(options.home, options, { switches: pending, selectedSwitches: changed });
+      saveSwitches(options.home, enabled ? remaining : pending);
+      return report;
     },
     allPacksOff(): ApplyReport {
       const packs = loadPacks(options.home);
@@ -1047,7 +1058,9 @@ export function openEngine(options: EngineOptions) {
       if (libraryOff.length === 0) {
         return installedReport ?? { clashes: clashes(options.home), effects: [], commands: [] };
       }
-      const libraryReport = switchLibrary((item) => libraryPackIds.has(item.packId), libraryOff);
+      const pending = [...remaining, ...libraryOff];
+      const libraryReport = apply(options.home, options, { switches: pending, selectedSwitches: libraryOff });
+      saveSwitches(options.home, pending);
       if (!installedReport) return libraryReport;
       return {
         clashes: libraryReport.clashes,
@@ -1095,8 +1108,11 @@ export function openEngine(options: EngineOptions) {
         : null;
       if (libraryTargets.length === 0 && installedReport) return installedReport;
       const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
-      const report = switchLibrary((item) => item.name === name && libraryPackIds.has(item.packId),
-        [...libraryPackIds].map((id) => ({ name, packId: id, enabled })));
+      const remaining = loadSwitches(options.home).filter((item) => item.name !== name || !libraryPackIds.has(item.packId));
+      const selected = [...libraryPackIds].map((id) => ({ name, packId: id, enabled }));
+      const pending = [...remaining, ...selected];
+      const report = apply(options.home, options, { switches: pending, selectedSwitches: selected });
+      saveSwitches(options.home, enabled ? remaining : pending);
       if (!installedReport) return report;
       return {
         clashes: report.clashes,

@@ -73,38 +73,7 @@ function recoverDeadWriter(home: string, lock: string): boolean {
 // the write that named it carries on and learns why, since the recovery records stay for a later write. A later
 // recovery restores a file only while it still holds the bytes the set wrote, so it cannot bring back what the
 // carried-on write changed.
-export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T, onRecoveryTrouble?: (error: unknown) => void, beforeRecovery?: () => void): T {
-  return withLibraryLock(home, (candidate) => {
-    beforeRecovery?.();
-    try {
-      // What recovery left alone stays for the operation's own result to report, through takeRecoveryNotes.
-      recoverPluginWrites(home);
-    } catch (error) {
-      if (!onRecoveryTrouble) throw error;
-      onRecoveryTrouble(error);
-    }
-    for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
-      if (entry.isDirectory() && /^\.(?:import|publish)-[A-Za-z0-9]{6}$/.test(entry.name)) removeTree(path.join(home, entry.name), true);
-      // A released lock whose removal failed. Another process retiring its own lock may be removing it too.
-      if (entry.isDirectory() && /^\.retired-lock-[0-9a-f-]{36}$/.test(entry.name)) {
-        try { removeTree(path.join(home, entry.name), true); } catch { /* the next write tries again */ }
-      }
-      // A candidate lock a write could not remove. Only one whose owner has ended, or one this process made while
-      // it holds the lock, is removed: another process's candidate may still be about to take the lock.
-      if (entry.isDirectory() && /^\.lock-[A-Za-z0-9]{6}$/.test(entry.name) && path.join(home, entry.name) !== candidate) {
-        try {
-          const owner = JSON.parse(fs.readFileSync(path.join(home, entry.name, "owner.json"), "utf8")) as { pid: number };
-          if (owner.pid === process.pid || !alive(owner.pid)) removeTree(path.join(home, entry.name), true);
-        } catch { /* unreadable, or not removed: the next write tries again */ }
-      }
-    }
-    return operation();
-  }, onReleaseTrouble);
-}
-
-// Code withdrawal must precede even interrupted-write recovery. No other library
-// changes may use the bare lock: ordinary writes need the recovery above.
-export function withLibraryLock<T>(home: string, operation: (candidate: string) => T, onReleaseTrouble?: (result: T) => T): T {
+export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T, onRecoveryTrouble?: (error: unknown) => void): T {
   const lock = path.join(home, ".write-lock");
   const candidate = fs.mkdtempSync(path.join(home, ".lock-"));
   // Set when a write that finishes leaves its lock, or a dead writer's retired lock, for the next write to remove.
@@ -123,25 +92,42 @@ export function withLibraryLock<T>(home: string, operation: (candidate: string) 
         throw next;
       }
     }
-    let finished = false;
-    let result: T;
     held += 1;
-    try {
-      result = operation(candidate);
-      finished = true;
-    } finally {
+    const release = () => {
       held -= 1;
+      const retired = path.join(home, `.retired-lock-${randomUUID()}`);
+      fs.renameSync(lock, retired);
+      fs.rmSync(retired, { recursive: true, force: true });
+      return troubled;
+    };
+    try {
       try {
-        const retired = path.join(home, `.retired-lock-${randomUUID()}`);
-        fs.renameSync(lock, retired);
-        fs.rmSync(retired, { recursive: true, force: true });
+        // What recovery left alone stays for the operation's own result to report, through takeRecoveryNotes.
+        recoverPluginWrites(home);
       } catch (error) {
-        // A write that failed keeps its own error, and the next write retires the lock it could not release.
-        if (finished && !onReleaseTrouble) throw error;
-        troubled = true;
+        if (!onRecoveryTrouble) throw error;
+        onRecoveryTrouble(error);
       }
+      for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
+        if (entry.isDirectory() && /^\.(?:import|publish)-[A-Za-z0-9]{6}$/.test(entry.name)) removeTree(path.join(home, entry.name), true);
+        // A released lock whose removal failed. Another process retiring its own lock may be removing it too.
+        if (entry.isDirectory() && /^\.retired-lock-[0-9a-f-]{36}$/.test(entry.name)) {
+          try { removeTree(path.join(home, entry.name), true); } catch { /* the next write tries again */ }
+        }
+        // A candidate lock a write could not remove. Only one whose owner has ended, or one this process made while
+        // it holds the lock, is removed: another process's candidate may still be about to take the lock.
+        if (entry.isDirectory() && /^\.lock-[A-Za-z0-9]{6}$/.test(entry.name) && path.join(home, entry.name) !== candidate) {
+          try {
+            const owner = JSON.parse(fs.readFileSync(path.join(home, entry.name, "owner.json"), "utf8")) as { pid: number };
+            if (owner.pid === process.pid || !alive(owner.pid)) removeTree(path.join(home, entry.name), true);
+          } catch { /* unreadable, or not removed: the next write tries again */ }
+        }
+      }
+      return release;
+    } catch (error) {
+      try { release(); } catch { /* Keep the original refusal. */ }
+      throw error;
     }
-    return troubled && onReleaseTrouble ? onReleaseTrouble(result!) : result!;
   } finally {
     // Once the lock is taken the candidate is gone. One left after a refusal must not replace its reason; the next
     // write removes it.
@@ -149,10 +135,11 @@ export function withLibraryLock<T>(home: string, operation: (candidate: string) 
   }
 }
 
-// confirm, when given, runs after the new contents are written aside and just before they replace the file; a throw
-// there leaves the file as it is.
-export function atomicWrite(file: string, contents: string | Buffer, confirm?: () => void): void {
-  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
+// A finished write can report release trouble beside its result rather than losing that result.
+export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T): T {
+  const release = takeWriteLock(home);
+  let finished = false;
+  let result: T;
   try {
     const checked = pluginWriteActive();
     if (checked) checkWriteRoute(file);
@@ -170,6 +157,38 @@ export function atomicWrite(file: string, contents: string | Buffer, confirm?: (
     } catch (cleanup) {
       if (error instanceof Error) error.message += `; ${path.basename(temporary)} was left beside ${path.basename(file)}: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
     }
+    throw error;
+  };
+  try { fs.writeFileSync(temporary, contents, { flag: "wx" }); } catch (error) { refuse(error); }
+  return { temporary, publish: () => fs.renameSync(temporary, file), refuse };
+}
+
+// Confirm after preparing the new contents; a refusal leaves the published file as it was.
+export function atomicWrite(file: string, contents: string, confirm?: () => void): void {
+  const write = preparedWrite(file, contents);
+  try { confirm?.(); write.publish(); } catch (error) { write.refuse(error); }
+}
+
+export async function atomicWriteYielding(file: string, contents: string, confirm: () => Promise<void>): Promise<void> {
+  const parent = path.dirname(file);
+  const stat = (name: string) => fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
+  const same = (seen: fs.BigIntStats, now: fs.BigIntStats | undefined) => now && seen.ino !== 0n && seen.dev === now.dev && seen.ino === now.ino;
+  const directory = stat(parent);
+  if (!directory?.isDirectory() || directory.ino === 0n) throw new Error("Packdeck could not verify the folder for the pending write");
+  const write = preparedWrite(file, contents);
+  const pending = stat(write.temporary);
+  const owned = (current: fs.BigIntStats | undefined) => same(directory, stat(parent)) && pending?.isFile() && same(pending, current);
+  try {
+    await confirm();
+    const current = stat(write.temporary);
+    if (!current || !pending || !owned(current) || current.nlink !== 1n || current.ctimeNs !== pending.ctimeNs || current.mtimeNs !== pending.mtimeNs || current.size !== pending.size) {
+      throw new Error("Packdeck's pending write or its folder changed before publication");
+    }
+    write.publish();
+  } catch (error) {
+    let clean = false;
+    try { clean = Boolean(owned(stat(write.temporary))); } catch { /* The pending file is no longer verifiable. */ }
+    if (clean) write.refuse(error);
     throw error;
   }
 }

@@ -13,6 +13,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { macAclAllows, openAccounts, type Account } from "../src/accounts.ts";
+import { createRunner } from "../src/ai-runner.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
@@ -1156,6 +1157,37 @@ test("a store opened earlier refuses to read once a folder above it is replaced 
 // Intent: the approved plan's "one refresh per account at a time" and its recorded Send: when removing a lock's
 // leftovers fails after the holder finished, the call still reports what it did, or the error it ended with,
 // and the lock is already released, so the next holder is not kept waiting.
+test("cleanup preserves unrelated files in a retired account lock directory", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  connected(accountsHome, homes.packdeck, "grok");
+  let unrelated = "";
+  const store = openAccounts(accountsHome, homes.packdeck, { cleanup: (target) => {
+    if (!path.basename(target).startsWith(".retired-")) return;
+    unrelated = path.join(target, "recovery-note.txt");
+    fs.writeFileSync(unrelated, "Keep for manual inspection.");
+  } });
+  assert.equal(await store.withLock("grok", undefined, async () => "saved"), "saved");
+  assert.ok(unrelated);
+  assert.equal(fs.readFileSync(unrelated, "utf8"), "Keep for manual inspection.");
+  assert.equal(fs.existsSync(path.join(accountsHome, "grok.lock")), false);
+});
+
+test("a refused private operation leaves a replacement lock and its owner untouched", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const files = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
+  const active = path.join(accountsHome, "conversations.lock");
+  const original = path.join(accountsHome, "held-for-inspection");
+  const notice = JSON.stringify({ pid: process.pid, token: "replacement" });
+  await assert.rejects(files.locked(undefined, async () => {
+    fs.renameSync(active, original);
+    fs.mkdirSync(active, { mode: 0o700 });
+    fs.writeFileSync(path.join(active, "owner.json"), notice, { mode: 0o600 });
+    throw new Error("the private operation was refused");
+  }), /^Error: the private operation was refused$/);
+  assert.equal(fs.readFileSync(path.join(active, "owner.json"), "utf8"), notice);
+  assert.notEqual(fs.readFileSync(path.join(original, "owner.json"), "utf8"), notice);
+});
+
 test("a failure removing a lock's leftovers neither changes the call's outcome nor keeps the lock", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const failing = openAccounts(accountsHome, homes.packdeck, { cleanup: () => { throw new Error("EBUSY: resource busy or locked"); } });
@@ -1371,6 +1403,27 @@ test("a disconnect waits for a running refresh, so the refresh cannot write the 
   assert.equal(fresh.refresh, "rt_codex_2");
   assert.deepEqual(await removing, { disconnected: "codex" });
   assert.equal(store.read("codex"), null);
+});
+
+test("Cancel during account privacy checks prevents Codex and Grok Send before dispatch", { skip: process.platform !== "win32" && process.platform !== "darwin" && "privacy checks run a subprocess on Windows and macOS" }, async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const provider = await providerStandIn({});
+  t.after(provider.close);
+  for (const route of ["codex", "grok"] as const) {
+    connected(accountsHome, homes.packdeck, route);
+    const controller = new AbortController();
+    const store = openAccounts(accountsHome, homes.packdeck, { checking: (target) => {
+      if (target === path.join(accountsHome, `${route}.json`)) setImmediate(() => controller.abort());
+    } });
+    let reachedDispatch = false;
+    const backend = createRunner({ accounts: () => store, endpoints: provider.endpoints }).backend(route);
+    await assert.rejects(backend.send({
+      system: "Reply with a skill plan.", request: "Draft a skill for preparing release notes.", signal: controller.signal,
+      beforeCall: () => { reachedDispatch = true; },
+    }), /Send cancelled/);
+    assert.equal(reachedDispatch, false, `${route} reached dispatch before Cancel`);
+  }
+  assert.deepEqual(provider.seen, []);
 });
 
 test("a Send stopped while its sign-in refreshes says the Send timed out, and the refreshed sign-in is not half written", async (t) => {

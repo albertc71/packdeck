@@ -112,8 +112,7 @@ export function createRunner(options: RunnerOptions) {
         };
       });
     },
-    // Refuses an agent without a ready route before anything is read or sent; the Claude Code route is checked
-    // when its Send starts, before anything is sent.
+    // Refuse missing routes early, but verify the sign-in inside the Send's limits so Cancel can reach that check.
     backend(agent: string): Backend {
       if (!(AGENTS as string[]).includes(agent)) throw new PackdeckError("--agent needs codex, grok or claude");
       if (agent === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
@@ -136,7 +135,7 @@ export function createRunner(options: RunnerOptions) {
       }
       if (!isRoute(agent)) throw new PackdeckError(`Send through ${AGENT_LABELS[agent as AgentId]} is not set up yet; copy the request instead`);
       const store = options.accounts();
-      if (!store || !store.read(agent)) throw new PackdeckError(`the ${agent} route is off: no Packdeck sign-in; run packdeck account connect ${agent}`);
+      if (!store || !store.hasAccountFile(agent)) throw new PackdeckError(`the ${agent} route is off: no Packdeck sign-in; run packdeck account connect ${agent}`);
       return {
         route: agent,
         send: (spec) => callRoute(store, agent, spec, endpoints, options.now),

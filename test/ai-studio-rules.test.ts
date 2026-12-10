@@ -122,7 +122,6 @@ test("Send excludes Antigravity for every request and route state", () => {
   assert.equal(cases, 10 * 5 * 81 * 5);
 });
 
-// The approved split button restores the most recent eligible route, not just the last route used.
 test("the split Send falls back to the next remembered route when newer routes are unavailable or ineligible", () => {
   const routes = [
     { agent: "codex", label: "Codex", route: "codex", state: "ready", model: null },

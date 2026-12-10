@@ -76,6 +76,7 @@ export type DraftSummary = {
   status: "staging" | "cancelling" | "failed" | "waiting" | "ready" | "blocked" | "saved" | "cancelled" | "expired"
   route: string
   sentAt: number | null
+  routeUses?: { route: string; at: number }[]
   expires: number | null
   createdAt: number
   updatedAt: number
