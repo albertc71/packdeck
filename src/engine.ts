@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, apply, clashes, grokConfigFile, grokCustodyOf, grokPluginTargets, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsChecker, pluginOutput, profileSettingsFiles, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
-import { configHarnessesForRoot, defaultHomes, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, routeLeaf, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, routeLeaf, sameEntry, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { HARNESSES, harnessReports } from "./harnesses.ts";
@@ -48,7 +48,7 @@ import {
   StopNotConfirmed,
   type PackdeckSettings,
 } from "./store.ts";
-import type { AgentId, ApplyReport, HarnessId, Homes, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
+import type { AgentId, ApplyReport, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 import { withWriteLock } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -58,7 +58,7 @@ import { agentLabels, assertNoCredential, filesText, findingsText, finishRequest
 import { compatibilityFor } from "./compatibility.ts";
 import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
 import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from "./accounts.ts";
-import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
+import { connectCodex, connectGrok, stopReason, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation } from "./plugins.ts";
 import { onWithdrawnRecovery, pluginWriteActive, releasePluginRecovery, replacePluginPath, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
@@ -166,7 +166,7 @@ export function openEngine(options: EngineOptions) {
   };
   // Name and folder exclusions can reach skills outside the listed roots; moving a shared folder can change other
   // harnesses. Only Codex's path-based setting can be promised as a single-skill change.
-  const checkedSwitch = (key: string, name: string) => {
+  const checkedSwitch = (key: string, name: string, observed?: fs.BigIntStats) => {
     const root = options.homes.skillRoots.find((item) => key.startsWith(`installed:${item.id}:`));
     if (!root || root.system) return undefined;
     const packId = `installed:${root.id}`;
@@ -175,25 +175,166 @@ export function openEngine(options: EngineOptions) {
     if (!relativePath || relativePath === "." || /^\.system(?:\/|$)/.test(relativePath)) return undefined;
     const skillMd = path.join(root.path, relativePath, "SKILL.md");
     const file = routeLeaf(skillMd, root.path);
-    if (!file?.isFile() || file.ino === 0n || file.nlink !== 1n) return undefined;
+    if (!file?.isFile() || file.ino === 0n || file.nlink !== 1n || (observed && !sameEntry(observed, file))) return undefined;
     const identity = JSON.stringify(["codex-path", key, name, skillMd, String(file.dev), String(file.ino), String(file.ctimeNs), String(file.mtimeNs)]);
     return { id: `s-${sha256(identity).slice(0, 24)}`, skillMd, entry: { packId, name, relativePath, harness: "codex" as const, enabled: false }, location: `${root.id}: ${relativePath}` };
   };
-  const switchOffTarget = (skill: OrganizerSkill, codexSkillIsOn: (file: string) => boolean): ConverseTarget | undefined => {
+  const switchOffTarget = (skill: OrganizerSkill, observed: fs.BigIntStats, codexSkillIsOn: (file: string) => boolean): ConverseTarget | undefined => {
     if (skill.installed?.harness !== "codex") return undefined;
-    const checked = checkedSwitch(skill.key, skill.name);
+    const checked = checkedSwitch(skill.key, skill.name, observed);
     if (!checked || !codexSkillIsOn(checked.skillMd)) return undefined;
     return { id: checked.id, name: skill.name, key: skill.key, harness: "codex", location: checked.location };
   };
-  const requestFrom = (files: ReturnType<typeof transcripts>, input: ConverseInput, signal?: AbortSignal) => {
-    const skills = input.library || input.attachment !== undefined ? engine.organizerSkills() : [];
-    const codexSkillIsOn = input.library ? codexSkillAvailability(options) : () => false;
-    const names = input.library ? libraryListing(options.home, skills, CONVERSATION_LIMITS.libraryNames).map(({ line, skill }) => ({ line, target: switchOffTarget(skill, codexSkillIsOn) })) : null;
-    const attached = input.attachment === undefined ? undefined : skills.find((item) => item.key === input.attachment);
+  const installedOrganizerSkill = (root: Homes["skillRoots"][number], relativePath: string, tags: ReturnType<typeof loadTags>, held?: QuarantineEntry): OrganizerSkill | undefined => {
+    const components = relativePath.split("/");
+    if (relativePath !== "." && components.some((part) => !part || part === "." || part === ".." || (process.platform === "win32" && part.includes("\\")))) return undefined;
+    const packId = `installed:${root.id}`;
+    const key = `${packId}:${relativePath}`;
+    const harnesses = root.harnesses ?? harnessesForRoot(root.id);
+    const configured = (root.configHarnesses ?? configHarnessesForRoot(packId)).filter((harness) => harnesses.includes(harness));
+    const harness = configured.length === 1 ? configured[0] : harnesses.length === 1 ? harnesses[0] : undefined;
+    const directory = path.join(root.path, ...components);
+    if (routeLeaf(path.join(directory, "SKILL.md"), root.path)?.isFile()) {
+      const installed = harness && !root.system && relativePath !== "." && !/^\.system(?:\/|$)/.test(relativePath) ? { packId, relativePath, harness } : undefined;
+      return { key, name: path.basename(directory), harnesses, directory, boundary: root.path, tags: tags[key] ?? [], installed };
+    }
+    if (!held || held.isSymlink || held.rootId !== root.id) return undefined;
+    const disabled = path.join(options.home, "disabled");
+    const expected = path.join(disabled, root.id, ...components);
+    if (held.quarantinePath !== expected || !routeLeaf(expected, disabled)?.isDirectory()) return undefined;
+    return { key, name: held.name, harnesses, directory: expected, boundary: disabled, tags: tags[key] ?? [] };
+  };
+  const catalog = () => {
+    const tags = loadTags(options.home);
+    const quarantine = new Map(loadQuarantine(options.home).map((item) => [`${item.packId}:${item.relativePath}`, item]));
+    const library = path.resolve(libraryRoot(options.home));
+    const localSkills = (pack: PackRecord): OrganizerSkill[] => pack.origin === "installed" || pack.id.startsWith("installed:") ? [] : pack.skills.map((skill) => {
+      const key = `${pack.id}:${skill.relativePath ?? skill.name}`;
+      return { key, name: skill.name, harnesses: [], directory: skill.directory, boundary: library, tags: tags[key] ?? [] };
+    });
+    const examined = new Map<string, PackRecord | null>();
+    const fromPack = (directory: string) => {
+      const file = path.join(directory, "pack.json");
+      const seen = routeLeaf(file, library);
+      if (!seen?.isFile() || seen.nlink !== 1n) return null;
+      return readPlain(file, library, seen, (fd) => JSON.parse(fs.readFileSync(fd, "utf8")) as PackRecord | null);
+    };
+    const locals = async (pause: () => Promise<void>) => {
+      const expanded: OrganizerSkill[] = [];
+      if (!routeLeaf(library, library)?.isDirectory()) return expanded;
+      const dir = fs.opendirSync(library);
+      try {
+        for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+          await pause();
+          if (!entry.isDirectory()) continue;
+          const pack = fromPack(path.join(library, entry.name));
+          if (pack) expanded.push(...localSkills(pack));
+        }
+      } finally { dir.closeSync(); }
+      return expanded;
+    };
+    const resolve = (key: string) => {
+      if (key.startsWith("installed:")) {
+        const root = options.homes.skillRoots.find((item) => key.startsWith(`installed:${item.id}:`));
+        return root && installedOrganizerSkill(root, key.slice(`installed:${root.id}:`.length), tags, quarantine.get(key));
+      }
+      // Pack IDs and relative paths may contain a colon. Require exactly one stored key to match.
+      let found: OrganizerSkill | undefined;
+      for (let cut = key.indexOf(":"); cut > 0; cut = key.indexOf(":", cut + 1)) {
+        const id = key.slice(0, cut);
+        if ((process.platform === "win32" && id.includes("\\")) || id.includes("\0")) continue;
+        const directory = path.resolve(packDir(options.home, id));
+        if (path.dirname(directory) !== library) continue;
+        if (!examined.has(directory)) examined.set(directory, fromPack(directory));
+        const pack = examined.get(directory);
+        if (pack?.id !== id) continue;
+        for (const skill of localSkills(pack)) {
+          if (skill.key !== key) continue;
+          if (found) return undefined;
+          found = skill;
+        }
+      }
+      return found;
+    };
+    return { tags, quarantine, locals, resolve };
+  };
+  const organizerSkills = async (pause: () => Promise<void>) => {
+    const index = catalog();
+    const skills = new Map<string, OrganizerSkill>();
+    const incompleteRoots: string[] = [];
+    for (const root of options.homes.skillRoots) {
+      const { results, incomplete } = await discoverOrganizerSkills(root.path, pause);
+      if (incomplete) incompleteRoots.push(root.id);
+      for (const item of results) {
+        await pause();
+        const skill = installedOrganizerSkill(root, item.relativePath, index.tags);
+        if (skill) skills.set(skill.key, skill);
+      }
+    }
+    for (const key of index.quarantine.keys()) {
+      await pause();
+      if (skills.has(key)) continue;
+      const skill = index.resolve(key);
+      if (skill) skills.set(key, skill);
+    }
+    for (const skill of await index.locals(pause)) if (!skills.has(skill.key)) skills.set(skill.key, skill);
+    return { skills: [...skills.values()], incompleteRoots };
+  };
+  const requestFrom = async (files: ReturnType<typeof transcripts>, input: ConverseInput, signal?: AbortSignal) => {
+    const pause = inventoryPause(signal);
+    const attached = input.attachment === undefined ? undefined : catalog().resolve(input.attachment);
     if (input.attachment !== undefined && !attached?.boundary) throw new AskRequestChanged("the attached skill is no longer in the library; choose it again");
     const attachment = attached?.boundary ? { directory: attached.directory, boundary: attached.boundary } : undefined;
-    return converseRequest(files, options.home, input.conversation, input.text, names, attachment, signal);
+    const codexSkillIsOn = input.library ? codexSkillAvailability(options) : () => false;
+    const listing = input.library ? await libraryListing(options.home, (await organizerSkills(pause)).skills, CONVERSATION_LIMITS.libraryNames, pause) : null;
+    const names = listing?.map(({ line, skill, file }) => ({ line, target: switchOffTarget(skill, file, codexSkillIsOn) })) ?? null;
+    if (signal?.aborted) throw stopReason(signal, "Send cancelled");
+    const request = await converseRequest(files, options.home, input.conversation, input.text, names, attachment, pause, signal);
+    const observed = attached && listing?.find(({ skill }) => skill.key === attached.key)?.file;
+    if (attachment && observed && !sameEntry(observed, routeLeaf(path.join(attachment.directory, "SKILL.md"), attachment.boundary))) {
+      throw new AskRequestChanged("the attached skill changed while building the request; read a new request");
+    }
+    return request;
   };
+  const organizerPreviews = new Map<string, OrganizerRequest>();
+  const organizerPreviewKey = (page: number, snapshot: string, digest: string) => `${page}:${snapshot}:${digest}`;
+  const organizerStale = (next: string) => new PackdeckError(`the library changed since the request was shown; ${next}`);
+  const recheckOrganizer = async (page: number, snapshot: string, digest: string, next: string, signal?: AbortSignal) => {
+    const pause = inventoryPause(signal);
+    const request = organizerPreviews.get(organizerPreviewKey(page, snapshot, digest));
+    if (!request) throw organizerStale(next);
+    const index = catalog();
+    const selected: OrganizerSkill[] = [];
+    for (const key of request.keys) {
+      await pause();
+      const skill = index.resolve(key);
+      if (!skill) throw organizerStale(next);
+      selected.push(skill);
+    }
+    const batch = await recheckOrganizerBatch(options.home, selected, page, signal);
+    if (!batch || batch.sha256 !== digest || batch.snapshot !== snapshot) throw organizerStale(next);
+    const matches = (latest: ReturnType<typeof catalog>, skill: OrganizerSkill) => {
+      const now = latest.resolve(skill.key);
+      return !!now && now.directory === skill.directory && now.boundary === skill.boundary && JSON.stringify(now.tags) === JSON.stringify(skill.tags);
+    };
+    const latest = catalog();
+    for (const skill of selected) {
+      await pause();
+      if (!matches(latest, skill)) throw organizerStale(next);
+    }
+    if (signal?.aborted) throw stopReason(signal, "Send cancelled");
+    const confirm = () => {
+      if (signal?.aborted) throw stopReason(signal, "Send cancelled");
+      const index = catalog();
+      if (!batch.current() || selected.some((skill) => !matches(index, skill))) throw organizerStale(next);
+    };
+    return { request, confirm };
+  };
+  const keepOrganizer = (review: Awaited<ReturnType<typeof recheckOrganizer>>, reply: OrganizerReply, used?: { route: string; at: number }) =>
+    withWriteLock(options.home, () => {
+      const { page, snapshot, sha256 } = review.request;
+      keepOrganizerReply(options.home, organizerPreviewKey(page, snapshot, sha256), review.request.ids, reply, used, review.confirm);
+    });
   // Opened only by the routes that keep a Packdeck sign-in or folder: Claude Code answers on its own sign-in,
   // whatever the state of Packdeck's accounts folder.
   const runner = () => createRunner({ accounts: () => (options.accountsHome ? accountStore() : null), endpoints: options.endpoints, claude: options.claude });
@@ -424,95 +565,56 @@ export function openEngine(options: EngineOptions) {
     improveDiff(id: string, hash?: string) {
       return improveDiff(options.home, id, hash);
     },
-    // Every installed skill and every library pack's skill, by the key its tags are kept under.
-    organizerSkills(): OrganizerSkill[] {
-      const tags = loadTags(options.home);
-      const skills = new Map<string, OrganizerSkill>();
-      const quarantine = loadQuarantine(options.home);
-      const disabled = path.join(options.home, "disabled");
-      for (const root of options.homes.skillRoots) {
-        const packId = `installed:${root.id}`;
-        const harnesses = root.harnesses ?? harnessesForRoot(root.id);
-        const configured = (root.configHarnesses ?? configHarnessesForRoot(packId)).filter((harness) => harnesses.includes(harness));
-        const harness = configured.length === 1 ? configured[0] : harnesses.length === 1 ? harnesses[0] : undefined;
-        for (const item of discoverOrganizerSkills(root.path)) {
-          const key = `${packId}:${item.relativePath}`;
-          const installed = harness && !root.system && item.relativePath !== "." && !/^\.system(?:\/|$)/.test(item.relativePath)
-            ? { packId, relativePath: item.relativePath, harness } : undefined;
-          skills.set(key, { key, name: item.name, harnesses, directory: item.directory, boundary: root.path, tags: tags[key] ?? [], installed });
-        }
-        for (const item of quarantine) {
-          if (item.rootId !== root.id || item.packId !== packId || item.isSymlink) continue;
-          const key = `${packId}:${item.relativePath}`;
-          const expected = path.join(disabled, root.id, item.relativePath);
-          if (!skills.has(key) && item.quarantinePath === expected && routeLeaf(expected, disabled)?.isDirectory()) {
-            skills.set(key, { key, name: item.name, harnesses, directory: expected, boundary: disabled, tags: tags[key] ?? [] });
-          }
-        }
-      }
-      const library = libraryRoot(options.home);
-      for (const pack of loadPacks(options.home)) {
-        if (pack.origin === "installed" || pack.id.startsWith("installed:")) continue;
-        for (const skill of pack.skills) {
-          const key = `${pack.id}:${skill.relativePath ?? skill.name}`;
-          if (!skills.has(key)) skills.set(key, { key, name: skill.name, harnesses: [], directory: skill.directory, boundary: library, tags: tags[key] ?? [] });
-        }
-      }
-      return [...skills.values()];
+    async organizerRequest(page = 0) {
+      const pause = inventoryPause();
+      const { skills, incompleteRoots } = await organizerSkills(pause);
+      const request = await organizerRequest(options.home, skills, page, incompleteRoots, pause);
+      // Only the exact shown selection is revalidated. Page numbers themselves are not a catalogue identity.
+      organizerPreviews.set(organizerPreviewKey(page, request.snapshot, request.sha256), request);
+      if (organizerPreviews.size > 32) organizerPreviews.delete(organizerPreviews.keys().next().value!);
+      return { ...request, reply: retainedOrganizerReply(options.home, organizerPreviewKey(page, request.snapshot, request.sha256), request.ids) };
     },
-    // The one request that leaves with an organize Send: names, short descriptions, tags and fingerprints.
-    organizerRequest(page = 0) {
-      return organizerRequest(options.home, engine.organizerSkills(), page);
+    async organizerCheck(raw: unknown, sha256: string, page: number, snapshot: string) {
+      const review = await recheckOrganizer(page, snapshot, sha256, "read the new request and paste the reply to it");
+      if (review.request.skills === 0) throw new PackdeckError("there are no skills to tag in this batch");
+      const reply = parseOrganizerReply(raw, review.request.ids);
+      keepOrganizer(review, reply);
+      return reply;
     },
-    // The request again for a batch the person already saw: a batch that no longer exists means the library shrank, so
-    // it is refused as changed and the panel drops the old review.
-    organizerReshown(page: number, then: string) {
-      try { return engine.organizerRequest(page); }
-      catch (error) {
-        if (page > 0 && /does not exist/.test((error as Error)?.message ?? "")) throw new PackdeckError(`the library changed since the request was shown; ${then}`);
-        throw error;
-      }
-    },
-    // A pasted reply goes through the same strict reading as a sent one, against the request that was shown: if the
-    // library has changed since, the ids could stand for other skills, so it is refused.
-    organizerCheck(reply: unknown, sha256: string, page: number, snapshot: string) {
-      const request = engine.organizerReshown(page, "read the new request and paste the reply to it");
-      if (request.sha256 !== sha256 || request.snapshot !== snapshot) throw new PackdeckError("the library changed since the request was shown; read the new request and paste the reply to it");
-      if (request.skills === 0) throw new PackdeckError("there are no skills to tag in this batch");
-      return parseOrganizerReply(reply, request.ids);
-    },
+    organizerRouteUses: () => organizerRouteUses(options.home),
     // Sends the request that was shown for this sha256 and reads the reply; nothing is changed until the person
     // applies the tags they pick.
     async organizerSend(input: { agent: string; sha256: string; snapshot: string; page?: number; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
-      // Compare against one library snapshot at each boundary, without holding the write lock across the call.
-      const shown = () => {
-        const request = withWriteLock(options.home, () => engine.organizerReshown(input.page ?? 0, "read the new request and send it"));
-        if (request.sha256 !== input.sha256 || request.snapshot !== input.snapshot) throw new PackdeckError("the library changed since the request was shown; read the new request and send it");
-        if (request.skills === 0) throw new PackdeckError("there are no skills to send; the offline audit is all this library has");
-        return request;
+      const shown = async (signal = input.signal) => {
+        const review = await recheckOrganizer(input.page ?? 0, input.snapshot, input.sha256, "read the new request and send it", signal);
+        if (review.request.skills === 0) throw new PackdeckError("there are no skills to send; the offline audit is all this library has");
+        return review;
       };
-      const request = shown();
+      const { request } = await shown();
       const system = getPrompt("send");
       input.onStage?.("starting");
       const result = await backend.send({
         system: system.text, request: request.prompt.text, model: input.model, signal: input.signal, timeoutMs: input.timeoutMs,
         maxOutputBytes: REVIEW_REPLY_LIMITS.replyBytes, purpose: { prompt: "organize", draft: "organize" },
-        beforeCall: () => { shown(); input.onStage?.("waiting"); },
+        beforeCall: async (signal) => { await shown(signal); input.onStage?.("waiting"); },
       });
       input.onReply?.(result.text);
       input.onStage?.("checking");
-      // A reply is read against the targets it was asked about; if they changed while it ran, the person gets a new request.
-      shown();
+      // Refuse a changed selection before interpreting even a malformed reply.
+      const review = await shown();
       const reply = parseOrganizerReply(result.text, request.ids);
       const send = { route: result.route, model: result.model, request: { prompt: { id: request.prompt.id, version: request.prompt.version }, sha256: input.sha256 }, replySha256: sha256(result.text), usage: result.usage, sentAt: Date.now() };
+      keepOrganizer(review, reply, { route: send.route, at: send.sentAt });
       return { reply, send, audit: request.audit };
     },
     // Ask: a private conversation that remembers. The request is the conversation so far plus the new question, shown
     // whole; a Send or a pasted reply keeps the question and the answer together, and nothing in an answer runs.
     conversations: {
       list: () => withTranscripts((files) => listConversations(files)),
+      routeUses: async () => !options.accountsHome || !fs.existsSync(path.join(options.accountsHome, "conversations"))
+        ? [] : withTranscripts(conversationRouteUses),
       get: (id: string) => withTranscripts((files) => readConversation(files, id)),
       forget: (id: string) => forgetConversation(transcripts(), id),
       remove: (id: string) => deleteConversation(transcripts(), id),
@@ -578,10 +680,10 @@ export function openEngine(options: EngineOptions) {
     },
     // Adds the tags a person picked, each to a skill of the request they reviewed, in one write: a refused pick
     // leaves every tag as it was. A library that changed since the request was shown is refused.
-    organizerApply(picks: Array<{ key: string; add: string[] }>, sha256: string, page: number, snapshot: string) {
+    async organizerApply(picks: Array<{ key: string; add: string[] }>, sha256: string, page: number, snapshot: string) {
       if (!Array.isArray(picks) || picks.length === 0) throw new PackdeckError("pick at least one tag to add");
-      const request = engine.organizerReshown(page, "read the new request and check the reply again");
-      if (request.sha256 !== sha256 || request.snapshot !== snapshot) throw new PackdeckError("the library changed since the request was shown; read the new request and check the reply again");
+      const next = "read the new request and check the reply again";
+      const { request, confirm } = await recheckOrganizer(page, snapshot, sha256, next);
       const reviewed = new Set(request.keys);
       const merged = new Map<string, string[]>();
       for (const pick of picks) {
@@ -589,14 +691,20 @@ export function openEngine(options: EngineOptions) {
         if (!Array.isArray(pick.add) || pick.add.some((tag) => typeof tag !== "string" || !new RegExp(`^[a-z0-9][a-z0-9-]{0,${ORGANIZER_LIMITS.tagChars - 1}}$`).test(tag))) throw new PackdeckError("tags are lowercase letters, digits and hyphens");
         merged.set(pick.key, [...(merged.get(pick.key) ?? []), ...pick.add]);
       }
-      const current = loadTags(options.home);
-      for (const [key, add] of merged) {
-        const next = mergeTags(current[key] ?? [], add);
-        if (next.length - (current[key] ?? []).length > ORGANIZER_LIMITS.tagsPerSkill) throw new PackdeckError(`a skill takes at most ${ORGANIZER_LIMITS.tagsPerSkill} new tags in one Apply`);
-        current[key] = next;
-      }
-      saveTags(options.home, current);
-      return { applied: merged.size, allTags: loadTags(options.home) };
+      return withWriteLock(options.home, () => {
+        const current = loadTags(options.home);
+        const before = JSON.stringify(current);
+        for (const [key, add] of merged) {
+          const updated = mergeTags(current[key] ?? [], add);
+          if (updated.length - (current[key] ?? []).length > ORGANIZER_LIMITS.tagsPerSkill) throw new PackdeckError(`a skill takes at most ${ORGANIZER_LIMITS.tagsPerSkill} new tags in one Apply`);
+          current[key] = updated;
+        }
+        saveTags(options.home, current, () => {
+          confirm();
+          if (JSON.stringify(loadTags(options.home)) !== before) throw organizerStale(next);
+        });
+        return { applied: merged.size, allTags: loadTags(options.home) };
+      });
     },
     // The desktop app's threads, kept beside the drafts until the person deletes them. A thread records the steps
     // taken on its draft, so its writes never throw: a full disk or a refused write loses that line of the record
@@ -1538,9 +1646,6 @@ export function openEngine(options: EngineOptions) {
     stageBuild: (...args: Parameters<typeof engine.stageBuild>) => draftStep("stage the build", () => engine.stageBuild(...args)),
     stageImprove: (...args: Parameters<typeof engine.stageImprove>) => draftStep("copy the skill", () => engine.stageImprove(...args)),
     improveDiff: (...args: Parameters<typeof engine.improveDiff>) => draftStep("compare the copy", () => engine.improveDiff(...args)),
-    organizerRequest: (...args: Parameters<typeof engine.organizerRequest>) => withWriteLock(options.home, () => engine.organizerRequest(...args)),
-    organizerCheck: (...args: Parameters<typeof engine.organizerCheck>) => withWriteLock(options.home, () => engine.organizerCheck(...args)),
-    organizerApply: (...args: Parameters<typeof engine.organizerApply>) => withWriteLock(options.home, () => engine.organizerApply(...args)),
     inspectDraft: (...args: Parameters<typeof engine.inspectDraft>) => draftStep("read the draft", () => engine.inspectDraft(...args)),
     readDraft: (...args: Parameters<typeof engine.readDraft>) => fileStep("read the draft's files", () => engine.readDraft(...args)),
     draftRequest: (...args: Parameters<typeof engine.draftRequest>) => draftStep("make the request", () => engine.draftRequest(...args)),

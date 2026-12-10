@@ -192,7 +192,7 @@ export function sameEntry(before: fs.BigIntStats, after: fs.BigIntStats | null):
 
 const OPEN_PLAIN = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 
-export function readPlain<T>(file: string, boundary: string, seen: fs.BigIntStats, read: (fd: number) => T): T {
+function plainReader(file: string, boundary: string, seen: fs.BigIntStats) {
   if (!seen.isFile()) throw new Error("the skill file is not a plain file");
   const fd = fs.openSync(file, OPEN_PLAIN);
   const check = () => {
@@ -200,9 +200,24 @@ export function readPlain<T>(file: string, boundary: string, seen: fs.BigIntStat
       throw new Error("the skill file changed while being read");
     }
   };
+  return { fd, check };
+}
+
+export function readPlain<T>(file: string, boundary: string, seen: fs.BigIntStats, read: (fd: number) => T): T {
+  const { fd, check } = plainReader(file, boundary, seen);
   try {
     check();
     const value = read(fd);
+    check();
+    return value;
+  } finally { fs.closeSync(fd); }
+}
+
+export async function readPlainYielding<T>(file: string, boundary: string, seen: fs.BigIntStats, read: (fd: number) => Promise<T>): Promise<T> {
+  const { fd, check } = plainReader(file, boundary, seen);
+  try {
+    check();
+    const value = await read(fd);
     check();
     return value;
   } finally { fs.closeSync(fd); }

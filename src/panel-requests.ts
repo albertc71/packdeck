@@ -311,13 +311,17 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.draft.diff": ({ id, hash }: { id: string; hash?: string }) => engine.improveDiff(id, hash),
     // The Library Organizer: one request of names, short descriptions, tags and fingerprints, shown whole before it
     // is copied or sent. Nothing changes until the person applies the tags they pick.
-    "packdeck.organize.request": ({ page }: { page?: number } = {}) => { const request = engine.organizerRequest(page ?? 0); return { ...request, sendable: request.skills === 0 ? [] : sendableAgents({ prompt: "organize", draft: "organize" }) }; },
+    "packdeck.organize.request": async ({ page }: { page?: number } = {}) => { const request = await engine.organizerRequest(page ?? 0); return { ...request, sendable: request.skills === 0 ? [] : sendableAgents({ prompt: "organize", draft: "organize" }) }; },
     "packdeck.organize.check": ({ reply, request, page, snapshot }: { reply: unknown; request: string; page?: number; snapshot: string }) => engine.organizerCheck(reply, request, page ?? 0, needSnapshot(snapshot)),
     "packdeck.organize.send": async ({ agent, request, page, snapshot, model, send }: { agent: string; request: string; page?: number; snapshot: string; model?: string; send?: string }) => {
       return tracked((signal) => engine.organizerSend({ agent, sha256: request, snapshot: needSnapshot(snapshot), page, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
         .finally(() => { if (send !== undefined) stages.delete(send); });
     },
     // Ask: a private conversation that remembers. Each question is a request shown whole before it is copied or sent.
+    "packdeck.routes.recent": async () => {
+      const [ask, organizer] = await Promise.allSettled([engine.conversations.routeUses(), Promise.resolve().then(engine.organizerRouteUses)]);
+      return [...(ask.status === "fulfilled" ? ask.value : []), ...(organizer.status === "fulfilled" ? organizer.value : [])];
+    },
     "packdeck.ask.list": () => engine.conversations.list(),
     "packdeck.ask.get": ({ id }: { id: string }) => engine.conversations.get(id),
     "packdeck.ask.forget": ({ id }: { id: string }) => engine.conversations.forget(id),

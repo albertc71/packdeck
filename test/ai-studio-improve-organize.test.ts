@@ -12,7 +12,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { openAccounts } from "../src/accounts.ts";
 import { sendableAgents } from "../src/ai-runner.ts";
-import { antigravityAllows } from "../src/antigravity.ts";
+import { antigravityAllows, type AgyProgram } from "../src/antigravity.ts";
 import { openEngine } from "../src/engine.ts";
 import { boundedFingerprint, organizerRequest, parseOrganizerReply } from "../src/organizer.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
@@ -33,14 +33,15 @@ function workspace(t: import("node:test").TestContext, installedRoot?: "claude" 
   const replyFile = path.join(root, "reply.txt");
   const env = { ...process.env, CLAUDE_STAND_IN: "signed-in", CLAUDE_STAND_IN_RECORD: path.join(root, "claude-run.json"), CLAUDE_STAND_IN_REPLY_FILE: replyFile };
   const claude = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", standIn], env };
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: installedRoot ? [root] : [], registerWithCli: false, accountsHome: path.join(root, "accounts"), claude, agy: () => null });
+  const reopen = (agy: () => AgyProgram | null = () => null) => openEngine({ home: homes.packdeck, homes, allowRoots: installedRoot ? [root] : [], registerWithCli: false, accountsHome: path.join(root, "accounts"), claude, agy });
+  const engine = reopen();
   // Adds a folder of skills to the library as a pack and answers its pack id.
   const addPack = (folder: string) => {
     const staged = engine.stageFolder(folder);
     engine.validateDraft(staged.id, { selection: staged.choices.map((choice) => choice.code) });
     return (engine.confirmDraft(staged.id) as { id: string }).id;
   };
-  return { root, engine, replyFile, addPack, installed };
+  return { root, engine, replyFile, addPack, installed, reopen };
 }
 
 const skillDir = (engine: ReturnType<typeof openEngine>, pack: string, name: string) =>
@@ -173,8 +174,39 @@ test("Improve copies a skill under a new name, shows the diff, takes a revise Se
   assert.throws(() => engine.stageImprove({ pack, skill: "tdd", mode: "fork", name: "Not Valid" }), /lowercase letters, digits and single hyphens/);
 });
 
+// A connected Revise is bound to the reviewed local copy even when redaction leaves its prompt digest unchanged.
+test("a late Revise reply cannot overwrite a newer local revision with the same prompt", async (t) => {
+  const { engine, replyFile, addPack } = workspace(t);
+  const pack = addPack(path.join(here, "fixtures", "matt"));
+  const draft = engine.stageImprove({ pack, skill: "tdd", mode: "improve" });
+  const file = engine.readDraft(draft.id).files.find((name) => name.endsWith("/SKILL.md"))!;
+  const original = engine.readDraft(draft.id, file).text!;
+  const description = "Test-driven development.";
+  const words = "Put the final checklist after the examples.";
+  const record = (text: string) => ({ fix: true, name: "tdd-improved", description, files: [{ path: file, text }] });
+  const firstText = `${original}\nCheck results in /var/tmp/test-results-first.md.\n`;
+  const latestText = `${original}\nCheck results in /var/tmp/test-results-latest.md.\n`;
+  engine.validateDraft(draft.id, record(firstText), { marked: true });
+  const before = engine.draftRequest(draft.id, words, { revise: true }) as { sha256: string; revision: string };
+  fs.writeFileSync(replyFile, JSON.stringify(record(`${original}\nRun the final checklist here.\n`)));
+  let latest: typeof before | undefined;
+  let draftAtReply: ReturnType<typeof engine.inspectDraft> | undefined;
+  await assert.rejects(() => engine.send(draft.id, {
+    agent: "claude", sha256: before.sha256, revision: before.revision, text: words, revise: true,
+    onReply: () => {
+      engine.validateDraft(draft.id, record(latestText), { marked: true });
+      latest = engine.draftRequest(draft.id, words, { revise: true }) as typeof before;
+      draftAtReply = engine.inspectDraft(draft.id);
+    },
+  }), /the skill changed since the request was shown/);
+  assert.equal(latest?.sha256, before.sha256);
+  assert.notEqual(latest?.revision, before.revision);
+  assert.deepEqual(engine.inspectDraft(draft.id), draftAtReply);
+  assert.equal(engine.readDraft(draft.id, file).text, latestText);
+});
+
 test("the Library Organizer sends names, bounded descriptions and fingerprints, never skill files, and audits duplicates and drift offline", async (t) => {
-  const { root, engine, replyFile, addPack } = workspace(t);
+  const { root, engine, replyFile, addPack, reopen } = workspace(t);
   const first = addPack(path.join(here, "fixtures", "matt"));
   // The same pack again: grill-with-docs is identical, tdd keeps its name with other files and a long description.
   const copy = path.join(root, "matt-copy");
@@ -184,7 +216,7 @@ test("the Library Organizer sends names, bounded descriptions and fingerprints, 
   const second = addPack(copy);
   assert.notEqual(first, second);
 
-  const request = engine.organizerRequest();
+  const request = await engine.organizerRequest();
   assert.equal(request.prompt.id, "organize");
   assert.equal(request.sha256, sha(request.prompt.text));
   assert.equal(request.skills, 4);
@@ -204,16 +236,16 @@ test("the Library Organizer sends names, bounded descriptions and fingerprints, 
 
   // A reply may name only skills the request carried, and only lowercase tags.
   const target = keyOf(first, "tdd");
-  const check = (reply: unknown) => engine.organizerCheck(reply, request.sha256, 0, request.snapshot);
-  assert.throws(() => check({ tags: [{ id: "nope", add: ["testing"] }], duplicates: [], drift: [] }), /names a skill that was not in the request/);
-  assert.throws(() => check({ tags: [{ id: idOf(target), add: ["Not A Tag"] }], duplicates: [], drift: [] }), /lowercase letters, digits and hyphens/);
-  assert.throws(() => check({ tags: [], duplicates: [{ ids: [idOf(target)], why: "alone" }], drift: [] }), /needs at least two skills/);
-  assert.throws(() => check({ tags: [], duplicates: [], drift: [], extra: 1 }), /has a key other than/);
-  assert.throws(() => check({ tags: [{ id: idOf(target), add: ["a"] }, { id: idOf(target), add: ["b"] }], duplicates: [], drift: [] }), /names a skill twice/);
-  assert.throws(() => engine.organizerCheck({ tags: [], duplicates: [], drift: [] }, sha("stale"), 0, request.snapshot), /library changed since the request was shown/);
+  const check = async (reply: unknown) => engine.organizerCheck(reply, request.sha256, 0, request.snapshot);
+  await assert.rejects(() => check({ tags: [{ id: "nope", add: ["testing"] }], duplicates: [], drift: [] }), /names a skill that was not in the request/);
+  await assert.rejects(() => check({ tags: [{ id: idOf(target), add: ["Not A Tag"] }], duplicates: [], drift: [] }), /lowercase letters, digits and hyphens/);
+  await assert.rejects(() => check({ tags: [], duplicates: [{ ids: [idOf(target)], why: "alone" }], drift: [] }), /needs at least two skills/);
+  await assert.rejects(() => check({ tags: [], duplicates: [], drift: [], extra: 1 }), /has a key other than/);
+  await assert.rejects(() => check({ tags: [{ id: idOf(target), add: ["a"] }, { id: idOf(target), add: ["b"] }], duplicates: [], drift: [] }), /names a skill twice/);
+  await assert.rejects(async () => engine.organizerCheck({ tags: [], duplicates: [], drift: [] }, sha("stale"), 0, request.snapshot), /library changed since the request was shown/);
   // Intent: a reviewed later batch that has vanished is a changed library, not a missing page.
-  assert.throws(() => engine.organizerCheck({ tags: [], duplicates: [], drift: [] }, request.sha256, 3, request.snapshot), /library changed since the request was shown/);
-  assert.throws(() => engine.organizerApply([{ key: target, add: ["testing"] }], request.sha256, 3, request.snapshot), /library changed since the request was shown/);
+  await assert.rejects(async () => engine.organizerCheck({ tags: [], duplicates: [], drift: [] }, request.sha256, 3, request.snapshot), /library changed since the request was shown/);
+  await assert.rejects(async () => engine.organizerApply([{ key: target, add: ["testing"] }], request.sha256, 3, request.snapshot), /library changed since the request was shown/);
 
   // The Send is bound to the sha256 shown and takes the reply through the same strict reading.
   const answer = { tags: [{ id: idOf(target), add: ["testing", "workflow"] }], duplicates: [], drift: [{ ids: [idOf(target), idOf(keyOf(second, "tdd"))], why: "Two versions of tdd" }] };
@@ -225,15 +257,120 @@ test("the Library Organizer sends names, bounded descriptions and fingerprints, 
   assert.deepEqual(sent.reply, expected);
   assert.equal(sent.send.route, "claude-code");
   assert.deepEqual(stages, ["starting", "waiting", "checking"]);
+  const restored = reopen();
+  const afterRestart = await restored.organizerRequest();
+  assert.equal(afterRestart.sha256, request.sha256);
+  assert.deepEqual(afterRestart.reply, expected, "reopening restores the checked reply to the exact reviewed batch");
+  assert.deepEqual(restored.organizerRouteUses(), [{ route: "claude-code", at: sent.send.sentAt }]);
   assert.deepEqual(loadTags(path.join(root, "library")), {}, "nothing is tagged until the person applies tags");
 
-  assert.throws(() => engine.organizerApply([{ key: "nope:x", add: ["testing"] }], request.sha256, 0, request.snapshot), /not in the request that was reviewed/);
-  assert.throws(() => engine.organizerApply([{ key: target, add: ["testing"] }], sha("stale"), 0, request.snapshot), /library changed since the request was shown/);
-  assert.throws(() => engine.organizerApply([{ key: target, add: ["testing"] }, { key: "nope:x", add: ["x"] }], request.sha256, 0, request.snapshot), /not in the request/);
+  await assert.rejects(async () => engine.organizerApply([{ key: "nope:x", add: ["testing"] }], request.sha256, 0, request.snapshot), /not in the request that was reviewed/);
+  await assert.rejects(async () => engine.organizerApply([{ key: target, add: ["testing"] }], sha("stale"), 0, request.snapshot), /library changed since the request was shown/);
+  await assert.rejects(async () => engine.organizerApply([{ key: target, add: ["testing"] }, { key: "nope:x", add: ["x"] }], request.sha256, 0, request.snapshot), /not in the request/);
   assert.deepEqual(loadTags(path.join(root, "library")), {}, "a refused pick leaves every tag as it was");
-  engine.organizerApply([{ key: target, add: ["testing"] }], request.sha256, 0, request.snapshot);
+  await engine.organizerApply([{ key: target, add: ["testing"] }], request.sha256, 0, request.snapshot);
   assert.deepEqual(loadTags(path.join(root, "library")), { [target]: ["testing"] });
   assert.deepEqual(sendableAgents({ prompt: "organize", draft: "organize" }).sort(), ["claude", "codex", "grok"]);
+});
+
+// These requests may contain material the Antigravity agent is not allowed to receive, regardless of what the menu offers.
+test("Ask, Organizer and a copied skill's Fix refuse Antigravity before starting its stand-in", async (t) => {
+  const { root, reopen, addPack } = workspace(t);
+  const log = path.join(root, "agy-launches.jsonl");
+  const scenario = path.join(root, "agy-scenario.json");
+  fs.writeFileSync(scenario, JSON.stringify({ log }));
+  const engine = reopen(() => ({ command: process.execPath, args: [path.join(here, "agy-stand-in.mjs"), scenario] }));
+  const pack = addPack(path.join(here, "fixtures", "matt"));
+  const ask = { conversation: null, text: "Where do I add testing tags?", library: false };
+  const question = await engine.converseRequest(ask);
+  const original = skillDir(engine, pack, "tdd");
+  fs.appendFileSync(path.join(original.directory, "SKILL.md"), `\nRead the test results${String.fromCodePoint(0x200b)} before changing code.\n`);
+  const organize = await engine.organizerRequest();
+  const draft = engine.stageImprove({ pack, skill: "tdd", mode: "improve" });
+  const fix = engine.draftRequest(draft.id, undefined, { fix: true }) as { sha256: string; prompt: { text: string } };
+  assert.match(fix.prompt.text, /"rule": "hidden-character"/);
+  const refusal = (prompt: string) => (error: Error) => error.message.includes(`a ${prompt} request`) && error.message.includes("is refused");
+  await assert.rejects(() => engine.converseSend({ ...ask, agent: "antigravity", sha256: question.sha256 }), refusal("converse"));
+  await assert.rejects(() => engine.organizerSend({ agent: "antigravity", sha256: organize.sha256, snapshot: organize.snapshot }), refusal("organize"));
+  await assert.rejects(() => engine.send(draft.id, { agent: "antigravity", sha256: fix.sha256, fix: true }), refusal("fix-findings"));
+  assert.equal(fs.existsSync(log), false);
+});
+
+// The approved Organizer review is one selected batch; reading or changing unrelated audit scope must not retarget it.
+test("Organizer rechecks only reviewed targets and refuses a stale Send, Check and Apply without effects", async (t) => {
+  const { engine, installed, root, replyFile, reopen } = workspace(t, "claude");
+  const fixture = path.join(here, "fixtures", "matt", "skills", "tdd");
+  const selected = path.join(installed, "test-driven");
+  const auditOnly = path.join(installed, "archived-tests");
+  fs.cpSync(fixture, selected, { recursive: true });
+  fs.cpSync(fixture, auditOnly, { recursive: true });
+  fs.mkdirSync(path.join(auditOnly, ...Array.from({ length: 10 }, (_, index) => `archive-${index}`)), { recursive: true });
+  const shown = await engine.organizerRequest();
+  const key = "installed:claude:test-driven";
+  assert.deepEqual(shown.keys, [key]);
+  const request = { agent: "claude", sha256: shown.sha256, snapshot: shown.snapshot };
+  const answer = { tags: [{ id: Object.keys(shown.ids)[0], add: ["testing"] }], duplicates: [], drift: [] };
+  const reviewed = { tags: [{ key, add: ["testing"] }], duplicates: [], drift: [] };
+  const opened = t.mock.method(fs, "opendirSync");
+  fs.writeFileSync(replyFile, JSON.stringify(answer));
+  const checked = await engine.organizerCheck(answer, shown.sha256, 0, shown.snapshot);
+  assert.deepEqual(checked, reviewed);
+  const sent = await engine.organizerSend(request);
+  assert.deepEqual(sent.reply, reviewed);
+  assert.equal(opened.mock.calls.some((call) => call.arguments[0] === auditOnly), false, "neither Check nor Send opens the unselected audit folder");
+  const attempts = path.join(root, "claude-run.json.launches");
+  const launched = fs.readFileSync(attempts, "utf8");
+  fs.appendFileSync(path.join(auditOnly, "SKILL.md"), "\nReview archive notes before removal.\n");
+  const restored = await reopen().organizerRequest();
+  assert.equal(restored.sha256, shown.sha256);
+  assert.deepEqual(restored.reply, reviewed, "an audit-only refresh retains the checked reply");
+
+  fs.appendFileSync(path.join(selected, "SKILL.md"), "\nRun the regression suite before changing fixtures.\n");
+  const stale = /library changed since the request was shown/;
+  await assert.rejects(async () => engine.organizerCheck(answer, shown.sha256, 0, shown.snapshot), stale);
+  await assert.rejects(() => engine.organizerSend(request), stale);
+  await assert.rejects(async () => engine.organizerApply(reviewed.tags, shown.sha256, 0, shown.snapshot), stale);
+  const fresh = await engine.organizerRequest();
+  assert.equal(fresh.reply, null);
+  await assert.rejects(async () => engine.organizerCheck(answer, fresh.sha256, 0, fresh.snapshot), /not in the request/);
+  assert.equal(fs.readFileSync(attempts, "utf8"), launched);
+  assert.deepEqual(loadTags(path.join(root, "library")), {});
+
+  fs.writeFileSync(replyFile, "not an Organizer reply");
+  await assert.rejects(() => engine.organizerSend({ ...request, sha256: fresh.sha256, snapshot: fresh.snapshot,
+    onReply: () => fs.appendFileSync(path.join(selected, "SKILL.md"), "\nRecord the failing test first.\n"),
+  }), stale);
+  const afterReply = await engine.organizerRequest();
+  assert.equal(afterReply.reply, null);
+  assert.deepEqual(loadTags(path.join(root, "library")), {});
+  const writeFile = fs.writeFileSync;
+  t.mock.method(fs, "writeFileSync", (file, ...args) => {
+    Reflect.apply(writeFile, fs, [file, ...args]);
+    if (typeof file === "string" && path.basename(file).startsWith(".tags.json.")) {
+      fs.appendFileSync(path.join(selected, "SKILL.md"), "\nWrite the test result in the release checklist.\n");
+    }
+  });
+  await assert.rejects(async () => engine.organizerApply(reviewed.tags, afterReply.sha256, 0, afterReply.snapshot), stale);
+  assert.deepEqual(loadTags(path.join(root, "library")), {}, "a file changed during the prepared tag write is not tagged");
+});
+
+// Cancel must keep the reviewed request but neither dispatch nor retain a reply when the selected files are still being checked.
+test("Organizer Cancel during selected-batch preflight stops before starting Claude Code", async (t) => {
+  const { engine, installed, root } = workspace(t, "claude");
+  const selected = path.join(installed, "test-driven");
+  fs.cpSync(path.join(here, "fixtures", "matt", "skills", "tdd"), selected, { recursive: true });
+  const shown = await engine.organizerRequest();
+  const panel = createPanelRequests(engine);
+  const send = "cancel-reviewed-batch";
+  const open = fs.opendirSync;
+  t.mock.method(fs, "opendirSync", (...args: Parameters<typeof open>) => {
+    if (args[0] === selected) assert.deepEqual(panel["packdeck.send.cancel"]({ send }), { cancelled: true });
+    return Reflect.apply(open, fs, args);
+  });
+  await assert.rejects(() => panel["packdeck.organize.send"]({ agent: "claude", request: shown.sha256, snapshot: shown.snapshot, send }), /^PackdeckError: Send cancelled/);
+  assert.equal(fs.existsSync(path.join(root, "claude-run.json.launches")), false);
+  assert.equal(fs.existsSync(path.join(root, "library", "organizer-reviews.json")), false);
+  assert.deepEqual(loadTags(path.join(root, "library")), {});
 });
 
 // Intent: Organizer and Ask only read within the scope of the local library and managed skill roots.
@@ -245,7 +382,7 @@ test("Ask and Organizer inventory never opens a skill through a linked installed
   const linked = path.join(installed, "linked-library");
   fs.symlinkSync(outside, linked, "junction");
   const open = t.mock.method(fs, "openSync");
-  const request = engine.organizerRequest();
+  const request = await engine.organizerRequest();
   const ask = await engine.converseRequest({ conversation: null, text: "Which skills are available?", library: true });
   assert.deepEqual(open.mock.calls.map(({ arguments: [file] }) => file).filter((file) => typeof file === "string" && (file.startsWith(linked + path.sep) || file.startsWith(outside + path.sep))), []);
   assert.equal(request.skills, 0);
@@ -253,15 +390,15 @@ test("Ask and Organizer inventory never opens a skill through a linked installed
 });
 
 // Intent: the whole-library audit includes ordinary skills that Packdeck moved into managed quarantine.
-test("Organizer keeps a managed quarantined skill eligible for tagging and the local audit", (t) => {
+test("Organizer keeps a managed quarantined skill eligible for tagging and the local audit", async (t) => {
   const { engine, installed } = workspace(t, "cursor");
   const fixture = path.join(here, "fixtures", "matt", "skills", "tdd");
   fs.cpSync(fixture, path.join(installed, "tdd"), { recursive: true });
-  const before = engine.organizerRequest();
+  const before = await engine.organizerRequest();
   assert.deepEqual(before.keys, ["installed:cursor:tdd"]);
   engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "tdd", harness: "cursor", enabled: false });
   assert.equal(fs.existsSync(path.join(installed, "tdd")), false);
-  const after = engine.organizerRequest();
+  const after = await engine.organizerRequest();
   assert.deepEqual(after.keys, before.keys);
   assert.equal(after.unaudited, 0);
   const fingerprint = before.prompt.text.match(/"fingerprint":"([0-9a-f]{16})"/)?.[1];
@@ -775,7 +912,7 @@ test("the Organizer leaves a skill out of the audit when its folder cannot be fi
   fs.writeFileSync(path.join(crowded, "skills", "wide", "SKILL.md"), "---\nname: wide\ndescription: Many files.\n---\n\nBody.\n");
   for (let index = 0; index < 401; index++) fs.writeFileSync(path.join(crowded, "skills", "wide", `f${index}.md`), `file ${index}\n`);
   const pack = addPack(crowded);
-  const request = engine.organizerRequest();
+  const request = await engine.organizerRequest();
   assert.equal(request.skills, 1);
   assert.equal(request.unaudited, 1, "past the file limit the skill is not fingerprinted, never hashed as if empty");
   assert.match(request.prompt.text, /"fingerprint":""/);
@@ -793,7 +930,7 @@ test("the Organizer leaves a skill out of the audit when its folder cannot be fi
 
 // Intent: the captain's choice for libraries past one request: selectable batches for tagging, one offline audit of the
 // whole library.
-test("a library past one request is tagged in selectable batches while the offline audit covers every skill", (t) => {
+test("a library past one request is tagged in selectable batches while the offline audit covers every skill", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-batches-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const skills = Array.from({ length: 305 }, (_, index) => {
@@ -804,17 +941,17 @@ test("a library past one request is tagged in selectable batches while the offli
     fs.writeFileSync(path.join(directory, "SKILL.md"), `---\nname: skill-${same}\ndescription: Skill number ${same}.\n---\n\nBody ${same}.\n`);
     return { key: `p:skill-${String(index).padStart(3, "0")}`, name: `skill-${same}`, harnesses: [], directory, tags: [] };
   });
-  const first = organizerRequest(root, skills, 0);
-  const second = organizerRequest(root, skills, 1);
+  const first = await organizerRequest(root, skills, 0);
+  const second = await organizerRequest(root, skills, 1);
   assert.deepEqual([first.skills, first.page, first.pages, first.total], [300, 0, 2, 305]);
   assert.deepEqual([second.skills, second.page], [5, 1]);
   assert.deepEqual(first.keys.filter((key) => second.keys.includes(key)), [], "a skill is in one batch only");
   assert.deepEqual(second.audit, first.audit, "the audit is the same whichever batch is selected");
   assert.deepEqual(first.audit.duplicates.map((group) => group.keys), [["p:skill-000", "p:skill-304"]]);
-  assert.throws(() => organizerRequest(root, skills, 2), /batch 3 does not exist/);
+  await assert.rejects(() => organizerRequest(root, skills, 2), /batch 3 does not exist/);
 });
 
-test("the Organizer snapshot changes when a look-alike skill replaces a target, and a credential past the cut keeps the description out", (t) => {
+test("the Organizer snapshot changes when a look-alike skill replaces a target, and a credential past the cut keeps the description out", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-snapshot-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const make = (folder: string, description: string) => {
@@ -824,45 +961,45 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
     fs.writeFileSync(path.join(directory, "extra.md"), "same bytes\n");
     return { key: "p:same", name: "same", harnesses: [], directory, tags: [] };
   };
-  const original = organizerRequest(root, [make("a", "Short.")], 0);
-  const lookAlike = organizerRequest(root, [make("b", "Short.")], 0);
+  const original = await organizerRequest(root, [make("a", "Short.")], 0);
+  const lookAlike = await organizerRequest(root, [make("b", "Short.")], 0);
   assert.notEqual(lookAlike.sha256, original.sha256, "the row id carries the folder, so a reply to the earlier request cannot match");
   assert.notEqual(lookAlike.snapshot, original.snapshot, "the target moved");
   // Intent: a skill too large to fingerprint is still bound by the content of every file, not SKILL.md alone.
   const big = make("big", "Short.");
   for (let index = 0; index < 401; index++) fs.writeFileSync(path.join(big.directory, `extra-${index}.md`), "x\n");
-  const before = organizerRequest(root, [big], 0);
+  const before = await organizerRequest(root, [big], 0);
   assert.equal(before.unaudited, 1);
   fs.writeFileSync(path.join(big.directory, "extra-200.md"), "changed and longer\n");
-  assert.notEqual(organizerRequest(root, [big], 0).snapshot, before.snapshot, "a companion file changed");
+  assert.notEqual((await organizerRequest(root, [big], 0)).snapshot, before.snapshot, "a companion file changed");
   // The same size and time with other bytes (a sync can restore both) still moves the snapshot.
   const kept = fs.statSync(path.join(big.directory, "extra-7.md"));
-  const sameSize = organizerRequest(root, [big], 0).snapshot;
+  const sameSize = (await organizerRequest(root, [big], 0)).snapshot;
   fs.writeFileSync(path.join(big.directory, "extra-7.md"), "y\n");
   fs.utimesSync(path.join(big.directory, "extra-7.md"), kept.atime, kept.mtime);
-  assert.notEqual(organizerRequest(root, [big], 0).snapshot, sameSize, "other bytes of the same size and time");
+  assert.notEqual((await organizerRequest(root, [big], 0)).snapshot, sameSize, "other bytes of the same size and time");
   // A fingerprinted skill is bound by its exact revision too: an added empty folder leaves the short fingerprint as it
   // was but moves the snapshot.
   const plain = make("plain", "Short.");
-  const plainBefore = organizerRequest(root, [plain], 0);
-  const printBefore = boundedFingerprint(plain.directory);
+  const plainBefore = await organizerRequest(root, [plain], 0);
+  const printBefore = await boundedFingerprint(plain.directory);
   assert.match(printBefore, /^[0-9a-f]{16}$/);
   fs.mkdirSync(path.join(plain.directory, "empty"));
-  const plainAfter = organizerRequest(root, [plain], 0);
-  assert.equal(boundedFingerprint(plain.directory), printBefore);
+  const plainAfter = await organizerRequest(root, [plain], 0);
+  assert.equal(await boundedFingerprint(plain.directory), printBefore);
   assert.notEqual(plainAfter.snapshot, plainBefore.snapshot, "the folder is part of the reviewed target");
   // The byte limit counts bytes actually read: a skill whose files total one byte past it is left out, and the walk
   // stops reading at that byte even when the file is far larger than the budget.
   const heavy = make("heavy", "Short.");
   const heavyUsed = fs.readdirSync(heavy.directory).reduce((sum, name) => sum + fs.statSync(path.join(heavy.directory, name)).size, 0);
   fs.writeFileSync(path.join(heavy.directory, "blob.bin"), Buffer.alloc(8 * 1024 * 1024 + 1 - heavyUsed));
-  assert.deepEqual([organizerRequest(root, [heavy], 0).skills, organizerRequest(root, [heavy], 0).omitted], [0, 1]);
+  assert.deepEqual([(await organizerRequest(root, [heavy], 0)).skills, (await organizerRequest(root, [heavy], 0)).omitted], [0, 1]);
   const huge = make("huge", "Short.");
   fs.writeFileSync(path.join(huge.directory, "blob.bin"), Buffer.alloc(9 * 1024 * 1024));
   const realRead = fs.readSync;
   let bytesRead = 0;
   (fs as any).readSync = (...args: any[]) => { const n = (realRead as any)(...args); bytesRead += n; return n; };
-  try { assert.equal(boundedFingerprint(huge.directory), ""); } finally { (fs as any).readSync = realRead; }
+  try { assert.equal(await boundedFingerprint(huge.directory), ""); } finally { (fs as any).readSync = realRead; }
   // Exactly the budget plus the one overflow byte: more means the cap is loose; fewer means the walk stopped early
   // (a size-only refusal or a read error), so a short count is no proof of a bounded read.
   assert.equal(bytesRead, 8 * 1024 * 1024 + 1, `read ${bytesRead} bytes for a budget of 8 MiB`);
@@ -870,19 +1007,19 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
   const exact = make("exact", "Short.");
   const used = fs.readdirSync(exact.directory).reduce((sum, name) => sum + fs.statSync(path.join(exact.directory, name)).size, 0);
   fs.writeFileSync(path.join(exact.directory, "blob.bin"), Buffer.alloc(8 * 1024 * 1024 - used));
-  assert.deepEqual([organizerRequest(root, [exact], 0).skills, organizerRequest(root, [exact], 0).omitted], [1, 0]);
+  assert.deepEqual([(await organizerRequest(root, [exact], 0)).skills, (await organizerRequest(root, [exact], 0)).omitted], [1, 0]);
   // A tree that cannot be read in full has no revision, so the skill is left out instead of bound by part of itself.
   const deep = make("deep", "Short.");
   fs.mkdirSync(path.join(deep.directory, ...Array.from({ length: 10 }, (_, level) => `d${level}`)), { recursive: true });
-  const deepRequest = organizerRequest(root, [deep], 0);
+  const deepRequest = await organizerRequest(root, [deep], 0);
   assert.deepEqual([deepRequest.skills, deepRequest.omitted], [0, 1]);
   const secret = `${"x ".repeat(100)}sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789`;
-  const guarded = organizerRequest(root, [make("c", secret)], 0);
+  const guarded = await organizerRequest(root, [make("c", secret)], 0);
   assert.equal(guarded.prompt.text.includes("sk-ant"), false);
   assert.equal(guarded.prompt.text.includes("x x x"), false, "the whole description is left out, not its harmless start");
 });
 
-test("a reply written for one batch is refused in another and every eligible skill lands in exactly one batch", (t) => {
+test("a reply written for one batch is refused in another and every eligible skill lands in exactly one batch", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-batchid-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const skills = Array.from({ length: 301 }, (_, index) => {
@@ -891,8 +1028,8 @@ test("a reply written for one batch is refused in another and every eligible ski
     fs.writeFileSync(path.join(directory, "SKILL.md"), `---\nname: skill-${index}\ndescription: Skill ${index}.\n---\n\nBody ${index}.\n`);
     return { key: `p:skill-${String(index).padStart(3, "0")}`, name: `skill-${index}`, harnesses: [], directory, tags: [] };
   });
-  const first = organizerRequest(root, skills, 0);
-  const second = organizerRequest(root, skills, 1);
+  const first = await organizerRequest(root, skills, 0);
+  const second = await organizerRequest(root, skills, 1);
   assert.equal(first.skills + second.skills, 301, "every eligible skill is in one batch");
   assert.equal(Object.keys(first.ids).some((id) => Object.hasOwn(second.ids, id)), false, "ids are not reused across batches");
   const reply = JSON.stringify({ tags: [{ id: Object.keys(first.ids)[0], add: ["testing"] }], duplicates: [], drift: [] });
@@ -901,13 +1038,13 @@ test("a reply written for one batch is refused in another and every eligible ski
 
   const replaced = [{ ...skills[0], key: "p:newcomer", name: "newcomer" }, ...skills.slice(1)];
   fs.writeFileSync(path.join(skills[0].directory, "SKILL.md"), "---\nname: newcomer\ndescription: A different skill.\n---\n\nOther body.\n");
-  const rebuilt = organizerRequest(root, replaced, 0);
+  const rebuilt = await organizerRequest(root, replaced, 0);
   assert.equal(Object.keys(first.ids).some((id) => Object.hasOwn(rebuilt.ids, id)), false, "a rebuilt page shares no ids with its earlier request");
   assert.throws(() => parseOrganizerReply(reply, rebuilt.ids), /not in the request/);
 
-  const before = organizerRequest(root, skills, 0);
+  const before = await organizerRequest(root, skills, 0);
   const retagged = skills.map((skill, index) => index === 1 ? { ...skill, tags: ["edited"] } : skill);
-  const refreshed = organizerRequest(root, retagged, 0);
+  const refreshed = await organizerRequest(root, retagged, 0);
   assert.deepEqual(refreshed.keys, before.keys);
   assert.equal(Object.keys(before.ids).some((id) => Object.hasOwn(refreshed.ids, id)), false, "a tag edit refreshes every id");
   const earlier = JSON.stringify({ tags: [{ id: Object.keys(before.ids)[0], add: ["testing"] }], duplicates: [], drift: [] });
@@ -915,7 +1052,7 @@ test("a reply written for one batch is refused in another and every eligible ski
 });
 
 // Intent: PACK-85 review: a row that would overflow the request's byte limit moves to the next batch, never out of every batch.
-test("rows that overflow the byte limit move to the next batch and every request stays within the limit", (t) => {
+test("rows that overflow the byte limit move to the next batch and every request stays within the limit", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-bytes-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const skills = Array.from({ length: 250 }, (_, index) => {
@@ -924,11 +1061,11 @@ test("rows that overflow the byte limit move to the next batch and every request
     fs.writeFileSync(path.join(directory, "SKILL.md"), `---\nname: skill-${index}\ndescription: ${"word ".repeat(40)}\n---\n\nBody ${index}.\n`);
     return { key: `p:skill-${String(index).padStart(3, "0")}`, name: `skill-${index}`, harnesses: ["claude"], directory, tags: Array.from({ length: 10 }, (_, tag) => `tag-number-${tag}-${"x".repeat(18)}`) };
   });
-  const first = organizerRequest(root, skills, 0);
+  const first = await organizerRequest(root, skills, 0);
   assert.ok(first.pages >= 2, "250 long rows do not fit one request");
   let sent = 0;
   for (let page = 0; page < first.pages; page++) {
-    const request = organizerRequest(root, skills, page);
+    const request = await organizerRequest(root, skills, page);
     assert.ok(request.bytes <= 100_000);
     assert.equal(request.omitted, 0, "nothing is dropped from a batch");
     sent += request.skills;
@@ -937,7 +1074,7 @@ test("rows that overflow the byte limit move to the next batch and every request
 });
 
 // Intent: a request never exceeds its byte limit as shown, so a row that grows when invisible characters are written out rolls to the next batch.
-test("invisible characters that expand when shown still leave every eligible skill in a batch within the limit", (t) => {
+test("invisible characters that expand when shown still leave every eligible skill in a batch within the limit", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-escape-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const skills = Array.from({ length: 250 }, (_, index) => {
@@ -946,10 +1083,10 @@ test("invisible characters that expand when shown still leave every eligible ski
     fs.writeFileSync(path.join(directory, "SKILL.md"), `---\nname: skill-${index}\ndescription: ${"a\u200b".repeat(80)}\n---\n\nBody.\n`);
     return { key: `p:skill-${String(index).padStart(3, "0")}`, name: `skill-${index}`, harnesses: ["claude"], directory, tags: [] };
   });
-  const pages = organizerRequest(root, skills, 0).pages;
+  const pages = (await organizerRequest(root, skills, 0)).pages;
   let sent = 0;
   for (let page = 0; page < pages; page++) {
-    const request = organizerRequest(root, skills, page);
+    const request = await organizerRequest(root, skills, page);
     assert.ok(request.bytes <= 100_000);
     assert.equal(request.omitted, 0);
     sent += request.skills;
@@ -959,7 +1096,7 @@ test("invisible characters that expand when shown still leave every eligible ski
 });
 
 // Intent: the captain's choice: the whole library is audited offline even when no skill can be sent.
-test("the offline audit is returned when every skill is left out of the request", (t) => {
+test("the offline audit is returned when every skill is left out of the request", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-empty-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const make = (folder: string) => {
@@ -970,12 +1107,12 @@ test("the offline audit is returned when every skill is left out of the request"
   };
   const rows = [make("a"), make("b")];
   const request_row = (folder: string) => rows.find((row) => row.key === `p:${folder}`)!;
-  const request = organizerRequest(root, rows, 0);
+  const request = await organizerRequest(root, rows, 0);
   assert.equal(request.skills, 0);
   assert.equal(request.omitted, 2);
   assert.deepEqual(request.audit.duplicates.map((group) => group.keys), [["p:a", "p:b"]]);
   // A batch that was sendable and then emptied must read as changed, so Send and Check report the stale review first.
-  const sendable = organizerRequest(root, [{ ...request_row("a"), tags: [] }], 0);
+  const sendable = await organizerRequest(root, [{ ...request_row("a"), tags: [] }], 0);
   assert.equal(sendable.skills, 1);
   assert.ok(sendable.sha256 !== request.sha256 && sendable.snapshot !== request.snapshot);
 });
