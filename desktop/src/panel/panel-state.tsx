@@ -7,6 +7,7 @@ import { flushSync } from "react-dom"
 import { frontMatter, grokOnly, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { SendRoute } from "./send-rule"
+import { organizerCompletion, receivedOrganizerReply, type OrganizerReply, type OrganizerRequest, type OrganizerSelections } from "./organizer-review"
 
 export type View = "profiles" | "skills" | "studio" | "plugins" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
@@ -76,7 +77,7 @@ export type State = {
   // The Library Organizer's request, reply and ticked tags, kept here so leaving AI Studio keeps them and a Send that
   // finishes meanwhile still lands.
   organizer: { shown: OrganizerRequest; reply: OrganizerReply | null; picked: string[] } | null
-  organizerSelections: Record<string, { reply: string; picked: string[] }>
+  organizerSelections: OrganizerSelections
   ask: AskState
   routeHistory: RouteUse[] | null
 }
@@ -87,17 +88,6 @@ type RouteUse = { at: number; route: string }
 type AskSummary = { id: string; title: string; updatedAt: number; messages: number }
 export type AskRequest = { sha256: string; bytes: number; history: number; library: number; sendable: string[]; prompt: { id: string; version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
 type AskState = { current: AskConversation | null; list: AskSummary[]; text: string; library: boolean; attachment: string; shown: AskRequest | null; pasted: string; refused: string }
-
-type OrganizerGroup = { keys: string[]; why: string }
-export type OrganizerReply = { tags: Array<{ key: string; add: string[] }>; duplicates: OrganizerGroup[]; drift: OrganizerGroup[] }
-export type OrganizerRequest = { sha256: string; snapshot: string; bytes: number; skills: number; omitted: number; unaudited: number; incompleteRoots: string[]; total: number; page: number; pages: number; reply: OrganizerReply | null; sendable: string[]; prompt: { id: string; version: number; text: string }; audit: { duplicates: OrganizerGroup[]; drift: OrganizerGroup[] } }
-export const organizerPicks = (reply: OrganizerReply) => reply.tags.flatMap((t) => t.add.map((tag) => `${t.key}\n${tag}`))
-export const organizerBatch = ({ sha256, snapshot, page }: Pick<OrganizerRequest, "sha256" | "snapshot" | "page">) => `${page}:${snapshot}:${sha256}`
-export function receivedOrganizerReply(selections: State["organizerSelections"], shown: OrganizerRequest, reply: OrganizerReply) {
-  const { [organizerBatch(shown)]: remembered, ...remaining } = selections
-  if (remembered?.reply === JSON.stringify(reply)) return { organizer: { shown, reply, picked: remembered.picked }, organizerSelections: selections }
-  return { organizer: { shown, reply, picked: organizerPicks(reply) }, organizerSelections: remaining }
-}
 
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
 export type Sending = { send: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null }
@@ -515,11 +505,11 @@ function usePanelState() {
         // The reply lands in the panel's state, not the Organizer's, so a Send that finishes while another view is open
         // still shows its reply when the person comes back.
         set((s) => {
-          if (s.sending.organizer?.send !== send) return {}
-          const { organizer: _, ...rest } = s.sending
           const selected = s.organizer
-          const sameBatch = selected && organizerBatch(selected.shown) === organizerBatch({ sha256, snapshot, page })
-          if (!sameBatch) return { sending: rest }
+          const completion = organizerCompletion(s.sending.organizer?.send, selected?.shown, { send, sha256, snapshot, page })
+          if (completion === "superseded") return {}
+          const { organizer: _, ...rest } = s.sending
+          if (!selected || completion !== "current") return { sending: rest }
           return { ...done, sending: rest, ...(result ? receivedOrganizerReply(s.organizerSelections, selected.shown, result.reply) : stale ? { organizer: null } : {}) }
         })
       }

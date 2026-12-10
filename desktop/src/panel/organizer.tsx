@@ -10,7 +10,8 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Textarea } from "@/components/ui/textarea"
 
 import { count, request } from "./model"
-import { organizerBatch, receivedOrganizerReply, usePanel, type OrganizerReply, type OrganizerRequest } from "./panel-state"
+import { organizerBatch, receivedOrganizerReply, type OrganizerReply, type OrganizerRequest } from "./organizer-review"
+import { usePanel } from "./panel-state"
 import { Cap, Note } from "./parts"
 import { SendControls } from "./send-controls"
 import { SendProgress } from "./send-progress"
@@ -93,6 +94,7 @@ export function Organizer() {
                 sending={Boolean(sending)} disabled={state.busy} onSend={send} onCopy={() => void copy()} /> : null}
             </div>
           </div>
+          {shown.replyWarning ? <div role="status"><Note>{shown.replyWarning}</Note></div> : null}
           {shown.incompleteRoots?.length ? <Note>{`The audit is incomplete for ${shown.incompleteRoots.join(", ")}. It includes skills found within the scan limits and continues through the other roots.`}</Note> : null}
           {shown.pages > 1 ? (
             <div role="group" aria-label="Batch" className="flex flex-wrap items-center gap-2 text-xs">

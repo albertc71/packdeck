@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { MessageChannel } from "node:worker_threads";
+import { organizerCompletion } from "../desktop/src/panel/organizer-review.ts";
 import { fileURLToPath } from "node:url";
 import { openAccounts } from "../src/accounts.ts";
 import { sendableAgents } from "../src/ai-runner.ts";
@@ -295,9 +296,20 @@ test("Organizer restores the reviewed batch without reading other retained repli
   const checked = await engine.organizerCheck(reply(second, "regression"), second.sha256, second.page, second.snapshot);
   assert.deepEqual((await reopen().organizerRequest()).reply, checked);
   assert.equal(fs.statSync(previous).size, REVIEW_REPLY_LIMITS.replyBytes + 1);
-  const current = fs.readdirSync(directory).find((file) => file !== old)!;
-  fs.truncateSync(path.join(directory, current), REVIEW_REPLY_LIMITS.replyBytes + 1);
-  await assert.rejects(() => reopen().organizerRequest(), /retained Organizer record is not a bounded plain file/);
+  const current = path.join(directory, fs.readdirSync(directory).find((file) => file !== old)!);
+  fs.truncateSync(current, REVIEW_REPLY_LIMITS.replyBytes + 1);
+  const reopened = reopen();
+  const opened = t.mock.method(fs, "openSync");
+  const refused = await reopened.organizerRequest();
+  assert.equal(opened.mock.calls.some(({ arguments: [file] }) => file === current), false, "the oversized saved reply is never opened");
+  assert.equal(refused.reply, null);
+  assert.match(refused.replyWarning ?? "", /could not verify the saved reply/);
+  assert.deepEqual(refused.audit, second.audit);
+  assert.equal(refused.sha256, second.sha256);
+  assert.deepEqual(await reopened.organizerCheck(reply(refused, "release"), refused.sha256, refused.page, refused.snapshot), {
+    tags: [{ key: second.keys[0], add: ["release"] }], duplicates: [], drift: [],
+  });
+  assert.equal((await reopened.organizerRequest()).replyWarning, undefined);
 });
 
 // These requests may contain material the Antigravity agent is not allowed to receive, regardless of what the menu offers.
@@ -398,6 +410,68 @@ test("Organizer Cancel during selected-batch preflight stops before starting Cla
   assert.equal(fs.existsSync(path.join(root, "claude-run.json.launches")), false);
   assert.equal(fs.existsSync(path.join(root, "library", "organizer-replies")), false);
   assert.deepEqual(loadTags(path.join(root, "library")), {});
+});
+
+test("Organizer completion only reaches its current panel selection and clears no newer Send", async (t) => {
+  const { engine, installed } = workspace(t, "claude");
+  const folder = path.join(installed, "test-driven");
+  fs.cpSync(path.join(here, "fixtures", "matt", "skills", "tdd"), folder, { recursive: true });
+  const sent = { ...await engine.organizerRequest(), send: "original" };
+  fs.appendFileSync(path.join(folder, "SKILL.md"), "\nRecord the failing test before changing code.\n");
+  const refreshed = await engine.organizerRequest();
+  assert.equal(refreshed.page, sent.page);
+  for (const [pending, selected, expected] of [
+    [sent.send, sent, "current"],
+    [sent.send, refreshed, "clear-progress"],
+    [sent.send, undefined, "clear-progress"],
+    ["newer-send", sent, "superseded"],
+    ["newer-send", refreshed, "superseded"],
+    [undefined, sent, "superseded"],
+  ] as const) {
+    assert.equal(organizerCompletion(pending, selected, sent), expected);
+  }
+});
+
+test("Organizer refuses publication when a selected file changes after its visit in the yielding final check", async (t) => {
+  for (const action of ["check", "send", "apply"] as const) await t.test(action, async (t) => {
+    const { engine, installed, root, replyFile } = workspace(t, "claude");
+    const folder = path.join(installed, "test-driven");
+    fs.cpSync(path.join(here, "fixtures", "matt", "skills", "tdd"), folder, { recursive: true });
+    const skill = path.join(folder, "SKILL.md");
+    const panel = createPanelRequests(engine);
+    const shown = await panel["packdeck.organize.request"]({});
+    const bound = { request: shown.sha256, snapshot: shown.snapshot };
+    const reply = { tags: [{ id: Object.keys(shown.ids)[0], add: ["testing"] }], duplicates: [], drift: [] };
+    fs.writeFileSync(replyFile, JSON.stringify(reply));
+    const previous = fs.readFileSync(skill, "utf8");
+    let staged = false, edited = false;
+    const write = fs.writeFileSync;
+    t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof write>) => {
+      Reflect.apply(write, fs, args);
+      const file = args[0];
+      if (typeof file === "string" && file.endsWith(".tmp") && (path.dirname(file).endsWith("organizer-replies") || path.basename(file).startsWith(".tags.json."))) staged = true;
+    });
+    const stat = fs.lstatSync;
+    t.mock.method(fs, "lstatSync", (...args: Parameters<typeof stat>) => {
+      const result = Reflect.apply(stat, fs, args);
+      // Let the check keep its real observation, then model an editor saving before the walk finishes.
+      if (staged && !edited && args[0] === skill) {
+        edited = true;
+        queueMicrotask(() => fs.appendFileSync(skill, "\nWrite down the failing test before editing code.\n"));
+      }
+      return result;
+    });
+    const run = action === "check" ? () => panel["packdeck.organize.check"]({ ...bound, reply }) : action === "send"
+      ? () => panel["packdeck.organize.send"]({ ...bound, agent: "claude", send: "stale-publication" })
+      : () => panel["packdeck.organize.apply"]({ ...bound, picks: [{ key: shown.keys[0], add: ["testing"] }] });
+    await assert.rejects(run, /library changed since the request was shown/);
+    assert.ok(staged && edited);
+    assert.notEqual(fs.readFileSync(skill, "utf8"), previous);
+    assert.deepEqual(loadTags(path.join(root, "library")), {});
+    const replies = path.join(root, "library", "organizer-replies");
+    assert.deepEqual(fs.existsSync(replies) ? fs.readdirSync(replies) : [], []);
+    assert.deepEqual(engine.organizerRouteUses(), []);
+  });
 });
 
 test("Organizer handles a queued Cancel during reply publication without keeping the reply", async (t) => {

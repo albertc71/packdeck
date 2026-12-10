@@ -324,24 +324,26 @@ export function openEngine(options: EngineOptions) {
       if (!matches(latest, skill)) throw organizerStale(next);
     }
     if (signal?.aborted) throw stopReason(signal, "Send cancelled");
-    const confirm = async () => {
+    const settle = async () => {
       if (signal) {
-        // The first immediate can run before the next poll. The second gives a queued Cancel a poll turn.
+        // An immediate can run before the next poll. The second gives a queued Cancel a poll turn.
         await yieldTurn();
         await yieldTurn();
+        if (signal.aborted) throw stopReason(signal, "Send cancelled");
       }
-      if (signal?.aborted) throw stopReason(signal, "Send cancelled");
-      if (!await batch.current()) throw organizerStale(next);
-      const index = catalog();
-      if (selected.some((skill) => !matches(index, skill))) throw organizerStale(next);
-      if (signal?.aborted) throw stopReason(signal, "Send cancelled");
+      if (!await batch.currentYielding()) throw organizerStale(next);
     };
-    return { request, confirm };
+    const confirm = () => {
+      if (signal?.aborted) throw stopReason(signal, "Send cancelled");
+      const index = catalog();
+      if (selected.some((skill) => !matches(index, skill)) || !batch.current()) throw organizerStale(next);
+    };
+    return { request, confirm, settle };
   };
   const keepOrganizer = (review: Awaited<ReturnType<typeof recheckOrganizer>>, reply: OrganizerReply, used?: { route: string; at: number }) =>
     withWriteLockYielding(options.home, () => {
       const { page, snapshot, sha256 } = review.request;
-      return keepOrganizerReply(options.home, organizerPreviewKey(page, snapshot, sha256), review.request.ids, reply, used, review.confirm);
+      return keepOrganizerReply(options.home, organizerPreviewKey(page, snapshot, sha256), review.request.ids, reply, used, review.confirm, review.settle);
     });
   // Opened only by the routes that keep a Packdeck sign-in or folder: Claude Code answers on its own sign-in,
   // whatever the state of Packdeck's accounts folder.
@@ -580,7 +582,11 @@ export function openEngine(options: EngineOptions) {
       // Only the exact shown selection is revalidated. Page numbers themselves are not a catalogue identity.
       organizerPreviews.set(organizerPreviewKey(page, request.snapshot, request.sha256), request);
       if (organizerPreviews.size > 32) organizerPreviews.delete(organizerPreviews.keys().next().value!);
-      return { ...request, reply: retainedOrganizerReply(options.home, organizerPreviewKey(page, request.snapshot, request.sha256), request.ids) };
+      try {
+        return { ...request, reply: retainedOrganizerReply(options.home, organizerPreviewKey(page, request.snapshot, request.sha256), request.ids) };
+      } catch {
+        return { ...request, reply: null, replyWarning: "Packdeck could not verify the saved reply for this batch. You can check a fresh reply." };
+      }
     },
     async organizerCheck(raw: unknown, sha256: string, page: number, snapshot: string) {
       const review = await recheckOrganizer(page, snapshot, sha256, "read the new request and paste the reply to it");
@@ -695,7 +701,7 @@ export function openEngine(options: EngineOptions) {
     async organizerApply(picks: Array<{ key: string; add: string[] }>, sha256: string, page: number, snapshot: string) {
       if (!Array.isArray(picks) || picks.length === 0) throw new PackdeckError("pick at least one tag to add");
       const next = "read the new request and check the reply again";
-      const { request, confirm } = await recheckOrganizer(page, snapshot, sha256, next);
+      const { request, confirm, settle } = await recheckOrganizer(page, snapshot, sha256, next);
       const reviewed = new Set(request.keys);
       const merged = new Map<string, string[]>();
       for (const pick of picks) {
@@ -711,10 +717,10 @@ export function openEngine(options: EngineOptions) {
           if (updated.length - (current[key] ?? []).length > ORGANIZER_LIMITS.tagsPerSkill) throw new PackdeckError(`a skill takes at most ${ORGANIZER_LIMITS.tagsPerSkill} new tags in one Apply`);
           current[key] = updated;
         }
-        await saveTagsYielding(options.home, current, async () => {
-          await confirm();
+        await saveTagsYielding(options.home, current, () => {
           if (JSON.stringify(loadTags(options.home)) !== before) throw organizerStale(next);
-        });
+          confirm();
+        }, settle);
         return { applied: merged.size, allTags: loadTags(options.home) };
       });
     },

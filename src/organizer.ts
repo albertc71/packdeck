@@ -15,7 +15,7 @@ import { stopReason } from "./sign-in.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import type { HarnessId } from "./types.ts";
 
-// What one Send carries at most: a request past this many skills or bytes leaves the rest out and says how many.
+// What one Send can carry; additional eligible skills go into another batch.
 // The fingerprint limits keep the offline audit from reading far outside a skill or for long.
 export const ORGANIZER_LIMITS = {
   skills: 300, descriptionChars: 160, nameChars: 64, tagsPerSkill: 5, groups: 50, tagChars: 32, bytes: 100_000,
@@ -234,12 +234,21 @@ async function inventory(root: string, boundary = root, pause = inventoryPause()
       return true;
     };
     if (!await checkAfterYielding()) return null;
+    // The root's route covers the ancestors outside this skill. Inside it, observed paths are in parent-first order.
+    const checkNow = () => {
+      if (!sameEntry(observed.get(root)!, routeLeaf(root, boundary))) return false;
+      for (const [file, seen] of observed) {
+        if (file === root) continue;
+        if (!sameEntry(seen, fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }) ?? null)) return false;
+      }
+      return true;
+    };
     files.sort();
     const fileHashes = files.join("\n");
     const fingerprint = files.length > 0 && files.length <= ORGANIZER_LIMITS.fingerprintFiles ? createHash("sha256").update(fileHashes).digest("hex").slice(0, 16) : "";
     const identities = [...observed].map(([file, seen]) => JSON.stringify([path.relative(root, file).split(path.sep), String(seen.dev), String(seen.ino)])).sort();
     const revision = createHash("sha256").update(JSON.stringify([directories.sort(), files, identities])).digest("hex");
-    return { metadata, fingerprint, revision, checkAfterYielding };
+    return { metadata, fingerprint, revision, checkAfterYielding, checkNow, entries: observed.size };
   } catch {
     if (signal?.aborted) throw stopReason(signal, "Send cancelled");
     return null;
@@ -256,7 +265,9 @@ export async function boundedFingerprint(root: string): Promise<string> {
 // Each batch numbers its own ids with the batch in them, so a reply to another batch names ids this one lacks.
 export interface AuditEntry { key: string; name: string; fingerprint: string }
 const ID_SCOPE = 16;
-type OrganizerEntry = { line: OrganizerLine; key: string; directory: string; name: string; tags: string[]; revision: string };
+// One full skill must fit. The cap keeps the last, non-yielding metadata check small even in a wide library.
+const BATCH_ENTRIES = ORGANIZER_LIMITS.inventoryEntries + 1;
+type OrganizerEntry = { line: OrganizerLine; key: string; directory: string; name: string; tags: string[]; revision: string; entries: number };
 
 function taggingEntry(home: string, skill: OrganizerSkill, checked: Awaited<ReturnType<typeof inventory>>): OrganizerEntry | null {
   if (!checked?.metadata) return null;
@@ -274,7 +285,7 @@ function taggingEntry(home: string, skill: OrganizerSkill, checked: Awaited<Retu
     fingerprint: checked.fingerprint,
   };
   try { assertNoCredential(JSON.stringify(line), "the request"); } catch { return null; }
-  return { line, key: skill.key, directory: skill.directory, name, tags: skill.tags, revision: checked.revision };
+  return { line, key: skill.key, directory: skill.directory, name, tags: skill.tags, revision: checked.revision, entries: checked.entries };
 }
 
 async function organizerLines(home: string, skills: OrganizerSkill[], page: number, pause: () => Promise<void>) {
@@ -295,16 +306,18 @@ async function organizerLines(home: string, skills: OrganizerSkill[], page: numb
   // that would overflow starts the next batch instead of being dropped.
   const batches: OrganizerEntry[][] = [[]];
   let bytes = envelope;
+  let observed = 0;
   for (const entry of eligible) {
     await pause();
     let current = batches[batches.length - 1];
     let size = Buffer.byteLength(visible(JSON.stringify({ ...entry.line, id: `b${batches.length}-${"0".repeat(ID_SCOPE)}s${current.length + 1}` })), "utf8") + 1;
-    if (current.length > 0 && (current.length >= ORGANIZER_LIMITS.skills || bytes + size > ORGANIZER_LIMITS.bytes)) {
-      batches.push([]); bytes = envelope; current = batches[batches.length - 1];
+    if (current.length > 0 && (current.length >= ORGANIZER_LIMITS.skills || bytes + size > ORGANIZER_LIMITS.bytes || observed + entry.entries > BATCH_ENTRIES)) {
+      batches.push([]); bytes = envelope; observed = 0; current = batches[batches.length - 1];
       size = Buffer.byteLength(visible(JSON.stringify({ ...entry.line, id: `b${batches.length}-${"0".repeat(ID_SCOPE)}s1` })), "utf8") + 1;
     }
     current.push(entry);
     bytes += size;
+    observed += entry.entries;
   }
   const pages = batches.length;
   if (!Number.isInteger(page) || page < 0 || page >= pages) throw new PackdeckError(`this library has ${pages} batch${pages === 1 ? "" : "es"} of skills; batch ${page + 1} does not exist`);
@@ -375,12 +388,17 @@ export async function recheckOrganizerBatch(home: string, skills: OrganizerSkill
     entries.push(entry);
     inventories.push(checked);
   }
-  const current = async () => {
+  if (entries.reduce((total, entry) => total + entry.entries, 0) > BATCH_ENTRIES) return null;
+  const currentYielding = async () => {
     for (const checked of inventories) if (!await checked.checkAfterYielding()) return false;
     return true;
   };
-  if (!await current()) return null;
-  return { ...renderBatch(entries, page), current };
+  if (!await currentYielding()) return null;
+  const current = () => {
+    try { return inventories.every((checked) => checked.checkNow()); }
+    catch { return false; }
+  };
+  return { ...renderBatch(entries, page), currentYielding, current };
 }
 
 export interface OrganizerReply {
@@ -431,7 +449,7 @@ export function organizerRouteUses(home: string): RouteUse[] {
   return ORGANIZER_ROUTES.flatMap((route) => Number.isSafeInteger(routes?.[route]) ? [{ route, at: routes[route] }] : []);
 }
 
-export async function keepOrganizerReply(home: string, batch: string, ids: OrganizerRequest["ids"], reply: OrganizerReply, used: RouteUse | undefined, confirm: () => Promise<void>): Promise<string | undefined> {
+export async function keepOrganizerReply(home: string, batch: string, ids: OrganizerRequest["ids"], reply: OrganizerReply, used: RouteUse | undefined, beforePublish: () => void, settle?: () => Promise<void>): Promise<string | undefined> {
   const folder = repliesFolder(home);
   fs.mkdirSync(folder, { recursive: true });
   const seen = routeLeaf(folder, home);
@@ -439,11 +457,12 @@ export async function keepOrganizerReply(home: string, batch: string, ids: Organ
   const byKey = new Map(Object.entries(ids).map(([id, key]) => [key, id]));
   const groups = (items: AuditGroup[]) => items.map(({ keys, why }) => ({ ids: keys.map((key) => byKey.get(key)), why }));
   const saved = JSON.stringify({ tags: reply.tags.map(({ key, add }) => ({ id: byKey.get(key), add })), duplicates: groups(reply.duplicates), drift: groups(reply.drift) });
-  await atomicWriteYielding(replyFile(home, batch), saved, async () => {
-    const prepared = routeLeaf(folder, home);
-    await confirm();
-    if (!prepared || !sameEntry(prepared, routeLeaf(folder, home))) throw new PackdeckError("the Organizer reply folder changed before the reply was saved");
-  });
+  await atomicWriteYielding(replyFile(home, batch), saved, () => {
+    const now = routeLeaf(folder, home);
+    // Staging changes the folder's times, so compare its identity, not its timestamps.
+    if (!now?.isDirectory() || seen.dev !== now.dev || seen.ino !== now.ino) throw new PackdeckError("the Organizer reply folder changed before the reply was saved");
+    beforePublish();
+  }, settle);
   if (!used || !ORGANIZER_ROUTES.includes(used.route)) return;
   try {
     const routes = Object.fromEntries(organizerRouteUses(home).map(({ route, at }) => [route, at]));

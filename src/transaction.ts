@@ -169,7 +169,7 @@ export function atomicWrite(file: string, contents: string, confirm?: () => void
   try { confirm?.(); write.publish(); } catch (error) { write.refuse(error); }
 }
 
-export async function atomicWriteYielding(file: string, contents: string, confirm: () => Promise<void>): Promise<void> {
+export async function atomicWriteYielding(file: string, contents: string, confirm: () => void, settle?: () => Promise<void>): Promise<void> {
   const parent = path.dirname(file);
   const stat = (name: string) => fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
   const same = (seen: fs.BigIntStats, now: fs.BigIntStats | undefined) => now && seen.ino !== 0n && seen.dev === now.dev && seen.ino === now.ino;
@@ -179,11 +179,12 @@ export async function atomicWriteYielding(file: string, contents: string, confir
   const pending = stat(write.temporary);
   const owned = (current: fs.BigIntStats | undefined) => same(directory, stat(parent)) && pending?.isFile() && same(pending, current);
   try {
-    await confirm();
+    await settle?.();
     const current = stat(write.temporary);
     if (!current || !pending || !owned(current) || current.nlink !== 1n || current.ctimeNs !== pending.ctimeNs || current.mtimeNs !== pending.mtimeNs || current.size !== pending.size) {
       throw new Error("Packdeck's pending write or its folder changed before publication");
     }
+    confirm();
     write.publish();
   } catch (error) {
     let clean = false;
