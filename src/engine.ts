@@ -612,7 +612,11 @@ export function openEngine(options: EngineOptions) {
       const result = await backend.send({
         system: system.text, request: request.prompt.text, model: input.model, signal: input.signal, timeoutMs: input.timeoutMs,
         maxOutputBytes: REVIEW_REPLY_LIMITS.replyBytes, purpose: { prompt: "organize", draft: "organize" },
-        beforeCall: async (signal) => { await shown(signal); input.onStage?.("waiting"); },
+        beforeCall: async (signal) => {
+          const { confirm } = await shown(signal);
+          confirm();
+          input.onStage?.("waiting");
+        },
       });
       input.onReply?.(result.text);
       input.onStage?.("checking");

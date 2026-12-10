@@ -1,3 +1,5 @@
+import type { State } from "./panel-state"
+
 export type OrganizerGroup = { keys: string[]; why: string }
 export type OrganizerReply = { tags: Array<{ key: string; add: string[] }>; duplicates: OrganizerGroup[]; drift: OrganizerGroup[] }
 export type OrganizerRequest = { sha256: string; snapshot: string; bytes: number; skills: number; omitted: number; unaudited: number; incompleteRoots: string[]; total: number; page: number; pages: number; reply: OrganizerReply | null; replyWarning?: string; sendable: string[]; prompt: { id: string; version: number; text: string }; audit: { duplicates: OrganizerGroup[]; drift: OrganizerGroup[] } }
@@ -17,4 +19,19 @@ export function receivedOrganizerReply(selections: OrganizerSelections, shown: O
 export function organizerCompletion(pending: string | undefined, selected: Batch | undefined, completed: Batch & { send: string }) {
   if (pending !== completed.send) return "superseded"
   return selected && organizerBatch(selected) === organizerBatch(completed) ? "current" : "clear-progress"
+}
+
+export function finishOrganizerSend(
+  state: Pick<State, "organizer" | "organizerSelections" | "sending">,
+  completed: Batch & { send: string },
+  done: Partial<Pick<State, "error" | "notice">>,
+  reply: OrganizerReply | null,
+  stale: boolean,
+): Partial<State> {
+  const selected = state.organizer
+  const completion = organizerCompletion(state.sending.organizer?.send, selected?.shown, completed)
+  if (completion === "superseded") return {}
+  const { organizer: _, ...rest } = state.sending
+  if (!selected || completion !== "current") return { sending: rest }
+  return { ...done, sending: rest, ...(reply ? receivedOrganizerReply(state.organizerSelections, selected.shown, reply) : stale ? { organizer: null } : {}) }
 }

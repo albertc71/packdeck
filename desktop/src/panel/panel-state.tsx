@@ -7,7 +7,7 @@ import { flushSync } from "react-dom"
 import { frontMatter, grokOnly, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { SendRoute } from "./send-rule"
-import { organizerCompletion, receivedOrganizerReply, type OrganizerReply, type OrganizerRequest, type OrganizerSelections } from "./organizer-review"
+import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type OrganizerSelections } from "./organizer-review"
 
 export type View = "profiles" | "skills" | "studio" | "plugins" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
@@ -504,14 +504,7 @@ function usePanelState() {
         stopPolling()
         // The reply lands in the panel's state, not the Organizer's, so a Send that finishes while another view is open
         // still shows its reply when the person comes back.
-        set((s) => {
-          const selected = s.organizer
-          const completion = organizerCompletion(s.sending.organizer?.send, selected?.shown, { send, sha256, snapshot, page })
-          if (completion === "superseded") return {}
-          const { organizer: _, ...rest } = s.sending
-          if (!selected || completion !== "current") return { sending: rest }
-          return { ...done, sending: rest, ...(result ? receivedOrganizerReply(s.organizerSelections, selected.shown, result.reply) : stale ? { organizer: null } : {}) }
-        })
+        set((s) => finishOrganizerSend(s, { send, sha256, snapshot, page }, done, result?.reply ?? null, stale))
       }
       if (result) await refreshSendHistory()
       return result

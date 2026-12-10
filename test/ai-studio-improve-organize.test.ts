@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { MessageChannel } from "node:worker_threads";
-import { organizerCompletion } from "../desktop/src/panel/organizer-review.ts";
+import { finishOrganizerSend, organizerCompletion } from "../desktop/src/panel/organizer-review.ts";
 import { fileURLToPath } from "node:url";
 import { openAccounts } from "../src/accounts.ts";
 import { sendableAgents } from "../src/ai-runner.ts";
@@ -417,9 +417,16 @@ test("Organizer completion only reaches its current panel selection and clears n
   const folder = path.join(installed, "test-driven");
   fs.cpSync(path.join(here, "fixtures", "matt", "skills", "tdd"), folder, { recursive: true });
   const sent = { ...await engine.organizerRequest(), send: "original" };
+  const checked = (shown: Awaited<ReturnType<typeof engine.organizerRequest>>, tag: string) => engine.organizerCheck(
+    { tags: [{ id: Object.keys(shown.ids)[0], add: [tag] }], duplicates: [], drift: [] }, shown.sha256, shown.page, shown.snapshot,
+  );
+  const answer = await checked(sent, "testing");
   fs.appendFileSync(path.join(folder, "SKILL.md"), "\nRecord the failing test before changing code.\n");
   const refreshed = await engine.organizerRequest();
+  const earlierReply = await checked(refreshed, "workflow");
   assert.equal(refreshed.page, sent.page);
+  const progress = (send: string) => ({ send, label: "Claude Code", model: null, startedAt: 1, cancelling: false, stage: "waiting" as const });
+  const otherSends = { ask: progress("ask-question") };
   for (const [pending, selected, expected] of [
     [sent.send, sent, "current"],
     [sent.send, refreshed, "clear-progress"],
@@ -429,6 +436,35 @@ test("Organizer completion only reaches its current panel selection and clears n
     [undefined, sent, "superseded"],
   ] as const) {
     assert.equal(organizerCompletion(pending, selected, sent), expected);
+    for (const [reply, stale, done] of [
+      [answer, false, { notice: "The reply was checked." }],
+      [null, true, { error: "The library changed since the request was shown." }],
+      [null, false, { error: "The reply could not be checked." }],
+    ] as const) {
+      const selection = selected ? { shown: selected, reply: selected === refreshed ? earlierReply : null, picked: [] } : null;
+      const before = {
+        organizer: selection,
+        organizerSelections: {},
+        sending: pending ? { ...otherSends, organizer: progress(pending) } : otherSends,
+        notice: "Previous notice.", error: "",
+      };
+      const after = { ...before, ...finishOrganizerSend(before, sent, done, reply, stale) };
+      assert.deepEqual(after.sending, expected === "superseded" ? before.sending : otherSends);
+      if (expected !== "current") {
+        assert.equal(after.organizer, selection);
+        assert.equal(after.organizerSelections, before.organizerSelections);
+        assert.equal(after.notice, before.notice);
+        assert.equal(after.error, before.error);
+      } else if (reply) {
+        assert.equal(after.organizer?.shown.sha256, sent.sha256);
+        assert.equal(after.organizer?.reply, answer);
+        assert.deepEqual(after.organizer?.picked, [`${sent.keys[0]}\ntesting`]);
+        assert.equal(after.notice, done.notice);
+      } else {
+        assert.equal(after.organizer, stale ? null : selection);
+        assert.equal(after.error, done.error);
+      }
+    }
   }
 });
 
@@ -470,6 +506,88 @@ test("Organizer refuses publication when a selected file changes after its visit
     assert.deepEqual(loadTags(path.join(root, "library")), {});
     const replies = path.join(root, "library", "organizer-replies");
     assert.deepEqual(fs.existsSync(replies) ? fs.readdirSync(replies) : [], []);
+    assert.deepEqual(engine.organizerRouteUses(), []);
+  });
+});
+
+// The approved request preview binds Send before the model receives the request.
+test("Organizer refuses late Send preflight changes without starting the Claude Code request", async (t) => {
+  const { engine, installed, root, replyFile } = workspace(t, "claude");
+  const folder = path.join(installed, "test-driven");
+  fs.cpSync(path.join(here, "fixtures", "matt", "skills", "tdd"), folder, { recursive: true });
+  const skill = path.join(folder, "SKILL.md");
+  const key = "installed:claude:test-driven";
+  engine.setTags(key, ["workflow"]);
+  const home = path.join(root, "library");
+  const shown = await engine.organizerRequest();
+  const reply = { tags: [{ id: Object.keys(shown.ids)[0], add: ["testing"] }], duplicates: [], drift: [] };
+  fs.writeFileSync(replyFile, JSON.stringify(reply));
+  let preflight = false, reads = 0;
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
+    const result = Reflect.apply(read, fs, args);
+    // The second tag read in the dispatch hook follows the yielding file walk; the tag data itself does not change.
+    if (preflight && args[0] === path.join(home, "tags.json") && ++reads === 2) {
+      fs.appendFileSync(skill, "\nWrite a failing test before changing source.\n");
+    }
+    return result;
+  });
+  await assert.rejects(() => engine.organizerSend({ agent: "claude", sha256: shown.sha256, snapshot: shown.snapshot,
+    onStage: (stage) => { if (stage === "starting") preflight = true; },
+  }), /library changed since the request was shown/);
+  assert.match(fs.readFileSync(skill, "utf8"), /Write a failing test before changing source\./);
+  assert.equal(fs.existsSync(path.join(root, "claude-run.json.launches")), false, "a stale preflight must not start a model request");
+  assert.equal(fs.existsSync(path.join(home, "organizer-replies")), false);
+  assert.deepEqual(engine.organizerRouteUses(), []);
+  assert.deepEqual(loadTags(home), { [key]: ["workflow"] });
+});
+
+// The approved Check, Send and Apply steps preserve the previous review or tags when a checked write cannot publish.
+test("Organizer keeps published bytes when the pending file changes during final confirmation", async (t) => {
+  for (const action of ["check", "send", "apply"] as const) await t.test(action, async (t) => {
+    const { engine, installed, root, replyFile } = workspace(t, "claude");
+    const folder = path.join(installed, "test-driven");
+    fs.cpSync(path.join(here, "fixtures", "matt", "skills", "tdd"), folder, { recursive: true });
+    const skill = path.join(folder, "SKILL.md");
+    const key = "installed:claude:test-driven";
+    const home = path.join(root, "library");
+    engine.setTags(key, ["workflow"]);
+    const panel = createPanelRequests(engine);
+    const shown = await panel["packdeck.organize.request"]({});
+    const bound = { request: shown.sha256, snapshot: shown.snapshot };
+    const reply = (tag: string) => ({ tags: [{ id: Object.keys(shown.ids)[0], add: [tag] }], duplicates: [], drift: [] });
+    await panel["packdeck.organize.check"]({ ...bound, reply: reply("regression") });
+    fs.writeFileSync(replyFile, JSON.stringify(reply("testing")));
+    const replies = path.join(home, "organizer-replies");
+    const [saved] = fs.readdirSync(replies);
+    const published = action === "apply" ? path.join(home, "tags.json") : path.join(replies, saved);
+    const before = fs.readFileSync(published);
+    let pending: string | undefined, edited = false;
+    const write = fs.writeFileSync;
+    t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof write>) => {
+      Reflect.apply(write, fs, args);
+      const file = args[0];
+      if (typeof file === "string" && path.dirname(file) === path.dirname(published) && path.basename(file).startsWith(`.${path.basename(published)}.`) && file.endsWith(".tmp")) pending = file;
+    });
+    const stat = fs.lstatSync;
+    t.mock.method(fs, "lstatSync", (...args: Parameters<typeof stat>) => {
+      const result = Reflect.apply(stat, fs, args);
+      // The final scan stats entries directly after checking their parents; the yielding walk verifies each full path.
+      if (pending && !edited && args[0] === skill && args[1]?.throwIfNoEntry === false) {
+        const contents = action === "apply" ? { [key]: ["workflow", "documentation"] } : reply("documentation");
+        write(pending, JSON.stringify(contents));
+        edited = true;
+      }
+      return result;
+    });
+    const run = action === "check" ? () => panel["packdeck.organize.check"]({ ...bound, reply: reply("testing") }) : action === "send"
+      ? () => panel["packdeck.organize.send"]({ ...bound, agent: "claude", send: "changed-pending-reply" })
+      : () => panel["packdeck.organize.apply"]({ ...bound, picks: [{ key, add: ["testing"] }] });
+    await assert.rejects(run, /pending write or its folder changed before publication/);
+    assert.ok(pending && edited);
+    assert.deepEqual(fs.readFileSync(published), before);
+    assert.equal(fs.existsSync(pending), false);
+    assert.deepEqual(loadTags(home), { [key]: ["workflow"] });
     assert.deepEqual(engine.organizerRouteUses(), []);
   });
 });
