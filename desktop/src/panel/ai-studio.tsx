@@ -4,13 +4,12 @@
 import { joinNotices } from "./notice-rule"
 import * as React from "react"
 
-import { ChevronDownIcon, CopyIcon, FileIcon, LinkIcon, PlusIcon, SendIcon, ShuffleIcon, SparklesIcon, TagIcon, Trash2Icon, XIcon } from "@/components/icons"
+import { ChevronDownIcon, FileIcon, LinkIcon, PlusIcon, ShuffleIcon, SparklesIcon, TagIcon, Trash2Icon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { ButtonGroup } from "@/components/ui/button-group"
 import { Card } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
@@ -19,11 +18,12 @@ import { Textarea } from "@/components/ui/textarea"
 import { count, OPEN_DRAFT, request, timeLeft, type DraftSummary } from "./model"
 import { usePanel, type Compose, type Sending, viewOn } from "./panel-state"
 import { saveAllowed } from "./save-rule"
-import { routeLabel, sendMenu, sendRoutes, type SendRoute } from "./send-rule"
+import { routeLabel, type SendRoute } from "./send-rule"
 import { DiffCard } from "./improve-diff"
 import { Ask } from "./ask"
 import { Organizer } from "./organizer"
-import { menuState, SendProgress } from "./send-progress"
+import { SendControls } from "./send-controls"
+import { SendProgress } from "./send-progress"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
 import { HARNESSES } from "../../../src/harness-registry"
 
@@ -358,7 +358,7 @@ function ThreadView({ id }: { id: string }) {
 
 // The request exactly as it leaves: its prompt and version, size, digest, the files it carries and its whole text.
 function RequestCard({ id, message, onChecked }: { id: string; message: RequestMessage; onChecked: () => void }) {
-  const { state, set, run, actions } = usePanel()
+  const { state, set, run, actions, lastRoute } = usePanel()
   // The pasted text belongs to the request it was pasted for: it is read only while that digest and revision are shown,
   // so a refreshed request never renders, or checks, an earlier reply.
   const pasteKey = `${message.sha256}:${message.revision ?? ""}`

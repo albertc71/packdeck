@@ -2126,8 +2126,15 @@ test('Ask shows the request with the conversation so far, sends it, keeps the an
   await untilAsked('the request shows', () => doc.querySelector('[aria-label="Request text"]'));
   assert.match(doc.querySelector('[aria-label="Request text"]')!.textContent!, /Newest message: How do I tag a skill\?/);
   await untilAsked('Send is offered', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Send to Claude Code'));
+  assert.ok(doc.querySelector('button[aria-label="Other ways to send"]'), 'Ask uses the approved split Send button');
+  const shown = doc.querySelector('[aria-label="Request text"]')!.textContent;
   fs.writeFileSync(path.join(dir, 'reply.txt'), JSON.stringify({ answer: 'Open it in the Inspector.' }));
   button('Send to Claude Code').click();
+  nav('skills');
+  assert.equal(doc.querySelector('[aria-label=Ask]'), null, 'the Ask view actually unmounted');
+  nav('studio');
+  assert.equal(doc.querySelector('[aria-label="Request text"]')?.textContent, shown, 'returning during Send keeps the exact reviewed request');
+  assert.ok(doc.querySelector('[aria-label="Send progress"]'), 'progress and Cancel are still available');
   await untilAsked('the answer is kept', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('Open it in the Inspector.'));
   assert.equal((await requests['packdeck.ask.list']()).length, 1);
   button('Forget history').click();
