@@ -218,8 +218,8 @@ export function saveTags(home: string, tags: Record<string, string[]>): void {
   atomicWrite(path.join(home, "tags.json"), tagsText(tags));
 }
 
-export function saveTagsYielding(home: string, tags: Record<string, string[]>, confirm: () => Promise<void>): Promise<void> {
-  return atomicWriteYielding(path.join(home, "tags.json"), tagsText(tags), confirm);
+export function saveTagsYielding(home: string, tags: Record<string, string[]>, confirm: () => void, settle: () => Promise<void>): Promise<void> {
+  return atomicWriteYielding(path.join(home, "tags.json"), tagsText(tags), confirm, settle);
 }
 
 export function loadState(home: string): StateFile {

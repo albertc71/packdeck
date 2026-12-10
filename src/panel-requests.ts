@@ -105,7 +105,6 @@ function signInSessions(engine: Engine) {
 
 type ReplyKind = "reply" | "security" | "compatibility";
 
-// The panel always sends back the snapshot of the request it showed, so a reply or Apply never lands on other targets.
 type AskInput = { conversation?: string | null; text: string; library?: boolean; attachment?: string };
 
 function askInput({ conversation, text, library, attachment }: AskInput) {

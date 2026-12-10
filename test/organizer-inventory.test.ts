@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
-import { organizerRequest } from "../src/organizer.ts";
+import { ORGANIZER_LIMITS, organizerRequest } from "../src/organizer.ts";
 
 test("Organizer reads each skill file only once to build its bounded request and audit", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-inventory-"));
@@ -68,6 +68,23 @@ const writeSkill = (root: string, folder: string, text: string) => {
   fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(directory, "SKILL.md"), text);
 };
+
+test("Organizer keeps both file-heavy skills taggable in separate batches and audits both together", async (t) => {
+  const { engine, local, other } = library(t);
+  const text = "---\nname: release-checklist\ndescription: Review a release candidate.\n---\n\nCompare the changelog and distribution artifacts.\n";
+  for (const outlet of [local, other]) {
+    writeSkill(outlet, "release-checklist", text);
+    const skill = path.join(outlet, "release-checklist");
+    // Empty archive directories count toward publication work without adding files to the duplicate fingerprint.
+    for (let release = 0; release < ORGANIZER_LIMITS.inventoryEntries / 2; release++) fs.mkdirSync(path.join(skill, `release-${release}`));
+  }
+  const first = await engine.organizerRequest();
+  assert.equal(first.pages, 2);
+  const second = await engine.organizerRequest(1);
+  assert.deepEqual([first.keys, second.keys], [["installed:claude:release-checklist"], ["installed:codex:release-checklist"]]);
+  assert.deepEqual(first.audit.duplicates.map(({ keys }) => keys), [[...first.keys, ...second.keys]]);
+  assert.deepEqual(second.audit, first.audit);
+});
 
 // The two outbound previews use the same canonical metadata as the Skills view.
 test("Ask and Organizer read a complete long skill header, and local audit groups by its canonical name", async (t) => {
