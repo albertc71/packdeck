@@ -758,8 +758,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         // Edits can add a missing final line ending; restore the backup bytes if only trailing endings differ.
         if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
       }
-      // Undoing Packdeck's entries leaves an emptied object on lines of its own, such as {
-}, so a file that held no
+      // Undoing Packdeck's entries leaves an emptied object on lines of its own, such as {\n}, so a file that held no
       // settings gets its own bytes back once nothing is left in it.
       if (journal.emptyOriginal !== undefined && jsonFileEmpty(next)) next = journal.emptyOriginal;
       if (grokJournal && next !== read) grokTouched = true;
