@@ -1,14 +1,14 @@
 // Ask: a private conversation that remembers. Each question is one request shown whole before it leaves, and the
 // conversation so far is part of that request, so what the AI sees is exactly what the person read. Conversations are
-// kept on this computer until the person deletes them (Forget only leaves the history so far out of later requests), and
-// nothing in an answer is ever run. They are kept as this account's private files, never in the library, which may be
-// shared: unsafe storage refuses every read, write and delete.
+// kept until deletion; Forget only leaves the history out of later requests. Keeping an answer has no effect on the
+// library. The library may be shared, so transcripts use this account's verified private files instead.
 import { createHash, randomUUID } from "node:crypto";
 import type { PrivateFiles } from "./accounts.ts";
 import { assertNoCredential, filesText, safePathLabel, shareSkillFiles, visible, withoutLocalPaths } from "./draft-requests.ts";
 import { renderPrompt } from "./prompts.ts";
 import { parseReplyText } from "./replies.ts";
 import { PackdeckError } from "./store.ts";
+import type { HarnessId } from "./types.ts";
 
 export const CONVERSATION_LIMITS = { messageChars: 4000, keptMessages: 20, answerChars: 8000, replyBytes: 64 * 1024, libraryNames: 200, conversations: 100 };
 
@@ -19,7 +19,12 @@ export interface ConversationMessage {
   // For an AI answer: the request it answered and the route that carried it.
   request?: { sha256: string; promptVersion: number };
   route?: string;
+  suggestions?: ConverseSuggestion[];
 }
+
+export type ConverseTarget = { id: string; name: string; key: string; harness: HarnessId };
+export type ConverseSuggestion = ConverseTarget & { decision?: "switch-off" | "keep" };
+type ConverseAnswer = { text: string; suggestions: ConverseSuggestion[] };
 
 export interface Conversation {
   v: 1;
@@ -43,11 +48,13 @@ export interface ConverseRequest {
   library: number;
   shared: { path: string; bytes: number }[];
   omitted: { path: string; reason: string }[];
+  targets: ConverseTarget[];
 }
 
 export type ConverseInput = { conversation: string | null; text: string; library: boolean; attachment?: string };
 
 type Attachment = { directory: string; boundary: string };
+type LibraryLine = { line: string; target?: ConverseTarget };
 
 const ID = /^[0-9a-f-]{36}$/;
 
@@ -98,7 +105,7 @@ function write(files: PrivateFiles, conversation: Conversation, signal?: AbortSi
 
 // What leaves: the person's words and the kept messages, with local paths replaced and a credential refusing the
 // request, and a list of their skills (name, tags, short description) unless they switched it off.
-export async function converseRequest(files: PrivateFiles, home: string, id: string | null, text: string, libraryNames: string[] | null, attachment: Attachment | undefined, signal?: AbortSignal): Promise<ConverseRequest> {
+export async function converseRequest(files: PrivateFiles, home: string, id: string | null, text: string, libraryNames: LibraryLine[] | null, attachment: Attachment | undefined, signal?: AbortSignal): Promise<ConverseRequest> {
   if (typeof text !== "string" || !text.trim()) throw new PackdeckError("write your question first");
   if (text.length > CONVERSATION_LIMITS.messageChars) throw new PackdeckError(`a message is at most ${CONVERSATION_LIMITS.messageChars} characters`);
   // A new conversation reads nothing, yet unsafe storage is refused before its request is shown or sent.
@@ -108,7 +115,8 @@ export async function converseRequest(files: PrivateFiles, home: string, id: str
   const earlier = kept ? kept.messages.slice(kept.leftOut ?? 0).slice(-CONVERSATION_LIMITS.keptMessages) : [];
   const clean = (value: string) => withoutLocalPaths(value, home);
   const history = earlier.map((message) => `${message.role === "you" ? "Person" : "Assistant"}: ${clean(message.text)}`).join("\n");
-  const names = libraryNames === null ? [] : [...new Set(libraryNames.map((row) => clean(row)))].sort().slice(0, CONVERSATION_LIMITS.libraryNames);
+  const rows = (libraryNames ?? []).slice(0, CONVERSATION_LIMITS.libraryNames);
+  const names = [...new Set(rows.map(({ line, target }) => `${clean(line)}${target ? ` [can switch off: ${target.id}]` : ""}`))].sort();
   const { shared, omitted } = attachment ? shareSkillFiles(attachment.directory, attachment.boundary, signal) : { shared: [], omitted: [] };
   const label = (file: string) => safePathLabel(home, file, attachment ? [attachment.directory, attachment.boundary] : []);
   const attachments = filesText(shared.map((file) => ({ path: label(file.path), text: withoutLocalPaths(file.text, home, attachment ? [attachment.directory, attachment.boundary] : []) }))).replace(/\b(BEGIN|END) DATA\b/g, "$1\\u0020DATA");
@@ -130,20 +138,31 @@ export async function converseRequest(files: PrivateFiles, home: string, id: str
     library: names.length,
     shared: shared.map((file) => ({ path: label(file.path), bytes: Buffer.byteLength(file.text) })),
     omitted: omitted.map((item) => ({ ...item, path: label(item.path) })),
+    targets: rows.flatMap(({ target }) => target ? [target] : []),
   };
 }
 
-export function parseConverseReply(raw: unknown): string {
+export function parseConverseReply(raw: unknown, targets: ConverseTarget[]): ConverseAnswer {
   const value = parseReplyText(typeof raw === "string" || Buffer.isBuffer(raw) ? raw : JSON.stringify(raw) ?? "", CONVERSATION_LIMITS.replyBytes) as Record<string, unknown> | null;
-  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== 1 || typeof value.answer !== "string") throw new PackdeckError('invalid reply: it must be one object with only "answer"');
-  const answer = value.answer.trim();
-  if (!answer || answer.length > CONVERSATION_LIMITS.answerChars) throw new PackdeckError(`invalid reply: the answer must be 1 to ${CONVERSATION_LIMITS.answerChars} characters`);
-  return answer;
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some((key) => key !== "answer" && key !== "suggestions") || typeof value.answer !== "string") throw new PackdeckError('invalid reply: it must be one object with only "answer" and optional "suggestions"');
+  const text = value.answer.trim();
+  if (!text || text.length > CONVERSATION_LIMITS.answerChars) throw new PackdeckError(`invalid reply: the answer must be 1 to ${CONVERSATION_LIMITS.answerChars} characters`);
+  const items = value.suggestions === undefined ? [] : value.suggestions;
+  if (!Array.isArray(items) || items.length > 3) throw new PackdeckError("invalid reply: suggestions must be a list of at most three actions");
+  const suggestions: ConverseSuggestion[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object" || Array.isArray(item) || Object.keys(item).length !== 2 || item.action !== "switch-off" || typeof item.skill !== "string") throw new PackdeckError("invalid reply: each suggestion must name one skill to switch off");
+    const target = targets.find((entry) => entry.id === item.skill);
+    if (!target) throw new PackdeckError("invalid reply: the suggested skill was not in the request as a switch-off target");
+    if (suggestions.some((entry) => entry.id === target.id)) throw new PackdeckError("invalid reply: suggestions repeat a target");
+    suggestions.push(target);
+  }
+  return { text, suggestions };
 }
 
 // Keeps the question and its answer together, in one write, creating the conversation on its first answer.
 // The caller holds the lock, so the check of the shown request and this change are one step.
-export async function keepExchange(files: PrivateFiles, id: string | null, question: string, answer: string, sent: { sha256: string; promptVersion: number; route?: string }, signal?: AbortSignal): Promise<Conversation> {
+export async function keepExchange(files: PrivateFiles, id: string | null, question: string, answer: ConverseAnswer, sent: { sha256: string; promptVersion: number; route?: string }, signal?: AbortSignal): Promise<Conversation> {
   const now = Date.now();
   let found = id === null ? null : await readConversation(files, id, signal);
   if (id !== null && !found) throw new PackdeckError("no such conversation");
@@ -151,8 +170,21 @@ export async function keepExchange(files: PrivateFiles, id: string | null, quest
     if ((await listConversations(files, signal)).length >= CONVERSATION_LIMITS.conversations) throw new PackdeckError(`keep at most ${CONVERSATION_LIMITS.conversations} conversations; delete one first`);
     found = { v: 1, id: randomUUID(), title: question.trim().split(/\r?\n/)[0].slice(0, 80), createdAt: now, updatedAt: now, messages: [] };
   }
-  const messages = [...found.messages, { role: "you" as const, at: now, text: question.trim() }, { role: "ai" as const, at: now, text: answer, request: { sha256: sent.sha256, promptVersion: sent.promptVersion }, ...(sent.route ? { route: sent.route } : {}) }];
+  const messages = [...found.messages, { role: "you" as const, at: now, text: question.trim() }, { role: "ai" as const, at: now, text: answer.text, request: { sha256: sent.sha256, promptVersion: sent.promptVersion }, ...(sent.route ? { route: sent.route } : {}), ...(answer.suggestions.length ? { suggestions: answer.suggestions } : {}) }];
   const next: Conversation = { ...found, updatedAt: now, messages };
   await write(files, next, signal);
   return next;
+}
+
+export async function decideSuggestion<T>(files: PrivateFiles, input: { conversation: string; message: number; suggestion: string; decision?: unknown }, apply: (target: ConverseTarget) => T): Promise<{ conversation: Conversation; applied?: T }> {
+  const { decision } = input;
+  if (decision !== "switch-off" && decision !== "keep") throw new PackdeckError("choose whether to switch off the skill");
+  const found = await readConversation(files, input.conversation);
+  const message = Number.isSafeInteger(input.message) && input.message >= 0 ? found?.messages[input.message] : undefined;
+  const target = message?.role === "ai" ? message.suggestions?.find((s) => s.id === input.suggestion && !s.decision) : undefined;
+  if (!found || !message || !target) throw new PackdeckError("no such suggestion, or you already chose what to do");
+  const applied = decision === "switch-off" ? apply(target) : undefined;
+  const next = { ...found, messages: found.messages.map((m) => m === message ? { ...m, suggestions: m.suggestions?.map((s) => s === target ? { ...s, decision } : s) } : m) };
+  await write(files, next);
+  return { conversation: next, applied };
 }

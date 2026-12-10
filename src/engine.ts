@@ -165,9 +165,17 @@ export function openEngine(options: EngineOptions) {
     return files.locked(signal, () => operation(files));
   };
   // The caller holds that lock.
+  const switchOffTarget = (skill: OrganizerSkill): ConverseTarget | undefined => {
+    if (!skill.installed || !skill.boundary) return undefined;
+    const file = routeLeaf(path.join(skill.directory, "SKILL.md"), skill.boundary);
+    if (!file?.isFile() || file.ino === 0n || file.nlink !== 1n) return undefined;
+    const { harness } = skill.installed;
+    const identity = JSON.stringify([skill.key, skill.name, skill.directory, harness, String(file.dev), String(file.ino), String(file.ctimeNs), String(file.mtimeNs)]);
+    return { id: `s-${sha256(identity).slice(0, 24)}`, name: skill.name, key: skill.key, harness };
+  };
   const requestFrom = (files: ReturnType<typeof transcripts>, input: ConverseInput, signal?: AbortSignal) => {
     const skills = input.library || input.attachment !== undefined ? engine.organizerSkills() : [];
-    const names = input.library ? libraryListing(options.home, skills, CONVERSATION_LIMITS.libraryNames) : null;
+    const names = input.library ? libraryListing(options.home, skills, CONVERSATION_LIMITS.libraryNames).map(({ line, skill }) => ({ line, target: switchOffTarget(skill) })) : null;
     const attached = input.attachment === undefined ? undefined : skills.find((item) => item.key === input.attachment);
     if (input.attachment !== undefined && !attached?.boundary) throw new PackdeckError("the attached skill is no longer in the library; choose it again");
     const attachment = attached?.boundary ? { directory: attached.directory, boundary: attached.boundary } : undefined;
@@ -412,9 +420,13 @@ export function openEngine(options: EngineOptions) {
       for (const root of options.homes.skillRoots) {
         const packId = `installed:${root.id}`;
         const harnesses = root.harnesses ?? harnessesForRoot(root.id);
+        const configured = (root.configHarnesses ?? configHarnessesForRoot(packId)).filter((harness) => harnesses.includes(harness));
+        const harness = configured.length === 1 ? configured[0] : harnesses.length === 1 ? harnesses[0] : undefined;
         for (const item of discoverOrganizerSkills(root.path)) {
           const key = `${packId}:${item.relativePath}`;
-          skills.set(key, { key, name: item.name, harnesses, directory: item.directory, boundary: root.path, tags: tags[key] ?? [] });
+          const installed = harness && !root.system && item.relativePath !== "." && !/^\.system(?:\/|$)/.test(item.relativePath)
+            ? { packId, relativePath: item.relativePath, harness } : undefined;
+          skills.set(key, { key, name: item.name, harnesses, directory: item.directory, boundary: root.path, tags: tags[key] ?? [], installed });
         }
         for (const item of quarantine) {
           if (item.rootId !== root.id || item.packId !== packId || item.isSymlink) continue;
@@ -500,7 +512,7 @@ export function openEngine(options: EngineOptions) {
       return withTranscripts(async (files) => {
         const request = await requestFrom(files, input);
         if (request.sha256 !== input.sha256) throw new PackdeckError("the conversation changed since the request was shown; read the new request and paste its reply");
-        return keepExchange(files, input.conversation, input.text, parseConverseReply(input.reply), { sha256: request.sha256, promptVersion: request.prompt.version });
+        return keepExchange(files, input.conversation, input.text, parseConverseReply(input.reply, request.targets), { sha256: request.sha256, promptVersion: request.prompt.version });
       });
     },
     async converseSend(input: ConverseInput & { agent: string; sha256: string; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void }) {
@@ -520,13 +532,20 @@ export function openEngine(options: EngineOptions) {
         beforeCall: async (signal) => { await shown(signal); input.onStage?.("waiting"); },
       });
       input.onStage?.("checking");
-      const answer = parseConverseReply(result.text);
+      const answer = parseConverseReply(result.text, request.targets);
       // The last check and the append are one locked step, and a cancelled Send appends nothing.
       const conversation = await withTranscripts(async (files) => {
         asShown(await requestFrom(files, input, input.signal));
         return keepExchange(files, input.conversation, input.text, answer, { sha256: request.sha256, promptVersion: request.prompt.version, route: result.route }, input.signal);
       }, input.signal);
       return { conversation, route: result.route, model: result.model };
+    },
+    converseSuggestion(input: Parameters<typeof decideSuggestion>[1]) {
+      return withTranscripts((files) => decideSuggestion(files, input, (target) => withWriteLock(options.home, () => {
+        const current = engine.organizerSkills().find((item) => item.key === target.key);
+        if (!current?.installed || switchOffTarget(current)?.id !== target.id) throw new PackdeckError("the suggested skill changed; ask about it again");
+        return engine.toggleInstalledSkill({ ...current.installed, enabled: false });
+      })));
     },
     // Adds the tags a person picked, each to a skill of the request they reviewed, in one write: a refused pick
     // leaves every tag as it was. A library that changed since the request was shown is refused.

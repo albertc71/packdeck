@@ -313,8 +313,11 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.ask.get": ({ id }: { id: string }) => engine.conversations.get(id),
     "packdeck.ask.forget": ({ id }: { id: string }) => engine.conversations.forget(id),
     "packdeck.ask.delete": ({ id }: { id: string }) => engine.conversations.remove(id),
-    "packdeck.ask.request": async (input: AskInput) =>
-      ({ ...(await engine.converseRequest(askInput(input))), sendable: sendableAgents({ prompt: "converse", draft: "converse" }) }),
+    "packdeck.ask.request": async (input: AskInput) => {
+      const { targets: _, ...shown } = await engine.converseRequest(askInput(input));
+      return { ...shown, sendable: sendableAgents({ prompt: "converse", draft: "converse" }) };
+    },
+    "packdeck.ask.suggestion": (input: Parameters<typeof engine.converseSuggestion>[0]) => engine.converseSuggestion(input),
     "packdeck.ask.reply": ({ request, reply, ...input }: AskInput & { request: string; reply: unknown }) =>
       engine.converseReply({ ...askInput(input), sha256: request, reply }),
     "packdeck.ask.send": async ({ agent, request, model, send, ...input }: AskInput & { agent: string; request: string; model?: string; send?: string }) =>
