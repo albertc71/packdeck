@@ -37,7 +37,7 @@ const COMPOSE: Array<[Compose, string, React.ComponentType]> = [
 // current folder is not one: the engine's process has no folder the person chose.
 const LOCAL_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/])/
 
-type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; bytes: number; text: string; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]
+type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; bytes: number; text: string; sendSystem?: { version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]
   // What the request was rendered from and the agents a Send may take it to; a request kept before Send has neither.
   ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string }; sendable?: string[]
 }
@@ -103,7 +103,9 @@ function Composer() {
   const mixOn = viewOn(state.data, "mix-with-ai")
   const busy = state.busy, mode = state.compose === "mix" && !mixOn ? "build-skill" : state.compose
   const [words, setWords] = React.useState("")
-  const [agents, setAgents] = React.useState<string[]>(AGENT_CHOICES.map(([id]) => id))
+  const choices = AGENT_CHOICES.filter(([id]) => !state.data?.pluginsOff?.includes(`agent:${id}`))
+  const [excluded, setExcluded] = React.useState<string[]>([])
+  const agents = choices.map(([id]) => id).filter((id) => !excluded.includes(id))
   const [source, setSource] = React.useState("")
   const [mixName, setMixName] = React.useState("")
   const [mixFrom, setMixFrom] = React.useState<string[]>([])
@@ -119,6 +121,7 @@ function Composer() {
     if (mode === "build-skill" || mode === "build-plugin") {
       void run(async () => {
         if (!words.trim()) throw new Error("Say what the skill or plugin should do.")
+        if (!agents.length) throw new Error("Choose at least one enabled agent.")
         const draft = await request("packdeck.draft.build", { text: words, agents, kind: mode === "build-skill" ? "skill" : "plugin" })
         await request("packdeck.draft.request", { id: draft.id })
         set({ thread: draft.id })
@@ -181,15 +184,16 @@ function Composer() {
       {building ? (
         <fieldset className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
           <legend className="mb-1.5 font-medium">For agents</legend>
-          {AGENT_CHOICES.map(([id, label]) => (
+          {choices.map(([id, label]) => (
             <label key={id} className="flex items-center gap-2">
-              <Checkbox checked={agents.includes(id)} aria-label={label} disabled={busy} onCheckedChange={(on) => setAgents(on ? [...agents, id] : agents.filter((a) => a !== id))} />{label}
+              <Checkbox checked={agents.includes(id)} aria-label={label} disabled={busy} onCheckedChange={(on) => setExcluded((current) => on ? current.filter((agent) => agent !== id) : [...current, id])} />{label}
             </label>
           ))}
+          {choices.length === 0 ? <p className="text-muted-foreground">Switch an agent on in Plugins before making a request.</p> : null}
         </fieldset>
       ) : null}
       <div className="flex gap-2">
-        <Button type="submit" variant="brand" data-focus-key="start-thread" disabled={busy}>{mode === "review" ? "Stage for review" : building ? "Make request" : "Stage mix"}</Button>
+        <Button type="submit" variant="brand" data-focus-key="start-thread" disabled={busy || (building && agents.length === 0)}>{mode === "review" ? "Stage for review" : building ? "Make request" : "Stage mix"}</Button>
       </div>
       {catalog ? (
         <Card size="sm" className="gap-2 px-3.5 py-3">
@@ -386,6 +390,7 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
         ) : null}
       </div>
       <pre aria-label="Request text" tabIndex={0} className="max-h-[320px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{message.text}</pre>
+      {message.sendSystem ? <details className="text-xs" open><summary className="cursor-pointer">{`Send also includes your system prompt v${message.sendSystem.version}`}</summary><pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{message.sendSystem.text}</pre></details> : null}
       <label className="flex flex-col gap-1.5 text-xs font-medium">
         Paste the reply
         <Textarea rows={5} value={reply} disabled={state.busy || Boolean(sending)} onChange={(e) => setReply(e.target.value)} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />

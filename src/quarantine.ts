@@ -101,23 +101,27 @@ export function quarantineSkill(
   return entry;
 }
 
-export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, allowRoots: string[]): void {
+export function checkQuarantineRestore(entry: QuarantineEntry, allowRoots: string[]): void {
   if (!insideRoot(entry.originalPath, allowRoots)) {
     throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`);
   }
   if (fs.existsSync(entry.originalPath) || isLink(entry.originalPath)) {
     throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
   }
+  if (entry.isSymlink && !entry.symlinkTarget) {
+    throw new PackdeckError(`Cannot restore linked skill ${entry.name}: missing symlink target`);
+  }
+  if (!entry.isSymlink && !fs.existsSync(entry.quarantinePath)) {
+    throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is missing`);
+  }
+}
+
+export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, allowRoots: string[]): void {
+  checkQuarantineRestore(entry, allowRoots);
   fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
   if (entry.isSymlink) {
-    if (!entry.symlinkTarget) {
-      throw new PackdeckError(`Cannot restore linked skill ${entry.name}: missing symlink target`);
-    }
-    fs.symlinkSync(entry.symlinkTarget, entry.originalPath, process.platform === "win32" ? "junction" : "dir");
+    fs.symlinkSync(entry.symlinkTarget!, entry.originalPath, process.platform === "win32" ? "junction" : "dir");
   } else {
-    if (!fs.existsSync(entry.quarantinePath)) {
-      throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is missing`);
-    }
     try {
       fs.renameSync(entry.quarantinePath, entry.originalPath);
     } catch (error) {

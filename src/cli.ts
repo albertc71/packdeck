@@ -46,8 +46,9 @@ async function main(): Promise<void> {
     const request = engine.draftRequest(id, text, { fix, review });
     // Build, fix and review requests print the prompt itself, whole, so it can be read before it is copied.
     if (!asJson && request && typeof request === "object" && "prompt" in request && "shared" in request) {
-      const { prompt, sha256, omitted, reply, cleanupWarning } = request as { prompt: { text: string }; sha256: string; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
+      const { prompt, sendSystem, sha256, omitted, reply, cleanupWarning } = request as { prompt: { text: string }; sendSystem?: { version: number; text: string }; sha256: string; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
       process.stdout.write(prompt.text + "\n");
+      if (sendSystem) console.error(`Send also includes your system prompt v${sendSystem.version}:\n${sendSystem.text}`);
       for (const item of omitted) console.error(`left out ${pathLabel(item.path)}: ${item.reason}`);
       console.error(reply);
       console.error(`Or send it through a connected AI: packdeck send ${id} --agent codex|grok|claude --request ${sha256}${review ? ` --review ${review}` : fix ? " --fix" : ""}`);

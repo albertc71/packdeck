@@ -8,7 +8,7 @@ import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-r
 import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { harnessReports } from "./harnesses.ts";
-import { quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
+import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { packParts, shownEntries, type ExecPart, type Inventory } from "./plugin-parts.ts";
@@ -55,7 +55,7 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation } from "./plugins.ts";
-import type { Target } from "./snapshot.ts";
+import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { setPromptCopies } from "./prompts.ts";
 import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
@@ -163,6 +163,12 @@ export function openEngine(options: EngineOptions) {
       withdrawFirst: loadSettings(options.home).withdrawBeforeRemoval !== "off",
       off: new Set([...switches.filter((item) => !item.enabled && !item.harness), ...quarantine].map((item) => `${item.packId}\0${item.name}`)),
       draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
+      checkQuarantine: (id) => quarantine.filter((entry) => entry.packId === id).map((entry) => {
+        checkQuarantineRestore(entry, options.allowRoots);
+        const destination = path.resolve(entry.originalPath);
+        return process.platform === "win32" ? destination.toLowerCase() : destination;
+      }),
+      packStamp: (id) => digest(packDir(options.home, id)),
     };
   };
   const pluginTargets = (operations: Operation[], touchesSettings: boolean): Target[] => {
@@ -319,22 +325,29 @@ export function openEngine(options: EngineOptions) {
     // Every one is returned whole, so the person sees each byte before copying it.
     draftRequest(id: string, text?: string, ask: { fix?: boolean; revise?: boolean; review?: "security" | "compatibility" } = {}): unknown {
       const kind = draftKind(options.home, id);
+      const seal = <T extends { prompt: { text: string }; sha256: string }>(request: T) => {
+        const copies = promptCopies();
+        if (copies.send === undefined) return request;
+        const sendSystem = getPrompt("send", copies);
+        assertNoCredential(sendSystem.text, "your copy of the send prompt");
+        return { ...request, sendSystem, sha256: sha256(JSON.stringify([sendSystem.text, request.prompt.text])) };
+      };
       if (ask.fix && ask.review) throw new PackdeckError("ask for fixes or a review, not both");
       if (ask.revise) {
         if (ask.fix || ask.review) throw new PackdeckError("a revise request asks for neither fixes nor a review");
         if (kind !== "build") throw new PackdeckError("revise requests are for build drafts");
-        return reviseRequest(options.home, id, text ?? "");
+        return seal(reviseRequest(options.home, id, text ?? ""));
       }
       if (ask.review !== undefined && ask.review !== "security" && ask.review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
       if ((ask.fix || ask.review) && text !== undefined) throw new PackdeckError("fix and review requests take no --text");
-      if (ask.review) return reviewRequest(options.home, id, kind, ask.review);
+      if (ask.review) return seal(reviewRequest(options.home, id, kind, ask.review));
       if (ask.fix) {
         if (kind !== "build") throw new PackdeckError("fix requests are for build drafts");
-        return fixRequest(options.home, id);
+        return seal(fixRequest(options.home, id));
       }
       if (kind === "build") {
         if (text !== undefined) throw new PackdeckError("a build draft keeps the text given when it was staged");
-        return buildRequest(options.home, id);
+        return seal(buildRequest(options.home, id));
       }
       if (text === undefined || text === "") throw new PackdeckError("request needs --text");
       if (text.length > 4096) throw new PackdeckError("request is too long");
@@ -355,7 +368,8 @@ export function openEngine(options: EngineOptions) {
       const prompt = draft.kind === "mix" ? renderPrompt("mix", { request: text, choices: choices.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }, promptCopies()) : null;
       // A request built by finishRequest is screened there; this one is built here.
       if (prompt) assertNoCredential(prompt.text, "the request");
-      return { request: text, choices, response: { selection: ["selection codes"] }, ...(prompt ? { prompt, sha256: sha256(prompt.text) } : {}) };
+      const selection = { request: text, choices, response: { selection: ["selection codes"] } };
+      return prompt ? seal({ ...selection, prompt, sha256: sha256(prompt.text) }) : selection;
     },
     check(id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
       return mutedReport(checkDraft(id, review), pluginEffects(options.home).off);
@@ -428,10 +442,10 @@ export function openEngine(options: EngineOptions) {
       const ask = { fix: input.fix, review: input.review };
       const shown = () => {
         const kind = draftKind(options.home, id);
-        const request = engine.draftRequest(id, input.text, ask) as { prompt?: { id: string; version: number; text: string }; sha256?: string };
+        const request = engine.draftRequest(id, input.text, ask) as { prompt?: { id: string; version: number; text: string }; sha256?: string; sendSystem?: ReturnType<typeof getPrompt> };
         if (!request.prompt) throw new PackdeckError("this draft's request has no prompt to send; copy its choices instead");
         if (request.sha256 !== input.sha256) throw new PackdeckError("the request differs from the one shown for that sha256; run packdeck request again with the same options, read it, and send its sha256");
-        return { kind, prompt: request.prompt };
+        return { kind, prompt: request.prompt, system: request.sendSystem ?? getPrompt("send") };
       };
       // A draft that would refuse any reply is refused before any allowance is spent: when the Send starts and again
       // just before the call, after any wait for the sign-in. Making a build or import draft's request refuses it
@@ -442,12 +456,9 @@ export function openEngine(options: EngineOptions) {
         if (request.kind === "mix") assertMixCurrent(options.home, options.homes.skillRoots, id);
         return request;
       });
-      const { kind, prompt } = current();
+      const { kind, prompt, system } = current();
       // Each reply is held to its paste step's own size while it streams.
       const maxOutputBytes = input.review ? REVIEW_REPLY_LIMITS.replyBytes : kind === "build" ? FILES_REPLY_LIMITS.replyBytes : PASTED_DRAFT_BYTES;
-      const system = getPrompt("send", promptCopies());
-      // The person's own copy goes out with every request, so it is held to the same rule as the request.
-      assertNoCredential(system.text, "your copy of the send prompt");
       const controller = new AbortController();
       const forward = () => controller.abort();
       input.signal?.addEventListener("abort", forward, { once: true });

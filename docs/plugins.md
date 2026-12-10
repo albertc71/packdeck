@@ -19,6 +19,8 @@ Packdeck keeps one list of what it is made of. Each entry is a plugin with an id
 
 Nothing locked can be switched off, removed or changed: editing `plugins.json` by hand to unlock a record has no effect.
 
+A request that uses your edited Send system prompt shows that text separately. The Send digest covers both shown texts, so a later edit requires making and reading the request again. Copy prompt still copies only the request text.
+
 ## Change sets
 
 A change set is a JSON file:
@@ -48,7 +50,7 @@ Packdeck checks the whole set before it writes anything:
 
 A checked set then applies in one write-locked step. Packdeck first copies every file and folder the set can change. If a step fails part way, those copies go back before the error is shown.
 
-The desktop app applies exactly what its change card showed: if the library or the draft changed since, Apply is refused and the card checks the set again.
+The desktop app applies only the checked version. If a referenced profile's membership, a pack's contents or an import draft has changed, review the set again before applying it.
 
 ## History and Undo
 
