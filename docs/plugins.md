@@ -48,7 +48,7 @@ Packdeck checks the whole set before it writes anything:
 - a pack from a link goes through the import draft and its checks, and is added only from a draft that is ready;
 - one refusal refuses the whole set, with the number of the operation, and no file changes.
 
-A checked set then applies in one write-locked step. Packdeck first copies every file and folder the set can change. If a step fails part way, those copies go back before the error is shown.
+A checked set then applies under the library write lock. Packdeck records each of its writes before making it, so it can roll back a failed or interrupted set. The next locked write finishes interrupted recovery before changing anything else. If a file Packdeck wrote has since changed, recovery leaves that file alone and keeps its recovery copy.
 
 The desktop app applies only the checked version. If a referenced profile's membership, a pack's contents or an import draft has changed, review the set again before applying it.
 
@@ -56,16 +56,15 @@ The desktop app applies only the checked version. If a referenced profile's memb
 
 History keeps the last 20 sets (`plugin-history.json`, with their copies in `plugin-history/`). `packdeck plugins undo` and the Undo button revert the newest set only.
 
-Undo puts every file and folder the set changed back to the bytes it had before: the plugin list, the profiles, packs the set added or removed, the import draft an added pack came from, quarantined skills, and, for a set that switched a profile or changed one that is on, the settings journal, the generated plugins, its backups and the agents' settings files. Two things are not put back:
+Undo puts every file and folder the set changed back to the bytes it had before: the plugin list, the profiles, packs the set added or removed, the import draft an added pack came from, quarantined skills, and, for a set that switched a profile or changed one that is on, the settings journal, the generated plugins, its backups and the agents' settings files. Two exceptions keep consent and Restore intact:
 
-- a yes for a hook or tool server that the set took back, by removing its pack with that switch off, is never given again;
-- the commands the set ran in an agent's own program, such as installing a Codex plugin, are not run backwards. Packdeck keeps its record of those installs, so `packdeck restore` still removes them, and says to reload your agents.
+- A withdrawn yes is never given again. Undo restores the pack and profile together, but rebuilds any saved generated plugin that would otherwise contain withdrawn hooks or tool servers. If a cached native copy still holds those parts, Undo does not turn that copy back on.
+- Undo does not rerun agent commands in reverse. Packdeck keeps verified install records and their backups for `packdeck restore`, and tells you what to reload.
 
 Undo is all or nothing. It is refused, and writes nothing, when:
 
 - a file it would put back was changed after the set;
-- a pack it would take away is now in a profile, has switches or a quarantined skill, or was given a yes;
-- it would bring back generated plugins and a yes that stood before the set has been taken back since.
+- a pack it would take away is now in a profile, has switches or a quarantined skill, or was given a yes.
 
 ## Commands
 

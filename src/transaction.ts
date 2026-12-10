@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { removeTree } from "./remove-tree.ts";
+import { checkWriteRoute, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
 
 // The lock is named within the Packdeck folder, never by its full path: a refused AI request prints this message as
 // it stands, and requests never carry the person's own folders.
@@ -90,6 +91,7 @@ export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrou
     let result: T;
     held += 1;
     try {
+      recoverPluginWrites(home);
       for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
         if (entry.isDirectory() && /^\.(?:import|publish)-[A-Za-z0-9]{6}$/.test(entry.name)) removeTree(path.join(home, entry.name), true);
         // A released lock whose removal failed. Another process retiring its own lock may be removing it too.
@@ -132,9 +134,14 @@ export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrou
 export function atomicWrite(file: string, contents: string, confirm?: () => void): void {
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
   try {
-    fs.writeFileSync(temporary, contents, { flag: "wx" });
+    const checked = pluginWriteActive();
+    if (checked) checkWriteRoute(file);
+    const prior = checked ? fs.lstatSync(file, { throwIfNoEntry: false }) : undefined;
+    if (prior && !prior.isFile()) throw new Error(`${file} is not a plain settings or library file`);
+    fs.writeFileSync(temporary, contents, { flag: "wx", ...(prior ? { mode: prior.mode, flush: true } : checked ? { flush: true } : {}) });
+    if (prior) fs.chmodSync(temporary, prior.mode);
     confirm?.();
-    fs.renameSync(temporary, file);
+    replacePluginPath(file, temporary);
   } catch (error) {
     // Once renamed, the file is written and nothing above throws, so only a write that did not happen is cleaned up.
     // The reason it did not happen stays the error; a copy left aside is named beside it.

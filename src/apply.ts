@@ -10,6 +10,8 @@ import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
+import { ensurePluginDirectory, pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
+import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, editTomlStringArray, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
@@ -122,6 +124,7 @@ export function apply(
     }
     // What rollback could not put back is part of the failure, since no report follows it.
     const retained = [...grok.stages, ...grok.notices.slice(noticesBefore)];
+    if (pluginWriteActive()) throw error;
     try {
       const saved = loadProfiles(home);
       writeMarketplace(home, saved, packs);
@@ -760,6 +763,7 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
   try {
     return action({ ...options, [writes]: transaction });
   } catch (error) {
+    if (pluginWriteActive()) throw error;
     const failures: unknown[] = [];
     const left: string[] = [];
     // A command still running may write its agent's files during the rollback, so those files stay as they are.
@@ -807,13 +811,14 @@ function errorMessage(error: unknown): string {
 
 function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]): string {
   const directory = path.join(home, "generated", "marketplace");
-  fs.mkdirSync(path.join(directory, ".claude-plugin"), { recursive: true });
-  fs.mkdirSync(path.join(directory, ".agents", "plugins"), { recursive: true });
+  ensurePluginDirectory(path.join(directory, ".claude-plugin"));
+  ensurePluginDirectory(path.join(directory, ".agents", "plugins"));
   const plugins = profiles.map((profile) => ({
     name: pluginSlug(profile.name),
     description: describe(profile, packs),
   }));
-  fs.writeFileSync(
+  const write = pluginWriteActive() ? atomicWrite : fs.writeFileSync;
+  write(
     path.join(directory, ".claude-plugin", "marketplace.json"),
     JSON.stringify(
       {
@@ -825,7 +830,7 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
       2,
     ) + "\n",
   );
-  fs.writeFileSync(
+  write(
     path.join(directory, ".agents", "plugins", "marketplace.json"),
     JSON.stringify(
       {
@@ -860,12 +865,12 @@ const CODEX_SERVERS = "codex-mcp.json";
 // With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home): string[] {
   const name = pluginSlug(profile.name);
-  const directory = path.join(home, "generated", "marketplace", "plugins", name);
+  const directory = path.join(output, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
   // leaves the earlier plugin as it was.
-  const staging = `${directory}.next`;
+  const staging = !dry && pluginWriteActive() ? fs.mkdtempSync(path.join(output, ".publish-")) : `${directory}.next`;
   // What the writer wrote, for Packdeck's record of what it published: each file's digest and length, every folder those
   // files and the skills folder sit in, and each file as the handle its create returned shows it, so a later Restore
   // changes or removes only the very files Packdeck created; see restorePlugin.
@@ -882,9 +887,11 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   const notices: string[] = [];
   try {
     if (!dry) {
-      removeTree(staging, true);
-      fs.mkdirSync(path.dirname(staging), { recursive: true });
-      fs.mkdirSync(staging);
+      ensurePluginDirectory(path.dirname(directory));
+      if (!pluginWriteActive()) {
+        removeTree(staging, true);
+        fs.mkdirSync(staging);
+      }
       held = holdFolder(staging, fs.lstatSync(staging, { bigint: true }))?.handle ?? null;
       fs.mkdirSync(path.join(staging, "skills"));
     }
@@ -1122,15 +1129,15 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const codexText = JSON.stringify(codexManifest, null, 2) + "\n";
     write(CODEX_MANIFEST, codexText);
     if (dry) return notices;
-    removeTree(directory, true);
-    fs.renameSync(staging, directory);
+    if (!pluginWriteActive()) removeTree(directory, true);
+    replacePluginPath(directory, staging);
     // A record is kept only for what is shown to be published: the name now leads to the very folder held since just after
     // it was made, and that folder holds exactly the files Packdeck created in it, each with the bytes it wrote, and only
     // the folders those files sit in, so what the record vouches for is Packdeck's whatever the folder itself is. Each
     // folder is kept in the record as the one found there. Without a record, a later Restore leaves this plugin as it is,
     // which is said.
     try {
-      const check = plainUnder(home);
+      const check = plainUnder(output);
       if (held === null) throw new PackdeckError(`${directory} could not be held open as it was made`);
       const holds = fs.fstatSync(held, { bigint: true });
       const files = new Map([...staged.files].map(([file, entry]): [string, Wrote[]] => [file, [{ ...entry, made: madeFiles.get(file)! }]]));
@@ -1141,8 +1148,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const root = folders.get(directory);
       if (there === undefined || root === undefined || !there.isDirectory() || there.ino === 0n || !isMade(madeOf(holds), there) || !isMade(root, holds)) throw new PackdeckError(`${directory} is not the folder Packdeck made`);
       const dirs = new Map([...staged.dirs].map((dir): [string, Made] => [dir, folders.get(path.join(directory, ...dir.split("/")))!]));
-      savePublished(home, name, { files, dirs }, { held }, check);
+      savePublished(output, name, { files, dirs }, { held }, check);
     } catch (error) {
+      if (pluginWriteActive()) throw error;
       notices.push(`Packdeck's generated plugin ${name}: Packdeck could not keep its record of what it published there (${errorMessage(error)}), so a later Restore will leave this plugin as it is`);
     }
   } catch (error) {
@@ -1676,6 +1684,42 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
     });
 }
 
+// Undo prepares the saved tree outside the marketplace. Its executable payload is compared to the output that today's
+// approvals permit, even when no ledger entry changed during the set.
+export function refreshUndoPlugins(home: string, output: string): string[] {
+  const plugins = path.join(output, "generated", "marketplace", "plugins");
+  if (missingPlainly(plugins, output)) return [];
+  const check = plainUnder(output);
+  check(plugins);
+  const profiles = new Map(loadProfiles(home).map((profile) => [pluginSlug(profile.name), profile]));
+  const packs = loadPacks(home);
+  const approvals = loadApprovals(home);
+  const standing = new Set(approvals.map(({ id, hash }) => `${id}\0${hash}`));
+  const inventory: Inventory = new Map();
+  const effects: string[] = [];
+  for (const slot of fs.readdirSync(plugins, { withFileTypes: true })) {
+    if (!slot.isDirectory()) throw new PackdeckError(`Undo could not verify the saved plugin ${slot.name}`);
+    if (/\.(?:next|previous)$/.test(slot.name)) continue;
+    const folder = path.join(plugins, slot.name);
+    const profile = profiles.get(slot.name);
+    const expected = new Map<string, Buffer>();
+    if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, expected);
+    const source = folderSource(folder);
+    const record = source.read(PARTS_RECORD);
+    let recorded = record === null;
+    if (record && record !== "unreadable") {
+      try {
+        const { parts } = JSON.parse(record.toString("utf8")) as { parts?: { id: string; hash: string }[] };
+        recorded = Array.isArray(parts) && parts.every((part) => standing.has(`${part.id}\0${part.hash}`));
+      } catch { recorded = false; }
+    }
+    if (recorded && unexpectedPayload(readPayload(source), readPayload(filesSource(expected))).length === 0) continue;
+    if (!profile) throw new PackdeckError(`Undo could not verify the saved plugin ${slot.name} without its profile`);
+    effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output));
+  }
+  return effects;
+}
+
 // Each copy of a generated plugin an agent may load that holds a hook or tool server beyond what Packdeck writes for
 // its profile now - one without a current yes for the part as the pack holds it today, which also covers a part whose
 // files changed since, or one in another place or more times than Packdeck writes it - or whose list of parts cannot be
@@ -1860,6 +1904,31 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   return found;
 }
 
+// Restoring a settings file must not turn on a cached copy that the generated plugin audit cannot clear. Native copies
+// aren't replayed or replaced by Undo; the same audit used by Restore names the ones that still need attention.
+export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex" | "antigravity", file: string, text: string): { text: string; held: string[] } {
+  const cache = path.join(path.dirname(file), ...(agent === "codex" ? ["plugins", "cache", "packdeck"] : ["plugins"]));
+  const stale = activeCopies(home, homes, loadApprovals(home)).filter((item) => !item.kept && insideRoot(item.copy ?? item.where, [cache]));
+  const held: string[] = [];
+  if (!stale.length) return { text, held };
+  const unchecked = stale.some((item) => path.relative(cache, item.copy ?? item.where) === "");
+  const ids = new Set(stale.map((item) => path.relative(cache, item.copy ?? item.where).split(path.sep)[0]));
+  const active = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : (agent === "codex" ? "" : "{}");
+  for (const slug of loadProfiles(home).map((profile) => pluginSlug(profile.name))) {
+    if (!unchecked && !ids.has(slug)) continue;
+    if (agent === "codex") {
+      const table = `[plugins."${slug}@packdeck"]`;
+      if (assignmentValue(text, table, "enabled") !== "true" || assignmentValue(active, table, "enabled") === "true") continue;
+      text = upsertTable(text, table, { enabled: "false" });
+    } else {
+      if (jsonValue(text, ["plugins", slug], "enabled") !== true || jsonValue(active, ["plugins", slug], "enabled") === true) continue;
+      text = setJsonKey(text, ["plugins", slug], "enabled", false);
+    }
+    held.push(`${agent === "codex" ? "Codex" : "Antigravity"}: left ${slug} off because its installed copy still holds withdrawn parts or could not be checked`);
+  }
+  return { text, held };
+}
+
 // What the writer put in a staged plugin: each file's digest and length, and every folder those files and the skills folder
 // sit in.
 type Staged = { files: Map<string, { sum: string; len: number }>; dirs: Set<string> };
@@ -1939,10 +2008,13 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
   // A save over a record read is made only in the folder it was read from, so that folder is never made again.
   if (seen === undefined) {
     check(parent);
-    try {
-      fs.mkdirSync(parent);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (pluginWriteActive()) ensurePluginDirectory(parent);
+    else {
+      try {
+        fs.mkdirSync(parent);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
     }
   }
   inParent(parent);
@@ -2015,7 +2087,7 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
     if (moving === undefined || !moving.isFile() || !isMade(created, moving) || mark(moving) !== verified) throw new PackdeckError(`${next} is no longer the record Packdeck wrote`);
     const there = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
     if (seen !== undefined ? there === undefined || mark(there) !== seen.record : there !== undefined && !there.isFile()) throw new PackdeckError(`${place} is not the record Packdeck read`);
-    fs.renameSync(next, place);
+    replacePluginPath(place, next);
     committed = true;
     // Some volumes change a file's change time as it is renamed, so the record is read back again under its own name: it is
     // taken as saved, and the next save held to it, only as the very file written, with the very bytes and permissions
@@ -2974,7 +3046,7 @@ function editOwned(
   // mutate and confirm are given the place read here, so the journal it records to and the Antigravity copies it
   // checks belong to the file written, not to the home's spelling.
   const place = settingsPlace(file, options.allowRoots);
-  fs.mkdirSync(path.dirname(place), { recursive: true });
+  ensurePluginDirectory(path.dirname(place));
   const existed = fs.existsSync(place);
   const first = existed ? fs.readFileSync(place, "utf8") : "";
   let next: string;
@@ -3003,7 +3075,7 @@ const bookKey = (file: string): string => copyKey(file);
 // Where a settings write lands: the file's folder as the file system resolves it, and its own name. It must be inside
 // one of Packdeck's homes as they resolve, and the file there must not itself be a link, so the place checked is the
 // place written, whatever spelling led to it.
-function settingsPlace(file: string, roots: string[]): string {
+export function settingsPlace(file: string, roots: string[]): string {
   const folder = resolvedPlace(path.dirname(file));
   if (folder === null) throw new PackdeckError(`${file} cannot be reached, since a folder on the way to it is a link that leads nowhere or cannot be read`);
   const place = path.join(folder, path.basename(file));
@@ -3037,8 +3109,11 @@ function backupFirst(home: string, state: StateFile, given: string, original: st
   if (!journal.backup) {
     const backup = path.join(home, "backups", `${path.basename(file)}.${createHash("sha256").update(file).digest("hex")}`);
     if (!insideRoot(backup, options.allowRoots)) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${backup}`);
-    fs.mkdirSync(path.dirname(backup), { recursive: true });
-    if (!fs.existsSync(backup)) fs.writeFileSync(backup, original);
+    ensurePluginDirectory(path.dirname(backup));
+    if (!fs.existsSync(backup)) {
+      if (pluginWriteActive()) atomicWrite(backup, original);
+      else fs.writeFileSync(backup, original);
+    }
     journal.backup = backup;
     if (!journal.created && (!original.trim() || jsonFileEmpty(original))) journal.emptyOriginal = original;
   }
@@ -3054,12 +3129,17 @@ function commitWrite(file: string, place: string, text: string, options: ApplyOp
   samePlace(file, place, options);
   confirm?.();
   samePlace(file, place, options);
-  fs.mkdirSync(path.dirname(place), { recursive: true });
-  const before = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
-  if (before !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not written`);
-  if (before !== text) {
-    fs.writeFileSync(place, text);
-    options[writes]?.push({ file: place, before, after: text, confirm });
+  ensurePluginDirectory(path.dirname(place));
+  const checkRead = () => {
+    samePlace(file, place, options);
+    const before = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
+    if (before !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not written`);
+  };
+  checkRead();
+  if (read !== text) {
+    if (pluginWriteActive()) atomicWrite(place, text, checkRead);
+    else fs.writeFileSync(place, text);
+    options[writes]?.push({ file: place, before: read, after: text, confirm });
   }
 }
 
@@ -3516,6 +3596,28 @@ function foreignCodexCopy(book: FileJournal | undefined, codex: string, id: stri
   if (copy === "") return false;
   const recorded = book?.codexCopies?.[id];
   return !(book?.codexInstalls?.includes(id) && recorded && copy === recorded);
+}
+
+// Native installs are not reversed by a change set. Only copies still verified by the same checks as Restore may
+// carry their ownership forward into the older settings journal.
+export function undoNativeOwnership(home: string): Pick<StateFile, "files" | "antigravityCopies"> {
+  const current = loadState(home);
+  const files: StateFile["files"] = {};
+  for (const [file, book] of Object.entries(current.files)) {
+    const codexCopies: Record<string, string> = {};
+    for (const id of book.codexInstalls ?? []) {
+      const expected = book.codexCopies?.[id];
+      if (expected && codexVersions(path.dirname(book.path), id.split("@")[0]) === expected) codexCopies[id] = expected;
+    }
+    const codexInstalls = Object.keys(codexCopies);
+    if (codexInstalls.length > 0) files[file] = { ...book, entries: [], codexCopies, codexInstalls };
+  }
+  const antigravityCopies = Object.fromEntries(Object.entries(current.antigravityCopies ?? {}).filter(([folder, recorded]) => {
+    if (typeof recorded !== "object" || reachedThroughLink(folder, path.dirname(path.dirname(folder)))) return false;
+    const seen = antigravityCopy(folder);
+    return seen?.identity === recorded.identity && seen.hash === recorded.hash;
+  }));
+  return { files, antigravityCopies };
 }
 
 const CODEX_MARKETPLACE = "[marketplaces.packdeck]";

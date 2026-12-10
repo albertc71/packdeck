@@ -4,6 +4,7 @@ import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { encodePackId, harnessesForRoot, libraryRoot, packDir, reachedThroughLink, skillLinkName } from "./paths.ts";
 import { discoverSkills } from "./skills.ts";
+import { replacePluginPath } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 export { removeTree } from "./remove-tree.ts";
@@ -212,7 +213,7 @@ export function loadQuarantine(home: string): QuarantineEntry[] {
 export function saveQuarantine(home: string, entries: QuarantineEntry[]): void {
   const dir = path.join(home, "disabled");
   if (entries.length === 0) {
-    fs.rmSync(path.join(dir, "manifest.json"), { force: true });
+    replacePluginPath(path.join(dir, "manifest.json"));
     return;
   }
   fs.mkdirSync(dir, { recursive: true });

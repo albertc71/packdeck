@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -26,8 +27,9 @@ function scratch(t: import("node:test").TestContext, options: Pick<EngineOptions
   for (const name of ["CLAUDE", "AGENTS", "GROK", "CODEX", "GEMINI", "CURSOR", "CURSOR_SYSTEM", "PI"]) env[`PACKDECK_${name}_SKILLS`] = path.join(dir, "skills", name.toLowerCase());
   const homes = homesFromEnv(env, dir);
   for (const root of homes.skillRoots) fs.mkdirSync(root.path, { recursive: true });
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false, ...options });
-  return { dir, home: homes.packdeck, engine };
+  const config = { home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false };
+  const engine = openEngine({ ...config, ...options });
+  return { dir, home: homes.packdeck, engine, config };
 }
 
 function addPack(engine: Engine, fixture: string): string {
@@ -475,6 +477,118 @@ test("a set that fails part way is taken back whole and writes nothing", (t) => 
   assert.deepEqual(tree(dir), start);
 });
 
+// The whole-set rule covers a stopped writer, not just an error caught in the same process.
+test("the next locked write recovers an interrupted Apply before doing anything else", (t) => {
+  const { dir, home, config, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  const start = tree(dir);
+  const script = `
+    import { openEngine } from ${JSON.stringify(new URL("../src/engine.ts", import.meta.url).href)};
+    const engine = openEngine({ ...JSON.parse(process.argv[1]), beforeWrite(file) {
+      if (file.endsWith("config.toml")) process.exit(91);
+    } });
+    engine.plugins.apply({ operations: [{ op: "add", id: "profile:Late" }, { op: "switch", id: "profile:Daily", enabled: true }] });
+  `;
+  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", script, JSON.stringify(config)], { encoding: "utf8", timeout: 30_000 });
+  assert.equal(child.status, 91, child.stderr);
+  assert.ok(fs.existsSync(path.join(home, ".plugin-write.json")));
+  assert.ok(engine.status().profiles.some((profile) => profile.name === "Late"));
+  assert.ok(fs.existsSync(path.join(config.homes.claude, "settings.json")));
+  refusal(() => engine.createProfile("Daily"), /already exists/);
+  assert.deepEqual(tree(dir), start);
+});
+
+// Undo can also stop between files. The next lock holder must recover the set that still appears in History.
+test("the next locked write recovers an interrupted Undo and leaves it available", (t) => {
+  const { dir, config, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  const start = tree(dir);
+  const applied = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
+  const afterApply = tree(dir);
+  const script = `
+    import fs from "node:fs";
+    import path from "node:path";
+    import { openEngine } from ${JSON.stringify(new URL("../src/engine.ts", import.meta.url).href)};
+    const engine = openEngine(JSON.parse(process.argv[1]));
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (path.basename(to) === "profiles.json" && path.basename(from).startsWith(".packdeck-undo-")) process.exit(92);
+    };
+    engine.plugins.undo();
+  `;
+  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", script, JSON.stringify(config)], { encoding: "utf8", timeout: 30_000 });
+  assert.equal(child.status, 92, child.stderr);
+  assert.equal(engine.status().profiles[0].on, false);
+  assert.equal(engine.plugins.history().sets[0].id, applied.id);
+  refusal(() => engine.createProfile("Daily"), /already exists/);
+  assert.deepEqual(tree(dir), afterApply);
+  engine.plugins.undo(applied.id);
+  assert.deepEqual(tree(dir), start);
+});
+
+// A failed put-back is retried from its durable record before another write or cleanup can go ahead.
+test("a failed rollback holds later writes until Packdeck can put the earlier file back", (t) => {
+  const { dir, home, engine } = scratch(t, { beforeWrite() { throw new PackdeckError("Settings could not be written"); } });
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  const start = tree(dir);
+  const profiles = path.join(home, "profiles.json");
+  const rename = fs.renameSync;
+  let hold = true;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (hold && to === profiles && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back profiles.json");
+    return rename(from, to);
+  });
+  assert.throws(() => engine.plugins.apply({ operations: [
+    { op: "add", id: "profile:Late" }, { op: "switch", id: "profile:Daily", enabled: true },
+  ] }), /plugin recovery is pending.*could not put back profiles\.json/);
+  assert.throws(() => engine.createProfile("Must wait"), /could not put back profiles\.json/);
+  assert.ok(!engine.status().profiles.some(({ name }) => name === "Must wait"));
+  assert.ok(fs.existsSync(path.join(home, ".plugin-write.json")));
+  hold = false;
+  refusal(() => engine.createProfile("Daily"), /already exists/);
+  assert.deepEqual(tree(dir), start);
+});
+
+// A setting the write guard leaves alone is not an Apply write and must not be rolled back.
+test("rollback preserves agent settings an external edit changed before the guarded write", (t) => {
+  const edited = '# Owned by Codex, edited while Packdeck was preparing its change\nmodel = "gpt-5"\n';
+  const { dir, engine, config } = scratch(t, { beforeWrite(file) {
+    if (file.endsWith("config.toml")) fs.writeFileSync(file, edited);
+  } });
+  const codex = path.join(config.homes.codex, "config.toml");
+  fs.mkdirSync(config.homes.codex, { recursive: true });
+  fs.writeFileSync(codex, 'model = "gpt-5-mini"\n');
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  const before = tree(dir);
+  refusal(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] }), /changed while Packdeck was reading it/);
+  assert.equal(fs.readFileSync(codex, "utf8"), edited);
+  assert.deepEqual(tree(dir), { ...before, "codex/config.toml": createHash("sha256").update(edited).digest("hex") });
+});
+
+// Undo checks the route as well as the bytes; a linked replacement of an agent home is not the recorded place.
+test("Undo refuses a redirected settings directory even when the bytes still match", (t) => {
+  const { dir, engine, config } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
+  const moved = path.join(dir, "moved-settings");
+  fs.renameSync(config.homes.codex, moved);
+  fs.symlinkSync(moved, config.homes.codex, process.platform === "win32" ? "junction" : "dir");
+  const before = tree(dir);
+  assert.throws(() => engine.plugins.undo(), /not reached through a plain directory/);
+  assert.deepEqual(tree(dir), before);
+});
+
 // Known removals that cannot put a skill back, and imports that already consumed their draft, fail before mutation.
 test("preflight refuses an occupied quarantine destination and a second use of one import draft", (t) => {
   const { dir, home, engine } = scratch(t);
@@ -558,28 +672,93 @@ test("Undo refuses and changes nothing when a pack the set added has since joine
   assert.deepEqual(tree(dir), start);
 });
 
-// Intent: "your yes" is untouched: a yes taken back is never given again by Undo.
-test("Undo never gives back a yes: removing a pack takes it, and a later take-back refuses to restore what it allowed", (t) => {
-  const { home, engine } = scratch(t);
-  addPack(engine, "matt");
-  addPack(engine, "ponytail");
-  const yes = (packId: string) => ({ id: `${packId}/hook/x`, packId, kind: "hook", config: "hooks.json", key: "x", hash: "0", command: "echo", at: "2026-01-01T00:00:00Z" });
-  const file = path.join(home, "approvals.json");
-  const standing = () => (JSON.parse(fs.readFileSync(file, "utf8")) as { approvals: { packId: string }[] }).approvals.map((item) => item.packId);
-  fs.writeFileSync(file, JSON.stringify({ version: 1, approvals: [yes("matt"), yes("ponytail")] }));
-  engine.setWithdrawBeforeRemoval(false);
-  const applied = engine.plugins.apply({ operations: [{ op: "remove", id: "pack:matt" }] });
-  assert.match(applied.note!, /Undo restores the pack, not the approval/);
+// A withdrawal can succeed on record without replacing an earlier generated copy. Undo checks the actual payload.
+test("Undo never republishes a stale generated hook when the approval ledger did not change", (t) => {
+  const { dir, home, engine } = scratch(t);
+  const pack = engine.add(path.join(fixtures, "toolkit"));
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id);
+  engine.on("Daily");
+  const findHook = () => engine.parts().find((part) => "hash" in part && part.label === "hook on PostToolUse matching Edit|Write");
+  const hook = findHook();
+  assert.ok(hook && "hash" in hook);
+  engine.allowPart(hook.id, hook.hash);
+  const generated = path.join(home, "generated", "marketplace", "plugins", "pd-daily");
+  const hookFile = path.join(generated, "hooks", "hooks.json");
+  const saved = path.join(dir, "copy-before-withdrawal");
+  fs.cpSync(generated, saved, { recursive: true });
+  engine.denyPart(hook.id);
+  assert.equal(findHook()?.status, "needs-yes");
+  fs.rmSync(generated, { recursive: true });
+  fs.renameSync(saved, generated);
+  fs.unlinkSync(path.join(generated, ".packdeck-parts.json"));
+  assert.match(fs.readFileSync(hookFile, "utf8"), /PostToolUse/);
+  const ledger = path.join(home, "approvals.json");
+  const withdrawn = fs.readFileSync(ledger);
+  const operations = [
+    { op: "remove-member", profile: "profile:Daily", pack: `pack:${pack.id}` },
+    { op: "remove", id: `pack:${pack.id}` },
+  ];
+  engine.plugins.apply({ operations });
+  assert.ok(!fs.existsSync(hookFile));
   engine.plugins.undo();
-  assert.ok(engine.plugins.list().some((plugin) => plugin.id === "pack:matt"));
-  assert.deepEqual(standing(), ["ponytail"]);
+  assert.equal(engine.status().profiles[0].members[0].packId, pack.id);
+  assert.deepEqual(fs.readFileSync(ledger), withdrawn);
+  assert.ok(!fs.existsSync(hookFile));
+  assert.equal(findHook()?.status, "needs-yes");
+});
 
-  engine.createProfile("One");
-  engine.addToProfile("One", "ponytail");
-  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:One", enabled: true }] });
-  fs.writeFileSync(file, JSON.stringify({ version: 1, approvals: [] }));
-  refusal(() => engine.plugins.undo(), /taken back/);
-  assert.equal(engine.status().profiles[0].on, true);
+// The accepted mixed-set decision: one Undo restores the pack and profile, but no withdrawn part can run again.
+test("Undo restores a mixed removal and active-profile edit without re-enabling withdrawn parts", (t) => {
+  const { home, engine } = scratch(t);
+  const pack = engine.add(path.join(fixtures, "toolkit"));
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id);
+  engine.on("Daily");
+  const parts = () => engine.parts().flatMap((part) => "hash" in part ? [part] : []);
+  const hook = parts().find((part) => part.label === "hook on PostToolUse matching Edit|Write")!;
+  const server = parts().find((part) => part.label === "tool server notes")!;
+  for (const part of [hook, server]) engine.allowPart(part.id, part.hash);
+  const generated = path.join(home, "generated", "marketplace", "plugins", "pd-daily");
+  const hookFile = path.join(generated, "hooks", "hooks.json");
+  const serverFile = path.join(generated, ".mcp.json");
+  assert.match(fs.readFileSync(hookFile, "utf8"), /PostToolUse/);
+  assert.match(fs.readFileSync(serverFile, "utf8"), /notes/);
+  const profile = engine.status().profiles[0];
+  engine.setWithdrawBeforeRemoval(false);
+  engine.plugins.apply({ operations: [
+    { op: "remove-member", profile: "profile:Daily", pack: `pack:${pack.id}` },
+    { op: "remove", id: `pack:${pack.id}` },
+  ] });
+  assert.ok(!engine.list().packs.some(({ id }) => id === pack.id));
+  assert.deepEqual(engine.status().profiles[0].members, []);
+
+  engine.plugins.undo();
+  assert.ok(engine.list().packs.some(({ id }) => id === pack.id));
+  assert.deepEqual(engine.status().profiles[0], profile);
+  for (const { id } of [hook, server]) assert.equal(parts().find((part) => part.id === id)?.status, "needs-yes");
+  assert.ok(!fs.existsSync(hookFile), "no Claude Code hooks were restored");
+  assert.ok(!fs.existsSync(serverFile), "no Claude Code tool servers were restored");
+});
+
+// The bytes are not enough for Restore: the generated folder must still be the one its ownership record identifies.
+test("Restore still owns the original generated plugin after a byte-exact Undo", (t) => {
+  const { dir, home, engine } = scratch(t);
+  const pack = engine.add(path.join(fixtures, "toolkit"));
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id);
+  engine.on("Daily");
+  const hook = engine.parts().find((part) => "hash" in part && part.label === "hook on PostToolUse matching Edit|Write");
+  assert.ok(hook && "hash" in hook);
+  engine.allowPart(hook.id, hook.hash);
+  const hookFile = path.join(home, "generated", "marketplace", "plugins", "pd-daily", "hooks", "hooks.json");
+  assert.ok(fs.existsSync(hookFile));
+  const before = tree(dir);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
+  engine.plugins.undo();
+  assert.deepEqual(tree(dir), before);
+  engine.restore();
+  assert.ok(!fs.existsSync(hookFile));
 });
 
 // Intent: a switch tells the person what to reload, as the profile commands do.
