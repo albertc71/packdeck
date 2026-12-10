@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { openAccounts } from "../src/accounts.ts";
 import { sendableAgents } from "../src/ai-runner.ts";
 import { antigravityAllows } from "../src/antigravity.ts";
 import { openEngine } from "../src/engine.ts";
@@ -235,14 +236,14 @@ test("the Library Organizer sends names, bounded descriptions and fingerprints, 
 test("Ask keeps each question and answer, shows the conversation so far in the next request, binds a Send to its sha256 and forgets on request", async (t) => {
   const { engine, replyFile, addPack } = workspace(t);
   addPack(path.join(here, "fixtures", "matt"));
-  const first = engine.converseRequest({ conversation: null, text: "How do I tag my skills?", library: false });
+  const first = await engine.converseRequest({ conversation: null, text: "How do I tag my skills?", library: false });
   assert.equal(first.sha256, sha(first.prompt.text));
   assert.equal(first.history, 0);
   assert.equal(first.prompt.text.includes("Skill names the person shared"), false, "skill names leave only when chosen");
-  assert.equal(engine.converseRequest({ conversation: null, text: "How do I tag my skills?", library: true }).prompt.text.includes("tdd"), true);
-  assert.match(engine.converseRequest({ conversation: null, text: "How do I tag my skills?", library: true }).prompt.text, /tdd.*: /);
-  assert.throws(() => engine.converseRequest({ conversation: null, text: "  ", library: false }), /write your question first/);
-  assert.throws(() => engine.converseRequest({ conversation: null, text: "my key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789", library: false }), /./);
+  assert.equal((await engine.converseRequest({ conversation: null, text: "How do I tag my skills?", library: true })).prompt.text.includes("tdd"), true);
+  assert.match((await engine.converseRequest({ conversation: null, text: "How do I tag my skills?", library: true })).prompt.text, /tdd.*: /);
+  await assert.rejects(() => engine.converseRequest({ conversation: null, text: "  ", library: false }), /write your question first/);
+  await assert.rejects(() => engine.converseRequest({ conversation: null, text: "my key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789", library: false }), /./);
 
   fs.writeFileSync(replyFile, JSON.stringify({ answer: "Open a skill in the Inspector and add a tag." }));
   await assert.rejects(engine.converseSend({ agent: "claude", conversation: null, text: "How do I tag my skills?", library: false, sha256: sha("stale") }), /conversation changed since the request was shown/);
@@ -250,23 +251,23 @@ test("Ask keeps each question and answer, shows the conversation so far in the n
   assert.deepEqual(sent.conversation.messages.map((message) => [message.role, message.text]), [["you", "How do I tag my skills?"], ["ai", "Open a skill in the Inspector and add a tag."]]);
   assert.equal(sent.conversation.messages[1].route, "claude-code");
 
-  const next = engine.converseRequest({ conversation: sent.conversation.id, text: "And remove one?", library: false });
+  const next = await engine.converseRequest({ conversation: sent.conversation.id, text: "And remove one?", library: false });
   assert.equal(next.history, 2);
   assert.ok(next.prompt.text.includes("Assistant: Open a skill in the Inspector and add a tag."), "the earlier answer is in the request the person reads");
-  assert.throws(() => engine.converseReply({ conversation: sent.conversation.id, text: "And remove one?", library: false, sha256: first.sha256, reply: { answer: "x" } }), /conversation changed since the request was shown/);
-  const pasted = engine.converseReply({ conversation: sent.conversation.id, text: "And remove one?", library: false, sha256: next.sha256, reply: { answer: "Untick it." } });
+  await assert.rejects(() => engine.converseReply({ conversation: sent.conversation.id, text: "And remove one?", library: false, sha256: first.sha256, reply: { answer: "x" } }), /conversation changed since the request was shown/);
+  const pasted = await engine.converseReply({ conversation: sent.conversation.id, text: "And remove one?", library: false, sha256: next.sha256, reply: { answer: "Untick it." } });
   assert.equal(pasted.messages.length, 4);
-  assert.throws(() => engine.converseReply({ conversation: null, text: "q", library: false, sha256: engine.converseRequest({ conversation: null, text: "q", library: false }).sha256, reply: { answer: "a", extra: 1 } }), /only "answer"/);
+  await assert.rejects(async () => engine.converseReply({ conversation: null, text: "q", library: false, sha256: (await engine.converseRequest({ conversation: null, text: "q", library: false })).sha256, reply: { answer: "a", extra: 1 } }), /only "answer"/);
 
-  assert.deepEqual(engine.conversations.list().map((item) => [item.id, item.messages]), [[sent.conversation.id, 4]]);
+  assert.deepEqual((await engine.conversations.list()).map((item) => [item.id, item.messages]), [[sent.conversation.id, 4]]);
   // Forget leaves the history out of the next request and keeps the thread; Delete removes it.
-  engine.conversations.forget(sent.conversation.id);
-  assert.equal(engine.conversations.list().length, 1);
-  const afterForget = engine.converseRequest({ conversation: sent.conversation.id, text: "Fresh start", library: false });
+  await engine.conversations.forget(sent.conversation.id);
+  assert.equal((await engine.conversations.list()).length, 1);
+  const afterForget = await engine.converseRequest({ conversation: sent.conversation.id, text: "Fresh start", library: false });
   assert.equal(afterForget.history, 0);
   assert.equal(afterForget.prompt.text.includes("Untick it."), false);
-  engine.conversations.remove(sent.conversation.id);
-  assert.deepEqual(engine.conversations.list(), []);
+  await engine.conversations.remove(sent.conversation.id);
+  assert.deepEqual((await engine.conversations.list()), []);
   assert.deepEqual(sendableAgents({ prompt: "converse", draft: "converse" }).sort(), ["claude", "codex", "grok"]);
 });
 
@@ -285,41 +286,142 @@ test("Ask keeps conversations outside the library and refuses to read, write or 
   };
   const ask = (text: string, conversation: string | null) => ({ conversation, text, library: false });
 
-  const first = engine.converseRequest(ask("How do I tag my skills?", null));
-  const kept = engine.converseReply({ ...ask("How do I tag my skills?", null), sha256: first.sha256, reply: { answer: "In the Inspector." } });
+  const first = await engine.converseRequest(ask("How do I tag my skills?", null));
+  const kept = await engine.converseReply({ ...ask("How do I tag my skills?", null), sha256: first.sha256, reply: { answer: "In the Inspector." } });
   const file = path.join(folder, `${kept.id}.json`);
   assert.deepEqual(fs.readdirSync(folder), [`${kept.id}.json`]);
   assert.equal(fs.existsSync(path.join(root, "library", "conversations")), false, "nothing is kept in the library");
   const before = fs.readFileSync(file, "utf8");
-  const next = engine.converseRequest(ask("And remove one?", kept.id));
+  const next = await engine.converseRequest(ask("And remove one?", kept.id));
   fs.writeFileSync(replyFile, JSON.stringify({ answer: "Untick it." }));
 
   for (const [target, refusal] of [[file, /the file .* can be opened by other/], [folder, /the conversations folder .* can be opened by other/], [path.join(root, "accounts"), /the accounts folder .* can be opened by other/]] as const) {
     openToEveryone(target);
-    assert.throws(() => engine.conversations.list(), refusal);
-    assert.throws(() => engine.conversations.get(kept.id), refusal);
-    assert.throws(() => engine.conversations.forget(kept.id), refusal);
-    assert.throws(() => engine.conversations.remove(kept.id), refusal);
-    assert.throws(() => engine.converseRequest(ask("And remove one?", kept.id)), refusal);
-    assert.throws(() => engine.converseReply({ ...ask("And remove one?", kept.id), sha256: next.sha256, reply: { answer: "Untick it." } }), refusal);
+    await assert.rejects(() => engine.conversations.list(), refusal);
+    await assert.rejects(() => engine.conversations.get(kept.id), refusal);
+    await assert.rejects(() => engine.conversations.forget(kept.id), refusal);
+    await assert.rejects(() => engine.conversations.remove(kept.id), refusal);
+    await assert.rejects(() => engine.converseRequest(ask("And remove one?", kept.id)), refusal);
+    await assert.rejects(() => engine.converseReply({ ...ask("And remove one?", kept.id), sha256: next.sha256, reply: { answer: "Untick it." } }), refusal);
     await assert.rejects(engine.converseSend({ agent: "claude", ...ask("And remove one?", kept.id), sha256: next.sha256 }), refusal);
     assert.equal(fs.existsSync(path.join(root, "claude-run.json")), false, "nothing was sent");
     assert.deepEqual(fs.readdirSync(folder), [`${kept.id}.json`]);
     assert.equal(fs.readFileSync(file, "utf8"), before);
     closeAgain(target);
   }
-  assert.equal(engine.conversations.get(kept.id)!.messages.length, 2, "the refusals changed nothing");
+  assert.equal((await engine.conversations.get(kept.id))!.messages.length, 2, "the refusals changed nothing");
 
   // A folder replaced by a link, here into the library, is refused before anything is read or written through it.
   const moved = path.join(root, "library", "moved");
   fs.mkdirSync(path.dirname(moved), { recursive: true });
   fs.renameSync(folder, moved);
   fs.symlinkSync(moved, folder, "junction");
-  assert.throws(() => engine.conversations.list(), /is a link/);
-  assert.throws(() => engine.conversations.remove(kept.id), /is a link/);
-  assert.throws(() => engine.converseRequest(ask("A new one", null)), /is a link/);
+  await assert.rejects(() => engine.conversations.list(), /is a link/);
+  await assert.rejects(() => engine.conversations.remove(kept.id), /is a link/);
+  await assert.rejects(() => engine.converseRequest(ask("A new one", null)), /is a link/);
   assert.deepEqual(fs.readdirSync(moved), [`${kept.id}.json`]);
   assert.equal(fs.readFileSync(path.join(moved, `${kept.id}.json`), "utf8"), before);
+});
+
+// Intent: the review of this change asked that cancelling still work while storage is checked, and that two changes
+// to one store, from Packdeck processes using different libraries, never lose a turn or bring a deleted thread back.
+test("Ask changes to one store run one at a time, and a Send cancelled while storage is checked sends and keeps nothing", async (t) => {
+  const { root, engine, replyFile } = workspace(t);
+  const other = openEngine({ home: path.join(root, "other-library"), homes: { packdeck: path.join(root, "other-library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] }, allowRoots: [], registerWithCli: false, accountsHome: path.join(root, "accounts") });
+  const ask = (text: string, conversation: string | null) => ({ conversation, text, library: false });
+  const first = await engine.converseRequest(ask("First?", null));
+  const kept = await engine.converseReply({ ...ask("First?", null), sha256: first.sha256, reply: { answer: "Yes." } });
+
+  const next = await engine.converseRequest(ask("Second?", kept.id));
+  const paste = (from: typeof engine, answer: string) => from.converseReply({ ...ask("Second?", kept.id), sha256: next.sha256, reply: { answer } });
+  const both = await Promise.allSettled([paste(engine, "From one."), paste(other, "From two.")]);
+  assert.deepEqual(both.map((result) => result.status).sort(), ["fulfilled", "rejected"], "the second paste of one shown request is refused, never written over the first");
+  assert.match(String((both.find((result) => result.status === "rejected") as PromiseRejectedResult).reason), /changed since the request was shown|another Packdeck process/);
+  assert.equal((await engine.conversations.get(kept.id))!.messages.length, 4);
+
+  // A read that meets a save takes its turn: it answers the thread, never that the file changed after its check.
+  const reading = await engine.converseRequest(ask("While reading?", kept.id));
+  let saved = false;
+  const save = other.converseReply({ ...ask("While reading?", kept.id), sha256: reading.sha256, reply: { answer: "Read on." } }).finally(() => { saved = true; });
+  const seen: number[] = [];
+  while (!saved) seen.push((await engine.conversations.get(kept.id))!.messages.length, (await engine.conversations.list())[0].messages);
+  await save;
+  assert.ok(seen.every((count) => count === 4 || count === 6), `every read saw a whole thread: ${seen}`);
+  const third = await engine.converseRequest(ask("Third?", kept.id));
+  fs.writeFileSync(replyFile, JSON.stringify({ answer: "Late." }));
+  // Windows reads the access lists in a program of its own, so a Cancel arriving meanwhile is heard and stops the
+  // check; elsewhere the check takes milliseconds and nothing can arrive during it.
+  if (process.platform === "win32") {
+    const early = new AbortController();
+    setTimeout(() => early.abort(), 20);
+    await assert.rejects(engine.converseRequest(ask("Third?", kept.id), early.signal), /Send cancelled/);
+  }
+  const controller = new AbortController();
+  const send = engine.converseSend({ agent: "claude", ...ask("Third?", kept.id), sha256: third.sha256, signal: controller.signal });
+  setTimeout(() => controller.abort(), 20);
+  await assert.rejects(send, /Send cancelled/);
+  assert.equal(fs.existsSync(path.join(root, "claude-run.json")), false, "nothing was sent");
+  assert.equal((await engine.conversations.get(kept.id))!.messages.length, 6);
+
+  const fourth = await engine.converseRequest(ask("Fourth?", kept.id));
+  const late = other.converseReply({ ...ask("Fourth?", kept.id), sha256: fourth.sha256, reply: { answer: "Too late?" } });
+  const removed = engine.conversations.remove(kept.id);
+  await Promise.allSettled([late, removed]);
+  await removed;
+  assert.deepEqual(await engine.conversations.list(), [], "a deleted thread stays deleted whichever change ran first");
+});
+
+// Intent: the review of this change asked that the privacy check bind to the very files used: no transcript byte
+// goes into a temporary file that fails the check, and nothing that changed after it was checked is read, replaced
+// or removed. The descriptor hook stands where the check's answer arrives, so each change happens after it.
+test("private files refuse an unsafe temporary file before writing, and anything changed after its check", { skip: process.platform !== "win32" && "the check is changed through Windows access lists" }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-private-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const home = path.join(root, "accounts");
+  const folder = path.join(home, "conversations");
+  const file = path.join(folder, "a.json");
+  let tamper: ((target: string, sddl: string) => string) | undefined;
+  const files = openAccounts(home, path.join(root, "library"), { descriptor: (target, sddl) => tamper?.(target, sddl) ?? sddl }).privateFiles("conversations");
+  await files.write("a.json", "first");
+
+  const written: string[] = [];
+  tamper = (target, sddl) => {
+    if (!target.endsWith(".tmp")) return sddl;
+    written.push(fs.readFileSync(target, "utf8"));
+    return `${sddl}(A;;FR;;;WD)`;
+  };
+  await assert.rejects(files.write("a.json", "second"), /the new file .* can be opened by other accounts/);
+  assert.deepEqual(written, [""], "the temporary file was checked while still empty");
+  assert.deepEqual(fs.readdirSync(folder), ["a.json"]);
+  assert.equal(fs.readFileSync(file, "utf8"), "first");
+
+  // The checked file is swapped for another of the same name before it is used.
+  const swap = (target: string, sddl: string) => {
+    if (target === file) {
+      fs.renameSync(file, path.join(root, "was-checked.json"));
+      fs.writeFileSync(file, "swapped");
+    }
+    return sddl;
+  };
+  for (const operation of [() => files.read(["a.json"]), () => files.write("a.json", "third"), () => files.remove("a.json")]) {
+    fs.writeFileSync(file, "first");
+    fs.rmSync(path.join(root, "was-checked.json"), { force: true });
+    tamper = swap;
+    await assert.rejects(operation(), /changed after it was checked/);
+    assert.equal(fs.readFileSync(file, "utf8"), "swapped", "the file that took its place is left as it is");
+  }
+
+  // Who may open the checked file, or its folder, changes after the check read it.
+  for (const target of [file, folder]) {
+    tamper = (checked, sddl) => {
+      if (checked === target) assert.equal(spawnSync("icacls", [target, "/grant", "*S-1-1-0:(R)", "/q"], { windowsHide: true }).status, 0);
+      return sddl;
+    };
+    await assert.rejects(files.read(["a.json"]), /changed after it was checked/);
+    assert.equal(spawnSync("icacls", [target, "/remove:g", "*S-1-1-0", "/q"], { windowsHide: true }).status, 0);
+  }
+  tamper = undefined;
+  assert.deepEqual((await files.read(["a.json"])).map((found) => found.name), ["a.json"]);
 });
 
 test("the Organizer leaves a skill out of the audit when its folder cannot be fingerprinted completely, and an Improve refuses a skill with a link", async (t) => {
