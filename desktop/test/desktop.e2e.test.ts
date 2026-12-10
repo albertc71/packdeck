@@ -694,8 +694,8 @@ test("a launch that stalls before its debugging port opens names what Electron's
 });
 
 // A wait given the test's signal ends when the test times out, so it cannot keep the test process running after it.
-async function until(what: string, deadline: number, done: () => boolean, signal?: AbortSignal): Promise<void> {
-  while (!done()) {
+async function until(what: string, deadline: number, done: () => boolean | Promise<boolean>, signal?: AbortSignal): Promise<void> {
+  while (!(await done())) {
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
     await delay(50, undefined, { signal });
   }
@@ -2925,7 +2925,7 @@ test("the window shows a build Send's reply as it is written, holds the reader's
   write({ result: reply });
   await page.getByText(/No Send is running/).waitFor({ timeout: 60_000 });
   await tab(page, "AI Studio");
-  await page.locator('[aria-label="Send result"]').getByText("Sent to Claude Code · reply checked").waitFor({ timeout: 30_000 });
+  await page.locator('[aria-label="Send result"]').getByText("Sent to Claude Code · reply checked · build-skill request").waitFor({ timeout: 30_000 });
   const history = page.locator('[aria-label="Thread history"]');
   await history.getByText("Reply checked", { exact: true }).click();
   const kept = history.locator('details:has(> summary:text-is("Thinking"))');
