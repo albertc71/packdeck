@@ -15,7 +15,7 @@ Packdeck keeps one list of what it is made of. Each entry is a plugin with an id
 | `warning` | the 11 warnings in [built-in checks](built-in-checks.md) | A muted warning is left out of the draft's shown report and its count. `warning:hook` and `warning:tool-server` are locked, since they belong to the typed yes. |
 | `route` | `route:codex`, `route:grok`, `route:claude-code`, `route:antigravity` | The route's Send is off; copy and paste still works. |
 | `prompt` | the built-in request prompts | Edited, not switched. Your copy of a prompt is a new version of it, used by this Packdeck home only. Packdeck refuses a copy that changes the `{{placeholders}}`, moves one into or out of a `BEGIN DATA` block, drops the sentence that tells the AI to treat the data as data, or holds a password, key or token. |
-| `pack`, `profile` | read from the library | Added and removed through a set; profiles are also switched and given members. A pack is switched through a profile that holds it, and its row says how many of its skills are on. |
+| `pack`, `profile` | read from the library | Added and removed through a set; profiles are also switched and given members. A pack is switched through a profile that holds it. Its row counts skill files and, for a library pack, switches that apply across harnesses. Use Skills for per-harness status. |
 
 Nothing locked can be switched off, removed or changed: editing `plugins.json` by hand to unlock a record has no effect.
 
