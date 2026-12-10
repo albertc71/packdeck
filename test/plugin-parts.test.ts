@@ -2523,6 +2523,56 @@ test("Undo retains verified Antigravity ownership when a copy cannot be read", (
   assert.equal(fs.existsSync(settings) ? enabled() : undefined, undefined);
 });
 
+// Undoing an older set from another agent home cannot discard the deferred settings that file still holds.
+test("Undo keeps a deferred Antigravity setting and backup across an older set in another home", (t) => {
+  const { homes } = withRunner(t, () => {});
+  const root = path.dirname(homes.packdeck);
+  const first = { ...homes, gemini: path.join(root, "first-gemini") };
+  const earlier = openEngine({ home: homes.packdeck, homes: first, allowRoots: [root], registerWithCli: false });
+  const previousSettings = path.join(first.gemini, "config.json");
+  fs.mkdirSync(first.gemini);
+  const firstText = '{"theme":"light"}\n';
+  fs.writeFileSync(previousSettings, firstText);
+  const older = earlier.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  assert.notEqual(fs.readFileSync(previousSettings, "utf8"), firstText);
+  const other = { ...homes, gemini: path.join(root, "other-gemini") };
+  const file = path.join(other.gemini, "config.json");
+  const original = '{\n  "theme": "dark"\n}\n';
+  fs.mkdirSync(other.gemini);
+  fs.writeFileSync(file, original);
+  const copy = path.join(other.gemini, "plugins", "pd-work");
+  const runner: CommandRunner = { run(agent, args) {
+    if (agent === "agy" && args[0] === "plugin" && args[1] === "install") fs.cpSync(args[2], copy, { recursive: true });
+    return success;
+  } };
+  const later = openEngine({ home: homes.packdeck, homes: other, allowRoots: [root], registerWithCli: true, runner });
+  const newest = later.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  const state = () => loadState(homes.packdeck);
+  const book = () => Object.values(state().files).find((item) => item.path === file);
+  const prior = book();
+  const priorOwnership = state().antigravityCopies;
+  assert.ok(prior?.backup);
+  assert.equal(Object.keys(priorOwnership ?? {}).length, 1);
+  const applied = fs.readFileSync(file);
+  const read = fs.readFileSync;
+  const inaccessible = t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+    if (args[0] === path.join(copy, "plugin.json")) throw Object.assign(new Error("copy is temporarily unreadable"), { code: "EACCES" });
+    return read(...args);
+  });
+  later.plugins.undo(newest.id);
+  const held = book();
+  assert.ok(held?.entries.some(({ pointer, wrote }) => pointer === "json:plugins/pd-work" && wrote === '{"enabled":true}'));
+  earlier.plugins.undo(older.id);
+  assert.equal(fs.readFileSync(previousSettings, "utf8"), firstText);
+  assert.deepEqual(book(), held);
+  assert.deepEqual(state().antigravityCopies, priorOwnership);
+  assert.equal(fs.readFileSync(prior.backup, "utf8"), original);
+  assert.deepEqual(fs.readFileSync(file), applied);
+  inaccessible.mock.restore();
+  later.restore();
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+});
+
 // The library may be opened later with another Antigravity home; restoring a setting in the home Packdeck wrote to
 // before still leaves the setting of a copy there that Packdeck did not install.
 test("restore leaves the setting of an Antigravity copy Packdeck did not install in an earlier home", (t) => {

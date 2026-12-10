@@ -762,6 +762,37 @@ test("Check refuses malformed Claude settings before an earlier operation can wr
   }
 });
 
+// Check runs the plugin and applicable skill settings editors, not an unconditional parse of skills.json.
+test("Check refuses malformed non-Claude settings only when their editor is needed", (t) => {
+  const { dir, config, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  const change = { operations: [{ op: "add", id: "profile:Earlier" }, { op: "switch", id: "profile:Daily", enabled: true }] };
+  const gemini = path.join(config.homes.gemini, "config.json");
+  const skills = path.join(config.homes.gemini, "skills.json");
+  fs.mkdirSync(config.homes.gemini, { recursive: true });
+  fs.writeFileSync(gemini, '{"plugins": []}');
+  const assertRefused = (pattern: RegExp) => {
+    const before = tree(dir);
+    const check = engine.plugins.check(change);
+    assert.deepEqual(check.refusals.map(({ n }) => n), [2]);
+    assert.match(check.refusals[0].text, pattern);
+    refusal(() => engine.plugins.apply(change), /refused and nothing changed/);
+    assert.deepEqual(tree(dir), before);
+  };
+  assertRefused(/config\.json was not written: plugins is not an object/);
+  fs.writeFileSync(gemini, "{}\n");
+  fs.writeFileSync(skills, '{"exclude": false}');
+  const unused = tree(dir);
+  assert.deepEqual(engine.plugins.check(change).refusals, []);
+  assert.deepEqual(tree(dir), unused);
+  fs.unlinkSync(skills);
+  engine.skillSwitch("tdd", false, "matt");
+  fs.writeFileSync(skills, '{"exclude": false}');
+  assertRefused(/skills\.json was not written: exclude is not an array/);
+});
+
 // Check cannot claim or remove an agent command record; locked Apply still verifies it.
 test("Check refuses an unconfirmed agent command without changing its record", (t) => {
   const { dir, home, engine } = scratch(t);

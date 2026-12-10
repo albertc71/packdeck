@@ -19,7 +19,6 @@ import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_M
 import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
 import { PackReader, pluginRootOf, readPluginParts } from "./plugin-parts.ts";
-import type { SkillRecord } from "./types.ts";
 
 export interface ImportDraft {
   kind: "import";
@@ -1087,7 +1086,7 @@ function validated(home: string, id: string, value: unknown, write = true): { dr
 
 // Whether confirm would save this draft now, and what it would add, with nothing written or removed. A string says why
 // it would not.
-export function previewImport(home: string, id: string): { packId: string; skills: SkillRecord[]; libraryOnly: boolean; stamp: string } | string {
+export function previewImport(home: string, id: string): { pack: ReturnType<typeof importRecord>; stamp: string } | string {
   try {
     const dir = directory(home, id);
     // Asked before the draft is read, since a draft still being staged has no draft.json yet.
@@ -1096,13 +1095,7 @@ export function previewImport(home: string, id: string): { packId: string; skill
     if (!selection) return "choose its skills first";
     const { draft } = validated(home, id, { selection }, false);
     if (draft.checks!.blocked) return `fix or drop the blockers first: ${describeBlockers(draft.checks!)}`;
-    const chosen = draft.choices.filter((choice) => selection.includes(choice.code));
-    return {
-      packId: draft.packId,
-      skills: chosen.map((choice) => ({ packId: draft.packId, name: choice.name, author: choice.author, directory: path.join(dir, "files", choice.folder) })),
-      libraryOnly: draft.choices.length === 0 && (draft.pluginParts?.kept.length ?? 0) === 0,
-      stamp: `${draft.hash} ${selection.join(",")}`,
-    };
+    return { pack: importRecord(draft, dir, packDir(home, draft.packId)), stamp: `${draft.hash} ${selection.join(",")}` };
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
@@ -1171,6 +1164,17 @@ export function skillFileOf(choices: { code: string; folder: string }[], relativ
   return owner !== undefined && chosen.includes(owner.code);
 }
 
+function importRecord(draft: ImportDraft, dir: string, target: string) {
+  const sourceFiles = path.join(dir, "files");
+  const files = path.join(target, "files");
+  const selected = draft.choices.filter((choice) => draft.selection!.includes(choice.code));
+  const selectedRoot = path.resolve(sourceFiles, draft.subpath);
+  const folders = selected.map((choice) => path.relative(selectedRoot, path.resolve(sourceFiles, choice.folder)));
+  const described = describePack(sourceFiles, draft.packId, draft.source, draft.publicSource ? draft.packId.split("/")[0] : draft.packId, draft.commit, draft.branch, draft.defaultBranch, folders, draft.subpath || null);
+  // Only a plugin that brings parts may join a profile whole without a skill.
+  return { ...described, ...(draft.version && draft.version !== draft.commit ? { version: draft.version } : {}), ...(draft.provenance ? { provenance: draft.provenance } : {}), skills: selected.map((choice) => ({ packId: draft.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: draft.choices.length === 0 && (draft.pluginParts?.kept.length ?? 0) === 0 };
+}
+
 export function confirmImport(home: string, id: string) {
   const draft = read(home, id);
   if (!draft.selection) throw new PackdeckError("validate the draft first");
@@ -1181,13 +1185,8 @@ export function confirmImport(home: string, id: string) {
   const target = packDir(home, valid.packId);
   // Pack IDs come from links, so the saved pack is checked to land directly inside the library.
   if (path.dirname(target) !== path.join(home, "library")) throw new PackdeckError("invalid pack id");
-  const files = path.join(target, "files");
   const selected = valid.choices.filter((choice) => valid.selection!.includes(choice.code));
-  const selectedRoot = path.resolve(sourceFiles, valid.subpath);
-  const folders = selected.map((choice) => path.relative(selectedRoot, path.resolve(sourceFiles, choice.folder)));
-  const described = describePack(sourceFiles, valid.packId, valid.source, valid.publicSource ? valid.packId.split("/")[0] : valid.packId, valid.commit, valid.branch, valid.defaultBranch, folders, valid.subpath || null);
-  // A plugin without skills joins profiles whole when it brings parts; a bare manifest stays in the library.
-  const pack = { ...described, ...(valid.version && valid.version !== valid.commit ? { version: valid.version } : {}), ...(valid.provenance ? { provenance: valid.provenance } : {}), skills: selected.map((choice) => ({ packId: valid.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: valid.choices.length === 0 && (valid.pluginParts?.kept.length ?? 0) === 0 };
+  const pack = importRecord(valid, dir, target);
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
   try {
     const output = path.join(temporary, "files");

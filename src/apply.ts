@@ -96,10 +96,11 @@ export function apply(
     notices = profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory));
     released = settingsTransaction(home, options, (writeOptions) => {
       state.takeovers = discoverTakeovers(options.homes, packs);
+      const edit: EditAgentSettings = (file, mutate, confirm) => editOwned(home, state, file, writeOptions, mutate, confirm);
       const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
-        ? releasePlugins(home, writeOptions, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange)
+        ? releasePlugins(edit, writeOptions.homes, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange)
         : [];
-      codexPlace = writeAgentSettings(home, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok);
+      codexPlace = writeAgentSettings(edit, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok);
       rememberHomes(state, options.homes);
       saveState(home, state);
       return released;
@@ -745,18 +746,34 @@ export function profileSettingsFiles(homes: Homes): { file: string; agent?: "cod
   ];
 }
 
-export function checkProfileSettings(home: string, options: ApplyOptions, profiles: Profile[]): void {
-  assertCommandsStopped(home, { readOnly: true });
-  const [claude] = profileSettingsFiles(options.homes).map(({ file }) => settingsPlace(file, options.allowRoots));
-  checkProfileOwnership(home, options, profiles);
-  let text: string;
-  try { text = fs.readFileSync(claude, "utf8"); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
-  settingsEdit(claude, () => {
-    const state: StateFile = { version: 1, files: {}, takeovers: [] };
-    const next = rememberClaudeMarketplace(state, claude, text, "");
-    if (profiles.length > 0) rememberJsonKey(state, claude, next, ["enabledPlugins"], `${pluginSlug(profiles[0].name)}@packdeck`, undefined);
-  });
+// The change-set checker can preview several edits before any are written. Keep the simulated texts and journal
+// together so a later operation reads what an earlier one would have written, never a file made by Check.
+export function profileSettingsChecker(home: string, options: ApplyOptions, switches: SkillSwitch[]) {
+  let journal: StateFile | undefined;
+  let texts = new Map<string, string>();
+  return (profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): void => {
+    assertCommandsStopped(home, { readOnly: true });
+    for (const { file } of profileSettingsFiles(options.homes)) settingsPlace(file, options.allowRoots);
+    const state = journal === undefined ? loadState(home) : structuredClone(journal);
+    checkProfileOwnership(home, options, profiles, state);
+    const draft = new Map(texts);
+    const read = (file: string) => draft.get(bookKey(file)) ?? readIf(file);
+    const edit: EditAgentSettings = (file, mutate, confirm) => {
+      const place = settingsPlace(file, options.allowRoots);
+      const next = settingsEdit(file, () => mutate(read(place), place));
+      confirm?.(place);
+      draft.set(bookKey(place), next);
+      return place;
+    };
+    state.takeovers = discoverTakeovers(options.homes, packs, read);
+    const single = loadSettings(home).singleSkillSwitch === "on";
+    const gemini = placeKey(options.homes.gemini);
+    const mayChange = (slug: string) => foreignAntigravityCopy(options.homes.gemini, gemini, state, slug) === null;
+    if (previousProfiles) releasePlugins(edit, options.homes, state, previousProfiles, profiles, state.takeovers, single, single, mayChange);
+    writeAgentSettings(edit, options, state, profiles, packs, path.join(home, "generated", "marketplace"), state.takeovers, switches, single, mayChange);
+    journal = state;
+    texts = draft;
+  };
 }
 
 export function checkProfileOwnership(home: string, options: ApplyOptions, profiles: Profile[], state = loadState(home)): void {
@@ -2006,7 +2023,7 @@ export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex"
     // Restore must still recognise the settings Packdeck wrote but could not safely put back now.
     const book = state.files[bookKey(file)];
     const entries = book?.entries.filter(({ pointer }) => kept.has(pointer) || (kept.size > 0 && pointer === "json:plugins"));
-    if (entries?.length) journal = { ...book, entries };
+    if (entries?.length) journal = { ...book, entries: entries.map((entry) => ({ ...entry, undoHeld: true })) };
   }
   const stale = activeCopies(home, homes, loadApprovals(home)).filter((item) => !item.kept && insideRoot(item.copy ?? item.where, [cache]));
   if (!stale.length) return { text, held, journal };
@@ -2489,9 +2506,11 @@ function contentHash(directory: string): string {
   return hash.digest("hex");
 }
 
+type EditAgentSettings = (file: string, mutate: (text: string, place: string) => string, confirm?: (place: string) => void) => string;
+
 function releasePlugins(
-  home: string,
-  options: ApplyOptions,
+  edit: EditAgentSettings,
+  homes: Homes,
   state: StateFile,
   previousProfiles: Profile[],
   profiles: Profile[],
@@ -2505,9 +2524,9 @@ function releasePlugins(
     const before = desiredPlugins(taken.agent, previousProfiles, takeovers, previousSingleSkillSwitch);
     const after = desiredPlugins(taken.agent, profiles, takeovers, singleSkillSwitch);
     if (!before.has(taken.pluginId) || after.has(taken.pluginId)) continue;
-    const file = taken.agent === "claude" ? path.join(options.homes.claude, "settings.json")
-      : taken.agent === "codex" ? path.join(options.homes.codex, "config.toml")
-      : taken.agent === "antigravity" ? path.join(options.homes.gemini, "config.json") : null;
+    const file = taken.agent === "claude" ? path.join(homes.claude, "settings.json")
+      : taken.agent === "codex" ? path.join(homes.codex, "config.toml")
+      : taken.agent === "antigravity" ? path.join(homes.gemini, "config.json") : null;
     if (!file) continue;
     const id = taken.agent === "antigravity" ? taken.pluginId.split("@")[0] : taken.pluginId;
     if (taken.agent === "antigravity" && !mayChange(id)) continue;
@@ -2517,7 +2536,7 @@ function releasePlugins(
     const entry = book?.entries.find((item) => item.pointer === pointer);
     if (!entry) continue;
     let restored = false;
-    editOwned(home, state, file, options, (text, place) => {
+    edit(file, (text, place) => {
       // The entry undone is the one recorded for the file about to be written.
       if (place !== book.path) return text;
       if (pointer.startsWith("json:") && entry.wrote !== undefined) {
@@ -2533,7 +2552,7 @@ function releasePlugins(
     if (taken.agent === "codex") {
       const table = book.entries.find((item) => item.pointer === `toml-present:[plugins."${id}"]`);
       if (table && table.before === "absent") {
-        editOwned(home, state, file, options, (text, place) => (place === book.path ? undoEntry(text, table.pointer, table.before) : text));
+        edit(file, (text, place) => (place === book.path ? undoEntry(text, table.pointer, table.before) : text));
         book.entries = book.entries.filter((item) => item !== table);
       }
     }
@@ -2951,7 +2970,7 @@ function piSkillEntries(text: string): string[] {
 }
 
 function writeAgentSettings(
-  home: string,
+  edit: EditAgentSettings,
   options: ApplyOptions,
   state: StateFile,
   profiles: Profile[],
@@ -2970,7 +2989,7 @@ function writeAgentSettings(
   const routed = routeSwitches(switches, packs, options.homes);
   grok.notices.push(...routed.grok.held.map((name) => `Packdeck did not switch ${name} off for Grok Build: another skill with that name is in a folder Grok Build reads, and Grok Build's switch is by name`));
 
-  editOwned(home, state, claudeSettings, options, (text, place) => {
+  edit(claudeSettings, (text, place) => {
     let next = rememberClaudeMarketplace(state, place, text, marketplace);
     for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers, singleSkillSwitch)) {
       next = rememberJsonKey(state, place, next, ["enabledPlugins"], id, enabled);
@@ -2980,7 +2999,7 @@ function writeAgentSettings(
     return next;
   });
 
-  const codexPlace = editOwned(home, state, codex, options, (text, place) => {
+  const codexPlace = edit(codex, (text, place) => {
     let next = rememberTomlTable(state, place, text, CODEX_MARKETPLACE, codexMarketplace(marketplace));
     for (const [id, enabled] of desiredPlugins("codex", profiles, takeovers, singleSkillSwitch)) {
       next = rememberTomlTable(state, place, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
@@ -2996,7 +3015,7 @@ function writeAgentSettings(
   }, (place) => assertCodexCopiesOwned(options, state, place, profiles));
 
   const changed: string[] = [];
-  editOwned(home, state, gemini, options, (text, place) => {
+  edit(gemini, (text, place) => {
     let next = text.trim() === "" ? "{}\n" : text;
     for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
       const slug = id.split("@")[0];
@@ -3008,7 +3027,7 @@ function writeAgentSettings(
   }, (place) => confirmAntigravity(path.dirname(place), state, changed));
 
   if (routed.antigravity.off.length > 0 || routed.antigravity.on.length > 0) {
-    editOwned(home, state, geminiSkills, options, (text, place) => {
+    edit(geminiSkills, (text, place) => {
       let next = text.trim() === "" ? "{}\n" : text;
       next = rememberJsonArray(state, place, next, [], "exclude", routed.antigravity.off, routed.antigravity.on);
       for (const folder of routed.antigravity.on) {
@@ -3093,7 +3112,7 @@ function desiredPlugins(
   return desired;
 }
 
-export function discoverTakeovers(homes: Homes, packs: PackRecord[]): StateFile["takeovers"] {
+export function discoverTakeovers(homes: Homes, packs: PackRecord[], read = readIf): StateFile["takeovers"] {
   const found: StateFile["takeovers"] = [];
   const add = (agent: AgentId, pluginId: string) => {
     const name = pluginId.split("@")[0];
@@ -3103,25 +3122,17 @@ export function discoverTakeovers(homes: Homes, packs: PackRecord[]): StateFile[
     if (!pack || found.some((item) => item.agent === agent && item.pluginId === pluginId)) return;
     found.push({ agent, pluginId, packId: pack.id });
   };
-  const settings = readIf(path.join(homes.claude, "settings.json"));
-  if (settings.trim()) {
-    const parsed = JSON.parse(settings) as { enabledPlugins?: Record<string, boolean> };
-    for (const id of Object.keys(parsed.enabledPlugins ?? {})) add("claude", id);
-  }
-  const installed = readIf(path.join(homes.claude, "plugins", "installed_plugins.json"));
-  if (installed.trim()) {
-    const parsed = JSON.parse(installed) as { plugins?: Record<string, unknown> };
-    for (const id of Object.keys(parsed.plugins ?? {})) add("claude", id);
-  }
-  for (const header of tomlTableHeaders(readIf(path.join(homes.codex, "config.toml")))) {
+  const keys = (file: string, key: string) => settingsEdit(file, () => {
+    const text = read(file);
+    return text.trim() ? Object.keys(JSON.parse(text)[key] ?? {}) : [];
+  });
+  for (const id of keys(path.join(homes.claude, "settings.json"), "enabledPlugins")) add("claude", id);
+  for (const id of keys(path.join(homes.claude, "plugins", "installed_plugins.json"), "plugins")) add("claude", id);
+  for (const header of tomlTableHeaders(read(path.join(homes.codex, "config.toml")))) {
     const match = /^\[plugins\."([^"]+)"\]$/.exec(header);
     if (match) add("codex", match[1]);
   }
-  const gemini = readIf(path.join(homes.gemini, "config.json"));
-  if (gemini.trim()) {
-    const parsed = JSON.parse(gemini) as { plugins?: Record<string, unknown> };
-    for (const id of Object.keys(parsed.plugins ?? {})) add("antigravity", id);
-  }
+  for (const id of keys(path.join(homes.gemini, "config.json"), "plugins")) add("antigravity", id);
   return found;
 }
 
@@ -3261,7 +3272,10 @@ function remember(state: StateFile, file: string, pointer: string, before: strin
     return before;
   }
   // The first value is the one from before Packdeck. Later switches only replace what Packdeck last wrote.
-  if (wrote !== undefined) existing.wrote = wrote;
+  if (wrote !== undefined) {
+    existing.wrote = wrote;
+    delete existing.undoHeld;
+  }
   return existing.before;
 }
 
@@ -3699,7 +3713,7 @@ function foreignCodexCopy(book: FileJournal | undefined, codex: string, id: stri
 
 // Restore keeps a previously verified record when it cannot inspect the cache. Undo must keep that same record
 // and its backup for retry; it never promotes a different or previously unverified copy.
-export function undoNativeOwnership(home: string): Pick<StateFile, "files" | "antigravityCopies"> {
+export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies"> {
   const current = loadState(home);
   const files: StateFile["files"] = {};
   for (const [file, book] of Object.entries(current.files)) {
@@ -3711,7 +3725,11 @@ export function undoNativeOwnership(home: string): Pick<StateFile, "files" | "an
       if (copy === UNCHECKED || copy === expected) codexCopies[id] = expected;
     }
     const codexInstalls = Object.keys(codexCopies);
-    if (codexInstalls.length > 0) files[file] = { ...book, entries: [], codexCopies, codexInstalls };
+    // An older set may restore the journal without restoring the settings file. Only settings that Undo
+    // explicitly held still need their Restore entries carried over in that case.
+    const entries = reverting.has(path.resolve(book.path)) ? [] : book.entries.filter((entry) => entry.undoHeld === true);
+    if (codexInstalls.length > 0) files[file] = { ...book, entries, codexCopies, codexInstalls };
+    else if (entries.length > 0) files[file] = { ...book, entries };
   }
   const antigravityCopies = Object.fromEntries(Object.entries(current.antigravityCopies ?? {}).filter(([folder, recorded]) => {
     if (!recorded || typeof recorded.identity !== "string" || typeof recorded.hash !== "string") return false;
