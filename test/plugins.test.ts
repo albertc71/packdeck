@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { newCommandRecord } from "../src/command-records.ts";
 import { openEngine, type EngineOptions } from "../src/engine.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { builtins, loadPlugins, parseChangeSet, PLUGINS_FILE } from "../src/plugins.ts";
@@ -743,6 +744,46 @@ test("Check refuses an active-profile edit when an agent settings path holds a d
   assert.deepEqual(engine.status().profiles.map(({ name }) => name), ["Daily"]);
 });
 
+// Check uses the same settings editor as Apply, without writing its changes.
+test("Check refuses malformed Claude settings before an earlier operation can write", (t) => {
+  const { dir, config, engine } = scratch(t);
+  engine.createProfile("Daily");
+  const file = path.join(config.homes.claude, "settings.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const change = { operations: [{ op: "add", id: "profile:Earlier" }, { op: "switch", id: "profile:Daily", enabled: true }] };
+  for (const text of ['{"enabledPlugins":', '{"enabledPlugins": [], "theme": "light"}']) {
+    fs.writeFileSync(file, text);
+    const before = tree(dir);
+    const check = engine.plugins.check(change);
+    assert.deepEqual(check.refusals.map(({ n }) => n), [2]);
+    assert.match(check.refusals[0].text, /settings\.json was not written/);
+    refusal(() => engine.plugins.apply(change), /refused and nothing changed/);
+    assert.deepEqual(tree(dir), before);
+  }
+});
+
+// Check cannot claim or remove an agent command record; locked Apply still verifies it.
+test("Check refuses an unconfirmed agent command without changing its record", (t) => {
+  const { dir, home, engine } = scratch(t);
+  engine.createProfile("Daily");
+  const record = newCommandRecord(home);
+  const marker = path.join(record, process.platform === "win32" ? "job" : "group");
+  fs.writeFileSync(marker, "");
+  const change = { operations: [{ op: "add", id: "profile:Earlier" }, { op: "switch", id: "profile:Daily", enabled: true }] };
+  const before = tree(dir);
+  const check = engine.plugins.check(change);
+  assert.deepEqual(check.refusals.map(({ n }) => n), [2]);
+  assert.match(check.refusals[0].text, /agent command.*may still be running/);
+  refusal(() => engine.plugins.apply(change), /command.*may still be running/);
+  assert.deepEqual(tree(dir), before);
+  fs.unlinkSync(marker);
+  const stopped = tree(dir);
+  assert.deepEqual(engine.plugins.check(change).refusals, []);
+  assert.deepEqual(tree(dir), stopped);
+  engine.plugins.apply(change);
+  assert.equal(fs.readdirSync(path.join(home, "commands")).length, 0);
+});
+
 // Intent: "names exist or are added earlier ... one refusal refuses the set", for what the profile commands refuse.
 test("check refuses what the apply step would refuse: two skills of one name in a profile", (t) => {
   const { engine } = scratch(t);
@@ -792,6 +833,25 @@ test("Apply refuses a preview when its profile membership or a pack's files chan
   const contentChange = tree(dir);
   refusal(() => engine.plugins.apply(set, next.digest), /differs from what was shown/);
   assert.deepEqual(tree(dir), contentChange);
+});
+
+// The first reversible set can create both the pack and the profiles file that refers to it.
+test("Undo restores a fresh home after importing a pack and creating its first profile", (t) => {
+  const { dir, home, engine } = scratch(t);
+  const draft = engine.stageFolder(path.join(fixtures, "matt"));
+  engine.validateDraft(draft.id, { selection: draft.choices.map(({ code }) => code) });
+  assert.ok(!fs.existsSync(path.join(home, "profiles.json")));
+  const start = tree(dir);
+  const set = engine.plugins.apply({ operations: [
+    { op: "add", id: "pack:matt", draft: draft.id },
+    { op: "add", id: "profile:Daily" },
+    { op: "add-member", profile: "profile:Daily", pack: "pack:matt", skill: "tdd" },
+    { op: "switch", id: "profile:Daily", enabled: true },
+  ] });
+  assert.equal(engine.status().profiles[0].members[0].packId, "matt");
+  assert.equal(engine.status().profiles[0].on, true);
+  engine.plugins.undo(set.id);
+  assert.deepEqual(tree(dir), start);
 });
 
 // Intent: "Undo reverts the newest" without taking work made since: all of it or none.

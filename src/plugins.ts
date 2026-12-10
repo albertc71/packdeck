@@ -605,10 +605,11 @@ export interface Host {
   confirmDraft(draftId: string): string[];
   refreshUndoPlugins(output: string): string[];
   undoOwnership(): Pick<StateFile, "files" | "antigravityCopies">;
-  safeUndoAgentSettings(agent: NonNullable<Target["agentSettings"]>, file: string, text: string): { text: string; held: string[] };
+  safeUndoAgentSettings(agent: NonNullable<Target["agentSettings"]>, file: string, text: string): { text: string; held: string[]; journal?: StateFile["files"][string] };
+  confirmUndoAntigravitySettings(file: string, text: string): void;
   // Why taking some packs away, bringing others back and putting this older profiles.json in place would break something
   // made since the set, or null.
-  undoTrouble(removed: string[], restored: string[], profiles: string | null): string | null;
+  undoTrouble(removed: string[], restored: string[], profiles: string | null | undefined): string | null;
   // What a person should do or know after agent settings went back.
   notices(): string[];
 }
@@ -799,7 +800,7 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
   const copies = path.join(saves(home, entry.id), "before");
   const removed: string[] = [];
   const restored: string[] = [];
-  let profiles: string | null = null;
+  let profiles: string | null | undefined;
   for (const [index, item] of entry.targets.entries()) {
     if (!changed(item)) continue;
     checkWriteRoute(item.path);
@@ -813,7 +814,7 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
     }
     if (item.before !== "-" && item.link === undefined && digest(copy) !== item.before) return `the saved copy of ${item.path} is gone or changed`;
     if (item.pack !== undefined) (item.before === "-" ? removed : restored).push(item.pack);
-    if (path.basename(item.path) === "profiles.json" && item.before !== "-") profiles = fs.readFileSync(copy, "utf8");
+    if (path.resolve(item.path) === path.resolve(home, "profiles.json")) profiles = item.before === "-" ? null : fs.readFileSync(copy, "utf8");
   }
   return host.undoTrouble(removed, restored, profiles);
 }
@@ -825,8 +826,15 @@ function restoreJournal(copy: string | null, native: Pick<StateFile, "files" | "
   for (const [file, nativeBook] of Object.entries(native.files)) {
     const book = (state.files[file] ??= nativeBook);
     book.backup ??= nativeBook.backup;
-    book.codexInstalls = [...new Set([...(book.codexInstalls ?? []), ...(nativeBook.codexInstalls ?? [])])];
-    book.codexCopies = { ...book.codexCopies, ...nativeBook.codexCopies };
+    if (nativeBook.codexInstalls?.length) {
+      book.codexInstalls = [...new Set([...(book.codexInstalls ?? []), ...nativeBook.codexInstalls])];
+      book.codexCopies = { ...book.codexCopies, ...nativeBook.codexCopies };
+    }
+    for (const entry of nativeBook.entries) {
+      const at = book.entries.findIndex(({ pointer }) => pointer === entry.pointer);
+      if (at === -1) book.entries.push(entry);
+      else book.entries[at] = entry;
+    }
   }
   if (Object.keys(native.antigravityCopies ?? {}).length) state.antigravityCopies = { ...state.antigravityCopies, ...native.antigravityCopies };
   return JSON.stringify(state) === before ? undefined : JSON.stringify(state, null, 2) + "\n";
@@ -846,7 +854,6 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
   const historyText = readText(historyPath);
   const earlier = readText(path.join(folder, "history.json"));
   const ownership = host.undoOwnership();
-  const backups = [...new Set(Object.values(ownership.files).flatMap((book) => book.backup ? [book.backup] : []))];
   const effects: string[] = [];
   withPluginWrites(home, () => {
     const copies = path.join(folder, "before");
@@ -860,12 +867,15 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       return copy;
     });
     putBack(entry.targets, copies, (item) => !changed(item) || !item.agentSettings, (item, copy, staged) => {
-      if (item.before === "-") return undefined;
-      const checked = host.safeUndoAgentSettings(item.agentSettings!, item.path, fs.readFileSync(copy, "utf8"));
+      const checked = host.safeUndoAgentSettings(item.agentSettings!, item.path, item.before === "-" ? "" : fs.readFileSync(copy, "utf8"));
       if (checked.held.length === 0) return undefined;
       effects.push(...checked.held);
-      fs.writeFileSync(staged, checked.text, { flag: "wx", mode: fs.statSync(copy).mode });
+      if (checked.journal) ownership.files[checked.journal.path] = checked.journal;
+      const mode = fs.statSync(item.before === "-" ? item.path : copy).mode;
+      fs.writeFileSync(staged, checked.text, { flag: "wx", mode });
       return staged;
+    }, (item, replacement) => {
+      if (item.agentSettings === "antigravity") host.confirmUndoAntigravitySettings(item.path, replacement === undefined ? "" : fs.readFileSync(replacement, "utf8"));
     });
     putBack(entry.targets, copies, (item) => !changed(item) || !(item.journal || item.backups), (item, copy, staged) => {
       if (item.journal) {
@@ -874,6 +884,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
         fs.writeFileSync(staged, text, { flag: "wx" });
         return staged;
       }
+      const backups = [...new Set(Object.values(ownership.files).flatMap((book) => book.backup ? [book.backup] : []))];
       if (backups.length === 0) return undefined;
       if (item.before === "-") fs.mkdirSync(staged);
       else fs.cpSync(copy, staged, { recursive: true, verbatimSymlinks: true });

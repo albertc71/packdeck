@@ -46,7 +46,7 @@ Packdeck checks the whole set before it writes anything:
 - a removal lists what depends on it and where quarantined skills will go back. A changed saved copy or an occupied destination refuses the set;
 - a pack with a standing yes for hooks or tool servers is not removed until you take the yes back (`packdeck parts deny <part-id>`). The Settings switch `Take back a yes before removing a pack` (`packdeck setting withdraw-before-removal on|off`) is on by default; off, Apply takes the yes back as it removes the pack, and the change card and History say Undo will not give it again;
 - a pack from a link goes through the import draft and its checks, and is added only from a draft that is ready;
-- a profile change that writes settings checks the settings paths and existing Codex plugin ownership;
+- a profile change that writes settings checks the settings paths, Claude Code’s settings, existing Codex plugin ownership, and whether an earlier agent command may still be running;
 - one refusal refuses the whole set, with the number of the operation, and no file changes.
 
 A checked set then applies under the library write lock. Packdeck records each of its writes before making it, so it can roll back a failed or interrupted set. The next locked write finishes interrupted recovery or backup deletion before changing anything else. If a file Packdeck wrote has since changed, recovery leaves that file alone and keeps its recovery copy.
@@ -60,7 +60,7 @@ History keeps the last 20 sets (`plugin-history.json`, with their copies in `plu
 Undo puts every file and folder the set changed back to the bytes it had before: the plugin list, the profiles, packs the set added or removed, the import draft an added pack came from, quarantined skills, and, for a set that switched a profile or changed one that is on, the settings journal, the generated plugins, its backups and the agents' settings files. Two exceptions keep consent and Restore intact:
 
 - A withdrawn yes is never given again. Undo restores the pack and profile together. It rebuilds any saved generated plugin that would otherwise contain withdrawn hooks or tool servers, or leaves it out if its profile no longer exists. If a cached native copy still holds those parts, Undo does not turn that copy back on.
-- Packdeck runs native registration after it commits the set in History. Undo does not rerun agent commands in reverse or overwrite settings those commands changed. Packdeck keeps verified install records and their backups for `packdeck restore`, even when a previously verified Codex cache cannot be read. It tells you what to reload.
+- Packdeck runs native registration after it commits the set in History. Undo does not rerun agent commands in reverse or overwrite settings those commands changed. It leaves settings for unverified Antigravity copies alone. Packdeck keeps verified install records and their backups for `packdeck restore`, even if it cannot read an installed copy at the time of Undo. It tells you what to reload.
 
 Undo is all or nothing. It is refused, and writes nothing, when:
 
