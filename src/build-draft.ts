@@ -21,6 +21,8 @@ export type BuildKind = "skill" | "plugin";
 
 export const BUILT_SOURCE = "built with AI";
 export const BUILT_AUTHOR = "Built with AI";
+const COPY_SOURCE = "local copy";
+const COPY_AUTHOR = "Local copy";
 export const REQUEST_CHARS = 4096;
 
 export interface BuildPreview extends ImportDraft {
@@ -59,6 +61,9 @@ export interface ImprovedFrom {
   pack: string;
   // Each file of the original, by path inside its skill folder.
   files: Record<string, string>;
+  initialHash?: string;
+  // The last reply to change the preview away from the local copy. Reviews and identical replies leave it alone.
+  contentReply?: { prompt: string; version: number; send?: AiSend };
 }
 
 // Who started a step: agent true when it may have come from an agent, as every step through the packdeck command may.
@@ -87,6 +92,7 @@ export function agentMadeRefusal(mode: "app" | "typed-name"): string {
 }
 
 export type BuiltWithAi = NonNullable<PackRecord["builtWithAi"]>;
+type AiSend = NonNullable<BuiltWithAi["aiSends"]>[number];
 
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -539,19 +545,33 @@ export function reviewFilesOfBuild(home: string, id: string) {
   return { draft, preview, ...shareFiles(files, shareable) };
 }
 
-// Which AI wrote the saved files: each Send's route, model and request and reply digests. A copy saved with no Send,
-// agent or pasted reply is a local copy and says so, rather than being attributed to an AI.
+function aiSend(item: unknown): AiSend | undefined {
+  const send = item as { route?: string; model?: string; request?: { sha256?: string }; replySha256?: string } | undefined;
+  if (typeof send?.route !== "string" || typeof send.request?.sha256 !== "string" || typeof send.replySha256 !== "string") return undefined;
+  return { route: send.route, ...(typeof send.model === "string" ? { model: send.model } : {}), requestSha256: send.request.sha256, replySha256: send.replySha256 };
+}
+
+function copyAttribution(draft: BuildDraft, hash: string, reply: FilesReply, made: DraftMaker, sent: unknown): ImprovedFrom | undefined {
+  if (!draft.improvedFrom) return undefined;
+  const { contentReply, ...copy } = draft.improvedFrom;
+  if (!draft.preview) return { ...copy, initialHash: hash };
+  if (copy.initialHash === hash) return copy;
+  if (draft.preview.hash === hash) return draft.improvedFrom;
+  const send = aiSend(sent);
+  const sentPrompt = (sent as { request?: { prompt?: { id: string; version: number } } } | undefined)?.request?.prompt;
+  const prompt = sentPrompt?.id ?? (made.marked ? "revise" : reply.fix ? "fix-findings" : promptFor(draft.buildKind));
+  const version = sentPrompt?.version ?? draft.prompts[prompt] ?? getPrompt(prompt).version;
+  return { ...copy, contentReply: { prompt, version, ...(send ? { send } : {}) } };
+}
+
 function sendProvenance(draft: BuildDraft): Pick<BuiltWithAi, "aiSends" | "localCopy"> {
-  const sends = (draft.sends ?? []).flatMap((item) => {
-    const send = item as { route?: string; model?: string; request?: { sha256?: string }; replySha256?: string };
-    return typeof send.route === "string" && typeof send.request?.sha256 === "string" && typeof send.replySha256 === "string"
-      ? [{ route: send.route, ...(typeof send.model === "string" ? { model: send.model } : {}), requestSha256: send.request.sha256, replySha256: send.replySha256 }]
-      : [];
-  });
-  return {
-    ...(sends.length > 0 ? { aiSends: sends } : {}),
-    ...(draft.improvedFrom && sends.length === 0 && draft.rounds <= 1 && draft.agentMade !== true ? { localCopy: true } : {}),
-  };
+  if (draft.improvedFrom) {
+    const reply = draft.improvedFrom.contentReply;
+    if (!reply) return { localCopy: true };
+    return reply.send ? { aiSends: [reply.send] } : {};
+  }
+  const sends = (draft.sends ?? []).map(aiSend).filter((send): send is AiSend => send !== undefined);
+  return sends.length ? { aiSends: sends } : {};
 }
 
 export function confirmBuild(home: string, id: string, confirmation: PersonConfirmation = {}): PackRecord & { builtWithAi: BuiltWithAi } {
@@ -574,12 +594,12 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
     kind: draft.buildKind,
     agents: draft.agents,
     description: preview.description,
-    prompt: prompt.id,
-    promptVersion: draft.prompts[prompt.id] ?? prompt.version,
+    prompt: reply?.prompt ?? prompt.id,
+    promptVersion: reply?.version ?? draft.prompts[prompt.id] ?? prompt.version,
     rounds: draft.rounds,
     built: new Date().toISOString(),
-    ...(draft.agentMade === true ? { agentMade: true } : {}),
-    ...sendProvenance(draft),
+    ...(draft.agentMade === true && !provenance.localCopy ? { agentMade: true } : {}),
+    ...provenance,
     ...(draft.improvedFrom ? { improvedFrom: { name: draft.improvedFrom.name, pack: draft.improvedFrom.pack, mode: draft.improvedFrom.mode } } : {}),
   };
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
@@ -595,7 +615,7 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
       fs.writeFileSync(target, fs.readFileSync(path.join(sourceFiles, ...relative.split("/"))), { flag: "wx" });
     }
     assertChecked(output, preview.hash);
-    const described = describePack(output, preview.packId, BUILT_SOURCE, BUILT_AUTHOR, null, null, null, [], null);
+    const described = describePack(output, preview.packId, provenance.localCopy ? COPY_SOURCE : BUILT_SOURCE, provenance.localCopy ? COPY_AUTHOR : BUILT_AUTHOR, null, null, null, [], null);
     const files = path.join(target, "files");
     pack = {
       ...described,

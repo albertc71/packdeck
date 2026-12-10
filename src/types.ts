@@ -28,7 +28,7 @@ export interface PackRecord {
   // Set only by scanInstalled, for skills registered where they already are on this computer. Packdeck alone
   // writes pack.json, so a source cannot claim it.
   origin?: "installed";
-  // Set only when a build draft is confirmed: the pack's files were written by an AI from Packdeck's build prompt.
+  // Attribution kept when a build, Improve or Fork draft is saved.
   builtWithAi?: {
     kind: "skill" | "plugin";
     agents: AgentId[];
@@ -42,7 +42,7 @@ export interface PackRecord {
     // One entry per Send whose reply the saved files came from: the route, the model and the digests of the request
     // and the reply.
     aiSends?: Array<{ route: string; model?: string; requestSha256: string; replySha256: string }>;
-    // True for a copy of a skill saved with no AI reply and no agent: Packdeck copied it and no AI wrote any file.
+    // True when the saved files match the local copy Packdeck prepared before any AI changes.
     localCopy?: boolean;
     // Set when the pack is a copy of another skill that Improve or Fork started from.
     improvedFrom?: { name: string; pack: string; mode: "improve" | "fork" };
