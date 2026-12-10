@@ -180,11 +180,12 @@ export async function atomicWriteYielding(file: string, contents: string, confir
   const owned = (current: fs.BigIntStats | undefined) => same(directory, stat(parent)) && pending?.isFile() && same(pending, current);
   try {
     await settle?.();
+    // Confirmation can scan the batch, so check the pending file's identity and metadata after it finishes.
+    confirm();
     const current = stat(write.temporary);
     if (!current || !pending || !owned(current) || current.nlink !== 1n || current.ctimeNs !== pending.ctimeNs || current.mtimeNs !== pending.mtimeNs || current.size !== pending.size) {
       throw new Error("Packdeck's pending write or its folder changed before publication");
     }
-    confirm();
     write.publish();
   } catch (error) {
     let clean = false;
