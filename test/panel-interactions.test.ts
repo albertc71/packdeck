@@ -286,6 +286,20 @@ test('restore explains what happens to quarantined folders, hooks, tool servers 
   assert.ok(text.includes('Your library stays intact'), text);
 });
 
+test('Restore confirmation distinguishes agent settings switches from saved copy choices', async t => {
+  const { doc, nav, button } = await setup(t);
+  nav('settings');
+  button('Restore settings').click();
+  const confirmation = button('Confirm restore').closest('[data-slot=card]');
+  assert.ok(confirmation);
+  const shown = confirmation.textContent ?? '';
+  assert.match(shown, /releases skill switches that changed agent settings/);
+  assert.match(shown, /keeps the local enablement choices for saved AI Studio copies/);
+  [...confirmation.querySelectorAll('button')].find((choice) => choice.textContent === 'Cancel')!.click();
+  assert.equal([...doc.querySelectorAll('button')].some((choice) => choice.textContent === 'Confirm restore'), false);
+  assert.ok(button('Restore settings'));
+});
+
 // Removing a pack names each agent copy that still holds a hook or tool server, and the panel shows those lines as its
 // notice rather than dropping them.
 test('removing a pack shows the copies that still hold its parts', async t => {
