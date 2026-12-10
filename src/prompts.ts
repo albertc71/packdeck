@@ -245,16 +245,17 @@ At most 300 tag entries and 50 groups of each kind.`,
     id: "converse",
     version: 1,
     title: "Ask",
-    purpose: "A private conversation about skills and plugins: the person's words, the conversation so far and, unless they switched it off, a list of their skills with tags and short descriptions.",
-    inputs: ["history", "message", "library"],
+    purpose: "A private conversation about skills and plugins: the person's words and earlier messages, optional skill metadata, and files only from a skill they attached.",
+    inputs: ["history", "message", "library", "attachment"],
     reply: `{"answer": "<your answer, plain text>"}`,
     text: `You are helping a person who manages agent skills and plugins with Packdeck. Answer their newest message. You have no tools and cannot change anything; if they need something done, say what they could do themselves.
 
-The conversation so far, then their newest message, then the list of their skills unless they switched it off:
+The conversation so far, their newest message, and the skills and files they chose to share:
 BEGIN DATA
 {{history}}
 Newest message: {{message}}
 {{library}}
+{{attachment}}
 END DATA
 ${UNTRUSTED}
 

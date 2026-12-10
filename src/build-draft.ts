@@ -63,7 +63,7 @@ export interface ImprovedFrom {
   files: Record<string, string>;
   initialHash?: string;
   // The last reply to change the preview away from the local copy. Reviews and identical replies leave it alone.
-  contentReply?: { prompt: string; version: number; send?: AiSend };
+  contentReply?: { prompt: string; version: number; send?: AiSend; requestSha256?: string };
 }
 
 // Who started a step: agent true when it may have come from an agent, as every step through the packdeck command may.
@@ -72,6 +72,7 @@ export interface DraftMaker {
   // A revise reply must be marked "fix": true, so it can only rewrite the skill files the request showed and never
   // replace the name or a plugin's unseen parts through the whole-build path.
   marked?: boolean;
+  reviewedRevise?: { sha256: string; version: number };
 }
 
 // Saving an agent-made build draft needs a person: the desktop app's Save, or, when the app's Settings allow it, a
@@ -560,15 +561,15 @@ function copyAttribution(draft: BuildDraft, hash: string, reply: FilesReply, mad
   const send = aiSend(sent);
   const sentPrompt = (sent as { request?: { prompt?: { id: string; version: number } } } | undefined)?.request?.prompt;
   const prompt = sentPrompt?.id ?? (made.marked ? "revise" : reply.fix ? "fix-findings" : promptFor(draft.buildKind));
-  const version = sentPrompt?.version ?? draft.prompts[prompt] ?? getPrompt(prompt).version;
-  return { ...copy, contentReply: { prompt, version, ...(send ? { send } : {}) } };
+  const version = sentPrompt?.version ?? made.reviewedRevise?.version ?? draft.prompts[prompt] ?? getPrompt(prompt).version;
+  return { ...copy, contentReply: { prompt, version, ...(send ? { send } : made.reviewedRevise ? { requestSha256: made.reviewedRevise.sha256 } : {}) } };
 }
 
-function sendProvenance(draft: BuildDraft): Pick<BuiltWithAi, "aiSends" | "localCopy"> {
+function replyProvenance(draft: BuildDraft): Pick<BuiltWithAi, "aiSends" | "localCopy" | "requestSha256"> {
   if (draft.improvedFrom) {
     const reply = draft.improvedFrom.contentReply;
     if (!reply) return { localCopy: true };
-    return reply.send ? { aiSends: [reply.send] } : {};
+    return reply.send ? { aiSends: [reply.send] } : reply.requestSha256 ? { requestSha256: reply.requestSha256 } : {};
   }
   const sends = (draft.sends ?? []).map(aiSend).filter((send): send is AiSend => send !== undefined);
   return sends.length ? { aiSends: sends } : {};

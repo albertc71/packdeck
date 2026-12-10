@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, apply, clashes, grokConfigFile, grokCustodyOf, grokPluginTargets, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsChecker, pluginOutput, profileSettingsFiles, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
-import { configHarnessesForRoot, defaultHomes, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, routeLeaf, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { HARNESSES, harnessReports } from "./harnesses.ts";
@@ -165,10 +165,13 @@ export function openEngine(options: EngineOptions) {
     return files.locked(signal, () => operation(files));
   };
   // The caller holds that lock.
-  const requestFrom = (files: ReturnType<typeof transcripts>, input: { conversation: string | null; text: string; library: boolean }, signal?: AbortSignal) => {
-    // Listing the library may update its pack records, so that part alone takes the library's write lock.
-    const names = input.library ? withWriteLock(options.home, () => libraryListing(options.home, engine.organizerSkills(), CONVERSATION_LIMITS.libraryNames)) : null;
-    return converseRequest(files, options.home, input.conversation, input.text, names, signal);
+  const requestFrom = (files: ReturnType<typeof transcripts>, input: ConverseInput, signal?: AbortSignal) => {
+    const skills = input.library || input.attachment !== undefined ? engine.organizerSkills() : [];
+    const names = input.library ? libraryListing(options.home, skills, CONVERSATION_LIMITS.libraryNames) : null;
+    const attached = input.attachment === undefined ? undefined : skills.find((item) => item.key === input.attachment);
+    if (input.attachment !== undefined && !attached?.boundary) throw new PackdeckError("the attached skill is no longer in the library; choose it again");
+    const attachment = attached?.boundary ? { directory: attached.directory, boundary: attached.boundary } : undefined;
+    return converseRequest(files, options.home, input.conversation, input.text, names, attachment, signal);
   };
   // Opened only by the routes that keep a Packdeck sign-in or folder: Claude Code answers on its own sign-in,
   // whatever the state of Packdeck's accounts folder.
@@ -404,10 +407,23 @@ export function openEngine(options: EngineOptions) {
     organizerSkills(): OrganizerSkill[] {
       const tags = loadTags(options.home);
       const skills = new Map<string, OrganizerSkill>();
-      const roots = new Map(options.homes.skillRoots.map((root) => [root.id, root.path]));
-      for (const item of engine.installed()) {
-        const boundary = roots.get(item.rootId);
-        if (boundary) skills.set(item.key, { key: item.key, name: item.name, harnesses: item.harnesses, directory: item.directory, boundary, tags: tags[item.key] ?? [] });
+      const quarantine = loadQuarantine(options.home);
+      const disabled = path.join(options.home, "disabled");
+      for (const root of options.homes.skillRoots) {
+        const packId = `installed:${root.id}`;
+        const harnesses = root.harnesses ?? harnessesForRoot(root.id);
+        for (const item of discoverOrganizerSkills(root.path)) {
+          const key = `${packId}:${item.relativePath}`;
+          skills.set(key, { key, name: item.name, harnesses, directory: item.directory, boundary: root.path, tags: tags[key] ?? [] });
+        }
+        for (const item of quarantine) {
+          if (item.rootId !== root.id || item.packId !== packId || item.isSymlink) continue;
+          const key = `${packId}:${item.relativePath}`;
+          const expected = path.join(disabled, root.id, item.relativePath);
+          if (!skills.has(key) && item.quarantinePath === expected && routeLeaf(expected, disabled)?.isDirectory()) {
+            skills.set(key, { key, name: item.name, harnesses, directory: expected, boundary: disabled, tags: tags[key] ?? [] });
+          }
+        }
       }
       const library = libraryRoot(options.home);
       for (const pack of loadPacks(options.home)) {
@@ -445,8 +461,7 @@ export function openEngine(options: EngineOptions) {
     async organizerSend(input: { agent: string; sha256: string; snapshot: string; page?: number; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
-      // The request is read under the library lock, as the preview is, because reading it scans installed skills; the
-      // lock is never held across the call.
+      // Compare against one library snapshot at each boundary, without holding the write lock across the call.
       const shown = () => {
         const request = withWriteLock(options.home, () => engine.organizerReshown(input.page ?? 0, "read the new request and send it"));
         if (request.sha256 !== input.sha256 || request.snapshot !== input.snapshot) throw new PackdeckError("the library changed since the request was shown; read the new request and send it");
@@ -477,18 +492,18 @@ export function openEngine(options: EngineOptions) {
       forget: (id: string) => forgetConversation(transcripts(), id),
       remove: (id: string) => deleteConversation(transcripts(), id),
     },
-    converseRequest(input: { conversation: string | null; text: string; library: boolean }, signal?: AbortSignal) {
+    converseRequest(input: ConverseInput, signal?: AbortSignal) {
       return withTranscripts((files) => requestFrom(files, input, signal), signal);
     },
     // A pasted answer is accepted only for the request that was shown, so the kept exchange is the one the person read.
-    converseReply(input: { conversation: string | null; text: string; library: boolean; sha256: string; reply: unknown }) {
+    converseReply(input: ConverseInput & { sha256: string; reply: unknown }) {
       return withTranscripts(async (files) => {
         const request = await requestFrom(files, input);
         if (request.sha256 !== input.sha256) throw new PackdeckError("the conversation changed since the request was shown; read the new request and paste its reply");
         return keepExchange(files, input.conversation, input.text, parseConverseReply(input.reply), { sha256: request.sha256, promptVersion: request.prompt.version });
       });
     },
-    async converseSend(input: { agent: string; conversation: string | null; text: string; library: boolean; sha256: string; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void }) {
+    async converseSend(input: ConverseInput & { agent: string; sha256: string; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void }) {
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
       const asShown = (request: Awaited<ReturnType<typeof requestFrom>>) => {

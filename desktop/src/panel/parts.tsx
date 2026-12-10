@@ -24,7 +24,8 @@ export function builtTitle(built: NonNullable<Pack["builtWithAi"]>): string {
   if (built.localCopy) return "Copied locally by Packdeck without AI changes"
   const last = built.improvedFrom ? built.aiSends?.[0] : undefined
   const prompt = `Written using Packdeck's ${built.prompt} prompt, version ${built.promptVersion}`
-  return last ? `${prompt} · ${last.route}${last.model ? ` · ${last.model}` : ""} · Request SHA-256 ${last.requestSha256}` : prompt
+  if (last) return `${prompt} · ${last.route}${last.model ? ` · ${last.model}` : ""} · Request SHA-256 ${last.requestSha256}`
+  return built.requestSha256 ? `${prompt} · Pasted reply · Request SHA-256 ${built.requestSha256}` : prompt
 }
 
 export function PackBadge({ pack }: { pack: Pack }) {

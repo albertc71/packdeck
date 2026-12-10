@@ -22,21 +22,23 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const standIn = path.join(here, "claude-stand-in.ts");
 const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
-function workspace(t: import("node:test").TestContext) {
+function workspace(t: import("node:test").TestContext, installedRoot?: "claude" | "cursor") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-improve-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
-  const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] };
+  const claudeHome = path.join(root, "claude");
+  const installed = path.join(root, installedRoot ?? "claude", "skills");
+  const homes = { packdeck: path.join(root, "library"), claude: claudeHome, codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: installedRoot ? [{ id: installedRoot, path: installed }] : [] };
   const replyFile = path.join(root, "reply.txt");
   const env = { ...process.env, CLAUDE_STAND_IN: "signed-in", CLAUDE_STAND_IN_RECORD: path.join(root, "claude-run.json"), CLAUDE_STAND_IN_REPLY_FILE: replyFile };
   const claude = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", standIn], env };
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome: path.join(root, "accounts"), claude });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: installedRoot ? [installed] : [], registerWithCli: false, accountsHome: path.join(root, "accounts"), claude });
   // Adds a folder of skills to the library as a pack and answers its pack id.
   const addPack = (folder: string) => {
     const staged = engine.stageFolder(folder);
     engine.validateDraft(staged.id, { selection: staged.choices.map((choice) => choice.code) });
     return (engine.confirmDraft(staged.id) as { id: string }).id;
   };
-  return { root, engine, replyFile, addPack };
+  return { root, engine, replyFile, addPack, installed };
 }
 
 const skillDir = (engine: ReturnType<typeof openEngine>, pack: string, name: string) =>
@@ -232,6 +234,39 @@ test("the Library Organizer sends names, bounded descriptions and fingerprints, 
   assert.deepEqual(sendableAgents({ prompt: "organize", draft: "organize" }).sort(), ["claude", "codex", "grok"]);
 });
 
+// Intent: Organizer and Ask only read within the scope of the local library and managed skill roots.
+test("Ask and Organizer inventory never opens a skill through a linked installed folder", async (t) => {
+  const { root, engine, installed } = workspace(t, "claude");
+  const outside = path.join(root, "other-library");
+  fs.mkdirSync(installed, { recursive: true });
+  fs.cpSync(path.join(here, "fixtures", "pstack", "skills"), outside, { recursive: true });
+  const linked = path.join(installed, "linked-library");
+  fs.symlinkSync(outside, linked, "junction");
+  const open = t.mock.method(fs, "openSync");
+  const request = engine.organizerRequest();
+  const ask = await engine.converseRequest({ conversation: null, text: "Which skills are available?", library: true });
+  assert.deepEqual(open.mock.calls.map(({ arguments: [file] }) => file).filter((file) => typeof file === "string" && (file.startsWith(linked + path.sep) || file.startsWith(outside + path.sep))), []);
+  assert.equal(request.skills, 0);
+  assert.equal(ask.library, 0);
+});
+
+// Intent: the whole-library audit includes ordinary skills that Packdeck moved into managed quarantine.
+test("Organizer keeps a managed quarantined skill eligible for tagging and the local audit", (t) => {
+  const { engine, installed } = workspace(t, "cursor");
+  const fixture = path.join(here, "fixtures", "matt", "skills", "tdd");
+  fs.cpSync(fixture, path.join(installed, "tdd"), { recursive: true });
+  const before = engine.organizerRequest();
+  assert.deepEqual(before.keys, ["installed:cursor:tdd"]);
+  engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "tdd", harness: "cursor", enabled: false });
+  assert.equal(fs.existsSync(path.join(installed, "tdd")), false);
+  const after = engine.organizerRequest();
+  assert.deepEqual(after.keys, before.keys);
+  assert.equal(after.unaudited, 0);
+  const fingerprint = before.prompt.text.match(/"fingerprint":"([0-9a-f]{16})"/)?.[1];
+  assert.ok(fingerprint);
+  assert.ok(after.prompt.text.includes(`"fingerprint":"${fingerprint}"`));
+});
+
 // Intent: the approved Ask flow: a private conversation that remembers, every request read first, kept until deleted; Forget only leaves earlier messages out of later requests.
 test("Ask keeps each question and answer, shows the conversation so far in the next request, binds a Send to its sha256 and forgets on request", async (t) => {
   const { engine, replyFile, addPack } = workspace(t);
@@ -269,6 +304,28 @@ test("Ask keeps each question and answer, shows the conversation so far in the n
   await engine.conversations.remove(sent.conversation.id);
   assert.deepEqual((await engine.conversations.list()), []);
   assert.deepEqual(sendableAgents({ prompt: "converse", draft: "converse" }).sort(), ["claude", "codex", "grok"]);
+});
+
+// Intent: the approved Ask plan shares skill files only from the selected attachment, in the reviewed request.
+test("Ask previews only the attached skill and refuses a reply after its files change", async (t) => {
+  const { engine, addPack } = workspace(t);
+  const pack = addPack(path.join(here, "fixtures", "matt"));
+  const skill = skillDir(engine, pack, "tdd");
+  const notes = "# Running the tests\n\nRun the smallest regression test first.\n";
+  fs.writeFileSync(path.join(skill.directory, "notes.md"), notes);
+  fs.writeFileSync(path.join(skill.directory, ".env"), "APP_MODE=development\n");
+  const question = { conversation: null, text: "How should I follow these test notes?", library: false };
+  const unattached = await engine.converseRequest(question);
+  assert.doesNotMatch(unattached.prompt.text, /smallest regression test first/);
+  const input = { ...question, attachment: `${pack}:${skill.relativePath ?? skill.name}` };
+  const attached = await engine.converseRequest(input);
+  assert.deepEqual(attached.shared.map((file) => file.path).sort(), ["SKILL.md", "notes.md"]);
+  assert.match(attached.prompt.text, /smallest regression test first/);
+  assert.doesNotMatch(attached.prompt.text, /grill-with-docs|APP_MODE=development/);
+  assert.equal(attached.sha256, sha(attached.prompt.text));
+  fs.writeFileSync(path.join(skill.directory, "notes.md"), notes.replace("first", "last"));
+  await assert.rejects(engine.converseReply({ ...input, sha256: attached.sha256, reply: { answer: "Run the smallest test first." } }), /changed since the request was shown/);
+  assert.deepEqual(await engine.conversations.list(), []);
 });
 
 // Intent: the approved plan keeps Ask threads private, and the review of this change asked that the private boundary

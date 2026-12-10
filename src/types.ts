@@ -42,6 +42,8 @@ export interface PackRecord {
     // One entry per Send whose reply the saved files came from: the route, the model and the digests of the request
     // and the reply.
     aiSends?: Array<{ route: string; model?: string; requestSha256: string; replySha256: string }>;
+    // For a pasted Revise reply that wrote the saved copy, Packdeck knows the reviewed request, not the route.
+    requestSha256?: string;
     // True when the saved files match the local copy Packdeck prepared before any AI changes.
     localCopy?: boolean;
     // Set when the pack is a copy of another skill that Improve or Fork started from.

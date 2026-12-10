@@ -105,6 +105,12 @@ function signInSessions(engine: Engine) {
 type ReplyKind = "reply" | "security" | "compatibility";
 
 // The panel always sends back the snapshot of the request it showed, so a reply or Apply never lands on other targets.
+type AskInput = { conversation?: string | null; text: string; library?: boolean; attachment?: string };
+
+function askInput({ conversation, text, library, attachment }: AskInput) {
+  return { conversation: conversation ?? null, text, library: library === true, attachment };
+}
+
 function needSnapshot(value: unknown): string {
   if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) throw new PackdeckError("the request needs the snapshot it was shown with");
   return value;
@@ -307,12 +313,12 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.ask.get": ({ id }: { id: string }) => engine.conversations.get(id),
     "packdeck.ask.forget": ({ id }: { id: string }) => engine.conversations.forget(id),
     "packdeck.ask.delete": ({ id }: { id: string }) => engine.conversations.remove(id),
-    "packdeck.ask.request": async ({ conversation, text, library }: { conversation?: string | null; text: string; library?: boolean }) =>
-      ({ ...(await engine.converseRequest({ conversation: conversation ?? null, text, library: library === true })), sendable: sendableAgents({ prompt: "converse", draft: "converse" }) }),
-    "packdeck.ask.reply": ({ conversation, text, library, request, reply }: { conversation?: string | null; text: string; library?: boolean; request: string; reply: unknown }) =>
-      engine.converseReply({ conversation: conversation ?? null, text, library: library === true, sha256: request, reply }),
-    "packdeck.ask.send": async ({ agent, conversation, text, library, request, model, send }: { agent: string; conversation?: string | null; text: string; library?: boolean; request: string; model?: string; send?: string }) =>
-      tracked((signal) => engine.converseSend({ agent, conversation: conversation ?? null, text, library: library === true, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
+    "packdeck.ask.request": async (input: AskInput) =>
+      ({ ...(await engine.converseRequest(askInput(input))), sendable: sendableAgents({ prompt: "converse", draft: "converse" }) }),
+    "packdeck.ask.reply": ({ request, reply, ...input }: AskInput & { request: string; reply: unknown }) =>
+      engine.converseReply({ ...askInput(input), sha256: request, reply }),
+    "packdeck.ask.send": async ({ agent, request, model, send, ...input }: AskInput & { agent: string; request: string; model?: string; send?: string }) =>
+      tracked((signal) => engine.converseSend({ ...askInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
         .finally(() => { if (send !== undefined) stages.delete(send); }),
     "packdeck.organize.apply": ({ picks, request, page, snapshot }: { picks: Array<{ key: string; add: string[] }>; request: string; page?: number; snapshot: string }) => engine.organizerApply(picks, request, page ?? 0, needSnapshot(snapshot)),
     "packdeck.draft.import":({ source, entry }: { source: string; entry?: string }) => imports.start(source, entry),

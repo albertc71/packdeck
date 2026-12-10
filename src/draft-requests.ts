@@ -509,6 +509,78 @@ export function shareFiles(root: string, relatives: string[]): { shared: SharedF
   return { shared, omitted };
 }
 
+const ATTACHMENT_BYTES = 128 * 1024;
+const ATTACHMENT_ENTRIES = 512;
+const ATTACHMENT_DEPTH = 8;
+
+export function shareSkillFiles(root: string, boundary: string, signal?: AbortSignal): { shared: SharedFile[]; omitted: Omitted[] } {
+  const rejected = new PackdeckError("the attached skill is not a readable plain folder or changed while being read; choose it again");
+  const shared: SharedFile[] = [], omitted: Omitted[] = [];
+  const observed = new Map<string, fs.BigIntStats>();
+  const buffer = Buffer.alloc(ATTACHMENT_BYTES + 1);
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let bytes = 0, entries = 0;
+  const visit = (folder: string, parents: string[]) => {
+    const before = routeLeaf(folder, boundary);
+    if (!before?.isDirectory()) throw rejected;
+    observed.set(folder, before);
+    const dir = fs.opendirSync(folder);
+    try {
+      if (!sameEntry(before, routeLeaf(folder, boundary))) throw rejected;
+      const children: fs.Dirent[] = [];
+      for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+        signal?.throwIfAborted();
+        if (++entries > ATTACHMENT_ENTRIES) throw new PackdeckError(`the attached skill has more than ${ATTACHMENT_ENTRIES} entries`);
+        if (entry.name !== ".git") children.push(entry);
+      }
+      // Give the entry point the first use of the shared byte budget, then use a stable file order on every preview.
+      children.sort((a, b) => Number(b.name === "SKILL.md") - Number(a.name === "SKILL.md") || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const entry of children) {
+        signal?.throwIfAborted();
+        const names = [...parents, entry.name];
+        const relative = names.join("/");
+        const leave = (reason: string) => omitted.push({ path: maskedPath(relative), reason });
+        const full = path.join(folder, entry.name);
+        if (credentialName(relative) || credentialIn(relative)) { leave("a name that may hold credentials"); continue; }
+        if (entry.isDirectory() && names.length <= ATTACHMENT_DEPTH) { visit(full, names); continue; }
+        if (!entry.isFile()) { leave(entry.isDirectory() ? "folder is too deep" : "not a plain file"); continue; }
+        const seen = routeLeaf(full, boundary);
+        if (!seen?.isFile() || seen.nlink !== 1n) { leave("not a plain file"); continue; }
+        if (seen.size > BigInt(ATTACHMENT_BYTES - bytes)) { leave("over the attachment size limit"); continue; }
+        observed.set(full, seen);
+        const count = readPlain(full, boundary, seen, (fd) => {
+          let offset = 0;
+          const limit = ATTACHMENT_BYTES - bytes + 1;
+          while (offset < limit) {
+            const n = fs.readSync(fd, buffer, offset, limit - offset, null);
+            if (!n) break;
+            offset += n;
+          }
+          return offset;
+        });
+        bytes += count;
+        if (bytes > ATTACHMENT_BYTES) throw rejected;
+        let text: string;
+        try { text = decoder.decode(buffer.subarray(0, count)); } catch { leave("not UTF-8 text"); continue; }
+        if (text.includes("\0")) { leave("not text"); continue; }
+        if (credentialIn(text, relative)) { leave("looks like it holds a credential"); continue; }
+        if (ambiguousPathIn(text)) { leave(AMBIGUOUS_PATH); continue; }
+        shared.push({ path: relative, text });
+      }
+    } finally { dir.closeSync(); }
+  };
+  try {
+    visit(root, []);
+    if ([...observed].some(([place, seen]) => !sameEntry(seen, routeLeaf(place, boundary)))) throw rejected;
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof PackdeckError) throw error;
+    throw rejected;
+  }
+  if (!shared.some((file) => file.path === "SKILL.md")) throw new PackdeckError("the attached skill has no shareable SKILL.md");
+  return { shared: shared.sort((a, b) => a.path.localeCompare(b.path)), omitted: omitted.sort((a, b) => a.path.localeCompare(b.path)) };
+}
+
 export function agentLabels(agents: AgentId[]): string {
   return AGENTS.filter((agent) => agents.includes(agent.id)).map((agent) => agent.label).join(", ");
 }
