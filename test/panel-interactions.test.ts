@@ -12,6 +12,7 @@ import { createPanelRequests } from '../src/panel-requests.ts';
 import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from '../src/claude-code.ts';
 import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS } from '../src/accounts.ts';
+import { skillsConfigValue } from '../src/toml-edit.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -2154,9 +2155,68 @@ test('Ask shows the request with the conversation so far, sends it, keeps the an
   assert.deepEqual(await requests['packdeck.ask.list'](), []);
   await tick();
 });
-// Intent: the README's promise that Ask says why when its storage is refused, raised by the review of this change:
-// a refused list must not look like a person with no conversations.
-test('Ask says why when it may not read the conversations instead of showing none', async t => {
+test('Ask clears a pasted preview after the conversation is deleted, but keeps it after a malformed reply', async t => {
+  const { requests, doc, button, nav, until, type } = await studioWith(t, undefined, withReplyFile);
+  const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
+  const input = { text: 'Where do I set tags?', library: false };
+  const shown = await requests['packdeck.ask.request'](input);
+  const kept = await requests['packdeck.ask.reply']({ ...input, request: shown.sha256, reply: { answer: 'In the Inspector.' } });
+  nav('studio');
+  button('Ask').click();
+  await wait('retained conversation is listed', () => [...doc.querySelectorAll('button')].some(node => node.textContent === input.text));
+  button(input.text).click();
+  await wait('the conversation is open and ready', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('In the Inspector.') && !button('New conversation').disabled);
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label="Your question"]')!, 'Can I remove a tag?');
+  button('Show request').click();
+  await wait('the request is ready', () => doc.querySelector('[aria-label="Request text"]') && !button('Keep reply').disabled);
+  const paste = () => doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!;
+  type(paste(), '{"extra":"not an Ask reply"}');
+  button('Keep reply').click();
+  await wait('the malformed reply is refused without discarding it', () => doc.querySelector('#messages .error')?.textContent?.includes('invalid reply'));
+  assert.equal(paste().value, '{"extra":"not an Ask reply"}');
+  type(paste(), '{"answer":"Untick the tag."}');
+  await requests['packdeck.ask.delete']({ id: kept.id });
+  button('Keep reply').click();
+  await wait('the disappeared thread is reported', () => doc.querySelector('#messages .error')?.textContent?.includes('no such conversation'));
+  assert.equal(Boolean(doc.querySelector('[aria-label=Request]')), false, 'the departed conversation cannot still be copied or sent');
+  assert.deepEqual(await requests['packdeck.ask.list'](), []);
+});
+
+test('an Ask suggestion button identifies and changes exactly one of two same-name Codex skills', async t => {
+  const installed = (dir: string) => path.join(dir, 'codex', 'skills');
+  const { requests, doc, dir, button, nav, until, type } = await studioWith(t, undefined, (dir) => {
+    for (const folder of ['personal-tdd', 'team-tdd']) fs.cpSync(path.join(fixtures, 'matt', 'skills', 'tdd'), path.join(installed(dir), folder), { recursive: true });
+    const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [{ id: 'codex', path: installed(dir) }] };
+    return { homes, agy: () => null };
+  });
+  const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
+  const text = 'Can I turn off my personal copy of tdd?';
+  const first = await requests['packdeck.ask.request']({ text, library: true });
+  const ids = [...first.prompt.text.matchAll(/^tdd:.*\[can switch off: (s-[0-9a-f]{24})\]$/gm)].map(([, id]) => id);
+  assert.equal(new Set(ids).size, 2);
+  const settings = ['claude/settings.json', 'codex/config.toml', 'gemini/config.json', 'gemini/skills.json'];
+  const snapshot = () => settings.map((name) => fs.readFileSync(path.join(dir, name), 'utf8'));
+  const before = snapshot();
+  nav('studio');
+  button('Ask').click();
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label="Your question"]')!, text);
+  button('Show request').click();
+  await wait('the reviewed request is ready', () => doc.querySelector('[aria-label="Request text"]') && !button('Keep reply').disabled);
+  assert.equal(doc.querySelector('[aria-label="Request text"]')!.textContent, first.prompt.text);
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify({ answer: 'Pick the personal copy.', suggestions: ids.map((skill) => ({ action: 'switch-off', skill })) }));
+  button('Keep reply').click();
+  const consent = 'Switch off tdd in Codex (codex: personal-tdd)';
+  await wait('the personal switch button is ready', () => [...doc.querySelectorAll('button')].some((node) => node.textContent === consent && !node.disabled));
+  assert.deepEqual(snapshot(), before);
+  button(consent).click();
+  await wait('the conversation confirms the switch', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('tdd · switched off'));
+  const after = snapshot();
+  assert.equal(skillsConfigValue(after[1], path.join(installed(dir), 'personal-tdd', 'SKILL.md')), 'false');
+  assert.equal(skillsConfigValue(after[1], path.join(installed(dir), 'team-tdd', 'SKILL.md')), 'absent');
+  assert.deepEqual([after[0], ...after.slice(2)], [before[0], ...before.slice(2)]);
+});
+
+test('Ask says why when it may not read conversations (the documented storage boundary)', async t => {
   const { doc, dir, button, nav, until } = await studioWith(t, undefined, withReplyFile);
   // A folder made the ordinary way keeps the access it inherits, which Packdeck refuses to use.
   fs.mkdirSync(path.join(dir, 'accounts'));

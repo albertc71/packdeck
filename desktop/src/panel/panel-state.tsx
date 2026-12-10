@@ -80,7 +80,7 @@ export type State = {
   lastSend: { at: number; route: string } | null
 }
 
-export type AskMessage = { role: "you" | "ai"; at: number; text: string; route?: string; suggestions?: Array<{ id: string; name: string; harness: HarnessId; decision?: "switch-off" | "keep" }> }
+export type AskMessage = { role: "you" | "ai"; at: number; text: string; route?: string; suggestions?: Array<{ id: string; name: string; harness: HarnessId; location?: string; decision?: "switch-off" | "keep" | "unconfirmed" }> }
 export type AskConversation = { id: string; title: string; leftOut?: number; messages: AskMessage[] }
 type AskSummary = { id: string; title: string; updatedAt: number; messages: number }
 export type AskRequest = { sha256: string; bytes: number; history: number; library: number; sendable: string[]; prompt: { id: string; version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
@@ -430,10 +430,16 @@ function usePanelState() {
       const { send, stopPolling, routeUsed } = beginSend("ask", route)
       const done: Partial<State> = {}
       let conversation: AskConversation | undefined
+      let stale = false
       try {
         const result = await request("packdeck.ask.send", { agent: route.agent, conversation: current?.id ?? null, text, library, attachment: attachment || undefined, request: shown.sha256, send })
-        conversation = result.conversation
-        done.notice = `Sent to ${route.label}. The answer was kept in this conversation.`
+        if (result.status === "stale-preview") {
+          stale = true
+          done.error = result.message
+        } else {
+          conversation = result.conversation
+          done.notice = `Sent to ${route.label}. The answer was kept in this conversation.`
+        }
       } catch (error) {
         const message = (error as Error)?.message || String(error)
         if (cancelled.current.has(send) && /^Send cancelled\b/.test(message)) done.notice = `Send to ${route.label} cancelled. Nothing was kept.`
@@ -443,7 +449,7 @@ function usePanelState() {
         set((s) => {
           const { ask: _, ...rest } = s.sending
           const kept = conversation ? { ask: { ...s.ask, current: conversation, shown: null, text: "", attachment: "", pasted: "" }, ...routeUsed(s) }
-            : /changed since the request was shown|attached skill is no longer/.test(done.error ?? "") ? { ask: { ...s.ask, shown: null, pasted: "" } } : {}
+            : stale && s.ask.shown === shown ? { ask: { ...s.ask, shown: null, pasted: "" } } : {}
           return { ...done, ...kept, sending: rest }
         })
       }

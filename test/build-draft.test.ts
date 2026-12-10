@@ -126,8 +126,7 @@ test("a build draft returns its whole build prompt, saves the checked reply and 
   assert.equal(engine.status().profiles[0].on, true);
 });
 
-// Intent: the approved AI Studio plan credits the reply that wrote the copy, never a review or a superseded reply.
-test("saved Improve and Fork copies attribute only the reply that produced their current files", (t) => {
+test("saved Improve and Fork copies attribute only the reply that produced their current files (approved AI Studio plan)", (t) => {
   const { dir, env, engine } = workspace(t);
   const source = path.join(dir, RELEASE_NOTES.name);
   fs.mkdirSync(source);
@@ -176,8 +175,7 @@ test("saved Improve and Fork copies attribute only the reply that produced their
   assert.deepEqual(improved.builtWithAi.aiSends, [{ route: final.route, model: final.model, requestSha256: final.request.sha256, replySha256: final.replySha256 }]);
 });
 
-// Intent: a saved AI-assisted copy keeps the verified request digest without inventing a route for a pasted reply.
-test("a saved copy credits the verified pasted Revise request without naming a provider", (t) => {
+test("a saved copy credits the verified pasted Revise request without naming a provider (approved AI Studio plan)", (t) => {
   const { dir, env, engine } = workspace(t);
   const source = path.join(dir, RELEASE_NOTES.name);
   fs.mkdirSync(source);

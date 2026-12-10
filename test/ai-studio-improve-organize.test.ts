@@ -15,14 +15,16 @@ import { sendableAgents } from "../src/ai-runner.ts";
 import { antigravityAllows } from "../src/antigravity.ts";
 import { openEngine } from "../src/engine.ts";
 import { boundedFingerprint, organizerRequest, parseOrganizerReply } from "../src/organizer.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
 import { lineDiff, splitLines } from "../src/line-diff.ts";
 import { loadTags } from "../src/store.ts";
+import { skillsConfigValue } from "../src/toml-edit.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const standIn = path.join(here, "claude-stand-in.ts");
 const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
-function workspace(t: import("node:test").TestContext, installedRoot?: "claude" | "cursor") {
+function workspace(t: import("node:test").TestContext, installedRoot?: "claude" | "codex" | "cursor") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-improve-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const claudeHome = path.join(root, "claude");
@@ -31,7 +33,7 @@ function workspace(t: import("node:test").TestContext, installedRoot?: "claude" 
   const replyFile = path.join(root, "reply.txt");
   const env = { ...process.env, CLAUDE_STAND_IN: "signed-in", CLAUDE_STAND_IN_RECORD: path.join(root, "claude-run.json"), CLAUDE_STAND_IN_REPLY_FILE: replyFile };
   const claude = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", standIn], env };
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: installedRoot ? [root] : [], registerWithCli: false, accountsHome: path.join(root, "accounts"), claude });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: installedRoot ? [root] : [], registerWithCli: false, accountsHome: path.join(root, "accounts"), claude, agy: () => null });
   // Adds a folder of skills to the library as a pack and answers its pack id.
   const addPack = (folder: string) => {
     const staged = engine.stageFolder(folder);
@@ -267,16 +269,26 @@ test("Organizer keeps a managed quarantined skill eligible for tagging and the l
   assert.ok(after.prompt.text.includes(`"fingerprint":"${fingerprint}"`));
 });
 
+test("Ask’s approved library opt-out excludes actual skill names, descriptions and tags", async (t) => {
+  const { engine, addPack } = workspace(t);
+  const pack = addPack(path.join(here, "fixtures", "matt"));
+  const skill = skillDir(engine, pack, "tdd");
+  engine.setTags(`${pack}:${skill.relativePath ?? skill.name}`, ["regression-testing"]);
+  const input = { conversation: null, text: "How do I tag my skills?" };
+  const listed = await engine.converseRequest({ ...input, library: true });
+  const tdd = listed.prompt.text.split("\n").find((line) => /^tdd \[regression-testing\]: \S/.test(line));
+  assert.ok(tdd);
+  const omitted = await engine.converseRequest({ ...input, library: false });
+  assert.doesNotMatch(omitted.prompt.text, /\btdd\b|grill-with-docs|regression-testing/);
+  assert.equal(omitted.prompt.text.includes(tdd.slice(tdd.indexOf(": ") + 2)), false);
+});
+
 // Intent: the approved Ask flow: a private conversation that remembers, every request read first, kept until deleted; Forget only leaves earlier messages out of later requests.
 test("Ask keeps each question and answer, shows the conversation so far in the next request, binds a Send to its sha256 and forgets on request", async (t) => {
-  const { engine, replyFile, addPack } = workspace(t);
-  addPack(path.join(here, "fixtures", "matt"));
+  const { engine, replyFile } = workspace(t);
   const first = await engine.converseRequest({ conversation: null, text: "How do I tag my skills?", library: false });
   assert.equal(first.sha256, sha(first.prompt.text));
   assert.equal(first.history, 0);
-  assert.equal(first.prompt.text.includes("Skill names the person shared"), false, "skill names leave only when chosen");
-  assert.equal((await engine.converseRequest({ conversation: null, text: "How do I tag my skills?", library: true })).prompt.text.includes("tdd"), true);
-  assert.match((await engine.converseRequest({ conversation: null, text: "How do I tag my skills?", library: true })).prompt.text, /tdd.*: /);
   await assert.rejects(() => engine.converseRequest({ conversation: null, text: "  ", library: false }), /write your question first/);
   await assert.rejects(() => engine.converseRequest({ conversation: null, text: "my key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789", library: false }), /./);
 
@@ -328,30 +340,104 @@ test("Ask previews only the attached skill and refuses a reply after its files c
   assert.deepEqual(await engine.conversations.list(), []);
 });
 
-// Intent: Ask can suggest switching off a skill identified in the reviewed request; keeping a reply does not switch it.
+// Intent: PACK-99 shows the whole request and binds Send to what was read.
+test("the Ask Send handler marks an attachment that can no longer be shared as stale without dispatch", async (t) => {
+  const { root, engine, addPack } = workspace(t);
+  const pack = addPack(path.join(here, "fixtures", "matt"));
+  const skill = skillDir(engine, pack, "tdd");
+  const panel = createPanelRequests(engine);
+  const input = { text: "What does this skill do?", library: false, attachment: `${pack}:${skill.relativePath ?? skill.name}` };
+  const shown = await panel["packdeck.ask.request"](input);
+  assert.deepEqual(shown.shared.map(({ path }) => path), ["SKILL.md"]);
+  fs.writeFileSync(path.join(skill.directory, "SKILL.md"), "Unfinished document\0");
+  assert.deepEqual(await panel["packdeck.ask.send"]({ ...input, agent: "claude", request: shown.sha256 }), {
+    status: "stale-preview", message: "the attached skill has no shareable SKILL.md",
+  });
+  assert.equal(fs.existsSync(path.join(root, "claude-run.json")), false);
+  assert.deepEqual(await engine.conversations.list(), []);
+});
+
+// Intent: PACK-99 makes the reviewed button the only authority to change the named skill and harness.
 test("Ask only switches off a reviewed skill when the person accepts its suggestion", async (t) => {
-  const { engine, installed } = workspace(t, "claude");
-  fs.cpSync(path.join(here, "fixtures", "matt", "skills"), installed, { recursive: true });
+  const { root, engine, installed } = workspace(t, "codex");
+  const source = path.join(here, "fixtures", "matt", "skills", "tdd");
+  fs.cpSync(source, path.join(installed, "primary", "tdd"), { recursive: true });
+  fs.cpSync(source, path.join(installed, "secondary", "tdd"), { recursive: true });
+  const claude = path.join(root, "claude", "settings.json");
+  const gemini = path.join(root, "gemini", "config.json");
+  for (const file of [claude, gemini]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "{}\n");
+  }
   const input = { conversation: null, text: "Should I switch off the test-driven development skill?", library: true };
   const request = await engine.converseRequest(input);
-  const id = request.prompt.text.match(/^tdd:.*\[can switch off: (s-[0-9a-f]{24})\]$/m)?.[1];
-  assert.ok(id, "the reviewed tdd entry has a suggestion identifier");
-  const reply = { answer: "You can switch off tdd if you are not using it.", suggestions: [{ action: "switch-off", skill: id }] };
+  const id = request.targets.find((target) => target.key === "installed:codex:primary/tdd")?.id;
+  assert.ok(id && request.prompt.text.includes(`[can switch off: ${id}]`));
+  const stale = request.targets.find((target) => target.key === "installed:codex:secondary/tdd")!;
+  const reply = { answer: "You can switch off either copy of tdd.", suggestions: [id, stale.id].map((skill) => ({ action: "switch-off", skill })) };
   const withoutLibrary = await engine.converseRequest({ ...input, library: false });
   await assert.rejects(engine.converseReply({ ...input, library: false, sha256: withoutLibrary.sha256, reply }), /not in the request/);
   const kept = await engine.converseReply({ ...input, sha256: request.sha256, reply });
-  const states = () => Object.fromEntries(engine.installed().map((skill) => [skill.name, skill.states[0].status]));
-  const enabled = { "grill-with-docs": "on", tdd: "on" };
-  assert.deepEqual(states(), enabled, "a kept suggestion has no effect");
-  await assert.rejects(engine.converseSuggestion({ conversation: kept.id, message: 1, suggestion: id }), /choose whether/);
-  await assert.rejects(engine.converseSuggestion({ conversation: kept.id, message: 0, suggestion: id, decision: "switch-off" }), /no such suggestion/);
-  assert.deepEqual(states(), enabled);
-  await engine.converseSuggestion({ conversation: kept.id, message: 1, suggestion: id, decision: "switch-off" });
-  assert.deepEqual(states(), { ...enabled, tdd: "off-packdeck" });
+  const action = { conversation: kept.id, message: 1, suggestion: id, decision: "switch-off" };
+  const config = path.join(root, "codex", "config.toml");
+  assert.equal(fs.existsSync(config), false);
+  await assert.rejects(engine.converseSuggestion({ ...action, decision: undefined }), /choose whether/);
+  await assert.rejects(engine.converseSuggestion({ ...action, message: 0 }), /no such suggestion/);
+  assert.equal(fs.existsSync(config), false);
+  const primary = path.join(installed, "primary", "tdd", "SKILL.md");
+  const secondary = path.join(installed, "secondary", "tdd", "SKILL.md");
+  fs.renameSync(secondary, path.join(root, "earlier-SKILL.md"));
+  fs.copyFileSync(path.join(root, "earlier-SKILL.md"), secondary);
+  await assert.rejects(engine.converseReply({ ...input, sha256: request.sha256, reply }), /changed since the request was shown/);
+  await assert.rejects(engine.converseSuggestion({ ...action, suggestion: stale.id }), /suggested skill changed/);
+  assert.equal(fs.existsSync(config), false);
+  const chosen = await engine.converseSuggestion(action);
+  assert.equal(chosen.warning, undefined);
+  const saved = fs.readFileSync(config, "utf8");
+  assert.equal(skillsConfigValue(saved, primary), "false");
+  assert.equal(skillsConfigValue(saved, secondary), "absent");
+  assert.equal(fs.readFileSync(claude, "utf8"), "{}\n");
+  assert.equal(fs.readFileSync(gemini, "utf8"), "{}\n");
+  assert.equal((await engine.converseRequest(input)).targets.some((target) => target.id === id), false);
 });
 
-// Intent: the approved plan keeps Ask threads private, and the review of this change asked that the private boundary
-// be verified before a transcript is read, written or deleted. Real permissions and a real link stand for the harm.
+test("Ask withholds a name-wide switch for separately installed copies of the same Claude skill", async (t) => {
+  const { engine, installed } = workspace(t, "claude");
+  const source = path.join(here, "fixtures", "matt", "skills", "tdd");
+  for (const folder of ["personal-testing", "team-testing"]) fs.cpSync(source, path.join(installed, folder), { recursive: true });
+  const request = await engine.converseRequest({ conversation: null, text: "Which testing skills are installed?", library: true });
+  assert.match(request.prompt.text, /^tdd: .+/m);
+  assert.doesNotMatch(request.prompt.text, /\[can switch off:/);
+});
+
+// Intent: a suggestion reports whether the approved setting changed, even when its transcript cannot be updated.
+test("Ask reports a switch that was applied even if recording its outcome fails", async (t) => {
+  const { root, engine, installed } = workspace(t, "codex");
+  fs.cpSync(path.join(here, "fixtures", "matt", "skills", "tdd"), path.join(installed, "tdd"), { recursive: true });
+  const input = { conversation: null, text: "Can I switch off tdd?", library: true };
+  const shown = await engine.converseRequest(input);
+  const target = shown.targets[0];
+  const kept = await engine.converseReply({ ...input, sha256: shown.sha256, reply: { answer: "Yes.", suggestions: [{ action: "switch-off", skill: target.id }] } });
+  const transcript = path.join(root, "accounts", "conversations", `${kept.id}.json`);
+  const config = path.join(root, "codex", "config.toml");
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    // A publication error only after Codex's setting is in place; the first transcript write is allowed.
+    if (to === transcript && fs.existsSync(config)) throw Object.assign(new Error("transcript publication refused"), { code: "EIO" });
+    rename(from, to);
+  });
+  const inputChoice = { conversation: kept.id, message: 1, suggestion: target.id, decision: "switch-off" };
+  const result = await engine.converseSuggestion(inputChoice);
+  assert.match(result.warning!, /switched the skill off.*could not record/i);
+  assert.equal(result.conversation.messages[1].suggestions![0].decision, "switch-off");
+  const saved = fs.readFileSync(config, "utf8");
+  assert.equal(skillsConfigValue(saved, path.join(installed, "tdd", "SKILL.md")), "false");
+  assert.equal((await engine.conversations.get(kept.id))!.messages[1].suggestions![0].decision, "unconfirmed");
+  await assert.rejects(engine.converseSuggestion(inputChoice), /already chose/);
+  assert.equal(fs.readFileSync(config, "utf8"), saved);
+});
+
+// Intent: Ask refuses to use transcripts outside its account-private boundary.
 test("Ask keeps conversations outside the library and refuses to read, write or delete them once others can open them", async (t) => {
   const { root, engine, replyFile } = workspace(t);
   const folder = path.join(root, "accounts", "conversations");
@@ -402,9 +488,7 @@ test("Ask keeps conversations outside the library and refuses to read, write or 
   assert.equal(fs.readFileSync(path.join(moved, `${kept.id}.json`), "utf8"), before);
 });
 
-// Intent: the review of this change asked that cancelling still work while storage is checked, and that two changes
-// to one store, from Packdeck processes using different libraries, never lose a turn or bring a deleted thread back.
-test("Ask changes to one store run one at a time, and a Send cancelled while storage is checked sends and keeps nothing", async (t) => {
+test("Ask serializes changes across libraries, and a Send cancelled while checking private storage sends and keeps nothing", async (t) => {
   const { root, engine, replyFile } = workspace(t);
   const other = openEngine({ home: path.join(root, "other-library"), homes: { packdeck: path.join(root, "other-library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] }, allowRoots: [], registerWithCli: false, accountsHome: path.join(root, "accounts") });
   const ask = (text: string, conversation: string | null) => ({ conversation, text, library: false });
@@ -450,9 +534,7 @@ test("Ask changes to one store run one at a time, and a Send cancelled while sto
   assert.deepEqual(await engine.conversations.list(), [], "a deleted thread stays deleted whichever change ran first");
 });
 
-// Intent: the review of this change asked that the privacy check bind to the very files used: no transcript byte
-// goes into a temporary file that fails the check, and nothing that changed after it was checked is read, replaced
-// or removed. The descriptor hook stands where the check's answer arrives, so each change happens after it.
+// The descriptor hook runs as the privacy check answers, so the fixture can change an object after its check.
 test("private files refuse an unsafe temporary file before writing, and anything changed after its check", { skip: process.platform !== "win32" && "the check is changed through Windows access lists" }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-private-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));

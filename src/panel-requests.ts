@@ -2,6 +2,7 @@ import os from "node:os";
 import { startsProgram } from "./ai-programs.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
 import { EFFECTS } from "./apply.ts";
+import { AskRequestChanged } from "./conversation.ts";
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import { AGENT_LABELS, sendableAgents, type AgentId } from "./ai-runner.ts";
@@ -109,6 +110,14 @@ type AskInput = { conversation?: string | null; text: string; library?: boolean;
 
 function askInput({ conversation, text, library, attachment }: AskInput) {
   return { conversation: conversation ?? null, text, library: library === true, attachment };
+}
+
+async function checkAskPreview<T>(operation: () => Promise<T>): Promise<T | { status: "stale-preview"; message: string }> {
+  try { return await operation(); }
+  catch (error) {
+    if (error instanceof AskRequestChanged) return { status: "stale-preview", message: error.message };
+    throw error;
+  }
 }
 
 function needSnapshot(value: unknown): string {
@@ -319,9 +328,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     },
     "packdeck.ask.suggestion": (input: Parameters<typeof engine.converseSuggestion>[0]) => engine.converseSuggestion(input),
     "packdeck.ask.reply": ({ request, reply, ...input }: AskInput & { request: string; reply: unknown }) =>
-      engine.converseReply({ ...askInput(input), sha256: request, reply }),
+      checkAskPreview(() => engine.converseReply({ ...askInput(input), sha256: request, reply })),
     "packdeck.ask.send": async ({ agent, request, model, send, ...input }: AskInput & { agent: string; request: string; model?: string; send?: string }) =>
-      tracked((signal) => engine.converseSend({ ...askInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
+      checkAskPreview(() => tracked((signal) => engine.converseSend({ ...askInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send))
         .finally(() => { if (send !== undefined) stages.delete(send); }),
     "packdeck.organize.apply": ({ picks, request, page, snapshot }: { picks: Array<{ key: string; add: string[] }>; request: string; page?: number; snapshot: string }) => engine.organizerApply(picks, request, page ?? 0, needSnapshot(snapshot)),
     "packdeck.draft.import":({ source, entry }: { source: string; entry?: string }) => imports.start(source, entry),
