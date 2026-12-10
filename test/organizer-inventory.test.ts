@@ -5,8 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { organizerRequest } from "../src/organizer.ts";
 
-// Intent: the unshared local audit should not reread files to describe the same skill.
-test("Organizer reads each skill file only once to build its request and audit", (t) => {
+test("Organizer reads each skill file only once to build its bounded request and audit", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-inventory-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const directory = path.join(root, "release-notes");

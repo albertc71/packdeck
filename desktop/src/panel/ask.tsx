@@ -39,11 +39,12 @@ export function Ask() {
   }
   const addReply = () => void run(async () => {
     if (!pasted.trim()) throw new Error("Paste the AI's reply first.")
-    try { await actions.keepAsk(await request("packdeck.ask.reply", { ...input, request: asked!.sha256, reply: pasted })) }
-    catch (error) {
-      if (/changed since the request was shown|attached skill is no longer/.test((error as Error).message)) updateAsk({ shown: null, pasted: "" })
-      throw error
+    const result = await request("packdeck.ask.reply", { ...input, request: asked!.sha256, reply: pasted })
+    if (result.status === "stale-preview") {
+      set((s) => s.ask.shown === asked ? { ask: { ...s.ask, shown: null, pasted: "" } } : {})
+      throw new Error(result.message)
     }
+    await actions.keepAsk(result)
   })
   // Forget leaves the history out of later requests and keeps the thread; the request on screen was built with that
   // history, so it is dropped and shown again. Delete removes the thread.
@@ -53,7 +54,7 @@ export function Ask() {
   const choose = (conversation: string, message: number, suggestion: string, decision: "switch-off" | "keep") => void run(async () => {
     const result = await request("packdeck.ask.suggestion", { conversation, message, suggestion, decision })
     updateAsk({ current: result.conversation, shown: null, pasted: "" })
-    return result.applied
+    return { effects: [...(result.applied?.effects ?? []), ...[result.warning, result.applied?.cleanupWarning].filter(Boolean)] }
   })
 
   return (
@@ -78,8 +79,9 @@ export function Ask() {
               <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.text}</div>
               {m.suggestions?.map((suggestion) => (
                 <div key={suggestion.id} className="mt-1 flex flex-wrap items-center gap-2">
-                  {suggestion.decision ? <span className="text-muted-foreground">{`${suggestion.name} · ${suggestion.decision === "keep" ? "left as is" : "switched off"}`}</span> : <>
-                    <Button size="sm" variant="outline" disabled={state.busy || Boolean(sending)} onClick={() => choose(current.id, i, suggestion.id, "switch-off")}>{`Switch off ${suggestion.name} for ${suggestion.harness}`}</Button>
+                  {suggestion.decision ? <span className="text-muted-foreground">{`${suggestion.name} · ${suggestion.decision === "keep" ? "left as is" : suggestion.decision === "switch-off" ? "switched off" : "outcome not recorded; check Skills"}`}</span> : <>
+                    {suggestion.location ? <Button size="sm" variant="outline" className="h-auto min-h-7 whitespace-normal text-left" disabled={state.busy || Boolean(sending)} onClick={() => choose(current.id, i, suggestion.id, "switch-off")}>{`Switch off ${suggestion.name} in Codex (${suggestion.location})`}</Button>
+                      : <span className="text-muted-foreground">This suggestion no longer identifies a single setting.</span>}
                     <Button size="sm" variant="ghost" disabled={state.busy || Boolean(sending)} onClick={() => choose(current.id, i, suggestion.id, "keep")}>Keep as is</Button>
                   </>}
                 </div>

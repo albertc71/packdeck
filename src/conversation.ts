@@ -22,8 +22,8 @@ export interface ConversationMessage {
   suggestions?: ConverseSuggestion[];
 }
 
-export type ConverseTarget = { id: string; name: string; key: string; harness: HarnessId };
-export type ConverseSuggestion = ConverseTarget & { decision?: "switch-off" | "keep" };
+export type ConverseTarget = { id: string; name: string; key: string; harness: HarnessId; location?: string };
+export type ConverseSuggestion = ConverseTarget & { decision?: "switch-off" | "keep" | "unconfirmed" };
 type ConverseAnswer = { text: string; suggestions: ConverseSuggestion[] };
 
 export interface Conversation {
@@ -52,6 +52,8 @@ export interface ConverseRequest {
 }
 
 export type ConverseInput = { conversation: string | null; text: string; library: boolean; attachment?: string };
+
+export class AskRequestChanged extends PackdeckError {}
 
 type Attachment = { directory: string; boundary: string };
 type LibraryLine = { line: string; target?: ConverseTarget };
@@ -111,13 +113,21 @@ export async function converseRequest(files: PrivateFiles, home: string, id: str
   // A new conversation reads nothing, yet unsafe storage is refused before its request is shown or sent.
   if (id === null) await files.read([], signal);
   const kept = id === null ? null : await readConversation(files, id, signal);
-  if (id !== null && !kept) throw new PackdeckError("no such conversation");
+  if (id !== null && !kept) throw new AskRequestChanged("no such conversation; open another conversation or start a new one");
   const earlier = kept ? kept.messages.slice(kept.leftOut ?? 0).slice(-CONVERSATION_LIMITS.keptMessages) : [];
   const clean = (value: string) => withoutLocalPaths(value, home);
   const history = earlier.map((message) => `${message.role === "you" ? "Person" : "Assistant"}: ${clean(message.text)}`).join("\n");
   const rows = (libraryNames ?? []).slice(0, CONVERSATION_LIMITS.libraryNames);
   const names = [...new Set(rows.map(({ line, target }) => `${clean(line)}${target ? ` [can switch off: ${target.id}]` : ""}`))].sort();
-  const { shared, omitted } = attachment ? shareSkillFiles(attachment.directory, attachment.boundary, signal) : { shared: [], omitted: [] };
+  const { shared, omitted } = (() => {
+    if (!attachment) return { shared: [], omitted: [] };
+    try { return shareSkillFiles(attachment.directory, attachment.boundary, signal); }
+    catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof PackdeckError) throw new AskRequestChanged(error.message);
+      throw error;
+    }
+  })();
   const label = (file: string) => safePathLabel(home, file, attachment ? [attachment.directory, attachment.boundary] : []);
   const attachments = filesText(shared.map((file) => ({ path: label(file.path), text: withoutLocalPaths(file.text, home, attachment ? [attachment.directory, attachment.boundary] : []) }))).replace(/\b(BEGIN|END) DATA\b/g, "$1\\u0020DATA");
   const rendered = renderPrompt("converse", {
@@ -176,15 +186,34 @@ export async function keepExchange(files: PrivateFiles, id: string | null, quest
   return next;
 }
 
-export async function decideSuggestion<T>(files: PrivateFiles, input: { conversation: string; message: number; suggestion: string; decision?: unknown }, apply: (target: ConverseTarget) => T): Promise<{ conversation: Conversation; applied?: T }> {
+export async function decideSuggestion<T>(files: PrivateFiles, input: { conversation: string; message: number; suggestion: string; decision?: unknown }, prepare: (target: ConverseTarget) => () => T): Promise<{ conversation: Conversation; applied?: T; warning?: string }> {
   const { decision } = input;
   if (decision !== "switch-off" && decision !== "keep") throw new PackdeckError("choose whether to switch off the skill");
   const found = await readConversation(files, input.conversation);
   const message = Number.isSafeInteger(input.message) && input.message >= 0 ? found?.messages[input.message] : undefined;
   const target = message?.role === "ai" ? message.suggestions?.find((s) => s.id === input.suggestion && !s.decision) : undefined;
   if (!found || !message || !target) throw new PackdeckError("no such suggestion, or you already chose what to do");
-  const applied = decision === "switch-off" ? apply(target) : undefined;
-  const next = { ...found, messages: found.messages.map((m) => m === message ? { ...m, suggestions: m.suggestions?.map((s) => s === target ? { ...s, decision } : s) } : m) };
-  await write(files, next);
-  return { conversation: next, applied };
+  const record = (choice: NonNullable<ConverseSuggestion["decision"]>): Conversation => ({ ...found, messages: found.messages.map((m) => m === message ? { ...m, suggestions: m.suggestions?.map((s) => s === target ? { ...s, decision: choice } : s) } : m) });
+  const conversation = record(decision);
+  if (decision === "keep") {
+    await write(files, conversation);
+    return { conversation };
+  }
+  const apply = prepare(target);
+  // The settings file and transcript cannot commit together. Record the choice before changing settings so an
+  // interrupted or unrecorded outcome never puts the same action back on the screen as a new choice.
+  const started = record("unconfirmed");
+  await write(files, started);
+  let applied: T;
+  try {
+    applied = apply();
+  } catch (error) {
+    return { conversation: started, warning: `Packdeck could not confirm the switch. Check the skill in Skills. ${error instanceof Error ? error.message : String(error)}` };
+  }
+  try {
+    await write(files, conversation);
+    return { conversation, applied };
+  } catch {
+    return { conversation, applied, warning: "Packdeck switched the skill off but could not record the result in this conversation." };
+  }
 }

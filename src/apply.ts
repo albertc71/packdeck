@@ -61,6 +61,40 @@ export function clashes(home: string, profiles = loadProfiles(home)): Clash[] {
     .map(([name, profiles]) => ({ name, profiles }));
 }
 
+function codexSkillSettings(options: ApplyOptions): string {
+  const file = path.join(options.homes.codex, "config.toml");
+  assertGrokSettingsProtected(options, [file]);
+  return file;
+}
+
+export function codexSkillAvailability(options: ApplyOptions): (skillMd: string) => boolean {
+  try {
+    const place = settingsPlace(codexSkillSettings(options), options.allowRoots);
+    const text = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : "";
+    return (skillMd) => skillsConfigValue(text, skillMd) !== "false";
+  } catch {
+    return () => false;
+  }
+}
+
+// Ask approves one settings entry, not a reconciliation of all profiles and harnesses.
+export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd: string, entry: SkillSwitch, verifyTarget: () => void): ApplyReport {
+  assertCommandsStopped(home);
+  const file = codexSkillSettings(options);
+  const state = loadState(home);
+  const switches = loadSwitches(home);
+  const pending = switches.filter((other) => other.packId !== entry.packId || other.relativePath !== entry.relativePath || other.name !== entry.name || other.harness !== "codex");
+  const report = { clashes: clashes(home), effects: ["Codex: start a new session"], commands: [] };
+  return settingsTransaction(home, options, (writeOptions) => {
+    editOwned(home, state, file, writeOptions, (text, place) => {
+      if (skillsConfigValue(text, skillMd) === "false") throw new PackdeckError("the suggested skill is already switched off in Codex");
+      return rememberSkillsConfig(state, place, text, skillMd, false);
+    }, verifyTarget);
+    saveSwitches(home, [...pending, entry]);
+    return report;
+  });
+}
+
 export function apply(
   home: string,
   options: ApplyOptions,

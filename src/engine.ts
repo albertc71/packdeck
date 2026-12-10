@@ -164,20 +164,33 @@ export function openEngine(options: EngineOptions) {
     const files = transcripts();
     return files.locked(signal, () => operation(files));
   };
-  // The caller holds that lock.
-  const switchOffTarget = (skill: OrganizerSkill): ConverseTarget | undefined => {
-    if (!skill.installed || !skill.boundary) return undefined;
-    const file = routeLeaf(path.join(skill.directory, "SKILL.md"), skill.boundary);
+  // Name and folder exclusions can reach skills outside the listed roots; moving a shared folder can change other
+  // harnesses. Only Codex's path-based setting can be promised as a single-skill change.
+  const checkedSwitch = (key: string, name: string) => {
+    const root = options.homes.skillRoots.find((item) => key.startsWith(`installed:${item.id}:`));
+    if (!root || root.system) return undefined;
+    const packId = `installed:${root.id}`;
+    if (!(root.harnesses ?? harnessesForRoot(root.id)).includes("codex") || !configHarnessesForRoot(packId).includes("codex") || !(root.configHarnesses ?? ["codex"]).includes("codex")) return undefined;
+    const relativePath = key.slice(packId.length + 1);
+    if (!relativePath || relativePath === "." || /^\.system(?:\/|$)/.test(relativePath)) return undefined;
+    const skillMd = path.join(root.path, relativePath, "SKILL.md");
+    const file = routeLeaf(skillMd, root.path);
     if (!file?.isFile() || file.ino === 0n || file.nlink !== 1n) return undefined;
-    const { harness } = skill.installed;
-    const identity = JSON.stringify([skill.key, skill.name, skill.directory, harness, String(file.dev), String(file.ino), String(file.ctimeNs), String(file.mtimeNs)]);
-    return { id: `s-${sha256(identity).slice(0, 24)}`, name: skill.name, key: skill.key, harness };
+    const identity = JSON.stringify(["codex-path", key, name, skillMd, String(file.dev), String(file.ino), String(file.ctimeNs), String(file.mtimeNs)]);
+    return { id: `s-${sha256(identity).slice(0, 24)}`, skillMd, entry: { packId, name, relativePath, harness: "codex" as const, enabled: false }, location: `${root.id}: ${relativePath}` };
+  };
+  const switchOffTarget = (skill: OrganizerSkill, codexSkillIsOn: (file: string) => boolean): ConverseTarget | undefined => {
+    if (skill.installed?.harness !== "codex") return undefined;
+    const checked = checkedSwitch(skill.key, skill.name);
+    if (!checked || !codexSkillIsOn(checked.skillMd)) return undefined;
+    return { id: checked.id, name: skill.name, key: skill.key, harness: "codex", location: checked.location };
   };
   const requestFrom = (files: ReturnType<typeof transcripts>, input: ConverseInput, signal?: AbortSignal) => {
     const skills = input.library || input.attachment !== undefined ? engine.organizerSkills() : [];
-    const names = input.library ? libraryListing(options.home, skills, CONVERSATION_LIMITS.libraryNames).map(({ line, skill }) => ({ line, target: switchOffTarget(skill) })) : null;
+    const codexSkillIsOn = input.library ? codexSkillAvailability(options) : () => false;
+    const names = input.library ? libraryListing(options.home, skills, CONVERSATION_LIMITS.libraryNames).map(({ line, skill }) => ({ line, target: switchOffTarget(skill, codexSkillIsOn) })) : null;
     const attached = input.attachment === undefined ? undefined : skills.find((item) => item.key === input.attachment);
-    if (input.attachment !== undefined && !attached?.boundary) throw new PackdeckError("the attached skill is no longer in the library; choose it again");
+    if (input.attachment !== undefined && !attached?.boundary) throw new AskRequestChanged("the attached skill is no longer in the library; choose it again");
     const attachment = attached?.boundary ? { directory: attached.directory, boundary: attached.boundary } : undefined;
     return converseRequest(files, options.home, input.conversation, input.text, names, attachment, signal);
   };
@@ -511,7 +524,7 @@ export function openEngine(options: EngineOptions) {
     converseReply(input: ConverseInput & { sha256: string; reply: unknown }) {
       return withTranscripts(async (files) => {
         const request = await requestFrom(files, input);
-        if (request.sha256 !== input.sha256) throw new PackdeckError("the conversation changed since the request was shown; read the new request and paste its reply");
+        if (request.sha256 !== input.sha256) throw new AskRequestChanged("the conversation changed since the request was shown; read the new request and paste its reply");
         return keepExchange(files, input.conversation, input.text, parseConverseReply(input.reply, request.targets), { sha256: request.sha256, promptVersion: request.prompt.version });
       });
     },
@@ -519,7 +532,7 @@ export function openEngine(options: EngineOptions) {
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
       const asShown = (request: Awaited<ReturnType<typeof requestFrom>>) => {
-        if (request.sha256 !== input.sha256) throw new PackdeckError("the conversation changed since the request was shown; read the new request and send it");
+        if (request.sha256 !== input.sha256) throw new AskRequestChanged("the conversation changed since the request was shown; read the new request and send it");
         return request;
       };
       const shown = async (signal = input.signal) => asShown(await engine.converseRequest(input, signal));
@@ -540,12 +553,28 @@ export function openEngine(options: EngineOptions) {
       }, input.signal);
       return { conversation, route: result.route, model: result.model };
     },
-    converseSuggestion(input: Parameters<typeof decideSuggestion>[1]) {
-      return withTranscripts((files) => decideSuggestion(files, input, (target) => withWriteLock(options.home, () => {
-        const current = engine.organizerSkills().find((item) => item.key === target.key);
-        if (!current?.installed || switchOffTarget(current)?.id !== target.id) throw new PackdeckError("the suggested skill changed; ask about it again");
-        return engine.toggleInstalledSkill({ ...current.installed, enabled: false });
-      })));
+    async converseSuggestion(input: Parameters<typeof decideSuggestion>[1]) {
+      const check = (target: ConverseTarget) => {
+        const current = checkedSwitch(target.key, target.name);
+        if (target.harness !== "codex" || !current || current.id !== target.id) throw new PackdeckError("the suggested skill changed; ask about it again");
+        return current;
+      };
+      const prepare = (target: ConverseTarget) => {
+        const { skillMd } = check(target);
+        if (!codexSkillAvailability(options)(skillMd)) throw new PackdeckError("the suggested skill is off or its Codex setting could not be checked");
+        return () => withWriteLock(options.home, () => {
+          const { skillMd, entry } = check(target);
+          return switchOffCodexSkill(options.home, options, skillMd, entry, () => { check(target); });
+        }, withLockWarning);
+      };
+      let result: Awaited<ReturnType<typeof decideSuggestion<ReturnType<typeof switchOffCodexSkill>>>> | undefined;
+      try {
+        return await withTranscripts(async (files) => result = await decideSuggestion(files, input, prepare));
+      } catch (error) {
+        if (!result) throw error;
+        const warning = "Packdeck could not release the conversation lock after handling the choice.";
+        return { ...result, warning: [result.warning, warning].filter(Boolean).join(" ") };
+      }
     },
     // Adds the tags a person picked, each to a skill of the request they reviewed, in one write: a refused pick
     // leaves every tag as it was. A library that changed since the request was shown is refused.
