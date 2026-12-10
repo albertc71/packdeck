@@ -101,7 +101,7 @@ export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd
 export function apply(
   home: string,
   options: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[] },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[] },
 ): ApplyReport {
   assertCommandsStopped(home);
   const profiles = pending?.profiles ?? loadProfiles(home);
@@ -3273,13 +3273,52 @@ function writeAgentSettings(
   const routed = routeSwitches(switches, packs, options.homes);
   grok?.notices.push(...routed.grok.held.map((name) => `Packdeck did not switch ${name} off for Grok Build: another skill with that name is in a folder Grok Build reads, and Grok Build's switch is by name`));
 
-  let codexPlace = "";
-  const editors: Record<NonNullable<HarnessSpec["settings"]>["home"], (file: string) => void> = {
-    claude: (file) => {
-      edit(file, (text, place) => {
-        let next = rememberClaudeMarketplace(state, place, text, marketplace);
-        for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers, singleSkillSwitch)) {
-          next = rememberJsonKey(state, place, next, ["enabledPlugins"], id, enabled);
+  edit(claudeSettings, (text, place) => {
+    let next = rememberClaudeMarketplace(state, place, text, marketplace);
+    for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers, singleSkillSwitch)) {
+      next = rememberJsonKey(state, place, next, ["enabledPlugins"], id, enabled);
+    }
+    for (const name of routed.claude.off) next = rememberJsonKey(state, place, next, ["skillOverrides"], name, "off");
+    for (const name of routed.claude.on) next = restoreClaudeOverride(state, place, next, name);
+    return next;
+  });
+
+  const codexPlace = edit(codex, (text, place) => {
+    let next = rememberTomlTable(state, place, text, CODEX_MARKETPLACE, codexMarketplace(marketplace));
+    for (const [id, enabled] of desiredPlugins("codex", profiles, takeovers, singleSkillSwitch)) {
+      next = rememberTomlTable(state, place, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
+    }
+    for (const { skillMd, enabled } of routed.codex) {
+      try {
+        next = enabled ? restoreCodexSkillConfig(state, place, next, skillMd) : rememberSkillsConfig(state, place, next, skillMd, false);
+      } catch (error) {
+        // An unrelated action need not end because an older switch's setting can no longer be identified.
+        if (!(error instanceof CodexSkillConfigError) || !selectedCodex || selectedCodex.has(skillMd)) throw error;
+      }
+    }
+    return next;
+  }, (place) => assertCodexCopiesOwned(options, state, place, profiles));
+
+  const changed: string[] = [];
+  edit(gemini, (text, place) => {
+    let next = text.trim() === "" ? "{}\n" : text;
+    for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
+      const slug = id.split("@")[0];
+      if (!mayChange(slug)) continue;
+      changed.push(slug);
+      next = rememberJsonKey(state, place, next, ["plugins"], slug, { enabled });
+    }
+    return next;
+  }, (place) => confirmAntigravity(path.dirname(place), state, changed));
+
+  if (routed.antigravity.off.length > 0 || routed.antigravity.on.length > 0) {
+    edit(geminiSkills, (text, place) => {
+      let next = text.trim() === "" ? "{}\n" : text;
+      next = rememberJsonArray(state, place, next, [], "exclude", routed.antigravity.off, routed.antigravity.on);
+      for (const folder of routed.antigravity.on) {
+        const book = state.files[place];
+        if (book) {
+          book.entries = book.entries.filter((entry) => !(entry.pointer === `jarray:exclude/${folder}` && entry.before === "absent"));
         }
         for (const name of routed.claude.off) next = rememberJsonKey(state, place, next, ["skillOverrides"], name, "off");
         for (const name of routed.claude.on) next = restoreClaudeOverride(state, place, next, name);

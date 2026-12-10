@@ -433,7 +433,6 @@ test("Ask only switches off a reviewed skill when the person accepts its suggest
   assert.equal((await engine.converseRequest(input)).targets.some((target) => target.id === id), false);
 });
 
-// PACK-99: a reviewed suggestion affects only the Codex entry for the file named on its button.
 test("Ask preserves other Codex entries when the skill paths differ only in case", async (t) => {
   const { root, engine, installed } = workspace(t, "codex");
   const source = path.join(here, "fixtures", "matt", "skills", "tdd");
@@ -476,6 +475,57 @@ test("Ask neither offers nor writes an ambiguous Codex setting for one file", as
     assert.deepEqual((await engine.converseRequest(input)).targets, []);
     assert.equal(fs.readFileSync(config, "utf8"), ambiguous);
   }
+});
+
+test("Ask refuses an inline Codex settings array without breaking the Skills snapshot", async (t) => {
+  const { root, engine, installed } = workspace(t, "codex");
+  fs.cpSync(path.join(here, "fixtures", "matt", "skills", "tdd"), path.join(installed, "tdd"), { recursive: true });
+  const panel = createPanelRequests(engine);
+  const input = { conversation: null, text: "Can I switch off tdd?", library: true };
+  const request = await engine.converseRequest(input);
+  const id = request.targets[0].id;
+  const kept = await engine.converseReply({ ...input, sha256: request.sha256, reply: { answer: "Yes.", suggestions: [{ action: "switch-off", skill: id }] } });
+  const config = path.join(root, "codex", "config.toml");
+  const entries = `[{ path = ${JSON.stringify(path.join(installed, "tdd", "SKILL.md"))}, enabled = true }]`;
+  for (const inline of [`[skills]\nconfig = ${entries}\n`, `"skills".'config' = ${entries}\n`, `skills = { config = ${entries} }\n`]) {
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    fs.writeFileSync(config, inline);
+    assert.deepEqual((await engine.converseRequest(input)).targets, []);
+    await assert.rejects(panel["packdeck.ask.suggestion"]({ conversation: kept.id, message: 1, suggestion: id, decision: "switch-off" }), /setting could not be checked/);
+    const snapshot = await panel["packdeck.snapshot"]();
+    const state = snapshot.installed.find(({ name }) => name === "tdd")!.states.find(({ harness }) => harness === "codex")!;
+    assert.equal(state.canToggle, false);
+    assert.match(state.detail!, /Codex.*could not be checked/);
+    assert.equal(fs.readFileSync(config, "utf8"), inline);
+  }
+});
+
+test("a Codex row with ambiguous settings does not prevent copying or switching another skill", async (t) => {
+  const { root, engine, installed } = workspace(t, "codex");
+  const fixtures = path.join(here, "fixtures", "matt", "skills");
+  for (const name of ["tdd", "grill-with-docs"]) fs.cpSync(path.join(fixtures, name), path.join(installed, name), { recursive: true });
+  const panel = createPanelRequests(engine);
+  const config = path.join(root, "codex", "config.toml");
+  const entry = (file: string) => `[[skills.config]]\npath = ${JSON.stringify(file)}\nenabled = true\n`;
+  const selected = path.join(installed, "tdd", "SKILL.md");
+  const ambiguous = entry(selected) + entry(`${path.dirname(selected)}${path.sep}.${path.sep}SKILL.md`);
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  fs.writeFileSync(config, entry(selected));
+  const initial = (await panel["packdeck.snapshot"]()).installed.find(({ name }) => name === "tdd")!;
+  await panel["packdeck.installed.toggle"]({ pack: initial.packId, path: initial.relativePath, harness: "codex", enabled: false });
+  fs.writeFileSync(config, ambiguous);
+  const { installed: rows } = await panel["packdeck.snapshot"]();
+  const tdd = rows.find(({ name }) => name === "tdd")!;
+  const grill = rows.find(({ name }) => name === "grill-with-docs")!;
+  assert.equal(tdd.states[0].canToggle, false);
+  assert.match(tdd.states[0].detail!, /more than one Codex setting/);
+  assert.throws(() => panel["packdeck.installed.toggle"]({ pack: tdd.packId, path: tdd.relativePath, harness: "codex", enabled: false }), /more than one Codex setting/);
+  assert.equal(fs.readFileSync(config, "utf8"), ambiguous);
+  assert.ok((await panel["packdeck.draft.improve"]({ pack: tdd.packId, relativePath: tdd.relativePath, skill: tdd.name, mode: "fork" })).id);
+  await panel["packdeck.installed.toggle"]({ pack: grill.packId, path: grill.relativePath, harness: "codex", enabled: false });
+  const saved = fs.readFileSync(config, "utf8");
+  assert.ok(saved.startsWith(ambiguous));
+  assert.equal(skillsConfigValue(saved, path.join(grill.directory, "SKILL.md")), "false");
 });
 
 test("Ask withholds a name-wide switch for separately installed copies of the same Claude skill", async (t) => {
