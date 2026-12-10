@@ -1298,13 +1298,19 @@ test("Ask refuses a Windows history scan if the accounts folder stops being priv
   const opendir = fs.promises.opendir;
   let widen = true;
   let changedAccess = false;
-  let entriesRead = 0;
+  let readsWhileShared = 0;
+  let privateReads = 0;
   t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
     const opened = await opendir(...args);
     if (args[0] === path.join(accountsHome, "conversations")) {
       const read = opened.read.bind(opened);
       t.mock.method(opened, "read", () => {
-        entriesRead++;
+        // Record a premature read without letting the test enumerate while access is widened.
+        if (widen && changedAccess) {
+          readsWhileShared++;
+          return Promise.resolve(null);
+        }
+        privateReads++;
         return read();
       });
       if (widen) {
@@ -1319,7 +1325,7 @@ test("Ask refuses a Windows history scan if the accounts folder stops being priv
     try {
       await assert.rejects(readHistory(), /the accounts folder .* can be opened by other accounts/);
       assert.equal(changedAccess, true);
-      assert.equal(entriesRead, 0, "history did not enumerate the transcript directory after the ACL changed");
+      assert.equal(readsWhileShared, 0, "Ask attempted to enumerate history while the accounts folder was shared");
     } finally {
       // Lock retirement itself requires the accounts folder to be private.
       widen = false;
@@ -1327,7 +1333,7 @@ test("Ask refuses a Windows history scan if the accounts folder stops being priv
     }
   });
   assert.deepEqual(await files.locked(undefined, readHistory), [text]);
-  assert.ok(entriesRead > 0, "with the private descriptor restored the same scan can read its entries");
+  assert.ok(privateReads > 0, "with the private descriptor restored the same scan can read its entries");
 });
 
 test("Ask refuses a replacement Windows private lock parent during first-use setup", { skip: process.platform !== "win32" }, async (t) => {
