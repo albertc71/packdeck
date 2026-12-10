@@ -490,8 +490,7 @@ test("desktop window drives every panel action through the shared engine", { tim
   await shot(page, "profiles-review-on");
 
   // A set that switches a profile that is on, and its Undo, leave Claude Code's settings file byte for byte.
-  const settingsFile = path.join(claude, "settings.json");
-  const settingsBefore = fs.readFileSync(settingsFile);
+  const settingsBefore = fs.readFileSync(claude);
   await tab(page, "Plugins");
   await click(page, "Paste a change set");
   await page.getByLabel("Change set").fill(JSON.stringify({ operations: [{ op: "switch", id: "profile:Review", enabled: false }] }));
@@ -502,7 +501,7 @@ test("desktop window drives every panel action through the shared engine", { tim
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": false });
   await click(page, "Undo");
   await page.waitForSelector('[data-testid="plugin-history"] [data-set]', { state: "detached" });
-  assert.deepEqual(fs.readFileSync(settingsFile), settingsBefore);
+  assert.deepEqual(fs.readFileSync(claude), settingsBefore);
   await tab(page, "Profiles");
 
   // Removing the whole pack from Review takes its skill out of Review's plugin and leaves Daily's alone.
