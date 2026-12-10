@@ -2578,6 +2578,37 @@ test("Undo keeps a deferred Antigravity setting, backup and audit across an olde
   assert.equal(fs.readFileSync(file, "utf8"), original);
 });
 
+// docs/plugin-parts.md requires naming a redirected historical home without inspecting its new destination.
+test("Undo reports a redirected historical agent home without inspecting its cache", (t) => {
+  const { homes, engine, plugin } = withRunner(t, () => {});
+  const root = path.dirname(homes.packdeck);
+  const parent = path.join(root, "old-agent-location");
+  const other = { ...homes, gemini: path.join(parent, "gemini") };
+  const otherEngine = openEngine({ home: homes.packdeck, homes: other, allowRoots: [root], registerWithCli: false });
+  const older = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  const copy = path.join(other.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  const newer = otherEngine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  otherEngine.plugins.undo(newer.id);
+  const moved = path.join(root, "saved-agent-location");
+  const redirected = path.join(root, "redirected-location");
+  fs.renameSync(parent, moved);
+  fs.mkdirSync(path.join(redirected, "gemini"), { recursive: true });
+  fs.symlinkSync(redirected, parent, "junction");
+  const pathsRead: string[] = [];
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (...args: Parameters<typeof fs.lstatSync>) => {
+    const place = String(args[0]);
+    if (place.startsWith(path.join(other.gemini, "plugins")) || place.startsWith(path.join(redirected, "gemini", "plugins"))) pathsRead.push(place);
+    return lstat(...args);
+  });
+  const undone = engine.plugins.undo(older.id);
+  const unchecked = "copies Packdeck cannot check, since a folder on the way to this agent home Packdeck wrote to is now a link or cannot be read";
+  assert.ok(undone.effects.some((effect) => effect.includes(unchecked) && effect.includes(other.gemini)), undone.effects.join("\n"));
+  assert.ok((engine.parts() as Part[]).some((part) => part.id === unchecked && part.activeIn?.includes(other.gemini)));
+  assert.deepEqual(pathsRead, []);
+});
+
 // The library may be opened later with another Antigravity home; restoring a setting in the home Packdeck wrote to
 // before still leaves the setting of a copy there that Packdeck did not install.
 test("restore leaves the setting of an Antigravity copy Packdeck did not install in an earlier home", (t) => {

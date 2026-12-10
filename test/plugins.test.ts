@@ -866,9 +866,13 @@ test("Apply refuses a preview when its profile membership or a pack's files chan
   assert.deepEqual(tree(dir), contentChange);
 });
 
-// The first reversible set can create both the pack and the profiles file that refers to it.
-test("Undo restores a fresh home after importing a pack and creating its first profile", (t) => {
-  const { dir, home, engine } = scratch(t);
+// The first reversible set must restore a fresh library even when an agent has its own unrelated plugin.
+test("Undo restores a fresh home after importing its first pack with an unrelated agent plugin present", (t) => {
+  const { dir, home, config, engine } = scratch(t);
+  const unrelated = path.join(config.homes.gemini, "plugins", "release-notes");
+  fs.mkdirSync(unrelated, { recursive: true });
+  fs.writeFileSync(path.join(unrelated, "plugin.json"), JSON.stringify({ name: "release-notes", version: "1.0.0", description: "Summarise the changes in a release" }));
+  assert.ok(!fs.existsSync(path.join(home, "state.json")));
   const draft = engine.stageFolder(path.join(fixtures, "matt"));
   engine.validateDraft(draft.id, { selection: draft.choices.map(({ code }) => code) });
   assert.ok(!fs.existsSync(path.join(home, "profiles.json")));
