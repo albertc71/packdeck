@@ -72,12 +72,13 @@ for (const mode of ["default", "native", "override"] as const) {
       // Codex is always given the home whose settings Packdeck wrote and checked, so its command cannot follow a home
       // spelling that leads elsewhere by the time it runs; Claude keeps its own home unless Packdeck overrides it.
       homes: name === "grok" ? [] : [mode === "override" || name === "codex" ? selected[index] : env[native]],
-      settingsWritten: name !== "grok",
+      settingsWritten: true,
     })));
     const settings = JSON.parse(fs.readFileSync(files[0], "utf8"));
     assert.equal(settings.enabledPlugins["pd-matt-pocock@packdeck"], false);
     assert.match(fs.readFileSync(files[1], "utf8"), /\[plugins\."pd-matt-pocock@packdeck"\]\nenabled = false/);
-    assert.equal(fs.existsSync(files[2]), false);
+    // Grok is never sent a command; Packdeck writes its config itself.
+    assert.match(fs.readFileSync(files[2], "utf8"), /\[plugins\]\ndisabled = \["pd-matt-pocock"\]/);
     assert.deepEqual(engine.scan().map(({ packId, name }) => `${packId}/${name}`).sort(), [
       "installed:claude/tdd", "installed:codex/ponytail", "installed:grok/ub-mode",
     ]);

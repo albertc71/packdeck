@@ -7,6 +7,7 @@ import { activeCopies, activeLine, apply, clashes, discoverTakeovers, restore, s
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
+import { harnessReports } from "./harnesses.ts";
 import { quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
@@ -505,11 +506,6 @@ export function openEngine(options: EngineOptions) {
       if (!packId && new Set(skills.map((skill) => skill.directory)).size > 1 && new Set(skills.map((skill) => fileHash(skill))).size > 1) {
         throw new PackdeckError(`${name} names more than one skill; pass --pack`);
       }
-      const chosen = new Set(skills.map((skill) => skill.packId));
-      if (!opts?.harness && chosen.has("installed:grok")) {
-        const guidance = !packId && chosen.size > 1 ? "; use --pack to select a supported copy" : "";
-        throw new PackdeckError(`Grok skill switching is unavailable to protect existing settings${guidance}`);
-      }
       if (opts?.harness) {
         return engine.skillSwitchMany(
           skills.map((skill) => ({
@@ -553,6 +549,7 @@ export function openEngine(options: EngineOptions) {
       const allPackSkills = packs.flatMap((pack) => pack.skills);
       const quarantineEntries = loadQuarantine(options.home);
 
+      let inventory: ReturnType<typeof engine.installed> | undefined;
       const configOps: SkillSwitch[] = [];
       const quarantineOps: Array<{ skill: SkillRecord; enabled: boolean }> = [];
 
@@ -567,6 +564,17 @@ export function openEngine(options: EngineOptions) {
           const { harnesses, configHarnesses: allowedConfig } = skillRootMeta(skill);
           if (harness && !harnesses.includes(harness)) {
             throw new PackdeckError(`${skill.name} in ${skill.packId} is not loaded by ${harness}`);
+          }
+          // Every route that switches an installed skill for one harness ends here, so the inventory's read-only
+          // decision is enforced once, where the switch is executed.
+          // Without a harness, the ones whose settings the switch writes are checked.
+          if (skill.packId.startsWith("installed:")) {
+            inventory ??= engine.installed();
+            const states = inventory.find((entry) => entry.packId === skill.packId && entry.relativePath === skill.relativePath)?.states ?? [];
+            for (const checked of harness ? [harness] : allowedConfig) {
+              const state = states.find((s) => s.harness === checked);
+              if (state && !state.canToggle) throw new PackdeckError(state.detail ?? `${skill.name} is read-only for ${checked}`);
+            }
           }
           const isQuarantined = quarantineEntries.some((e) => e.packId === skill.packId && e.relativePath === rel);
           if (target.enabled && isQuarantined) {
@@ -686,6 +694,9 @@ export function openEngine(options: EngineOptions) {
       }
       return report;
     },
+    harnesses() {
+      return harnessReports(options.homes);
+    },
     installed(filters?: { harness?: string; status?: string }): InstalledSkillView[] {
       const skills = scanInstalled(options.homes, options.home);
       let items = buildInstalledInventory(options.homes, options.home, skills);
@@ -757,6 +768,7 @@ export function openEngine(options: EngineOptions) {
         options.homes.codex,
         options.homes.gemini,
         options.homes.grok,
+        ...(options.homes.pi ? [options.homes.pi] : []),
         ...options.homes.skillRoots.map((r) => path.resolve(r.path)),
       ];
       if (existingRoots.some((root) => pathsOverlap(resolved, root))) {
@@ -1075,7 +1087,7 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: Ne
 // The engine options the environment and the settings give. settingsRoots keeps the homes before the settings' own
 // skill folders are added, so Restore can add the folders the settings name when it reads them under its lock.
 function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: PackdeckSettings, network?: NetworkOptions): EngineOptions {
-  const allowRootsOf = (homes: Homes) => [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...homes.skillRoots.map((root) => root.path)];
+  const allowRootsOf = (homes: Homes) => [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...(homes.pi ? [homes.pi] : []), ...homes.skillRoots.map((root) => root.path)];
   const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
   return {
     home: homes.packdeck,

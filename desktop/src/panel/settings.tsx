@@ -11,7 +11,7 @@ import { request } from "./model"
 import { usePanel, type Route, type SignIn } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
 
-const AGENTS = [["Claude Code", "Full", "Run /reload-plugins"], ["Codex", "Full", "Start a new session"], ["Antigravity", "Full", "Start a new conversation"], ["Grok Build", "Installed", "Profiles and settings stay untouched; installed skills toggle by moving folders"]]
+const AGENTS = [["Claude Code", "Full", "Run /reload-plugins"], ["Codex", "Full", "Start a new session"], ["Antigravity", "Full", "Start a new conversation"], ["Grok Build", "Full", "Start a new session"]]
 
 function Setting({ title, detail, children }: { title: string; detail: string; children: React.ReactNode }) {
   return (

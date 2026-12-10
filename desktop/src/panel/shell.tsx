@@ -76,7 +76,6 @@ export function PanelSidebar() {
       <SidebarFooter className="gap-1.5 border-t border-sidebar-border">
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Agents</Cap>
         {RELOAD_AGENTS.map((name) => { const h = hint(name); return agent(name, false, h && shortStep(h.step), h?.step) })}
-        {agent("Grok Build", false, "Quarantine", undefined, "Grok Build: installed skills toggle via lossless quarantine; profiles and settings stay untouched")}
       </SidebarFooter>
     </Sidebar>
   )
