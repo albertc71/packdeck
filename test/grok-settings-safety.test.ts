@@ -10,7 +10,7 @@ import { defaultHomes } from "../src/paths.ts";
 const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
 const original = "# keep this Grok comment\r\n[plugins]\r\npaths = ['/user/skills'] # keep this path\r\n";
 
-test("Grok settings protection leaves settings untouched during profile and skill switches", () => {
+test("Grok settings are edited in place, keeping the person's layout and CRLF, and restore returns every byte", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-protected-"));
   const homes = defaultHomes(root);
   const config = path.join(homes.grok, "config.toml");
@@ -23,10 +23,9 @@ test("Grok settings protection leaves settings untouched during profile and skil
     engine.createProfile("Daily mix");
     engine.addToProfile("Daily mix", pack.id, skill);
     const report = engine.on("Daily mix");
-    // The desktop panel hides this line by this exact prefix (report in desktop/src/panel/model.ts), so it is matched
-    // at the start of a line and with its case.
-    assert.match(report.effects.join("\n"), /^Grok Build: profiles and settings stay untouched/m);
-    assert.equal(fs.readFileSync(config, "utf8"), original);
+    // The desktop panel reads this line by its agent name and prefix (report in desktop/src/panel/model.ts).
+    assert.match(report.effects.join("\n"), /^Grok Build: start a new session/m);
+    assert.equal(fs.readFileSync(config, "utf8"), original.replace("[plugins]\r\n", '[plugins]\r\nenabled = ["pd-daily-mix"]\r\n'));
     engine.off("Daily mix");
     engine.skillSwitch(skill, false, pack.id);
     engine.setSingleSkillSwitch(true);

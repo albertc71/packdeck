@@ -107,7 +107,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
   const lock = profiles.find((profile) => profile.members.some((m) => m.packId === p.id))
   const switched = state.data?.switches.some((s) => s.packId === p.id)
   let add: React.ReactNode
-  if (grokOnly(p)) add = <Note><LockIcon />Grok Build profiles and settings stay untouched. Skills toggle via lossless folder quarantine.</Note>
+  if (grokOnly(p)) add = <Note><LockIcon />These are Grok Build's own skills. Switch them here; Packdeck turns them off in Grok's config.toml.</Note>
   else if (p.libraryOnly) add = <Note>This pack is available in the library only.</Note>
   else if (target) {
     const whole = target.members.some((m) => m.packId === p.id && !m.skillName)

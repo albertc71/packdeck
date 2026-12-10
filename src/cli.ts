@@ -231,6 +231,15 @@ async function main(): Promise<void> {
     printReport(report);
     return;
   }
+  if (command === "harnesses") {
+    const reports = engine.harnesses();
+    if (asJson) return emit(reports);
+    for (const item of reports) {
+      console.log(`${item.folderFound ? "folder found   " : "no folder found"}  ${item.label}${item.infinitary ? "" : " (Packdeck only)"}`);
+      for (const root of item.roots) console.log(`                 ${root.exists ? "+" : "-"} ${root.path}  (switched by ${root.switch === "settings" ? "its settings" : "moving the folder"}${root.shared ? "; shared: loads in every harness that reads it" : ""})`);
+    }
+    return;
+  }
   if (command === "installed") {
     emit(engine.installed({ harness: flag(rest, "--harness"), status: flag(rest, "--status") }));
     return;

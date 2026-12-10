@@ -1,7 +1,7 @@
 import type { AgentId } from "./types.ts";
 
 // Bump when a rule below changes, so a stored draft says which rules it was judged by.
-export const COMPATIBILITY_VERSION = 4;
+export const COMPATIBILITY_VERSION = 5;
 
 export type PartKind = "skills" | "commands" | "agents" | "hooks" | "mcpServers" | "lspServers";
 export type Support = "loads" | "as-skill" | "desktop-only" | "unconfirmed" | "no";
@@ -18,7 +18,7 @@ export const AGENTS: { id: AgentId; label: string; manifest: string }[] = [
   { id: "claude", label: "Claude Code", manifest: "Reads .claude-plugin/plugin.json." },
   { id: "codex", label: "Codex", manifest: "Reads .codex-plugin/plugin.json before a root plugin.json." },
   { id: "antigravity", label: "Antigravity", manifest: "Reads a root plugin.json, agents/, hooks.json and mcp_config.json." },
-  { id: "grok", label: "Grok Build", manifest: "Loads Claude Code plugins; its own plugin manifest path is unconfirmed." },
+  { id: "grok", label: "Grok Build", manifest: "Loads the Claude Code plugin Packdeck publishes to its plugins folder; its own manifest path is unconfirmed." },
 ];
 
 // Sources: Agent Skills specification and each agent's plugin documentation, read 2026-12-04; Antigravity's rows
@@ -65,12 +65,12 @@ export const PACKDECK_SWITCHES: PartKind[] = ["skills", "commands", "agents", "h
 
 // What Packdeck writes into a profile's plugin for each agent, as each agent was seen loading it. Codex gets its own
 // hooks file, for the events it names, and its own tool server file, and Antigravity its own hooks.json, only for the events and tools it names, and
-// its own mcp_config.json. Grok Build profile switches are unavailable.
+// its own mcp_config.json. Grok Build gets the same plugin Claude Code reads, published to its own plugins folder.
 export const PACKDECK_WRITES_FOR: Record<AgentId, PartKind[]> = {
   claude: ["skills", "commands", "agents", "hooks", "mcpServers"],
   codex: ["skills", "commands", "hooks", "mcpServers"],
   antigravity: ["skills", "commands", "agents", "hooks", "mcpServers"],
-  grok: [],
+  grok: ["skills", "agents", "hooks", "mcpServers"],
 };
 
 const KIND_PART: Record<"command" | "agent" | "hook" | "server", PartKind> = { command: "commands", agent: "agents", hook: "hooks", server: "mcpServers" };

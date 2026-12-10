@@ -44,6 +44,17 @@ export function assignmentValue(text: string, header: string, key: string): stri
   return assignment ? assignment.raw.trim() : "absent";
 }
 
+// True when the array assigned to key is written as nothing but brackets and blanks: no item and no comment to keep.
+export function arrayIsBare(text: string, section: string, key: string): boolean {
+  return /^\[\s*\]$/.test(assignmentValue(text, `[${section}]`, key));
+}
+
+// A table with nothing in it at all, not even a comment of the person's.
+export function tableIsBare(text: string, header: string): boolean {
+  const block = findTable(text, header);
+  return block !== null && text.slice(block.start, block.headerEnd).trim() === header && text.slice(block.headerEnd, block.end).trim() === "";
+}
+
 export function tableIsEmpty(text: string, header: string): boolean {
   const block = findTable(text, header);
   if (!block) return true;
@@ -62,8 +73,21 @@ export function tomlStringArrayItemStyle(text: string, section: string, key: str
   return match.spelling.startsWith("'") ? "literal" : "basic";
 }
 
+// The string items of one array, with the quote style each was written in; empty when the key is absent.
+export function tomlStringArrayItems(text: string, section: string, key: string): { value: string; literal: boolean }[] {
+  const raw = assignmentValue(text, `[${section}]`, key);
+  if (raw === "absent" || !raw.startsWith("[")) return [];
+  return parseStringArray(raw).map(({ value, spelling }) => ({ value, literal: spelling.startsWith("'") }));
+}
+
+export function tomlKeyExists(text: string, section: string, key: string): boolean {
+  return assignmentValue(text, `[${section}]`, key) !== "absent";
+}
+
 type TomlStringAddition = { value: string; literal: boolean };
 
+// Adds and removes items in place: every other byte of the array, its layout, comments, line endings and the
+// spelling of the items kept, stays as it was. A new item copies the layout of the array's last item.
 export function editTomlStringArray(
   text: string, section: string, key: string, add: TomlStringAddition[], remove: string[],
 ): string {
@@ -72,25 +96,200 @@ export function editTomlStringArray(
   let working = terminate(text, newline);
   let block = findTable(working, header);
   if (!block) {
+    if (add.length === 0) return text;
+    // A table written as a dotted key or an inline table cannot be given a second [section] header.
+    if (declaresAsKey(working, section)) {
+      throw new Error(`[${section}] is written as a dotted key or an inline table, which Packdeck does not edit`);
+    }
+    for (const other of tableBlocks(working)) {
+      if (other.header === `[[${section}]]`) throw new Error(`[${section}] is written as an array of tables, which Packdeck does not edit`);
+    }
     working = appendBlock(working, [header], newline);
     block = findTable(working, header);
   }
   if (!block) throw new Error(`missing [${section}]`);
-  const body = working.slice(block.headerEnd, block.end);
-  const assignment = findAssignment(body, key);
-  const additions = add.map(({ value, literal }) => ({ value, spelling: literal ? quoteToml(value) : JSON.stringify(value) }));
+  const bodyAt = block.headerEnd;
+  const assignment = findAssignment(working.slice(bodyAt, block.end), key);
   if (!assignment) {
-    if (additions.length === 0) return working;
-    const inserted = `${key} = [${additions.map(({ spelling }) => spelling).join(", ")}]${lineEnding(working.slice(block.start, block.headerEnd))}`;
-    return working.slice(0, block.headerEnd) + inserted + working.slice(block.headerEnd);
+    if (add.length === 0) return working === terminate(text, newline) ? text : working;
+    if (redeclares(working, block, section, key)) {
+      throw new Error(`${key} in [${section}] is written as a dotted key or a table of its own, which Packdeck does not edit`);
+    }
+    const spellings = add.filter((item, at) => add.findIndex((other) => other.value === item.value) === at).map(spell);
+    const inserted = `${key} = [${spellings.join(", ")}]${lineEnding(working.slice(block.start, block.headerEnd))}`;
+    return working.slice(0, bodyAt) + inserted + working.slice(bodyAt);
   }
-  const removeSet = new Set(remove);
-  const next = parseStringArray(assignment.raw).filter(({ value }) => !removeSet.has(value));
-  for (const addition of additions) {
-    if (!next.some(({ value }) => value === addition.value)) next.push(addition);
+  const valueAt = bodyAt + assignment.end - assignment.raw.length;
+  if (!assignment.raw.startsWith("[")) throw new Error(`${key} in [${section}] is not an array`);
+  let array = assignment.raw;
+  // Only strings are items Packdeck can tell apart; any other element is refused rather than written around.
+  const brackets = Array.from(array.matchAll(arrayToken), ([token]) => token).filter((token) => token === "[" || token === "]").length;
+  if (brackets !== 2 || array.replace(arrayToken, "").replace(/[\s,[\]]/g, "") !== "") {
+    throw new Error(`${key} in [${section}] holds something other than strings, which Packdeck does not edit`);
   }
-  const rendered = `${assignment.indent}${key} = [${next.map(({ spelling }) => spelling).join(", ")}]`;
-  return working.slice(0, block.headerEnd + assignment.start) + rendered + working.slice(block.headerEnd + assignment.end);
+  // Every copy of a removed value goes, so none is left behind to keep the item on.
+  for (const value of new Set(remove)) while (arrayItems(array).some((item) => item.value === value)) array = removeArrayItem(array, value);
+  for (const item of add) {
+    if (!arrayItems(array).some(({ value }) => value === item.value)) array = appendArrayItem(array, spell(item), newline);
+  }
+  return working.slice(0, valueAt) + array + working.slice(valueAt + assignment.raw.length);
+}
+
+// True when the top level, before the first table header, declares the section as a key: a dotted key or an inline
+// table. A line inside a multiline string is not a declaration, and a key is read by what it names.
+function declaresAsKey(text: string, section: string): boolean {
+  let lex: Lex = { quote: null, depth: 0 };
+  for (let start = 0; start <= text.length; ) {
+    const lineEnd = text.indexOf("\n", start);
+    const line = text.slice(start, lineEnd < 0 ? text.length : lineEnd);
+    if (!inValue(lex)) {
+      if (normalizedHeader(line) !== null) return false;
+      const found = /^[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*(?:=|\.)/.exec(line);
+      if (found && keyName(found[1]) === section) return true;
+    }
+    lex = lexAfter(line, lex);
+    if (lineEnd < 0) break;
+    start = lineEnd + 1;
+  }
+  return false;
+}
+
+// True when the key is already declared another way than as an assignment in its table: a dotted key in the table, or a
+// table of its own below it. A second declaration would be invalid TOML.
+function redeclares(text: string, block: TableBlock, section: string, key: string): boolean {
+  const below = [`[${section}.${key}]`, `[[${section}.${key}]]`, `[${section}.${key}.`, `[[${section}.${key}.`];
+  let lex: Lex = { quote: null, depth: 0 };
+  for (let start = 0; start <= text.length; ) {
+    const lineEnd = text.indexOf("\n", start);
+    const line = text.slice(start, lineEnd < 0 ? text.length : lineEnd);
+    if (!inValue(lex)) {
+      const header = normalizedHeader(line);
+      if (header !== null && below.some((prefix) => header === prefix || (prefix.endsWith(".") && header.startsWith(prefix)))) return true;
+      const found = start >= block.headerEnd && start < block.end ? /^[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*\./.exec(line) : null;
+      if (found && keyName(found[1]) === key) return true;
+    }
+    lex = lexAfter(line, lex);
+    if (lineEnd < 0) break;
+    start = lineEnd + 1;
+  }
+  return false;
+}
+
+function spell({ value, literal }: TomlStringAddition): string {
+  return literal ? quoteToml(value) : JSON.stringify(value);
+}
+
+type ArrayItem = { value: string; spelling: string; start: number; end: number };
+
+function arrayItems(raw: string): ArrayItem[] {
+  const items: ArrayItem[] = [];
+  let depth = 0;
+  for (const { 0: token, index } of raw.matchAll(arrayToken)) {
+    if (token === "[") depth += 1;
+    else if (token === "]") depth -= 1;
+    else if ((token.startsWith('"') || token.startsWith("'")) && depth === 1) {
+      items.push({ value: unquote(token), spelling: token, start: index, end: index + token.length });
+    } else if (token.startsWith('"') || token.startsWith("'")) {
+      throw new Error("nested TOML arrays are not supported");
+    }
+  }
+  return items;
+}
+
+function removeArrayItem(raw: string, value: string): string {
+  const items = arrayItems(raw);
+  const at = items.findIndex((item) => item.value === value);
+  if (at < 0) return raw;
+  const item = items[at];
+  const lineStart = raw.lastIndexOf("\n", item.start - 1) + 1;
+  const lineEndAt = raw.indexOf("\n", item.end);
+  const after = raw.slice(item.end, lineEndAt < 0 ? raw.length : lineEndAt);
+  const commaAt = nextComma(raw, item.end);
+  // A lone item on its line, with only its comma and its own comment after it, goes with its whole line. A comma that
+  // follows on a later line goes with it: its whole line when it holds nothing else, otherwise the comma alone.
+  if (lineStart > 0 && /^[ \t]*$/.test(raw.slice(lineStart, item.start)) && /^[ \t]*,?[ \t]*(?:#[^\r\n]*)?\r?$/.test(after) && lineEndAt >= 0) {
+    let rest = raw.slice(lineEndAt + 1);
+    if (commaAt > lineEndAt) {
+      const at = commaAt - (lineEndAt + 1);
+      const lineFrom = rest.lastIndexOf("\n", at) + 1;
+      const lineTo = rest.indexOf("\n", at);
+      const whole = rest.slice(lineFrom, lineTo < 0 ? rest.length : lineTo);
+      // A comma-only line goes with the comma; a comment on it stays on a line of its own.
+      rest =
+        /^[ \t]*,[ \t]*(?:#[^\r\n]*)?\r?$/.test(whole) && lineTo >= 0
+          ? rest.slice(0, lineFrom) + (/#/.test(whole) ? `${whole.replace(/^([ \t]*),[ \t]*/, "$1")}\n` : "") + rest.slice(lineTo + 1)
+          : rest.slice(0, at) + rest.slice(at + 1).replace(/^[ \t]+/, "");
+    }
+    // A comment beside the item, whoever wrote it, stays on a line of its own.
+    const kept = /#/.test(after) ? `${raw.slice(0, item.start)}${after.replace(/^[ \t]*,?[ \t]*/, "")}\n` : raw.slice(0, lineStart);
+    return kept + rest;
+  }
+  if (commaAt >= 0) {
+    const between = raw.slice(item.end, commaAt);
+    const after = raw.slice(commaAt + 1).replace(/^[ \t]+/, "");
+    return raw.slice(0, item.start) + (between.trim() === "" ? "" : between) + after;
+  }
+  if (at > 0) {
+    // Only the comma that separated it from the item before goes; a comment between the two stays.
+    const before = items[at - 1].end;
+    const commaAt = before + separatorComma(raw.slice(before, item.start));
+    const kept = raw.slice(commaAt + 1, item.start);
+    return raw.slice(0, commaAt) + (kept.trim() === "" ? "" : kept) + raw.slice(item.end);
+  }
+  return raw.slice(0, item.start) + raw.slice(item.end);
+}
+
+// The comma after an item, which may sit on a line of its own, skipping whitespace and comments; -1 when none follows.
+function nextComma(raw: string, from: number): number {
+  for (let at = from; at < raw.length; at += 1) {
+    if (raw[at] === "#") {
+      const lineEnd = raw.indexOf("\n", at);
+      at = lineEnd < 0 ? raw.length : lineEnd;
+    } else if (raw[at] === ",") return at;
+    else if (!/\s/.test(raw[at])) return -1;
+  }
+  return -1;
+}
+
+// Where the comma between two items is, skipping a comment that may hold commas of its own.
+function separatorComma(between: string): number {
+  for (let at = 0; at < between.length; at += 1) {
+    if (between[at] === "#") {
+      const lineEnd = between.indexOf("\n", at);
+      at = lineEnd < 0 ? between.length : lineEnd;
+    } else if (between[at] === ",") return at;
+  }
+  return 0;
+}
+
+function appendArrayItem(raw: string, spelling: string, newline: string): string {
+  const items = arrayItems(raw);
+  const close = raw.lastIndexOf("]");
+  const last = items[items.length - 1];
+  if (!last) {
+    const open = raw.indexOf("[");
+    if (!raw.includes("\n")) return `${raw.slice(0, open + 1)}${spelling}${raw.slice(open + 1)}`;
+    const closeLine = raw.lastIndexOf("\n", close) + 1;
+    const indent = /^[ \t]*$/.test(raw.slice(closeLine, close)) ? `${raw.slice(closeLine, close)}  ` : "  ";
+    return `${raw.slice(0, closeLine)}${indent}${spelling},${newline}${raw.slice(closeLine)}`;
+  }
+  const lineStart = raw.lastIndexOf("\n", last.start - 1) + 1;
+  const indentText = raw.slice(lineStart, last.start);
+  const ownLine = lineStart > 0 && /^[ \t]*$/.test(indentText);
+  const commaAt = nextComma(raw, last.end);
+  const comma = commaAt >= 0;
+  // A closing bracket on the item's own line takes the new item before it, never after it.
+  const closesHere = !raw.slice(last.end, close).includes("\n") || (comma && !raw.slice(commaAt, close).includes("\n"));
+  if (!ownLine || closesHere) return raw.slice(0, last.end) + `, ${spelling}` + raw.slice(last.end);
+  const lineEndAt = raw.indexOf("\n", comma ? commaAt : last.end);
+  const eol = lineEndAt < 0 ? raw.length : lineEndAt;
+  const crlf = eol > 0 && raw[eol - 1] === "\r";
+  const stop = crlf ? eol - 1 : eol;
+  const ending = crlf ? "\r\n" : newline;
+  if (comma) return `${raw.slice(0, stop)}${ending}${indentText}${spelling},${raw.slice(stop)}`;
+  // The last item had no comma: it gets one before its comment, and the new item follows in the same style.
+  const head = `${raw.slice(0, last.end)},${raw.slice(last.end, stop)}`;
+  return `${head}${ending}${indentText}${spelling}${raw.slice(stop)}`;
 }
 
 export function skillsConfigValue(text: string, skillPath: string): string {
@@ -144,43 +343,59 @@ const headerLine = new RegExp(String.raw`^\uFEFF?[ \t]*(?:\[\[(${headerPath})\]\
 function normalizedHeader(line: string): string | null {
   const match = headerLine.exec(line);
   if (!match) return null;
-  const keys = Array.from((match[1] ?? match[2]).matchAll(headerKey), ([key]) => key).join(".");
+  // A quoted key that a bare one could spell names the same table.
+  const keys = Array.from((match[1] ?? match[2]).matchAll(headerKey), ([key]) => {
+    const name = unquote(key);
+    return /^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name);
+  }).join(".");
   return match[1] ? `[[${keys}]]` : `[${keys}]`;
 }
 
 const multilineEnd = { '"""': /\\.|"{3,5}/, "'''": /'{3,5}/ };
-const lineQuoteToken = /#|"""|'''|"(?:\\.|[^"\\])*"|'[^']*'/;
+const valueToken = /#|"""|'''|"(?:\\.|[^"\\])*"|'[^']*'|[[\]]/;
 type MultilineQuote = keyof typeof multilineEnd | null;
 
-function multilineQuoteAfter(line: string, quote: MultilineQuote): MultilineQuote {
+// A line is part of a value, not a table header or a key, while a multiline string or an array is still open.
+type Lex = { quote: MultilineQuote; depth: number };
+
+function inValue({ quote, depth }: Lex): boolean {
+  return quote !== null || depth > 0;
+}
+
+function lexAfter(line: string, lex: Lex): Lex {
+  let { quote, depth } = lex;
   while (line.length > 0) {
-    const token = (quote ? multilineEnd[quote] : lineQuoteToken).exec(line);
+    const token = (quote ? multilineEnd[quote] : valueToken).exec(line);
     if (!token || token[0] === "#") break;
     line = line.slice(token.index + token[0].length);
     if (quote) {
       if (!token[0].startsWith("\\")) quote = null;
     } else if (token[0] === '"""' || token[0] === "'''") {
       quote = token[0];
+    } else if (token[0] === "[") {
+      depth += 1;
+    } else if (token[0] === "]") {
+      depth = Math.max(0, depth - 1);
     }
   }
-  return quote;
+  return { quote, depth };
 }
 
 type TableBlock = { header: string; start: number; headerEnd: number; end: number };
 
 function* tableBlocks(text: string): IterableIterator<TableBlock> {
   let block: Omit<TableBlock, "end"> | undefined;
-  let quote: MultilineQuote = null;
+  let lex: Lex = { quote: null, depth: 0 };
   let start = 0;
   for (const line of text.split("\n")) {
     const headerEnd = Math.min(start + line.length + 1, text.length);
     // Multiline settings such as Codex instructions can contain examples of these same headers.
-    const header = quote === null ? normalizedHeader(line) : null;
+    const header = !inValue(lex) ? normalizedHeader(line) : null;
     if (header !== null) {
       if (block) yield { ...block, end: start };
       block = { header, start, headerEnd };
     } else {
-      quote = multilineQuoteAfter(line, quote);
+      lex = lexAfter(line, lex);
     }
     start = headerEnd;
   }
@@ -194,14 +409,33 @@ function findTable(text: string, header: string): TableBlock | null {
   return null;
 }
 
+const assignmentStart = /^([ \t]*)("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*=[ \t]*/;
+
+function keyName(spelling: string): string | null {
+  try {
+    return unquote(spelling);
+  } catch {
+    return null;
+  }
+}
+
+// A key is matched by what it names, however it is spelled, and only on a line that is not inside a multiline string.
 function findAssignment(body: string, key: string): { start: number; end: number; indent: string; raw: string } | null {
-  const pattern = new RegExp(`(^|\\n)([ \\t]*)${key}[ \\t]*=[ \\t]*`);
-  const found = pattern.exec(body);
-  if (!found) return null;
-  const start = found.index + found[1].length;
-  const valueStart = start + found[0].length - found[1].length;
-  const raw = readTomlValue(body, valueStart);
-  return { start, end: valueStart + raw.length, indent: found[2], raw };
+  let lex: Lex = { quote: null, depth: 0 };
+  for (let start = 0; start <= body.length; ) {
+    const lineEnd = body.indexOf("\n", start);
+    const line = body.slice(start, lineEnd < 0 ? body.length : lineEnd);
+    const found = !inValue(lex) ? assignmentStart.exec(line) : null;
+    if (found && keyName(found[2]) === key) {
+      const valueStart = start + found[0].length;
+      const raw = readTomlValue(body, valueStart);
+      return { start, end: valueStart + raw.length, indent: found[1], raw };
+    }
+    lex = lexAfter(line, lex);
+    if (lineEnd < 0) break;
+    start = lineEnd + 1;
+  }
+  return null;
 }
 
 // The array boundary and item reader must agree on which brackets and quotes are data.
@@ -238,8 +472,24 @@ function findSkillConfig(text: string, skillPath: string): TableBlock | null {
 
 function unquote(literal: string): string {
   if (literal.startsWith("'") && literal.endsWith("'")) return literal.slice(1, -1);
-  if (literal.startsWith('"') && literal.endsWith('"')) return JSON.parse(literal) as string;
+  if (literal.startsWith('"') && literal.endsWith('"')) return decodeBasicString(literal.slice(1, -1));
   return literal;
+}
+
+const basicEscapes: Record<string, string> = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", '"': '"', "\\": "\\" };
+
+// TOML's basic-string escapes, which JSON parsing gets wrong: \U takes eight hex digits and \u exactly four.
+function decodeBasicString(body: string): string {
+  return body.replace(/\\(?:(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8})|(.))/gs, (_all, hex: string | undefined, plain: string | undefined) => {
+    if (hex !== undefined) {
+      const code = Number.parseInt(hex.slice(1), 16);
+      if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) throw new Error(`invalid TOML escape \\${hex}`);
+      return String.fromCodePoint(code);
+    }
+    const decoded = basicEscapes[plain!];
+    if (decoded === undefined) throw new Error(`invalid TOML escape \\${plain}`);
+    return decoded;
+  });
 }
 
 function quoteToml(value: string): string {
@@ -249,4 +499,15 @@ function quoteToml(value: string): string {
 
 function pathsEqual(left: string, right: string): boolean {
   return left.replaceAll("\\", "/").toLowerCase() === right.replaceAll("\\", "/").toLowerCase();
+}
+
+// Puts one key's value back exactly as it was written, every other byte of the file untouched; text unchanged when
+// the key is not there.
+export function replaceAssignmentValue(text: string, section: string, key: string, raw: string): string {
+  const block = findTable(text, `[${section}]`);
+  if (!block) return text;
+  const assignment = findAssignment(text.slice(block.headerEnd, block.end), key);
+  if (!assignment) return text;
+  const valueAt = block.headerEnd + assignment.end - assignment.raw.length;
+  return text.slice(0, valueAt) + raw + text.slice(valueAt + assignment.raw.length);
 }
