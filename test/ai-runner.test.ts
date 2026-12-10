@@ -1291,22 +1291,43 @@ test("Ask refuses a Windows history scan if the accounts folder stops being priv
   const { homes, accountsHome } = scratch(t);
   const files = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
   const name = "release-checklist.json";
-  await files.locked(undefined, () => files.write(name, '{"question":"Where is the release checklist?","answer":"Open the Skills view."}'));
+  const text = '{"question":"Where is the release checklist?","answer":"Open the Skills view."}';
+  await files.locked(undefined, () => files.write(name, text));
+  const readHistory = () => files.readPrefixes((file) => file === name, 100, 256);
   const icacls = path.join(process.env.SystemRoot!, "System32", "icacls.exe");
   const opendir = fs.promises.opendir;
+  let widen = true;
+  let changedAccess = false;
+  let entriesRead = 0;
   t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
     const opened = await opendir(...args);
     if (args[0] === path.join(accountsHome, "conversations")) {
-      // Change the real descriptor of the disposable accounts folder after the first privacy check.
-      assert.equal(spawnSync(icacls, [accountsHome, "/grant", "*S-1-1-0:(R)"], { windowsHide: true }).status, 0);
+      const read = opened.read.bind(opened);
+      t.mock.method(opened, "read", () => {
+        entriesRead++;
+        return read();
+      });
+      if (widen) {
+        // Change the real descriptor of the disposable accounts folder after the first privacy check.
+        assert.equal(spawnSync(icacls, [accountsHome, "/grant", "*S-1-1-0:(R)"], { windowsHide: true }).status, 0);
+        changedAccess = true;
+      }
     }
     return opened;
   });
-  try {
-    await assert.rejects(files.locked(undefined, () => files.readPrefixes((file) => file === name, 100, 256)), /the accounts folder .* can be opened by other accounts/);
-  } finally {
-    assert.equal(spawnSync(icacls, [accountsHome, "/remove:g", "*S-1-1-0"], { windowsHide: true }).status, 0);
-  }
+  await files.locked(undefined, async () => {
+    try {
+      await assert.rejects(readHistory(), /the accounts folder .* can be opened by other accounts/);
+      assert.equal(changedAccess, true);
+      assert.equal(entriesRead, 0, "history did not enumerate the transcript directory after the ACL changed");
+    } finally {
+      // Lock retirement itself requires the accounts folder to be private.
+      widen = false;
+      if (changedAccess) assert.equal(spawnSync(icacls, [accountsHome, "/remove:g", "*S-1-1-0"], { windowsHide: true }).status, 0);
+    }
+  });
+  assert.deepEqual(await files.locked(undefined, readHistory), [text]);
+  assert.ok(entriesRead > 0, "with the private descriptor restored the same scan can read its entries");
 });
 
 test("Ask refuses a replacement Windows private lock parent during first-use setup", { skip: process.platform !== "win32" }, async (t) => {
