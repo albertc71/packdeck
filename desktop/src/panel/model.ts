@@ -34,9 +34,7 @@ export type CustomSkillRoot = { id: string; path: string }
 
 export type Skill = { name: string; packId: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
 export type Pack = {
-  agent?: AgentIdentity
-  sourceHarness?: HarnessIconKey
-  id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; skills: Skill[]
+  id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; disabledOnSave?: string[]; skills: Skill[]
   builtWithAi?: {
     kind: "skill" | "plugin"; agents: string[]; prompt: string; promptVersion: number; rounds: number; built: string
     localCopy?: boolean

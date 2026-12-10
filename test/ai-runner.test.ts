@@ -1172,10 +1172,38 @@ test("cleanup preserves unrelated files in a retired account lock directory", as
   assert.equal(fs.existsSync(path.join(accountsHome, "grok.lock")), false);
 });
 
+test("Ask can read a private transcript while earlier holders clean up their lock markers", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const markers: string[] = [];
+  let inspectTranscript = false;
+  let removed = 0;
+  const files = openAccounts(accountsHome, homes.packdeck, {
+    cleanup: (target) => {
+      if (!inspectTranscript && path.basename(target).startsWith(".conversations-recovery-")) {
+        markers.push(target);
+        throw new Error("marker cleanup deferred to the next read");
+      }
+    },
+    checking: (target) => {
+      if (!inspectTranscript || path.basename(target) !== "release-checklist.json") return;
+      const marker = markers.shift();
+      if (marker) { fs.unlinkSync(marker); removed++; }
+    },
+  }).privateFiles("conversations");
+  const transcript = { name: "release-checklist.json", text: '{"question":"Where is the release checklist?","answer":"Open the Skills view."}' };
+  await files.locked(undefined, () => files.write(transcript.name, transcript.text));
+  // A previous holder can finish and release its lock while its marker removal still races a privacy read.
+  for (let i = 0; i < 2; i++) await files.locked(undefined, () => files.read([transcript.name]));
+  assert.equal(markers.length, 3);
+  inspectTranscript = true;
+  assert.deepEqual(await files.locked(undefined, () => files.read([transcript.name])), [transcript]);
+  assert.ok(removed > 0, "a previous holder really removed its marker during the transcript inspection");
+});
+
 test("a refused private operation leaves a replacement lock and its owner untouched", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const files = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
-  const active = path.join(accountsHome, "conversations.lock");
+  const active = path.join(accountsHome, "private-locks", "conversations.lock");
   const original = path.join(accountsHome, "held-for-inspection");
   const notice = JSON.stringify({ pid: process.pid, token: "replacement" });
   await assert.rejects(files.locked(undefined, async () => {
