@@ -71,7 +71,10 @@ export function codexSkillAvailability(options: ApplyOptions): (skillMd: string)
   try {
     const place = settingsPlace(codexSkillSettings(options), options.allowRoots);
     const text = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : "";
-    return (skillMd) => skillsConfigValue(text, skillMd) !== "false";
+    return (skillMd) => {
+      try { return skillsConfigValue(text, skillMd) !== "false"; }
+      catch { return false; }
+    };
   } catch {
     return () => false;
   }

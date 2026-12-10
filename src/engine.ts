@@ -545,10 +545,10 @@ export function openEngine(options: EngineOptions) {
         beforeCall: async (signal) => { await shown(signal); input.onStage?.("waiting"); },
       });
       input.onStage?.("checking");
-      const answer = parseConverseReply(result.text, request.targets);
-      // The last check and the append are one locked step, and a cancelled Send appends nothing.
+      // A malformed answer must not leave a stale request copyable.
       const conversation = await withTranscripts(async (files) => {
-        asShown(await requestFrom(files, input, input.signal));
+        const current = asShown(await requestFrom(files, input, input.signal));
+        const answer = parseConverseReply(result.text, current.targets);
         return keepExchange(files, input.conversation, input.text, answer, { sha256: request.sha256, promptVersion: request.prompt.version, route: result.route }, input.signal);
       }, input.signal);
       return { conversation, route: result.route, model: result.model };
