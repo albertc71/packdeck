@@ -76,7 +76,15 @@ export type State = {
   // The Library Organizer's request, reply and ticked tags, kept here so leaving AI Studio keeps them and a Send that
   // finishes meanwhile still lands.
   organizer: { shown: OrganizerRequest; reply: OrganizerReply | null; picked: string[] } | null
+  ask: AskState
+  lastSend: { at: number; route: string } | null
 }
+
+export type AskMessage = { role: "you" | "ai"; at: number; text: string; route?: string }
+export type AskConversation = { id: string; title: string; leftOut?: number; messages: AskMessage[] }
+type AskSummary = { id: string; title: string; updatedAt: number; messages: number }
+export type AskRequest = { sha256: string; bytes: number; history: number; library: number; sendable: string[]; prompt: { id: string; version: number; text: string } }
+type AskState = { current: AskConversation | null; list: AskSummary[]; text: string; library: boolean; shown: AskRequest | null; pasted: string; refused: string }
 
 type OrganizerGroup = { keys: string[]; why: string }
 export type OrganizerReply = { tags: Array<{ key: string; add: string[] }>; duplicates: OrganizerGroup[]; drift: OrganizerGroup[] }
@@ -100,6 +108,7 @@ const initial: State = {
   name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
   routes: null, routesError: "", sending: {}, signIn: null, copyFailed: null, organizer: null,
+  ask: { current: null, list: [], text: "", library: true, shown: null, pasted: "", refused: "" }, lastSend: null,
 }
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
@@ -246,7 +255,27 @@ function usePanelState() {
   // Sign-ins that Cancel was pressed on, by session, so their end reads as cancelled.
   const signInCancelled = React.useRef(new Set<string>())
   const sendCount = React.useRef(0)
+  const updateAsk = React.useCallback((patch: Partial<AskState>) => set((s) => ({ ask: { ...s.ask, ...patch } })), [set])
+  const refreshAsk = React.useCallback(async () => {
+    try { updateAsk({ list: await request("packdeck.ask.list"), refused: "" }) }
+    catch (error) { updateAsk({ list: [], current: null, shown: null, refused: (error as Error)?.message || String(error) }) }
+  }, [updateAsk])
 
+  const beginSend = (id: string, route: SendRoute) => {
+    const send = `send-${Date.now()}-${++sendCount.current}`
+    const startedAt = Date.now()
+    set((s) => ({ error: "", notice: "", sending: { ...s.sending, [id]: { send, label: route.label, model: route.model, startedAt, cancelling: false, stage: null } } }))
+    const poll = setInterval(() => {
+      request("packdeck.send.status", { send }).then(({ stage }) => set((s) => (s.sending[id]?.send === send ? { sending: { ...s.sending, [id]: { ...s.sending[id], stage } } } : {})), () => undefined)
+    }, 400)
+    const stopPolling = () => { clearInterval(poll); cancelled.current.delete(send) }
+    const routeUsed = (s: State) => !s.lastSend || s.lastSend.at < startedAt ? { lastSend: { at: startedAt, route: route.route } } : {}
+    return { send, stopPolling, routeUsed }
+  }
+
+  const recent = [state.lastSend, ...state.drafts.map((d) => d.sentAt !== null ? { at: d.sentAt, route: d.route } : null),
+    ...(state.ask.current?.messages ?? []).map((m) => m.route ? { at: m.at, route: m.route } : null)]
+  const lastRoute = recent.reduce<{ at: number; route: string } | null>((last, entry) => entry && (!last || entry.at > last.at) ? entry : last, null)?.route
   const profiles = state.data?.profiles ?? []
   const agents = React.useMemo(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data])
   const labels = React.useMemo(() => Object.fromEntries([...HARNESSES, ...agents].map((agent) => [agent.id, agent.short])), [agents])
@@ -389,15 +418,40 @@ function usePanelState() {
     // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
     refreshDrafts: async () => { try { set({ drafts: await request("packdeck.draft.list") }) } catch { /* the next request reads it again */ } },
     loadRoutes,
+    updateAsk,
+    refreshAsk,
+    keepAsk: async (current: AskConversation) => {
+      updateAsk({ current, shown: null, text: "", pasted: "" })
+      await refreshAsk()
+    },
+    sendAsk: async (route: SendRoute) => {
+      const { current, shown, text, library } = state.ask
+      if (!shown || state.sending.ask) return
+      const { send, stopPolling, routeUsed } = beginSend("ask", route)
+      const done: Partial<State> = {}
+      let conversation: AskConversation | undefined
+      try {
+        const result = await request("packdeck.ask.send", { agent: route.agent, conversation: current?.id ?? null, text, library, request: shown.sha256, send })
+        conversation = result.conversation
+        done.notice = `Sent to ${route.label}. The answer was kept in this conversation.`
+      } catch (error) {
+        const message = (error as Error)?.message || String(error)
+        if (cancelled.current.has(send) && /^Send cancelled\b/.test(message)) done.notice = `Send to ${route.label} cancelled. Nothing was kept.`
+        else done.error = message
+      } finally {
+        stopPolling()
+        set((s) => {
+          const { ask: _, ...rest } = s.sending
+          const kept = conversation ? { ask: { ...s.ask, current: conversation, shown: null, text: "", pasted: "" }, ...routeUsed(s) } : {}
+          return { ...done, ...kept, sending: rest }
+        })
+      }
+      if (conversation) await refreshAsk()
+    },
     // A Send carries the same text, fix or review the request on screen was rendered with, and its sha256, so the
     // engine refuses it if the request it would send is not that one. It answers true once the reply was checked.
-    send: async (id: string, message: { sha256: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute) => {
-      const send = `send-${Date.now()}-${++sendCount.current}`
-      set((s) => ({ error: "", notice: "", sending: { ...s.sending, [id]: { send, label: route.label, model: route.model, startedAt: Date.now(), cancelling: false, stage: null } } }))
-      // The engine reports how far the Send has got; the row shows it while the Send runs.
-      const poll = setInterval(() => {
-        request("packdeck.send.status", { send }).then(({ stage }) => set((s) => (s.sending[id]?.send === send ? { sending: { ...s.sending, [id]: { ...s.sending[id], stage } } } : {})), () => undefined)
-      }, 400)
+    send: async (id: string, message: { sha256: string; revision?: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute) => {
+      const { send, stopPolling, routeUsed } = beginSend(id, route)
       const done: Partial<State> = {}
       let checked = false
       try {
@@ -412,21 +466,16 @@ function usePanelState() {
         if (cancelled.current.has(send) && /^Send cancelled\b/.test(text)) done.notice = `Send to ${route.label} cancelled. Nothing was applied.`
         else done.error = text
       } finally {
-        clearInterval(poll)
-        cancelled.current.delete(send)
+        stopPolling()
         try { done.drafts = await request("packdeck.draft.list") } catch { /* the next request reads it again */ }
-        set((s) => { const { [id]: _, ...rest } = s.sending; return { ...done, sending: rest } })
+        set((s) => { const { [id]: _, ...rest } = s.sending; return { ...done, ...(checked ? routeUsed(s) : {}), sending: rest } })
       }
       return checked
     },
     // The Library Organizer's Send runs as a Send named "organizer": it shows the same progress and Cancel. It answers
     // the checked reply, or null when the Send failed or was cancelled.
     sendOrganizer: async (sha256: string, snapshot: string, page: number, route: SendRoute) => {
-      const send = `send-${Date.now()}-${++sendCount.current}`
-      set((s) => ({ error: "", notice: "", sending: { ...s.sending, organizer: { send, label: route.label, model: route.model, startedAt: Date.now(), cancelling: false, stage: null } } }))
-      const poll = setInterval(() => {
-        request("packdeck.send.status", { send }).then(({ stage }) => set((s) => (s.sending.organizer?.send === send ? { sending: { ...s.sending, organizer: { ...s.sending.organizer, stage } } } : {})), () => undefined)
-      }, 400)
+      const { send, stopPolling, routeUsed } = beginSend("organizer", route)
       const done: Partial<State> = {}
       let result: unknown = null
       try {
@@ -438,15 +487,14 @@ function usePanelState() {
         else done.error = text
         if (/library changed/.test(text)) done.organizer = null
       } finally {
-        clearInterval(poll)
-        cancelled.current.delete(send)
+        stopPolling()
         // The reply lands in the panel's state, not the Organizer's, so a Send that finishes while another view is open
         // still shows its reply when the person comes back.
         set((s) => {
           const { organizer: _, ...rest } = s.sending
           const reply = (result as { reply?: OrganizerReply } | null)?.reply
           const keep = reply && s.organizer?.shown.sha256 === sha256 && s.organizer.shown.snapshot === snapshot && s.organizer.shown.page === page ? { organizer: { ...s.organizer, reply, picked: organizerPicks(reply) } } : {}
-          return { ...done, ...keep, sending: rest }
+          return { ...done, ...keep, ...(result ? routeUsed(s) : {}), sending: rest }
         })
       }
       return result

@@ -3,39 +3,33 @@
 // tag suggestions, and nothing is tagged until the person applies the ones they keep ticked.
 import * as React from "react"
 
-import { ChevronDownIcon, CopyIcon, SendIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { ButtonGroup } from "@/components/ui/button-group"
 import { Card } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Textarea } from "@/components/ui/textarea"
 
 import { count, request } from "./model"
 import { organizerPicks, usePanel, type OrganizerReply } from "./panel-state"
 import { Cap, Note } from "./parts"
-import { menuState, SendProgress } from "./send-progress"
-import { sendMenu, sendRoutes, type SendRoute } from "./send-rule"
+import { SendControls } from "./send-controls"
+import { SendProgress } from "./send-progress"
+import type { SendRoute } from "./send-rule"
 
 type Group = { keys: string[]; why: string }
 
 const bytes = (n: number) => (n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(1)} KB`)
 
 export function Organizer() {
-  const { state, set, run, actions } = usePanel()
+  const { state, set, run, actions, lastRoute } = usePanel()
   const [pasted, setPasted] = React.useState("")
   const shown = state.organizer?.shown ?? null
   const reply = state.organizer?.reply ?? null
   const picked = state.organizer?.picked ?? []
   const setPicked = (next: string[]) => set((s) => (s.organizer ? { organizer: { ...s.organizer, picked: next } } : {}))
   const sending = state.sending.organizer
-  const message = shown ? { ask: {}, sendable: shown.sendable } : null
   const sendable = Boolean(shown && shown.skills > 0)
   React.useEffect(() => { if (sendable) void actions.loadRoutes() }, [sendable])
-  const lastRoute = state.drafts.reduce<{ at: number; route: string } | null>((last, d) => (d.sentAt !== null && (last === null || d.sentAt > last.at) ? { at: d.sentAt, route: d.route } : last), null)?.route
-  const offered = message ? sendRoutes(message, state.routes, lastRoute) : []
-  const menu = message ? sendMenu(message, state.routes, lastRoute) : []
 
   const take = (value: OrganizerReply) => set((s) => (s.organizer ? { organizer: { ...s.organizer, reply: value, picked: organizerPicks(value) } } : {}))
   // A request, its reply and its ticked tags belong together: reading the library again starts a new review, and a
@@ -83,26 +77,8 @@ export function Organizer() {
             <span className="text-xs text-muted-foreground">{`${bytes(shown.bytes)} · ${count(shown.skills, "skill")}${shown.omitted ? ` · ${shown.omitted} left out` : ""}${shown.unaudited ? ` · ${shown.unaudited} not audited` : ""}`}</span>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               {!sendable ? <Button size="sm" data-focus-key="refresh-organizer" disabled={state.busy} onClick={() => show(shown.page)}>Read the library again</Button> : null}
-              {sendable && state.routes === null && !state.routesError ? <span role="status" className="text-xs text-muted-foreground">Checking Send routes…</span> : null}
-              {sendable && offered.length && !sending ? (
-                <ButtonGroup aria-label="Send">
-                  <Button size="sm" data-focus-key="send" onClick={() => send(offered[0])}><SendIcon data-icon="inline-start" />{`Send to ${offered[0].label}`}</Button>
-                  <DropdownMenu>
-                    <DropdownMenuTrigger render={<Button size="sm" aria-label="Other ways to send" className="px-1.5" />}><ChevronDownIcon /></DropdownMenuTrigger>
-                    <DropdownMenuContent align="end" className="w-64">
-                      {menu.map((r) => (
-                        <DropdownMenuItem key={r.agent} disabled={r.status !== "ready"} onClick={() => send(r)} className="flex-col items-start gap-0">
-                          <span>{`Send to ${r.label}`}</span>
-                          <span className="text-xs text-muted-foreground">{menuState(r)}</span>
-                        </DropdownMenuItem>
-                      ))}
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem onClick={() => void copy()}><CopyIcon />Copy prompt instead</DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                </ButtonGroup>
-              ) : null}
-              {sendable ? <Button variant={offered.length ? "outline" : "default"} size="sm" data-focus-key="copy-prompt" disabled={Boolean(sending)} onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy prompt</Button> : null}
+              {sendable ? <SendControls message={{ ask: {}, sendable: shown.sendable }} routes={state.routes} routesError={state.routesError} lastRoute={lastRoute}
+                sending={Boolean(sending)} disabled={state.busy} onSend={send} onCopy={() => void copy()} /> : null}
             </div>
           </div>
           {shown.pages > 1 ? (
