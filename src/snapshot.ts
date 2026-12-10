@@ -45,7 +45,7 @@ export function capture(targets: Target[], folder: string): Saved[] {
   });
 }
 
-export function putBack(saved: Saved[], folder: string, skip: (item: Saved) => boolean, prepare?: (item: Saved, copy: string, staged: string) => string | undefined): void {
+export function putBack(saved: Saved[], folder: string, skip: (item: Saved) => boolean, prepare?: (item: Saved, copy: string, staged: string) => string | undefined, confirm?: (item: Saved, replacement?: string) => void): void {
   saved.forEach((item, index) => {
     if (skip(item)) return;
     const copy = savedCopy(folder, item, index);
@@ -66,7 +66,8 @@ export function putBack(saved: Saved[], folder: string, skip: (item: Saved) => b
         if (digest(staged) !== item.before) throw new Error(`the saved copy of ${item.path} changed while Undo prepared it`);
       }
       check();
-      replacePluginPath(item.path, proposed ?? (item.before === ABSENT ? undefined : staged), { expected: item.after, returnSource: proposed === copy });
+      const replacement = proposed ?? (item.before === ABSENT ? undefined : staged);
+      replacePluginPath(item.path, replacement, { expected: item.after, returnSource: proposed === copy, confirm: confirm && (() => confirm(item, replacement)) });
     } finally {
       removeTree(staged, true);
     }

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { activeCopies, activeLine, apply, checkProfileOwnership, clashes, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsFiles, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { activeCopies, activeLine, apply, checkProfileSettings, clashes, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsFiles, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
@@ -165,10 +165,7 @@ export function openEngine(options: EngineOptions) {
       withdrawFirst: loadSettings(options.home).withdrawBeforeRemoval !== "off",
       off: new Set([...switches.filter((item) => !item.enabled && !item.harness), ...quarantine].map((item) => `${item.packId}\0${item.name}`)),
       draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
-      checkProfileSettings: (profiles) => {
-        for (const { file } of profileSettingsFiles(options.homes)) settingsPlace(file, options.allowRoots);
-        checkProfileOwnership(options.home, options, profiles);
-      },
+      checkProfileSettings: (profiles) => checkProfileSettings(options.home, options, profiles),
       checkQuarantine: (id) => quarantine.filter((entry) => entry.packId === id).map((entry) => checkQuarantineRestore(entry, options.allowRoots)),
       packStamp: (id) => digest(packDir(options.home, id)),
     };
@@ -244,6 +241,7 @@ export function openEngine(options: EngineOptions) {
     refreshUndoPlugins: (output) => refreshUndoPlugins(options.home, output),
     undoOwnership: () => undoNativeOwnership(options.home),
     safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, options.homes, agent, file, text),
+    confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(options.home, file, text),
     undoTrouble: (removed, restored, profiles) => {
       for (const packId of removed) {
         if (loadSwitches(options.home).some((item) => item.packId === packId)) return `${packId} has switches in agent settings made since; use Restore settings first`;
@@ -252,7 +250,7 @@ export function openEngine(options: EngineOptions) {
       }
       const going = new Set(removed);
       // When the set left profiles.json alone, today's profiles are the ones that stay.
-      const staying = profiles === null ? loadProfiles(options.home) : ((JSON.parse(profiles) as Profile[] | null) ?? []);
+      const staying = profiles === undefined ? loadProfiles(options.home) : profiles === null ? [] : ((JSON.parse(profiles) as Profile[] | null) ?? []);
       const present = new Set([...loadPacks(options.home).map((pack) => pack.id).filter((id) => !going.has(id)), ...restored]);
       for (const profile of staying) {
         const missing = profile.members.find((member) => !present.has(member.packId));

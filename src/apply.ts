@@ -736,7 +736,6 @@ function restoreTrouble(file: string, roots: string[]): string | null {
   return `${file} is no longer where Packdeck wrote it, so Packdeck restored nothing there; put it back and run restore again`;
 }
 
-=======
 export function profileSettingsFiles(homes: Homes): { file: string; agent?: "codex" | "antigravity" }[] {
   return [
     { file: path.join(homes.claude, "settings.json") },
@@ -744,6 +743,20 @@ export function profileSettingsFiles(homes: Homes): { file: string; agent?: "cod
     { file: path.join(homes.gemini, "config.json"), agent: "antigravity" },
     { file: path.join(homes.gemini, "skills.json") },
   ];
+}
+
+export function checkProfileSettings(home: string, options: ApplyOptions, profiles: Profile[]): void {
+  assertCommandsStopped(home, { readOnly: true });
+  const [claude] = profileSettingsFiles(options.homes).map(({ file }) => settingsPlace(file, options.allowRoots));
+  checkProfileOwnership(home, options, profiles);
+  let text: string;
+  try { text = fs.readFileSync(claude, "utf8"); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+  settingsEdit(claude, () => {
+    const state: StateFile = { version: 1, files: {}, takeovers: [] };
+    const next = rememberClaudeMarketplace(state, claude, text, "");
+    if (profiles.length > 0) rememberJsonKey(state, claude, next, ["enabledPlugins"], `${pluginSlug(profiles[0].name)}@packdeck`, undefined);
+  });
 }
 
 export function checkProfileOwnership(home: string, options: ApplyOptions, profiles: Profile[], state = loadState(home)): void {
@@ -1952,16 +1965,53 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   return found;
 }
 
-// Restoring a settings file must not turn on a cached copy that the generated plugin audit cannot clear. Native copies
-// aren't replayed or replaced by Undo; the same audit used by Restore names the ones that still need attention.
-export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex" | "antigravity", file: string, text: string): { text: string; held: string[] } {
-  const cache = path.join(path.dirname(file), ...(agent === "codex" ? ["plugins", "cache", "packdeck"] : ["plugins"]));
-  const stale = activeCopies(home, homes, loadApprovals(home)).filter((item) => !item.kept && insideRoot(item.copy ?? item.where, [cache]));
+// Only settings that would actually change need an ownership check. This includes settings absent from one side.
+function antigravitySettingsChanges(before: string, after: string): [string, unknown][] {
+  const plugins = (text: string) => {
+    const value = jsonValue(text, [], "plugins");
+    return new Map(value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : []);
+  };
+  const was = plugins(before);
+  const next = plugins(after);
+  return [...new Set([...was.keys(), ...next.keys()])]
+    .filter((slug) => JSON.stringify(was.get(slug)) !== JSON.stringify(next.get(slug)))
+    .map((slug) => [slug, was.get(slug)]);
+}
+
+const undoSettingsText = (file: string) => fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+
+export function confirmUndoAntigravitySettings(home: string, file: string, text: string): void {
+  const changed = antigravitySettingsChanges(undoSettingsText(file), text);
+  if (changed.length > 0) confirmAntigravity(path.dirname(file), loadState(home), changed.map(([slug]) => slug));
+}
+
+// Undo neither switches a foreign copy nor turns on a cached copy that the consent audit cannot clear.
+export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex" | "antigravity", file: string, text: string): { text: string; held: string[]; journal?: FileJournal } {
+  const place = path.dirname(file);
+  const cache = path.join(place, ...(agent === "codex" ? ["plugins", "cache", "packdeck"] : ["plugins"]));
   const held: string[] = [];
-  if (!stale.length) return { text, held };
+  const active = undoSettingsText(file);
+  let journal: FileJournal | undefined;
+  if (agent === "antigravity") {
+    const state = loadState(home);
+    const kept = new Set<string>();
+    for (const [slug, value] of antigravitySettingsChanges(active, text)) {
+      const refusal = foreignAntigravityCopy(place, place, state, slug);
+      if (!refusal) continue;
+      if (value !== undefined && jsonValue(text, [], "plugins") === undefined) text = setJsonKey(text, [], "plugins", {});
+      if (value !== undefined || jsonValue(text, [], "plugins") !== undefined) text = setJsonKey(text, ["plugins"], slug, value);
+      held.push(refusal);
+      kept.add(`json:plugins/${slug}`);
+    }
+    // Restore must still recognise the settings Packdeck wrote but could not safely put back now.
+    const book = state.files[bookKey(file)];
+    const entries = book?.entries.filter(({ pointer }) => kept.has(pointer) || (kept.size > 0 && pointer === "json:plugins"));
+    if (entries?.length) journal = { ...book, entries };
+  }
+  const stale = activeCopies(home, homes, loadApprovals(home)).filter((item) => !item.kept && insideRoot(item.copy ?? item.where, [cache]));
+  if (!stale.length) return { text, held, journal };
   const unchecked = stale.some((item) => path.relative(cache, item.copy ?? item.where) === "");
   const ids = new Set(stale.map((item) => path.relative(cache, item.copy ?? item.where).split(path.sep)[0]));
-  const active = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : (agent === "codex" ? "" : "{}");
   for (const slug of loadProfiles(home).map((profile) => pluginSlug(profile.name))) {
     if (!unchecked && !ids.has(slug)) continue;
     if (agent === "codex") {
@@ -1974,7 +2024,7 @@ export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex"
     }
     held.push(`${agent === "codex" ? "Codex" : "Antigravity"}: left ${slug} off because its installed copy still holds withdrawn parts or could not be checked`);
   }
-  return { text, held };
+  return { text, held, journal };
 }
 
 // What the writer put in a staged plugin: each file's digest and length, and every folder those files and the skills folder
@@ -2921,10 +2971,7 @@ function writeAgentSettings(
   grok.notices.push(...routed.grok.held.map((name) => `Packdeck did not switch ${name} off for Grok Build: another skill with that name is in a folder Grok Build reads, and Grok Build's switch is by name`));
 
   editOwned(home, state, claudeSettings, options, (text, place) => {
-    let next = text;
-    next = rememberJsonKey(state, place, next, ["extraKnownMarketplaces"], "packdeck", {
-      source: { source: "directory", path: marketplace },
-    });
+    let next = rememberClaudeMarketplace(state, place, text, marketplace);
     for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers, singleSkillSwitch)) {
       next = rememberJsonKey(state, place, next, ["enabledPlugins"], id, enabled);
     }
@@ -3083,6 +3130,18 @@ function pluginMatches(pack: PackRecord, pluginId: string): boolean {
   return pack.installedPluginNames.includes(name) || pack.id === name || pack.id.endsWith(`/${name}`);
 }
 
+function rememberClaudeMarketplace(state: StateFile, file: string, text: string, marketplace: string): string {
+  return rememberJsonKey(state, file, text, ["extraKnownMarketplaces"], "packdeck", { source: { source: "directory", path: marketplace } });
+}
+
+function settingsEdit<T>(file: string, edit: () => T): T {
+  try { return edit(); }
+  catch (error) {
+    if (error instanceof PackdeckError) throw error;
+    throw new PackdeckError(`${path.basename(file)} was not written: ${errorMessage(error)}`);
+  }
+}
+
 function editOwned(
   home: string,
   state: StateFile,
@@ -3097,14 +3156,7 @@ function editOwned(
   ensurePluginDirectory(path.dirname(place));
   const existed = fs.existsSync(place);
   const first = existed ? fs.readFileSync(place, "utf8") : "";
-  let next: string;
-  try {
-    next = mutate(first, place);
-  } catch (error) {
-    if (error instanceof PackdeckError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    throw new PackdeckError(`${path.basename(file)} was not written: ${message}`);
-  }
+  const next = settingsEdit(file, () => mutate(first, place));
   // Restore removes a file Packdeck created once nothing but Packdeck's entries was in it, so a file that was not
   // there before is marked created rather than backed up.
   if (existed) backupFirst(home, state, place, first, options);
@@ -3410,14 +3462,17 @@ function codexVersions(home: string, slug: string): string | null | typeof UNCHE
   return versions.sort().join(",");
 }
 
-// An Antigravity copy as Packdeck's install left it: the folder's own identity and its content, or null when the
-// volume gives no identity. A copy put back by hand with the same bytes is another folder, so it is not Packdeck's.
+function antigravityIdentity(stat: fs.BigIntStats): string | null {
+  return stat.isDirectory() && stat.ino !== 0n && stat.birthtimeNs !== 0n ? `${stat.dev}/${stat.ino}/${stat.birthtimeNs}` : null;
+}
+
+// A copy put back by hand with the same bytes is another folder, so it is not Packdeck's.
 function antigravityCopy(copy: string): { identity: string; hash: string } | null {
   try {
-    const stat = fs.lstatSync(copy, { bigint: true });
-    if (!stat.isDirectory() || stat.ino === 0n || stat.birthtimeNs === 0n) return null;
+    const identity = antigravityIdentity(fs.lstatSync(copy, { bigint: true }));
+    if (identity === null) return null;
     const hash = wholeCopyHash(copy);
-    return hash === null ? null : { identity: `${stat.dev}/${stat.ino}/${stat.birthtimeNs}`, hash };
+    return hash === null ? null : { identity, hash };
   } catch {
     return null;
   }
@@ -3659,9 +3714,17 @@ export function undoNativeOwnership(home: string): Pick<StateFile, "files" | "an
     if (codexInstalls.length > 0) files[file] = { ...book, entries: [], codexCopies, codexInstalls };
   }
   const antigravityCopies = Object.fromEntries(Object.entries(current.antigravityCopies ?? {}).filter(([folder, recorded]) => {
-    if (typeof recorded !== "object" || reachedThroughLink(folder, path.dirname(path.dirname(folder)))) return false;
+    if (!recorded || typeof recorded.identity !== "string" || typeof recorded.hash !== "string") return false;
+    const home = path.dirname(path.dirname(folder));
+    if (resolvedPlace(home) !== home) return true;
+    if (missingPlainly(folder, home)) return false;
+    const stat = routeLeaf(folder, home);
+    if (stat === null) return true;
+    if (!stat.isDirectory()) return false;
+    const identity = antigravityIdentity(stat);
+    if (identity !== null && identity !== recorded.identity) return false;
     const seen = antigravityCopy(folder);
-    return seen?.identity === recorded.identity && seen.hash === recorded.hash;
+    return seen === null || (seen.identity === recorded.identity && seen.hash === recorded.hash);
   }));
   return { files, antigravityCopies };
 }

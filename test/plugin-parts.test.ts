@@ -2431,6 +2431,98 @@ test("restore leaves the setting of an Antigravity copy replaced while it runs",
   assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
 });
 
+// The stopped setting belongs to the replacement now, even when the replacement has no executable parts.
+test("Undo leaves the setting of a same-name Antigravity replacement unchanged", (t) => {
+  const { homes, engine } = withRunner(t, (homes, agent, args) => {
+    if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
+    const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+    fs.rmSync(copy, { recursive: true, force: true });
+    fs.cpSync(args[2], copy, { recursive: true });
+  });
+  const settings = path.join(homes.gemini, "config.json");
+  const enabled = () => JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"].enabled;
+  assert.equal(enabled(), true);
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  assert.equal(enabled(), false);
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.renameSync(copy, path.join(homes.gemini, "previous-work"));
+  fs.mkdirSync(copy);
+  fs.copyFileSync(path.join(homes.gemini, "previous-work", "plugin.json"), path.join(copy, "plugin.json"));
+  const original = fs.readFileSync(path.join(copy, "plugin.json"));
+  const undone = engine.plugins.undo(set.id);
+  assert.equal(enabled(), false);
+  assert.equal(engine.status().profiles[0].on, true);
+  assert.match(undone.effects.join("\n"), /not the one Packdeck installed/);
+  assert.deepEqual(undone.commands, []);
+  assert.deepEqual(fs.readFileSync(path.join(copy, "plugin.json")), original);
+});
+
+// A same-name replacement that arrives after Undo prepared the settings must still keep its setting.
+test("Undo refuses an Antigravity replacement that arrives at the settings write", (t) => {
+  const { homes, engine } = withRunner(t, (homes, agent, args) => {
+    if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
+    const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+    fs.rmSync(copy, { recursive: true, force: true });
+    fs.cpSync(args[2], copy, { recursive: true });
+  });
+  const settings = path.join(homes.gemini, "config.json");
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  const active = fs.readFileSync(settings);
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const rename = fs.renameSync;
+  let replaced = false;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (replaced || to !== path.join(homes.packdeck, ".plugin-write.json")) return;
+    const latest = (JSON.parse(fs.readFileSync(to, "utf8")) as { steps: { file: string; phase: string }[] }).steps.at(-1);
+    if (latest?.file !== settings || latest.phase !== "prepared") return;
+    replaced = true;
+    const aside = path.join(homes.gemini, "previous-work");
+    rename(copy, aside);
+    fs.mkdirSync(copy);
+    fs.copyFileSync(path.join(aside, "plugin.json"), path.join(copy, "plugin.json"));
+  });
+  assert.throws(() => engine.plugins.undo(set.id), /not the one Packdeck installed/);
+  assert.equal(replaced, true);
+  assert.deepEqual(fs.readFileSync(settings), active);
+  assert.equal(engine.status().profiles[0].on, false);
+  assert.equal(engine.plugins.history().sets[0].id, set.id);
+});
+
+// Restore must be able to verify the same recorded copy after a transient read failure during Undo.
+test("Undo retains verified Antigravity ownership when a copy cannot be read", (t) => {
+  let installs = false;
+  const { homes, engine } = withRunner(t, (homes, agent, args) => {
+    if (!installs || agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
+    const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
+    fs.rmSync(copy, { recursive: true, force: true });
+    fs.cpSync(args[2], copy, { recursive: true });
+  });
+  engine.off("Work");
+  installs = true;
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  const prior = loadState(homes.packdeck).antigravityCopies;
+  assert.equal(Object.keys(prior ?? {}).length, 1);
+  const copy = Object.keys(prior!)[0];
+  const manifest = path.join(copy, "plugin.json");
+  const read = fs.readFileSync;
+  const inaccessible = t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+    if (args[0] === manifest) throw Object.assign(new Error("copy is temporarily unreadable"), { code: "EACCES" });
+    return read(...args);
+  });
+  const undo = engine.plugins.undo(set.id);
+  assert.deepEqual(loadState(homes.packdeck).antigravityCopies, prior);
+  assert.match(undo.effects.join("\n"), /could not be read to confirm/);
+  assert.deepEqual(undo.commands, []);
+  inaccessible.mock.restore();
+  const settings = path.join(homes.gemini, "config.json");
+  const enabled = () => JSON.parse(fs.readFileSync(settings, "utf8")).plugins?.["pd-work"]?.enabled;
+  assert.equal(enabled(), true);
+  const notices = engine.restore();
+  assert.ok(!notices.some((line) => line.includes("is not the one Packdeck installed")), notices.join("\n"));
+  assert.equal(fs.existsSync(settings) ? enabled() : undefined, undefined);
+});
+
 // The library may be opened later with another Antigravity home; restoring a setting in the home Packdeck wrote to
 // before still leaves the setting of a copy there that Packdeck did not install.
 test("restore leaves the setting of an Antigravity copy Packdeck did not install in an earlier home", (t) => {

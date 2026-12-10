@@ -132,8 +132,9 @@ function backupOf(home: string, file: string): string {
 
 // The intent is durable before the destination can change. Directories are parked by rename, so losing the process
 // between its two renames doesn't lose the original tree, including the identities in its ownership records.
-export function replacePluginPath(file: string, source?: string, options: { expected?: string; retain?: string; returnSource?: boolean } = {}): void {
+export function replacePluginPath(file: string, source?: string, options: { expected?: string; retain?: string; returnSource?: boolean; confirm?: () => void } = {}): void {
   if (!current) {
+    options.confirm?.();
     if (source === undefined) removeTree(file, true);
     else fs.renameSync(source, file);
     return;
@@ -180,6 +181,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   current.pending.steps.push(step);
   save(current.home, current.pending);
   checkWriteRoute(file);
+  options.confirm?.();
   if (writeDigest(file) !== old || node(file) !== oldNode || (source !== undefined && (writeDigest(source) !== next || node(source) !== nextNode))) {
     current.pending.steps.pop();
     save(current.home, current.pending);
