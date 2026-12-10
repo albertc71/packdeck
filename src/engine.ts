@@ -158,6 +158,18 @@ export function openEngine(options: EngineOptions) {
   };
   // Ask conversations live inside the accounts folder: private to this account and never in the library.
   const transcripts = () => accountStore().privateFiles("conversations");
+  // Reads take the lock changes take: a save replaces the file, and a read that checked the one before would
+  // refuse it as changed after its check.
+  const withTranscripts = <T>(operation: (files: ReturnType<typeof transcripts>) => Promise<T>, signal?: AbortSignal) => {
+    const files = transcripts();
+    return files.locked(signal, () => operation(files));
+  };
+  // The caller holds that lock.
+  const requestFrom = (files: ReturnType<typeof transcripts>, input: { conversation: string | null; text: string; library: boolean }, signal?: AbortSignal) => {
+    // Listing the library may update its pack records, so that part alone takes the library's write lock.
+    const names = input.library ? withWriteLock(options.home, () => libraryListing(options.home, engine.organizerSkills(), CONVERSATION_LIMITS.libraryNames)) : null;
+    return converseRequest(files, options.home, input.conversation, input.text, names, signal);
+  };
   // Opened only by the routes that keep a Packdeck sign-in or folder: Claude Code answers on its own sign-in,
   // whatever the state of Packdeck's accounts folder.
   const runner = () => createRunner({ accounts: () => (options.accountsHome ? accountStore() : null), endpoints: options.endpoints, claude: options.claude });
@@ -460,45 +472,45 @@ export function openEngine(options: EngineOptions) {
     // Ask: a private conversation that remembers. The request is the conversation so far plus the new question, shown
     // whole; a Send or a pasted reply keeps the question and the answer together, and nothing in an answer runs.
     conversations: {
-      list: () => listConversations(transcripts()),
-      get: (id: string) => readConversation(transcripts(), id),
-      forget: (id: string) => withWriteLock(options.home, () => forgetConversation(transcripts(), id)),
-      remove: (id: string) => withWriteLock(options.home, () => deleteConversation(transcripts(), id)),
+      list: () => withTranscripts((files) => listConversations(files)),
+      get: (id: string) => withTranscripts((files) => readConversation(files, id)),
+      forget: (id: string) => forgetConversation(transcripts(), id),
+      remove: (id: string) => deleteConversation(transcripts(), id),
     },
-    converseRequest(input: { conversation: string | null; text: string; library: boolean }) {
-      return converseRequest(transcripts(), options.home, input.conversation, input.text, input.library ? libraryListing(options.home, engine.organizerSkills(), CONVERSATION_LIMITS.libraryNames) : null);
+    converseRequest(input: { conversation: string | null; text: string; library: boolean }, signal?: AbortSignal) {
+      return withTranscripts((files) => requestFrom(files, input, signal), signal);
     },
     // A pasted answer is accepted only for the request that was shown, so the kept exchange is the one the person read.
     converseReply(input: { conversation: string | null; text: string; library: boolean; sha256: string; reply: unknown }) {
-      const request = engine.converseRequest(input);
-      if (request.sha256 !== input.sha256) throw new PackdeckError("the conversation changed since the request was shown; read the new request and paste its reply");
-      return keepExchange(transcripts(), input.conversation, input.text, parseConverseReply(input.reply), { sha256: request.sha256, promptVersion: request.prompt.version });
+      return withTranscripts(async (files) => {
+        const request = await requestFrom(files, input);
+        if (request.sha256 !== input.sha256) throw new PackdeckError("the conversation changed since the request was shown; read the new request and paste its reply");
+        return keepExchange(files, input.conversation, input.text, parseConverseReply(input.reply), { sha256: request.sha256, promptVersion: request.prompt.version });
+      });
     },
     async converseSend(input: { agent: string; conversation: string | null; text: string; library: boolean; sha256: string; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void }) {
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
-      const shown = () => {
-        const request = withWriteLock(options.home, () => engine.converseRequest(input));
+      const asShown = (request: Awaited<ReturnType<typeof requestFrom>>) => {
         if (request.sha256 !== input.sha256) throw new PackdeckError("the conversation changed since the request was shown; read the new request and send it");
         return request;
       };
-      const request = shown();
+      const shown = async (signal = input.signal) => asShown(await engine.converseRequest(input, signal));
+      const request = await shown();
       const system = getPrompt("send");
       input.onStage?.("starting");
       const result = await backend.send({
         system: system.text, request: request.prompt.text, model: input.model, signal: input.signal, timeoutMs: input.timeoutMs,
         maxOutputBytes: CONVERSATION_LIMITS.replyBytes, purpose: { prompt: "converse", draft: "converse" },
-        beforeCall: () => { shown(); input.onStage?.("waiting"); },
+        beforeCall: async (signal) => { await shown(signal); input.onStage?.("waiting"); },
       });
       input.onStage?.("checking");
       const answer = parseConverseReply(result.text);
       // The last check and the append are one locked step, and a cancelled Send appends nothing.
-      const conversation = withWriteLock(options.home, () => {
-        if (input.signal?.aborted) throw new PackdeckError("Send cancelled; nothing was kept");
-        const again = engine.converseRequest(input);
-        if (again.sha256 !== input.sha256) throw new PackdeckError("the conversation changed since the request was shown; read the new request and send it");
-        return keepExchange(transcripts(), input.conversation, input.text, answer, { sha256: request.sha256, promptVersion: request.prompt.version, route: result.route });
-      });
+      const conversation = await withTranscripts(async (files) => {
+        asShown(await requestFrom(files, input, input.signal));
+        return keepExchange(files, input.conversation, input.text, answer, { sha256: request.sha256, promptVersion: request.prompt.version, route: result.route }, input.signal);
+      }, input.signal);
       return { conversation, route: result.route, model: result.model };
     },
     // Adds the tags a person picked, each to a skill of the request they reviewed, in one write: a refused pick
@@ -1463,8 +1475,6 @@ export function openEngine(options: EngineOptions) {
     stageBuild: (...args: Parameters<typeof engine.stageBuild>) => draftStep("stage the build", () => engine.stageBuild(...args)),
     stageImprove: (...args: Parameters<typeof engine.stageImprove>) => draftStep("copy the skill", () => engine.stageImprove(...args)),
     improveDiff: (...args: Parameters<typeof engine.improveDiff>) => draftStep("compare the copy", () => engine.improveDiff(...args)),
-    converseRequest: (...args: Parameters<typeof engine.converseRequest>) => withWriteLock(options.home, () => engine.converseRequest(...args)),
-    converseReply: (...args: Parameters<typeof engine.converseReply>) => withWriteLock(options.home, () => engine.converseReply(...args)),
     organizerRequest: (...args: Parameters<typeof engine.organizerRequest>) => withWriteLock(options.home, () => engine.organizerRequest(...args)),
     organizerCheck: (...args: Parameters<typeof engine.organizerCheck>) => withWriteLock(options.home, () => engine.organizerCheck(...args)),
     organizerApply: (...args: Parameters<typeof engine.organizerApply>) => withWriteLock(options.home, () => engine.organizerApply(...args)),

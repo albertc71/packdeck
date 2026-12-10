@@ -126,7 +126,8 @@ export function createRunner(options: RunnerOptions) {
             const reply = await withLimits(spec, async (signal) => {
               const claude = await claudeState(program, signal);
               if (claude.state !== "ready") throw new PackdeckError(`the Claude Code route is off: ${claude.note}`);
-              spec.beforeCall?.();
+              await spec.beforeCall?.(signal);
+              signal.throwIfAborted();
               return sendWithClaude(program!, { system: spec.system, request: spec.request, model: spec.model ?? CLAUDE_DEFAULT_MODEL, maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES, signal });
             });
             return { route: "claude-code", ...reply };
@@ -176,7 +177,8 @@ async function callProvider(store: AccountStore, route: RouteId, spec: SendSpec,
   const model = spec.model ?? DEFAULT_MODELS[route];
   const maxBytes = spec.maxOutputBytes ?? SEND_OUTPUT_BYTES;
   const account = await freshAccount(store, route, { endpoints, signal, now });
-  spec.beforeCall?.();
+  await spec.beforeCall?.(signal);
+  signal.throwIfAborted();
   const headers: Record<string, string> = {
     authorization: `Bearer ${account.access}`,
     accept: "text/event-stream",

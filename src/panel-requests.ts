@@ -307,8 +307,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.ask.get": ({ id }: { id: string }) => engine.conversations.get(id),
     "packdeck.ask.forget": ({ id }: { id: string }) => engine.conversations.forget(id),
     "packdeck.ask.delete": ({ id }: { id: string }) => engine.conversations.remove(id),
-    "packdeck.ask.request": ({ conversation, text, library }: { conversation?: string | null; text: string; library?: boolean }) =>
-      ({ ...engine.converseRequest({ conversation: conversation ?? null, text, library: library === true }), sendable: sendableAgents({ prompt: "converse", draft: "converse" }) }),
+    "packdeck.ask.request": async ({ conversation, text, library }: { conversation?: string | null; text: string; library?: boolean }) =>
+      ({ ...(await engine.converseRequest({ conversation: conversation ?? null, text, library: library === true })), sendable: sendableAgents({ prompt: "converse", draft: "converse" }) }),
     "packdeck.ask.reply": ({ conversation, text, library, request, reply }: { conversation?: string | null; text: string; library?: boolean; request: string; reply: unknown }) =>
       engine.converseReply({ conversation: conversation ?? null, text, library: library === true, sha256: request, reply }),
     "packdeck.ask.send": async ({ agent, conversation, text, library, request, model, send }: { agent: string; conversation?: string | null; text: string; library?: boolean; request: string; model?: string; send?: string }) =>

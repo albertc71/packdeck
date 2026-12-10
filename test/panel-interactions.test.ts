@@ -11,6 +11,7 @@ import { openEngine, type EngineOptions } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
 import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from '../src/claude-code.ts';
+import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS } from '../src/accounts.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -85,8 +86,8 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   // The limit is wall time, not a count of timer turns: a turn lasts about 16 ms on Windows and 1 ms on Linux. It is the
   // longest the routes check may take to answer, which runs the Claude Code stand-in: its own limit, then the wait for
   // its stop to be confirmed, after which the launcher is ended.
-  const until = async (what: string, ready: () => unknown) => {
-    for (const end = Date.now() + CHECK_TIMEOUT_MS + 2 * STOP_CONFIRM_MS; !ready();) { assert.ok(Date.now() < end, what); await new Promise(resolve => setTimeout(resolve, 2)); }
+  const until = async (what: string, ready: () => unknown, within = CHECK_TIMEOUT_MS + 2 * STOP_CONFIRM_MS) => {
+    for (const end = Date.now() + within; !ready();) { assert.ok(Date.now() < end, what); await new Promise(resolve => setTimeout(resolve, 2)); }
   };
   // Add link or folder with a folder: the Review composer stages it, and its checks are ready once Save is drawn.
   const stage = async (source: string) => {
@@ -2116,22 +2117,37 @@ test('a notice a background read adds while an action runs stays beside the acti
 // Intent: the approved Ask flow: the request is read whole, a Send keeps the answer, Forget leaves the history out and Delete removes the thread.
 test('Ask shows the request with the conversation so far, sends it, keeps the answer and forgets it on request', async t => {
   const { requests, doc, dir, button, nav, until, type, tick } = await studioWith(t, undefined, withReplyFile);
+  // One step on screen makes several storage checks in turn, each with its own time limit; this only bounds a hang.
+  const untilAsked = (what: string, ready: () => unknown) => until(what, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
   nav('studio');
   button('Ask').click();
   type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your question"]')!, 'How do I tag a skill?');
   button('Show request').click();
-  await until('the request shows', () => doc.querySelector('[aria-label="Request text"]'));
+  await untilAsked('the request shows', () => doc.querySelector('[aria-label="Request text"]'));
   assert.match(doc.querySelector('[aria-label="Request text"]')!.textContent!, /Newest message: How do I tag a skill\?/);
-  await until('Send is offered', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Send to Claude Code'));
+  await untilAsked('Send is offered', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Send to Claude Code'));
   fs.writeFileSync(path.join(dir, 'reply.txt'), JSON.stringify({ answer: 'Open it in the Inspector.' }));
   button('Send to Claude Code').click();
-  await until('the answer is kept', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('Open it in the Inspector.'));
-  assert.equal(requests['packdeck.ask.list']().length, 1);
+  await untilAsked('the answer is kept', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('Open it in the Inspector.'));
+  assert.equal((await requests['packdeck.ask.list']()).length, 1);
   button('Forget history').click();
-  await until('the history is forgotten but the thread stays', () => requests['packdeck.ask.get']({ id: requests['packdeck.ask.list']()[0].id }).leftOut === 2);
-  assert.equal(requests['packdeck.ask.list']().length, 1);
-  await until('Delete is ready', () => !(button('Delete conversation') as HTMLButtonElement).disabled);
+  // The screen is what is waited on: reading the store in a loop would keep taking the lock the change waits for.
+  await untilAsked('the history is forgotten but the thread stays', () => doc.querySelectorAll('[aria-label=Conversation] .opacity-60').length === 2);
+  assert.equal((await requests['packdeck.ask.list']()).length, 1);
+  await untilAsked('Delete is ready', () => !(button('Delete conversation') as HTMLButtonElement).disabled);
   button('Delete conversation').click();
-  await until('the conversation is deleted', () => requests['packdeck.ask.list']().length === 0 && !doc.querySelector('[aria-label=Conversation]'));
+  await untilAsked('the conversation is deleted', () => !doc.querySelector('[aria-label=Conversation]'));
+  assert.deepEqual(await requests['packdeck.ask.list'](), []);
   await tick();
+});
+// Intent: the README's promise that Ask says why when its storage is refused, raised by the review of this change:
+// a refused list must not look like a person with no conversations.
+test('Ask says why when it may not read the conversations instead of showing none', async t => {
+  const { doc, dir, button, nav, until } = await studioWith(t, undefined, withReplyFile);
+  // A folder made the ordinary way keeps the access it inherits, which Packdeck refuses to use.
+  fs.mkdirSync(path.join(dir, 'accounts'));
+  nav('studio');
+  button('Ask').click();
+  await until('the refusal shows', () => doc.querySelector('[role=alert]')?.textContent?.includes('can be opened by other'));
+  assert.match(doc.querySelector('[role=alert]')!.textContent!, /^Your conversations could not be read: the accounts folder /);
 });

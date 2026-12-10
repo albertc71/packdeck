@@ -1,6 +1,6 @@
 // Ask: a private conversation that remembers. The person reads each request whole, with the conversation so far in it,
-// before it is copied or sent, and the question and answer are kept on this computer until they press Forget. An
-// answer is only text; nothing in it runs.
+// before it is copied or sent, and the question and answer are kept on this computer until they press Delete
+// conversation (Forget history only leaves them out of later requests). An answer is only text; nothing in it runs.
 import * as React from "react"
 
 import { CopyIcon, SendIcon, Trash2Icon } from "@/components/icons"
@@ -28,7 +28,12 @@ export function Ask() {
   const [asked, setAsked] = React.useState<Asked | null>(null)
   const [pasted, setPasted] = React.useState("")
   const [sending, setSending] = React.useState<{ send: string; label: string; cancelling: boolean } | null>(null)
-  const refresh = () => request("packdeck.ask.list").then(setList, () => undefined)
+  // A refused read is not an empty list: the reason stays in view until the conversations can be read.
+  const [refused, setRefused] = React.useState("")
+  const refresh = () => request("packdeck.ask.list").then(
+    (found) => { setList(found); setRefused("") },
+    (error) => { setList([]); setRefused((error as Error)?.message || String(error)) },
+  )
   React.useEffect(() => { void refresh() }, [])
   React.useEffect(() => { if (asked) void actions.loadRoutes() }, [asked !== null])
   const offered = asked ? sendRoutes({ ask: {}, sendable: asked.sendable }, state.routes, undefined) : []
@@ -64,6 +69,7 @@ export function Ask() {
   return (
     <section aria-label="Ask" className="flex flex-col gap-3">
       <Note>A private conversation that remembers. Each request shows the conversation so far and leaves only when you copy or send it. Antigravity is not offered here.</Note>
+      {refused ? <div role="alert" className="text-xs text-destructive-foreground [overflow-wrap:anywhere]">{`Your conversations could not be read: ${refused}`}</div> : null}
       <div role="group" aria-label="Conversations" className="flex flex-wrap items-center gap-1.5">
         <Button type="button" size="sm" variant={current ? "outline" : "secondary"} disabled={state.busy || Boolean(sending)} onClick={() => open(null)}>New conversation</Button>
         {list.map((item) => (

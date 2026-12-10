@@ -54,45 +54,50 @@ function parsed(text: string): Conversation | null {
   try { return JSON.parse(text) as Conversation; } catch { return null; }
 }
 
-export function readConversation(files: PrivateFiles, id: string): Conversation | null {
+export async function readConversation(files: PrivateFiles, id: string, signal?: AbortSignal): Promise<Conversation | null> {
   if (!ID.test(id)) return null;
-  const [found] = files.read([`${id}.json`]);
+  const [found] = await files.read([`${id}.json`], signal);
   return found ? parsed(found.text) : null;
 }
 
-export function listConversations(files: PrivateFiles): Array<Pick<Conversation, "id" | "title" | "createdAt" | "updatedAt"> & { messages: number }> {
-  return files.read().flatMap(({ text }) => {
+export async function listConversations(files: PrivateFiles, signal?: AbortSignal): Promise<Array<Pick<Conversation, "id" | "title" | "createdAt" | "updatedAt"> & { messages: number }>> {
+  return (await files.read(undefined, signal)).flatMap(({ text }) => {
     const found = parsed(text);
     return found ? [{ id: found.id, title: found.title, createdAt: found.createdAt, updatedAt: found.updatedAt, messages: found.messages.length }] : [];
   }).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 // Forget leaves the history so far out of every later request; the conversation stays until it is deleted.
-export function forgetConversation(files: PrivateFiles, id: string): { forgotten: boolean } {
-  const found = readConversation(files, id);
-  if (!found) throw new PackdeckError("no such conversation");
-  write(files, { ...found, leftOut: found.messages.length });
-  return { forgotten: true };
+export function forgetConversation(files: PrivateFiles, id: string): Promise<{ forgotten: boolean }> {
+  return files.locked(undefined, async () => {
+    const found = await readConversation(files, id);
+    if (!found) throw new PackdeckError("no such conversation");
+    await write(files, { ...found, leftOut: found.messages.length });
+    return { forgotten: true };
+  });
 }
 
 // Delete removes the conversation and everything in it.
-export function deleteConversation(files: PrivateFiles, id: string): { deleted: boolean } {
-  files.remove(fileName(id));
-  return { deleted: true };
+export function deleteConversation(files: PrivateFiles, id: string): Promise<{ deleted: boolean }> {
+  const name = fileName(id);
+  return files.locked(undefined, async () => {
+    await files.remove(name);
+    return { deleted: true };
+  });
 }
 
-function write(files: PrivateFiles, conversation: Conversation): void {
-  files.write(fileName(conversation.id), JSON.stringify(conversation));
+function write(files: PrivateFiles, conversation: Conversation, signal?: AbortSignal): Promise<void> {
+  return files.write(fileName(conversation.id), JSON.stringify(conversation), signal);
 }
 
 // What leaves: the person's words and the kept messages, with local paths replaced and a credential refusing the
 // request, and a list of their skills (name, tags, short description) unless they switched it off.
-export function converseRequest(files: PrivateFiles, home: string, id: string | null, text: string, libraryNames: string[] | null): ConverseRequest {
+export async function converseRequest(files: PrivateFiles, home: string, id: string | null, text: string, libraryNames: string[] | null, signal?: AbortSignal): Promise<ConverseRequest> {
   if (typeof text !== "string" || !text.trim()) throw new PackdeckError("write your question first");
   if (text.length > CONVERSATION_LIMITS.messageChars) throw new PackdeckError(`a message is at most ${CONVERSATION_LIMITS.messageChars} characters`);
   // A new conversation reads nothing, yet unsafe storage is refused before its request is shown or sent.
-  if (id === null) files.read([]);
-  const kept = id === null ? null : readConversation(files, id);
+  if (id === null) await files.read([], signal);
+  const kept = id === null ? null : await readConversation(files, id, signal);
   if (id !== null && !kept) throw new PackdeckError("no such conversation");
   const earlier = kept ? kept.messages.slice(kept.leftOut ?? 0).slice(-CONVERSATION_LIMITS.keptMessages) : [];
   const clean = (value: string) => withoutLocalPaths(value, home);
@@ -125,16 +130,17 @@ export function parseConverseReply(raw: unknown): string {
 }
 
 // Keeps the question and its answer together, in one write, creating the conversation on its first answer.
-export function keepExchange(files: PrivateFiles, id: string | null, question: string, answer: string, sent: { sha256: string; promptVersion: number; route?: string }): Conversation {
+// The caller holds the lock, so the check of the shown request and this change are one step.
+export async function keepExchange(files: PrivateFiles, id: string | null, question: string, answer: string, sent: { sha256: string; promptVersion: number; route?: string }, signal?: AbortSignal): Promise<Conversation> {
   const now = Date.now();
-  let found = id === null ? null : readConversation(files, id);
+  let found = id === null ? null : await readConversation(files, id, signal);
   if (id !== null && !found) throw new PackdeckError("no such conversation");
   if (!found) {
-    if (listConversations(files).length >= CONVERSATION_LIMITS.conversations) throw new PackdeckError(`keep at most ${CONVERSATION_LIMITS.conversations} conversations; delete one first`);
+    if ((await listConversations(files, signal)).length >= CONVERSATION_LIMITS.conversations) throw new PackdeckError(`keep at most ${CONVERSATION_LIMITS.conversations} conversations; delete one first`);
     found = { v: 1, id: randomUUID(), title: question.trim().split(/\r?\n/)[0].slice(0, 80), createdAt: now, updatedAt: now, messages: [] };
   }
   const messages = [...found.messages, { role: "you" as const, at: now, text: question.trim() }, { role: "ai" as const, at: now, text: answer, request: { sha256: sent.sha256, promptVersion: sent.promptVersion }, ...(sent.route ? { route: sent.route } : {}) }];
   const next: Conversation = { ...found, updatedAt: now, messages };
-  write(files, next);
+  await write(files, next, signal);
   return next;
 }

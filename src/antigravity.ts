@@ -410,7 +410,7 @@ export interface AntigravitySpec {
   model?: string;
   maxOutputBytes: number;
   signal: AbortSignal;
-  beforeCall?: () => void;
+  beforeCall?: (signal: AbortSignal) => void | Promise<void>;
 }
 
 export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: string; text: string; usage: Record<string, number> | null }> {
@@ -509,7 +509,8 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
         if (reported !== null && reported !== spec.model) throw new PackdeckError(`Antigravity did not switch to the model ${spec.model}`);
         model = spec.model;
       }
-      spec.beforeCall?.();
+      await spec.beforeCall?.(stop.signal);
+      if (stop.signal.aborted) throw stop.signal.reason;
       stage = "reply";
       prompting = true;
       const result = await bounded(connection.request("session/prompt", { sessionId, prompt: [{ type: "text", text: spec.request }] }), stop.signal);
