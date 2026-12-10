@@ -490,7 +490,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
           <dd>{draft.license ?? "No license found"}{draft.licenseExcerpt ? <details><summary className="cursor-pointer text-muted-foreground">License text</summary><pre className="mt-1 max-h-40 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{draft.licenseExcerpt}</pre></details> : null}</dd>
         </dl>
       ) : kind === "build" ? (
-        <div className="text-xs"><Badge variant="brand"><SparklesIcon />Built with AI</Badge> <span className="text-muted-foreground">{`${preview?.name ?? ""}: ${preview?.description ?? ""}`}</span></div>
+        <div className="text-xs"><Badge variant="brand">{draft.improvedFrom && !draft.improvedFrom.contentReply ? "Local copy" : <><SparklesIcon />Built with AI</>}</Badge> <span className="text-muted-foreground">{`${preview?.name ?? ""}: ${preview?.description ?? ""}`}</span></div>
       ) : null}
 
       <section aria-label="Findings" className="flex flex-col gap-1.5">
