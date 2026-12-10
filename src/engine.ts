@@ -637,7 +637,11 @@ export function openEngine(options: EngineOptions) {
         if (request.sha256 !== input.sha256) throw new AskRequestChanged("the conversation changed since the request was shown; read the new request and send it");
         return request;
       };
-      const shown = async (signal = input.signal) => asShown(await engine.converseRequest(input, signal));
+      const shown = (signal = input.signal) => withTranscripts(async (files) => {
+        const request = asShown(await requestFrom(files, input, signal));
+        if (input.conversation === null) await requireConversationSpace(files, signal);
+        return request;
+      }, signal);
       const request = await shown();
       const system = getPrompt("send");
       input.onStage?.("starting");

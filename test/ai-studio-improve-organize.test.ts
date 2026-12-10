@@ -12,6 +12,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { openAccounts } from "../src/accounts.ts";
 import { sendableAgents } from "../src/ai-runner.ts";
+import { CONVERSATION_LIMITS } from "../src/conversation.ts";
 import { antigravityAllows, type AgyProgram } from "../src/antigravity.ts";
 import { openEngine } from "../src/engine.ts";
 import { boundedFingerprint, organizerRequest, parseOrganizerReply } from "../src/organizer.ts";
@@ -773,8 +774,7 @@ test("Ask serializes changes across libraries, and a Send cancelled while checki
   assert.ok(seen.every((count) => count === 4 || count === 6), `every read saw a whole thread: ${seen}`);
   const third = await engine.converseRequest(ask("Third?", kept.id));
   fs.writeFileSync(replyFile, JSON.stringify({ answer: "Late." }));
-  // Windows reads the access lists in a program of its own, so a Cancel arriving meanwhile is heard and stops the
-  // check; elsewhere the check takes milliseconds and nothing can arrive during it.
+  // The Windows access-list subprocess makes this timer fire during preflight; the timing is not portable.
   if (process.platform === "win32") {
     const early = new AbortController();
     setTimeout(() => early.abort(), 20);
@@ -795,7 +795,37 @@ test("Ask serializes changes across libraries, and a Send cancelled while checki
   assert.deepEqual(await engine.conversations.list(), [], "a deleted thread stays deleted whichever change ran first");
 });
 
-// PACK-99: Ask keeps only the exchange it can save to the private thread that was reviewed.
+test("Ask refuses a new Send before using a route when no conversation can be kept", async (t) => {
+  const { root, engine, replyFile } = workspace(t);
+  const first = { conversation: null, text: "Where can I add a tag?", library: false };
+  const request = await engine.converseRequest(first);
+  const kept = await engine.converseReply({ ...first, sha256: request.sha256, reply: { answer: "Add a tag in the Inspector." } });
+  const folder = path.join(root, "accounts", "conversations");
+  for (let row = 1; row < CONVERSATION_LIMITS.conversations; row++) {
+    const id = `00000000-0000-4000-8000-${String(row).padStart(12, "0")}`;
+    fs.writeFileSync(path.join(folder, `${id}.json`), JSON.stringify({ ...kept, id }), { mode: 0o600 });
+  }
+  if (process.platform === "win32") {
+    // Elevated Windows processes may create files under the Administrators owner even in a private directory.
+    const system = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+    const who = spawnSync(path.join(system, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8" });
+    assert.equal(who.status, 0, who.stderr);
+    const sid = who.stdout.match(/"(S-1-[0-9-]+)"/)?.[1];
+    assert.ok(sid);
+    const owner = spawnSync(path.join(system, "icacls.exe"), [path.join(folder, "*.json"), "/setowner", `*${sid}`, "/q"], { encoding: "utf8" });
+    assert.equal(owner.status, 0, owner.stderr);
+  }
+  const next = { ...first, text: "Where can I remove a tag?" };
+  const shown = await engine.converseRequest(next);
+  const names = fs.readdirSync(folder);
+  fs.writeFileSync(replyFile, '{"answer":"Remove it in the Inspector."}');
+  let refusal: unknown;
+  try { await engine.converseSend({ ...next, agent: "claude", sha256: shown.sha256 }); } catch (error) { refusal = error; }
+  assert.equal(fs.existsSync(path.join(root, "claude-run.json.launches")), false, "a full conversation store must not start Send");
+  assert.match(String(refusal), /keep at most \d+ conversations; delete one first/);
+  assert.deepEqual(fs.readdirSync(folder), names);
+});
+
 test("Ask refuses publication when the saved thread changes after the temporary reply is written", async (t) => {
   const { root, engine, replyFile } = workspace(t);
   const first = { conversation: null, text: "How do I tag a skill?", library: false };
@@ -928,8 +958,6 @@ test("the Organizer leaves a skill out of the audit when its folder cannot be fi
   assert.ok(pack);
 });
 
-// Intent: the captain's choice for libraries past one request: selectable batches for tagging, one offline audit of the
-// whole library.
 test("a library past one request is tagged in selectable batches while the offline audit covers every skill", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-batches-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));

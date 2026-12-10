@@ -181,6 +181,10 @@ export function parseConverseReply(raw: unknown, targets: ConverseTarget[]): Con
   return { text, suggestions };
 }
 
+export async function requireConversationSpace(files: PrivateFiles, signal?: AbortSignal): Promise<void> {
+  if ((await allConversations(files, signal)).length >= CONVERSATION_LIMITS.conversations) throw new PackdeckError(`keep at most ${CONVERSATION_LIMITS.conversations} conversations; delete one first`);
+}
+
 // Keeps the question and its answer together, in one write, creating the conversation on its first answer.
 // The caller holds the lock, so the check of the shown request and this change are one step.
 export async function keepExchange(files: PrivateFiles, id: string | null, question: string, answer: ConverseAnswer, sent: { sha256: string; promptVersion: number; route?: string }, signal?: AbortSignal): Promise<Conversation> {
@@ -188,7 +192,7 @@ export async function keepExchange(files: PrivateFiles, id: string | null, quest
   let found = id === null ? null : await readConversation(files, id, signal);
   if (id !== null && !found) throw new PackdeckError("no such conversation");
   if (!found) {
-    if ((await listConversations(files, signal)).length >= CONVERSATION_LIMITS.conversations) throw new PackdeckError(`keep at most ${CONVERSATION_LIMITS.conversations} conversations; delete one first`);
+    await requireConversationSpace(files, signal);
     found = { v: 1, id: randomUUID(), title: question.trim().split(/\r?\n/)[0].slice(0, 80), createdAt: now, updatedAt: now, messages: [] };
   }
   const messages = [...found.messages, { role: "you" as const, at: now, text: question.trim() }, { role: "ai" as const, at: now, text: answer.text, request: { sha256: sent.sha256, promptVersion: sent.promptVersion }, ...(sent.route ? { route: sent.route } : {}), ...(answer.suggestions.length ? { suggestions: answer.suggestions } : {}) }];
