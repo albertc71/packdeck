@@ -723,6 +723,26 @@ test("Apply binds a quarantine removal to the checked restore location", (t) => 
   }
 });
 
+// Whole-set Check reports a known refusal before any operation can write.
+test("Check refuses an active-profile edit when an agent settings path holds a directory", (t) => {
+  const { dir, config, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  engine.on("Daily");
+  const codex = path.join(config.homes.codex, "config.toml");
+  fs.renameSync(codex, `${codex}.saved`);
+  fs.mkdirSync(codex);
+  const change = { operations: [{ op: "add", id: "profile:Earlier" }, { op: "remove-member", profile: "profile:Daily", pack: "pack:matt", skill: "tdd" }] };
+  const start = tree(dir);
+  const check = engine.plugins.check(change);
+  assert.deepEqual(check.refusals.map(({ n }) => n), [2]);
+  assert.match(check.refusals[0].text, /config\.toml is not a plain settings file/);
+  refusal(() => engine.plugins.apply(change), /refused and nothing changed/);
+  assert.deepEqual(tree(dir), start);
+  assert.deepEqual(engine.status().profiles.map(({ name }) => name), ["Daily"]);
+});
+
 // Intent: "names exist or are added earlier ... one refusal refuses the set", for what the profile commands refuse.
 test("check refuses what the apply step would refuse: two skills of one name in a profile", (t) => {
   const { engine } = scratch(t);

@@ -63,6 +63,45 @@ test("a set that switches off a locked record after a valid operation is refused
   assert.deepEqual(hashes(), before);
 });
 
+// A muted warning changes what CLI users see, not the saved check or the consent boundary.
+test("CLI stage, validate and nested inspect hide a muted warning without changing the saved checks", (t) => {
+  const { home, run } = scratch(t);
+  const source = path.join(home, "release-notes");
+  fs.cpSync(path.join(root, "test", "fixtures", "matt", "skills", "tdd"), source, { recursive: true });
+  const skill = path.join(source, "SKILL.md");
+  fs.appendFileSync(skill, "\nCheck release availability with `curl https://example.com/releases`.\n");
+  const read = (...args: string[]) => {
+    const result = run(...args);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const before = read("stage", "folder", source);
+  assert.ok(before.checks.findings.some(({ rule }: { rule: string }) => rule === "network-command"));
+  read("plugins", "off", "warning:network-command");
+  const muted = read("stage", "folder", source);
+  const shown = (report: { findings: { rule: string }[]; warnings: number; blockers: number }) => {
+    assert.ok(!report.findings.some(({ rule }) => rule === "network-command"));
+  };
+  shown(muted.checks);
+  const stored = (id: string) => JSON.parse(fs.readFileSync(path.join(home, "packdeck", "drafts", id, "draft.json"), "utf8"));
+  assert.deepEqual(stored(muted.id).checks.findings, before.checks.findings);
+  assert.equal(muted.checks.warnings, before.checks.warnings - before.checks.findings.filter(({ rule }: { rule: string }) => rule === "network-command").length);
+  const choiceFile = path.join(home, "selection.json");
+  fs.writeFileSync(choiceFile, JSON.stringify({ selection: muted.choices.map(({ code }: { code: string }) => code) }));
+  shown(read("validate", muted.id, "--draft", choiceFile).checks);
+
+  const build = read("stage", "build", "--for", "codex", "--text", "A release notes skill that checks the release page");
+  const replyFile = path.join(home, "reply.json");
+  const text = '---\nname: release-notes\ndescription: Check the release page and write release notes.\n---\n\nRun `curl https://example.com/releases` to read the release page.\n';
+  fs.writeFileSync(replyFile, JSON.stringify({ name: "release-notes", description: "Check the release page and write release notes.", files: [{ path: "release-notes/SKILL.md", text }] }));
+  const validated = read("validate", build.id, "--draft", replyFile);
+  shown(validated.preview.checks);
+  assert.deepEqual(read("inspect", build.id).preview.checks, validated.preview.checks);
+  assert.ok(stored(build.id).preview.checks.findings.some(({ rule }: { rule: string }) => rule === "network-command"));
+  assert.equal(stored(build.id).preview.checks.blockers, validated.preview.checks.blockers);
+  assert.match(run("confirm", build.id).stderr, /Save.*app/i);
+});
+
 // docs/plugins.md writes `list` as optional, before --kind too.
 test("plugins --kind lists one kind without the word list", (t) => {
   const { run } = scratch(t);

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { activeCopies, activeLine, apply, clashes, discoverTakeovers, grokSkillsOff, EFFECTS, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { activeCopies, activeLine, apply, checkProfileOwnership, clashes, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsFiles, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
@@ -135,6 +135,7 @@ export function openEngine(options: EngineOptions) {
   // paths and the library's may hold names a request never shows. A step that finished keeps its result when
   // releasing the write lock fails afterwards, with the trouble reported beside it.
   const draftStep = <T>(operation: string, run: () => T): T => fileStep(operation, () => withWriteLock(options.home, run, (result) => withLockWarning(result)));
+  const shownDraft = <T,>(result: T): T => mutedReport(result, pluginEffects(options.home).off);
   // A pasted reply and a sent one meet these same steps; only a Send passes the record the draft keeps of it.
   const checkDraft = (id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: SendRecord) => {
     if (review !== undefined && (review === null || typeof review !== "object" || (review.kind !== "security" && review.kind !== "compatibility"))) throw new PackdeckError("--review needs security or compatibility");
@@ -164,6 +165,10 @@ export function openEngine(options: EngineOptions) {
       withdrawFirst: loadSettings(options.home).withdrawBeforeRemoval !== "off",
       off: new Set([...switches.filter((item) => !item.enabled && !item.harness), ...quarantine].map((item) => `${item.packId}\0${item.name}`)),
       draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
+      checkProfileSettings: (profiles) => {
+        for (const { file } of profileSettingsFiles(options.homes)) settingsPlace(file, options.allowRoots);
+        checkProfileOwnership(options.home, options, profiles);
+      },
       checkQuarantine: (id) => quarantine.filter((entry) => entry.packId === id).map((entry) => checkQuarantineRestore(entry, options.allowRoots)),
       packStamp: (id) => digest(packDir(options.home, id)),
     };
@@ -193,10 +198,7 @@ export function openEngine(options: EngineOptions) {
       add(path.join(options.home, "state.json"), { journal: true });
       add(path.join(options.home, "generated"), { consent: true });
       add(path.join(options.home, "backups"), { backups: true });
-      agentFile(path.join(options.homes.claude, "settings.json"));
-      agentFile(path.join(options.homes.codex, "config.toml"), "codex");
-      agentFile(path.join(options.homes.gemini, "config.json"), "antigravity");
-      agentFile(path.join(options.homes.gemini, "skills.json"));
+      for (const { file, agent } of profileSettingsFiles(options.homes)) agentFile(file, agent);
     }
     return [...targets.values()];
   };
@@ -282,15 +284,15 @@ export function openEngine(options: EngineOptions) {
       return addPackAtomic(options.home, source, skillFolders);
     },
     stageMix(name: string, profiles: string[]) {
-      return stageMix(options.home, options.homes.skillRoots, name, profiles);
+      return shownDraft(stageMix(options.home, options.homes.skillRoots, name, profiles));
     },
     stageImport(source: string, started?: (id: string) => void, entry?: string) {
       assertLinkSourceOn(source);
-      return stageImport(options.home, source, started, { ...(entry === undefined ? {} : { entry }), ...(options.network ? { network: options.network } : {}) });
+      return stageImport(options.home, source, started, { ...(entry === undefined ? {} : { entry }), ...(options.network ? { network: options.network } : {}) }).then(shownDraft);
     },
     stageFolder(source: string, started?: (id: string) => void) {
       assertOn("link-source:folder", "Local folders");
-      return stageFolder(options.home, source, started);
+      return shownDraft(stageFolder(options.home, source, started));
     },
     stageBuild(text: string, agents: string[], kind: string, made: DraftMaker = {}) {
       const off = pluginEffects(options.home).off;
@@ -319,7 +321,7 @@ export function openEngine(options: EngineOptions) {
     inspectDraft(id: string) {
       const kind = draftKind(options.home, id);
       const draft = kind === "build" ? inspectBuild(options.home, id) : kind === "import" ? inspectImport(options.home, id) : inspectMix(options.home, id);
-      return mutedReport(draft, pluginEffects(options.home).off);
+      return shownDraft(draft);
     },
     // A build draft's request is its build prompt; fix, revise and review ask for files back or findings about them.
     // Every one is returned whole, so the person sees each byte before copying it.
@@ -372,13 +374,13 @@ export function openEngine(options: EngineOptions) {
       return prompt ? seal({ ...selection, prompt, sha256: sha256(prompt.text) }) : selection;
     },
     check(id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
-      return mutedReport(checkDraft(id, review), pluginEffects(options.home).off);
+      return shownDraft(checkDraft(id, review));
     },
     prompts(id?: string) {
       return id ? getPrompt(id, promptCopies()) : listPrompts(promptCopies());
     },
     validateDraft(id: string, draft: unknown, made: DraftMaker = {}) {
-      return validateReply(id, draft, undefined, made);
+      return shownDraft(validateReply(id, draft, undefined, made));
     },
     confirmDraft(id: string, confirmation: PersonConfirmation = {}) {
       const kind = draftKind(options.home, id);
@@ -502,13 +504,13 @@ export function openEngine(options: EngineOptions) {
         return draftStep("check the draft", () => {
           applying();
           const send = record();
-          return { check: checkDraft(id, { kind: review, reply }, send), send };
+          return shownDraft({ check: checkDraft(id, { kind: review, reply }, send), send });
         });
       }
       return draftStep("validate the reply", () => {
         applying();
         const send = record();
-        return { draft: validateReply(id, reply, send, input.made), send };
+        return shownDraft({ draft: validateReply(id, reply, send, input.made), send });
       });
     },
     list() {
