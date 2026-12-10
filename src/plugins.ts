@@ -603,7 +603,7 @@ export interface Host {
   removePack(packId: string): string[];
   confirmDraft(draftId: string): string[];
   refreshUndoPlugins(output: string): string[];
-  undoOwnership(reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies">;
+  undoOwnership(reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies" | "agentHomes">;
   safeUndoAgentSettings(agent: NonNullable<Target["agentSettings"]>, file: string, text: string): { text: string; held: string[]; journal?: StateFile["files"][string] };
   confirmUndoAntigravitySettings(file: string, text: string): void;
   // Why taking some packs away, bringing others back and putting this older profiles.json in place would break something
@@ -818,8 +818,8 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
   return host.undoTrouble(removed, restored, profiles);
 }
 
-function restoreJournal(copy: string | null, native: Pick<StateFile, "files" | "antigravityCopies">): string | undefined {
-  if (Object.keys(native.files).length === 0 && Object.keys(native.antigravityCopies ?? {}).length === 0) return undefined;
+function restoreJournal(copy: string | null, native: ReturnType<Host["undoOwnership"]>): string | undefined {
+  if (!native.agentHomes && Object.keys(native.files).length === 0 && Object.keys(native.antigravityCopies ?? {}).length === 0) return undefined;
   const state = copy === null ? { version: 1, files: {}, takeovers: [] } as StateFile : JSON.parse(fs.readFileSync(copy, "utf8")) as StateFile;
   const before = JSON.stringify(state);
   for (const [file, nativeBook] of Object.entries(native.files)) {
@@ -836,6 +836,12 @@ function restoreJournal(copy: string | null, native: Pick<StateFile, "files" | "
     }
   }
   if (Object.keys(native.antigravityCopies ?? {}).length) state.antigravityCopies = { ...state.antigravityCopies, ...native.antigravityCopies };
+  if (native.agentHomes) {
+    state.agentHomes = {
+      codex: [...new Set([...(state.agentHomes?.codex ?? []), ...native.agentHomes.codex])],
+      gemini: [...new Set([...(state.agentHomes?.gemini ?? []), ...native.agentHomes.gemini])],
+    };
+  }
   return JSON.stringify(state) === before ? undefined : JSON.stringify(state, null, 2) + "\n";
 }
 
