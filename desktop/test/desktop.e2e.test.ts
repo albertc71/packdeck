@@ -211,8 +211,10 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   return { page, process: child, exited, userData };
 }
 
+// On a busy Windows PC a screenshot of the window, which usually takes under a second, once did not finish within
+// Playwright's default 30 s.
 async function shot(page: Page, name: string): Promise<void> {
-  if (shots) await page.screenshot({ path: path.join(shots, `${name}.png`) });
+  if (shots) await page.screenshot({ path: path.join(shots, `${name}.png`), timeout: 120_000 });
 }
 
 // While a request runs the panel disables every button it draws; each view always draws one that is otherwise enabled.
