@@ -4,9 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { newCommandRecord } from "../src/command-records.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { CommandStillRunning } from "../src/store.ts";
+import { CommandStillRunning, loadState } from "../src/store.ts";
 import type { CommandResult } from "../src/types.ts";
 
 const fixtures = fileURLToPath(new URL("fixtures/", import.meta.url));
@@ -149,6 +150,62 @@ test("a post-commit native install remains owned even when a later command stops
   assert.deepEqual(commands, [["plugin", "remove", "pd-daily-mix@packdeck"]]);
   assert.ok(!fs.existsSync(cache));
   assert.ok(fs.readFileSync(config, "utf8").includes(line.trimEnd()));
+});
+
+// The existing stopped-command rule applies to Undo before it reads or writes agent state.
+test("Undo waits until a native command is confirmed stopped", (t) => {
+  const context = withEngine(t, (args) => {
+    if (args[1] !== "add") return undefined;
+    const record = newCommandRecord(context.homes.packdeck);
+    const claimed = `${record}-claimed`;
+    fs.renameSync(record, claimed);
+    fs.writeFileSync(path.join(claimed, process.platform === "win32" ? "job" : "group"), "");
+    throw new CommandStillRunning("codex", context.homes.codex);
+  });
+  const { homes, config, baseline, engine } = context;
+  engine.createProfile("Daily mix");
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily mix", enabled: true }] });
+  assert.ok(set.effects.some((line) => line.includes("could not confirm")));
+  const bytes = fs.readFileSync(config);
+  assert.throws(() => engine.plugins.undo(set.id), /agent command.*may still be running/);
+  assert.equal(engine.plugins.history().sets[0].id, set.id);
+  assert.deepEqual(fs.readFileSync(config), bytes);
+  const records = path.join(homes.packdeck, "commands");
+  const claimed = path.join(records, fs.readdirSync(records)[0]);
+  fs.unlinkSync(path.join(claimed, process.platform === "win32" ? "job" : "group"));
+  engine.plugins.undo(set.id);
+  assert.equal(fs.readFileSync(config, "utf8"), baseline);
+});
+
+// A temporarily unreadable cache is not evidence that a previously verified install is gone.
+test("Undo keeps a verified Codex install and its backup while the cache cannot be read", (t) => {
+  const { homes, config, baseline, commands, engine } = withEngine(t);
+  const pack = engine.add(path.join(fixtures, "matt"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", pack.id, "tdd");
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily mix", enabled: true }] });
+  const id = "pd-daily-mix@packdeck";
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix");
+  const book = () => Object.values(loadState(homes.packdeck).files).find((item) => item.codexInstalls?.includes(id));
+  const verified = book();
+  assert.ok(verified?.backup && verified.codexCopies?.[id]);
+  const list = fs.readdirSync;
+  const unavailable = t.mock.method(fs, "readdirSync", (file: fs.PathLike, options: Parameters<typeof fs.readdirSync>[1]) => {
+    if (file === cache) throw Object.assign(new Error("the cache is unavailable"), { code: "EACCES" });
+    return list(file, options);
+  });
+  commands.length = 0;
+  engine.plugins.undo(set.id);
+  const retained = book();
+  assert.deepEqual(retained?.codexCopies, verified.codexCopies);
+  assert.equal(retained?.backup, verified.backup);
+  assert.equal(fs.readFileSync(verified.backup, "utf8"), baseline);
+  assert.deepEqual(commands, []);
+  unavailable.mock.restore();
+  engine.restore();
+  assert.deepEqual(commands, [["plugin", "remove", id]]);
+  assert.ok(!fs.existsSync(cache));
+  assert.equal(fs.readFileSync(config, "utf8"), baseline);
 });
 
 // The mixed-set decision does not permit Undo to re-enable a native copy left stale by a failed refresh.
@@ -532,6 +589,12 @@ test("Codex profile switching refuses a same-name install not owned by this Pack
   fs.mkdirSync(cache, { recursive: true });
   fs.copyFileSync(path.join(fixtures, "matt", "plugin.json"), path.join(cache, "plugin.json"));
   engine.createProfile("Daily mix");
+  const set = { operations: [{ op: "add", id: "profile:Earlier" }, { op: "switch", id: "profile:Daily mix", enabled: true }] };
+  const check = engine.plugins.check(set);
+  assert.deepEqual(check.refusals.map(({ n }) => n), [2]);
+  assert.match(check.refusals[0].text, /this Packdeck library cannot verify it installed that copy/);
+  assert.throws(() => engine.plugins.apply(set), /the set is refused and nothing changed.*cannot verify/);
+  assert.deepEqual(engine.status().profiles.map(({ name }) => name), ["Daily mix"]);
   assert.throws(
     () => engine.on("Daily mix"),
     (error: Error) =>

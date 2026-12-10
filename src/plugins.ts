@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { Finding } from "./checks.ts";
+import { assertCommandsStopped } from "./command-records.ts";
 import { credentialIn } from "./draft-requests.ts";
 import { pluginSlug } from "./paths.ts";
 import { checkWriteRoute, pluginExpectedDigest, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
@@ -305,6 +307,7 @@ export interface Library {
   off: Set<string>;
   // Read only. A string says why the draft cannot be saved.
   draft(id: string): DraftView | string;
+  checkProfileSettings(profiles: Profile[]): void;
   checkQuarantine(packId: string): { destination: string; stamp: string }[];
   packStamp(packId: string): string;
 }
@@ -406,6 +409,11 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
   const withdrawals: Array<{ pack: string; parts: string[] }> = [];
   let touchesSettings = false;
   const refuse = (n: number, text: string) => refusals.push({ n, text });
+  const settings = (n: number) => {
+    touchesSettings = true;
+    try { library.checkProfileSettings([...world.profiles.values()]); }
+    catch (error) { refuse(n, error instanceof Error ? error.message : String(error)); }
+  };
   set.operations.forEach((op, index) => {
     const n = index + 1;
     const step = (text: string) => steps.push({ op, text });
@@ -418,18 +426,19 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
       const what = `${op.pack}${op.skill ? `/${op.skill}` : ""}`;
       affectedProfiles.add(profile.name);
       affectedPacks.add(pack);
-      if (profile.on) touchesSettings = true;
       if (op.op === "add-member") {
         if (profile.members.some((member) => member.packId === pack && (member.skillName === undefined || member.skillName === op.skill))) return refuse(n, `${op.profile} already holds ${what}`);
         const member: ProfileMember = { packId: pack, ...(op.skill === undefined ? {} : { skillName: op.skill, ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }) };
         const trouble = profileTrouble({ ...profile, members: [...profile.members, member] }, world.packs);
         if (trouble) return refuse(n, `${op.profile} cannot take ${what}: ${trouble}`);
         profile.members.push(member);
+        if (profile.on) settings(n);
         return step(`Add ${what} to ${op.profile}`);
       }
       const at = profile.members.findIndex((member) => member.packId === pack && member.skillName === op.skill);
       if (at < 0) return refuse(n, `${op.profile} does not hold ${what}`);
       profile.members.splice(at, 1);
+      if (profile.on) settings(n);
       return step(`Remove ${what} from ${op.profile}`);
     }
     const id = op.id;
@@ -514,9 +523,9 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
         if (profile.on !== op.enabled) {
           const trouble = op.enabled ? profileTrouble(profile, world.packs) : null;
           if (trouble) return refuse(n, `${id} cannot be switched on: ${trouble}`);
-          touchesSettings = true;
+          profile.on = op.enabled;
+          settings(n);
         }
-        profile.on = op.enabled;
         return step(`Switch ${id} ${op.enabled ? "on" : "off"}`);
       }
       if (kind === "pack") return refuse(n, `${id}: a pack is switched through a profile that holds it`);
@@ -824,6 +833,7 @@ function restoreJournal(copy: string | null, native: Pick<StateFile, "files" | "
 }
 
 export function undoNewest(home: string, host: Host, expected?: string): { id: string; steps: string[]; effects: string[]; commands: ApplyReport["commands"] } {
+  assertCommandsStopped(home);
   const history = readHistory(home);
   const newest = history.sets.at(-1);
   if (!newest) throw new PackdeckError("there is no set to undo");
@@ -932,13 +942,25 @@ export function linkSourceId(source: { kind: string; remote?: string }): string 
 
 // A draft's report as shown: findings whose warning is muted are left out and the count follows. The report kept on disk
 // is whole, so Save and the typed yes read the same findings whether a warning is shown or not.
-export function mutedReport<T>(value: T, off: Set<string>): T {
+export function mutedReport<T>(value: T, off: Set<string>, selection?: string[]): T {
   if (value === null || typeof value !== "object" || off.size === 0) return value;
   const record = value as Record<string, unknown>;
-  const withChecks = record.checks !== undefined && typeof record.checks === "object" && record.checks !== null ? { ...record, checks: mutedReport(record.checks, off) } : record;
-  if (!Array.isArray(withChecks.findings)) return withChecks as T;
-  const findings = withChecks.findings as Array<{ rule?: unknown; severity?: unknown }>;
-  const hidden = findings.filter((finding) => finding.severity === "warning" && typeof finding.rule === "string" && off.has(`warning:${finding.rule}`));
-  if (hidden.length === 0) return withChecks as T;
-  return { ...withChecks, findings: findings.filter((finding) => !hidden.includes(finding)), warnings: typeof withChecks.warnings === "number" ? withChecks.warnings - hidden.length : withChecks.warnings, muted: hidden.length } as T;
+  // Only the report-bearing fields of a draft, a build preview, or a Send result are projected.
+  const chosen = Array.isArray(record.selection) ? record.selection as string[] : selection;
+  let shown = record;
+  for (const key of ["checks", "preview", "draft", "check"]) {
+    const original = record[key];
+    const display = mutedReport(original, off, key === "checks" ? chosen : undefined);
+    if (display !== original) shown = { ...shown, [key]: display };
+  }
+  if (!Array.isArray(record.findings)) return shown as T;
+  let muted = 0;
+  const findings = (record.findings as Finding[]).filter((finding) => {
+    if (finding.severity !== "warning" || finding.blocking || !off.has(`warning:${finding.rule}`)) return true;
+    if (!chosen || !finding.skill || chosen.includes(finding.skill)) muted++;
+    return false;
+  });
+  return findings.length === record.findings.length ? shown as T : {
+    ...shown, findings, warnings: typeof record.warnings === "number" ? record.warnings - muted : record.warnings, muted,
+  } as T;
 }

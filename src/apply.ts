@@ -61,15 +61,8 @@ export function apply(
   const switches = pending?.switches ?? loadSwitches(home);
   const packs = loadPacks(home);
   const state = loadState(home);
-  assertGrokSettingsProtected(options, [
-    ...(options.homes.pi ? [path.join(options.homes.pi, "settings.json")] : []),
-    path.join(options.homes.claude, "settings.json"),
-    path.join(options.homes.codex, "config.toml"),
-    path.join(options.homes.gemini, "config.json"),
-    path.join(options.homes.gemini, "skills.json"),
-  ]);
+  checkProfileOwnership(home, options, profiles, state);
   rememberHomes(state, options.homes);
-  assertCodexCopiesOwned(options, state, bookKey(path.join(options.homes.codex, "config.toml")), profiles);
   // The yeses to write with are passed here by a switch, which has already saved them: a yes given is on record before
   // an agent can run its part, and a yes taken back is withdrawn before any plugin leaves it.
   const approvals = pending?.approvals ?? loadApprovals(home);
@@ -741,6 +734,24 @@ function restoreTrouble(file: string, roots: string[]): string | null {
   if (placeIf(file, roots) === file) return null;
   if (placeIf(file, [file]) === file) return `${file} is not in an agent home Packdeck uses now, so Packdeck restored nothing there; run restore again with ${path.dirname(file)} set as that agent's home`;
   return `${file} is no longer where Packdeck wrote it, so Packdeck restored nothing there; put it back and run restore again`;
+}
+
+=======
+export function profileSettingsFiles(homes: Homes): { file: string; agent?: "codex" | "antigravity" }[] {
+  return [
+    { file: path.join(homes.claude, "settings.json") },
+    { file: path.join(homes.codex, "config.toml"), agent: "codex" },
+    { file: path.join(homes.gemini, "config.json"), agent: "antigravity" },
+    { file: path.join(homes.gemini, "skills.json") },
+  ];
+}
+
+export function checkProfileOwnership(home: string, options: ApplyOptions, profiles: Profile[], state = loadState(home)): void {
+  assertGrokSettingsProtected(options, [
+    ...(options.homes.pi ? [path.join(options.homes.pi, "settings.json")] : []),
+    ...profileSettingsFiles(options.homes).map(({ file }) => file),
+  ]);
+  assertCodexCopiesOwned(options, state, bookKey(path.join(options.homes.codex, "config.toml")), profiles);
 }
 
 export function assertGrokSettingsProtected(options: ApplyOptions, files: string[]): void {
@@ -3117,13 +3128,9 @@ export function settingsPlace(file: string, roots: string[]): string {
   if (folder === null) throw new PackdeckError(`${file} cannot be reached, since a folder on the way to it is a link that leads nowhere or cannot be read`);
   const place = path.join(folder, path.basename(file));
   if (!insideRoot(place, roots.map(placeKey))) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`);
-  let link = false;
-  try {
-    link = fs.lstatSync(place).isSymbolicLink();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  if (link) throw new PackdeckError(`${place} is a link, and Packdeck writes no agent settings through a link`);
+  const existing = fs.lstatSync(place, { throwIfNoEntry: false });
+  if (existing?.isSymbolicLink()) throw new PackdeckError(`${place} is a link, and Packdeck writes no agent settings through a link`);
+  if (existing && !existing.isFile()) throw new PackdeckError(`${place} is not a plain settings file`);
   return place;
 }
 
@@ -3635,8 +3642,8 @@ function foreignCodexCopy(book: FileJournal | undefined, codex: string, id: stri
   return !(book?.codexInstalls?.includes(id) && recorded && copy === recorded);
 }
 
-// Native installs are not reversed by a change set. Only copies still verified by the same checks as Restore may
-// carry their ownership forward into the older settings journal.
+// Restore keeps a previously verified record when it cannot inspect the cache. Undo must keep that same record
+// and its backup for retry; it never promotes a different or previously unverified copy.
 export function undoNativeOwnership(home: string): Pick<StateFile, "files" | "antigravityCopies"> {
   const current = loadState(home);
   const files: StateFile["files"] = {};
@@ -3644,7 +3651,9 @@ export function undoNativeOwnership(home: string): Pick<StateFile, "files" | "an
     const codexCopies: Record<string, string> = {};
     for (const id of book.codexInstalls ?? []) {
       const expected = book.codexCopies?.[id];
-      if (expected && codexVersions(path.dirname(book.path), id.split("@")[0]) === expected) codexCopies[id] = expected;
+      if (!expected) continue;
+      const copy = codexVersions(path.dirname(book.path), id.split("@")[0]);
+      if (copy === UNCHECKED || copy === expected) codexCopies[id] = expected;
     }
     const codexInstalls = Object.keys(codexCopies);
     if (codexInstalls.length > 0) files[file] = { ...book, entries: [], codexCopies, codexInstalls };
