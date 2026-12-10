@@ -516,6 +516,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
   }
 
   type ObservedLock = { directory: fs.BigIntStats; owner: fs.BigIntStats };
+  type LockParent = { path: string; verify: () => void; check: (signal?: AbortSignal) => Promise<void> };
   type Leftover = { target: string; seen: fs.BigIntStats; files?: Map<string, fs.BigIntStats> };
   const ownerFile = "owner.json";
 
@@ -523,11 +524,12 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     return sameObject(lock.directory, plainStat(target)) && unchanged(lock.owner, plainStat(path.join(target, ownerFile)));
   }
 
-  async function retireLock(parent: fs.BigIntStats, target: string, lock: ObservedLock, files: Map<string, fs.BigIntStats>): Promise<Leftover> {
-    const retired = path.join(home, `.retired-lock-${randomUUID()}`);
+  async function retireLock(parent: LockParent, target: string, lock: ObservedLock, files: Map<string, fs.BigIntStats>): Promise<Leftover> {
+    const retired = path.join(parent.path, `.retired-lock-${randomUUID()}`);
     await renameYielding(target, retired, undefined, async () => {
-      await checkHome(parent);
+      await parent.check();
       return () => {
+        parent.verify();
         if (!sameLock(target, lock) || plainStat(retired)) throw changed("the account lock");
       };
     });
@@ -536,12 +538,14 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
 
   // Cleanup is not part of a successful operation. Never descend into an unexpected entry or clean up under
   // a parent we can no longer verify; a leftover with no active lock name is safer than deleting a replacement.
-  async function removeLeftovers(parent: fs.BigIntStats, entries: Leftover[]): Promise<void> {
+  async function removeLeftovers(parent: LockParent, entries: Leftover[]): Promise<void> {
     for (const { target, seen, files } of entries) {
       try {
+        parent.verify();
         if (!sameObject(seen, plainStat(target))) continue;
         hooks?.cleanup?.(target);
-        await checkHome(parent);
+        await parent.check();
+        parent.verify();
         if (!sameObject(seen, plainStat(target))) continue;
         if (!files) {
           fs.unlinkSync(target);
@@ -556,16 +560,44 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     }
   }
 
+  async function lockParent(privateFiles: boolean, signal?: AbortSignal): Promise<LockParent> {
+    const seenHome = await secureHomeYielding(signal);
+    if (!privateFiles) return { path: home, verify: () => verifyHome(seenHome), check: (signal) => checkHome(seenHome, signal) };
+    // Claiming and retiring transcript locks must not look like changes to a checked transcript ancestor.
+    const folder = path.join(home, "private-locks");
+    const what = `the private locks folder ${folder}`;
+    verifyHome(seenHome);
+    try {
+      fs.mkdirSync(folder, { mode: 0o700 });
+      await makePrivateYielding(folder, what, signal);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const seen = plainStat(folder);
+    const verify = () => {
+      verifyHome(seenHome);
+      const current = plainStat(folder);
+      if (!seen?.isDirectory() || !current?.isDirectory() || !sameObject(seen, current) || seen.mode !== current.mode || seen.uid !== current.uid) throw changed(what);
+    };
+    const check = async (signal?: AbortSignal) => {
+      verify();
+      await assertPrivateYielding([[home, `the accounts folder ${home}`], [folder, what]], hooks, signal);
+      verify();
+    };
+    await check(signal);
+    return { path: folder, verify, check };
+  }
+
   // Publish a claim with its owner record in one rename; a competing process never sees an ownerless lock.
-  async function withLock<T>(route: string, signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
-    const parent = await secureHomeYielding(signal);
-    verifyHome(parent);
-    const lock = path.join(home, `${route}.lock`);
-    const candidate = fs.mkdtempSync(path.join(home, `.${route}-claim-`));
+  async function withLock<T>(route: string, signal: AbortSignal | undefined, operation: () => Promise<T>, privateFiles = false): Promise<T> {
+    const parent = await lockParent(privateFiles, signal);
+    parent.verify();
+    const lock = path.join(parent.path, `${route}.lock`);
+    const candidate = fs.mkdtempSync(path.join(parent.path, `.${route}-claim-`));
     const directory = fs.lstatSync(candidate, { bigint: true });
     const files = new Map<string, fs.BigIntStats>();
     const cleanup: Leftover[] = [{ target: candidate, seen: directory, files }];
-    const marker = path.join(home, `.${route}-recovery-${randomUUID()}`);
+    const marker = path.join(parent.path, `.${route}-recovery-${randomUUID()}`);
     const deadline = Date.now() + LOCK_WAIT_MS;
     let held: ObservedLock | undefined;
     let failed = false;
@@ -579,7 +611,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       cleanup.push({ target: marker, seen: markerStat });
       for (;;) {
         throwIfCancelled(signal);
-        verifyHome(parent);
+        parent.verify();
         if (!sameLock(candidate, claim)) throw changed("the account lock claim");
         try {
           fs.renameSync(candidate, lock);
@@ -609,15 +641,16 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     }
   }
 
-  async function recoverDeadHolder(parent: fs.BigIntStats, lock: string, marker: string, markerStat: fs.BigIntStats, signal?: AbortSignal): Promise<boolean> {
-    verifyHome(parent);
+  async function recoverDeadHolder(parent: LockParent, lock: string, marker: string, markerStat: fs.BigIntStats, signal?: AbortSignal): Promise<boolean> {
+    parent.verify();
     const directory = plainStat(lock);
     if (!directory?.isDirectory()) return false;
     const owner = readRecord(path.join(lock, ownerFile));
     if (!owner || typeof owner.token !== "string" || !/^[a-z0-9-]{1,128}$/.test(owner.token) || !processGone(owner.pid)) return false;
     const observed = { directory, owner: owner.stat };
     await hooks?.recovery?.("judged");
-    await checkHome(parent, signal);
+    await parent.check(signal);
+    parent.verify();
     if (!sameLock(lock, observed) || !sameObject(markerStat, plainStat(marker))) return false;
     const files = new Map([[ownerFile, owner.stat]]);
     // One recovery claim per dead owner. A claim whose maker is also dead cannot block the next number.
@@ -636,6 +669,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       }
     }
     await hooks?.recovery?.("claimed");
+    parent.verify();
     if (!sameLock(lock, observed)) return false;
     // Finish retiring an owned recovery claim even if the Send was cancelled.
     await removeLeftovers(parent, [await retireLock(parent, lock, observed, files)]);
@@ -867,7 +901,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     home,
     privateFiles(name: string): PrivateFiles {
       const folder = path.join(home, name);
-      return { ...privateFolder(folder, `the ${name} folder ${folder}`, (file) => `the file ${path.join(folder, file)}`), locked: (signal, operation) => withLock(name, signal, operation) };
+      return { ...privateFolder(folder, `the ${name} folder ${folder}`, (file) => `the file ${path.join(folder, file)}`), locked: (signal, operation) => withLock(name, signal, operation, true) };
     },
     check,
     read,

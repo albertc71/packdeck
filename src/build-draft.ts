@@ -623,6 +623,7 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
       skills: described.skills.map((skill) => ({ ...skill, directory: path.join(files, path.relative(output, skill.directory)) })),
       // A plugin without skills joins profiles whole when it brings parts; a bare manifest stays in the library.
       libraryOnly: described.skills.length === 0 && keptPartKinds(home, preview).length === 0,
+      ...(draft.improvedFrom ? { disabledOnSave: described.skills.map((skill) => skill.name) } : {}),
       builtWithAi,
     };
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");

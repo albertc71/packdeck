@@ -43,6 +43,7 @@ import {
   saveTagsYielding,
   profileSkills,
   removeTree,
+  savePack,
   saveProfiles,
   saveSwitches,
   scanInstalled,
@@ -1048,6 +1049,7 @@ export function openEngine(options: EngineOptions) {
       const pending = [...remaining, ...changed];
       const report = apply(options.home, options, { switches: pending, selectedSwitches: changed });
       saveSwitches(options.home, enabled ? remaining : pending);
+      clearSavedCopyDefaults([pack], changed);
       return report;
     },
     allPacksOff(): ApplyReport {
@@ -1079,8 +1081,8 @@ export function openEngine(options: EngineOptions) {
       };
     },
     skillSwitch(name: string, enabled: boolean, packId?: string, opts?: { harness?: HarnessId; path?: string }): ApplyReport {
-      const skills = loadPacks(options.home)
-        .flatMap((pack) => pack.skills)
+      const packs = loadPacks(options.home);
+      const skills = packs.flatMap((pack) => pack.skills)
         .filter((skill) => {
           if (skill.name !== name) return false;
           if (packId && skill.packId !== packId) return false;
@@ -1123,6 +1125,7 @@ export function openEngine(options: EngineOptions) {
       const pending = [...remaining, ...selected];
       const report = apply(options.home, options, { switches: pending, selectedSwitches: selected });
       saveSwitches(options.home, enabled ? remaining : pending);
+      clearSavedCopyDefaults(packs, selected);
       if (!installedReport) return report;
       return {
         clashes: report.clashes,
@@ -1251,6 +1254,7 @@ export function openEngine(options: EngineOptions) {
           report = apply(options.home, options, { switches: pending, selectedSwitches: configOps });
           const saved = pending.filter((item) => !item.enabled);
           saveSwitches(options.home, saved);
+          clearSavedCopyDefaults(packs, configOps);
         }
       } catch (error) {
         const rollbackErrors: unknown[] = [];

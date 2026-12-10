@@ -278,6 +278,8 @@ function ThreadView({ id }: { id: string }) {
   // The request waiting for a paste: a build's first or a mix's until a reply is checked, else the one asked for.
   const pasteFor = asking ?? (summary.status === "waiting" && lastRequest && summary.kind !== "import" ? lastRequest.kind : null)
   const shown = pasteFor ? [...messages].reverse().find((m): m is RequestMessage => m.role === "request" && m.kind === pasteFor) : undefined
+  const sending = state.sending[id]
+  const progress = sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend(id)} /> : null
 
   const ask = (input: Record<string, unknown>, kind: string) => void run(async () => {
     await request("packdeck.draft.request", { id, ...input })
@@ -313,7 +315,7 @@ function ThreadView({ id }: { id: string }) {
         </Card>
       ) : null}
 
-      {shown ? <RequestCard id={id} message={shown} onChecked={() => setAsking(null)} /> : null}
+      {shown ? <RequestCard id={id} message={shown} progress={progress} onChecked={() => setAsking(null)} /> : progress}
 
       {summary.kind === "mix" && open && draft && !shown ? <MixAsk onAsk={(text) => ask({ text }, "mix")} busy={busy} /> : null}
 
@@ -357,7 +359,7 @@ function ThreadView({ id }: { id: string }) {
 }
 
 // The request exactly as it leaves: its prompt and version, size, digest, the files it carries and its whole text.
-function RequestCard({ id, message, onChecked }: { id: string; message: RequestMessage; onChecked: () => void }) {
+function RequestCard({ id, message, progress, onChecked }: { id: string; message: RequestMessage; progress: React.ReactNode; onChecked: () => void }) {
   const { state, set, run, actions, recentRoutes } = usePanel()
   // The pasted text belongs to the request it was pasted for: it is read only while that digest and revision are shown,
   // so a refreshed request never renders, or checks, an earlier reply.
@@ -416,7 +418,7 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
           <Button variant={offered.length ? "outline" : "default"} size="sm" data-focus-key="copy-prompt" disabled={Boolean(sending)} onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy prompt</Button>
         </div>
       </div>
-      {sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend(id)} /> : null}
+      {progress}
       <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${message.sha256}`}</div>
       <div className="text-xs">
         <b>What leaves: </b>
