@@ -1975,7 +1975,7 @@ test('turning off withdrawal before removal discloses the Undo exception in the 
   type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Change set"]')!, JSON.stringify({ operations: [{ op: 'remove', id: `pack:${pack.id}` }] }));
   button('Review set').click();
   const disclosed = /Undo restores the pack, not the approval/;
-  await until('the change card is checked', () => [...doc.querySelectorAll('[data-testid=change-card] button')].some(node => node.textContent === 'Apply'));
+  await until('the change card is checked', () => [...doc.querySelectorAll<HTMLButtonElement>('[data-testid=change-card] button')].some(node => node.textContent === 'Apply' && !node.disabled));
   assert.match(doc.querySelector('[data-testid=change-card]')!.textContent!, disclosed);
   button('Apply').click();
   await until('History records the removal', () => doc.querySelector('[data-testid=plugin-history] [data-set]'));
@@ -2009,6 +2009,22 @@ test('Mix with AI and the command palette switched off are not offered', async t
   doc.defaultView!.dispatchEvent(shortcut);
   assert.equal(shortcut.defaultPrevented, false, 'the disabled palette does not handle its shortcut');
   assert.ok(!doc.querySelector('.command-palette'), 'the shortcut does not open the palette');
+});
+
+// Turning an agent off must not leave Studio submitting that agent in a normal default build.
+test('AI Studio builds with its enabled agents when one agent is switched off', async t => {
+  const { service, doc, button, nav, until, type } = await setup(t);
+  service.plugins.apply({ operations: [{ op: 'switch', id: 'agent:claude', enabled: false }] });
+  button('Refresh').click();
+  await until('the desktop refreshed its plugin state', () => !button('Refresh').disabled);
+  nav('studio');
+  await until('the build composer is drawn', () => doc.querySelector('form[aria-label="New thread"]'));
+  assert.ok(!doc.querySelector('form [aria-label="Claude Code"]'), 'the disabled agent is not offered');
+  type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'Write release notes from the git log');
+  button('Make request').click();
+  await until('the request card is drawn', () => doc.querySelector('[aria-label=Request] pre'));
+  const [draft] = service.threads.list();
+  assert.deepEqual(service.inspectDraft(draft.id).agents, ['codex', 'antigravity', 'grok']);
 });
 
 test('a pasted row that is no operation is refused before staging, and a prompt is edited rather than switched', async t => {

@@ -116,7 +116,7 @@ function replyText(reply: unknown): string {
 // What a draft's thread keeps of a request: the text exactly as shown, with its digest and what it shares, what it
 // was made with and the agents a Send may take it to.
 function requestMessage(request: unknown, ask: RequestAsk, draft: string | undefined) {
-  const shown = request as { kind?: string; prompt?: { id: string; version: number; text: string }; sha256?: string; shared?: { path: string; bytes: number }[]; omitted?: { path: string; reason: string }[] };
+  const shown = request as { kind?: string; prompt?: { id: string; version: number; text: string }; sendSystem?: { version: number; text: string }; sha256?: string; shared?: { path: string; bytes: number }[]; omitted?: { path: string; reason: string }[] };
   if (!shown?.prompt || typeof shown.sha256 !== "string") return null;
   return {
     role: "request" as const,
@@ -125,6 +125,7 @@ function requestMessage(request: unknown, ask: RequestAsk, draft: string | undef
     sha256: shown.sha256,
     bytes: Buffer.byteLength(shown.prompt.text, "utf8"),
     text: shown.prompt.text,
+    ...(shown.sendSystem ? { sendSystem: { version: shown.sendSystem.version, text: shown.sendSystem.text } } : {}),
     shared: shown.shared ?? [],
     omitted: shown.omitted ?? [],
     ask,

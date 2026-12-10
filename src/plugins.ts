@@ -304,6 +304,8 @@ export interface Library {
   off: Set<string>;
   // Read only. A string says why the draft cannot be saved.
   draft(id: string): DraftView | string;
+  checkQuarantine(packId: string): string[];
+  packStamp(packId: string): string;
 }
 
 export interface Step {
@@ -388,7 +390,11 @@ export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Librar
   const steps: Step[] = [];
   const refusals: Checked["refusals"] = [];
   const dependents: Checked["dependents"] = [];
-  const drafts: string[] = [];
+  const drafts = new Map<string, string>();
+  const restoredPaths = new Set<string>();
+  const quarantined = new Set(library.quarantined);
+  const affectedProfiles = new Set<string>();
+  const affectedPacks = new Set<string>();
   const withdrawals: Array<{ pack: string; parts: string[] }> = [];
   let touchesSettings = false;
   const refuse = (n: number, text: string) => refusals.push({ n, text });
@@ -402,6 +408,8 @@ export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Librar
       const pack = packIdOf(op.pack);
       if (pack === null || !world.packs.has(pack)) return refuse(n, `no pack ${op.pack}; add it earlier in this set`);
       const what = `${op.pack}${op.skill ? `/${op.skill}` : ""}`;
+      affectedProfiles.add(profile.name);
+      affectedPacks.add(pack);
       if (profile.on) touchesSettings = true;
       if (op.op === "add-member") {
         if (profile.members.some((member) => member.packId === pack && (member.skillName === undefined || member.skillName === op.skill))) return refuse(n, `${op.profile} already holds ${what}`);
@@ -436,11 +444,12 @@ export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Librar
       if (pack === null) return refuse(n, `${id} is not a pack id`);
       if (world.packs.has(pack)) return refuse(n, `${id} is already in the library`);
       if (op.draft === undefined) return refuse(n, `${id}: a pack comes through a staged import draft; add it with the draft's id`);
+      if (drafts.has(op.draft)) return refuse(n, `draft ${op.draft} was already saved earlier in this set`);
       const draft = library.draft(op.draft);
       if (typeof draft === "string") return refuse(n, `draft ${op.draft} is not ready to save: ${draft}`);
       if (draft.packId !== pack) return refuse(n, `draft ${op.draft} holds ${draft.packId}, not ${pack}`);
       world.packs.set(pack, { id: pack, skills: draft.skills, libraryOnly: draft.libraryOnly } as PackRecord);
-      drafts.push(draft.stamp);
+      drafts.set(op.draft, draft.stamp);
       return step(`Add pack ${pack} from draft ${op.draft}`);
     }
     if (op.op === "remove") {
@@ -463,15 +472,32 @@ export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Librar
       }
       const yes = library.approved.get(pack);
       if (yes && library.withdrawFirst) return refuse(n, `${id} has a yes for hooks or tool servers; take it back first (${yes.map((part) => `packdeck parts deny ${part}`).join(", ")}), or switch off "Take back a yes before removing a pack" in Settings`);
+      const putBack = quarantined.has(pack);
+      if (putBack) {
+        try {
+          const destinations = library.checkQuarantine(pack);
+          const occupied = new Set(restoredPaths);
+          for (const destination of destinations) {
+            if (occupied.has(destination)) throw new PackdeckError(`two quarantined skills would restore to ${destination}`);
+            occupied.add(destination);
+          }
+          for (const destination of destinations) restoredPaths.add(destination);
+        } catch (error) {
+          return refuse(n, error instanceof Error ? error.message : String(error));
+        }
+        quarantined.delete(pack);
+      }
+      affectedPacks.add(pack);
       world.packs.delete(pack);
       if (yes) withdrawals.push({ pack: id, parts: yes });
-      return step(`Remove pack ${pack}${library.quarantined.has(pack) ? " (its quarantined skills are put back first)" : ""}`);
+      return step(`Remove pack ${pack}${putBack ? " (its quarantined skills are put back first)" : ""}`);
     }
     if (op.op === "switch") {
       if (kind === "profile") {
         const name = profileNameOf(id)!;
         const profile = world.profiles.get(name);
         if (!profile) return refuse(n, `no profile ${id}`);
+        affectedProfiles.add(name);
         if (profile.on !== op.enabled) {
           const trouble = op.enabled ? profileTrouble(profile, world.packs) : null;
           if (trouble) return refuse(n, `${id} cannot be switched on: ${trouble}`);
@@ -504,7 +530,13 @@ export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Librar
   const undoNote = touchesSettings ? "Undo refuses to put back generated plugins if they could restore withdrawn approval."
     : `Undo restores ${withdrawals.length === 1 ? "the pack" : "the packs"}, not the approval.`;
   const note = withdrawals.length ? `Removing ${packsWithApprovals} withdraws hook or tool-server approval. ${undoNote}` : undefined;
-  const seen = { operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, withdrawals, drafts };
+  // Settings writes rebuild active profiles together. Bind their starting membership and the bytes in every pack
+  // they can read, not just the operation label. A new pack's staged bytes are bound by the draft stamp instead.
+  const profiles = library.profiles.filter((profile) => affectedProfiles.has(profile.name) || (touchesSettings && profile.on));
+  for (const profile of profiles) for (const { packId } of profile.members) affectedPacks.add(packId);
+  const packs = [...affectedPacks].sort().filter((id) => library.packs.some((pack) => pack.id === id))
+    .map((id) => [id, library.packStamp(id), library.approved.get(id) ?? []]);
+  const seen = { operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, withdrawals, drafts: [...drafts], profiles, packs };
   return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, digest: createHash("sha256").update(JSON.stringify(seen)).digest("hex"), ...(note ? { note } : {}) };
 }
 

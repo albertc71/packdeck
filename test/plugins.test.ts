@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { openEngine } from "../src/engine.ts";
+import { openEngine, type EngineOptions } from "../src/engine.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { builtins, loadPlugins, parseChangeSet, PLUGINS_FILE } from "../src/plugins.ts";
 import { getPrompt } from "../src/prompts.ts";
@@ -16,7 +16,7 @@ const fixtures = path.join(root, "test", "fixtures");
 
 type Engine = ReturnType<typeof openEngine>;
 
-function scratch(t: import("node:test").TestContext) {
+function scratch(t: import("node:test").TestContext, options: Pick<EngineOptions, "beforeWrite"> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugins-"));
   t.after(() => {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -26,7 +26,7 @@ function scratch(t: import("node:test").TestContext) {
   for (const name of ["CLAUDE", "AGENTS", "GROK", "CODEX", "GEMINI", "CURSOR", "CURSOR_SYSTEM", "PI"]) env[`PACKDECK_${name}_SKILLS`] = path.join(dir, "skills", name.toLowerCase());
   const homes = homesFromEnv(env, dir);
   for (const root of homes.skillRoots) fs.mkdirSync(root.path, { recursive: true });
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false, ...options });
   return { dir, home: homes.packdeck, engine };
 }
 
@@ -410,7 +410,7 @@ test("property: a set plus its Undo leaves every file as before, and a refused s
   for (const name of ["Alpha", "Beta", "Gamma"]) engine.createProfile(name);
   engine.addToProfile("Alpha", "matt", "tdd");
   engine.addToProfile("Beta", "ponytail");
-  quarantine(dir, home, "lauren");
+  const restoredSkill = quarantine(dir, home, "lauren");
   const staged = engine.stageFolder(path.join(fixtures, "pstack")) as unknown as { id: string; choices: { code: string }[] };
   engine.validateDraft(staged.id, { selection: staged.choices.map((choice) => choice.code) });
   for (let n = 0; n < 20; n++) engine.plugins.apply({ title: `before ${n}`, operations: [{ op: "switch", id: "view:profiles", enabled: n % 2 === 1 }] });
@@ -442,9 +442,8 @@ test("property: a set plus its Undo leaves every file as before, and a refused s
   for (let round = 0; round < 70; round++) {
     const operations = Array.from({ length: 1 + Math.floor(random() * 3) }, made).flat();
     const start = tree(dir);
-    let applied: { steps: string[] };
     try {
-      applied = engine.plugins.apply({ operations });
+      engine.plugins.apply({ operations });
     } catch (error) {
       assert.ok(error instanceof PackdeckError, String(error));
       reached.refused++;
@@ -453,8 +452,8 @@ test("property: a set plus its Undo leaves every file as before, and a refused s
     }
     reached.applied++;
     if (engine.status().profiles.some((profile) => profile.on)) reached.switchedOn++;
-    if (applied.steps.some((step) => step.startsWith("Add pack"))) reached.packAdded++;
-    if (applied.steps.some((step) => step.includes("quarantined"))) reached.quarantinePutBack++;
+    if (fs.existsSync(path.join(home, "library", "pstack", "pack.json"))) reached.packAdded++;
+    if (fs.existsSync(path.join(restoredSkill, "SKILL.md"))) reached.quarantinePutBack++;
     assert.equal(engine.plugins.history().sets.length, 20);
     engine.plugins.undo();
     // The whole History file is compared too, so the oldest set dropped by this Apply is back.
@@ -463,16 +462,35 @@ test("property: a set plus its Undo leaves every file as before, and a refused s
   for (const [outcome, count] of Object.entries(reached)) assert.ok(count >= 3, `the generator should reach ${outcome}: ${JSON.stringify(reached)}`);
 });
 
-// Intent: "a removal ... puts quarantined skills back first" and Apply is one step: a failure after earlier
-// operations ran leaves nothing of them.
+// Apply is one step: a failure in a settings write after an earlier operation ran leaves no partial set.
 test("a set that fails part way is taken back whole and writes nothing", (t) => {
+  const { dir, engine } = scratch(t, { beforeWrite() { throw new PackdeckError("Settings could not be written"); } });
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt");
+  const start = tree(dir);
+  const set = { operations: [{ op: "add", id: "profile:Late" }, { op: "switch", id: "profile:Daily", enabled: true }] };
+  assert.equal(engine.plugins.check(set).ok, true);
+  refusal(() => engine.plugins.apply(set), /Settings could not be written/);
+  assert.deepEqual(tree(dir), start);
+});
+
+// Known removals that cannot put a skill back, and imports that already consumed their draft, fail before mutation.
+test("preflight refuses an occupied quarantine destination and a second use of one import draft", (t) => {
   const { dir, home, engine } = scratch(t);
   addPack(engine, "matt");
-  const held = quarantine(dir, home, "matt");
-  // Something else sits where the skill came from, which only shows when the set puts it back.
-  fs.mkdirSync(held, { recursive: true });
+  const occupied = quarantine(dir, home, "matt");
+  fs.mkdirSync(occupied, { recursive: true });
+  const staged = engine.stageFolder(path.join(fixtures, "pstack")) as unknown as { id: string; choices: { code: string }[] };
+  engine.validateDraft(staged.id, { selection: staged.choices.map((choice) => choice.code) });
+  const add = { op: "add", id: "pack:pstack", draft: staged.id };
+  const set = { operations: [add, { op: "remove", id: "pack:pstack" }, add, { op: "remove", id: "pack:matt" }] };
   const start = tree(dir);
-  refusal(() => engine.plugins.apply({ operations: [{ op: "switch", id: "view:skills", enabled: false }, { op: "add", id: "profile:Late" }, { op: "remove", id: "pack:matt" }] }), /already exists/);
+  const check = engine.plugins.check(set);
+  assert.deepEqual(check.refusals.map(({ n }) => n), [3, 4]);
+  assert.match(check.refusals[0].text, /already saved/);
+  assert.match(check.refusals[1].text, /already exists/);
+  refusal(() => engine.plugins.apply(set), /already saved/);
   assert.deepEqual(tree(dir), start);
 });
 
@@ -503,6 +521,28 @@ test("Apply refuses a set that would now do something else than shown, and Undo 
   engine.plugins.apply({ operations: [{ op: "switch", id: "view:studio", enabled: false }] });
   refusal(() => engine.plugins.undo(first.id), /newer set/);
   assert.equal(engine.plugins.history().sets.length, 2);
+});
+
+// Applying a reviewed profile switch must hold the membership and pack contents it was checked against.
+test("Apply refuses a preview when its profile membership or a pack's files changed", (t) => {
+  const { dir, home, engine } = scratch(t);
+  addPack(engine, "matt");
+  addPack(engine, "ponytail");
+  engine.createProfile("One");
+  engine.addToProfile("One", "matt");
+  const set = { operations: [{ op: "switch", id: "profile:One", enabled: true }] };
+  const shown = engine.plugins.check(set);
+  engine.addToProfile("One", "ponytail");
+  const next = engine.plugins.check(set);
+  assert.deepEqual(next.steps, shown.steps);
+  const memberChange = tree(dir);
+  refusal(() => engine.plugins.apply(set, shown.digest), /differs from what was shown/);
+  assert.deepEqual(tree(dir), memberChange);
+
+  fs.appendFileSync(path.join(home, "library", "matt", "files", "skills", "tdd", "SKILL.md"), "\nKeep the test small.\n");
+  const contentChange = tree(dir);
+  refusal(() => engine.plugins.apply(set, next.digest), /differs from what was shown/);
+  assert.deepEqual(tree(dir), contentChange);
 });
 
 // Intent: "Undo reverts the newest" without taking work made since: all of it or none.
@@ -572,6 +612,23 @@ test("a kept copy of a prompt stays with its own Packdeck folder", (t) => {
   first.engine.plugins.apply({ operations: [{ op: "set", id: "prompt:send", key: "text", value: copy }] });
   assert.equal((first.engine.prompts("send") as { text: string }).text, copy);
   assert.equal((second.engine.prompts("send") as { text: string }).text, getPrompt("send").text);
+});
+
+// Request review binds every editable part of the Send, so an older review cannot send a changed system prompt.
+test("a Send with an edited system prompt requires a digest of both displayed texts", async (t) => {
+  const { engine } = scratch(t);
+  const draft = engine.stageBuild("Write release notes from the git log", ["claude"], "skill") as { id: string };
+  const request = () => engine.draftRequest(draft.id) as { prompt: { text: string }; sha256: string; sendSystem?: { text: string } };
+  const builtin = request();
+  const copy = (line: string) => engine.plugins.apply({ operations: [{ op: "set", id: "prompt:send", key: "text", value: `${getPrompt("send").text}\n${line}\n` }] });
+  copy("Keep the reply brief.");
+  const shown = request();
+  assert.equal(shown.prompt.text, builtin.prompt.text);
+  assert.match(shown.sendSystem!.text, /Keep the reply brief/);
+  assert.equal(shown.sha256, createHash("sha256").update(JSON.stringify([shown.sendSystem!.text, shown.prompt.text])).digest("hex"));
+  await assert.rejects(engine.send(draft.id, { agent: "claude", sha256: builtin.sha256 }), /differs from the one shown/);
+  copy("Group the reply by change type.");
+  await assert.rejects(engine.send(draft.id, { agent: "claude", sha256: shown.sha256 }), /differs from the one shown/);
 });
 
 // Intent: the import safeguards stay: a copy cannot move data out of its data block or carry a secret out.
