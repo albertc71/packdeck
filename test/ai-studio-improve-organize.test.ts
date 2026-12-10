@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { MessageChannel } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import { openAccounts } from "../src/accounts.ts";
 import { sendableAgents } from "../src/ai-runner.ts";
@@ -18,6 +19,7 @@ import { openEngine } from "../src/engine.ts";
 import { boundedFingerprint, organizerRequest, parseOrganizerReply } from "../src/organizer.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { lineDiff, splitLines } from "../src/line-diff.ts";
+import { REVIEW_REPLY_LIMITS } from "../src/replies.ts";
 import { loadTags } from "../src/store.ts";
 import { skillsConfigValue } from "../src/toml-edit.ts";
 
@@ -274,6 +276,30 @@ test("the Library Organizer sends names, bounded descriptions and fingerprints, 
   assert.deepEqual(sendableAgents({ prompt: "organize", draft: "organize" }).sort(), ["claude", "codex", "grok"]);
 });
 
+test("Organizer restores the reviewed batch without reading other retained replies and refuses an oversized current reply", async (t) => {
+  const { root, installed, engine, reopen } = workspace(t, "claude");
+  const skill = path.join(installed, "tdd");
+  fs.cpSync(path.join(here, "fixtures", "matt", "skills", "tdd"), skill, { recursive: true });
+  const first = await engine.organizerRequest();
+  const reply = (shown: typeof first, tag: string) => ({ tags: [{ id: Object.keys(shown.ids)[0], add: [tag] }], duplicates: [], drift: [] });
+  await engine.organizerCheck(reply(first, "testing"), first.sha256, first.page, first.snapshot);
+  const directory = path.join(root, "library", "organizer-replies");
+  const [old] = fs.readdirSync(directory);
+  assert.ok(old);
+  const previous = path.join(directory, old);
+  fs.truncateSync(previous, REVIEW_REPLY_LIMITS.replyBytes + 1);
+  fs.appendFileSync(path.join(skill, "SKILL.md"), "\nRecord the failing test before changing code.\n");
+  const second = await engine.organizerRequest();
+  assert.notEqual(second.snapshot, first.snapshot);
+  assert.equal(second.reply, null);
+  const checked = await engine.organizerCheck(reply(second, "regression"), second.sha256, second.page, second.snapshot);
+  assert.deepEqual((await reopen().organizerRequest()).reply, checked);
+  assert.equal(fs.statSync(previous).size, REVIEW_REPLY_LIMITS.replyBytes + 1);
+  const current = fs.readdirSync(directory).find((file) => file !== old)!;
+  fs.truncateSync(path.join(directory, current), REVIEW_REPLY_LIMITS.replyBytes + 1);
+  await assert.rejects(() => reopen().organizerRequest(), /retained Organizer record is not a bounded plain file/);
+});
+
 // These requests may contain material the Antigravity agent is not allowed to receive, regardless of what the menu offers.
 test("Ask, Organizer and a copied skill's Fix refuse Antigravity before starting its stand-in", async (t) => {
   const { root, reopen, addPack } = workspace(t);
@@ -370,7 +396,36 @@ test("Organizer Cancel during selected-batch preflight stops before starting Cla
   });
   await assert.rejects(() => panel["packdeck.organize.send"]({ agent: "claude", request: shown.sha256, snapshot: shown.snapshot, send }), /^PackdeckError: Send cancelled/);
   assert.equal(fs.existsSync(path.join(root, "claude-run.json.launches")), false);
-  assert.equal(fs.existsSync(path.join(root, "library", "organizer-reviews.json")), false);
+  assert.equal(fs.existsSync(path.join(root, "library", "organizer-replies")), false);
+  assert.deepEqual(loadTags(path.join(root, "library")), {});
+});
+
+test("Organizer handles a queued Cancel during reply publication without keeping the reply", async (t) => {
+  const { engine, installed, root, replyFile } = workspace(t, "claude");
+  fs.cpSync(path.join(here, "fixtures", "matt", "skills", "tdd"), path.join(installed, "test-driven"), { recursive: true });
+  const shown = await engine.organizerRequest();
+  const answer = { tags: [{ id: Object.keys(shown.ids)[0], add: ["testing"] }], duplicates: [], drift: [] };
+  fs.writeFileSync(replyFile, JSON.stringify(answer));
+  const panel = createPanelRequests(engine);
+  const send = "cancel-publication";
+  const { port1, port2 } = new MessageChannel();
+  t.after(() => { port1.close(); port2.close(); });
+  let cancelled: unknown;
+  port1.once("message", (message) => { cancelled = panel["packdeck.send.cancel"](message); });
+  const folder = path.join(root, "library", "organizer-replies");
+  const write = fs.writeFileSync;
+  t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof write>) => {
+    Reflect.apply(write, fs, args);
+    const file = args[0];
+    // Queue the message after staging, not inline with a preflight check or during the provider call.
+    if (typeof file === "string" && path.dirname(file) === folder && file.endsWith(".tmp")) port2.postMessage({ send });
+  });
+  await assert.rejects(() => panel["packdeck.organize.send"]({ agent: "claude", request: shown.sha256, snapshot: shown.snapshot, send }), /^PackdeckError: Send cancelled/);
+  assert.deepEqual(cancelled, { cancelled: true });
+  assert.equal(fs.existsSync(path.join(root, "claude-run.json.launches")), true);
+  assert.deepEqual(fs.readdirSync(folder), []);
+  assert.equal((await engine.organizerRequest()).reply, null);
+  assert.deepEqual(engine.organizerRouteUses(), []);
   assert.deepEqual(loadTags(path.join(root, "library")), {});
 });
 
@@ -819,11 +874,47 @@ test("Ask refuses a new Send before using a route when no conversation can be ke
   const shown = await engine.converseRequest(next);
   const names = fs.readdirSync(folder);
   fs.writeFileSync(replyFile, '{"answer":"Remove it in the Inspector."}');
+  const observed = fs.statSync(path.join(folder, `${kept.id}.json`), { bigint: true });
+  let transcriptReads = 0;
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
+    if (typeof args[0] === "number") {
+      const opened = fs.fstatSync(args[0], { bigint: true });
+      if (opened.dev === observed.dev && opened.ino === observed.ino) transcriptReads++;
+    }
+    return Reflect.apply(read, fs, args);
+  });
   let refusal: unknown;
   try { await engine.converseSend({ ...next, agent: "claude", sha256: shown.sha256 }); } catch (error) { refusal = error; }
   assert.equal(fs.existsSync(path.join(root, "claude-run.json.launches")), false, "a full conversation store must not start Send");
   assert.match(String(refusal), /keep at most \d+ conversations; delete one first/);
   assert.deepEqual(fs.readdirSync(folder), names);
+  assert.equal(transcriptReads, 0, "capacity does not read the body of a saved conversation");
+});
+
+test("Ask reads the latest route without reading the saved messages", async (t) => {
+  const { root, engine, replyFile, reopen } = workspace(t);
+  const input = { conversation: null, text: "What should a release checklist cover?", library: false };
+  const { sha256 } = await engine.converseRequest(input);
+  const answer = fs.readFileSync(path.join(here, "fixtures", "matt", "skills", "tdd", "SKILL.md"), "utf8").slice(0, 4000);
+  fs.writeFileSync(replyFile, JSON.stringify({ answer }));
+  const { conversation } = await engine.converseSend({ ...input, agent: "claude", sha256 });
+  const transcript = path.join(root, "accounts", "conversations", `${conversation.id}.json`);
+  const seen = fs.statSync(transcript, { bigint: true });
+  let fullReads = 0;
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
+    if (typeof args[0] === "number") {
+      const opened = fs.fstatSync(args[0], { bigint: true });
+      if (opened.dev === seen.dev && opened.ino === seen.ino) fullReads++;
+    }
+    return Reflect.apply(read, fs, args);
+  });
+  const restored = reopen();
+  assert.deepEqual(await restored.conversations.routeUses(), [{ route: "claude-code", at: conversation.updatedAt }]);
+  assert.equal(fullReads, 0);
+  await restored.conversations.remove(conversation.id);
+  assert.deepEqual(await restored.conversations.routeUses(), []);
 });
 
 test("Ask refuses publication when the saved thread changes after the temporary reply is written", async (t) => {
@@ -1079,7 +1170,6 @@ test("a reply written for one batch is refused in another and every eligible ski
   assert.throws(() => parseOrganizerReply(earlier, refreshed.ids), /not in the request/);
 });
 
-// Intent: PACK-85 review: a row that would overflow the request's byte limit moves to the next batch, never out of every batch.
 test("rows that overflow the byte limit move to the next batch and every request stays within the limit", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-bytes-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));

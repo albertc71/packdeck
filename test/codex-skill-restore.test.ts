@@ -6,8 +6,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { loadState } from "../src/store.ts";
-import { skillsConfigValue } from "../src/toml-edit.ts";
+import { loadState, loadSwitches } from "../src/store.ts";
+import { assignmentValue, skillsConfigValue } from "../src/toml-edit.ts";
 
 test("Windows Codex restore keeps the user's existing quoted skill entry", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-skill-restore-"));
@@ -52,7 +52,7 @@ test("an unverified Codex skill entry does not block profile reconciliation or u
   assert.equal(recorded?.before, "true");
   const report = engine.on("Review tools");
   assert.ok(report.effects.some((text) => text.includes("did not change the Codex setting") && text.includes(skillMd)));
-  assert.match(fs.readFileSync(config, "utf8"), /\[plugins\."pd-review-tools@packdeck"\]/);
+  assert.equal(assignmentValue(fs.readFileSync(config, "utf8"), '[plugins."pd-review-tools@packdeck"]', "enabled"), "true");
   assert.ok(fs.readFileSync(config, "utf8").includes(ambiguous));
   assert.ok(engine.restore().some((text) => text.includes("did not change the Codex setting") && text.includes(skillMd)));
   const restored = fs.readFileSync(config, "utf8");
@@ -63,4 +63,29 @@ test("an unverified Codex skill entry does not block profile reconciliation or u
   engine.restore();
   assert.equal(skillsConfigValue(fs.readFileSync(config, "utf8"), skillMd), "true");
   assert.equal(skillEntry(), undefined);
+});
+
+test("explicit library switches refuse an unverified Codex target without saving a different switch state", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-skill-restore-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const pack = engine.add(fileURLToPath(new URL("fixtures/pstack/", import.meta.url)));
+  const directory = pack.skills.find((skill) => skill.name === "tdd")!.directory;
+  const config = path.join(homes.codex, "config.toml");
+  const entry = (file: string, enabled: boolean) => `[[skills.config]]\npath = ${JSON.stringify(file)}\nenabled = ${enabled}\n`;
+  const exact = path.join(directory, "SKILL.md");
+  const alternate = `${directory}${path.sep}.${path.sep}SKILL.md`;
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  fs.writeFileSync(config, entry(exact, true));
+  engine.skillSwitch("tdd", false, pack.id);
+  const ambiguous = fs.readFileSync(config, "utf8") + "\n" + entry(alternate, true);
+  fs.writeFileSync(config, ambiguous);
+  const baseline = loadSwitches(homes.packdeck);
+  assert.ok(baseline.some((item) => item.packId === pack.id && item.name === "tdd" && !item.enabled));
+  for (const move of [() => engine.skillSwitch("tdd", true, pack.id), () => engine.packSwitch(pack.id, true), () => engine.allPacksOff()]) {
+    assert.throws(move, /more than one Codex setting names this skill file/);
+    assert.deepEqual(loadSwitches(homes.packdeck), baseline);
+    assert.equal(fs.readFileSync(config, "utf8"), ambiguous);
+  }
 });

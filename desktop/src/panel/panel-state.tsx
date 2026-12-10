@@ -76,6 +76,7 @@ export type State = {
   // The Library Organizer's request, reply and ticked tags, kept here so leaving AI Studio keeps them and a Send that
   // finishes meanwhile still lands.
   organizer: { shown: OrganizerRequest; reply: OrganizerReply | null; picked: string[] } | null
+  organizerSelections: Record<string, { reply: string; picked: string[] }>
   ask: AskState
   routeHistory: RouteUse[] | null
 }
@@ -91,6 +92,12 @@ type OrganizerGroup = { keys: string[]; why: string }
 export type OrganizerReply = { tags: Array<{ key: string; add: string[] }>; duplicates: OrganizerGroup[]; drift: OrganizerGroup[] }
 export type OrganizerRequest = { sha256: string; snapshot: string; bytes: number; skills: number; omitted: number; unaudited: number; incompleteRoots: string[]; total: number; page: number; pages: number; reply: OrganizerReply | null; sendable: string[]; prompt: { id: string; version: number; text: string }; audit: { duplicates: OrganizerGroup[]; drift: OrganizerGroup[] } }
 export const organizerPicks = (reply: OrganizerReply) => reply.tags.flatMap((t) => t.add.map((tag) => `${t.key}\n${tag}`))
+export const organizerBatch = ({ sha256, snapshot, page }: Pick<OrganizerRequest, "sha256" | "snapshot" | "page">) => `${page}:${snapshot}:${sha256}`
+export function receivedOrganizerReply(selections: State["organizerSelections"], shown: OrganizerRequest, reply: OrganizerReply) {
+  const { [organizerBatch(shown)]: remembered, ...remaining } = selections
+  if (remembered?.reply === JSON.stringify(reply)) return { organizer: { shown, reply, picked: remembered.picked }, organizerSelections: selections }
+  return { organizer: { shown, reply, picked: organizerPicks(reply) }, organizerSelections: remaining }
+}
 
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
 export type Sending = { send: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null }
@@ -108,7 +115,7 @@ const initial: State = {
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
-  routes: null, routesError: "", sending: {}, signIn: null, copyFailed: null, organizer: null,
+  routes: null, routesError: "", sending: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
 }
 
@@ -280,7 +287,7 @@ function usePanelState() {
     return { send, stopPolling }
   }
 
-  const recentRoutes = state.routeHistory === null ? null : [...new Set([...state.routeHistory, ...state.drafts.flatMap((d) => d.sentAt === null ? [] : [{ at: d.sentAt, route: d.route }]),
+  const recentRoutes = [...new Set([...(state.routeHistory ?? []), ...state.drafts.flatMap((d) => d.routeUses ?? (d.sentAt === null ? [] : [{ at: d.sentAt, route: d.route }])),
     ...(state.ask.current?.messages ?? []).flatMap((m) => m.route ? [{ at: m.at, route: m.route }] : [])]
     .sort((a, b) => b.at - a.at).map(({ route }) => route))]
   const profiles = state.data?.profiles ?? []
@@ -493,11 +500,11 @@ function usePanelState() {
       if (state.sending.organizer) return null
       const { send, stopPolling } = beginSend("organizer", route)
       const done: Partial<State> = {}
-      let result: { reply: OrganizerReply } | null = null
+      let result: { reply: OrganizerReply; warning?: string } | null = null
       let stale = false
       try {
         result = await request("packdeck.organize.send", { agent: route.agent, request: sha256, snapshot, page, send })
-        done.notice = `Sent to ${route.label}. The reply was checked; nothing changes until you apply tags.`
+        done.notice = [`Sent to ${route.label}. The reply was checked; nothing changes until you apply tags.`, result?.warning].filter(Boolean).join(" ")
       } catch (error) {
         const text = (error as Error)?.message || String(error)
         if (cancelled.current.has(send) && /^Send cancelled\b/.test(text)) done.notice = `Send to ${route.label} cancelled. Nothing was applied.`
@@ -511,9 +518,9 @@ function usePanelState() {
           if (s.sending.organizer?.send !== send) return {}
           const { organizer: _, ...rest } = s.sending
           const selected = s.organizer
-          const sameBatch = selected?.shown.sha256 === sha256 && selected.shown.snapshot === snapshot && selected.shown.page === page
-          const organizer = !sameBatch ? selected : result ? { ...selected, reply: result.reply, picked: organizerPicks(result.reply) } : stale ? null : selected
-          return { ...done, organizer, sending: rest }
+          const sameBatch = selected && organizerBatch(selected.shown) === organizerBatch({ sha256, snapshot, page })
+          if (!sameBatch) return { sending: rest }
+          return { ...done, sending: rest, ...(result ? receivedOrganizerReply(s.organizerSelections, selected.shown, result.reply) : stale ? { organizer: null } : {}) }
         })
       }
       if (result) await refreshSendHistory()

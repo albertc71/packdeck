@@ -59,6 +59,10 @@ type Attachment = { directory: string; boundary: string };
 type LibraryLine = { line: string; target?: ConverseTarget };
 
 const ID = /^[0-9a-f-]{36}$/;
+const isTranscript = (name: string) => name.endsWith(".json") && ID.test(name.slice(0, -5));
+const ROUTE_HEADER_BYTES = 256;
+const ASK_ROUTES = ["claude-code", "codex", "grok"] as const;
+type RouteTimes = Partial<Record<(typeof ASK_ROUTES)[number], number>>;
 
 function fileName(id: string): string {
   if (!ID.test(id)) throw new PackdeckError("no such conversation");
@@ -66,7 +70,10 @@ function fileName(id: string): string {
 }
 
 function parsed(text: string): Conversation | null {
-  try { return JSON.parse(text) as Conversation; } catch { return null; }
+  try {
+    const { routeUses: _, ...conversation } = JSON.parse(text) as Conversation & { routeUses?: RouteTimes };
+    return conversation;
+  } catch { return null; }
 }
 
 export async function readConversation(files: PrivateFiles, id: string, signal?: AbortSignal): Promise<Conversation | null> {
@@ -84,13 +91,19 @@ export async function listConversations(files: PrivateFiles, signal?: AbortSigna
 }
 
 export async function conversationRouteUses(files: PrivateFiles): Promise<Array<{ route: string; at: number }>> {
-  const latest = new Map<string, number>();
-  for (const { messages } of await allConversations(files)) {
-    for (const message of messages) {
-      if (message.role === "ai" && message.route) latest.set(message.route, Math.max(message.at, latest.get(message.route) ?? 0));
+  const latest: RouteTimes = {};
+  for (const prefix of await files.readPrefixes(isTranscript, CONVERSATION_LIMITS.conversations, ROUTE_HEADER_BYTES)) {
+    if (!prefix.startsWith('{"routeUses":') || !prefix.endsWith("\n")) continue;
+    const header = prefix.trimEnd();
+    if (!header.endsWith(",")) continue;
+    let routes: RouteTimes;
+    try { routes = JSON.parse(header.slice(0, -1) + "}").routeUses; } catch { continue; }
+    for (const route of ASK_ROUTES) {
+      const at = routes?.[route];
+      if (at !== undefined && Number.isSafeInteger(at)) latest[route] = Math.max(at, latest[route] ?? 0);
     }
   }
-  return Array.from(latest, ([route, at]) => ({ route, at }));
+  return ASK_ROUTES.flatMap((route) => latest[route] === undefined ? [] : [{ route, at: latest[route] }]);
 }
 
 // Forget leaves the history so far out of every later request; the conversation stays until it is deleted.
@@ -113,7 +126,16 @@ export function deleteConversation(files: PrivateFiles, id: string): Promise<{ d
 }
 
 function write(files: PrivateFiles, conversation: Conversation, signal?: AbortSignal): Promise<void> {
-  return files.write(fileName(conversation.id), JSON.stringify(conversation), signal);
+  const routeUses: RouteTimes = {};
+  for (const route of ASK_ROUTES) {
+    for (const message of conversation.messages) {
+      if (message.role === "ai" && message.route === route) routeUses[route] = Math.max(routeUses[route] ?? 0, message.at);
+    }
+  }
+  // Put bounded routing metadata and its transcript in the same atomic write, so Delete removes both together.
+  const header = `{"routeUses":${JSON.stringify(routeUses)},`.padEnd(ROUTE_HEADER_BYTES - 1);
+  const { v, id, title, createdAt, updatedAt, leftOut, messages } = conversation;
+  return files.write(fileName(id), `${header}\n${JSON.stringify({ v, id, title, createdAt, updatedAt, leftOut, messages }).slice(1)}`, signal);
 }
 
 // What leaves: the person's words and the kept messages, with local paths replaced and a credential refusing the
@@ -182,7 +204,7 @@ export function parseConverseReply(raw: unknown, targets: ConverseTarget[]): Con
 }
 
 export async function requireConversationSpace(files: PrivateFiles, signal?: AbortSignal): Promise<void> {
-  if ((await allConversations(files, signal)).length >= CONVERSATION_LIMITS.conversations) throw new PackdeckError(`keep at most ${CONVERSATION_LIMITS.conversations} conversations; delete one first`);
+  if (await files.count(isTranscript, CONVERSATION_LIMITS.conversations, signal) >= CONVERSATION_LIMITS.conversations) throw new PackdeckError(`keep at most ${CONVERSATION_LIMITS.conversations} conversations; delete one first`);
 }
 
 // Keeps the question and its answer together, in one write, creating the conversation on its first answer.

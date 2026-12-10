@@ -45,7 +45,7 @@ packdeck add <github-link-or-folder>        # adds a pack of skills and prints i
 packdeck profile create <profile>
 packdeck profile add <profile> --pack <id>
 packdeck on <profile>                       # switches the profile's skills on
-packdeck restore                            # puts back every settings change Packdeck made
+packdeck restore                            # restores agent settings; reports entries it could not verify
 ```
 
 If you ran `npm link` in an earlier copy, run it again so the command starts faster.
@@ -132,7 +132,7 @@ Packdeck keeps Windows line endings when it edits Claude Code and Codex settings
 `packdeck restore`:
 
 - first withdraws every [local code view](docs/plugins.md#local-code-views) permission; if withdrawal fails, it still attempts settings repair and reports the failure;
-- puts Packdeck's settings entries back;
+- puts Packdeck's settings entries back, reporting unverified Codex skill entries it leaves in place for a later retry;
 - removes a settings file Packdeck created when nothing but its entries is in it;
 - puts back the exact bytes of a settings file that held nothing, only whitespace or `{}` when nothing else is in it;
 - restores quarantined folders and links from `~/.packdeck/disabled`;

@@ -320,6 +320,8 @@ export interface AccountHooks extends PrivacyHooks {
 export interface PrivateFiles {
   // The named files that exist, or every .json file, all checked before any is read.
   read(names?: string[], signal?: AbortSignal): Promise<Array<{ name: string; text: string }>>;
+  count(matches: (file: string) => boolean, limit: number, signal?: AbortSignal): Promise<number>;
+  readPrefixes(matches: (file: string) => boolean, limit: number, bytes: number): Promise<string[]>;
   write(name: string, text: string, signal?: AbortSignal): Promise<void>;
   remove(name: string): Promise<void>;
   // Runs one change to these files at a time, across every Packdeck process of this account.
@@ -395,17 +397,24 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     }
   }
 
-  async function secureHomeYielding(signal?: AbortSignal): Promise<void> {
-    throwIfCancelled(signal);
-    const what = `the accounts folder ${home}`;
-    if (createHome()) await makePrivateYielding(home, what, signal);
-    const seen = fs.lstatSync(home, { bigint: true });
-    if (!seen.isDirectory() || seen.ino === 0n) throw changed(what);
-    await assertPrivateYielding([[home, what]], hooks, signal);
+  function verifyHome(seen: fs.BigIntStats): void {
     assertPlainFolder();
     const current = plainStat(home);
-    // Contenders publish their lock claims here. The transcript adapter takes a fresh privacy reading after locking.
-    if (!current?.isDirectory() || !sameObject(seen, current) || seen.mode !== current.mode || seen.uid !== current.uid) throw changed(what);
+    if (!current?.isDirectory() || !sameObject(seen, current) || seen.mode !== current.mode || seen.uid !== current.uid) throw changed(`the accounts folder ${home}`);
+  }
+
+  async function checkHome(seen: fs.BigIntStats, signal?: AbortSignal): Promise<void> {
+    verifyHome(seen);
+    await assertPrivateYielding([[home, `the accounts folder ${home}`]], hooks, signal);
+    verifyHome(seen);
+  }
+
+  async function secureHomeYielding(signal?: AbortSignal): Promise<fs.BigIntStats> {
+    throwIfCancelled(signal);
+    if (createHome()) await makePrivateYielding(home, `the accounts folder ${home}`, signal);
+    const seen = fs.lstatSync(home, { bigint: true });
+    await checkHome(seen, signal);
+    return seen;
   }
 
   // The folder and each of these account files that exist, checked as they stand; answers which exist. Run
@@ -439,6 +448,10 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
     }
+    return parseAccount(text, route);
+  }
+
+  function parseAccount(text: string, route: RouteId): Account {
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
@@ -502,38 +515,81 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     };
   }
 
-  // One holder per account across processes. A claim is a folder that already holds its owner record, with a
-  // token new to this claim, renamed into place in one step, so a lock never exists without its owner.
-  // A holder that died leaves its folder; recovering it is bound to that folder's token:
-  //   1. read the owner and see its process gone;
-  //   2. link a marker named for the token and a number into the lock, which only one process can do for a
-  //      name; a marker whose maker died too is passed over for the next number, so a crash cannot stick;
-  //   3. read the owner again: the same token means the dead holder's folder is still the one in place, and
-  //      no one else can retire it, so it is renamed away. Another token means the folder changed meanwhile;
-  //      the marker stays in that folder under the old token, where it blocks no one, and goes when it does.
+  type ObservedLock = { directory: fs.BigIntStats; owner: fs.BigIntStats };
+  type Leftover = { target: string; seen: fs.BigIntStats; files?: Map<string, fs.BigIntStats> };
+  const ownerFile = "owner.json";
+
+  function sameLock(target: string, lock: ObservedLock): boolean {
+    return sameObject(lock.directory, plainStat(target)) && unchanged(lock.owner, plainStat(path.join(target, ownerFile)));
+  }
+
+  async function retireLock(parent: fs.BigIntStats, target: string, lock: ObservedLock, files: Map<string, fs.BigIntStats>): Promise<Leftover> {
+    const retired = path.join(home, `.retired-lock-${randomUUID()}`);
+    await renameYielding(target, retired, undefined, async () => {
+      await checkHome(parent);
+      return () => {
+        if (!sameLock(target, lock) || plainStat(retired)) throw changed("the account lock");
+      };
+    });
+    return { target: retired, seen: lock.directory, files };
+  }
+
+  // Cleanup is not part of a successful operation. Never descend into an unexpected entry or clean up under
+  // a parent we can no longer verify; a leftover with no active lock name is safer than deleting a replacement.
+  async function removeLeftovers(parent: fs.BigIntStats, entries: Leftover[]): Promise<void> {
+    for (const { target, seen, files } of entries) {
+      try {
+        if (!sameObject(seen, plainStat(target))) continue;
+        hooks?.cleanup?.(target);
+        await checkHome(parent);
+        if (!sameObject(seen, plainStat(target))) continue;
+        if (!files) {
+          fs.unlinkSync(target);
+          continue;
+        }
+        for (const [name, file] of files) {
+          const child = path.join(target, name);
+          if (sameObject(seen, plainStat(target)) && sameObject(file, plainStat(child))) fs.unlinkSync(child);
+        }
+        if (sameObject(seen, plainStat(target))) fs.rmdirSync(target);
+      } catch { /* Leave the unverified or busy entry alone. */ }
+    }
+  }
+
+  // Publish a claim with its owner record in one rename; a competing process never sees an ownerless lock.
   async function withLock<T>(route: string, signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
-    await secureHomeYielding(signal);
+    const parent = await secureHomeYielding(signal);
+    verifyHome(parent);
     const lock = path.join(home, `${route}.lock`);
     const candidate = fs.mkdtempSync(path.join(home, `.${route}-claim-`));
+    const directory = fs.lstatSync(candidate, { bigint: true });
+    const files = new Map<string, fs.BigIntStats>();
+    const cleanup: Leftover[] = [{ target: candidate, seen: directory, files }];
     const marker = path.join(home, `.${route}-recovery-${randomUUID()}`);
     const deadline = Date.now() + LOCK_WAIT_MS;
-    let held = false;
+    let held: ObservedLock | undefined;
     let failed = false;
     try {
-      fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid, token: randomUUID() }));
-      fs.writeFileSync(marker, JSON.stringify({ pid: process.pid }));
+      const owner = path.join(candidate, ownerFile);
+      fs.writeFileSync(owner, JSON.stringify({ pid: process.pid, token: randomUUID() }), { flag: "wx", mode: 0o600 });
+      const claim = { directory, owner: fs.lstatSync(owner, { bigint: true }) };
+      files.set(ownerFile, claim.owner);
+      fs.writeFileSync(marker, JSON.stringify({ pid: process.pid }), { flag: "wx", mode: 0o600 });
+      const markerStat = fs.lstatSync(marker, { bigint: true });
+      cleanup.push({ target: marker, seen: markerStat });
       for (;;) {
-        if (signal?.aborted) throw signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError("cancelled");
+        throwIfCancelled(signal);
+        verifyHome(parent);
+        if (!sameLock(candidate, claim)) throw changed("the account lock claim");
         try {
           fs.renameSync(candidate, lock);
-          held = true;
+          held = claim;
           break;
         } catch (error) {
-          // Taken: POSIX answers EEXIST or ENOTEMPTY, Windows EPERM or EACCES, also when the lock it met is
-          // being retired at that moment; either way the next round looks again.
+          // POSIX and Windows report an occupied lock differently; the next round reads it again.
           if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
         }
-        if (await recoverDeadHolder(lock, marker, signal)) continue;
+        if (await recoverDeadHolder(parent, lock, marker, markerStat, signal)) continue;
         if (Date.now() > deadline) throw new PackdeckError(isRoute(route) ? `another Packdeck process is refreshing or changing the ${route} sign-in; try again` : `another Packdeck process is changing the ${route}; try again`);
         try { await delay(LOCK_POLL_MS, undefined, { signal }); }
         catch (error) { throwIfCancelled(signal); throw error; }
@@ -543,55 +599,46 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       failed = true;
       throw error;
     } finally {
-      // Releasing the lock must happen; its failure is reported unless the call already failed, whose own
-      // error then stands. Removing the leftovers is housekeeping that cannot fail the call.
       try {
-        if (held) {
-          const retired = path.join(home, `.retired-${route}-lock-${randomUUID()}`);
-          await renameYielding(lock, retired);
-          removeLeftover(retired);
-        }
+        if (held) cleanup.push(await retireLock(parent, lock, held, files));
       } catch (error) {
         if (!failed) throw error;
       } finally {
-        removeLeftover(candidate);
-        removeLeftover(marker);
+        await removeLeftovers(parent, cleanup);
       }
     }
   }
 
-  // A leftover is a hidden name no lock reads, so one that cannot be removed now, such as a folder a virus
-  // scanner holds open, stays: failing for it would report a finished connect, refresh or disconnect as
-  // failed, or hide the error the call itself ended with.
-  function removeLeftover(target: string): void {
-    try {
-      hooks?.cleanup?.(target);
-      fs.rmSync(target, { recursive: true, force: true });
-    } catch {
-      return;
-    }
-  }
-
-  async function recoverDeadHolder(lock: string, marker: string, signal?: AbortSignal): Promise<boolean> {
-    const owner = readRecord(path.join(lock, "owner.json"));
-    if (!owner || typeof owner.token !== "string" || !processGone(owner.pid)) return false;
+  async function recoverDeadHolder(parent: fs.BigIntStats, lock: string, marker: string, markerStat: fs.BigIntStats, signal?: AbortSignal): Promise<boolean> {
+    verifyHome(parent);
+    const directory = plainStat(lock);
+    if (!directory?.isDirectory()) return false;
+    const owner = readRecord(path.join(lock, ownerFile));
+    if (!owner || typeof owner.token !== "string" || !/^[a-z0-9-]{1,128}$/.test(owner.token) || !processGone(owner.pid)) return false;
+    const observed = { directory, owner: owner.stat };
     await hooks?.recovery?.("judged");
+    await checkHome(parent, signal);
+    if (!sameLock(lock, observed) || !sameObject(markerStat, plainStat(marker))) return false;
+    const files = new Map([[ownerFile, owner.stat]]);
+    // One recovery claim per dead owner. A claim whose maker is also dead cannot block the next number.
     for (let number = 0; ; number++) {
-      const claim = path.join(lock, `recovery-${owner.token}-${number}`);
+      const name = `recovery-${owner.token}-${number}`;
+      const claim = path.join(lock, name);
       try {
         fs.linkSync(marker, claim);
+        files.set(name, markerStat);
         break;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
-        if (!processGone(readRecord(claim)?.pid)) return false;
+        const prior = readRecord(claim);
+        if (!prior || !processGone(prior.pid)) return false;
+        files.set(name, prior.stat);
       }
     }
     await hooks?.recovery?.("claimed");
-    if (readRecord(path.join(lock, "owner.json"))?.token !== owner.token) return false;
-    const retired = path.join(home, `.retired-lock-${randomUUID()}`);
-    // Once the recovery claim is made, retiring it must finish even if its caller cancelled.
-    await renameYielding(lock, retired);
-    removeLeftover(retired);
+    if (!sameLock(lock, observed)) return false;
+    // Finish retiring an owned recovery claim even if the Send was cancelled.
+    await removeLeftovers(parent, [await retireLock(parent, lock, observed, files)]);
     throwIfCancelled(signal);
     return true;
   }
@@ -639,11 +686,9 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     assertPrivate([[home, `the accounts folder ${home}`], ...(exists ? [[antigravityPath, antigravityWhat] as [string, string]] : [])], hooks);
   }
 
-  function privateFiles(name: string): PrivateFiles {
-    const folder = path.join(home, name);
-    const what = `the ${name} folder ${folder}`;
-    const whatFile = (file: string) => `the file ${path.join(folder, file)}`;
-    const parents: [string, string][] = [[home, `the accounts folder ${home}`], [folder, what]];
+  function privateFolder(folder: string, what: string, whatFile: (file: string) => string): Omit<PrivateFiles, "locked"> {
+    const parents: [string, string][] = [[home, `the accounts folder ${home}`]];
+    if (folder !== home) parents.push([folder, what]);
     function assertPlain(): void {
       if (!fs.lstatSync(folder).isDirectory()) throw new PackdeckError(`${what} is a link; remove it`);
     }
@@ -707,7 +752,46 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       } finally { fs.closeSync(fd); }
     }
 
+    async function namesUpTo(matches: (file: string) => boolean, limit: number, signal?: AbortSignal): Promise<string[]> {
+      const prior = await present([], signal);
+      if (!prior.seen.has(folder)) return [];
+      const names: string[] = [];
+      const entries = await fs.promises.opendir(folder);
+      try {
+        prior.verify();
+        while (names.length < limit) {
+          throwIfCancelled(signal);
+          const entry = await entries.read();
+          if (!entry) break;
+          if (matches(entry.name)) names.push(entry.name);
+        }
+        prior.verify();
+        throwIfCancelled(signal);
+        return names;
+      } finally { await entries.close(); }
+    }
+
     return {
+      async count(matches, limit, signal) {
+        return (await namesUpTo(matches, limit, signal)).length;
+      },
+      async readPrefixes(matches, limit, bytes) {
+        const names = await namesUpTo(matches, limit);
+        if (names.length === 0) return [];
+        const { found, seen, verify } = await present(names);
+        const buffer = Buffer.alloc(bytes);
+        const prefixes = found.map((file) => withCheckedFile(file, seen.get(path.join(folder, file))!, (fd) => {
+          let read = 0;
+          while (read < bytes) {
+            const n = fs.readSync(fd, buffer, read, bytes - read, read);
+            if (!n) break;
+            read += n;
+          }
+          return buffer.toString("utf8", 0, read);
+        }));
+        verify();
+        return prefixes;
+      },
       async read(names, signal) {
         const { found, seen, verify } = await present(names, signal);
         const texts = found.map((file) => withCheckedFile(file, seen.get(path.join(folder, file))!, (fd) => ({ name: file, text: fs.readFileSync(fd, "utf8") })));
@@ -719,15 +803,17 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
         throwIfCancelled(signal);
         if (!plainStat(folder)) {
           await secureHomeYielding(signal);
-          let made = true;
-          try {
-            fs.mkdirSync(folder, { mode: 0o700 });
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-            made = false;
+          if (folder !== home) {
+            let made = true;
+            try {
+              fs.mkdirSync(folder, { mode: 0o700 });
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+              made = false;
+            }
+            assertPlain();
+            if (made) await makePrivateYielding(folder, what, signal);
           }
-          assertPlain();
-          if (made) await makePrivateYielding(folder, what, signal);
         }
         const before = await present([file], signal);
         const target = path.join(folder, file);
@@ -772,16 +858,28 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
           });
         }
       },
-      locked: (signal, operation) => withLock(name, signal, operation),
     };
   }
 
+  const accountFiles = privateFolder(home, `the accounts folder ${home}`, (name) => `the ${path.basename(name, ".json")} account file`);
+
   return {
     home,
-    privateFiles,
+    privateFiles(name: string): PrivateFiles {
+      const folder = path.join(home, name);
+      return { ...privateFolder(folder, `the ${name} folder ${folder}`, (file) => `the file ${path.join(folder, file)}`), locked: (signal, operation) => withLock(name, signal, operation) };
+    },
     check,
     read,
+    hasAccountFile: (route: RouteId) => plainStat(file(route)) !== undefined,
+    async readYielding(route: RouteId, signal?: AbortSignal): Promise<Account | null> {
+      const [found] = await accountFiles.read([path.basename(file(route))], signal);
+      return found ? parseAccount(found.text, route) : null;
+    },
     save,
+    saveYielding(account: Account): Promise<void> {
+      return accountFiles.write(path.basename(file(account.route)), JSON.stringify(account));
+    },
     withLock,
     antigravityFolder,
     checkAntigravity,
@@ -803,10 +901,19 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
   };
 }
 
-function readRecord(file: string): { pid?: unknown; token?: unknown } | null {
+function readRecord(file: string): { stat: fs.BigIntStats; pid?: unknown; token?: unknown } | null {
   try {
-    const value = JSON.parse(fs.readFileSync(file, "utf8"));
-    return value && typeof value === "object" ? value : null;
+    const stat = fs.lstatSync(file, { bigint: true });
+    if (!stat.isFile() || stat.size > 4096n) return null;
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      if (!unchanged(stat, fs.fstatSync(fd, { bigint: true }))) return null;
+      const bytes = Buffer.alloc(Number(stat.size) + 1);
+      const count = fs.readSync(fd, bytes);
+      if (count !== Number(stat.size) || !unchanged(stat, fs.fstatSync(fd, { bigint: true }))) return null;
+      const value = JSON.parse(bytes.toString("utf8", 0, count));
+      return value && typeof value === "object" ? { stat, pid: value.pid, token: value.token } : null;
+    } finally { fs.closeSync(fd); }
   } catch {
     return null;
   }

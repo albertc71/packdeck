@@ -10,7 +10,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Textarea } from "@/components/ui/textarea"
 
 import { count, request } from "./model"
-import { organizerPicks, usePanel, type OrganizerReply, type OrganizerRequest } from "./panel-state"
+import { organizerBatch, receivedOrganizerReply, usePanel, type OrganizerReply, type OrganizerRequest } from "./panel-state"
 import { Cap, Note } from "./parts"
 import { SendControls } from "./send-controls"
 import { SendProgress } from "./send-progress"
@@ -26,20 +26,19 @@ export function Organizer() {
   const shown = state.organizer?.shown ?? null
   const reply = state.organizer?.reply ?? null
   const picked = state.organizer?.picked ?? []
-  const setPicked = (next: string[]) => set((s) => (s.organizer ? { organizer: { ...s.organizer, picked: next } } : {}))
+  const setPicked = (next: string[]) => set((s) => {
+    if (!s.organizer?.reply) return {}
+    return { organizer: { ...s.organizer, picked: next }, organizerSelections: { ...s.organizerSelections, [organizerBatch(s.organizer.shown)]: { reply: JSON.stringify(s.organizer.reply), picked: next } } }
+  })
   const sending = state.sending.organizer
   const sendable = Boolean(shown && shown.skills > 0)
   React.useEffect(() => { if (sendable) void actions.loadRoutes() }, [sendable])
 
-  const take = (value: OrganizerReply) => set((s) => (s.organizer ? { organizer: { ...s.organizer, reply: value, picked: organizerPicks(value) } } : {}))
+  const take = (value: OrganizerReply) => set((s) => s.organizer ? receivedOrganizerReply(s.organizerSelections, s.organizer.shown, value) : {})
   const show = (page = 0) => void run(async () => {
     const next: OrganizerRequest = await request("packdeck.organize.request", { page }).catch(stale)
     const reply = next.reply ?? null
-    set((s) => {
-      const prior = s.organizer
-      const sameBatch = prior?.shown.snapshot === next.snapshot && prior.shown.sha256 === next.sha256 && prior.shown.page === next.page
-      return { organizer: { shown: next, reply, picked: sameBatch && JSON.stringify(prior.reply) === JSON.stringify(reply) ? prior.picked : reply ? organizerPicks(reply) : [] } }
-    })
+    set((s) => reply ? receivedOrganizerReply(s.organizerSelections, next, reply) : { organizer: { shown: next, reply, picked: [] } })
     if (shown?.snapshot !== next.snapshot || shown.sha256 !== next.sha256 || shown.page !== next.page) setPasted("")
   })
   const stale = (error: unknown) => {
