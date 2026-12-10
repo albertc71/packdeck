@@ -199,15 +199,17 @@ function judgeWindows(items: [target: string, what: string][], descriptors: stri
   });
 }
 
-async function assertPrivateYielding(items: [target: string, what: string][], hooks?: PrivacyHooks, signal?: AbortSignal): Promise<void> {
+async function assertPrivateYielding(items: [target: string, what: string][], hooks?: PrivacyHooks, signal?: AbortSignal): Promise<string[]> {
   throwIfCancelled(signal);
+  let descriptors: string[] = [];
   for (const [target] of items) hooks?.checking?.(target);
   if (process.platform === "win32") {
     const sid = await windowsUserSidYielding(signal);
     const targets = items.map(([target]) => target);
     const { file, args, options } = windowsDescriptorCommand(targets);
     const output = await privacyCommand(file, args, signal, options.env);
-    judgeWindows(items, output === null ? [] : windowsDescriptorLines(targets, output, hooks), sid);
+    descriptors = output === null ? [] : windowsDescriptorLines(targets, output, hooks);
+    judgeWindows(items, descriptors, sid);
   } else {
     for (const [target, what] of items) {
       assertPrivateMode(target, what);
@@ -215,6 +217,7 @@ async function assertPrivateYielding(items: [target: string, what: string][], ho
     }
   }
   throwIfCancelled(signal);
+  return descriptors;
 }
 
 function throwIfCancelled(signal?: AbortSignal): void {
@@ -780,18 +783,33 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
           if (!unchanged(seen.get(target)!, plainStat(target))) throw changed(label);
         }
       };
-      for (let retry = 0; ; retry++) {
-        await assertPrivateYielding(items, hooks, signal);
-        assertPlainFolder();
+      const sameHome = (now: fs.BigIntStats | undefined) => {
         const prior = seen.get(home)!;
+        if (!now?.isDirectory() || !sameObject(prior, now) || prior.mode !== now.mode || prior.uid !== now.uid) throw changed(parents[0][1]);
+        return now;
+      };
+      let descriptors: string[];
+      for (let retry = 0; ; retry++) {
+        descriptors = await assertPrivateYielding(items, hooks, signal);
+        assertPlainFolder();
         const now = plainStat(home);
-        if (unchanged(prior, now)) break;
+        if (unchanged(seen.get(home)!, now)) break;
         // A competing lock claim changes the accounts directory. Re-read privacy instead of inferring it from file times.
-        if (retry === 2 || !now?.isDirectory() || !sameObject(prior, now) || prior.mode !== now.mode || prior.uid !== now.uid) throw changed(parents[0][1]);
-        seen.set(home, now);
+        if (retry === 2) throw changed(parents[0][1]);
+        seen.set(home, sameHome(now));
       }
       verify();
-      return { seen, verify };
+      const refreshScanHome = (scanSignal?: AbortSignal) => {
+        const now = plainStat(home);
+        if (process.platform !== "win32" || folder === home || unchanged(seen.get(home)!, now)) return;
+        const before = sameHome(now);
+        // Losing first-use candidates are siblings of the scan target. Refresh only the ancestor's stamp, and only with the same descriptor.
+        return assertPrivateYielding([parents[0]], hooks, scanSignal).then(([descriptor]) => {
+          if (descriptor !== descriptors[0] || !unchanged(before, plainStat(home))) throw changed(parents[0][1]);
+          seen.set(home, before);
+        });
+      };
+      return { seen, verify, refreshScanHome };
     }
 
     async function present(names?: string[], signal?: AbortSignal) {
@@ -802,7 +820,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         // Even with no transcript folder, an existing accounts folder must pass its privacy check.
         if (plainStat(home)) return { found: [] as string[], ...await inspect([parents[0]], signal) };
-        return { found: [] as string[], seen: new Map<string, fs.BigIntStats>(), verify: () => {} };
+        return { found: [] as string[], seen: new Map<string, fs.BigIntStats>(), verify: () => {}, refreshScanHome: () => undefined };
       }
       const found = (names ?? fs.readdirSync(folder).filter((file) => file.endsWith(".json"))).filter((file) => {
         try {
@@ -832,6 +850,8 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       const names: string[] = [];
       const entries = await fs.promises.opendir(folder);
       try {
+        const afterOpen = prior.refreshScanHome(signal);
+        if (afterOpen) await afterOpen;
         prior.verify();
         while (names.length < limit) {
           throwIfCancelled(signal);
@@ -839,6 +859,8 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
           if (!entry) break;
           if (matches(entry.name)) names.push(entry.name);
         }
+        const afterRead = prior.refreshScanHome(signal);
+        if (afterRead) await afterRead;
         prior.verify();
         throwIfCancelled(signal);
         return names;

@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -1221,6 +1222,91 @@ test("Ask can open the same private store during another Windows first-use setup
   }
   assert.deepEqual(await opening, [transcript]);
   assert.deepEqual(fs.readdirSync(accountsHome).filter((file) => file.includes("private-locks")), ["private-locks"]);
+});
+
+test("Ask history and capacity scans survive Windows first-use candidate cleanup", { skip: process.platform !== "win32" }, async (t) => {
+  const orders = ["capacity", "history"].flatMap((scan) => ["open", "entry"].map((boundary) => ({ scan, boundary })));
+  for (const { scan, boundary } of orders) await t.test(`${scan}: cleanup during ${boundary}`, async (order) => {
+    const { homes, accountsHome } = scratch(order);
+    const folder = path.join(accountsHome, "conversations");
+    const name = "release-checklist.json";
+    const text = '{"question":"Where is the release checklist?","answer":"Open the Skills view."}';
+    const files = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
+    await files.write(name, text);
+    const waiting = Promise.withResolvers<string>();
+    const resume = Promise.withResolvers<void>();
+    const removed = Promise.withResolvers<void>();
+    const behind = openAccounts(accountsHome, homes.packdeck, { preparingPrivateLock: (candidate) => {
+      waiting.resolve(candidate);
+      return resume.promise;
+    } }).privateFiles("conversations");
+    const losing = behind.locked(undefined, () => behind.read([name]));
+    let overlapped = false;
+    try {
+      const candidate = await Promise.race([waiting.promise, losing.then(() => assert.fail("the losing opener did not pause"))]);
+      const remove = fs.rmdirSync;
+      order.mock.method(fs, "rmdirSync", (...args: Parameters<typeof remove>) => {
+        remove(...args);
+        if (args[0] === candidate) removed.resolve();
+      });
+      const opendir = fs.promises.opendir;
+      const releaseDuringScan = async () => {
+        if (overlapped) return;
+        const before = fs.statSync(accountsHome, { bigint: true });
+        resume.resolve();
+        await Promise.race([removed.promise, once(AbortSignal.timeout(15_000), "abort").then(() => assert.fail("the first-use candidate remained"))]);
+        const after = fs.statSync(accountsHome, { bigint: true });
+        assert.notEqual(after.mtimeNs, before.mtimeNs);
+        overlapped = true;
+      };
+      order.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
+        const opened = await opendir(...args);
+        if (args[0] === folder) {
+          // Hold the scan at each await through which another caller's cleanup can interleave.
+          if (boundary === "open") await releaseDuringScan();
+          else {
+            const read = opened.read.bind(opened);
+            order.mock.method(opened, "read", async () => {
+              const entry = await read();
+              await releaseDuringScan();
+              return entry;
+            });
+          }
+        }
+        return opened;
+      });
+      const matches = (file: string) => file === name;
+      if (scan === "capacity") assert.equal(await files.locked(undefined, () => files.count(matches, 100)), 1);
+      else assert.deepEqual(await files.locked(undefined, () => files.readPrefixes(matches, 100, 256)), [text]);
+      assert.equal(overlapped, true);
+    } finally {
+      resume.resolve();
+      await losing;
+    }
+    assert.deepEqual(await losing, [{ name, text }]);
+  });
+});
+
+test("Ask refuses a Windows history scan if the accounts folder stops being private", { skip: process.platform !== "win32" }, async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const files = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
+  const name = "release-checklist.json";
+  await files.locked(undefined, () => files.write(name, '{"question":"Where is the release checklist?","answer":"Open the Skills view."}'));
+  const icacls = path.join(process.env.SystemRoot!, "System32", "icacls.exe");
+  const opendir = fs.promises.opendir;
+  t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
+    const opened = await opendir(...args);
+    if (args[0] === path.join(accountsHome, "conversations")) {
+      // Change the real descriptor of the disposable accounts folder after the first privacy check.
+      assert.equal(spawnSync(icacls, [accountsHome, "/grant", "*S-1-1-0:(R)"], { windowsHide: true }).status, 0);
+    }
+    return opened;
+  });
+  try {
+    await assert.rejects(files.locked(undefined, () => files.readPrefixes((file) => file === name, 100, 256)), /the accounts folder .* can be opened by other accounts/);
+  } finally {
+    assert.equal(spawnSync(icacls, [accountsHome, "/remove:g", "*S-1-1-0"], { windowsHide: true }).status, 0);
+  }
 });
 
 test("Ask refuses a replacement Windows private lock parent during first-use setup", { skip: process.platform !== "win32" }, async (t) => {

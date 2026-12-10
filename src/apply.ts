@@ -1002,6 +1002,8 @@ export const PARTS_RECORD = ".packdeck-parts.json";
 const CODEX_HOOKS = "hooks/codex-hooks.json";
 const CODEX_SERVERS = "codex-mcp.json";
 
+const PROFILE_TEXT_FILE = /^(?:(?:commands|agents|command-skills)\/|(?:(?:claude|codex|antigravity)-)?skills\/[^/]+\/SKILL\.md$)/;
+
 // One folder serves every agent, and each reads its own manifest and the folders it knows: Claude Code reads
 // .claude-plugin/plugin.json with commands/, agents/, hooks/hooks.json and .mcp.json; Codex reads
 // .codex-plugin/plugin.json, whose skills list adds command-skills/, whose hooks entry names hooks/codex-hooks.json and
@@ -1046,7 +1048,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       if (!dry) recordStaged(staged, relative, entry);
       // What restore holds a replacement to: the manifests, which say where an agent is sent, and the commands, subagents
       // and skills, which a restore keeps with the references in them, by their text; any other file by its digest.
-      if (MANIFESTS.includes(relative) || /^(?:commands|agents|command-skills)\//.test(relative)) kept?.set(relative, Buffer.from(bytes));
+      if (MANIFESTS.includes(relative) || PROFILE_TEXT_FILE.test(relative)) kept?.set(relative, Buffer.from(bytes));
       else kept?.set(relative, digest(bytes));
       if (dry) {
         dry.set(relative, Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes));
@@ -1193,12 +1195,15 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // Agent installers and skill discovery can skip junctions, even when the source directory is readable.
     const captured = { bytes: 0 };
     const scoped = new Set<Target>();
+    const scopedSkillRoot = (harness: Target) => {
+      scoped.add(harness);
+      return `${harness}-skills`;
+    };
+    const skillNames = new Map(COPY_HARNESSES.map((harness) => [harness, new Set<string>()]));
     for (const { skill, text, harnesses } of skills) {
+      for (const harness of harnesses) skillNames.get(harness)!.add(skillLinkName(skill.name).toLowerCase());
       // All agents can scan the conventional skills/ folder. A scoped copy must live outside it.
-      const roots = harnesses.length === COPY_HARNESSES.length ? ["skills"] : harnesses.map((harness) => {
-        scoped.add(harness);
-        return `${harness}-skills`;
-      });
+      const roots = harnesses.length === COPY_HARNESSES.length ? ["skills"] : harnesses.map(scopedSkillRoot);
       const files = dry ? [] : listSkillFiles(skill.directory);
       for (const root of roots) {
         const folder = `${root}/${skillLinkName(skill.name)}`;
@@ -1230,7 +1235,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         }
       }
     }
-    const skillNames = new Set(skills.map(({ skill }) => skillLinkName(skill.name).toLowerCase()));
+    let sharedCommandSkills = false;
     for (const { pack, roots } of whole) {
       for (const parts of roots) {
         const claim = (kind: keyof typeof taken, key: string, what: string): boolean => {
@@ -1255,9 +1260,17 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
             notices.push(`Antigravity: left out the command ${found.name} from ${pack.id}; its name cannot be a skill name`);
             notices.push(`Codex: Packdeck wrote no skill for the command ${found.name} from ${pack.id}, as its name cannot be a skill name; Codex may offer it as a skill it makes itself`);
           }
-          else if (!offered) continue;
-          else if (skillNames.has(offered.name)) notices.push(`Codex and Antigravity: left out the command ${found.name} from ${pack.id}; a skill in ${profile.name} has the name ${offered.name}`);
-          else if (claim("commandSkill", offered.name, `the command skill ${offered.name}`)) write(`command-skills/${offered.name}/SKILL.md`, offered.text);
+          if (!offered) continue;
+          const codexShadow = skillNames.get("codex")!.has(offered.name);
+          const agyShadow = skillNames.get("antigravity")!.has(offered.name);
+          if (codexShadow || agyShadow) {
+            const who = codexShadow && agyShadow ? "Codex and Antigravity" : codexShadow ? "Codex" : "Antigravity";
+            notices.push(`${who}: left out the command ${found.name} from ${pack.id}; a skill in ${profile.name} has the name ${offered.name}`);
+          }
+          if (codexShadow && agyShadow || !claim("commandSkill", offered.name, `the command skill ${offered.name}`)) continue;
+          const root = codexShadow ? scopedSkillRoot("antigravity") : agyShadow ? scopedSkillRoot("codex") : "command-skills";
+          if (root === "command-skills") sharedCommandSkills = true;
+          write(`${root}/${offered.name}/SKILL.md`, offered.text);
         }
         for (const part of parts.agents) {
           const bytes = textFor(part, parts.root, part.bytes, `the subagent ${part.name}`, pack.id, false);
@@ -1278,7 +1291,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const skillPaths = (harness: Target) => {
       const paths = ["./skills/"];
       if (scoped.has(harness)) paths.push(`./${harness}-skills/`);
-      if (harness !== "claude" && taken.commandSkill.size > 0) paths.push("./command-skills/");
+      if (harness !== "claude" && sharedCommandSkills) paths.push("./command-skills/");
       return paths.length === 1 ? paths[0] : paths;
     };
     const manifest = { name, version: "0.0.0", description: describe(profile, packs) };
@@ -1673,7 +1686,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     if (kept) {
       let copied = 0;
       for (const [file, wrote] of [...actual].sort(([one], [other]) => (one < other ? -1 : one > other ? 1 : 0))) {
-        const text = file === CODEX_MANIFEST || MANIFESTS.includes(file) || /^(?:commands|agents|command-skills)\//.test(file) || /^(?:(?:claude|codex|antigravity)-)?skills\/[^/]+\/SKILL\.md$/.test(file);
+        const text = MANIFESTS.includes(file) || PROFILE_TEXT_FILE.test(file);
         const bytes = file === CODEX_MANIFEST ? verifiedRead(() => readChecked(placeOf(file), wrote, inFolder)) : target.get(file);
         if (text && bytes !== undefined) kept.set(file, bytes);
         else if (keeps(file)) {

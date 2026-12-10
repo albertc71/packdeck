@@ -137,7 +137,7 @@ Packdeck keeps Windows line endings when it edits Claude Code and Codex settings
 - puts back the exact bytes of a settings file that held nothing, only whitespace or `{}` when nothing else is in it;
 - restores quarantined folders and links from `~/.packdeck/disabled`;
 - turns saved profiles off;
-- releases individual skill switches;
+- releases individual switches that changed agent settings and keeps the local enablement choices for saved AI Studio copies;
 - uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins));
 - takes back every yes for hooks and tool servers and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts)).
 
@@ -173,7 +173,7 @@ The app can add and remove packs, scan existing skills, toggle installed skills 
 Before removing a pack:
 
 - remove its members from profiles;
-- if Packdeck manages an individual skill switch from that pack, restore settings.
+- if Packdeck manages an agent settings switch for a skill from that pack, restore settings.
 
 ### AI Studio
 
