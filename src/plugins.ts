@@ -285,9 +285,7 @@ export function parseChangeSet(value: unknown): ChangeSet {
 
 // A staged import a set can save: what it would add, and a stamp that changes when its files or chosen skills do.
 export interface DraftView {
-  packId: string;
-  skills: SkillRecord[];
-  libraryOnly: boolean;
+  pack: PackRecord;
   stamp: string;
 }
 
@@ -307,7 +305,7 @@ export interface Library {
   off: Set<string>;
   // Read only. A string says why the draft cannot be saved.
   draft(id: string): DraftView | string;
-  checkProfileSettings(profiles: Profile[]): void;
+  checkProfileSettings(profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): void;
   checkQuarantine(packId: string): { destination: string; stamp: string }[];
   packStamp(packId: string): string;
 }
@@ -409,9 +407,9 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
   const withdrawals: Array<{ pack: string; parts: string[] }> = [];
   let touchesSettings = false;
   const refuse = (n: number, text: string) => refusals.push({ n, text });
-  const settings = (n: number) => {
+  const settings = (n: number, previousProfiles?: Profile[]) => {
     touchesSettings = true;
-    try { library.checkProfileSettings([...world.profiles.values()]); }
+    try { library.checkProfileSettings([...world.profiles.values()], [...world.packs.values()], previousProfiles); }
     catch (error) { refuse(n, error instanceof Error ? error.message : String(error)); }
   };
   set.operations.forEach((op, index) => {
@@ -437,8 +435,9 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
       }
       const at = profile.members.findIndex((member) => member.packId === pack && member.skillName === op.skill);
       if (at < 0) return refuse(n, `${op.profile} does not hold ${what}`);
+      const previous = profile.on ? structuredClone([...world.profiles.values()]) : undefined;
       profile.members.splice(at, 1);
-      if (profile.on) settings(n);
+      if (profile.on) settings(n, previous);
       return step(`Remove ${what} from ${op.profile}`);
     }
     const id = op.id;
@@ -464,8 +463,8 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
       if (drafts.has(op.draft)) return refuse(n, `draft ${op.draft} was already saved earlier in this set`);
       const draft = library.draft(op.draft);
       if (typeof draft === "string") return refuse(n, `draft ${op.draft} is not ready to save: ${draft}`);
-      if (draft.packId !== pack) return refuse(n, `draft ${op.draft} holds ${draft.packId}, not ${pack}`);
-      world.packs.set(pack, { id: pack, skills: draft.skills, libraryOnly: draft.libraryOnly } as PackRecord);
+      if (draft.pack.id !== pack) return refuse(n, `draft ${op.draft} holds ${draft.pack.id}, not ${pack}`);
+      world.packs.set(pack, draft.pack);
       drafts.set(op.draft, draft.stamp);
       return step(`Add pack ${pack} from draft ${op.draft}`);
     }
@@ -604,7 +603,7 @@ export interface Host {
   removePack(packId: string): string[];
   confirmDraft(draftId: string): string[];
   refreshUndoPlugins(output: string): string[];
-  undoOwnership(): Pick<StateFile, "files" | "antigravityCopies">;
+  undoOwnership(reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies">;
   safeUndoAgentSettings(agent: NonNullable<Target["agentSettings"]>, file: string, text: string): { text: string; held: string[]; journal?: StateFile["files"][string] };
   confirmUndoAntigravitySettings(file: string, text: string): void;
   // Why taking some packs away, bringing others back and putting this older profiles.json in place would break something
@@ -853,7 +852,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
   const historyPath = path.join(home, HISTORY_FILE);
   const historyText = readText(historyPath);
   const earlier = readText(path.join(folder, "history.json"));
-  const ownership = host.undoOwnership();
+  const ownership = host.undoOwnership(new Set(entry.targets.filter(changed).map(({ path: file }) => path.resolve(file))));
   const effects: string[] = [];
   withPluginWrites(home, () => {
     const copies = path.join(folder, "before");
