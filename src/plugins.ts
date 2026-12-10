@@ -347,8 +347,11 @@ export function packOrigin(pack: PackRecord): PluginOrigin {
 export function libraryPlugins(library: Library): Plugin[] {
   return [
     ...library.packs.map((pack): Plugin => {
-      const on = pack.skills.filter((skill) => !library.off.has(`${pack.id}\0${skill.name}`)).length;
-      return { id: `pack:${pack.id}`, kind: "pack", name: pack.id, origin: packOrigin(pack), enabled: on > 0, settings: {}, locked: false, detail: `${on} of ${pack.skills.length} skill${pack.skills.length === 1 ? "" : "s"} on` };
+      const total = pack.skills.length;
+      const off = pack.skills.filter(({ name }) => library.off.has(`${pack.id}\0${name}`)).length;
+      const count = `${total} skill ${total === 1 ? "file" : "files"}`;
+      const detail = pack.origin === "installed" ? count : `${count} · ${off} switched off in the library`;
+      return { id: `pack:${pack.id}`, kind: "pack", name: pack.id, origin: packOrigin(pack), enabled: !pack.libraryOnly && off < total, settings: {}, locked: false, detail };
     }),
     ...library.profiles.map((profile): Plugin => ({ id: `profile:${profile.name}`, kind: "profile", name: profile.name, origin: "built-in", enabled: profile.on, settings: {}, locked: false, detail: `${profile.members.length} member${profile.members.length === 1 ? "" : "s"}` })),
   ];

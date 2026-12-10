@@ -642,16 +642,16 @@ test("a copy of a prompt that moves data out of its block or holds a token is re
 });
 
 // Intent: a control that cannot do anything is not offered as if it could.
-test("a pack or a prompt cannot be switched, and a pack says how many of its skills are on", (t) => {
+test("a pack or a prompt cannot be switched, and the pack count is scoped to its library switches", (t) => {
   const { engine } = scratch(t);
   addPack(engine, "matt");
   const checked = engine.plugins.check({ operations: [{ op: "switch", id: "prompt:send", enabled: false }, { op: "switch", id: "pack:matt", enabled: false }] });
   assert.deepEqual(checked.refusals.map((item) => item.n), [1, 2]);
   const pack = () => engine.plugins.list().find((plugin) => plugin.id === "pack:matt")!;
-  const before = pack().detail!;
+  const total = engine.list().packs.find(({ id }) => id === "matt")!.skills.length;
+  assert.equal(pack().detail, `${total} skill files · 0 switched off in the library`);
   engine.skillSwitch("tdd", false, "matt");
-  assert.notEqual(pack().detail, before);
-  assert.match(pack().detail!, /^\d+ of \d+ skills on$/);
+  assert.equal(pack().detail, `${total} skill files · 1 switched off in the library`);
 });
 
 // Intent: the captain's setting: by default a standing yes is taken back by the person before its pack is removed;
