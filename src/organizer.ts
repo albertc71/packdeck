@@ -3,12 +3,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { setImmediate as yieldTurn } from "node:timers/promises";
 import { assertNoCredential, visible, withoutLocalPaths } from "./draft-requests.ts";
-import { readPlain, routeLeaf, sameEntry } from "./paths.ts";
+import { readPlain, readPlainYielding, routeLeaf, sameEntry } from "./paths.ts";
 import { renderPrompt } from "./prompts.ts";
 import { parseReplyText, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import { frontmatter } from "./skills.ts";
+import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { PackdeckError } from "./store.ts";
+import { stopReason } from "./sign-in.ts";
+import { atomicWrite } from "./transaction.ts";
 import type { HarnessId } from "./types.ts";
 
 // What one Send carries at most: a request past this many skills or bytes leaves the rest out and says how many.
@@ -67,20 +71,32 @@ export interface OrganizerRequest {
   page: number;
   pages: number;
   audit: { duplicates: AuditGroup[]; drift: AuditGroup[] };
+  incompleteRoots: string[];
 }
 
-const HEAD_BYTES = 8192;
-
-function descriptionOf(head: Buffer): string {
-  return (frontmatter(head.toString("utf8"), "description") ?? "").replace(/\s+/g, " ").trim();
+function metadataOf(head: Buffer, directory: string) {
+  const text = head.toString("utf8");
+  return {
+    name: frontmatter(text, "name") ?? path.basename(directory),
+    description: (frontmatter(text, "description") ?? "").replace(/\s+/g, " ").trim(),
+  };
 }
 
-function plainHead(file: string, boundary: string): Buffer | null {
-  const seen = routeLeaf(file, boundary);
-  if (!seen?.isFile() || seen.nlink !== 1n) return null;
+export function inventoryPause(signal?: AbortSignal) {
+  let nextTurn = performance.now() + 12;
+  return async () => {
+    if (signal?.aborted) throw stopReason(signal, "Send cancelled");
+    if (performance.now() < nextTurn) return;
+    await yieldTurn();
+    if (signal?.aborted) throw stopReason(signal, "Send cancelled");
+    nextTurn = performance.now() + 12;
+  };
+}
+
+function plainHead(file: string, boundary: string, seen: fs.BigIntStats): Buffer | null {
   try {
     return readPlain(file, boundary, seen, (fd) => {
-      const bytes = Buffer.alloc(HEAD_BYTES);
+      const bytes = Buffer.alloc(Math.min(SKILL_MD_BYTES, Number(seen.size)));
       let count = 0;
       while (count < bytes.length) {
         const read = fs.readSync(fd, bytes, count, bytes.length - count, null);
@@ -98,37 +114,32 @@ const DISCOVERY_DEPTH = 24;
 
 // The ordinary Skills view follows links so they can be managed. Outbound requests need a read-only catalog that
 // never opens their targets. The walk counts entries even in folders where no skill is found.
-export function discoverOrganizerSkills(boundary: string): Array<{ directory: string; name: string; relativePath: string }> {
-  const results: Array<{ directory: string; name: string; relativePath: string }> = [];
-  let entries = 0;
-  const visit = (folder: string, depth: number) => {
-    if (depth > DISCOVERY_DEPTH) throw new PackdeckError(`an installed skill root exceeds ${DISCOVERY_DEPTH} folder levels`);
+export async function discoverOrganizerSkills(boundary: string, pause: () => Promise<void>) {
+  const results: Array<{ directory: string; relativePath: string }> = [];
+  let entries = 0, incomplete = false;
+  const visit = async (folder: string, depth: number): Promise<void> => {
+    if (depth > DISCOVERY_DEPTH) { incomplete = true; return; }
     const before = routeLeaf(folder, boundary);
     if (!before?.isDirectory()) return;
     let dir: fs.Dir;
-    try { dir = fs.opendirSync(folder); } catch { return; }
+    try { dir = fs.opendirSync(folder); } catch { incomplete = true; return; }
     try {
-      if (!sameEntry(before, routeLeaf(folder, boundary))) return;
+      if (!sameEntry(before, routeLeaf(folder, boundary))) { incomplete = true; return; }
       for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
-        if (++entries > DISCOVERY_ENTRIES) throw new PackdeckError(`an installed skill root exceeds ${DISCOVERY_ENTRIES} entries`);
+        await pause();
+        if (++entries > DISCOVERY_ENTRIES) { incomplete = true; return; }
         if (DISCOVERY_SKIP.has(entry.name)) continue;
         const target = path.join(folder, entry.name);
-        if (entry.isDirectory()) visit(target, depth + 1);
-        else if (entry.isFile() && entry.name === "SKILL.md") {
-          const head = plainHead(target, boundary);
-          if (!head) continue;
-          results.push({ directory: folder, name: frontmatter(head.toString("utf8"), "name") ?? path.basename(folder), relativePath: path.relative(boundary, folder).split(path.sep).join("/") || "." });
+        if (entry.isDirectory()) await visit(target, depth + 1);
+        else if (entry.isFile() && entry.name === "SKILL.md" && routeLeaf(target, boundary)?.isFile()) {
+          results.push({ directory: folder, relativePath: path.relative(boundary, folder).split(path.sep).join("/") || "." });
         }
+        if (entries > DISCOVERY_ENTRIES) return;
       }
     } finally { dir.closeSync(); }
   };
-  visit(boundary, 0);
-  return results;
-}
-
-function describe(skill: OrganizerSkill): string | null {
-  const head = plainHead(path.join(skill.directory, "SKILL.md"), skill.boundary ?? skill.directory);
-  return head === null ? null : descriptionOf(head);
+  await visit(boundary, 0);
+  return { results, incomplete };
 }
 
 // A field leaves with local paths replaced first, on the whole decoded text, and only then shortened, so a path cut
@@ -139,29 +150,35 @@ function shown(text: string, home: string, chars: number): string {
 
 // One line per skill for Ask's optional library list: name, tags and a short description, screened whole before they
 // are shortened, in key order and capped. A skill with a credential in any field is left out.
-export function libraryListing(home: string, skills: OrganizerSkill[], limit: number): Array<{ skill: OrganizerSkill; line: string }> {
-  const lines: Array<{ skill: OrganizerSkill; line: string }> = [];
+export async function libraryListing(home: string, skills: OrganizerSkill[], limit: number, pause: () => Promise<void>) {
+  const lines: Array<{ skill: OrganizerSkill; line: string; file: fs.BigIntStats }> = [];
   for (const skill of [...skills].sort((a, b) => a.key.localeCompare(b.key))) {
-    const whole = describe(skill);
-    if (whole === null) continue;
-    try { assertNoCredential([skill.name, ...skill.tags, whole].join(" "), "the request"); } catch { continue; }
+    await pause();
+    const boundary = skill.boundary ?? skill.directory;
+    const skillMd = path.join(skill.directory, "SKILL.md");
+    const file = routeLeaf(skillMd, boundary);
+    if (!file?.isFile() || file.nlink !== 1n) continue;
+    const head = plainHead(skillMd, boundary, file);
+    if (head === null) continue;
+    const { name, description } = metadataOf(head, skill.directory);
+    try { assertNoCredential([name, ...skill.tags, description].join(" "), "the request"); } catch { continue; }
     const tags = skill.tags.slice(0, 10).map((tag) => shown(tag, home, ORGANIZER_LIMITS.tagChars)).join(", ");
-    lines.push({ skill, line: `${shown(skill.name, home, ORGANIZER_LIMITS.nameChars)}${tags ? ` [${tags}]` : ""}: ${shown(whole, home, ORGANIZER_LIMITS.descriptionChars)}` });
+    lines.push({ skill: { ...skill, name }, file, line: `${shown(name, home, ORGANIZER_LIMITS.nameChars)}${tags ? ` [${tags}]` : ""}: ${shown(description, home, ORGANIZER_LIMITS.descriptionChars)}` });
     if (lines.length >= limit) break;
   }
   return lines;
 }
 
 // An incomplete inventory cannot contribute a description, fingerprint or target revision from only part of a skill.
-function inventory(root: string, boundary = root) {
+async function inventory(root: string, boundary = root, pause = inventoryPause(), signal?: AbortSignal) {
   const files: string[] = [];
   const directories: string[] = [];
   const observed = new Map<string, fs.BigIntStats>();
   const chunk = Buffer.alloc(64 * 1024);
   let bytes = 0;
   let entries = 0;
-  let description = "";
-  const walk = (folder: string, depth: number) => {
+  let metadata: ReturnType<typeof metadataOf> | undefined;
+  const walk = async (folder: string, depth: number): Promise<boolean> => {
     if (depth > ORGANIZER_LIMITS.fingerprintDepth) return false;
     const before = routeLeaf(folder, boundary);
     if (!before?.isDirectory()) return false;
@@ -170,24 +187,26 @@ function inventory(root: string, boundary = root) {
     try {
       if (!sameEntry(before, routeLeaf(folder, boundary))) return false;
       for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+        await pause();
         if (++entries > ORGANIZER_LIMITS.inventoryEntries) return false;
         if (entry.name === ".git") continue;
         const full = path.join(folder, entry.name);
         const relative = path.relative(root, full).split(path.sep);
         if (entry.isDirectory()) {
           directories.push(JSON.stringify(relative));
-          if (!walk(full, depth + 1)) return false;
+          if (!await walk(full, depth + 1)) return false;
           continue;
         }
         if (!entry.isFile()) return false;
         const seen = routeLeaf(full, boundary);
         if (!seen?.isFile() || seen.nlink !== 1n) return false;
         observed.set(full, seen);
-        const hash = readPlain(full, boundary, seen, (fd) => {
+        const hash = await readPlainYielding(full, boundary, seen, async (fd) => {
           const digest = createHash("sha256");
-          const head = relative.length === 1 && relative[0] === "SKILL.md" ? Buffer.alloc(HEAD_BYTES) : null;
+          const head = relative.length === 1 && relative[0] === "SKILL.md" ? Buffer.alloc(Math.min(SKILL_MD_BYTES, Number(seen.size))) : null;
           let kept = 0;
           for (;;) {
+            await pause();
             // Read at most one over-budget byte to distinguish an exact fit from a truncated hash.
             const count = fs.readSync(fd, chunk, 0, Math.min(chunk.length, ORGANIZER_LIMITS.fingerprintBytes - bytes + 1), null);
             if (count === 0) break;
@@ -196,7 +215,7 @@ function inventory(root: string, boundary = root) {
             digest.update(chunk.subarray(0, count));
             if (head && kept < head.length) kept += chunk.copy(head, kept, 0, Math.min(count, head.length - kept));
           }
-          if (head) description = descriptionOf(head.subarray(0, kept));
+          if (head) metadata = metadataOf(head.subarray(0, kept), root);
           return digest.digest("hex");
         });
         if (!hash) return false;
@@ -206,17 +225,33 @@ function inventory(root: string, boundary = root) {
     } finally { dir.closeSync(); }
   };
   try {
-    if (!walk(root, 0) || [...observed].some(([file, seen]) => !sameEntry(seen, routeLeaf(file, boundary)))) return null;
+    if (!await walk(root, 0)) return null;
+    for (const [file, seen] of observed) {
+      await pause();
+      if (!sameEntry(seen, routeLeaf(file, boundary))) return null;
+    }
+    const current = () => [...observed].every(([file, seen]) => sameEntry(seen, routeLeaf(file, boundary)));
+    const checkAfterYielding = async () => {
+      for (const [file, seen] of observed) {
+        await pause();
+        if (!sameEntry(seen, routeLeaf(file, boundary))) return false;
+      }
+      return true;
+    };
     files.sort();
     const fileHashes = files.join("\n");
     const fingerprint = files.length > 0 && files.length <= ORGANIZER_LIMITS.fingerprintFiles ? createHash("sha256").update(fileHashes).digest("hex").slice(0, 16) : "";
-    const revision = createHash("sha256").update(JSON.stringify([directories.sort(), files])).digest("hex");
-    return { description, fingerprint, revision };
-  } catch { return null; }
+    const identities = [...observed].map(([file, seen]) => JSON.stringify([path.relative(root, file).split(path.sep), String(seen.dev), String(seen.ino)])).sort();
+    const revision = createHash("sha256").update(JSON.stringify([directories.sort(), files, identities])).digest("hex");
+    return { metadata, fingerprint, revision, current, checkAfterYielding };
+  } catch {
+    if (signal?.aborted) throw stopReason(signal, "Send cancelled");
+    return null;
+  }
 }
 
-export function boundedFingerprint(root: string): string {
-  return inventory(root)?.fingerprint ?? "";
+export async function boundedFingerprint(root: string): Promise<string> {
+  return (await inventory(root))?.fingerprint ?? "";
 }
 
 // The lines are built from the skills in key order, so the same library always renders the same request. A library
@@ -227,30 +262,37 @@ export interface AuditEntry { key: string; name: string; fingerprint: string }
 const ID_SCOPE = 16;
 type OrganizerEntry = { line: OrganizerLine; key: string; directory: string; name: string; tags: string[]; revision: string };
 
-export function organizerLines(home: string, skills: OrganizerSkill[], page = 0): { entries: OrganizerEntry[]; omitted: number; audited: AuditEntry[]; total: number; pages: number } {
+function taggingEntry(home: string, skill: OrganizerSkill, checked: Awaited<ReturnType<typeof inventory>>): OrganizerEntry | null {
+  if (!checked?.metadata) return null;
+  const { name, description: whole } = checked.metadata;
+  try { assertNoCredential(`${name}\n${skill.tags.join("\n")}`, "the request"); } catch { return null; }
+  let description = shown(whole, home, ORGANIZER_LIMITS.descriptionChars);
+  // Screen the complete decoded field, not just the prefix that will leave the computer.
+  try { assertNoCredential(whole, "the request"); } catch { description = ""; }
+  const line: OrganizerLine = {
+    id: "",
+    name: shown(name, home, ORGANIZER_LIMITS.nameChars),
+    agents: [...skill.harnesses].sort(),
+    tags: skill.tags.slice(0, 10).map((tag) => shown(tag, home, ORGANIZER_LIMITS.tagChars)),
+    description,
+    fingerprint: checked.fingerprint,
+  };
+  try { assertNoCredential(JSON.stringify(line), "the request"); } catch { return null; }
+  return { line, key: skill.key, directory: skill.directory, name, tags: skill.tags, revision: checked.revision };
+}
+
+async function organizerLines(home: string, skills: OrganizerSkill[], page: number, pause: () => Promise<void>) {
   const sorted = [...skills].sort((a, b) => a.key.localeCompare(b.key));
   const audited: AuditEntry[] = [];
   let omitted = 0;
   const eligible: OrganizerEntry[] = [];
   for (const skill of sorted) {
-    const checked = inventory(skill.directory, skill.boundary);
-    audited.push({ key: skill.key, name: skill.name, fingerprint: checked?.fingerprint ?? "" });
-    if (!checked) { omitted++; continue; }
-    // Check the whole decoded description before shortening it; a cut cannot hide a credential.
-    const whole = checked.description;
-    try { assertNoCredential(`${skill.name}\n${skill.tags.join("\n")}`, "the request"); } catch { omitted++; continue; }
-    let description = shown(whole, home, ORGANIZER_LIMITS.descriptionChars);
-    try { assertNoCredential(whole, "the request"); } catch { description = ""; }
-    const line: OrganizerLine = {
-      id: "",
-      name: shown(skill.name, home, ORGANIZER_LIMITS.nameChars),
-      agents: [...skill.harnesses].sort(),
-      tags: skill.tags.slice(0, 10).map((tag) => shown(tag, home, ORGANIZER_LIMITS.tagChars)),
-      description,
-      fingerprint: checked.fingerprint,
-    };
-    try { assertNoCredential(JSON.stringify(line), "the request"); } catch { omitted++; continue; }
-    eligible.push({ line, key: skill.key, directory: skill.directory, name: skill.name, tags: skill.tags, revision: checked.revision });
+    await pause();
+    const checked = await inventory(skill.directory, skill.boundary, pause);
+    audited.push({ key: skill.key, name: checked?.metadata?.name ?? skill.name, fingerprint: checked?.metadata ? checked.fingerprint : "" });
+    const entry = taggingEntry(home, skill, checked);
+    if (entry) eligible.push(entry);
+    else omitted++;
   }
   const envelope = Buffer.byteLength(renderPrompt("organize", { skills: "" }).text, "utf8");
   // Each row is measured with the id it will carry, and the prompt around the rows is counted once per batch, so a row
@@ -258,6 +300,7 @@ export function organizerLines(home: string, skills: OrganizerSkill[], page = 0)
   const batches: OrganizerEntry[][] = [[]];
   let bytes = envelope;
   for (const entry of eligible) {
+    await pause();
     let current = batches[batches.length - 1];
     let size = Buffer.byteLength(visible(JSON.stringify({ ...entry.line, id: `b${batches.length}-${"0".repeat(ID_SCOPE)}s${current.length + 1}` })), "utf8") + 1;
     if (current.length > 0 && (current.length >= ORGANIZER_LIMITS.skills || bytes + size > ORGANIZER_LIMITS.bytes)) {
@@ -272,9 +315,7 @@ export function organizerLines(home: string, skills: OrganizerSkill[], page = 0)
   // A row id carries a digest of the whole reviewed batch: each target's key, folder, revision and fingerprint and every
   // field shown for it. A reply written for another page, or for this page before a tag edit, a replaced target or a
   // changed row, names ids this request does not have instead of landing on different skills.
-  const scope = createHash("sha256").update(JSON.stringify(batches[page].map((entry) => [entry.key, entry.directory, entry.revision, entry.line.fingerprint, entry.name, entry.tags, entry.line.name, entry.line.agents, entry.line.tags, entry.line.description]))).digest("hex").slice(0, ID_SCOPE);
-  const entries = batches[page].map((entry, index) => ({ ...entry, line: { ...entry.line, id: `b${page + 1}-${scope}s${index + 1}` } }));
-  return { entries, omitted, audited, total: sorted.length, pages };
+  return { entries: batches[page], omitted, audited, total: sorted.length, pages };
 }
 
 // Offline duplicate and drift groups over the whole library from fingerprints alone: the same fingerprint is a
@@ -283,7 +324,12 @@ export function localAudit(all: AuditEntry[]): OrganizerRequest["audit"] {
   const entries = all.filter((entry) => entry.fingerprint !== "");
   const group = (by: (entry: AuditEntry) => string) => {
     const groups = new Map<string, AuditEntry[]>();
-    for (const entry of entries) groups.set(by(entry), [...(groups.get(by(entry)) ?? []), entry]);
+    for (const entry of entries) {
+      const key = by(entry);
+      const group = groups.get(key);
+      if (group) group.push(entry);
+      else groups.set(key, [entry]);
+    }
     return groups;
   };
   const duplicates = [...group((entry) => entry.fingerprint)].filter(([, items]) => items.length > 1)
@@ -293,40 +339,104 @@ export function localAudit(all: AuditEntry[]): OrganizerRequest["audit"] {
   return { duplicates, drift };
 }
 
-export function organizerRequest(home: string, skills: OrganizerSkill[], page = 0): OrganizerRequest {
-  const { entries, omitted, audited, total, pages } = organizerLines(home, skills, page);
-  // With nothing to send (an empty library, or every skill left out), the request is empty and the whole-library audit
-  // is still returned; Send and Check refuse an empty request.
-  // The limit is on the whole prompt as it is sent, so lines are dropped from the end until the rendered text fits.
-  const render = () => renderPrompt("organize", { skills: entries.map((entry) => JSON.stringify(entry.line)).join("\n") });
-  let rendered = render();
-  let cut = 0;
-  while (entries.length > 1 && Buffer.byteLength(visible(rendered.text), "utf8") > ORGANIZER_LIMITS.bytes) { entries.pop(); cut++; rendered = render(); }
-  const text = entries.length === 0 ? "" : visible(rendered.text);
-  if (Buffer.byteLength(text, "utf8") > ORGANIZER_LIMITS.bytes) throw new PackdeckError("the request is larger than the limit even for one skill");
+function renderBatch(entries: OrganizerEntry[], page: number) {
+  const snapshot = createHash("sha256").update(JSON.stringify(entries.map(({ key, directory, revision, name, tags, line }) => [key, directory, revision, name, tags, line]))).digest("hex");
+  const lines = entries.map((entry, index) => ({ ...entry.line, id: `b${page + 1}-${snapshot.slice(0, ID_SCOPE)}s${index + 1}` }));
+  const rendered = renderPrompt("organize", { skills: lines.map((line) => JSON.stringify(line)).join("\n") });
+  const text = lines.length === 0 ? "" : visible(rendered.text);
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes > ORGANIZER_LIMITS.bytes) throw new PackdeckError("the request is larger than the Organizer byte limit");
   assertNoCredential(text, "the request");
   return {
-    kind: "organize",
-    prompt: { id: "organize", version: rendered.version, text },
+    prompt: { id: "organize" as const, version: rendered.version, text },
     sha256: createHash("sha256").update(text, "utf8").digest("hex"),
-    bytes: Buffer.byteLength(text, "utf8"),
+    bytes,
     skills: entries.length,
-    snapshot: createHash("sha256").update(entries.map((entry) => JSON.stringify([entry.key, entry.directory, entry.line.fingerprint, entry.revision, entry.name, entry.tags])).join("\n")).digest("hex"),
+    snapshot,
     keys: entries.map((entry) => entry.key),
-    ids: Object.fromEntries(entries.map((entry) => [entry.line.id, entry.key])),
-    omitted: omitted + cut,
+    ids: Object.fromEntries(entries.map((entry, index) => [lines[index].id, entry.key])),
+  };
+}
+
+export async function organizerRequest(home: string, skills: OrganizerSkill[], page = 0, incompleteRoots: string[] = [], pause = inventoryPause()): Promise<OrganizerRequest> {
+  const { entries, omitted, audited, total, pages } = await organizerLines(home, skills, page, pause);
+  return {
+    kind: "organize", ...renderBatch(entries, page), omitted, total, page, pages, incompleteRoots,
     unaudited: audited.filter((entry) => entry.fingerprint === "").length,
     audit: localAudit(audited),
-    total,
-    page,
-    pages,
   };
+}
+
+export async function recheckOrganizerBatch(home: string, skills: OrganizerSkill[], page: number, signal?: AbortSignal) {
+  const pause = inventoryPause(signal);
+  const entries: OrganizerEntry[] = [];
+  const inventories: Array<NonNullable<Awaited<ReturnType<typeof inventory>>>> = [];
+  for (const skill of skills) {
+    await pause();
+    const checked = await inventory(skill.directory, skill.boundary, pause, signal);
+    const entry = taggingEntry(home, skill, checked);
+    if (!entry || !checked) return null;
+    entries.push(entry);
+    inventories.push(checked);
+  }
+  for (const checked of inventories) if (!await checked.checkAfterYielding()) return null;
+  const batch = renderBatch(entries, page);
+  return { ...batch, current: () => inventories.every((checked) => checked.current()) };
 }
 
 export interface OrganizerReply {
   tags: Array<{ key: string; add: string[] }>;
   duplicates: AuditGroup[];
   drift: AuditGroup[];
+}
+
+type RouteUse = { route: string; at: number };
+
+type OrganizerReviews = {
+  v: 1;
+  replies: Record<string, unknown>;
+  routes: Record<string, number>;
+};
+
+function reviewsFile(home: string) { return path.join(home, "organizer-reviews.json"); }
+
+function readOrganizerReviews(home: string): OrganizerReviews {
+  const file = reviewsFile(home);
+  try { fs.lstatSync(file); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { v: 1, replies: {}, routes: {} };
+    throw error;
+  }
+  const seen = routeLeaf(file, home);
+  if (!seen?.isFile() || seen.nlink !== 1n) throw new PackdeckError("the retained Organizer replies are not in a plain file");
+  const raw = readPlain(file, home, seen, (fd) => fs.readFileSync(fd, "utf8"));
+  try {
+    const data = JSON.parse(raw) as OrganizerReviews;
+    if (data?.v === 1 && data.replies && data.routes) return data;
+    throw new Error("unsupported Organizer record");
+  } catch (cause) { throw new PackdeckError("the retained Organizer replies could not be read", { cause }); }
+}
+
+export function retainedOrganizerReply(home: string, batch: string, ids: OrganizerRequest["ids"]): OrganizerReply | null {
+  const saved = readOrganizerReviews(home).replies[batch];
+  return saved === undefined ? null : parseOrganizerReply(saved, ids);
+}
+
+export function organizerRouteUses(home: string): RouteUse[] {
+  return Object.entries(readOrganizerReviews(home).routes).filter(([, at]) => Number.isSafeInteger(at)).map(([route, at]) => ({ route, at }));
+}
+
+export function keepOrganizerReply(home: string, batch: string, ids: OrganizerRequest["ids"], reply: OrganizerReply, used: RouteUse | undefined, confirm: () => void): void {
+  const reviews = readOrganizerReviews(home);
+  const byKey = new Map(Object.entries(ids).map(([id, key]) => [key, id]));
+  const groups = (items: AuditGroup[]) => items.map(({ keys, why }) => ({ ids: keys.map((key) => byKey.get(key)), why }));
+  reviews.replies[batch] = {
+    tags: reply.tags.map(({ key, add }) => ({ id: byKey.get(key), add })),
+    duplicates: groups(reply.duplicates),
+    drift: groups(reply.drift),
+  };
+  if (used) reviews.routes[used.route] = Math.max(used.at, reviews.routes[used.route] ?? 0);
+  atomicWrite(reviewsFile(home), JSON.stringify(reviews) + "\n", confirm);
 }
 
 function fail(message: string): never {

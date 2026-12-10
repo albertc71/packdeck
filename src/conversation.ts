@@ -75,11 +75,22 @@ export async function readConversation(files: PrivateFiles, id: string, signal?:
   return found ? parsed(found.text) : null;
 }
 
+async function allConversations(files: PrivateFiles, signal?: AbortSignal): Promise<Conversation[]> {
+  return (await files.read(undefined, signal)).map(({ text }) => parsed(text)).filter((item): item is Conversation => item !== null);
+}
+
 export async function listConversations(files: PrivateFiles, signal?: AbortSignal): Promise<Array<Pick<Conversation, "id" | "title" | "createdAt" | "updatedAt"> & { messages: number }>> {
-  return (await files.read(undefined, signal)).flatMap(({ text }) => {
-    const found = parsed(text);
-    return found ? [{ id: found.id, title: found.title, createdAt: found.createdAt, updatedAt: found.updatedAt, messages: found.messages.length }] : [];
-  }).sort((a, b) => b.updatedAt - a.updatedAt);
+  return (await allConversations(files, signal)).map(({ id, title, createdAt, updatedAt, messages }) => ({ id, title, createdAt, updatedAt, messages: messages.length })).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export async function conversationRouteUses(files: PrivateFiles): Promise<Array<{ route: string; at: number }>> {
+  const latest = new Map<string, number>();
+  for (const { messages } of await allConversations(files)) {
+    for (const message of messages) {
+      if (message.role === "ai" && message.route) latest.set(message.route, Math.max(message.at, latest.get(message.route) ?? 0));
+    }
+  }
+  return Array.from(latest, ([route, at]) => ({ route, at }));
 }
 
 // Forget leaves the history so far out of every later request; the conversation stays until it is deleted.
@@ -107,7 +118,7 @@ function write(files: PrivateFiles, conversation: Conversation, signal?: AbortSi
 
 // What leaves: the person's words and the kept messages, with local paths replaced and a credential refusing the
 // request, and a list of their skills (name, tags, short description) unless they switched it off.
-export async function converseRequest(files: PrivateFiles, home: string, id: string | null, text: string, libraryNames: LibraryLine[] | null, attachment: Attachment | undefined, signal?: AbortSignal): Promise<ConverseRequest> {
+export async function converseRequest(files: PrivateFiles, home: string, id: string | null, text: string, libraryNames: LibraryLine[] | null, attachment: Attachment | undefined, pause: () => Promise<void>, signal?: AbortSignal): Promise<ConverseRequest> {
   if (typeof text !== "string" || !text.trim()) throw new PackdeckError("write your question first");
   if (text.length > CONVERSATION_LIMITS.messageChars) throw new PackdeckError(`a message is at most ${CONVERSATION_LIMITS.messageChars} characters`);
   // A new conversation reads nothing, yet unsafe storage is refused before its request is shown or sent.
@@ -119,15 +130,15 @@ export async function converseRequest(files: PrivateFiles, home: string, id: str
   const history = earlier.map((message) => `${message.role === "you" ? "Person" : "Assistant"}: ${clean(message.text)}`).join("\n");
   const rows = (libraryNames ?? []).slice(0, CONVERSATION_LIMITS.libraryNames);
   const names = [...new Set(rows.map(({ line, target }) => `${clean(line)}${target ? ` [can switch off: ${target.id}]` : ""}`))].sort();
-  const { shared, omitted } = (() => {
-    if (!attachment) return { shared: [], omitted: [] };
-    try { return shareSkillFiles(attachment.directory, attachment.boundary, signal); }
+  let shared: Awaited<ReturnType<typeof shareSkillFiles>>["shared"] = [], omitted: Awaited<ReturnType<typeof shareSkillFiles>>["omitted"] = [];
+  if (attachment) {
+    try { ({ shared, omitted } = await shareSkillFiles(attachment.directory, attachment.boundary, pause)); }
     catch (error) {
-      signal?.throwIfAborted();
+      await pause();
       if (error instanceof PackdeckError) throw new AskRequestChanged(error.message);
       throw error;
     }
-  })();
+  }
   const label = (file: string) => safePathLabel(home, file, attachment ? [attachment.directory, attachment.boundary] : []);
   const attachments = filesText(shared.map((file) => ({ path: label(file.path), text: withoutLocalPaths(file.text, home, attachment ? [attachment.directory, attachment.boundary] : []) }))).replace(/\b(BEGIN|END) DATA\b/g, "$1\\u0020DATA");
   const rendered = renderPrompt("converse", {
