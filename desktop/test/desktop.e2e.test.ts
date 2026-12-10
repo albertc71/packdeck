@@ -414,6 +414,28 @@ test("desktop window drives every panel action through the shared engine", { tim
   await tab(page, "Library");
   if (!windows) assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/, "the engine found git on the login shell's PATH");
 
+  // Plugins: a view switched off leaves the sidebar, History keeps the set, a set that touches a locked record is
+  // refused whole, and Undo brings the view back.
+  await tab(page, "Plugins");
+  await page.waitForSelector('[data-plugin="view:studio"]');
+  assert.equal(await page.locator('[data-plugin="core:library"] button[role="switch"]').isDisabled(), true, "a locked plugin has no switch to press");
+  await shot(page, "plugins-list");
+  await page.locator('[data-plugin="view:studio"] button[role="switch"]').click();
+  await page.getByRole("button", { name: "Apply", exact: true }).click();
+  await page.waitForSelector('#nav [data-focus-key="nav:studio"]', { state: "detached" });
+  await page.waitForSelector('[data-testid="plugin-history"] [data-set]');
+  await shot(page, "plugins-applied");
+  await click(page, "Undo");
+  await page.waitForSelector('#nav [data-focus-key="nav:studio"]');
+  assert.equal(await page.locator('[data-testid="plugin-history"] [data-set]').count(), 0, "Undo takes the set out of History");
+  await click(page, "Paste a change set");
+  await page.getByLabel("Change set").fill(JSON.stringify({ operations: [{ op: "switch", id: "core:library", enabled: false }] }));
+  await click(page, "Review set");
+  assert.match(await page.locator('[data-testid="change-card"] [role="alert"]').innerText(), /locked/i);
+  assert.equal(await page.getByRole("button", { name: "Apply", exact: true }).isDisabled(), true);
+  await shot(page, "plugins-refused");
+  await click(page, "Discard");
+
   // Profiles: a single skill in one, a whole pack in another, each with its own switch.
   await tab(page, "Profiles");
   for (const name of ["Daily", "Review"]) {

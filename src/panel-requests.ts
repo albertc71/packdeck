@@ -218,8 +218,19 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
   return {
     "packdeck.snapshot": () => {
       const installed = engine.installed();
-      return { packs: engine.list().packs, installed, ...engine.status(), grokSkillsOff: engine.grokSkillsOff() };
+      // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
+      let pluginsOff: string[] = [];
+      try { pluginsOff = engine.plugins.list().filter((plugin) => !plugin.enabled && !plugin.locked).map((plugin) => plugin.id); } catch { /* shown in the Plugins view */ }
+      return { packs: engine.list().packs, installed, pluginsOff, ...engine.status(), grokSkillsOff: engine.grokSkillsOff() };
     },
+    // Plugins: one list, and sets of operations checked as a whole before they apply in one step.
+    "packdeck.plugins.list": () => engine.plugins.list(),
+    "packdeck.plugins.check": ({ set }: { set: unknown }) => {
+      try { return engine.plugins.check(set); } catch (error) { return { ok: false, steps: [], refusals: [{ n: 0, text: failure(error) }], dependents: [], undoable: true, touchesSettings: false }; }
+    },
+    "packdeck.plugins.apply": ({ set }: { set: unknown }) => engine.plugins.apply(set),
+    "packdeck.plugins.history": () => engine.plugins.history(),
+    "packdeck.plugins.undo": () => engine.plugins.undo(),
     "packdeck.add": ({ source, folders }: { source: string; folders: string[] }) => engine.add(source, folders),
     "packdeck.scan": () => engine.scan(),
     "packdeck.installed.toggle": ({ pack, path, harness, enabled }: { pack: string; path: string; harness?: HarnessId | "all"; enabled: boolean }) =>

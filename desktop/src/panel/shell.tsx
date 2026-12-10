@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon, type HarnessIconKey } from "@/components/harness-icons"
-import { LayersIcon, LibraryIcon, LinkIcon, PlusIcon, RefreshCwIcon, ScanLineIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
+import { LayersIcon, LibraryIcon, LinkIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, ScanLineIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -23,17 +23,22 @@ import { Cap, IconButton } from "./parts"
 
 const searchShortcut = navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"
 
+const AGENT_IDS: Record<string, string> = { "Claude Code": "agent:claude", Codex: "agent:codex", Antigravity: "agent:antigravity", "Grok Build": "agent:grok" }
+
 export function PanelSidebar() {
   const { state, set, profiles, packs, actions } = usePanel()
   const view = state.reader ? state.reader.from : state.view
   const totalSkills = packs.reduce((n, p) => n + p.skills.length, 0)
-  const sections: Array<[View, string, React.ComponentType, number | ""]> = [
+  // A view switched off in Plugins leaves the sidebar; the palette still reaches Plugins, so it can be switched on again.
+  const off = new Set(state.data?.pluginsOff ?? [])
+  const sections = [
     ["profiles", "Profiles", LayersIcon, profiles.length],
     ["skills", "Skills", LibraryIcon, totalSkills],
     // AI Studio counts the drafts still open, whichever route staged them.
     ["studio", "AI Studio", SparklesIcon, state.drafts.filter((d) => OPEN_DRAFT.has(d.status)).length],
+    ["plugins", "Plugins", PuzzleIcon, ""],
     ["settings", "Settings", SlidersHorizontalIcon, ""],
-  ]
+  ].filter(([id]) => !off.has(`view:${id}`)) as Array<[View, string, React.ComponentType, number | ""]>
   const agentIcon = (name: string): HarnessIconKey =>
     name === "Claude Code" ? "claude" : name === "Codex" ? "codex" : name === "Antigravity" ? "gemini" : "grok"
   return (
@@ -81,7 +86,7 @@ export function PanelSidebar() {
       </SidebarContent>
       <SidebarFooter className="gap-2 border-t border-sidebar-border py-3">
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Agents</Cap>
-        {RELOAD_AGENTS.map((name) => {
+        {RELOAD_AGENTS.filter((name) => !off.has(AGENT_IDS[name])).map((name) => {
           const hint = state.reload.find((r) => r.agent === name)
           return (
             <div key={name} title={hint ? name + " · " + hint.step : name} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2 text-xs group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
@@ -105,12 +110,14 @@ export function TopBar() {
     skills: "Skills",
     studio: "AI Studio",
     settings: "Settings",
+    plugins: "Plugins",
   }[view]
   const subtitle = {
     profiles: "Turn on multiple profiles to combine their skills.",
     skills: `${count(packs.length, "pack")} · ${count(packs.reduce((n, p) => n + p.skills.length, 0), "skill")}`,
     studio: "Build skills, review packs or mix profiles.",
     settings: "Manage agents, connections and preferences.",
+    plugins: "Everything in Packdeck, on or off, changed in sets you can undo.",
   }[view]
   return (
     <header id="top" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 px-5 py-3 max-[700px]:px-3 max-[700px]:py-2">

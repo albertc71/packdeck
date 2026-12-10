@@ -76,7 +76,7 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   // React wraps each input's value setter to track changes, so a test types through the prototype's setter, as the
   // browser does for a keypress; setting input.value directly would look like no change to React.
   const type = (input: HTMLInputElement | HTMLTextAreaElement, value: string) => {
-    const proto = input instanceof dom.window.HTMLTextAreaElement ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype;
+    const proto = input.tagName === 'TEXTAREA' ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(input, value);
     input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   };
@@ -182,7 +182,7 @@ test('sidebar groups collisions from multiple shared skills', async t => {
   const warnings = doc.querySelectorAll('#messages .warn');
   assert.equal(warnings.length, 1);
   assert.match(warnings[0].textContent!, /blast-radius/); assert.match(warnings[0].textContent!, /tdd/);
-  assert.ok(button('Inspect Daily')); assert.equal(doc.querySelectorAll('#nav button').length, 4);
+  assert.ok(button('Inspect Daily')); assert.equal(doc.querySelectorAll('#nav button').length, 5);
 });
 
 // The approved revamp plan found the clash notice's Inspect stuck disabled after a request that cleared another notice:
@@ -1907,4 +1907,47 @@ test('Settings says where to sign in for Claude Code and omits Antigravity', asy
   nav('profiles');
   nav('settings');
   await until('Claude Code reads signed in', () => row('Claude Code') && /readyFound and signed in as person@example\.com/.test(row('Claude Code')!.textContent!));
+});
+
+// Plugins: the view lists everything with its locked mark, stages a switch on a card the engine checked as a whole, applies
+// it in one step, shows it in History and takes it back with Undo (the plugin list's approved spec).
+test('the Plugins view stages a view off, applies it, hides it, and Undo brings it back', async t => {
+  const { doc, button, nav, until, requests } = await setup(t);
+  nav('plugins');
+  await until('the plugin list is drawn', () => doc.querySelector('[data-plugin="view:studio"]'));
+  const lockedRow = doc.querySelector('[data-plugin="core:library"]')!;
+  assert.match(lockedRow.textContent!, /Locked/);
+  assert.equal(lockedRow.querySelector('button[role=switch]')!.hasAttribute('disabled'), true, 'a locked plugin cannot be switched');
+  assert.match(doc.querySelector('[data-testid=change-card]')!.textContent!, /Nothing is written until you press Apply/);
+
+  (doc.querySelector('[data-plugin="view:studio"] button[role=switch]') as HTMLButtonElement).click();
+  await until('the change card lists the step', () => /view:studio/.test(doc.querySelector('[data-testid=change-card]')!.textContent!) && !/Checking/.test(doc.querySelector('[data-testid=change-card]')!.textContent!));
+  assert.match(doc.querySelector('[data-testid=change-card]')!.textContent!, /applies in one step/);
+  assert.equal(requests['packdeck.plugins.history']().sets.length, 0, 'staging writes nothing');
+
+  button('Apply').click();
+  await until('AI Studio leaves the sidebar', () => !doc.querySelector('#nav [data-focus-key="nav:studio"]'));
+  await until('History shows the set', () => doc.querySelector('[data-testid=plugin-history] [data-set]'));
+  assert.ok(doc.querySelector('#nav [data-focus-key="nav:plugins"]'), 'Plugins stays in the sidebar');
+
+  button('Undo').click();
+  await until('AI Studio is back', () => doc.querySelector('#nav [data-focus-key="nav:studio"]'));
+  await until('History is empty again', () => !doc.querySelector('[data-testid=plugin-history] [data-set]'));
+});
+
+test('a pasted set that touches a locked plugin shows its refusal and cannot be applied', async t => {
+  const { doc, button, nav, until, type, requests } = await setup(t);
+  nav('plugins');
+  await until('the plugin list is drawn', () => doc.querySelector('[data-plugin="view:studio"]'));
+  button('Paste a change set').click();
+  await until('the paste box opens', () => doc.querySelector('textarea[aria-label="Change set"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Change set"]')!, JSON.stringify({ operations: [{ op: 'switch', id: 'view:studio', enabled: false }, { op: 'switch', id: 'core:library', enabled: false }] }));
+  button('Review set').click();
+  await until('the refusal is shown', () => doc.querySelector('[data-testid=change-card] [role=alert]'));
+  assert.match(doc.querySelector('[data-testid=change-card] [role=alert]')!.textContent!, /Operation 2: .*core:library.*locked/i);
+  assert.match(doc.querySelector('[data-testid=change-card]')!.textContent!, /One refusal refuses the whole set/);
+  assert.equal(button('Apply').hasAttribute('disabled'), true);
+  assert.equal(requests['packdeck.plugins.history']().sets.length, 0);
+  button('Discard').click();
+  await until('the card is empty', () => /Nothing is written until you press Apply/.test(doc.querySelector('[data-testid=change-card]')!.textContent!));
 });

@@ -53,6 +53,9 @@ import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
 import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from "./accounts.ts";
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
+import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library } from "./plugins.ts";
+import { parseLink } from "./link-source.ts";
+import { setPromptCopies } from "./prompts.ts";
 import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import type { NetworkOptions } from "./net-guard.ts";
@@ -102,6 +105,22 @@ export function openEngine(options: EngineOptions) {
   // The CLI and the desktop app both open the engine here, before any draft step: a failure names the step and its
   // system code, never the home folder's path.
   fileStep("set up the Packdeck folder", () => ensureHome(options.home));
+  // Copies of prompts the person kept in the plugin list; read again after every set and Undo.
+  const refreshPluginEffects = () => setPromptCopies(pluginEffects(options.home).prompts);
+  refreshPluginEffects();
+  const assertOn = (id: string, what: string) => {
+    if (isOff(options.home, id)) throw new PackdeckError(`${what} is switched off in Plugins; switch ${id} on to use it`);
+  };
+  // A link is read as the kind of source it is; a link that does not parse is left for the import to refuse in its own words.
+  const assertLinkSourceOn = (source: string) => {
+    let id: string;
+    try {
+      id = linkSourceId(parseLink(source));
+    } catch {
+      return;
+    }
+    assertOn(`link-source:${id}`, `Links from this kind of source`);
+  };
   let accounts: AccountStore | undefined;
   const accountStore = (): AccountStore => {
     if (!options.accountsHome) throw new PackdeckError("no Packdeck accounts folder is set");
@@ -131,8 +150,82 @@ export function openEngine(options: EngineOptions) {
     const value = raw !== undefined ? parseReplyText(raw, PASTED_DRAFT_BYTES) : draft;
     return kind === "import" ? validateImport(options.home, id, value) : validateMix(options.home, options.homes.skillRoots, id, value, send);
   };
+  // What a change set may name besides the built-in parts, read fresh for every check.
+  const pluginLibrary = (): Library => ({
+    packs: loadPacks(options.home),
+    profiles: loadProfiles(options.home),
+    quarantined: new Set(loadQuarantine(options.home).map((entry) => entry.packId)),
+    switched: new Set(loadSwitches(options.home).map((item) => item.packId)),
+    approved: new Set(loadApprovals(options.home).map((approval) => approval.packId)),
+    draft: (id) => {
+      try {
+        if (findDraftKind(options.home, id) !== "import") return null;
+        const draft = inspectImport(options.home, id) as { packId?: string; selection?: string[]; checks?: { blocked: boolean } };
+        if (typeof draft.packId !== "string") return null;
+        const why = draft.checks === undefined ? "check it first" : draft.checks.blocked ? "it has blockers" : !Array.isArray(draft.selection) ? "choose its skills first" : undefined;
+        return { packId: draft.packId, ready: why === undefined, ...(why ? { why } : {}) };
+      } catch {
+        return null;
+      }
+    },
+  });
+  const pluginHost = (): Host => ({
+    profiles: () => loadProfiles(options.home),
+    createProfile: (name) => void engine.createProfile(name),
+    removeProfile: (name) => {
+      const profiles = loadProfiles(options.home);
+      const profile = profiles.find((item) => item.name === name);
+      if (!profile) throw new PackdeckError(`no profile ${name}`);
+      if (profile.on) throw new PackdeckError(`profile ${name} is on`);
+      saveProfiles(options.home, profiles.filter((item) => item !== profile));
+    },
+    insertProfile: (profile, index) => {
+      const profiles = loadProfiles(options.home);
+      profiles.splice(index, 0, profile);
+      saveProfiles(options.home, profiles);
+    },
+    addMember: (name, member) => void engine.addToProfile(name, member.packId, member.skillName, member.relativePath),
+    // removeFromProfile applies the profiles even for one that is off, which regenerates plugin files and journals nothing
+    // an off profile needs. A set removes a member of an off profile with the profiles file alone, as adding one does.
+    removeMember: (name, packId, skillName) => {
+      const profiles = loadProfiles(options.home);
+      const profile = profiles.find((item) => item.name === name);
+      if (profile && !profile.on) {
+        const index = profile.members.findIndex((member) => member.packId === packId && member.skillName === skillName);
+        if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
+        profile.members.splice(index, 1);
+        saveProfiles(options.home, profiles);
+        return;
+      }
+      engine.removeFromProfile(name, packId, skillName);
+    },
+    setMembers: (name, members) => {
+      const profiles = loadProfiles(options.home);
+      const profile = profiles.find((item) => item.name === name);
+      if (!profile) throw new PackdeckError(`no profile ${name}`);
+      const previousProfiles = structuredClone(profiles);
+      profile.members = structuredClone(members);
+      if (profile.on) apply(options.home, options, { profiles, previousProfiles });
+      saveProfiles(options.home, profiles);
+    },
+    switchProfile: (name, on) => void setProfile(options, name, on),
+    restoreQuarantined: (packId) => {
+      const held = loadQuarantine(options.home).filter((entry) => entry.packId === packId);
+      for (const entry of held) restoreQuarantinedSkill(options.home, entry, options.allowRoots);
+      return held.length;
+    },
+    removePack: (packId) => void engine.removePack(packId),
+    confirmDraft: (draftId) => {
+      const { packId } = inspectImport(options.home, draftId) as { packId: string };
+      engine.confirmDraft(draftId);
+      return packId;
+    },
+    packFolder: (packId) => packDir(options.home, packId),
+    libraryFolder: () => path.join(options.home, "library"),
+  });
   const engine = {
     add(source: string, skillFolders: string[] = []) {
+      if (!isBuiltinSource(source)) assertLinkSourceOn(source);
       if (isBuiltinSource(source)) {
         if (skillFolders.length > 0) throw new PackdeckError("a built-in pack is added whole; it takes no --skills");
         return addBuiltinPack(options.home, source);
@@ -143,13 +236,24 @@ export function openEngine(options: EngineOptions) {
       return stageMix(options.home, options.homes.skillRoots, name, profiles);
     },
     stageImport(source: string, started?: (id: string) => void, entry?: string) {
+      assertLinkSourceOn(source);
       return stageImport(options.home, source, started, { ...(entry === undefined ? {} : { entry }), ...(options.network ? { network: options.network } : {}) });
     },
     stageFolder(source: string, started?: (id: string) => void) {
+      assertOn("link-source:folder", "Local folders");
       return stageFolder(options.home, source, started);
     },
     stageBuild(text: string, agents: string[], kind: string, made: DraftMaker = {}) {
-      return stageBuild(options.home, text, agents, kind, made);
+      const off = pluginEffects(options.home).off;
+      // A value that is not a list reaches stageBuild unchanged, which refuses it.
+      if (!Array.isArray(agents)) return stageBuild(options.home, text, agents, kind, made);
+      const named = agents;
+      const switchedOff = named.find((agent) => off.has(`agent:${agent}`));
+      if (switchedOff !== undefined) throw new PackdeckError(`${switchedOff} is switched off in Plugins; switch agent:${switchedOff} on to build for it`);
+      // No agent named means every agent that is on.
+      const chosen = named.length === 0 ? ["claude", "codex", "antigravity", "grok"].filter((agent) => !off.has(`agent:${agent}`)) : named;
+      if (named.length === 0 && chosen.length === 0) throw new PackdeckError("every agent is switched off in Plugins");
+      return stageBuild(options.home, text, chosen, kind, made);
     },
     // The desktop app's threads, kept beside the drafts until the person deletes them. A thread records the steps
     // taken on its draft, so its writes never throw: a full disk or a refused write loses that line of the record
@@ -165,7 +269,8 @@ export function openEngine(options: EngineOptions) {
     },
     inspectDraft(id: string) {
       const kind = draftKind(options.home, id);
-      return kind === "build" ? inspectBuild(options.home, id) : kind === "import" ? inspectImport(options.home, id) : inspectMix(options.home, id);
+      const draft = kind === "build" ? inspectBuild(options.home, id) : kind === "import" ? inspectImport(options.home, id) : inspectMix(options.home, id);
+      return mutedReport(draft, pluginEffects(options.home).off);
     },
     // A build draft's request is its build prompt; fix, revise and review ask for files back or findings about them.
     // Every one is returned whole, so the person sees each byte before copying it.
@@ -208,7 +313,7 @@ export function openEngine(options: EngineOptions) {
       return { request: text, choices, response: { selection: ["selection codes"] }, ...(prompt ? { prompt, sha256: sha256(prompt.text) } : {}) };
     },
     check(id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
-      return checkDraft(id, review);
+      return mutedReport(checkDraft(id, review), pluginEffects(options.home).off);
     },
     prompts(id?: string) {
       return id ? getPrompt(id) : listPrompts();
@@ -242,8 +347,9 @@ export function openEngine(options: EngineOptions) {
       if (kind === "build") return cancelBuild(options.home, id);
       return kind === "import" ? cancelImport(options.home, id) : cancelMix(options.home, id);
     },
-    routes(signal?: AbortSignal) {
-      return runner().routes(signal);
+    async routes(signal?: AbortSignal) {
+      const off = pluginEffects(options.home).off;
+      return (await runner().routes(signal)).map((route) => (off.has(`route:${route.route}`) ? { ...route, state: "off" as const, note: `Switched off in Plugins; switch route:${route.route} on to Send through it` } : route));
     },
     accounts() {
       return accountStore().list();
@@ -270,6 +376,8 @@ export function openEngine(options: EngineOptions) {
     // library lock is held only to read the request and to apply the reply, never across the call, so cancel can
     // remove the draft while it runs.
     async send(id: string, input: { agent: string; sha256: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
+      const routeOf = ({ codex: "codex", grok: "grok", claude: "claude-code", antigravity: "antigravity" } as Record<string, string>)[input.agent];
+      if (routeOf !== undefined) assertOn(`route:${routeOf}`, `Send through ${input.agent}`);
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
       const ask = { fix: input.fix, review: input.review };
@@ -938,6 +1046,22 @@ export function openEngine(options: EngineOptions) {
     },
     // Returns notices for agent copies that still hold a hook or tool server. Quarantined skill folders go back after
     // the settings and plugins; a failure in any step after the settings and plugins keeps their notices beside it.
+    // The plugin list and its change sets. Reading and checking take no lock; apply and undo run in the locked wrappers below.
+    plugins: {
+      list: () => listAll(options.home, pluginLibrary()),
+      check: (set: unknown) => checkChangeSet(parseChangeSet(set), loadPlugins(options.home).plugins, pluginLibrary()),
+      apply: (set: unknown) => {
+        const applied = applyChangeSet(options.home, pluginHost(), parseChangeSet(set), pluginLibrary());
+        refreshPluginEffects();
+        return applied;
+      },
+      history: () => describeHistory(options.home),
+      undo: () => {
+        const undone = undoNewest(options.home, pluginHost());
+        refreshPluginEffects();
+        return undone;
+      },
+    },
     restore(): string[] {
       // An engine opened from settings takes its homes and the places it may write from the settings Restore reads
       // under the lock; one opened with its own homes keeps exactly those.
@@ -1008,6 +1132,11 @@ export function openEngine(options: EngineOptions) {
     confirmDraft: (...args: Parameters<typeof engine.confirmDraft>) => draftStep("save the draft as a pack", () => engine.confirmDraft(...args)),
     cancelDraft: (...args: Parameters<typeof engine.cancelDraft>) => draftStep("cancel the draft", () => engine.cancelDraft(...args)),
     check: (...args: Parameters<typeof engine.check>) => draftStep("check the draft", () => engine.check(...args)),
+    plugins: {
+      ...engine.plugins,
+      apply: (...args: Parameters<typeof engine.plugins.apply>) => withWriteLock(options.home, () => engine.plugins.apply(...args)),
+      undo: () => withWriteLock(options.home, () => engine.plugins.undo()),
+    },
     allowPart: (...args: Parameters<typeof engine.allowPart>) => withWriteLock(options.home, () => engine.allowPart(...args)),
     denyPart: (...args: Parameters<typeof engine.denyPart>) => withWriteLock(options.home, () => engine.denyPart(...args)),
   };

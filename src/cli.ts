@@ -354,13 +354,47 @@ async function main(): Promise<void> {
     for (const line of notices) console.error(line);
     return;
   }
+  if (command === "plugins") {
+    const action = rest[0];
+    if (action === undefined || action === "list") {
+      const kind = flag(rest, "--kind");
+      emit(engine.plugins.list().filter((item) => kind === undefined || item.kind === kind));
+      return;
+    }
+    if (action === "on" || action === "off") {
+      const applied = engine.plugins.apply({ title: `Switch ${rest[1]} ${action}`, operations: [{ op: "switch", id: required(rest[1], `plugins ${action} needs a plugin id like view:skills`), enabled: action === "on" }] });
+      emit(applied);
+      return;
+    }
+    if (action === "check" || action === "apply") {
+      const file = required(rest[1], `plugins ${action} needs a change set file`);
+      const set = readChangeSetFile(file);
+      if (action === "apply") {
+        emit(engine.plugins.apply(set));
+        return;
+      }
+      const checked = engine.plugins.check(set);
+      emit(checked);
+      if (!checked.ok) process.exitCode = 1;
+      return;
+    }
+    if (action === "history") {
+      emit(engine.plugins.history());
+      return;
+    }
+    if (action === "undo") {
+      emit(engine.plugins.undo());
+      return;
+    }
+    throw new PackdeckError("plugins needs list, on <id>, off <id>, check <file>, apply <file>, history or undo");
+  }
   if (command === "pack" && (rest[0] === "on" || rest[0] === "off")) {
     const report = engine.packSwitch(required(rest[1], `pack ${rest[0]} needs a pack`), rest[0] === "on");
     emit(report);
     printReport(report);
     return;
   }
-  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: plugins, add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
@@ -411,6 +445,24 @@ function signInEvent(event: SignInEvent): void {
   if (event.event === "link") console.error(`Open this link to sign in to ChatGPT:\n${event.url}${event.paste ? "\nIf the browser cannot come back to Packdeck, paste the address it shows here." : ""}`);
   if (event.event === "device-code") console.error(`Open ${event.url} and enter the code ${event.code} to sign in to Grok. The code works for ${Math.round(event.expiresIn / 60)} minutes.`);
   if (event.event === "connected") console.error(`Connected ${event.route}${event.label ? ` as ${event.label}` : ""}.`);
+}
+
+// A change set file is JSON of at most 512 KB, read whole before anything is checked.
+function readChangeSetFile(file: string): unknown {
+  let text: string;
+  try {
+    const size = fs.statSync(file).size;
+    if (size > 512 * 1024) throw new PackdeckError("the change set file is over 512 KB");
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error instanceof PackdeckError) throw error;
+    throw new PackdeckError(`cannot read the change set file (${(error as NodeJS.ErrnoException).code ?? "error"})`);
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new PackdeckError("the change set file is not valid JSON");
+  }
 }
 
 function brief(skill: { name: string; author: string; packId: string }): { name: string; author: string; packId: string } {
