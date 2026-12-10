@@ -232,6 +232,7 @@ packdeck skill on <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath>
 packdeck skill off <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath>]
 packdeck setting single-skill-switch on
 packdeck setting single-skill-switch off
+packdeck setting withdraw-before-removal on|off
 packdeck plugins [list] [--kind <kind>]
 packdeck plugins on|off <id>
 packdeck plugins check|apply <file>

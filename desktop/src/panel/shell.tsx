@@ -18,7 +18,7 @@ import {
 } from "@/components/ui/sidebar"
 
 import { count, OPEN_DRAFT, RELOAD_AGENTS, shortStep } from "./model"
-import { usePanel, type View } from "./panel-state"
+import { usePanel, type View, shownView, viewOn } from "./panel-state"
 import { Cap, IconButton } from "./parts"
 
 const searchShortcut = navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"
@@ -27,7 +27,7 @@ const AGENT_IDS: Record<string, string> = { "Claude Code": "agent:claude", Codex
 
 export function PanelSidebar() {
   const { state, set, profiles, packs, actions } = usePanel()
-  const view = state.reader ? state.reader.from : state.view
+  const view = state.reader ? state.reader.from : shownView(state)
   const totalSkills = packs.reduce((n, p) => n + p.skills.length, 0)
   // A view switched off in Plugins leaves the sidebar; the palette still reaches Plugins, so it can be switched on again.
   const off = new Set(state.data?.pluginsOff ?? [])
@@ -45,7 +45,7 @@ export function PanelSidebar() {
     <Sidebar role="complementary">
       <SidebarHeader className="gap-3 pt-3">
         <PackdeckBrand className="group-data-[collapsible=icon]:px-1 [&>svg]:size-6 [&>b]:text-base" active={profiles.filter((p) => p.on).length} />
-        <Button
+        {viewOn(state.data, "command-palette") ? <Button
           variant="outline"
           aria-label="Open command palette"
           title={`Search skills, profiles and commands (${searchShortcut})`}
@@ -56,7 +56,7 @@ export function PanelSidebar() {
           <SearchIcon />
           <span className="group-data-[collapsible=icon]:hidden">Search</span>
           <kbd className="ml-auto rounded border bg-surface px-1 font-mono text-[11px] group-data-[collapsible=icon]:hidden">{searchShortcut}</kbd>
-        </Button>
+        </Button> : null}
       </SidebarHeader>
       <SidebarContent>
         <SidebarGroup>
@@ -103,7 +103,8 @@ export function PanelSidebar() {
 
 export function TopBar() {
   const { state, packs, profiles, actions } = usePanel()
-  const { view, busy } = state
+  const { busy } = state
+  const view = shownView(state)
   const profileView = view === "profiles"
   const heading = {
     profiles: "Profiles",
@@ -130,7 +131,7 @@ export function TopBar() {
           <ScanLineIcon /><span className="max-[1120px]:hidden">Scan skills</span>
         </Button>
         <IconButton label="Refresh" variant="ghost" onClick={actions.refresh} disabled={busy}><RefreshCwIcon /></IconButton>
-        {view !== "studio" ? (
+        {view !== "studio" && viewOn(state.data, "studio") ? (
           <>
             <span className="mx-0.5 h-5 border-l max-[700px]:hidden" />
             <Button id="open-add" aria-label="Add link or folder" title="Review a link or local folder" variant={view === "skills" ? "brand" : "outline"} disabled={busy} onClick={actions.startAdd}>
@@ -140,9 +141,9 @@ export function TopBar() {
         ) : null}
         {profileView && profiles.length > 0 ? (
           <>
-            <Button variant="outline" aria-label="Mix with AI" title="Mix with AI" data-focus-key="mix-with-ai" disabled={busy} onClick={() => actions.studio("mix")}>
+            {viewOn(state.data, "studio") && viewOn(state.data, "mix-with-ai") ? <Button variant="outline" aria-label="Mix with AI" title="Mix with AI" data-focus-key="mix-with-ai" disabled={busy} onClick={() => actions.studio("mix")}>
               <ShuffleIcon data-icon="inline-start" /><span className="max-[680px]:hidden">Mix with AI</span>
-            </Button>
+            </Button> : null}
             <Button variant="brand" aria-expanded={state.create} data-focus-key="new-profile" disabled={busy} onClick={state.create ? actions.cancelCreate : actions.startCreate}>
               <PlusIcon data-icon="inline-start" />New profile
             </Button>

@@ -8,6 +8,13 @@ import type { SendRoute } from "./send-rule"
 export type View = "profiles" | "skills" | "studio" | "plugins" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
 export type Compose = "build-skill" | "build-plugin" | "review" | "mix"
+
+// Whether a part of the app is switched on in Plugins.
+export const viewOn = (data: { pluginsOff?: string[] } | null | undefined, name: string) => !data?.pluginsOff?.includes(`view:${name}`)
+// The view on screen, which the header, sidebar and body all follow. A view switched off gives way to Plugins, where it
+// can be switched on; Restore's confirmation still opens Settings, so switching Settings off never takes Restore away.
+export const shownView = (state: { view: View; confirmRestore: boolean; data: { pluginsOff?: string[] } | null }): View =>
+  viewOn(state.data, state.view) || (state.view === "settings" && state.confirmRestore) ? state.view : "plugins"
 export type SkillsMode = "packs" | "all"
 export type SkillsLayout = "grid" | "list"
 export type Filter = "all" | "github" | "installed" | "overrides"
@@ -205,6 +212,14 @@ function usePanelState() {
     if (again) keep({ routes: null, routesError: "" })
     return check
   }, [set, keep])
+  // A route switched on or off changes what the cached check says, so it is asked again.
+  const routesOff = (state.data?.pluginsOff ?? []).filter((id) => id.startsWith("route:")).join(" ")
+  const routesFor = React.useRef(routesOff)
+  React.useEffect(() => {
+    if (routesFor.current === routesOff) return
+    routesFor.current = routesOff
+    if (routesCheck.current) void loadRoutes(true)
+  }, [routesOff, loadRoutes])
   // Sends that Cancel was pressed on, so their failure reads as cancelled rather than as an error.
   const cancelled = React.useRef(new Set<string>())
   // Sign-ins that Cancel was pressed on, by session, so their end reads as cancelled.
@@ -296,6 +311,10 @@ function usePanelState() {
       const resolvedRel = relativePath
         ?? packFor(pack)?.skills.find((s) => s.name === skill)?.relativePath
         ?? installed.find((i) => i.packId === pack && i.name === skill)?.relativePath
+      if (!viewOn(state.data, "inspector")) {
+        set({ notice: "The inspector drawer is switched off in Plugins; switch view:inspector on to open a skill" })
+        return
+      }
       set((s) => ({
         reader: { pack, skill, ...(resolvedRel ? { relativePath: resolvedRel } : {}), ...(skillKey ? { key: skillKey } : {}), from: s.view },
         readerError: "",

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { builtins, loadPlugins, parseChangeSet, PLUGINS_FILE } from "../src/plugins.ts";
-import { getPrompt, setPromptCopies } from "../src/prompts.ts";
+import { getPrompt } from "../src/prompts.ts";
 import { PackdeckError } from "../src/store.ts";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -19,7 +19,6 @@ type Engine = ReturnType<typeof openEngine>;
 function scratch(t: import("node:test").TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugins-"));
   t.after(() => {
-    setPromptCopies({});
     fs.rmSync(dir, { recursive: true, force: true });
   });
   const env: Record<string, string> = { PACKDECK_HOME: path.join(dir, "packdeck") };
@@ -38,18 +37,38 @@ function addPack(engine: Engine, fixture: string): string {
   return fixture;
 }
 
-// Every file under the Packdeck folder by relative path and content hash: what "byte for byte as before" compares.
-function tree(home: string): Record<string, string> {
+// Every file under a folder by relative path and content, links by their target: what "byte for byte as before"
+// compares. Copies of sets History no longer names are leftovers for the next cleanup, not state, so they are left out.
+function tree(root: string): Record<string, string> {
   const out: Record<string, string> = {};
   const walk = (folder: string) => {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
       const full = path.join(folder, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else out[path.relative(home, full).replaceAll("\\", "/")] = createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+      const key = path.relative(root, full).replaceAll("\\", "/");
+      if (entry.isSymbolicLink()) out[key] = `link:${fs.readlinkSync(full)}`;
+      else if (entry.isDirectory()) walk(full);
+      else out[key] = createHash("sha256").update(fs.readFileSync(full)).digest("hex");
     }
   };
-  walk(home);
+  walk(root);
+  const history = Object.keys(out).find((key) => key.endsWith("plugin-history.json"));
+  const named = history ? (JSON.parse(fs.readFileSync(path.join(root, history), "utf8")) as { sets: { id: string }[] }).sets.map((set) => set.id) : [];
+  for (const key of Object.keys(out)) {
+    const copy = /(?:^|\/)plugin-history\/([^/]+)\//.exec(key);
+    if (copy && !named.includes(copy[1])) delete out[key];
+  }
   return out;
+}
+
+// A skill folder of a pack held in quarantine, as Packdeck records one; returns where it came from.
+function quarantine(dir: string, home: string, packId: string): string {
+  const original = path.join(dir, "skills", "claude", "held");
+  const held = path.join(home, "disabled", "claude", "held");
+  fs.mkdirSync(held, { recursive: true });
+  fs.writeFileSync(path.join(held, "SKILL.md"), "---\nname: held\ndescription: held skill\n---\n");
+  const entry = { id: "q1", rootId: "claude", packId, relativePath: "held", name: "held", originalPath: original, quarantinePath: held, isSymlink: false, sha256: "" };
+  fs.writeFileSync(path.join(home, "disabled", "manifest.json"), JSON.stringify([entry]));
+  return original;
 }
 
 const refusal = (run: () => unknown, pattern: RegExp) => assert.throws(run, (error) => error instanceof PackdeckError && pattern.test(error.message));
@@ -140,8 +159,7 @@ test("removing a pack held by a profile lists the profile and is accepted once t
 test("a switch is one write of plugins.json, and Undo takes the file away again", (t) => {
   const { home, engine } = scratch(t);
   const before = tree(home);
-  const applied = engine.plugins.apply({ operations: [{ op: "switch", id: "route:codex", enabled: false }] });
-  assert.equal(applied.undoable, true);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "route:codex", enabled: false }] });
   const changed = Object.keys(tree(home)).filter((file) => !(file in before) || tree(home)[file] !== before[file]).sort();
   assert.deepEqual(changed, ["plugin-history.json", "plugins.json"]);
   assert.equal(engine.plugins.list().find((plugin) => plugin.id === "route:codex")!.enabled, false);
@@ -212,23 +230,23 @@ test("an agent that is off is left out of a build and refused by name", (t) => {
 // Intent: "your copy of a prompt is a new version".
 test("a kept copy of a prompt is a new version that builds requests, and clearing it brings back the built-in text", (t) => {
   const { engine } = scratch(t);
-  const built = getPrompt("send", false);
+  const built = getPrompt("send");
   const copy = `${built.text}\nAnswer briefly.`;
   engine.plugins.apply({ operations: [{ op: "set", id: "prompt:send", key: "text", value: copy }] });
-  assert.equal(getPrompt("send").text, copy);
-  assert.equal(getPrompt("send").version, built.version + 1);
-  assert.equal(engine.prompts("send").version, built.version + 1);
+  const kept = () => engine.prompts("send") as { text: string; version: number };
+  assert.equal(kept().text, copy);
+  assert.equal(kept().version, built.version + 1);
   engine.plugins.apply({ operations: [{ op: "set", id: "prompt:send", key: "text", value: `${copy}\nAgain.` }] });
-  assert.equal(getPrompt("send").version, built.version + 2);
+  assert.equal(kept().version, built.version + 2);
   engine.plugins.apply({ operations: [{ op: "set", id: "prompt:send", key: "text", value: null }] });
-  assert.equal(getPrompt("send").text, built.text);
+  assert.equal(kept().text, built.text);
   engine.plugins.undo();
-  assert.equal(getPrompt("send").version, built.version + 2);
+  assert.equal(kept().version, built.version + 2);
 });
 
 test("a copy of a prompt that drops its placeholders or the data sentence is refused", (t) => {
   const { engine, home } = scratch(t);
-  const mix = getPrompt("mix", false).text;
+  const mix = getPrompt("mix").text;
   const refused = (value: string) => engine.plugins.check({ operations: [{ op: "set", id: "prompt:mix", key: "text", value }] });
   assert.match(refused(mix.replaceAll("{{choices}}", "")).refusals[0].text, /placeholders/);
   assert.match(refused(`${mix}\n{{extra}}`).refusals[0].text, /placeholders/);
@@ -263,20 +281,16 @@ test("a profile that is on is switched and its members changed through the setti
   addPack(engine, "ponytail");
   engine.createProfile("Live");
   engine.addToProfile("Live", "matt");
-  const profilesFile = () => fs.readFileSync(path.join(home, "profiles.json"), "utf8");
   const claude = () => fs.readFileSync(path.join(dir, "claude", "settings.json"), "utf8");
-  const start = profilesFile();
   const set = { operations: [{ op: "switch", id: "profile:Live", enabled: true }, { op: "add-member", profile: "profile:Live", pack: "pack:ponytail" }] };
   assert.equal(engine.plugins.check(set).touchesSettings, true);
-  const applied = engine.plugins.apply(set);
-  assert.equal(applied.undoable, true);
+  const start = tree(dir);
+  engine.plugins.apply(set);
   assert.equal(engine.status().profiles[0].on, true);
   assert.match(claude(), /"pd-live@packdeck": true/);
   assert.equal(engine.plugins.history().sets[0].touchesSettings, true);
   engine.plugins.undo();
-  assert.equal(profilesFile(), start);
-  // The journal turns the plugin off in Claude Code's settings; only Restore removes the entry.
-  assert.match(claude(), /"pd-live@packdeck": false/);
+  assert.deepEqual(tree(dir), start);
   assert.equal(engine.plugins.check({ operations: [{ op: "switch", id: "view:skills", enabled: false }] }).touchesSettings, false);
 });
 
@@ -289,52 +303,29 @@ test("a pack is added only from a ready import draft, removed with its saved cop
   refusal(() => engine.plugins.apply(addSet), /not ready to save/);
   engine.validateDraft(staged.id, { selection: staged.choices.map((choice) => choice.code) });
   refusal(() => engine.plugins.apply({ operations: [{ op: "add", id: "pack:other", draft: staged.id }] }), /holds pstack/);
-  const empty = tree(home);
-  delete empty["plugin-history.json"];
-  const added = engine.plugins.apply(addSet);
-  assert.equal(added.undoable, true);
+  const before = tree(home);
+  engine.plugins.apply(addSet);
   assert.ok(engine.plugins.list().some((plugin) => plugin.id === "pack:pstack" && plugin.origin === "folder"));
   const withPack = tree(home);
   engine.plugins.apply({ operations: [{ op: "remove", id: "pack:pstack" }] });
   assert.equal(engine.plugins.list().some((plugin) => plugin.id === "pack:pstack"), false);
   engine.plugins.undo();
-  assert.deepEqual({ ...tree(home), "plugin-history.json": "" }, { ...withPack, "plugin-history.json": "" });
+  assert.deepEqual(tree(home), withPack);
   engine.plugins.undo();
-  assert.equal(Object.keys(tree(home)).some((file) => file.startsWith("library/pstack")), false);
+  // The staged import the pack came from is back too.
+  assert.deepEqual(tree(home), before);
 });
 
-test("a removal puts a pack's quarantined skills back first and says Undo will not quarantine them again", (t) => {
+test("a removal puts a pack's quarantined skills back first and Undo puts them back in quarantine", (t) => {
   const { dir, home, engine } = scratch(t);
   addPack(engine, "matt");
-  const skill = path.join(dir, "skills", "claude", "held");
-  fs.mkdirSync(skill, { recursive: true });
-  fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: held\ndescription: held skill\n---\n");
-  const entry = { id: "q1", rootId: "claude", packId: "matt", relativePath: "held", name: "held", originalPath: skill, quarantinePath: path.join(home, "disabled", "claude", "held"), isSymlink: false, sha256: "" };
-  fs.mkdirSync(path.dirname(entry.quarantinePath), { recursive: true });
-  fs.renameSync(skill, entry.quarantinePath);
-  fs.writeFileSync(path.join(home, "disabled", "manifest.json"), JSON.stringify([entry]));
-  const checked = engine.plugins.check({ operations: [{ op: "remove", id: "pack:matt" }] });
-  assert.equal(checked.undoable, false);
-  assert.match(checked.undoNote!, /quarantined/);
+  const original = quarantine(dir, home, "matt");
+  const start = tree(dir);
   engine.plugins.apply({ operations: [{ op: "remove", id: "pack:matt" }] });
-  assert.equal(fs.existsSync(path.join(skill, "SKILL.md")), true);
+  assert.equal(fs.existsSync(path.join(original, "SKILL.md")), true);
   assert.equal(fs.existsSync(path.join(home, "disabled", "manifest.json")), false);
-  refusal(() => engine.plugins.undo(), /quarantined/);
-});
-
-// Intent: "one refusal refuses the set" also when the refusal only shows at apply time.
-test("a set that fails part way is taken back whole and writes nothing", (t) => {
-  const { home, engine } = scratch(t);
-  addPack(engine, "matt");
-  addPack(engine, "pstack");
-  const start = tree(home);
-  // matt and pstack both hold a skill named tdd, which one profile cannot hold twice.
-  refusal(
-    () => engine.plugins.apply({ operations: [{ op: "switch", id: "view:skills", enabled: false }, { op: "add", id: "profile:Clash" }, { op: "add-member", profile: "profile:Clash", pack: "pack:matt", skill: "tdd" }, { op: "add-member", profile: "profile:Clash", pack: "pack:pstack", skill: "tdd" }] }),
-    /tdd/,
-  );
-  assert.deepEqual(tree(home), start);
-  assert.deepEqual(engine.status().profiles, []);
+  engine.plugins.undo();
+  assert.deepEqual(tree(dir), start);
 });
 
 // Intent: "a set touching a locked record is refused whole and writes nothing".
@@ -367,6 +358,23 @@ test("History keeps the newest 20 sets and Undo reverts the newest first", (t) =
   assert.equal(engine.plugins.history().sets[0].title, "set 20");
 });
 
+// Intent: Apply then Undo leaves every file as before, at the History limit too, where Apply drops the oldest set.
+test("undoing the set that filled History past 20 brings back every earlier set and its saved copies", (t) => {
+  const { home, engine } = scratch(t);
+  const toggle = (n: number) => engine.plugins.apply({ title: `set ${n}`, operations: [{ op: "switch", id: "view:profiles", enabled: n % 2 === 1 }] });
+  const untouched = tree(home);
+  for (let n = 0; n < 20; n++) toggle(n);
+  const full = tree(home);
+  const entries = engine.plugins.history().sets;
+  toggle(20);
+  engine.plugins.undo();
+  assert.deepEqual(engine.plugins.history().sets, entries);
+  assert.deepEqual(tree(home), full);
+  // Each earlier set can still be taken back, down to the folder as it was before the first.
+  for (let n = 0; n < 20; n++) engine.plugins.undo();
+  assert.deepEqual(tree(home), untouched);
+});
+
 test("Undo refuses and changes nothing when plugins.json was edited after the set", (t) => {
   const { home, engine } = scratch(t);
   engine.plugins.apply({ operations: [{ op: "switch", id: "view:skills", enabled: false }] });
@@ -391,15 +399,22 @@ test("a damaged plugins.json refuses changes and the effects fall back to everyt
 });
 
 // Intent: "a fixed-seed property test on a scratch home that a change set plus its Undo leaves every file Packdeck
-// wrote byte for byte as before". Each case is a random typed set over the built-in kinds, two packs and three
-// profiles; a set the check refuses must leave the folder as it was too.
+// wrote byte for byte as before". Each case is a random typed set over the built-in kinds, three packs (one with a
+// quarantined skill), a staged import and three profiles, with History already full. The whole scratch folder is
+// compared, agents' settings included; a set the check refuses must leave it as it was too.
 test("property: a set plus its Undo leaves every file as before, and a refused set writes nothing (seed 20260101)", (t) => {
-  const { home, engine } = scratch(t);
+  const { dir, home, engine } = scratch(t);
   addPack(engine, "matt");
   addPack(engine, "ponytail");
+  addPack(engine, "lauren");
   for (const name of ["Alpha", "Beta", "Gamma"]) engine.createProfile(name);
   engine.addToProfile("Alpha", "matt", "tdd");
   engine.addToProfile("Beta", "ponytail");
+  quarantine(dir, home, "lauren");
+  const staged = engine.stageFolder(path.join(fixtures, "pstack")) as unknown as { id: string; choices: { code: string }[] };
+  engine.validateDraft(staged.id, { selection: staged.choices.map((choice) => choice.code) });
+  for (let n = 0; n < 20; n++) engine.plugins.apply({ title: `before ${n}`, operations: [{ op: "switch", id: "view:profiles", enabled: n % 2 === 1 }] });
+
   let seed = 20260101;
   const random = () => {
     seed = (seed + 0x6d2b79f5) | 0;
@@ -408,42 +423,209 @@ test("property: a set plus its Undo leaves every file as before, and a refused s
     return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
   };
   const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)];
-  const plugins = builtins().filter((plugin) => plugin.kind !== "core");
-  const prompts = plugins.filter((plugin) => plugin.kind === "prompt");
+  const plugins = builtins().filter((plugin) => plugin.kind !== "core" && plugin.kind !== "prompt" && !plugin.locked);
+  const prompts = builtins().filter((plugin) => plugin.kind === "prompt");
   const packs = ["pack:matt", "pack:ponytail", "pack:ghost"];
   const profiles = ["profile:Alpha", "profile:Beta", "profile:Gamma", "profile:Delta", "profile:Nobody"];
-  const made = () => {
-    const kind = Math.floor(random() * 7);
-    if (kind === 0 || kind === 1) return { op: "switch", id: pick(plugins).id, enabled: random() < 0.5 };
-    if (kind === 2) return { op: "set", id: pick(prompts).id, key: "text", value: random() < 0.4 ? null : `${getPrompt(pick(prompts).id.slice(7), false).text}` };
-    if (kind === 3) return { op: "add-member", profile: pick(profiles), pack: pick(packs), ...(random() < 0.5 ? { skill: pick(["tdd", "grill-with-docs", "ponytail", "nothing"]) } : {}) };
-    if (kind === 4) return { op: "remove-member", profile: pick(profiles), pack: pick(packs), ...(random() < 0.5 ? { skill: pick(["tdd", "grill-with-docs", "ponytail"]) } : {}) };
-    if (kind === 5) return { op: random() < 0.5 ? "add" : "remove", id: pick(["profile:Delta", "profile:Gamma", "profile:Beta", "pack:ghost", "agent:claude"]) };
-    return { op: "switch", id: pick(profiles), enabled: false };
+  const made = (): Record<string, unknown>[] => {
+    const kind = Math.floor(random() * 10);
+    if (kind === 0) return [{ op: "switch", id: pick(plugins).id, enabled: random() < 0.5 }];
+    if (kind === 1) return [{ op: "set", id: pick(prompts).id, key: "text", value: random() < 0.4 ? null : `${getPrompt(pick(prompts).id.slice(7)).text}` }];
+    if (kind === 2) return [{ op: "add-member", profile: pick(profiles), pack: pick(packs), ...(random() < 0.5 ? { skill: pick(["tdd", "grill-with-docs", "ponytail", "nothing"]) } : {}) }];
+    if (kind === 3) return [{ op: "remove-member", profile: pick(profiles), pack: pick(packs), ...(random() < 0.5 ? { skill: pick(["tdd", "grill-with-docs", "ponytail"]) } : {}) }];
+    if (kind === 4) return [{ op: random() < 0.5 ? "add" : "remove", id: pick(["profile:Delta", "profile:Gamma", "profile:Beta", "pack:ghost", "agent:claude"]) }];
+    if (kind === 5) return [{ op: "add", id: "pack:pstack", draft: staged.id }];
+    if (kind === 6) return [{ op: "remove", id: "pack:lauren" }];
+    return [{ op: "switch", id: pick(profiles), enabled: random() < 0.7 }];
   };
-  let applied = 0;
-  let refused = 0;
-  for (let round = 0; round < 80; round++) {
-    const operations = Array.from({ length: 1 + Math.floor(random() * 4) }, made);
-    const start = tree(home);
-    const startProfiles = JSON.stringify(engine.status().profiles);
-    let outcome: "applied" | "refused";
+  const reached = { applied: 0, refused: 0, switchedOn: 0, packAdded: 0, quarantinePutBack: 0 };
+  for (let round = 0; round < 70; round++) {
+    const operations = Array.from({ length: 1 + Math.floor(random() * 3) }, made).flat();
+    const start = tree(dir);
+    let applied: { steps: string[] };
     try {
-      engine.plugins.apply({ operations });
-      outcome = "applied";
+      applied = engine.plugins.apply({ operations });
     } catch (error) {
       assert.ok(error instanceof PackdeckError, String(error));
-      outcome = "refused";
-    }
-    if (outcome === "refused") {
-      refused++;
-      assert.deepEqual(tree(home), start, `refused set wrote files: ${JSON.stringify(operations)}`);
+      reached.refused++;
+      assert.deepEqual(tree(dir), start, `refused set wrote files: ${JSON.stringify(operations)}`);
       continue;
     }
-    applied++;
+    reached.applied++;
+    if (engine.status().profiles.some((profile) => profile.on)) reached.switchedOn++;
+    if (applied.steps.some((step) => step.startsWith("Add pack"))) reached.packAdded++;
+    if (applied.steps.some((step) => step.includes("quarantined"))) reached.quarantinePutBack++;
+    assert.equal(engine.plugins.history().sets.length, 20);
     engine.plugins.undo();
-    assert.deepEqual(tree(home), start, `undo left a file different: ${JSON.stringify(operations)}`);
-    assert.equal(JSON.stringify(engine.status().profiles), startProfiles);
+    // The whole History file is compared too, so the oldest set dropped by this Apply is back.
+    assert.deepEqual(tree(dir), start, `undo left a file different: ${JSON.stringify(operations)}`);
   }
-  assert.ok(applied >= 15 && refused >= 15, `the generator should reach both outcomes: applied ${applied}, refused ${refused}`);
+  for (const [outcome, count] of Object.entries(reached)) assert.ok(count >= 3, `the generator should reach ${outcome}: ${JSON.stringify(reached)}`);
+});
+
+// Intent: "a removal ... puts quarantined skills back first" and Apply is one step: a failure after earlier
+// operations ran leaves nothing of them.
+test("a set that fails part way is taken back whole and writes nothing", (t) => {
+  const { dir, home, engine } = scratch(t);
+  addPack(engine, "matt");
+  const held = quarantine(dir, home, "matt");
+  // Something else sits where the skill came from, which only shows when the set puts it back.
+  fs.mkdirSync(held, { recursive: true });
+  const start = tree(dir);
+  refusal(() => engine.plugins.apply({ operations: [{ op: "switch", id: "view:skills", enabled: false }, { op: "add", id: "profile:Late" }, { op: "remove", id: "pack:matt" }] }), /already exists/);
+  assert.deepEqual(tree(dir), start);
+});
+
+// Intent: "names exist or are added earlier ... one refusal refuses the set", for what the profile commands refuse.
+test("check refuses what the apply step would refuse: two skills of one name in a profile", (t) => {
+  const { engine } = scratch(t);
+  addPack(engine, "matt");
+  addPack(engine, "pstack");
+  engine.createProfile("One");
+  engine.addToProfile("One", "matt", "tdd");
+  const checked = engine.plugins.check({ operations: [{ op: "add-member", profile: "profile:One", pack: "pack:pstack", skill: "tdd" }] });
+  assert.equal(checked.ok, false);
+  assert.match(checked.refusals[0].text, /tdd/);
+});
+
+// Intent: the captain approves what the change card shows, and Undo acts on the set the person pressed it on.
+test("Apply refuses a set that would now do something else than shown, and Undo a set that is no longer newest", (t) => {
+  const { dir, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("One");
+  const set = { operations: [{ op: "add-member", profile: "profile:One", pack: "pack:matt" }] };
+  const shown = engine.plugins.check(set);
+  engine.on("One");
+  const start = tree(dir);
+  refusal(() => engine.plugins.apply(set, shown.digest), /differs from what was shown/);
+  assert.deepEqual(tree(dir), start);
+  const first = engine.plugins.apply({ operations: [{ op: "switch", id: "view:skills", enabled: false }] });
+  engine.plugins.apply({ operations: [{ op: "switch", id: "view:studio", enabled: false }] });
+  refusal(() => engine.plugins.undo(first.id), /newer set/);
+  assert.equal(engine.plugins.history().sets.length, 2);
+});
+
+// Intent: "Undo reverts the newest" without taking work made since: all of it or none.
+test("Undo refuses and changes nothing when a pack the set added has since joined a profile", (t) => {
+  const { dir, engine } = scratch(t);
+  const staged = engine.stageFolder(path.join(fixtures, "pstack")) as unknown as { id: string; choices: { code: string }[] };
+  engine.validateDraft(staged.id, { selection: staged.choices.map((choice) => choice.code) });
+  engine.plugins.apply({ operations: [{ op: "add", id: "pack:pstack", draft: staged.id }] });
+  engine.createProfile("Later");
+  engine.addToProfile("Later", "pstack");
+  const start = tree(dir);
+  refusal(() => engine.plugins.undo(), /Later now holds pstack/);
+  assert.deepEqual(tree(dir), start);
+});
+
+// Intent: "your yes" is untouched: a yes taken back is never given again by Undo.
+test("Undo never gives back a yes: removing a pack takes it, and a later take-back refuses to restore what it allowed", (t) => {
+  const { home, engine } = scratch(t);
+  addPack(engine, "matt");
+  addPack(engine, "ponytail");
+  const yes = (packId: string) => ({ id: `${packId}/hook/x`, packId, kind: "hook", config: "hooks.json", key: "x", hash: "0", command: "echo", at: "2026-01-01T00:00:00Z" });
+  const file = path.join(home, "approvals.json");
+  const standing = () => (JSON.parse(fs.readFileSync(file, "utf8")) as { approvals: { packId: string }[] }).approvals.map((item) => item.packId);
+  fs.writeFileSync(file, JSON.stringify({ version: 1, approvals: [yes("matt"), yes("ponytail")] }));
+  engine.setWithdrawBeforeRemoval(false);
+  const applied = engine.plugins.apply({ operations: [{ op: "remove", id: "pack:matt" }] });
+  assert.match(applied.note!, /Undo restores the pack, not the approval/);
+  engine.plugins.undo();
+  assert.ok(engine.plugins.list().some((plugin) => plugin.id === "pack:matt"));
+  assert.deepEqual(standing(), ["ponytail"]);
+
+  engine.createProfile("One");
+  engine.addToProfile("One", "ponytail");
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:One", enabled: true }] });
+  fs.writeFileSync(file, JSON.stringify({ version: 1, approvals: [] }));
+  refusal(() => engine.plugins.undo(), /taken back/);
+  assert.equal(engine.status().profiles[0].on, true);
+});
+
+// Intent: a switch tells the person what to reload, as the profile commands do.
+test("Apply and Undo of a profile switch report what to reload", (t) => {
+  const { engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("One");
+  engine.addToProfile("One", "matt");
+  const applied = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:One", enabled: true }] });
+  assert.ok(applied.effects.includes("Claude Code: run /reload-plugins"), applied.effects.join("\n"));
+  assert.ok(engine.plugins.undo().effects.includes("Claude Code: run /reload-plugins"));
+});
+
+// Intent: "a link source off refuses its links", for a direct add too.
+test("a link source that is off refuses a direct add of its kind only", (t) => {
+  const { engine } = scratch(t);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "link-source:folder", enabled: false }] });
+  refusal(() => engine.add(path.join(fixtures, "matt")), /link-source:folder/);
+  engine.plugins.undo();
+  engine.plugins.apply({ operations: [{ op: "switch", id: "link-source:github", enabled: false }] });
+  refusal(() => engine.add("owner/repo"), /link-source:github/);
+  assert.equal(engine.add(path.join(fixtures, "matt")).id, "matt");
+});
+
+// Intent: "your copy of a prompt" belongs to the Packdeck folder it was made in.
+test("a kept copy of a prompt stays with its own Packdeck folder", (t) => {
+  const first = scratch(t);
+  const second = scratch(t);
+  const copy = `${getPrompt("send").text}\nAnswer briefly.`;
+  first.engine.plugins.apply({ operations: [{ op: "set", id: "prompt:send", key: "text", value: copy }] });
+  assert.equal((first.engine.prompts("send") as { text: string }).text, copy);
+  assert.equal((second.engine.prompts("send") as { text: string }).text, getPrompt("send").text);
+});
+
+// Intent: the import safeguards stay: a copy cannot move data out of its data block or carry a secret out.
+test("a copy of a prompt that moves data out of its block or holds a token is refused", (t) => {
+  const { engine } = scratch(t);
+  const mix = getPrompt("mix").text;
+  const why = (value: string) => engine.plugins.check({ operations: [{ op: "set", id: "prompt:mix", key: "text", value }] }).refusals[0]?.text ?? "";
+  assert.match(why(`${mix.replace("{{choices}}", "")}\n{{choices}}`), /inside or outside/);
+  assert.match(why(`${mix}\nBEGIN DATA`), /inside or outside/);
+  assert.match(why(`${mix}\ntoken: ${"ghp_"}${"a1B2c3D4e".repeat(4)}`), /password, key or token/);
+});
+
+// Intent: a control that cannot do anything is not offered as if it could.
+test("a pack or a prompt cannot be switched, and a pack says how many of its skills are on", (t) => {
+  const { engine } = scratch(t);
+  addPack(engine, "matt");
+  const checked = engine.plugins.check({ operations: [{ op: "switch", id: "prompt:send", enabled: false }, { op: "switch", id: "pack:matt", enabled: false }] });
+  assert.deepEqual(checked.refusals.map((item) => item.n), [1, 2]);
+  const pack = () => engine.plugins.list().find((plugin) => plugin.id === "pack:matt")!;
+  const before = pack().detail!;
+  engine.skillSwitch("tdd", false, "matt");
+  assert.notEqual(pack().detail, before);
+  assert.match(pack().detail!, /^\d+ of \d+ skills on$/);
+});
+
+// Intent: the captain's setting: by default a standing yes is taken back by the person before its pack is removed;
+// switched off, Apply takes it back itself.
+test("a pack with a standing yes is removed only after the yes is taken back, unless that setting is off", (t) => {
+  const { dir, engine } = scratch(t);
+  const pack = engine.add(path.join(fixtures, "toolkit"));
+  const parts = () => engine.parts().flatMap((part) => "hash" in part ? [part] : []);
+  const hook = parts().find((part) => part.label === "hook on PostToolUse matching Edit|Write")!;
+  const server = parts().find((part) => part.label === "tool server notes")!;
+  for (const part of [hook, server]) engine.allowPart(part.id, part.hash);
+  const set = { operations: [{ op: "remove", id: `pack:${pack.id}` }] };
+  const start = tree(dir);
+  const reason = engine.plugins.check(set).refusals[0]?.text ?? "";
+  for (const part of [hook, server]) assert.ok(reason.includes(`packdeck parts deny ${part.id}`), reason);
+  refusal(() => engine.plugins.apply(set), /take it back first/);
+  assert.deepEqual(tree(dir), start);
+
+  for (const part of [hook, server]) engine.denyPart(part.id);
+  engine.plugins.apply(set);
+  assert.ok(!engine.plugins.list().some((plugin) => plugin.id === `pack:${pack.id}`));
+  engine.plugins.undo();
+  for (const part of [hook, server]) engine.allowPart(part.id, part.hash);
+
+  engine.setWithdrawBeforeRemoval(false);
+  const checked = engine.plugins.check(set);
+  assert.match(checked.note!, /Undo restores the pack, not the approval/);
+  engine.plugins.apply(set, checked.digest);
+  assert.ok(!engine.plugins.list().some((plugin) => plugin.id === `pack:${pack.id}`));
+  assert.equal(engine.plugins.history().sets[0].note, checked.note);
+  engine.plugins.undo();
+  assert.ok(engine.plugins.list().some((plugin) => plugin.id === `pack:${pack.id}`));
+  for (const { id } of [hook, server]) assert.equal(parts().find((part) => part.id === id)?.status, "needs-yes");
 });

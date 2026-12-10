@@ -107,7 +107,7 @@ It also records whether each kind runs code. An import draft counts the kinds Sa
 
 ## Prompts
 
-`packdeck prompts` lists the built-in prompts with their versions:
+`packdeck prompts` lists the built-in prompts with their versions; one you replaced with your own copy in [Plugins](plugins.md) is listed and sent with your copy's version:
 
 - build a skill
 - build a plugin

@@ -13,8 +13,8 @@ import { Cap, Note, PanelSwitch } from "./parts"
 
 type Plugin = { id: string; kind: string; name: string; origin: string; enabled: boolean; settings: Record<string, string>; locked: boolean; detail?: string }
 type Operation = { op: string; id?: string; enabled?: boolean; key?: string; value?: string | null; [more: string]: unknown }
-type Checked = { ok: boolean; steps: Array<{ text: string }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; undoable: boolean; undoNote?: string; touchesSettings: boolean }
-type HistorySet = { id: string; at: string; title?: string; summary: string[] | string; undoable: boolean; undoNote?: string; touchesSettings: boolean }
+type Checked = { ok: boolean; steps: Array<{ text: string }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; digest: string }
+type HistorySet = { id: string; at: string; title?: string; summary: string[]; note?: string; touchesSettings: boolean }
 type History = { keep: number; sets: HistorySet[] }
 
 const KINDS: Array<[string, string]> = [
@@ -33,13 +33,13 @@ const message = (error: unknown) => (error as Error)?.message || String(error)
 const when = (at: string) => { const date = new Date(at); return Number.isNaN(date.getTime()) ? at : date.toLocaleString() }
 
 export function Plugins() {
-  const { state, run } = usePanel()
+  const { state, set, run } = usePanel()
   const [plugins, setPlugins] = React.useState<Plugin[] | null>(null)
   const [history, setHistory] = React.useState<History | null>(null)
   const [loadError, setLoadError] = React.useState("")
   const [ops, setOps] = React.useState<Operation[]>([])
   const [title, setTitle] = React.useState("")
-  const [checked, setChecked] = React.useState<Checked | null>(null)
+  const [answer, setAnswer] = React.useState<{ asked: string; result: Checked } | null>(null)
   const [editing, setEditing] = React.useState<{ id: string; text: string } | null>(null)
   const [pasting, setPasting] = React.useState<string | null>(null)
   const [pasteError, setPasteError] = React.useState("")
@@ -55,16 +55,22 @@ export function Plugins() {
     return () => { live = false }
   }, [state.busy, state.data])
 
-  // The card shows the engine's check of the whole staged set, so what it says is what Apply will do.
+  const payload = { ...(title.trim() ? { title: title.trim() } : {}), operations: ops }
+  const asked = JSON.stringify(payload)
+  // An answer about an earlier version of the set is never shown or applied.
+  const checked = ops.length > 0 && answer?.asked === asked ? answer.result : null
+
+  // The card shows the engine's check of the whole staged set, and Apply sends back its digest, so what applies is what
+  // was shown.
   React.useEffect(() => {
-    if (ops.length === 0) { setChecked(null); return }
+    if (ops.length === 0 || state.busy) return
     let live = true
-    request("packdeck.plugins.check", { set: { ...(title.trim() ? { title: title.trim() } : {}), operations: ops } }).then(
-      (result) => { if (live) setChecked(result) },
-      (error) => { if (live) setChecked({ ok: false, steps: [], refusals: [{ n: 0, text: message(error) }], dependents: [], undoable: true, touchesSettings: false }) },
+    request("packdeck.plugins.check", { set: JSON.parse(asked) }).then(
+      (result) => { if (live) setAnswer({ asked, result }) },
+      (error) => { if (live) setAnswer({ asked, result: { ok: false, steps: [], refusals: [{ n: 0, text: message(error) }], dependents: [], touchesSettings: false, digest: "" } }) },
     )
     return () => { live = false }
-  }, [ops, title])
+  }, [asked, state.busy])
 
   const staged = (id: string) => ops.find((o) => o.id === id && (o.op === "switch" || (o.op === "set" && o.key === "text")))
   const effective = (plugin: Plugin) => {
@@ -83,27 +89,34 @@ export function Plugins() {
     setOps((current) => [...current.filter((o) => !(o.op === "set" && o.id === plugin.id && o.key === "text")), { op: "set", id: plugin.id, key: "text", value: text }])
     setEditing(null)
   }
-  const discard = () => { setOps([]); setTitle(""); setEditing(null); setPasting(null); setPasteError("") }
-  const review = () => {
+  const discard = () => { setOps([]); setTitle(""); setAnswer(null); setEditing(null); setPasting(null); setPasteError("") }
+  // The pasted value is checked as written, so a malformed row or an unknown field is refused here and never staged.
+  const review = async () => {
     try {
       const parsed = JSON.parse(pasting ?? "")
-      const list = Array.isArray(parsed) ? parsed : parsed?.operations
-      if (!Array.isArray(list)) throw new Error('a change set is {"operations": [...]}')
-      setOps(list as Operation[])
-      setTitle(typeof parsed?.title === "string" ? parsed.title : "")
+      const pasted = Array.isArray(parsed) ? { operations: parsed } : parsed
+      const result: Checked = await request("packdeck.plugins.check", { set: pasted })
+      const unreadable = result.refusals.find((item) => item.n === 0)
+      if (unreadable) throw new Error(unreadable.text)
+      setOps(pasted.operations)
+      setTitle(pasted.title ?? "")
       setPasting(null)
       setPasteError("")
     } catch (error) { setPasteError(message(error)) }
   }
+  const edit = async (plugin: Plugin) => {
+    const kept = ops.find((o) => o.op === "set" && o.id === plugin.id)
+    try {
+      const text = typeof kept?.value === "string" ? kept.value : (await request("packdeck.plugins.prompt", { id: plugin.id.slice("prompt:".length) })).text
+      setEditing({ id: plugin.id, text })
+    } catch (error) { setLoadError(message(error)) }
+  }
   const apply = () => void run(async () => {
-    const applied = await request("packdeck.plugins.apply", { set: { ...(title.trim() ? { title: title.trim() } : {}), operations: ops } })
+    const applied = await request("packdeck.plugins.apply", { set: payload, digest: checked?.digest })
     discard()
-    return { report: { effects: applied.steps ?? [] } }
+    return applied
   })
-  const undo = () => void run(async () => {
-    const undone = await request("packdeck.plugins.undo")
-    return { report: { effects: undone.steps ?? [] } }
-  })
+  const undo = (id: string) => void run(() => request("packdeck.plugins.undo", { id }))
 
   const grouped = KINDS.map(([kind, label]) => [kind, label, (plugins ?? []).filter((p) => p.kind === kind)] as const).filter(([, , list]) => list.length > 0)
 
@@ -133,9 +146,15 @@ export function Plugins() {
                         <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{ORIGINS[plugin.origin] ?? plugin.origin}{plugin.detail ? ` · ${plugin.detail}` : ""}</span>
                       </div>
                       {copy ? (
-                        <Button variant="outline" size="sm" disabled={state.busy} onClick={() => setEditing({ id: plugin.id, text: plugin.settings.text ?? "" })}>Edit copy</Button>
+                        <Button variant="outline" size="sm" disabled={state.busy} onClick={() => void edit(plugin)}>Edit copy</Button>
                       ) : null}
-                      <PanelSwitch checked={on} label={`${plugin.name} ${on ? "on" : "off"}`} disabled={state.busy || plugin.locked} onChange={() => toggle(plugin)} />
+                      {plugin.id === "core:journal" ? (
+                        <Button variant="outline" size="sm" disabled={state.busy} onClick={() => set({ view: "settings", reader: null, confirmRestore: true })}>Restore settings</Button>
+                      ) : null}
+                      {/* A prompt is edited and a pack is switched through a profile, so neither has a switch of its own. */}
+                      {copy || plugin.kind === "pack" ? null : (
+                        <PanelSwitch checked={on} label={`${plugin.name} ${on ? "on" : "off"}`} disabled={state.busy || plugin.locked} onChange={() => toggle(plugin)} />
+                      )}
                     </div>
                     {editing?.id === plugin.id ? (
                       <div className="flex flex-col gap-2">
@@ -175,8 +194,8 @@ export function Plugins() {
                   ))}
                   {checked.ok ? <Note brand>The whole set checks out and applies in one step.</Note> : <Note>One refusal refuses the whole set, so nothing is written.</Note>}
                   {checked.dependents.map((d) => <Note key={d.id}><span className="font-mono">{d.id}</span> is still held by {d.heldBy.join(", ")}</Note>)}
-                  {checked.touchesSettings ? <Note>This changes what an agent reads. Undo puts it back through the settings journal; only Restore removes the backups the journal kept.</Note> : null}
-                  {!checked.undoable ? <Note>{checked.undoNote ?? "This set cannot be undone."}</Note> : null}
+                  {checked.touchesSettings ? <Note>This changes what an agent reads. Undo puts every file Packdeck changed back; agent commands it ran are not run backwards.</Note> : null}
+                  {checked.note ? <Note>{checked.note}</Note> : null}
                 </>
               ) : <Note>Checking…</Note>}
               <div className="flex gap-1.5">
@@ -192,7 +211,7 @@ export function Plugins() {
               <Textarea aria-label="Change set" rows={8} placeholder='{"title": "…", "operations": [{"op": "switch", "id": "view:studio", "enabled": false}]}' value={pasting} onChange={(e) => setPasting(e.target.value)} className="font-mono text-xs" />
               {pasteError ? <div role="alert" className="text-xs text-destructive-foreground">{pasteError}</div> : null}
               <div className="flex gap-1.5">
-                <Button size="sm" disabled={!pasting.trim()} onClick={review}>Review set</Button>
+                <Button size="sm" disabled={!pasting.trim()} onClick={() => void review()}>Review set</Button>
                 <Button size="sm" variant="outline" onClick={() => { setPasting(null); setPasteError("") }}>Cancel</Button>
               </div>
             </div>
@@ -204,14 +223,14 @@ export function Plugins() {
           {(history?.sets ?? []).map((item, i) => (
             <div key={item.id} data-set={item.id} className="flex flex-col gap-1.5 rounded-lg border bg-card p-3">
               <div className="flex items-center gap-2">
-                <b className="min-w-0 flex-1 font-semibold [overflow-wrap:anywhere]">{item.title || (Array.isArray(item.summary) ? item.summary[0] : item.summary)}</b>
+                <b className="min-w-0 flex-1 font-semibold [overflow-wrap:anywhere]">{item.title || item.summary[0]}</b>
                 {i === 0 ? (
-                  <Button size="sm" variant="outline" disabled={state.busy || !item.undoable} onClick={undo}><Undo2Icon data-icon="inline-start" />Undo</Button>
+                  <Button size="sm" variant="outline" disabled={state.busy} onClick={() => undo(item.id)}><Undo2Icon data-icon="inline-start" />Undo</Button>
                 ) : null}
               </div>
               <span className="text-xs text-muted-foreground">{when(item.at)}</span>
-              {Array.isArray(item.summary) ? <ul className="list-disc pl-4 text-xs">{item.summary.map((line, n) => <li key={n} className="[overflow-wrap:anywhere]">{line}</li>)}</ul> : null}
-              {!item.undoable && item.undoNote ? <span className="text-xs text-muted-foreground">{item.undoNote}</span> : null}
+              <ul className="list-disc pl-4 text-xs">{item.summary.map((line, n) => <li key={n} className="[overflow-wrap:anywhere]">{line}</li>)}</ul>
+              {item.note ? <span className="text-xs text-muted-foreground">{item.note}</span> : null}
             </div>
           ))}
         </section>

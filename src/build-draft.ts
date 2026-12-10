@@ -7,6 +7,7 @@ import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecyc
 import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, findingsText, finishRequest, restoreCleanedLines, safePathLabel, shareFiles, type DraftRequest, type SharedFile } from "./draft-requests.ts";
 import { describeTree, directory, keptPartKinds, listTree, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
 import { packDir } from "./paths.ts";
+import { pluginEffects } from "./plugins.ts";
 import { getPrompt, promptVersions } from "./prompts.ts";
 import { checkReplyPaths, FILES_REPLY_LIMITS, parseFilesReply, parseReplyText, type FilesReply } from "./replies.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -122,7 +123,7 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
     agents: known.filter((agent) => chosen.includes(agent)),
     buildKind: kind,
     expires: Date.now() + DRAFT_LIFETIME_MS,
-    prompts: promptVersions([promptFor(kind), "fix-findings", "revise", "security-review", "compatibility-review"]),
+    prompts: promptVersions([promptFor(kind), "fix-findings", "revise", "security-review", "compatibility-review"], pluginEffects(home).prompts),
     rounds: 0,
     preview: null,
     ...(made.agent === true ? { agentMade: true } : {}),
@@ -408,7 +409,7 @@ export function checkBuild(home: string, id: string, review?: { kind: "security"
   const draft = readCurrent(home, id);
   const preview = currentPreview(home, draft);
   let checks = runChecks(home, preview);
-  if (review) checks = attachReview(checks, review.kind, review.reply);
+  if (review) checks = attachReview(checks, review.kind, review.reply, pluginEffects(home).prompts);
   preview.checks = checks;
   save(home, { ...draft, ...withSend(draft, send) });
   return { id, kind: "build" as const, selection: preview.selection, ...checks };
@@ -437,7 +438,7 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
   const dir = directory(home, id);
   const sourceFiles = filesOf(home, preview);
   const target = packDir(home, preview.packId);
-  const prompt = getPrompt(promptFor(draft.buildKind));
+  const prompt = getPrompt(promptFor(draft.buildKind), pluginEffects(home).prompts);
   const builtWithAi: BuiltWithAi = {
     kind: draft.buildKind,
     agents: draft.agents,
