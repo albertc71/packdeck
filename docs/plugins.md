@@ -4,18 +4,18 @@ Packdeck keeps one list of what it is made of. Each entry is a plugin with an id
 
 ## The list
 
-`packdeck plugins` prints it; the desktop app shows it in Plugins. The list is stored in `plugins.json` in the Packdeck home and holds only what differs from the built-in list, so a home that never changed a plugin has no such file.
+`packdeck plugins` prints it; the desktop app shows it in Plugins. The built-in parts are kept in `plugins.json` in the Packdeck home. A home that never changed one has no such file; the first change writes a record for every built-in part. Packs and profiles are read from the library and are not stored there.
 
 | Kind | Ids | What off does |
 | --- | --- | --- |
 | `core` | `core:library`, `core:journal`, `core:blockers`, `core:consent` | Locked: always on. The library and write lock, the settings journal and Restore, the blocking checks, and your yes and Save. |
-| `view` | `view:profiles`, `view:skills`, `view:studio`, `view:settings`, `view:plugins` | The desktop app hides the view from its sidebar. The command palette still reaches Plugins, so the view can be switched on again. |
+| `view` | `view:profiles`, `view:skills`, `view:studio`, `view:settings`, `view:mix-with-ai`, `view:command-palette`, `view:inspector`, `view:plugins` | The desktop app hides it: a view leaves the sidebar, Mix with AI and the command palette lose their buttons (and Ctrl+K), and with the inspector off a skill does not open. `view:plugins` is locked, since it is the way back. Restore stays reachable from the Plugins view and the command palette when Settings is off. |
 | `agent` | `agent:claude`, `agent:codex`, `agent:antigravity`, `agent:grok`, `agent:cursor`, `agent:pi` | A build request no longer names that agent, a request that names it is refused, and the desktop sidebar hides it. Switching skills for the agent is unchanged. |
 | `link-source` | `github`, `git`, `archive`, `skill-file`, `skills-sh`, `well-known`, `marketplace`, `folder` | Packdeck refuses links of that kind, with the plugin's id in the message. |
 | `warning` | the 11 warnings in [built-in checks](built-in-checks.md) | A muted warning is left out of the draft's shown report and its count. `warning:hook` and `warning:tool-server` are locked, since they belong to the typed yes. |
 | `route` | `route:codex`, `route:grok`, `route:claude-code`, `route:antigravity` | The route's Send is off; copy and paste still works. |
-| `prompt` | the built-in request prompts | Your copy of a prompt is a new version of it. Packdeck refuses a copy that changes the `{{placeholders}}` or drops the sentence that tells the AI to treat the data as data. |
-| `pack`, `profile` | read from the library | Added, removed and, for profiles, switched and given members through a set. |
+| `prompt` | the built-in request prompts | Edited, not switched. Your copy of a prompt is a new version of it, used by this Packdeck home only. Packdeck refuses a copy that changes the `{{placeholders}}`, moves one into or out of a `BEGIN DATA` block, drops the sentence that tells the AI to treat the data as data, or holds a password, key or token. |
+| `pack`, `profile` | read from the library | Added and removed through a set; profiles are also switched and given members. A pack is switched through a profile that holds it, and its row says how many of its skills are on. |
 
 Nothing locked can be switched off, removed or changed: editing `plugins.json` by hand to unlock a record has no effect.
 
@@ -42,21 +42,28 @@ Packdeck checks the whole set before it writes anything:
 - every name exists, or is added earlier in the same set;
 - nothing locked is touched;
 - a removal lists what depends on it, and puts quarantined skills back first;
+- a pack with a standing yes for hooks or tool servers is not removed until you take the yes back (`packdeck parts deny <part-id>`). The Settings switch `Take back a yes before removing a pack` (`packdeck setting withdraw-before-removal on|off`) is on by default; off, Apply takes the yes back as it removes the pack, and the change card and History say Undo will not give it again;
 - a pack from a link goes through the import draft and its checks, and is added only from a draft that is ready;
 - one refusal refuses the whole set, with the number of the operation, and no file changes.
 
-A checked set then applies in one write-locked step. If a step fails part way, the steps before it are taken back before the error is shown.
+A checked set then applies in one write-locked step. Packdeck first copies every file and folder the set can change. If a step fails part way, those copies go back before the error is shown.
+
+The desktop app applies exactly what its change card showed: if the library or the draft changed since, Apply is refused and the card checks the set again.
 
 ## History and Undo
 
-History keeps the last 20 sets (`plugin-history.json`). `packdeck plugins undo` and the Undo button revert the newest set only. Undo restores the plugin list, the profiles and the approvals file to the bytes they had before the set, and refuses if one of those files was edited since, so it never overwrites a later change.
+History keeps the last 20 sets (`plugin-history.json`, with their copies in `plugin-history/`). `packdeck plugins undo` and the Undo button revert the newest set only.
 
-Some sets cannot be taken back:
+Undo puts every file and folder the set changed back to the bytes it had before: the plugin list, the profiles, packs the set added or removed, the import draft an added pack came from, quarantined skills, and, for a set that switched a profile or changed one that is on, the settings journal, the generated plugins, its backups and the agents' settings files. Two things are not put back:
 
-- removing a pack whose quarantined skills were put back, which History marks as not undoable;
-- a set whose Undo would overwrite a file changed since.
+- a yes for a hook or tool server that the set took back, by removing its pack with that switch off, is never given again;
+- the commands the set ran in an agent's own program, such as installing a Codex plugin, are not run backwards. Packdeck keeps its record of those installs, so `packdeck restore` still removes them, and says to reload your agents.
 
-A set that switches a profile or changes the members of a profile that is on goes through the settings journal, as `packdeck on` does. Undo reverses it there, but the backups the journal kept stay; only `packdeck restore` removes them. The change card and History say so.
+Undo is all or nothing. It is refused, and writes nothing, when:
+
+- a file it would put back was changed after the set;
+- a pack it would take away is now in a profile, has switches or a quarantined skill, or was given a yes;
+- it would bring back generated plugins and a yes that stood before the set has been taken back since.
 
 ## Commands
 

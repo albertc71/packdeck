@@ -425,6 +425,24 @@ test("desktop window drives every panel action through the shared engine", { tim
   await page.waitForSelector('#nav [data-focus-key="nav:studio"]', { state: "detached" });
   await page.waitForSelector('[data-testid="plugin-history"] [data-set]');
   await shot(page, "plugins-applied");
+  // The change card and History, in both themes at 1040 px and at the narrowest the window allows.
+  await page.locator('[data-plugin="view:command-palette"] button[role="switch"]').click();
+  await page.waitForFunction(() => /applies in one step/.test(document.querySelector('[data-testid="change-card"]')!.textContent!));
+  const size = page.viewportSize() ?? { width: 1180, height: 760 };
+  for (const theme of ["light", "dark"] as const) {
+    for (const width of [1040, 760]) {
+      await page.emulateMedia({ colorScheme: theme });
+      await page.setViewportSize({ width, height: 760 });
+      await page.locator('[data-testid="change-card"]').scrollIntoViewIfNeeded();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${theme} ${width} does not scroll sideways`);
+      await shot(page, `plugins-card-${theme}-${width}`);
+      await page.locator('[data-testid="plugin-history"] [data-set]').scrollIntoViewIfNeeded();
+      await shot(page, `plugins-history-${theme}-${width}`);
+    }
+  }
+  await page.emulateMedia({ colorScheme: null });
+  await page.setViewportSize(size);
+  await click(page, "Discard");
   await click(page, "Undo");
   await page.waitForSelector('#nav [data-focus-key="nav:studio"]');
   assert.equal(await page.locator('[data-testid="plugin-history"] [data-set]').count(), 0, "Undo takes the set out of History");
@@ -470,6 +488,22 @@ test("desktop window drives every panel action through the shared engine", { tim
   assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "1 on");
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": true }, "Review stays on with Daily off");
   await shot(page, "profiles-review-on");
+
+  // A set that switches a profile that is on, and its Undo, leave Claude Code's settings file byte for byte.
+  const settingsFile = path.join(claude, "settings.json");
+  const settingsBefore = fs.readFileSync(settingsFile);
+  await tab(page, "Plugins");
+  await click(page, "Paste a change set");
+  await page.getByLabel("Change set").fill(JSON.stringify({ operations: [{ op: "switch", id: "profile:Review", enabled: false }] }));
+  await click(page, "Review set");
+  await page.waitForFunction(() => /applies in one step/.test(document.querySelector('[data-testid="change-card"]')!.textContent!));
+  await click(page, "Apply");
+  await page.waitForSelector('[data-testid="plugin-history"] [data-set]');
+  assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": false });
+  await click(page, "Undo");
+  await page.waitForSelector('[data-testid="plugin-history"] [data-set]', { state: "detached" });
+  assert.deepEqual(fs.readFileSync(settingsFile), settingsBefore);
+  await tab(page, "Profiles");
 
   // Removing the whole pack from Review takes its skill out of Review's plugin and leaves Daily's alone.
   const reviewSkills = path.join(root, "packdeck", "generated", "marketplace", "plugins", "pd-review", "skills");

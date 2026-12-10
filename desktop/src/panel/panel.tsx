@@ -11,7 +11,7 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import { CommandPalette } from "./command-palette"
 import { request } from "./model"
 import { Notices } from "./notices"
-import { PanelProvider, usePanel } from "./panel-state"
+import { PanelProvider, usePanel, shownView } from "./panel-state"
 import { Plugins } from "./plugins"
 import { Profiles } from "./profiles"
 import { Reader } from "./reader"
@@ -92,8 +92,7 @@ function ConfirmOff() {
 function Panel() {
   const { state } = usePanel()
   const narrow = useNarrow()
-  // A view switched off in Plugins is not shown even when it was the open one; Plugins then opens, where it can be switched on.
-  const shown = state.data?.pluginsOff?.includes(`view:${state.view}`) ? "plugins" : state.view
+  const shown = shownView(state)
   return (
     <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={state.busy} className="h-svh min-h-0 overflow-hidden">
       <PanelSidebar />

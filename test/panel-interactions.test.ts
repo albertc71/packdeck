@@ -34,7 +34,8 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   }
   const pack = path.join(dir, 'matt'); fs.cpSync(path.join(fixtures, 'matt'), pack, { recursive: true });
   fs.copyFileSync(path.join(fixtures, 'settings', 'claude-settings.json'), path.join(pack, 'skills', 'tdd', 'settings.json'));
-  const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false, ...engine(dir) }));
+  const service = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false, ...engine(dir) });
+  const requests = createPanelRequests(service);
   requests['packdeck.add']({ source: pack, folders: [] });
   requests['packdeck.add']({ source: path.join(fixtures, 'pstack'), folders: [] });
   const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
@@ -94,7 +95,7 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
     button('Stage for review').click();
     await until('the staged folder shows its review', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Save to library'));
   };
-  return { dir, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until, stage };
+  return { dir, service, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until, stage };
 }
 
 function chooseFilter(doc: Document, label: string, value: string) {
@@ -1950,4 +1951,79 @@ test('a pasted set that touches a locked plugin shows its refusal and cannot be 
   assert.equal(requests['packdeck.plugins.history']().sets.length, 0);
   button('Discard').click();
   await until('the card is empty', () => /Nothing is written until you press Apply/.test(doc.querySelector('[data-testid=change-card]')!.textContent!));
+});
+
+// The pack-removal decision requires the change card and History to disclose that Undo never reapproves a part.
+test('turning off withdrawal before removal discloses the Undo exception in the change card and History', async t => {
+  const { service, doc, button, nav, type, until } = await setup(t);
+  const pack = service.add(path.join(fixtures, 'toolkit'));
+  const hook = service.parts().find(part => 'label' in part && part.label === 'hook on PostToolUse matching Edit|Write');
+  assert.ok(hook && 'hash' in hook);
+  service.allowPart(hook.id, hook.hash);
+
+  nav('settings');
+  const settingLabel = 'Take back a yes before removing a pack';
+  await until('the removal setting is available', () => doc.querySelector(`button[aria-label="${settingLabel}"]`));
+  const setting = button(settingLabel);
+  assert.equal(setting.getAttribute('aria-checked'), 'true');
+  setting.click();
+  await until('Settings saves the switch off', () => setting.getAttribute('aria-checked') === 'false' && !setting.disabled);
+  nav('plugins');
+  await until('the plugin list is drawn', () => doc.querySelector(`[data-plugin="pack:${pack.id}"]`));
+  button('Paste a change set').click();
+  await until('the paste box opens', () => doc.querySelector('textarea[aria-label="Change set"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Change set"]')!, JSON.stringify({ operations: [{ op: 'remove', id: `pack:${pack.id}` }] }));
+  button('Review set').click();
+  const disclosed = /Undo restores the pack, not the approval/;
+  await until('the change card is checked', () => [...doc.querySelectorAll('[data-testid=change-card] button')].some(node => node.textContent === 'Apply'));
+  assert.match(doc.querySelector('[data-testid=change-card]')!.textContent!, disclosed);
+  button('Apply').click();
+  await until('History records the removal', () => doc.querySelector('[data-testid=plugin-history] [data-set]'));
+  assert.match(doc.querySelector('[data-testid=plugin-history] [data-set]')!.textContent!, disclosed);
+});
+
+test('Settings switched off keeps Restore reachable, and the header names the view on screen', async t => {
+  const { doc, button, nav, until, requests } = await setup(t);
+  requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'switch', id: 'view:settings', enabled: false }] } });
+  button('Refresh').click();
+  await until('Settings leaves the sidebar', () => !doc.querySelector('#nav [data-focus-key="nav:settings"]'));
+  nav('plugins');
+  await until('the plugin list is drawn', () => doc.querySelector('[data-plugin="core:journal"]'));
+  button('Restore settings').click();
+  await until('the confirmation is offered', () => [...doc.querySelectorAll('button')].some(node => node.textContent === 'Confirm restore'));
+  assert.equal(doc.querySelector('#top h1')!.textContent, 'Settings');
+  button('Cancel').click();
+  await until('Plugins is back', () => doc.querySelector('[data-plugin="core:journal"]'));
+  assert.equal(doc.querySelector('#top h1')!.textContent, 'Plugins');
+});
+
+test('Mix with AI and the command palette switched off are not offered', async t => {
+  const { doc, button, nav, until, requests } = await setup(t);
+  requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'switch', id: 'view:mix-with-ai', enabled: false }, { op: 'switch', id: 'view:command-palette', enabled: false }] } });
+  button('Refresh').click();
+  await until('the palette button leaves', () => !doc.querySelector('button[aria-label="Open command palette"]'));
+  nav('profiles');
+  await until('Profiles is drawn', () => doc.querySelector('#top h1')?.textContent === 'Profiles');
+  assert.ok(!doc.querySelector('[data-focus-key="mix-with-ai"]'), 'Profiles does not offer Mix with AI');
+  const shortcut = new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
+  doc.defaultView!.dispatchEvent(shortcut);
+  assert.equal(shortcut.defaultPrevented, false, 'the disabled palette does not handle its shortcut');
+  assert.ok(!doc.querySelector('.command-palette'), 'the shortcut does not open the palette');
+});
+
+test('a pasted row that is no operation is refused before staging, and a prompt is edited rather than switched', async t => {
+  const { doc, button, nav, until, type } = await setup(t);
+  nav('plugins');
+  await until('the plugin list is drawn', () => doc.querySelector('[data-plugin="prompt:send"]'));
+  button('Paste a change set').click();
+  await until('the paste box opens', () => doc.querySelector('textarea[aria-label="Change set"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Change set"]')!, '{"operations": [null]}');
+  button('Review set').click();
+  await until('the paste is refused', () => doc.querySelector('[data-testid=change-card] [role=alert]'));
+  assert.match(doc.querySelector('[data-testid=change-card] [role=alert]')!.textContent!, /not a change set/);
+  assert.equal([...doc.querySelectorAll('[data-testid=change-card] button')].some(node => node.textContent === 'Apply'), false);
+  const row = doc.querySelector('[data-plugin="prompt:send"]')!;
+  assert.equal(row.querySelector('button[role=switch]'), null);
+  (row.querySelector('button') as HTMLButtonElement).click();
+  await until('the copy box opens with the prompt in use', () => /BEGIN DATA/.test(doc.querySelector<HTMLTextAreaElement>('[data-plugin="prompt:send"] textarea')?.value ?? ''));
 });

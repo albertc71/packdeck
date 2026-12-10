@@ -301,6 +301,12 @@ async function main(): Promise<void> {
     printReport(report);
     return;
   }
+  if (command === "setting" && rest[0] === "withdraw-before-removal") {
+    const value = rest[1];
+    if (value !== "on" && value !== "off") throw new PackdeckError("withdraw-before-removal needs on or off");
+    emit(engine.setWithdrawBeforeRemoval(value === "on"));
+    return;
+  }
   if (command === "fingerprint") {
     emit(engine.fingerprint());
     return;
@@ -356,7 +362,7 @@ async function main(): Promise<void> {
   }
   if (command === "plugins") {
     const action = rest[0];
-    if (action === undefined || action === "list") {
+    if (action === undefined || action === "list" || action === "--kind") {
       const kind = flag(rest, "--kind");
       emit(engine.plugins.list().filter((item) => kind === undefined || item.kind === kind));
       return;
@@ -364,13 +370,16 @@ async function main(): Promise<void> {
     if (action === "on" || action === "off") {
       const applied = engine.plugins.apply({ title: `Switch ${rest[1]} ${action}`, operations: [{ op: "switch", id: required(rest[1], `plugins ${action} needs a plugin id like view:skills`), enabled: action === "on" }] });
       emit(applied);
+      printReport(applied);
       return;
     }
     if (action === "check" || action === "apply") {
       const file = required(rest[1], `plugins ${action} needs a change set file`);
       const set = readChangeSetFile(file);
       if (action === "apply") {
-        emit(engine.plugins.apply(set));
+        const applied = engine.plugins.apply(set);
+        emit(applied);
+        printReport(applied);
         return;
       }
       const checked = engine.plugins.check(set);
@@ -383,7 +392,9 @@ async function main(): Promise<void> {
       return;
     }
     if (action === "undo") {
-      emit(engine.plugins.undo());
+      const undone = engine.plugins.undo();
+      emit(undone);
+      printReport(undone);
       return;
     }
     throw new PackdeckError("plugins needs list, on <id>, off <id>, check <file>, apply <file>, history or undo");
@@ -394,7 +405,7 @@ async function main(): Promise<void> {
     printReport(report);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: plugins, add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, setting withdraw-before-removal, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through

@@ -16,7 +16,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
 import { count, OPEN_DRAFT, request, timeLeft, type DraftSummary } from "./model"
-import { usePanel, type Compose, type Sending } from "./panel-state"
+import { usePanel, type Compose, type Sending, viewOn } from "./panel-state"
 import { saveAllowed } from "./save-rule"
 import { routeLabel, sendMenu, sendRoutes, type MenuRoute, type SendRoute } from "./send-rule"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
@@ -100,7 +100,8 @@ export function Studio() {
 
 function Composer() {
   const { state, set, run, profiles } = usePanel()
-  const busy = state.busy, mode = state.compose
+  const mixOn = viewOn(state.data, "mix-with-ai")
+  const busy = state.busy, mode = state.compose === "mix" && !mixOn ? "build-skill" : state.compose
   const [words, setWords] = React.useState("")
   const [agents, setAgents] = React.useState<string[]>(AGENT_CHOICES.map(([id]) => id))
   const [source, setSource] = React.useState("")
@@ -140,7 +141,7 @@ function Composer() {
   return (
     <form aria-label="New thread" className="flex max-w-[760px] flex-col gap-4" onSubmit={(e) => { e.preventDefault(); submit() }}>
       <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
-        {COMPOSE.map(([id, label, Icon]) => (
+        {COMPOSE.filter(([id]) => id !== "mix" || mixOn).map(([id, label, Icon]) => (
           <Button key={id} type="button" variant="outline" size="sm" className="aria-pressed:border-brand-border aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground" aria-pressed={mode === id} data-focus-key={`compose:${id}`} disabled={busy} onClick={() => set({ compose: id })}>
             <Icon data-icon="inline-start" />{label}
           </Button>

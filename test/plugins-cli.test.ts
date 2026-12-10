@@ -62,3 +62,11 @@ test("a set that switches off a locked record after a valid operation is refused
   assert.match(refused.stderr, /operation 3: .*view:nothing/);
   assert.deepEqual(hashes(), before);
 });
+
+// docs/plugins.md writes `list` as optional, before --kind too.
+test("plugins --kind lists one kind without the word list", (t) => {
+  const { run } = scratch(t);
+  const listed = run("plugins", "--kind", "route");
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.deepEqual([...new Set(JSON.parse(listed.stdout).map((item: { kind: string }) => item.kind))], ["route"]);
+});

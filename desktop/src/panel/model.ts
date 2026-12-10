@@ -50,6 +50,7 @@ export type Snapshot = {
   singleSkillSwitch?: "on" | "off"
   batchLibrarySwitch?: "on" | "off"
   agentDraftSave?: "app" | "typed-name"
+  withdrawBeforeRemoval?: "on" | "off"
   customSkillRoots?: CustomSkillRoot[]
   // The names Grok Build's settings switch off; packdeck is true for an entry switching a library skill on takes out.
   grokSkillsOff?: Array<{ name: string; packdeck: boolean }>

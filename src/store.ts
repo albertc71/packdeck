@@ -175,6 +175,9 @@ export interface PackdeckSettings {
   // also by typing its name in their own terminal. Only the app's Settings change it: a packdeck command that did
   // could be run by the agent, which could then save its own draft.
   agentDraftSave?: "app" | "typed-name";
+  // Whether a change set refuses to remove a pack whose yes for hooks or tool servers still stands. "on", the default,
+  // is not written; "off" lets Apply take the yes back as it removes the pack.
+  withdrawBeforeRemoval?: "off" | "on";
 }
 
 export function loadSettings(home: string): PackdeckSettings {
@@ -187,6 +190,7 @@ export function loadSettings(home: string): PackdeckSettings {
     batchLibrarySwitch: saved?.batchLibrarySwitch === "off" ? "off" : "on",
     ...(customSkillRoots?.length ? { customSkillRoots } : {}),
     agentDraftSave: saved?.agentDraftSave === "typed-name" ? "typed-name" : "app",
+    withdrawBeforeRemoval: saved?.withdrawBeforeRemoval === "off" ? "off" : "on",
   };
 }
 
@@ -196,6 +200,7 @@ export function saveSettings(home: string, settings: PackdeckSettings): void {
     ...(settings.batchLibrarySwitch === "off" ? { batchLibrarySwitch: "off" } : {}),
     ...(settings.customSkillRoots?.length ? { customSkillRoots: settings.customSkillRoots } : {}),
     ...(settings.agentDraftSave === "typed-name" ? { agentDraftSave: "typed-name" } : {}),
+    ...(settings.withdrawBeforeRemoval === "off" ? { withdrawBeforeRemoval: "off" } : {}),
   };
   fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n");
 }
