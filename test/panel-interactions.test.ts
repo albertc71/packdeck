@@ -1910,6 +1910,19 @@ test('Settings says where to sign in for Claude Code and omits Antigravity', asy
   await until('Claude Code reads signed in', () => row('Claude Code') && /readyFound and signed in as person@example\.com/.test(row('Claude Code')!.textContent!));
 });
 
+// Intent: Restore stays reachable (review of the plugin list: a failed History read must not hide the list or Restore).
+test('a History that cannot be read leaves the plugin list and a Restore entry on screen', async t => {
+  const { doc, nav, until } = await setup(t, (name, result) => {
+    if (name === 'packdeck.plugins.history') throw new Error('History is unreadable');
+    return result;
+  });
+  nav('plugins');
+  await until('the plugin list is drawn', () => doc.querySelector('[data-plugin="view:studio"]'));
+  await until('History says why it is empty', () => /History is unreadable/.test(doc.querySelector('[data-testid=plugin-history]')!.textContent!));
+  const restore = [...doc.querySelectorAll('button')].filter(node => node.textContent?.trim() === 'Restore settings');
+  assert.ok(restore.length >= 1, 'a Restore settings button is on the Plugins view');
+});
+
 // Plugins: the view lists everything with its locked mark, stages a switch on a card the engine checked as a whole, applies
 // it in one step, shows it in History and takes it back with Undo (the plugin list's approved spec).
 test('the Plugins view stages a view off, applies it, hides it, and Undo brings it back', async t => {

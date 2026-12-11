@@ -37,6 +37,7 @@ export function Plugins() {
   const [plugins, setPlugins] = React.useState<Plugin[] | null>(null)
   const [history, setHistory] = React.useState<History | null>(null)
   const [loadError, setLoadError] = React.useState("")
+  const [historyError, setHistoryError] = React.useState("")
   const [ops, setOps] = React.useState<Operation[]>([])
   const [title, setTitle] = React.useState("")
   const [answer, setAnswer] = React.useState<{ asked: string; result: Checked } | null>(null)
@@ -48,9 +49,14 @@ export function Plugins() {
   React.useEffect(() => {
     if (state.busy) return
     let live = true
-    Promise.all([request("packdeck.plugins.list"), request("packdeck.plugins.history")]).then(
-      ([list, past]) => { if (live) { setPlugins(list); setHistory(past); setLoadError("") } },
+    // Read apart, so one failed read never hides what the other found.
+    request("packdeck.plugins.list").then(
+      (list) => { if (live) { setPlugins(list); setLoadError("") } },
       (error) => { if (live) setLoadError(message(error)) },
+    )
+    request("packdeck.plugins.history").then(
+      (past) => { if (live) { setHistory(past); setHistoryError("") } },
+      (error) => { if (live) setHistoryError(message(error)) },
     )
     return () => { live = false }
   }, [state.busy, state.data])
@@ -124,6 +130,12 @@ export function Plugins() {
     <div className="flex min-h-0 w-full flex-1 overflow-auto max-[900px]:flex-col">
       <div className="flex min-w-0 flex-1 flex-col gap-4 p-[18px]" data-testid="plugin-list">
         {loadError ? <Note>{loadError}</Note> : null}
+        {loadError || historyError ? (
+          <div className="flex items-center gap-2 rounded-lg border bg-card p-3 text-xs">
+            <span className="min-w-0 flex-1">Restore settings takes back what Packdeck changed in each agent's settings, even when the list or History cannot be read.</span>
+            <Button variant="outline" size="sm" disabled={state.busy} onClick={() => set({ view: "settings", reader: null, confirmRestore: true })}>Restore settings</Button>
+          </div>
+        ) : null}
         {plugins === null && !loadError ? <Note>Reading the plugin list…</Note> : null}
         {grouped.map(([kind, label, list]) => (
           <section key={kind} aria-label={label} className="flex flex-col gap-1.5">
@@ -219,6 +231,7 @@ export function Plugins() {
         </section>
         <section aria-label="History" data-testid="plugin-history" className="flex flex-col gap-2">
           <Cap>History · keeps the last {history?.keep ?? 20}</Cap>
+          {historyError ? <Note>{historyError}</Note> : null}
           {history && history.sets.length === 0 ? <Note>No set applied yet.</Note> : null}
           {(history?.sets ?? []).map((item, i) => (
             <div key={item.id} data-set={item.id} className="flex flex-col gap-1.5 rounded-lg border bg-card p-3">
