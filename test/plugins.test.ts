@@ -679,6 +679,54 @@ test("finishing an interrupted write takes out a yes the ledger still lists, and
   }
 });
 
+// Intent: finishing the ledger can be started again after a stop at any point, and uses only the bytes it checked.
+test("finishing an interrupted write's ledger survives a stop after its recovery copy is gone, and refuses a ledger edited while it ran", (t) => {
+  const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
+  const interrupted = () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    saveApprovals(home, [yes("a"), yes("b")]);
+    const ledger = path.join(home, "approvals.json");
+    const state = { blocked: true, stopAtLastSave: false, edit: false };
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (state.blocked && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+      if (state.stopAtLastSave && String(to) === path.join(home, ".plugin-write.json") && JSON.parse(fs.readFileSync(String(from), "utf8")).steps.length === 0) throw new Error("stopped");
+      return rename(from, to);
+    });
+    const write = fs.writeFileSync;
+    t.mock.method(fs, "writeFileSync", ((file: fs.PathOrFileDescriptor, data: string, options?: fs.WriteFileOptions) => {
+      write(file, data, options);
+      if (state.edit && String(file).endsWith(".merge")) write(ledger, '{"version":1,"approvals":[]} ');
+    }) as typeof fs.writeFileSync);
+    assert.throws(() => withPluginWrites(home, () => {
+      const staged = path.join(home, "next.json");
+      fs.writeFileSync(staged, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+      replacePluginPath(ledger, staged, { expected: writeDigest(ledger) });
+      throw new Error("a later step failed");
+    }), /recovery|could not put back/);
+    return { home, ledger, state };
+  };
+  const first = interrupted();
+  assert.equal(releasePluginRecovery(first.home, first.ledger, ["a"]), true);
+  first.state.blocked = false;
+  first.state.stopAtLastSave = true;
+  assert.throws(() => recoverPluginWrites(first.home), /stopped/);
+  assert.ok(fs.existsSync(path.join(first.home, ".plugin-write.json")));
+  first.state.stopAtLastSave = false;
+  recoverPluginWrites(first.home);
+  assert.deepEqual(loadApprovals(first.home).map((item) => item.id), ["b"], "restarting finishes the write that was already done");
+  assert.equal(fs.existsSync(path.join(first.home, ".plugin-write.json")), false);
+  t.mock.restoreAll();
+  const second = interrupted();
+  assert.equal(releasePluginRecovery(second.home, second.ledger, ["a"]), true);
+  second.state.blocked = false;
+  second.state.edit = true;
+  assert.throws(() => recoverPluginWrites(second.home), /changed while Packdeck finished/);
+  assert.equal(fs.readFileSync(second.ledger, "utf8"), '{"version":1,"approvals":[]} ', "the edit made meanwhile is kept");
+  assert.ok(fs.existsSync(path.join(second.home, ".plugin-write.json")));
+});
+
 // Intent: the same rule through Parts deny and Restore, the entry points a person uses.
 test("Parts deny and Restore keep a yes taken back from returning when an interrupted write is finished later", (t) => {
   for (const entry of ["deny", "restore"] as const) {

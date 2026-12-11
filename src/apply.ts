@@ -10,7 +10,7 @@ import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
-import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, withPluginWrites, writeDigest } from "./plugin-writes.ts";
+import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, editTomlStringArray, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -1758,25 +1758,38 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
 }
 
 // After a rollback finished with yeses withdrawn meanwhile, the generated plugins and the Grok Build folders it put back
-// are made to hold only what the yeses now standing permit, before anything reads them.
-export function refreshAfterWithdrawal(home: string, options: ApplyOptions): void {
-  withPluginWrites(home, () => {
-    refreshUndoPlugins(home, home);
-    if (!fs.existsSync(options.homes.grok)) return;
-    const state = loadState(home);
-    const changes: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
-    for (const profile of loadProfiles(home)) if (profile.on) publishGrokPlugin(home, options, state, pluginSlug(profile.name), changes);
-    if (changes.changed) saveState(home, state);
-  });
+// are made to hold only what the yeses now standing permit, before the recovery record is cleared. It runs inside the
+// recovery's own recorded write and touches only a plugin whose own parts record shows Packdeck wrote it, and a Grok Build
+// folder Packdeck still holds custody of; anything else is left as it is and named in what it returns.
+export function refreshAfterWithdrawal(home: string, options: ApplyOptions): string[] {
+  const left = refreshUndoPlugins(home, home, true).filter((effect) => effect.startsWith("Packdeck left "));
+  if (!fs.existsSync(options.homes.grok)) return left;
+  const state = loadState(home);
+  const changes: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
+  const checked = grokPluginsFolder(options);
+  if ("refusal" in checked) return [...left, `Packdeck left Grok Build's plugin folders as they are: ${checked.refusal}`];
+  for (const profile of loadProfiles(home)) {
+    const slug = pluginSlug(profile.name);
+    if (!profile.on || !pathExists(path.join(checked.folder, slug))) continue;
+    const refused = publishGrokPlugin(home, options, state, slug, changes);
+    if (refused) left.push(refused);
+  }
+  if (changes.changed) saveState(home, state);
+  return [...left, ...changes.notices, ...changes.stages];
 }
 
 // Undo prepares the saved tree outside the marketplace. Its executable payload is compared to the output that today's
 // approvals permit, even when no ledger entry changed during the set.
-export function refreshUndoPlugins(home: string, output: string): string[] {
+export function refreshUndoPlugins(home: string, output: string, managedOnly = false): string[] {
   const plugins = path.join(output, "generated", "marketplace", "plugins");
   if (missingPlainly(plugins, output)) return [];
   const check = plainUnder(output);
-  check(plugins);
+  try {
+    check(plugins);
+  } catch (error) {
+    if (!managedOnly) throw error;
+    return [`Packdeck left ${plugins} as it is: ${errorMessage(error)}`];
+  }
   const profiles = new Map(loadProfiles(home).map((profile) => [pluginSlug(profile.name), profile]));
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
@@ -1784,8 +1797,12 @@ export function refreshUndoPlugins(home: string, output: string): string[] {
   const inventory: Inventory = new Map();
   const effects: string[] = [];
   for (const slot of fs.readdirSync(plugins, { withFileTypes: true })) {
-    if (!slot.isDirectory()) throw new PackdeckError(`Undo could not verify the saved plugin ${slot.name}`);
     if (/\.(?:next|previous)$/.test(slot.name)) continue;
+    if (!slot.isDirectory()) {
+      if (!managedOnly) throw new PackdeckError(`Undo could not verify the saved plugin ${slot.name}`);
+      effects.push(`Packdeck left ${path.join(plugins, slot.name)} as it is: it is not a plugin folder`);
+      continue;
+    }
     const folder = path.join(plugins, slot.name);
     const profile = profiles.get(slot.name);
     const expected = new Map<string, Buffer>();
@@ -1793,11 +1810,17 @@ export function refreshUndoPlugins(home: string, output: string): string[] {
     const source = folderSource(folder);
     const record = source.read(PARTS_RECORD);
     let recorded = record === null;
+    let wrote = false;
     if (record && record !== "unreadable") {
       try {
         const { parts } = JSON.parse(record.toString("utf8")) as { parts?: { id: string; hash: string }[] };
+        wrote = Array.isArray(parts);
         recorded = Array.isArray(parts) && parts.every((part) => standing.has(`${part.id}\0${part.hash}`));
       } catch { recorded = false; }
+    }
+    if (managedOnly && !wrote) {
+      effects.push(`Packdeck left ${folder} as it is: nothing shows Packdeck wrote it`);
+      continue;
     }
     if (recorded && unexpectedPayload(readPayload(source), readPayload(filesSource(expected))).length === 0) continue;
     if (!profile) {
