@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { releasePluginRecovery } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 
 // A person's yes to switch on one hook or tool server, bound to the hash of everything it runs from the pack. A yes
@@ -33,6 +34,7 @@ export function loadApprovals(home: string): Approval[] {
 
 export function saveApprovals(home: string, approvals: Approval[]): void {
   atomicWrite(file(home), JSON.stringify({ version: 1, approvals }, null, 2) + "\n");
+  releasePluginRecovery(home, file(home));
 }
 
 export function approvedNow(approvals: Approval[], part: { id: string; hash: string; refused: string | null }): boolean {

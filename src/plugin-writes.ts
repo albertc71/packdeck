@@ -46,7 +46,7 @@ export function checkWriteRoute(file: string): void {
   }
 }
 
-type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; returnTo?: string; disposing?: Partial<Record<"backup" | "discard", string>> };
+type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; released?: true; returnTo?: string; disposing?: Partial<Record<"backup" | "discard", string>> };
 
 function node(file: string): string | null {
   const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
@@ -195,6 +195,32 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   for (const [root, tree] of updates) current.expected.set(root, tree);
 }
 
+// An explicit withdrawal of a yes outside the interrupted write that left recovery pending. Recovery then leaves that
+// file as the withdrawal wrote it, even when its bytes match what the interrupted write left, so a yes taken back
+// never returns without a new one. The recovery copy is still retired in the ordinary way.
+export function releasePluginRecovery(home: string, file: string): void {
+  if (current) return;
+  home = fs.realpathSync.native(home);
+  const place = pendingPath(home);
+  const info = stat(place);
+  if (!info?.isFile()) return;
+  let pending: Pending;
+  try {
+    pending = JSON.parse(fs.readFileSync(place, "utf8")) as Pending;
+  } catch {
+    return;
+  }
+  const target = path.resolve(file);
+  let marked = false;
+  for (const step of pending.steps ?? []) {
+    if (path.resolve(step.file) === target && !step.released) {
+      step.released = true;
+      marked = true;
+    }
+  }
+  if (marked) save(home, pending);
+}
+
 export function ensurePluginDirectory(directory: string): void {
   if (!current) {
     fs.mkdirSync(directory, { recursive: true });
@@ -271,7 +297,7 @@ export function recoverPluginWrites(home: string): void {
     const ordinary = /^\.plugin-backup-[0-9a-f-]{36}$/.test(path.basename(step.backup)) && [home, path.dirname(step.file)].some((root) => samePath(path.dirname(step.backup), root));
     if (!path.isAbsolute(step.file) || !(step.retain ? historyCopy(step.backup) : ordinary) || (step.returnTo !== undefined && !historyCopy(step.returnTo))) throw new Error("Packdeck cannot locate a pending plugin recovery copy");
     const record = () => save(home, pending);
-    if (pending.phase === "writing") restore(step, record);
+    if (pending.phase === "writing" && !step.released) restore(step, record);
     if (!(pending.phase === "committed" && step.retain)) dispose(step, "backup", record);
     if (step.phase === "restoring") dispose(step, "discard", record);
     pending.steps.pop();

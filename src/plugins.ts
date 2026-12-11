@@ -599,7 +599,7 @@ export interface Host {
   confirmDraft(draftId: string): string[];
   refreshUndoPlugins(output: string): string[];
   // A published Grok Build folder as it stands now, with the key its ownership record uses.
-  grokCustody(dest: string): { key: string; custody: { identity: string; hash: string } | null };
+  grokCustody(dest: string): { key: string; custody: { identity: string; hash: string } | null; recorded: { identity: string; hash: string } | null };
   undoOwnership(reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies" | "agentHomes">;
   safeUndoAgentSettings(agent: NonNullable<Target["agentSettings"]>, file: string, text: string): { text: string; held: string[]; journal?: StateFile["files"][string] };
   confirmUndoAntigravitySettings(file: string, text: string): void;
@@ -809,24 +809,35 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
       item.after = found;
     }
     if (item.before !== "-" && item.link === undefined && digest(copy) !== item.before) return `the saved copy of ${item.path} is gone or changed`;
+    const notOwned = item.grokCopy === true ? grokNotOwned(host, item) : null;
+    if (notOwned) return notOwned;
     if (item.pack !== undefined) (item.before === "-" ? removed : restored).push(item.pack);
     if (path.resolve(item.path) === path.resolve(home, "profiles.json")) profiles = item.before === "-" ? null : fs.readFileSync(copy, "utf8");
   }
   return host.undoTrouble(removed, restored, profiles);
 }
 
-// A restored Grok folder is a new copy, so its ownership record takes the folder's identity as it stands; one whose bytes
-// are not the recorded ones is left unowned, so Packdeck never claims a folder it cannot show is its own.
+// Undo touches a Grok Build folder only while it is still the one Packdeck published: the recorded identity and bytes,
+// as ordinary switching requires, not bytes alone, so a folder someone else put there is left as it is.
+function grokNotOwned(host: Host, item: Saved): string | null {
+  if (item.after === "-" || item.after === undefined) return null;
+  const { custody, recorded } = host.grokCustody(item.path);
+  if (recorded && custody && recorded.identity === custody.identity && recorded.hash === custody.hash) return null;
+  return `${item.path} is no longer the Grok Build plugin folder Packdeck published, so Undo leaves it alone and writes nothing`;
+}
+
+// A restored Grok folder is a new copy, so its ownership record takes the folder's identity as it stands; a folder that
+// is gone loses its record.
 function withGrokCustody(text: string | null, folders: Saved[], host: Host): string | undefined {
   if (text === null || folders.length === 0) return undefined;
   const state = JSON.parse(text) as StateFile;
   let touched = false;
   for (const folder of folders) {
     const { key, custody } = host.grokCustody(folder.path);
-    const recorded = state.grokPlugins?.[key];
-    if (!recorded) continue;
+    if (!state.grokPlugins?.[key]) continue;
     touched = true;
-    if (custody && custody.hash === recorded.hash) state.grokPlugins = { ...state.grokPlugins, [key]: custody };
+    // Undo put only bytes Packdeck itself generated into the folder, so the folder is Packdeck's under its new identity.
+    if (custody) state.grokPlugins = { ...state.grokPlugins, [key]: custody };
     else {
       const { [key]: _gone, ...rest } = state.grokPlugins ?? {};
       state.grokPlugins = rest;
@@ -888,16 +899,17 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       effects.push(...host.refreshUndoPlugins(path.dirname(copy)));
       return copy;
     });
-    // A Grok Build folder is a copy of its generated plugin, so it comes back only while that copy still matches the
-    // generated plugin Undo has just checked or rebuilt from the yeses now standing: a folder that held a hook or tool
-    // server whose yes was taken back since is never put back, and the whole Undo is refused.
-    putBack(entry.targets, copies, (item) => !changed(item) || item.grokCopy !== true, (item, copy) => {
-      if (item.before === "-") return undefined;
-      const generated = path.join(home, "generated", "marketplace", "plugins", path.basename(item.path));
-      if (digest(generated) !== digest(copy)) {
-        throw new PackdeckError(`Undo is refused and nothing changed: the Grok Build plugin at ${item.path} no longer matches the plugin Packdeck would generate now, which can happen when a yes for a hook or tool server was taken back; switch the profile off and on instead`);
-      }
-      return undefined;
+    // A Grok Build folder is a copy of its generated plugin. It comes back as the saved copy while that still equals the
+    // generated plugin Undo has just checked or rebuilt from the yeses now standing, and otherwise as that rebuilt
+    // plugin, so a withdrawn hook or tool server is never given back; a plugin whose profile is gone stays out.
+    const generatedFor = (item: Saved) => path.join(home, "generated", "marketplace", "plugins", path.basename(item.path));
+    putBack(entry.targets, copies, (item) => !changed(item) || item.grokCopy !== true || (item.before !== "-" && digest(generatedFor(item)) === "-"), (item, copy, staged) => {
+      if (item.before === "-" || digest(generatedFor(item)) === digest(copy)) return undefined;
+      fs.cpSync(generatedFor(item), staged, { recursive: true, verbatimSymlinks: true });
+      return staged;
+    }, (item) => {
+      const refused = grokNotOwned(host, item);
+      if (refused) throw new PackdeckError(refused);
     });
     putBack(entry.targets, copies, (item) => !changed(item) || !item.agentSettings, (item, copy, staged) => {
       const checked = host.safeUndoAgentSettings(item.agentSettings!, item.path, item.before === "-" ? "" : fs.readFileSync(copy, "utf8"));
