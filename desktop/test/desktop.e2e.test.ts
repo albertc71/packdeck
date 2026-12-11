@@ -204,14 +204,25 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   let browser: Browser | undefined;
   let main: Main | undefined;
   const mainEnded = () => (main ? ended(child, main) : child.exitCode !== null || child.signalCode !== null);
+  // An AppImage's runtime waits for Electron and ends with its exit code, so the launched process's exit tells how
+  // Electron exited; a launcher that exited while Electron still ran tells nothing of it.
+  let outlived = false;
+  child.once("exit", () => (outlived = main !== undefined && !ended(child, main)));
+  const how = () => {
+    if (outlived) return `its launcher exited ${exitOf(child)} while Electron still ran, so how Electron exited is not known`;
+    return main && main.pid !== child.pid ? `its launcher exited ${exitOf(child)}` : `it exited ${exitOf(child)}`;
+  };
+  const normal = () => !outlived && exitedNormally(child);
   stops.push(async () => {
     await browser?.close().catch(() => undefined);
     // On Windows, stopping only the main process leaves the processes it started (the engine's utility process and the
     // commands the engine runs) able to write into the scratch folder after it is removed, so taskkill /T stops them too.
     // child.kill() runs only if taskkill could not run, so `exited` still comes. After taskkill it is not called: while the
     // main process is still terminating, killing it again can fail with EPERM, which rejects `exited`.
+    // Only the cleanup's own taskkill may end the app with a failing exit code; an app that ended before it, as a test's
+    // Quit ends it, must have exited normally.
     if (windows) {
-      if (child.exitCode !== null || child.signalCode !== null) return { ended: `the app had exited ${exitOf(child)} before the cleanup`, normal: true };
+      if (child.exitCode !== null || child.signalCode !== null) return { ended: `the app had ended before the cleanup; ${how()}`, normal: normal() };
       if (spawnSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" }).error) child.kill();
       await exited;
       return { ended: "the cleanup stopped the app and the processes it started with taskkill", normal: true };
@@ -222,17 +233,15 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
     const done = () => mainEnded() && (child.exitCode !== null || child.signalCode !== null);
     const before = done();
     const startedAt = Date.now();
-    const asked = !mainEnded();
+    const asked = (main ? mainRuns(child, main) : child.exitCode === null && child.signalCode === null) === true;
     if (asked) signal(main?.pid ?? child.pid!, "SIGTERM");
     while (!done() && Date.now() - startedAt < CLEANUP_QUIT_MS) await delay(50);
     const quitInTime = done();
     signal(-child.pid!, quitInTime ? "SIGTERM" : "SIGKILL");
     await exited;
-    // An AppImage's runtime ends with its main process's exit code, so the launched process's exit tells either way.
-    const how = main && main.pid !== child.pid ? `its launcher exited ${exitOf(child)}` : `it exited ${exitOf(child)}`;
-    if (before) return { ended: `the app had ended before the cleanup; ${how}`, normal: exitedNormally(child) };
+    if (before) return { ended: `the app had ended before the cleanup; ${how()}`, normal: normal() };
     if (!quitInTime) return { ended: `the app did not end within ${CLEANUP_QUIT_MS} ms of the cleanup's start, so the cleanup stopped its processes with SIGKILL`, normal: false };
-    return { ended: `the app ended ${Date.now() - startedAt} ms ${asked ? "after the cleanup's SIGTERM" : "into the cleanup"}; ${how}`, normal: exitedNormally(child) };
+    return { ended: `the app ended ${Date.now() - startedAt} ms ${asked ? "after the cleanup's SIGTERM" : "into the cleanup"}; ${how()}`, normal: normal() };
   });
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; ; tries++) {
@@ -242,8 +251,10 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   browser = await chromium.connectOverCDP(endpoint);
-  const pid = await browserPid(browser);
-  main = { pid, started: pid === child.pid ? null : startTime(pid) };
+  const pid = (await processes(browser)).find((info) => info.type === "browser")!.id;
+  const started = pid === child.pid ? null : startTime(pid);
+  if (pid !== child.pid && started === null) throw new Error(`Electron's main process ${pid} ended as the test connected to it`);
+  main = { pid, started };
   const context = browser.contexts()[0];
   // The debugger can answer before the window has created or loaded its page.
   const page = context.pages()[0] ?? (await context.waitForEvent("page"));
@@ -265,17 +276,26 @@ function exitedNormally(child: ChildProcess): boolean {
   return child.signalCode === null && child.exitCode === 0;
 }
 
-// Whether Electron's main process has ended. When it is the launched process its exit event says so; otherwise its
-// number with its start time does, since a number alone can pass to a new process.
-function ended(child: ChildProcess, main: Main): boolean {
-  return main.pid === child.pid ? child.exitCode !== null || child.signalCode !== null : !running(main.pid, main.started);
+// Whether Electron's main process still runs. When it is the launched process its exit event says so; otherwise its
+// number with its start time does, since a number alone can pass to a new process. null when the system could not give
+// the start time, which shows nothing about the process: the quit waits and the cleanup go on as if it still ran, and
+// the cleanup signals it only once it is known to run.
+function mainRuns(child: ChildProcess, main: Main): boolean | null {
+  if (main.pid === child.pid) return child.exitCode === null && child.signalCode === null;
+  try { return startTime(main.pid) === main.started; } catch { return null; }
 }
 
-// The Electron main process, read from the debugger, since a packaged AppImage runs it as a child.
-async function browserPid(browser: Browser): Promise<number> {
+function ended(child: ChildProcess, main: Main): boolean {
+  return mainRuns(child, main) === false;
+}
+
+// The app's processes as its debugger lists them: Electron's main process ("browser"), which a packaged AppImage runs as a
+// child, and the window's, the GPU's and the utility processes, the engine's among them.
+async function processes(browser: Browser): Promise<Array<{ type: string; id: number }>> {
   const cdp = await browser.newBrowserCDPSession();
   const { processInfo } = (await cdp.send("SystemInfo.getProcessInfo")) as { processInfo: Array<{ type: string; id: number }> };
-  return processInfo.find((info) => info.type === "browser")!.id;
+  await cdp.detach();
+  return processInfo;
 }
 
 // On a busy Windows PC a screenshot of the window, which usually takes under a second, once did not finish within
@@ -602,13 +622,32 @@ function alive(pid: number): boolean {
 
 // Windows hands an ended process's number to a new process within seconds on a busy computer, so a stand-in that
 // must have been stopped is followed by its number and its start time together; null when no process has the number.
+// When the system cannot say, it throws: an unread start time is no sign that a process ended.
 function startTime(pid: number): string | null {
-  if (windows) return spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).StartTime.ToFileTimeUtc()`], { encoding: "utf8" }).stdout.trim() || null;
-  if (process.platform === "linux") {
-    // Field 22 of /proc/<pid>/stat, counted after the command name, which may itself hold spaces.
-    try { const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? null; } catch { return null; }
+  const failed = (why: string) => new Error(`could not read the start time of process ${pid}: ${why}`);
+  if (windows) {
+    const read = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { $p.StartTime.ToFileTimeUtc() } else { 'none' }`], { encoding: "utf8" });
+    const out = read.stdout?.trim() ?? "";
+    if (out === "none") return null;
+    if (/^\d+$/.test(out)) return out;
+    throw failed(read.error?.message ?? (read.stderr?.trim() || `PowerShell exited with ${read.status}`));
   }
-  return spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim() || null;
+  if (process.platform === "linux") {
+    let stat: string;
+    try { stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ESRCH") return null;
+      throw failed(String(error));
+    }
+    // Field 22 of /proc/<pid>/stat, counted after the command name, which may itself hold spaces.
+    const field = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+    if (!/^\d+$/.test(field ?? "")) throw failed(`unexpected /proc/${pid}/stat: ${stat.trim()}`);
+    return field!;
+  }
+  // ps exits 1 when no process has the number.
+  const read = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8" });
+  if (read.error || (read.status !== 0 && read.status !== 1)) throw failed(read.error?.message ?? (read.stderr.trim() || `ps exited with ${read.status}`));
+  return read.stdout.trim() || null;
 }
 
 function running(pid: number, started: string | null): boolean {
@@ -1297,16 +1336,17 @@ test("quitting during a sign-in the panel is not waiting on stops it at once, cl
   const started = await request;
   assert.match(started.event.url, /^https:\/\/auth\.openai\.com\/oauth\/authorize\?/);
   const state = new URL(started.event.url).searchParams.get("state")!;
-  // A Packdeck that reports the port busy and does not answer there itself opened nothing, so whatever answered was
-  // another program, and Packdeck rightly reported it busy; this test then has nothing left to show.
-  if (started.portBusy && takenMeanwhile && ["another program", "nothing"].includes(await returnPortHolder(state, t.signal))) return t.skip("another program took the ChatGPT return port 1455 while the app started");
+  const own = (await processes(app.page.context().browser()!)).map((info) => info.id);
+  // A Packdeck that reports the port busy and does not hold it itself opened nothing, so whatever held it was another
+  // program, and Packdeck rightly reported it busy; this test then has nothing left to show.
+  if (started.portBusy && takenMeanwhile && ["another program", "nothing"].includes(await returnPortHolder(state, own, t.signal))) return t.skip("another program took the ChatGPT return port 1455 while the app started");
   assert.equal(started.portBusy, false);
-  assert.equal(await returnPortHolder(state, t.signal), "this sign-in", "the sign-in opened its return address");
+  assert.equal(await returnPortHolder(state, own, t.signal), "this sign-in", "the sign-in opened its return address");
   const askedAt = askToQuit(app);
-  // Only a read that finds nothing there or another program's answer shows the sign-in let the port go.
+  // Only a read that finds nothing there or another program there shows the sign-in let the port go.
   let holder: PortHolder;
-  while ((holder = await returnPortHolder(state, t.signal)) === "this sign-in" || holder === "unknown") await delay(50, undefined, { signal: t.signal });
-  t.diagnostic(`the sign-in closed its return address ${Date.now() - askedAt} ms after the quit was asked; ${holder} answers there now`);
+  while ((holder = await returnPortHolder(state, own, t.signal)) === "this sign-in" || holder === "unknown") await delay(50, undefined, { signal: t.signal });
+  t.diagnostic(`the sign-in closed its return address ${Date.now() - askedAt} ms after the quit was asked; ${holder} holds it now`);
   await waitForQuit(t, app, askedAt);
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false);
 });
@@ -1341,12 +1381,13 @@ async function answeredDuring(port: number, work: Promise<unknown>, signal: Abor
   return (await answers(port, signal)) || seen;
 }
 
-// Who answers on the ChatGPT return port. A Packdeck sign-in answers an address with its own state and no code as
-// missing the code, and changes nothing; another sign-in refuses that state, and another program answers otherwise.
-// A read that gets no answer while the port still accepts connections, as when a connection is reset or times out on a
-// busy PC, is taken again; "unknown" when none of five reads got an answer.
+// Who holds the ChatGPT return port. A Packdeck sign-in answers an address with its own state and no code as missing the
+// code, and changes nothing; another sign-in refuses that state, and another program answers otherwise. A read that gets
+// no answer while the port still accepts connections, as when a connection is reset or times out on a busy PC, or when a
+// program there never answers, is settled by the system's record of who listens there: when none of the app's own
+// processes (own) does, another program does. Otherwise the read is taken again; "unknown" after five such reads.
 type PortHolder = "this sign-in" | "another program" | "nothing" | "unknown";
-async function returnPortHolder(state: string, signal: AbortSignal): Promise<PortHolder> {
+async function returnPortHolder(state: string, own: number[], signal: AbortSignal): Promise<PortHolder> {
   for (let read = 1; ; read++) {
     if (!(await answers(1455, signal))) return "nothing";
     const answer = await new Promise<string>((resolve) => {
@@ -1361,9 +1402,52 @@ async function returnPortHolder(state: string, signal: AbortSignal): Promise<Por
     signal.throwIfAborted();
     if (/^400 [^]*The sign-in code is missing\./.test(answer)) return "this sign-in";
     if (answer !== "") return "another program";
+    if (listensOn(1455, own) === false) return (await answers(1455, signal)) ? "another program" : "nothing";
     if (read === 5) return "unknown";
     await delay(50, undefined, { signal });
   }
+}
+
+// Whether one of these processes listens on the local TCP port, by the system's own record, which needs no answer
+// from the program there; null when the system cannot say. The numbers were read while the app ran: one that has
+// since passed to a new process can only make this answer yes, which keeps a test waiting, never ends its wait early.
+function listensOn(port: number, pids: number[]): boolean | null {
+  if (windows) {
+    // A listening socket is the one with no remote address, which reads the same in every language Windows shows.
+    const read = spawnSync("netstat", ["-ano"], { encoding: "utf8" });
+    if (read.error || read.status !== 0) return null;
+    return read.stdout.split(/\r?\n/).some((line) => {
+      const [protocol, local, remote, ...rest] = line.trim().split(/\s+/);
+      return protocol === "TCP" && local?.endsWith(`:${port}`) && /^(0\.0\.0\.0|\[::\]):0$/.test(remote ?? "") && pids.includes(Number(rest.at(-1)));
+    });
+  }
+  if (process.platform === "linux") {
+    // A listening socket's inode, from the kernel's tables (state 0A is LISTEN), then a descriptor of it in the process.
+    // The IPv6 table is missing when IPv6 is off.
+    const hex = `:${port.toString(16).toUpperCase().padStart(4, "0")}`;
+    const sockets = new Set<string>();
+    for (const table of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+      let text: string;
+      try { text = fs.readFileSync(table, "utf8"); } catch { if (table.endsWith("6")) continue; return null; }
+      for (const line of text.split("\n").slice(1)) {
+        const fields = line.trim().split(/\s+/);
+        if (fields[1]?.endsWith(hex) && fields[3] === "0A") sockets.add(`socket:[${fields[9]}]`);
+      }
+    }
+    for (const pid of pids) {
+      let fds: string[];
+      try { fds = fs.readdirSync(`/proc/${pid}/fd`); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; return null; }
+      // A descriptor closed while the list is read is not the socket.
+      for (const fd of fds) {
+        try { if (sockets.has(fs.readlinkSync(`/proc/${pid}/fd/${fd}`))) return true; } catch {}
+      }
+    }
+    return false;
+  }
+  // lsof exits 1 when nothing listens there.
+  const read = spawnSync("lsof", ["-nP", "-a", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"], { encoding: "utf8" });
+  if (read.error || (read.status !== 0 && read.status !== 1)) return null;
+  return read.stdout.split("\n").some((line) => line.startsWith("p") && pids.includes(Number(line.slice(1))));
 }
 
 // Asks the app to quit as each system's Quit does: closing the last window on Windows, and on macOS and Linux the
@@ -1670,9 +1754,14 @@ async function stageMixInWindow(page: Page): Promise<void> {
 // on a busy PC.
 test("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 180_000 + 2 * CLAUDE_CHECK_MS + QUIT_ROOM_MS }, async (t) => {
   // The stand-in's processes are stopped before the folder's cleanup, which runs after and throws when the app did not
-  // exit normally, skipping every later cleanup.
+  // exit normally, skipping every later cleanup. For the same reason this one does not throw: a process whose start
+  // time cannot be read is left alone, since its number may be another program's by now.
   const stand: { pid: number; started: string | null }[] = [];
-  t.after(() => { for (const { pid, started } of stand) if (running(pid, started)) process.kill(pid); });
+  t.after(() => {
+    for (const { pid, started } of stand) {
+      try { if (running(pid, started)) process.kill(pid); } catch {}
+    }
+  });
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const programs = programStandIns(root, env);
