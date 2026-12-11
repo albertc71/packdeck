@@ -2624,8 +2624,9 @@ function grokPluginsFolder(options: ApplyOptions): { folder: string } | { refusa
   return { folder };
 }
 
-export function grokCustodyOf(dest: string): { key: string; custody: Custody | null } {
-  return { key: copyKey(dest), custody: pathExists(dest) ? antigravityCopy(dest) : null };
+export function grokCustodyOf(home: string, dest: string): { key: string; custody: Custody | null; recorded: Custody | null } {
+  const key = copyKey(dest);
+  return { key, custody: pathExists(dest) ? antigravityCopy(dest) : null, recorded: loadState(home).grokPlugins?.[key] ?? null };
 }
 
 // The Grok Build plugin folders a profile change can publish or take away: one per profile, and every one Packdeck
@@ -2987,13 +2988,19 @@ function confirmGrokFolders(options: ApplyOptions, state: StateFile, enabled: Ma
 }
 
 // The slugs syncGrokPlugins would list as enabled or disabled if every publish and removal went through.
+// The listing a switch would give each profile's plugin, decided from the same route and ownership rules publishGrokPlugin
+// and removeGrokPlugin apply, by reading only: a folder they would leave alone is given no setting here either.
 function draftGrokEnabled(options: ApplyOptions, state: StateFile, profiles: Profile[]): Map<string, boolean> {
-  const folder = resolvedPlace(path.join(options.homes.grok, "plugins")) ?? path.resolve(options.homes.grok, "plugins");
   const enabled = new Map<string, boolean>();
+  const checked = grokPluginsFolder(options);
+  if ("refusal" in checked) return enabled;
   for (const profile of profiles) {
     const slug = pluginSlug(profile.name);
-    if (profile.on) enabled.set(slug, true);
-    else if (state.grokPlugins?.[copyKey(path.join(folder, slug))]) enabled.set(slug, false);
+    const dest = path.join(checked.folder, slug);
+    const recorded = state.grokPlugins?.[copyKey(dest)] ?? null;
+    if (profile.on) {
+      if (!pathExists(dest) || (!pathIsLink(dest) && fs.lstatSync(dest).isDirectory() && sameCustody(antigravityCopy(dest), recorded))) enabled.set(slug, true);
+    } else if (recorded && (!pathExists(dest) || sameCustody(antigravityCopy(dest), recorded))) enabled.set(slug, false);
   }
   return enabled;
 }

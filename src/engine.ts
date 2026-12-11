@@ -55,7 +55,7 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation } from "./plugins.ts";
-import { pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
+import { pluginWriteActive, releasePluginRecovery, replacePluginPath } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { setPromptCopies } from "./prompts.ts";
@@ -198,8 +198,14 @@ export function openEngine(options: EngineOptions) {
       for (const { file, agent } of profileSettingsFiles(options.homes)) agentFile(file, agent);
       // Grok Build and Pi are written by the same profile changes, so their settings and Grok's published folders are
       // part of the set: a late refusal puts them back, and Undo restores them.
-      agentFile(grokConfigFile(options));
-      if (options.homes.pi) agentFile(path.join(options.homes.pi, "settings.json"));
+      // A path that is not a plain file is never written by an editor: one a switch needs is refused by Check, and one it
+      // does not need is left alone rather than blocking an ordinary profile change.
+      const written = (file: string) => {
+        const info = fs.lstatSync(file, { throwIfNoEntry: false });
+        return info === undefined || info.isFile();
+      };
+      if (written(grokConfigFile(options))) agentFile(grokConfigFile(options));
+      if (options.homes.pi && written(path.join(options.homes.pi, "settings.json"))) agentFile(path.join(options.homes.pi, "settings.json"));
       const names = [...loadProfiles(options.home).map((profile) => profile.name), ...operations.flatMap((op) => (op.op === "add" || op.op === "switch") && op.id.startsWith("profile:") ? [op.id.slice("profile:".length)] : [])];
       for (const dest of grokPluginTargets(options, loadState(options.home), names)) add(dest, { grokCopy: true });
     }
@@ -245,7 +251,7 @@ export function openEngine(options: EngineOptions) {
       return saved.cleanupWarning ? [saved.cleanupWarning] : [];
     },
     refreshUndoPlugins: (output) => refreshUndoPlugins(options.home, output),
-    grokCustody: grokCustodyOf,
+    grokCustody: (dest) => grokCustodyOf(options.home, dest),
     undoOwnership: (reverting) => undoNativeOwnership(options.home, reverting),
     safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, options.homes, agent, file, text),
     confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(options.home, file, text),
@@ -1119,7 +1125,11 @@ export function openEngine(options: EngineOptions) {
     denyPart(id: string): ApplyReport | { effects: string[] } {
       const approvals = loadApprovals(options.home);
       const found = approvals.find((approval) => approval.id === id);
-      if (!found) throw new PackdeckError(`no yes recorded for ${id}`);
+      if (!found) {
+        // A yes an interrupted write took out of the ledger is not there to deny, yet its recovery would bring it back.
+        releasePluginRecovery(options.home, path.join(options.home, "approvals.json"));
+        throw new PackdeckError(`no yes recorded for ${id}`);
+      }
       return reapply(options, found.packId, approvals.filter((approval) => approval.id !== id));
     },
     // Returns notices for agent copies that still hold a hook or tool server. Quarantined skill folders go back after

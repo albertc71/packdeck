@@ -2431,6 +2431,27 @@ test("restore leaves the setting of an Antigravity copy replaced while it runs",
   assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
 });
 
+// Intent: Undo restores the pack and the profile together and keeps withdrawn approval off (the captain's standing decision), so a
+// Grok Build folder that held a tool server whose yes was taken back since comes back rebuilt without it, and still Packdeck's own.
+test("Undo gives Grok Build its plugin back without a tool server whose yes was taken back, still owned", (t) => {
+  const { homes, engine, notes, pack } = withRunner(t, () => {});
+  const folder = path.join(homes.grok, "plugins", "pd-work");
+  engine.off("Work");
+  fs.mkdirSync(homes.grok, { recursive: true });
+  engine.allowPart(notes().id, notes().hash);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  assert.ok(fs.existsSync(path.join(folder, ".mcp.json")), "Grok Build holds the server while it has a yes");
+  engine.setWithdrawBeforeRemoval(false);
+  const set = engine.plugins.apply({ operations: [{ op: "remove-member", profile: "profile:Work", pack: `pack:${pack.id}` }, { op: "remove", id: `pack:${pack.id}` }] });
+  assert.equal(fs.existsSync(path.join(folder, ".mcp.json")), false);
+  engine.plugins.undo(set.id);
+  assert.ok(fs.existsSync(path.join(folder, "plugin.json")), "the folder came back with the pack");
+  assert.equal(fs.existsSync(path.join(folder, ".mcp.json")), false, "without the tool server");
+  assert.equal(engine.parts().length > 0 && (engine.parts() as Part[]).some((part) => part.label === "tool server notes" && part.status === "needs-yes"), true, "the yes stayed taken back");
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  assert.equal(fs.existsSync(folder), false, "the restored folder was still Packdeck's to remove");
+});
+
 // The stopped setting belongs to the replacement now, even when the replacement has no executable parts.
 test("Undo leaves the setting of a same-name Antigravity replacement unchanged", (t) => {
   const { homes, engine } = withRunner(t, (homes, agent, args) => {
