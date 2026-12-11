@@ -1126,8 +1126,11 @@ export function openEngine(options: EngineOptions) {
       const approvals = loadApprovals(options.home);
       const found = approvals.find((approval) => approval.id === id);
       if (!found) {
-        // A yes an interrupted write took out of the ledger is not there to deny, yet its recovery would bring it back.
-        releasePluginRecovery(options.home, path.join(options.home, "approvals.json"));
+        // A yes an interrupted write took out of the ledger is not there to deny, yet finishing that write would bring it
+        // back: deny keeps it from returning, for this one id only.
+        if (releasePluginRecovery(options.home, path.join(options.home, "approvals.json"), [id])) {
+          return { effects: [`${id} was taken out of the yes record by a write that was interrupted; Packdeck will not give it back when that write is finished`] };
+        }
         throw new PackdeckError(`no yes recorded for ${id}`);
       }
       return reapply(options, found.packId, approvals.filter((approval) => approval.id !== id));

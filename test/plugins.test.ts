@@ -592,13 +592,13 @@ test("Restore and taking back a yes still run while an interrupted plugin write 
 });
 
 // Intent: "consent must not return without a new yes": a yes taken back while an interrupted write is still pending stays
-// taken back when that write is finished later, even when the withdrawal wrote the very bytes the write had left.
-test("finishing an interrupted write later never brings back a yes that was taken back meanwhile", (t) => {
-  for (const meanwhile of ["clear", "deny-absent"] as const) {
+// taken back when that write is finished later, and only that yes: the write's other yeses come back with it.
+test("finishing an interrupted write later never brings back a yes that was taken back meanwhile, and only that one", (t) => {
+  const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
+  for (const meanwhile of ["clear-all", "deny-absent", "stopped-before-the-ledger-write"] as const) {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
     t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-    const yes = { id: "notes", packId: "matt", kind: "server" as const, config: "c", key: "k", hash: "h", at: "2026-01-01T00:00:00Z" };
-    saveApprovals(home, [yes]);
+    saveApprovals(home, [yes("a"), yes("b")]);
     const ledger = path.join(home, "approvals.json");
     const blocked = { on: true };
     const rename = fs.renameSync;
@@ -613,16 +613,47 @@ test("finishing an interrupted write later never brings back a yes that was take
       throw new Error("a later step failed");
     }), /could not put back approvals\.json|recovery/);
     assert.ok(fs.existsSync(path.join(home, ".plugin-write.json")), "the interrupted write is still pending");
-    if (meanwhile === "clear") saveApprovals(home, []);
-    else {
-      // the ledger no longer lists the yes, so a deny finds nothing to take back, and still must not let it return
-      releasePluginRecovery(home, ledger);
-    }
+    if (meanwhile === "clear-all") saveApprovals(home, [], "all");
+    else if (meanwhile === "deny-absent") assert.equal(releasePluginRecovery(home, ledger, ["a"]), true);
+    // A stop between recording the withdrawal and writing the ledger leaves the ledger as the interrupted write left it.
+    else assert.equal(releasePluginRecovery(home, ledger, ["a"]), true);
     blocked.on = false;
     recoverPluginWrites(home);
     mock.mock.restore();
-    assert.deepEqual(loadApprovals(home), [], `${meanwhile}: the yes stayed taken back`);
+    const left = loadApprovals(home).map((item) => item.id).sort();
+    assert.deepEqual(left, meanwhile === "clear-all" ? [] : ["b"], `${meanwhile}: only the yeses not taken back are on record`);
     assert.equal(fs.existsSync(path.join(home, ".plugin-write.json")), false);
+  }
+  const unknown = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+  t.after(() => fs.rmSync(unknown, { recursive: true, force: true }));
+  assert.equal(releasePluginRecovery(unknown, path.join(unknown, "approvals.json"), ["none"]), false);
+});
+
+// Intent: the same rule through Parts deny and Restore, the entry points a person uses.
+test("Parts deny and Restore keep a yes taken back from returning when an interrupted write is finished later", (t) => {
+  for (const entry of ["deny", "restore"] as const) {
+    const { home, engine } = scratch(t);
+    const ledger = path.join(home, "approvals.json");
+    const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
+    saveApprovals(home, [yes("a"), yes("b")]);
+    const blocked = { on: true };
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (blocked.on && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+      return rename(from, to);
+    });
+    assert.throws(() => withPluginWrites(home, () => {
+      const staged = path.join(home, "next.json");
+      fs.writeFileSync(staged, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+      replacePluginPath(ledger, staged, { expected: writeDigest(ledger) });
+      throw new Error("a later step failed");
+    }), /recovery|could not put back/);
+    if (entry === "deny") assert.match((engine.denyPart("a") as { effects: string[] }).effects.join(" "), /will not give it back/);
+    else engine.restore();
+    blocked.on = false;
+    recoverPluginWrites(home);
+    t.mock.restoreAll();
+    assert.deepEqual(loadApprovals(home).map((item) => item.id), entry === "deny" ? ["b"] : []);
   }
 });
 
@@ -904,6 +935,25 @@ test("Undo leaves a Grok Build plugin folder alone that someone replaced with th
   assert.deepEqual(tree(dir), before);
 });
 
+// Intent: Undo keeps Packdeck's ownership of a Grok Build folder a set republished with the same bytes under a new identity.
+test("Undo of a set that republished a Grok Build folder with the same bytes leaves it Packdeck's own", (t) => {
+  const { config, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  fs.mkdirSync(config.homes.grok, { recursive: true });
+  fs.writeFileSync(path.join(config.homes.grok, "config.toml"), "# grok comment stays\n");
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
+  const folder = path.join(config.homes.grok, "plugins", "pd-daily");
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }, { op: "switch", id: "profile:Daily", enabled: true }] });
+  const published = tree(folder);
+  assert.ok(fs.existsSync(folder));
+  engine.plugins.undo(set.id);
+  assert.deepEqual(tree(folder), published);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
+  assert.equal(fs.existsSync(folder), false, "the folder stayed Packdeck's to remove");
+});
+
 // Intent: a refusal after Grok Build's folder was published leaves that folder and its record as they were.
 test("a write refused after Grok Build's plugin folder was published takes the folder back", (t) => {
   const { dir, config, engine } = scratch(t);
@@ -978,6 +1028,30 @@ test("Undo gives back the Pi settings a set wrote an exclusion into, byte for by
   assert.notEqual(fs.readFileSync(settings, "utf8"), earlier, "the set wrote Pi's exclusion");
   engine.plugins.undo(set.id);
   assert.equal(fs.readFileSync(settings, "utf8"), earlier);
+  assert.deepEqual(tree(dir), before);
+});
+
+// Intent: a Pi settings path that is not a file is refused in Check, with the operation's number and nothing written, when a
+// switch has to write Pi's exclusion list.
+test("Check refuses a Pi settings path that is not a file when a profile switch must write its exclusion", (t) => {
+  const { dir, config, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  config.homes.pi = path.join(dir, "pi");
+  const folder = path.join(config.homes.skillRoots.find((root) => root.id === "agents")!.path, "tdd");
+  fs.cpSync(path.join(fixtures, "matt", "skills", "tdd"), folder, { recursive: true });
+  engine.scan();
+  engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "tdd", harness: "pi", enabled: false });
+  const settings = path.join(config.homes.pi, "settings.json");
+  fs.rmSync(settings);
+  fs.mkdirSync(settings);
+  const change = { operations: [{ op: "add", id: "profile:Earlier" }, { op: "switch", id: "profile:Daily", enabled: true }] };
+  const before = tree(dir);
+  const check = engine.plugins.check(change);
+  assert.deepEqual(check.refusals.map(({ n }) => n), [2]);
+  assert.match(check.refusals[0].text, /settings\.json/);
+  refusal(() => engine.plugins.apply(change), /refused and nothing changed/);
   assert.deepEqual(tree(dir), before);
 });
 
