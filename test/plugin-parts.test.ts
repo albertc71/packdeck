@@ -11,6 +11,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
+import { replacePluginPath, recoverPluginWrites, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, restoreLines, stillActive, writeProfilePlugins } from "../src/apply.ts";
 import { commandRunner, engineFromEnv, openEngine } from "../src/engine.ts";
 import { defaultHomes, folderSpelling, missingPlainly, pluginSlug } from "../src/paths.ts";
@@ -2450,6 +2451,41 @@ test("Undo gives Grok Build its plugin back without a tool server whose yes was 
   assert.equal(engine.parts().length > 0 && (engine.parts() as Part[]).some((part) => part.label === "tool server notes" && part.status === "needs-yes"), true, "the yes stayed taken back");
   engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
   assert.equal(fs.existsSync(folder), false, "the restored folder was still Packdeck's to remove");
+});
+
+// Intent: a withdrawn part stays off in the plugins an interrupted write's rollback puts back, not only in the ledger.
+test("finishing an interrupted write rebuilds the plugin it put back without a part whose yes was taken back meanwhile", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  assert.ok(fs.existsSync(path.join(plugin, ".mcp.json")));
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const blocked = { on: true };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.on && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const next = path.join(homes.packdeck, "next-plugin");
+    fs.cpSync(plugin, next, { recursive: true });
+    fs.writeFileSync(path.join(next, "later.txt"), "written by the interrupted set\n");
+    replacePluginPath(plugin, next, { expected: writeDigest(plugin) });
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  // The plugin is back with the part; the ledger is not, because its step could not finish.
+  assert.ok(fs.existsSync(path.join(plugin, ".mcp.json")));
+  const taken = engine.denyPart(id) as { effects: string[] };
+  assert.match(taken.effects.join(" "), /will not give it back/);
+  blocked.on = false;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false, "the part is out of the plugin as well as the ledger");
+  assert.equal(fs.readFileSync(ledger, "utf8").includes(id), false);
+  assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), false);
 });
 
 // The stopped setting belongs to the replacement now, even when the replacement has no executable parts.

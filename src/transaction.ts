@@ -73,6 +73,14 @@ function recoverDeadWriter(home: string, lock: string): boolean {
 // the write that named it carries on and learns why, since the recovery records stay for a later write. A later
 // recovery restores a file only while it still holds the bytes the set wrote, so it cannot bring back what the
 // carried-on write changed.
+// What brings the plugins recovery put back in line with the yeses that stand, set by the engine that owns the home. It
+// runs after a recovery that finished a write whose yeses were withdrawn meanwhile, since that write's rollback can put
+// back a plugin that still carries a part whose yes was taken back.
+const afterWithdrawnRecovery = new Map<string, () => void>();
+export function onWithdrawnRecovery(home: string, refresh: () => void): void {
+  afterWithdrawnRecovery.set(fs.realpathSync.native(home), refresh);
+}
+
 export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T, onRecoveryTrouble?: (error: unknown) => void): T {
   const lock = path.join(home, ".write-lock");
   const candidate = fs.mkdtempSync(path.join(home, ".lock-"));
@@ -97,7 +105,7 @@ export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrou
     held += 1;
     try {
       try {
-        recoverPluginWrites(home);
+        if (recoverPluginWrites(home)) afterWithdrawnRecovery.get(fs.realpathSync.native(home))?.();
       } catch (error) {
         if (!onRecoveryTrouble) throw error;
         onRecoveryTrouble(error);

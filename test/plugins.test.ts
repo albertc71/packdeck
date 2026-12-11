@@ -629,6 +629,56 @@ test("finishing an interrupted write later never brings back a yes that was take
   assert.equal(releasePluginRecovery(unknown, path.join(unknown, "approvals.json"), ["none"]), false);
 });
 
+// Intent: a yes taken back stays off even while the ledger still lists it when recovery runs, and recovery never writes from a
+// recovery copy or a ledger it cannot verify.
+test("finishing an interrupted write takes out a yes the ledger still lists, and writes nothing it cannot verify", (t) => {
+  const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
+  const interrupted = (blocked: { on: boolean }) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    saveApprovals(home, [yes("a"), yes("b"), yes("c")]);
+    const ledger = path.join(home, "approvals.json");
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (blocked.on && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+      return rename(from, to);
+    });
+    assert.throws(() => withPluginWrites(home, () => {
+      const staged = path.join(home, "next.json");
+      fs.writeFileSync(staged, JSON.stringify({ version: 1, approvals: [yes("a"), yes("b")] }, null, 2) + "\n");
+      replacePluginPath(ledger, staged, { expected: writeDigest(ledger) });
+      throw new Error("a later step failed");
+    }), /recovery|could not put back/);
+    return { home, ledger };
+  };
+  for (const meanwhile of ["deny-a", "stopped-before-denying-a", "stopped-before-restore"] as const) {
+    const blocked = { on: true };
+    const { home } = interrupted(blocked);
+    if (meanwhile === "deny-a") saveApprovals(home, [yes("b")]);
+    else if (meanwhile === "stopped-before-denying-a") assert.equal(releasePluginRecovery(home, path.join(home, "approvals.json"), ["a"]), true);
+    else assert.equal(releasePluginRecovery(home, path.join(home, "approvals.json"), "all"), true);
+    blocked.on = false;
+    recoverPluginWrites(home);
+    t.mock.restoreAll();
+    assert.deepEqual(loadApprovals(home).map((item) => item.id).sort(), meanwhile === "stopped-before-restore" ? [] : ["b", "c"], meanwhile);
+  }
+  for (const damage of ["recovery copy", "live ledger"] as const) {
+    const blocked = { on: true };
+    const { home, ledger } = interrupted(blocked);
+    assert.equal(releasePluginRecovery(home, ledger, ["a"]), true);
+    if (damage === "recovery copy") {
+      const copy = fs.readdirSync(home).find((name) => name.startsWith(".plugin-backup-"))!;
+      fs.writeFileSync(path.join(home, copy), '{"version":1,"approvals":[]}\n');
+    } else fs.writeFileSync(ledger, "{ not json");
+    const kept = fs.readFileSync(ledger, "utf8");
+    blocked.on = false;
+    assert.throws(() => recoverPluginWrites(home), /recovery copy|cannot be read|changed|Packdeck cannot verify/);
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(ledger, "utf8"), kept, `${damage}: the ledger was not written`);
+    assert.ok(fs.existsSync(path.join(home, ".plugin-write.json")), `${damage}: the pending record stays`);
+  }
+});
+
 // Intent: the same rule through Parts deny and Restore, the entry points a person uses.
 test("Parts deny and Restore keep a yes taken back from returning when an interrupted write is finished later", (t) => {
   for (const entry of ["deny", "restore"] as const) {
@@ -952,6 +1002,57 @@ test("Undo of a set that republished a Grok Build folder with the same bytes lea
   assert.deepEqual(tree(folder), published);
   engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
   assert.equal(fs.existsSync(folder), false, "the folder stayed Packdeck's to remove");
+});
+
+// Intent: Undo records ownership only for the folder it installed, as ordinary publication does, never one that took its place.
+test("Undo refuses when a same-bytes folder takes the place of the Grok Build plugin it installed, and keeps that folder", (t) => {
+  const { dir, home, config, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  fs.mkdirSync(config.homes.grok, { recursive: true });
+  fs.writeFileSync(path.join(config.homes.grok, "config.toml"), "# grok comment stays\n");
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
+  const folder = path.join(config.homes.grok, "plugins", "pd-daily");
+  const off = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (String(to) === folder) {
+      const copy = `${folder}-copy`;
+      fs.cpSync(folder, copy, { recursive: true });
+      fs.rmSync(folder, { recursive: true });
+      rename(copy, folder);
+    }
+  });
+  assert.throws(() => engine.plugins.undo(off.id), /is not the plugin Undo installed/);
+  t.mock.restoreAll();
+  // The folder that took its place is kept as it is, with the recovery copies, and is not recorded as Packdeck's.
+  assert.ok(fs.existsSync(path.join(folder, "plugin.json")));
+  assert.ok(fs.existsSync(path.join(home, ".plugin-write.json")), "recovery copies were kept");
+});
+
+// Intent: Undo leaves a Grok Build folder alone when the set did not change its ownership record, even if its custody is stale.
+test("Undo ignores a Grok Build folder whose record the set left alone", (t) => {
+  const { config, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  fs.mkdirSync(config.homes.grok, { recursive: true });
+  fs.writeFileSync(path.join(config.homes.grok, "config.toml"), "# grok comment stays\n");
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
+  const folder = path.join(config.homes.grok, "plugins", "pd-daily");
+  // Someone replaces the published folder with the same bytes: Packdeck no longer owns it, and a later set about another profile leaves it be.
+  fs.renameSync(folder, `${folder}-aside`);
+  fs.cpSync(`${folder}-aside`, folder, { recursive: true });
+  fs.rmSync(`${folder}-aside`, { recursive: true });
+  engine.createProfile("Other");
+  engine.addToProfile("Other", "matt", "tdd");
+  const kept = tree(folder);
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Other", enabled: true }] });
+  engine.plugins.undo(set.id);
+  assert.deepEqual(tree(folder), kept, "the folder was left");
+  assert.equal(fs.existsSync(path.join(config.homes.grok, "plugins", "pd-other")), false);
 });
 
 // Intent: a refusal after Grok Build's folder was published leaves that folder and its record as they were.
