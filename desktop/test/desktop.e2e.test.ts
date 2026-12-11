@@ -16,7 +16,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
-import { chromium, type Browser, type Page } from "playwright-core";
+import { chromium, type Browser, type Locator, type Page } from "playwright-core";
 import { LOCK_WAIT_MS, openAccounts } from "../../src/accounts.ts";
 import { CHECK_WAIT_MS as ANTIGRAVITY_CHECK_MS } from "../../src/antigravity.ts";
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from "../../src/claude-code.ts";
@@ -101,11 +101,14 @@ function gitTrace(root: string): string {
   return path.join(root, "git-trace.json");
 }
 
-// The messages of the error events git wrote to its trace from the given offset on.
+// The messages of the error events git wrote to its trace from the given offset on. A record git was still writing, or
+// a trace that cannot be read, adds nothing, so the failure the caller reports is never replaced by a trace error.
 function gitErrors(trace: string, from: number): string[] {
-  if (!fs.existsSync(trace)) return [];
-  const events = fs.readFileSync(trace).subarray(from).toString("utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
-  return events.filter((event) => event.event === "error").map((event) => event.msg);
+  let text: string;
+  try { text = fs.readFileSync(trace).subarray(from).toString("utf8"); } catch { return []; }
+  return text.split(/\r?\n/).flatMap((line) => {
+    try { const event = JSON.parse(line); return event?.event === "error" && typeof event.msg === "string" ? [event.msg] : []; } catch { return []; }
+  });
 }
 
 // An app opened from the Finder or a menu gets a short PATH; the login shell has the user's.
@@ -260,9 +263,11 @@ async function browserPid(browser: Browser): Promise<number> {
 }
 
 // On a busy Windows PC a screenshot of the window, which usually takes under a second, once did not finish within
-// Playwright's default 30 s.
+// Playwright's default 30 s. A test that takes screenshots allows this much more time for each one.
+const SHOT_ROOM_MS = shots ? 120_000 : 0;
+
 async function shot(page: Page, name: string): Promise<void> {
-  if (shots) await page.screenshot({ path: path.join(shots, `${name}.png`), timeout: 120_000 });
+  if (shots) await page.screenshot({ path: path.join(shots, `${name}.png`), timeout: SHOT_ROOM_MS });
 }
 
 // While a request runs the panel disables every button it draws; each view always draws one that is otherwise enabled.
@@ -343,7 +348,7 @@ async function on(page: Page, name: string): Promise<boolean> {
   return (await page.locator(".list, .inspector-drawer, .settings").getByRole("switch", { name }).getAttribute("aria-checked")) === "true";
 }
 
-test("desktop window drives every panel action through the shared engine", { timeout: 180_000 }, async (t) => {
+test("desktop window drives every panel action through the shared engine", { timeout: 180_000 + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const claude = path.join(root, "claude", "settings.json");
@@ -558,10 +563,11 @@ test("the window loads only the panel's own files and refuses navigation", { tim
   assert.equal(await page.evaluate(() => typeof (window as any).packdeckRequest), "function");
 });
 
-async function until(what: string, deadline: number, done: () => boolean): Promise<void> {
+// A wait given the test's signal ends when the test times out, so it cannot keep the test process running after it.
+async function until(what: string, deadline: number, done: () => boolean, signal?: AbortSignal): Promise<void> {
   while (!done()) {
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await delay(50, undefined, { signal });
   }
 }
 
@@ -1225,9 +1231,10 @@ test("a refused command time limit shows its reason in the panel", { timeout: 60
 });
 
 // Intent: the AI runner's plan: a Send can be cancelled, and quitting stops it and applies nothing. The Send
-// here waits for its sign-in's refresh, held by this test process, with no network call, so without the stop
-// it would keep its claim on the lock until the lock's own one-minute limit; the quit must end that claim sooner.
-// Its claim on the lock is gone after the quit, so the engine finished its own cleanup before it was stopped.
+// here waits for its sign-in's refresh, held by this test process, with no network call. The Send's thread keeps how
+// it ended: one the quit stopped ends cancelled, while one left waiting ends only at the lock's own one-minute limit,
+// naming the lock, or with no word at all when the app exits first. Its claim on the lock is gone after the quit, so
+// the engine finished its own cleanup before it was stopped.
 test("quitting during a running Send stops it at once and applies nothing", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
@@ -1246,23 +1253,14 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
   fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.pid, token: "held-by-the-test" }));
   const app = await launch(root, env);
   const main = await mainPid(app);
-  const sentAt = Date.now();
   const sending = app.page.evaluate(([id, sha256]) => (window as any).packdeckRequest("packdeck.send", { id, agent: "codex", request: sha256, text: "Only testing skills" }), [mix.id, shown.sha256!]).catch(() => undefined);
   // The Send's own claim on the lock, waiting beside the test's, shows it reached the refresh. On a busy Windows PC
   // the app took a minute to start and the Send then more than 20 s to reach the lock.
-  let claimed: string | undefined;
-  await until("the Send to wait for the sign-in's lock", Date.now() + 60_000, () => (claimed = fs.readdirSync(env.PACKDECK_ACCOUNTS_HOME!).find((name) => name.startsWith(".codex-claim-"))) !== undefined);
-  const claim = path.join(env.PACKDECK_ACCOUNTS_HOME!, claimed!);
-  // A claim that waits out the lock's limit is removed no sooner than that limit after it was made. Where the file
-  // system keeps no creation time, birthtimeMs is 0 and the Send's start, which came before the claim, stands in.
-  const claimedAt = Math.max(sentAt, fs.statSync(claim).birthtimeMs);
-  const askedAt = askToQuit(app, main);
-  await until("the Send to give up its claim on the lock", Infinity, () => !fs.existsSync(claim));
-  const releasedAt = Date.now();
-  assert.ok(releasedAt - claimedAt < LOCK_WAIT_MS, `the Send kept its claim on the lock ${releasedAt - claimedAt} ms, until the lock's own limit, so the quit did not stop it`);
-  t.diagnostic(`the Send gave up its claim on the lock ${releasedAt - askedAt} ms after the quit was asked`);
-  await waitForQuit(t, main, askedAt);
+  await until("the Send to wait for the sign-in's lock", Date.now() + 60_000, () => fs.readdirSync(env.PACKDECK_ACCOUNTS_HOME!).some((name) => name.startsWith(".codex-claim-")), t.signal);
+  await quit(t, app, main);
   await sending;
+  const ended = engine.threads.get(mix.id)?.messages.flatMap((message) => (message.role === "event" ? [message.text] : []));
+  assert.deepEqual(ended, ["Send to Codex stopped: Send cancelled"], "the quit cancelled the Send");
   assert.deepEqual(fs.readdirSync(env.PACKDECK_ACCOUNTS_HOME!).filter((name) => name.startsWith(".codex-")), []);
   assert.equal(engine.inspectDraft(mix.id).selection, null);
   assert.equal(JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")).token, "held-by-the-test");
@@ -1276,25 +1274,28 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
 // open and hold the quit for the sign-in's own 15-minute limit, so the test's time limit tells the two apart. That
 // the quit waits for the engine's acknowledgement is owned by test/desktop-requests.test.ts.
 // The return port is fixed and other Packdeck test runs on the same computer open it too, for as little as a second,
-// so the test reads it only while this app's use of it is in question: while the sign-in starts and until it closes.
+// and one may take it the moment this sign-in lets it go. So the test reads it only while this app's use of it is in
+// question, while the sign-in starts and until it closes, and tells this sign-in's own answer apart from another's.
 test("quitting during a sign-in the panel is not waiting on stops it at once, closes its return address and saves nothing", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
-  if (await answers(1455)) return t.skip("another program holds the ChatGPT return port 1455");
+  if (await answers(1455, t.signal)) return t.skip("another program holds the ChatGPT return port 1455");
   const root = scratchRoot(t);
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const app = await launch(root, env);
   const main = await mainPid(app);
   const request = app.page.evaluate(() => (window as any).packdeckRequest("packdeck.account.connect", { route: "codex" }));
-  const takenMeanwhile = await answeredDuring(1455, request);
+  const takenMeanwhile = await answeredDuring(1455, request, t.signal);
   const started = await request;
   assert.match(started.event.url, /^https:\/\/auth\.openai\.com\/oauth\/authorize\?/);
-  // A Packdeck that reports the port busy opened nothing there, so whatever answered was another program, and
-  // Packdeck rightly reported it busy; this test then has nothing left to show.
-  if (started.portBusy && takenMeanwhile) return t.skip("another program took the ChatGPT return port 1455 while the app started");
+  const state = new URL(started.event.url).searchParams.get("state")!;
+  // A Packdeck that reports the port busy and does not answer there itself opened nothing, so whatever answered was
+  // another program, and Packdeck rightly reported it busy; this test then has nothing left to show.
+  if (started.portBusy && takenMeanwhile && (await returnPortHolder(state, t.signal)) !== "this sign-in") return t.skip("another program took the ChatGPT return port 1455 while the app started");
   assert.equal(started.portBusy, false);
-  assert.equal(await answers(1455), true, "the sign-in opened its return address");
+  assert.equal(await returnPortHolder(state, t.signal), "this sign-in", "the sign-in opened its return address");
   const askedAt = askToQuit(app, main);
-  while (await answers(1455)) await new Promise((resolve) => setTimeout(resolve, 50));
-  t.diagnostic(`the sign-in closed its return address ${Date.now() - askedAt} ms after the quit was asked`);
+  let holder: string;
+  while ((holder = await returnPortHolder(state, t.signal)) === "this sign-in") await delay(50, undefined, { signal: t.signal });
+  t.diagnostic(`the sign-in closed its return address ${Date.now() - askedAt} ms after the quit was asked; ${holder} answers there now`);
   await waitForQuit(t, main, askedAt);
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false);
 });
@@ -1302,31 +1303,52 @@ test("quitting during a sign-in the panel is not waiting on stops it at once, cl
 // Whether something accepts a connection on a local TCP port. Only a refused connection means nothing listens there:
 // on a busy Windows PC a connect to a listening port also failed now and then with EADDRINUSE, when the local port
 // Windows chose for it was still in use, so a read that fails any other way is taken again, and one that keeps
-// failing fails the test with its error instead of answering either way.
-async function answers(port: number): Promise<boolean> {
+// failing fails the test with its error instead of answering either way. The test's signal ends a read in flight.
+async function answers(port: number, signal: AbortSignal): Promise<boolean> {
   for (let attempt = 1; ; attempt++) {
-    const socket = net.connect(port, "127.0.0.1");
+    const socket = net.connect({ port, host: "127.0.0.1", signal });
     const error = await once(socket, "connect").then(() => null, (error: NodeJS.ErrnoException) => error);
     socket.destroy();
+    signal.throwIfAborted();
     if (!error) return true;
     if (error.code === "ECONNREFUSED") return false;
     if (attempt === 20) throw new Error(`could not read local port ${port}: ${error.message}`);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await delay(50, undefined, { signal });
   }
 }
 
 // Reads a local TCP port every 50 ms until the work settles, failed or not, then answers whether anything accepted a
-// connection there at any read, the last one taken after it settled. The reads end with the work, so a test that fails
-// or times out during it leaves no reads keeping the test process alive.
-async function answeredDuring(port: number, work: Promise<unknown>): Promise<boolean> {
+// connection there at any read, the last one taken after it settled.
+async function answeredDuring(port: number, work: Promise<unknown>, signal: AbortSignal): Promise<boolean> {
   let settled = false;
   work.then(() => (settled = true), () => (settled = true));
   let seen = false;
   while (!settled) {
-    if (await answers(port)) seen = true;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    if (await answers(port, signal)) seen = true;
+    await delay(50, undefined, { signal });
   }
-  return (await answers(port)) || seen;
+  return (await answers(port, signal)) || seen;
+}
+
+// Who answers on the ChatGPT return port. A Packdeck sign-in answers an address with its own state and no code as
+// missing the code, and changes nothing; another sign-in refuses that state, and another program answers otherwise,
+// or not within 30 s.
+async function returnPortHolder(state: string, signal: AbortSignal): Promise<"this sign-in" | "another program" | "nothing"> {
+  if (!(await answers(1455, signal))) return "nothing";
+  const answer = await new Promise<string>((resolve) => {
+    // Without an agent the request asks for its connection to be closed, so no idle connection of the test's keeps
+    // the sign-in's server open.
+    const request = http.get({ host: "127.0.0.1", port: 1455, path: `/auth/callback?state=${encodeURIComponent(state)}`, agent: false, timeout: 30_000, signal }, (response) => {
+      let body = "";
+      response.setEncoding("utf8").on("data", (chunk: string) => (body += chunk)).on("end", () => resolve(`${response.statusCode} ${body}`)).on("error", () => resolve(""));
+    });
+    request.on("timeout", () => request.destroy()).on("error", () => resolve(""));
+  });
+  signal.throwIfAborted();
+  if (/^400 [^]*The sign-in code is missing\./.test(answer)) return "this sign-in";
+  // A read cut off with no answer, as when the sign-in closes the port meanwhile, came from another program only if
+  // something still listens there.
+  return answer === "" && !(await answers(1455, signal)) ? "nothing" : "another program";
 }
 
 // Asks the app to quit as each system's Quit does: closing the last window on Windows, and on macOS and Linux the
@@ -1343,7 +1365,7 @@ function askToQuit(app: App, main: number): number {
 // judged; a test whose quit must stop some work checks that by the work's own signs, and an app that never exits fails
 // at the test's time limit, which allows QUIT_ROOM_MS for each quit.
 async function waitForQuit(t: import("node:test").TestContext, main: number, askedAt: number): Promise<void> {
-  await until("the app to quit", Infinity, () => !alive(main));
+  await until("the app to quit", Infinity, () => !alive(main), t.signal);
   t.diagnostic(`the app quit ${Date.now() - askedAt} ms after it was asked`);
 }
 
@@ -1418,7 +1440,7 @@ test("Settings Display zoom controls clamp between 75% and 150%, step on 10% gri
   await quit(t, app2, await mainPid(app2));
 });
 
-test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS }, async (t) => {
+test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-hub-");
   const env = scratch(root);
   const app1 = await launch(root, env);
@@ -1593,6 +1615,12 @@ function programStandIns(root: string, env: NodeJS.ProcessEnv) {
 const CLAUDE_CHECK_MS = CHECK_TIMEOUT_MS + 2 * STOP_CONFIRM_MS;
 const ROUTES_CHECK_MS = CLAUDE_CHECK_MS + 30_000;
 
+// Waits up to the timeout for what should show, failing at once with the panel's error when that shows first.
+async function shownUnlessFailed(shown: Locator, failed: Locator, timeout: number): Promise<void> {
+  await shown.or(failed).first().waitFor({ timeout });
+  if (await failed.count()) assert.fail(`the panel showed an error: ${await failed.first().innerText()}`);
+}
+
 // The split Send button's menu, each route row as "label: state" with "(off)" when it cannot be picked, then Escape
 // to close it.
 async function sendMenu(page: Page): Promise<string[]> {
@@ -1661,8 +1689,8 @@ test("quitting during a Send to Claude Code started from the request card stops 
 // disconnects and connects Codex with its sign-in link shown as text, and says whether Claude Code and Antigravity
 // are found and signed in. The programs are stand-ins, so no real model or sign-in is used.
 // Each of its six Claude Code checks, four for the routes and one for each Send, may wait out Claude Code's own check
-// limit and its stop on a busy PC.
-test("the window sends a mix request to Claude Code, cancels a Send, keeps Antigravity off reviews, and disconnects and connects Codex in Settings", { timeout: 300_000 + 6 * CLAUDE_CHECK_MS }, async (t) => {
+// limit and its stop on a busy PC, and Disconnect may first wait out the sign-in lock's own limit.
+test("the window sends a mix request to Claude Code, cancels a Send, keeps Antigravity off reviews, and disconnects and connects Codex in Settings", { timeout: 300_000 + 6 * CLAUDE_CHECK_MS + LOCK_WAIT_MS + 7 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const programs = programStandIns(root, env);
@@ -1772,9 +1800,13 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await section.scrollIntoViewIfNeeded();
   await shot(page, "settings-ai-connections");
 
+  // Disconnect removes the sign-in under its lock, which it may wait for up to the lock's own limit, and only then checks
+  // the routes again, showing a status row until they come; each step has its own bound and ends on the panel's error.
+  const failed = messages.locator(".error").or(section.locator("p.text-destructive-foreground"));
   await row("Codex").getByRole("button", { name: "Disconnect" }).click();
-  await row("Codex").getByRole("button", { name: "Connect", exact: true }).waitFor({ timeout: ROUTES_CHECK_MS });
+  await shownUnlessFailed(section.getByRole("status").or(row("Codex").getByRole("button", { name: "Connect", exact: true })), failed, LOCK_WAIT_MS + 30_000);
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false, "Disconnect removed the saved sign-in");
+  await shownUnlessFailed(row("Codex").getByRole("button", { name: "Connect", exact: true }), failed, ROUTES_CHECK_MS);
   await row("Codex").getByRole("button", { name: "Connect", exact: true }).click();
   const signIn = page.locator('[aria-label="Codex sign-in"]');
   await signIn.waitFor();
