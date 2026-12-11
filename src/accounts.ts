@@ -30,8 +30,6 @@ export interface AccountSummary {
   expires: number;
 }
 
-// A claim on a sign-in's lock is made before its wait starts, so a claim that gives up waiting is never removed
-// sooner than this long after it was made.
 export const LOCK_WAIT_MS = 60_000;
 const LOCK_POLL_MS = 50;
 
