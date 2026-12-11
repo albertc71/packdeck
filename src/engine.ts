@@ -1193,7 +1193,11 @@ export function openEngine(options: EngineOptions) {
     removeCustomSkillRoot: (...args: Parameters<typeof engine.removeCustomSkillRoot>) => withWriteLock(options.home, () => engine.removeCustomSkillRoot(...args)),
     setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => withWriteLock(options.home, () => engine.setSingleSkillSwitch(...args)),
     setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => withWriteLock(options.home, () => engine.setBatchLibrarySwitch(...args)),
-    restore: () => withWriteLock(options.home, () => engine.restore()),
+    restore: () => {
+      let trouble: string | null = null;
+      const notices = withWriteLock(options.home, () => engine.restore(), undefined, (error) => { trouble = error instanceof Error ? error.message : String(error); });
+      return trouble === null ? notices : [...notices, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`];
+    },
     stageMix: (...args: Parameters<typeof engine.stageMix>) => draftStep("stage the mix", () => engine.stageMix(...args)),
     stageFolder: (...args: Parameters<typeof engine.stageFolder>) => draftStep("stage the folder", () => engine.stageFolder(...args)),
     stageBuild: (...args: Parameters<typeof engine.stageBuild>) => draftStep("stage the build", () => engine.stageBuild(...args)),
@@ -1210,7 +1214,7 @@ export function openEngine(options: EngineOptions) {
       undo: (...args: Parameters<typeof engine.plugins.undo>) => withWriteLock(options.home, () => engine.plugins.undo(...args)),
     },
     allowPart: (...args: Parameters<typeof engine.allowPart>) => withWriteLock(options.home, () => engine.allowPart(...args)),
-    denyPart: (...args: Parameters<typeof engine.denyPart>) => withWriteLock(options.home, () => engine.denyPart(...args)),
+    denyPart: (...args: Parameters<typeof engine.denyPart>) => withWriteLock(options.home, () => engine.denyPart(...args), undefined, () => undefined),
   };
 }
 
