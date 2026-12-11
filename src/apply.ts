@@ -100,7 +100,7 @@ export function apply(
       const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
         ? releasePlugins(edit, writeOptions.homes, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange)
         : [];
-      codexPlace = writeAgentSettings(edit, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok);
+      codexPlace = writeAgentSettings(home, edit, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok);
       rememberHomes(state, options.homes);
       saveState(home, state);
       return released;
@@ -770,7 +770,7 @@ export function profileSettingsChecker(home: string, options: ApplyOptions, swit
     const gemini = placeKey(options.homes.gemini);
     const mayChange = (slug: string) => foreignAntigravityCopy(options.homes.gemini, gemini, state, slug) === null;
     if (previousProfiles) releasePlugins(edit, options.homes, state, previousProfiles, profiles, state.takeovers, single, single, mayChange);
-    writeAgentSettings(edit, options, state, profiles, packs, path.join(home, "generated", "marketplace"), state.takeovers, switches, single, mayChange);
+    writeAgentSettings(home, edit, options, state, profiles, packs, path.join(home, "generated", "marketplace"), state.takeovers, switches, single, mayChange);
     journal = state;
     texts = draft;
   };
@@ -2970,6 +2970,7 @@ function piSkillEntries(text: string): string[] {
 }
 
 function writeAgentSettings(
+  home: string,
   edit: EditAgentSettings,
   options: ApplyOptions,
   state: StateFile,
@@ -2980,14 +2981,15 @@ function writeAgentSettings(
   switches: SkillSwitch[],
   singleSkillSwitch: boolean,
   mayChange: (slug: string) => boolean,
-  grok: GrokChanges,
+  // Absent when a whole-set check only drafts the settings: Grok Build publishes plugin folders on disk, which a check never does.
+  grok?: GrokChanges,
 ): string {
   const claudeSettings = path.join(options.homes.claude, "settings.json");
   const codex = path.join(options.homes.codex, "config.toml");
   const gemini = path.join(options.homes.gemini, "config.json");
   const geminiSkills = path.join(options.homes.gemini, "skills.json");
   const routed = routeSwitches(switches, packs, options.homes);
-  grok.notices.push(...routed.grok.held.map((name) => `Packdeck did not switch ${name} off for Grok Build: another skill with that name is in a folder Grok Build reads, and Grok Build's switch is by name`));
+  grok?.notices.push(...routed.grok.held.map((name) => `Packdeck did not switch ${name} off for Grok Build: another skill with that name is in a folder Grok Build reads, and Grok Build's switch is by name`));
 
   edit(claudeSettings, (text, place) => {
     let next = rememberClaudeMarketplace(state, place, text, marketplace);
@@ -3051,7 +3053,7 @@ function writeAgentSettings(
   // Pi switches a skill off with a "-<folder>" entry in its settings.json skills list.
   const piSettings = options.homes.pi ? path.join(options.homes.pi, "settings.json") : null;
   if (piSettings && (routed.pi.off.length > 0 || routed.pi.on.length > 0)) {
-    editOwned(home, state, piSettings, options, (text, place) => {
+    edit(piSettings, (text, place) => {
       // The reader matches a folder however its entry is spelled, so switching on removes the spelling it matched.
       const entries = piSkillEntries(text);
       const spelled = (dir: string) => entries.filter((entry) => entry.startsWith("-") && normalizePath(entry.slice(1)) === normalizePath(dir));
@@ -3067,7 +3069,7 @@ function writeAgentSettings(
   const grokWanted = grokHere
     ? routed.grok
     : { ...routed.grok, off: routed.grok.off.filter((name) => !routed.grok.library.includes(name)), on: routed.grok.on.filter((name) => !routed.grok.library.includes(name)) };
-  if (grokHere || grokWanted.off.length > 0 || grokWanted.on.length > 0) {
+  if (grok && (grokHere || grokWanted.off.length > 0 || grokWanted.on.length > 0)) {
     const synced = grokHere ? syncGrokPlugins(home, options, state, profiles, grok) : { enabled: new Map<string, boolean>(), notices: [] as string[] };
     grok.notices.push(...synced.notices);
     grokSettings(home, state, options, synced.enabled, grokWanted, grok);
