@@ -10,7 +10,7 @@ import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
-import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
+import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, withPluginWrites, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, editTomlStringArray, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -1755,6 +1755,19 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
         return [];
       }
     });
+}
+
+// After a rollback finished with yeses withdrawn meanwhile, the generated plugins and the Grok Build folders it put back
+// are made to hold only what the yeses now standing permit, before anything reads them.
+export function refreshAfterWithdrawal(home: string, options: ApplyOptions): void {
+  withPluginWrites(home, () => {
+    refreshUndoPlugins(home, home);
+    if (!fs.existsSync(options.homes.grok)) return;
+    const state = loadState(home);
+    const changes: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
+    for (const profile of loadProfiles(home)) if (profile.on) publishGrokPlugin(home, options, state, pluginSlug(profile.name), changes);
+    if (changes.changed) saveState(home, state);
+  });
 }
 
 // Undo prepares the saved tree outside the marketplace. Its executable payload is compared to the output that today's
