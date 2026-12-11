@@ -931,18 +931,22 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       const generated = generatedFor(item);
       const via = verifiedGenerated.find(({ root }) => path.relative(root, generated).split(path.sep)[0] !== "..");
       if (via) return pluginExpectedDigest(path.join(via.copy, path.relative(via.root, generated)));
+      // The generated folder was not restored, so it must still be what History recorded: the plugin is read, then the
+      // whole folder, then the plugin again, and a change between the reads shows in one of them.
       const whole = entry.targets.find((target) => target.path === path.join(home, "generated"));
-      if (whole && digest(whole.path) === whole.after) return digest(generated);
+      const first = digest(generated);
+      if (whole && digest(whole.path) === whole.after && digest(generated) === first) return first;
       throw new PackdeckError(`the generated plugin for ${item.path} could not be verified`);
     };
     // What Undo installed for each Grok folder: the digest of the verified source and the identity of the staged folder,
     // which the replacement keeps, so ownership is recorded for that folder and no other.
     const installed = new Map<string, { digest: string; custody: { identity: string; hash: string } | null }>();
-    putBack(entry.targets, copies, (item) => !changed(item) || item.grokCopy !== true || (item.before !== "-" && digest(generatedFor(item)) === "-"), (item, copy, staged) => {
+    putBack(entry.targets, copies, (item) => !changed(item) || item.grokCopy !== true || (item.before !== "-" && verifiedFor(item) === "-"), (item, copy, staged) => {
       if (item.before === "-") return undefined;
       const verified = verifiedFor(item);
       const source = verified === item.before ? copy : generatedFor(item);
       const checked = source === copy ? item.before : verified;
+      if (digest(source) !== checked) throw new PackdeckError(`the plugin for ${item.path} changed after Undo checked it`);
       fs.cpSync(source, staged, { recursive: true, verbatimSymlinks: true });
       if (digest(staged) !== checked) throw new PackdeckError(`the plugin for ${item.path} changed while Undo copied it`);
       installed.set(item.path, { digest: checked, custody: host.grokCustody(staged).custody });

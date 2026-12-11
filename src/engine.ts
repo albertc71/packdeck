@@ -55,7 +55,7 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation } from "./plugins.ts";
-import { onWithdrawnRecovery, pluginWriteActive, releasePluginRecovery, replacePluginPath } from "./plugin-writes.ts";
+import { onWithdrawnRecovery, pluginWriteActive, releasePluginRecovery, replacePluginPath, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { setPromptCopies } from "./prompts.ts";
@@ -1216,8 +1216,9 @@ export function openEngine(options: EngineOptions) {
     setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => withWriteLock(options.home, () => engine.setBatchLibrarySwitch(...args)),
     restore: () => {
       let trouble: string | null = null;
+      takeRecoveryNotes();
       const notices = withWriteLock(options.home, () => engine.restore(), undefined, (error) => { trouble = error instanceof Error ? error.message : String(error); });
-      return trouble === null ? notices : [...notices, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`];
+      return [...notices, ...recoveryNoticeLines(), ...(trouble === null ? [] : [`Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`])];
     },
     stageMix: (...args: Parameters<typeof engine.stageMix>) => draftStep("stage the mix", () => engine.stageMix(...args)),
     stageFolder: (...args: Parameters<typeof engine.stageFolder>) => draftStep("stage the folder", () => engine.stageFolder(...args)),
@@ -1231,16 +1232,33 @@ export function openEngine(options: EngineOptions) {
     check: (...args: Parameters<typeof engine.check>) => draftStep("check the draft", () => engine.check(...args)),
     plugins: {
       ...engine.plugins,
-      apply: (...args: Parameters<typeof engine.plugins.apply>) => withWriteLock(options.home, () => engine.plugins.apply(...args)),
-      undo: (...args: Parameters<typeof engine.plugins.undo>) => withWriteLock(options.home, () => engine.plugins.undo(...args)),
+      apply: (...args: Parameters<typeof engine.plugins.apply>) => withRecoveryNotes(() => withWriteLock(options.home, () => engine.plugins.apply(...args))),
+      undo: (...args: Parameters<typeof engine.plugins.undo>) => withRecoveryNotes(() => withWriteLock(options.home, () => engine.plugins.undo(...args))),
     },
     allowPart: (...args: Parameters<typeof engine.allowPart>) => withWriteLock(options.home, () => engine.allowPart(...args)),
-    denyPart: (...args: Parameters<typeof engine.denyPart>) => withWriteLock(options.home, () => engine.denyPart(...args), undefined, () => undefined),
+    denyPart: (...args: Parameters<typeof engine.denyPart>) => {
+      let trouble: string | null = null;
+      const result = withRecoveryNotes(() => withWriteLock(options.home, () => engine.denyPart(...args), undefined, (error) => { trouble = error instanceof Error ? error.message : String(error); }));
+      return trouble === null ? result : { ...result, effects: [...result.effects, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`] };
+    },
   };
 }
 
 function record(write: () => unknown): void {
   try { write(); } catch { /* see engine.threads: a thread write never changes a step's result */ }
+}
+
+// What recovery finished but had to leave as it was, said beside the result of the operation that ran it. A refusal that keeps
+// the record pending is a different case and is reported where the operation can carry on past it.
+function recoveryNoticeLines(): string[] {
+  return takeRecoveryNotes().map((note) => `Packdeck finished an interrupted plugin write. ${note}`);
+}
+
+function withRecoveryNotes<R extends { effects: string[] }>(run: () => R): R {
+  takeRecoveryNotes();
+  const result = run();
+  const lines = recoveryNoticeLines();
+  return lines.length === 0 ? result : { ...result, effects: [...result.effects, ...lines] };
 }
 
 const LOCK_WARNING = "Packdeck could not finish releasing its write lock; the next Packdeck write tries again";

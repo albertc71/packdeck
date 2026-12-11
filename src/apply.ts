@@ -1762,7 +1762,8 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
 // recovery's own recorded write and touches only a plugin whose own parts record shows Packdeck wrote it, and a Grok Build
 // folder Packdeck still holds custody of; anything else is left as it is and named in what it returns.
 export function refreshAfterWithdrawal(home: string, options: ApplyOptions): string[] {
-  const left = refreshUndoPlugins(home, home, true).filter((effect) => effect.startsWith("Packdeck left "));
+  const unverified = new Set<string>();
+  const left = refreshUndoPlugins(home, home, true, unverified).filter((effect) => effect.startsWith("Packdeck left "));
   if (!fs.existsSync(options.homes.grok)) return left;
   const state = loadState(home);
   const changes: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
@@ -1770,7 +1771,8 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions): str
   if ("refusal" in checked) return [...left, `Packdeck left Grok Build's plugin folders as they are: ${checked.refusal}`];
   for (const profile of loadProfiles(home)) {
     const slug = pluginSlug(profile.name);
-    if (!profile.on || !pathExists(path.join(checked.folder, slug))) continue;
+    // A folder is copied only from a generated plugin this pass checked or rebuilt from the yeses that stand.
+    if (!profile.on || unverified.has(slug) || !pathExists(path.join(checked.folder, slug))) continue;
     const refused = publishGrokPlugin(home, options, state, slug, changes);
     if (refused) left.push(refused);
   }
@@ -1780,7 +1782,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions): str
 
 // Undo prepares the saved tree outside the marketplace. Its executable payload is compared to the output that today's
 // approvals permit, even when no ledger entry changed during the set.
-export function refreshUndoPlugins(home: string, output: string, managedOnly = false): string[] {
+export function refreshUndoPlugins(home: string, output: string, managedOnly = false, left?: Set<string>): string[] {
   const plugins = path.join(output, "generated", "marketplace", "plugins");
   if (missingPlainly(plugins, output)) return [];
   const check = plainUnder(output);
@@ -1818,8 +1820,11 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
         recorded = Array.isArray(parts) && parts.every((part) => standing.has(`${part.id}\0${part.hash}`));
       } catch { recorded = false; }
     }
-    if (managedOnly && !wrote) {
+    // A parts list only describes payload; the folder is Packdeck's when it is the one its published record names, with the
+    // contents that record lists.
+    if (managedOnly && !(wrote && publishedAsWritten(output, slot.name, folder, check))) {
       effects.push(`Packdeck left ${folder} as it is: nothing shows Packdeck wrote it`);
+      left?.add(slot.name);
       continue;
     }
     if (recorded && unexpectedPayload(readPayload(source), readPayload(filesSource(expected))).length === 0) continue;
@@ -2123,6 +2128,19 @@ function plainUnder(home: string): (place: string) => void {
   return (place) => {
     if (base === null || !(missingPlainly(place, base) || routeLeaf(place, base) !== null)) throw new PackdeckError(`${place} is reached through a link or could not be checked`);
   };
+}
+
+// Whether the folder is the very one Packdeck's record for the plugin names, holding what that record lists.
+function publishedAsWritten(home: string, slug: string, folder: string, check: (place: string) => void): boolean {
+  try {
+    const record = loadPublished(home, slug, check);
+    const stat = fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false });
+    if (record === null || stat === undefined || !sameInstance(record.instance, stat)) return false;
+    checkPublished(folder, record, check, new Map(), []);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // The record's text, the same for every record with the same content.

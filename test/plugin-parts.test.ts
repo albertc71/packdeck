@@ -2505,7 +2505,7 @@ test("Undo refuses a Grok Build plugin whose generated source was edited after U
     rename(from, to);
     if (String(to) === generated) fs.writeFileSync(path.join(generated, "marketplace", "plugins", "pd-work", "edited-outside.txt"), "not approved\n");
   });
-  assert.throws(() => engine.plugins.undo(set.id), /changed while Undo copied it|could not be verified/);
+  assert.throws(() => engine.plugins.undo(set.id), /changed while Undo copied it|changed after Undo checked it|could not be verified/);
   t.mock.restoreAll();
   assert.equal(fs.existsSync(path.join(folder, "edited-outside.txt")), false, "the edited plugin never reached Grok Build");
 });
@@ -2519,12 +2519,17 @@ test("a rebuild that fails after recovery stays pending until it finishes, and l
   const stranger = path.join(homes.packdeck, "generated", "marketplace", "plugins", "someone-elses");
   fs.mkdirSync(stranger, { recursive: true });
   fs.writeFileSync(path.join(stranger, "plugin.json"), '{"name":"someone-elses"}\n');
+  // A copy of a former Packdeck plugin: its parts list is Packdeck's own, but nothing published it as Packdeck's.
+  fs.writeFileSync(path.join(stranger, ".mcp.json"), "{}\n");
+  fs.writeFileSync(path.join(stranger, ".packdeck-parts.json"), JSON.stringify({ parts: [{ id: "gone", hash: "gone" }] }));
   const ledger = path.join(homes.packdeck, "approvals.json");
-  const blocked = { ledger: true, rebuild: true };
+  const blocked = { ledger: true, rebuild: true, commit: false };
+  const pending = path.join(homes.packdeck, ".plugin-write.json");
   const rename = fs.renameSync;
   t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
     if (blocked.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
     if (!blocked.ledger && blocked.rebuild && String(to).startsWith(plugin)) throw new Error("could not rebuild the plugin");
+    if (blocked.commit && String(to) === pending && fs.readFileSync(String(from), "utf8").includes('"phase":"committed"')) throw new Error("could not save the commit");
     return rename(from, to);
   });
   assert.throws(() => withPluginWrites(homes.packdeck, () => {
@@ -2540,14 +2545,98 @@ test("a rebuild that fails after recovery stays pending until it finishes, and l
   engine.denyPart(id);
   blocked.ledger = false;
   assert.throws(() => engine.createProfile("Other"), /could not rebuild the plugin/);
-  const pending = path.join(homes.packdeck, ".plugin-write.json");
   assert.equal(JSON.parse(fs.readFileSync(pending, "utf8")).refresh, true, "the rebuild is still owed");
+  assert.equal(fs.readFileSync(ledger, "utf8").includes(id), false, "the withdrawn yes stays off the ledger meanwhile");
   blocked.rebuild = false;
-  engine.createProfile("Other");
+  blocked.commit = true;
+  assert.throws(() => engine.createProfile("Other"), /could not save the commit/);
+  assert.equal(JSON.parse(fs.readFileSync(pending, "utf8")).refresh, true, "a commit that could not be saved leaves the rebuild owed");
+  blocked.commit = false;
+  const done = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
   t.mock.restoreAll();
+  assert.match(done.effects.join("\n"), /Packdeck finished an interrupted plugin write\. Packdeck left .*someone-elses.* nothing shows Packdeck wrote it/);
   assert.equal(fs.existsSync(pending), false);
   assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false, "the part is out of the plugin once the rebuild finishes");
   assert.equal(fs.readFileSync(path.join(stranger, "plugin.json"), "utf8"), '{"name":"someone-elses"}\n', "a folder Packdeck did not write is left alone");
+  assert.ok(fs.existsSync(path.join(stranger, ".mcp.json")), "its tool server is still there too");
+});
+
+// Intent: the owned Grok Build folder an interrupted write put back is rebuilt without a withdrawn part too, and the ledger,
+// the generated plugin and that folder are each observed after a refusal and after the retry.
+test("an interrupted write's owned Grok Build folder is rebuilt without a withdrawn part once the retry finishes", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  const folder = path.join(homes.grok, "plugins", "pd-work");
+  engine.off("Work");
+  fs.mkdirSync(homes.grok, { recursive: true });
+  engine.allowPart(id, notes().hash);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  assert.ok(fs.existsSync(path.join(folder, ".mcp.json")), "Grok Build holds the server while it has a yes");
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const pending = path.join(homes.packdeck, ".plugin-write.json");
+  const blocked = { ledger: true, grok: true };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    if (!blocked.ledger && blocked.grok && String(to) === folder) throw new Error("could not rebuild the Grok Build folder");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    const next = path.join(homes.grok, "plugins", ".next-copy");
+    fs.cpSync(folder, next, { recursive: true });
+    fs.writeFileSync(path.join(next, "later.txt"), "written by the interrupted set\n");
+    replacePluginPath(folder, next, { expected: writeDigest(folder) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  blocked.ledger = false;
+  assert.throws(() => engine.createProfile("Other"), /could not rebuild the Grok Build folder/);
+  assert.equal(JSON.parse(fs.readFileSync(pending, "utf8")).refresh, true, "the rebuild is still owed after the refusal");
+  assert.equal(fs.readFileSync(ledger, "utf8").includes(id), false, "the ledger stays without the yes");
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false, "the generated plugin was rebuilt before the Grok folder was reached");
+  blocked.grok = false;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.existsSync(path.join(folder, ".mcp.json")), false, "the owned Grok Build folder is out of the part too");
+  assert.equal(fs.existsSync(path.join(folder, "later.txt")), false);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  assert.equal(fs.existsSync(folder), false, "the rebuilt folder is still Packdeck's to remove");
+});
+
+// Intent: a Grok Build folder is never copied from a generated plugin the rebuild could not show Packdeck published.
+test("the rebuild after a withdrawal does not copy a generated plugin it left alone into Grok Build", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  const folder = path.join(homes.grok, "plugins", "pd-work");
+  engine.off("Work");
+  fs.mkdirSync(homes.grok, { recursive: true });
+  engine.allowPart(id, notes().hash);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  fs.rmSync(path.join(homes.packdeck, "generated", "published", "pd-work.json"));
+  fs.writeFileSync(path.join(plugin, "foreign.txt"), "put here by someone else\n");
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const blocked = { on: true };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.on && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  blocked.on = false;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.ok(fs.existsSync(path.join(plugin, "foreign.txt")), "the generated plugin nothing shows Packdeck wrote is left as it is");
+  assert.equal(fs.existsSync(path.join(folder, "foreign.txt")), false, "and never copied into Grok Build");
 });
 
 // The stopped setting belongs to the replacement now, even when the replacement has no executable parts.

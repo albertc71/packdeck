@@ -725,6 +725,17 @@ test("finishing an interrupted write's ledger survives a stop after its recovery
   assert.throws(() => recoverPluginWrites(second.home), /changed while Packdeck finished/);
   assert.equal(fs.readFileSync(second.ledger, "utf8"), '{"version":1,"approvals":[]} ', "the edit made meanwhile is kept");
   assert.ok(fs.existsSync(path.join(second.home, ".plugin-write.json")));
+  t.mock.restoreAll();
+  // A yes withdrawn after the ledger was already merged, and before the stopped cleanup finished, is still taken out.
+  const third = interrupted();
+  assert.equal(releasePluginRecovery(third.home, third.ledger, ["a"]), true);
+  third.state.blocked = false;
+  third.state.stopAtLastSave = true;
+  assert.throws(() => recoverPluginWrites(third.home), /stopped/);
+  assert.equal(releasePluginRecovery(third.home, third.ledger, ["b"]), true, "the yes still on record can be withdrawn after the merge");
+  third.state.stopAtLastSave = false;
+  recoverPluginWrites(third.home);
+  assert.deepEqual(loadApprovals(third.home).map((item) => item.id), [], "both withdrawn yeses stay off");
 });
 
 // Intent: the same rule through Parts deny and Restore, the entry points a person uses.
