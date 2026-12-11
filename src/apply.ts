@@ -334,7 +334,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   // that cannot be read can bring a part back with a later switch; Claude Code loads Packdeck's plugins where they are,
   // so every hook and tool server leaves them next. Both touch only Packdeck's own home, so they come before the Grok
   // refusals, which stop only the agents' settings and copies.
-  saveApprovals(home, []);
+  saveApprovals(home, [], "all");
   // Every file the cleanup depends on is read now, under the write lock, so a file that became unreadable after
   // Packdeck opened is found before anything else is changed.
   const read = <T>(what: string, load: () => T): T => {

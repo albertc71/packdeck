@@ -46,7 +46,7 @@ export function checkWriteRoute(file: string): void {
   }
 }
 
-type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; released?: true; returnTo?: string; disposing?: Partial<Record<"backup" | "discard", string>> };
+type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; withdrawn?: string[] | "all"; returnTo?: string; disposing?: Partial<Record<"backup" | "discard", string>> };
 
 function node(file: string): string | null {
   const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
@@ -195,30 +195,57 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   for (const [root, tree] of updates) current.expected.set(root, tree);
 }
 
-// An explicit withdrawal of a yes outside the interrupted write that left recovery pending. Recovery then leaves that
-// file as the withdrawal wrote it, even when its bytes match what the interrupted write left, so a yes taken back
-// never returns without a new one. The recovery copy is still retired in the ordinary way.
-export function releasePluginRecovery(home: string, file: string): void {
-  if (current) return;
+type Ledger = { version?: number; approvals?: { id: string }[] };
+
+function readLedger(file: string): Ledger | null {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8")) as Ledger;
+  } catch {
+    return null;
+  }
+}
+
+// An explicit withdrawal of yeses outside the interrupted write that left recovery pending, recorded before the ledger
+// is changed so that a stop in between cannot let recovery mistake the withdrawal for the write's own change. Recovery
+// then leaves the ledger without these yeses, even when its bytes match what the interrupted write left, so a yes taken
+// back never returns without a new one; the write's other yeses are still put back. Returns whether a pending yes was
+// withdrawn: "all" withdraws every yes, a list only those ids.
+export function releasePluginRecovery(home: string, file: string, ids: string[] | "all"): boolean {
+  if (current) return false;
   home = fs.realpathSync.native(home);
   const place = pendingPath(home);
   const info = stat(place);
-  if (!info?.isFile()) return;
+  if (!info?.isFile()) return false;
   let pending: Pending;
   try {
     pending = JSON.parse(fs.readFileSync(place, "utf8")) as Pending;
   } catch {
-    return;
+    return false;
   }
   const target = path.resolve(file);
   let marked = false;
   for (const step of pending.steps ?? []) {
-    if (path.resolve(step.file) === target && !step.released) {
-      step.released = true;
-      marked = true;
-    }
+    if (path.resolve(step.file) !== target) continue;
+    const held = new Set((readLedger(step.backup)?.approvals ?? []).map((approval) => approval.id));
+    const wanted = ids === "all" ? "all" : ids.filter((id) => held.has(id));
+    if (wanted !== "all" && wanted.length === 0) continue;
+    step.withdrawn = wanted === "all" || step.withdrawn === "all" ? "all" : [...new Set([...(step.withdrawn ?? []), ...wanted])];
+    marked = true;
   }
   if (marked) save(home, pending);
+  return marked;
+}
+
+// Puts back the interrupted write's ledger without the yeses withdrawn since: the ledger as it stands now plus the saved
+// one's yeses that were not withdrawn.
+function restoreLedger(step: Step): void {
+  const withdrawn = new Set(step.withdrawn === "all" ? [] : step.withdrawn ?? []);
+  const live = readLedger(step.file)?.approvals ?? [];
+  const saved = (readLedger(step.backup)?.approvals ?? []).filter((approval) => !withdrawn.has(approval.id) && !live.some((item) => item.id === approval.id));
+  const staged = `${step.file}.${randomUUID()}.merge`;
+  checkWriteRoute(step.file);
+  fs.writeFileSync(staged, JSON.stringify({ version: 1, approvals: [...saved, ...live] }, null, 2) + "\n", { flag: "wx" });
+  fs.renameSync(staged, step.file);
 }
 
 export function ensurePluginDirectory(directory: string): void {
@@ -297,7 +324,9 @@ export function recoverPluginWrites(home: string): void {
     const ordinary = /^\.plugin-backup-[0-9a-f-]{36}$/.test(path.basename(step.backup)) && [home, path.dirname(step.file)].some((root) => samePath(path.dirname(step.backup), root));
     if (!path.isAbsolute(step.file) || !(step.retain ? historyCopy(step.backup) : ordinary) || (step.returnTo !== undefined && !historyCopy(step.returnTo))) throw new Error("Packdeck cannot locate a pending plugin recovery copy");
     const record = () => save(home, pending);
-    if (pending.phase === "writing" && !step.released) restore(step, record);
+    if (pending.phase === "writing" && step.withdrawn === "all") { /* the ledger stays as the withdrawal left it */ }
+    else if (pending.phase === "writing" && step.withdrawn) restoreLedger(step);
+    else if (pending.phase === "writing") restore(step, record);
     if (!(pending.phase === "committed" && step.retain)) dispose(step, "backup", record);
     if (step.phase === "restoring") dispose(step, "discard", record);
     pending.steps.pop();

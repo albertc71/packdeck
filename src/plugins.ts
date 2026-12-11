@@ -798,6 +798,12 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
   const restored: string[] = [];
   let profiles: string | null | undefined;
   for (const [index, item] of entry.targets.entries()) {
+    // A Grok folder a set switched off and on again can hold its old bytes under a new identity: Undo leaves its contents
+    // but still binds its ownership record, so it must be the folder Packdeck published.
+    if (item.grokCopy === true && !changed(item) && item.before !== "-") {
+      const notOwned = grokNotOwned(host, item);
+      if (notOwned) return notOwned;
+    }
     if (!changed(item)) continue;
     checkWriteRoute(item.path);
     const copy = savedCopy(copies, item, index);
@@ -820,7 +826,7 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
 // Undo touches a Grok Build folder only while it is still the one Packdeck published: the recorded identity and bytes,
 // as ordinary switching requires, not bytes alone, so a folder someone else put there is left as it is.
 function grokNotOwned(host: Host, item: Saved): string | null {
-  if (item.after === "-" || item.after === undefined) return null;
+  if (item.after === "-") return null;
   const { custody, recorded } = host.grokCustody(item.path);
   if (recorded && custody && recorded.identity === custody.identity && recorded.hash === custody.hash) return null;
   return `${item.path} is no longer the Grok Build plugin folder Packdeck published, so Undo leaves it alone and writes nothing`;
@@ -828,15 +834,14 @@ function grokNotOwned(host: Host, item: Saved): string | null {
 
 // A restored Grok folder is a new copy, so its ownership record takes the folder's identity as it stands; a folder that
 // is gone loses its record.
-function withGrokCustody(text: string | null, folders: Saved[], host: Host): string | undefined {
-  if (text === null || folders.length === 0) return undefined;
+function withGrokCustody(text: string | null, folders: Map<string, { key: string; custody: { identity: string; hash: string } | null }>): string | undefined {
+  if (text === null || folders.size === 0) return undefined;
   const state = JSON.parse(text) as StateFile;
   let touched = false;
-  for (const folder of folders) {
-    const { key, custody } = host.grokCustody(folder.path);
+  for (const { key, custody } of folders.values()) {
     if (!state.grokPlugins?.[key]) continue;
     touched = true;
-    // Undo put only bytes Packdeck itself generated into the folder, so the folder is Packdeck's under its new identity.
+    // The identity is the one read right after Undo installed the checked bytes, or the verified owned folder it left in place.
     if (custody) state.grokPlugins = { ...state.grokPlugins, [key]: custody };
     else {
       const { [key]: _gone, ...rest } = state.grokPlugins ?? {};
@@ -903,14 +908,36 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     // generated plugin Undo has just checked or rebuilt from the yeses now standing, and otherwise as that rebuilt
     // plugin, so a withdrawn hook or tool server is never given back; a plugin whose profile is gone stays out.
     const generatedFor = (item: Saved) => path.join(home, "generated", "marketplace", "plugins", path.basename(item.path));
+    const expectedGrok = new Map<string, string>();
     putBack(entry.targets, copies, (item) => !changed(item) || item.grokCopy !== true || (item.before !== "-" && digest(generatedFor(item)) === "-"), (item, copy, staged) => {
-      if (item.before === "-" || digest(generatedFor(item)) === digest(copy)) return undefined;
+      if (item.before === "-") return undefined;
+      const checked = digest(generatedFor(item));
+      if (checked === digest(copy)) {
+        expectedGrok.set(item.path, item.before);
+        return undefined;
+      }
       fs.cpSync(generatedFor(item), staged, { recursive: true, verbatimSymlinks: true });
+      // The rebuilt copy is the checked generated plugin and nothing that changed since it was read.
+      if (digest(staged) !== checked) throw new PackdeckError(`the generated plugin for ${item.path} changed while Undo copied it`);
+      expectedGrok.set(item.path, checked);
       return staged;
     }, (item) => {
       const refused = grokNotOwned(host, item);
       if (refused) throw new PackdeckError(refused);
     });
+    // What each Grok folder Undo leaves behind is, with the identity the ownership record must bind to.
+    const grokBound = new Map<string, { key: string; custody: { identity: string; hash: string } | null }>();
+    for (const item of entry.targets) {
+      if (item.grokCopy !== true || item.before === "-") continue;
+      if (!changed(item)) {
+        const refused = grokNotOwned(host, item);
+        if (refused) throw new PackdeckError(refused);
+      } else if (expectedGrok.has(item.path) && digest(item.path) !== expectedGrok.get(item.path)) {
+        throw new PackdeckError(`${item.path} is not the plugin Undo installed`);
+      }
+      const { key, custody } = host.grokCustody(item.path);
+      grokBound.set(item.path, { key, custody });
+    }
     putBack(entry.targets, copies, (item) => !changed(item) || !item.agentSettings, (item, copy, staged) => {
       const checked = host.safeUndoAgentSettings(item.agentSettings!, item.path, item.before === "-" ? "" : fs.readFileSync(copy, "utf8"));
       if (checked.held.length === 0) return undefined;
@@ -926,7 +953,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       if (item.journal) {
         const restored = restoreJournal(item.before === "-" ? null : copy, ownership);
         const base = restored ?? (item.before === "-" ? null : fs.readFileSync(copy, "utf8"));
-        const text = withGrokCustody(base, entry.targets.filter((target) => changed(target) && target.grokCopy === true && target.before !== "-"), host) ?? restored;
+        const text = withGrokCustody(base, grokBound) ?? restored;
         if (text === undefined) return undefined;
         fs.writeFileSync(staged, text, { flag: "wx" });
         return staged;
