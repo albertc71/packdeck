@@ -86,7 +86,7 @@ test("the built-in registry holds the core of four and every part kind", () => {
   assert.equal(count("warning"), 11);
   assert.equal(count("route"), 4);
   assert.equal(count("prompt"), 8);
-  assert.equal(count("agent"), 6);
+  assert.equal(count("agent"), 9);
   assert.equal(new Set(all.map((plugin) => plugin.id)).size, all.length);
 });
 
@@ -809,6 +809,63 @@ test("Check refuses a Grok Build config its editor would refuse, naming the oper
   refusal(() => engine.plugins.apply(change), /refused and nothing changed/);
   assert.deepEqual(tree(dir), before);
   assert.equal(fs.existsSync(path.join(config.homes.grok, "plugins")), false, "Check publishes nothing");
+});
+
+// Intent: Undo gives back what a set changed everywhere, Grok Build's config, plugin folders and ownership record included.
+test("Undo puts a populated Grok Build home and its ownership record back byte for byte", (t) => {
+  const { dir, home, config, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  fs.mkdirSync(config.homes.grok, { recursive: true });
+  fs.writeFileSync(path.join(config.homes.grok, "config.toml"), "# grok comment stays\n[cli]\ninstaller = \"internal\"\n");
+  const before = tree(dir);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
+  const applied = tree(dir);
+  assert.ok(Object.keys(applied).some((file) => file.startsWith("grok/plugins/")), "Apply published a Grok Build plugin folder");
+  assert.ok(JSON.parse(fs.readFileSync(path.join(home, "state.json"), "utf8")).grokPlugins, "Apply recorded who owns it");
+  engine.plugins.undo();
+  assert.deepEqual(tree(dir), before);
+  assert.equal(fs.existsSync(path.join(home, "state.json")), false, "the ownership record is gone with the folder it named");
+});
+
+// Intent: Undo of a removal gives the folder back still owned by Packdeck, so switching off afterwards removes it.
+test("Undo of a Grok Build plugin removal keeps the restored folder Packdeck's own", (t) => {
+  const { dir, config, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  fs.mkdirSync(config.homes.grok, { recursive: true });
+  fs.writeFileSync(path.join(config.homes.grok, "config.toml"), "# grok comment stays\n");
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
+  const folder = path.join(config.homes.grok, "plugins", "pd-daily");
+  const published = tree(folder);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
+  assert.equal(fs.existsSync(folder), false, "switching off removed the folder");
+  engine.plugins.undo();
+  assert.deepEqual(tree(folder), published);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
+  assert.equal(fs.existsSync(folder), false, "the restored folder was still Packdeck's to remove");
+  assert.equal(fs.existsSync(path.join(dir, "grok", "plugins", "pd-daily")), false);
+});
+
+// Intent: a refusal after Grok Build's folder was published leaves that folder and its record as they were.
+test("a write refused after Grok Build's plugin folder was published takes the folder back", (t) => {
+  const { dir, config, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  fs.mkdirSync(config.homes.grok, { recursive: true });
+  fs.writeFileSync(path.join(config.homes.grok, "config.toml"), "# grok comment stays\n");
+  const before = tree(dir);
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (path.basename(String(to)) === "plugin-history.json") throw new PackdeckError("history write refused");
+    return rename(from, to);
+  });
+  refusal(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] }), /history write refused/);
+  t.mock.restoreAll();
+  assert.deepEqual(tree(dir), before);
 });
 
 test("Check refuses malformed non-Claude settings only when their editor is needed", (t) => {

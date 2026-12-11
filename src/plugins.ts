@@ -598,6 +598,8 @@ export interface Host {
   removePack(packId: string): string[];
   confirmDraft(draftId: string): string[];
   refreshUndoPlugins(output: string): string[];
+  // A published Grok Build folder as it stands now, with the key its ownership record uses.
+  grokCustody(dest: string): { key: string; custody: { identity: string; hash: string } | null };
   undoOwnership(reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies" | "agentHomes">;
   safeUndoAgentSettings(agent: NonNullable<Target["agentSettings"]>, file: string, text: string): { text: string; held: string[]; journal?: StateFile["files"][string] };
   confirmUndoAntigravitySettings(file: string, text: string): void;
@@ -813,6 +815,26 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
   return host.undoTrouble(removed, restored, profiles);
 }
 
+// A restored Grok folder is a new copy, so its ownership record takes the folder's identity as it stands; one whose bytes
+// are not the recorded ones is left unowned, so Packdeck never claims a folder it cannot show is its own.
+function withGrokCustody(text: string | null, folders: Saved[], host: Host): string | undefined {
+  if (text === null || folders.length === 0) return undefined;
+  const state = JSON.parse(text) as StateFile;
+  let touched = false;
+  for (const folder of folders) {
+    const { key, custody } = host.grokCustody(folder.path);
+    const recorded = state.grokPlugins?.[key];
+    if (!recorded) continue;
+    touched = true;
+    if (custody && custody.hash === recorded.hash) state.grokPlugins = { ...state.grokPlugins, [key]: custody };
+    else {
+      const { [key]: _gone, ...rest } = state.grokPlugins ?? {};
+      state.grokPlugins = rest;
+    }
+  }
+  return touched ? JSON.stringify(state, null, 2) + "\n" : undefined;
+}
+
 function restoreJournal(copy: string | null, native: ReturnType<Host["undoOwnership"]>): string | undefined {
   if (!native.agentHomes && Object.keys(native.files).length === 0 && Object.keys(native.antigravityCopies ?? {}).length === 0) return undefined;
   const state = copy === null ? { version: 1, files: {}, takeovers: [] } as StateFile : JSON.parse(fs.readFileSync(copy, "utf8")) as StateFile;
@@ -857,7 +879,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
   const effects: string[] = [];
   withPluginWrites(home, () => {
     const copies = path.join(folder, "before");
-    const settings = (item: Saved) => Boolean(item.journal || item.backups || item.consent || item.agentSettings);
+    const settings = (item: Saved) => Boolean(item.journal || item.backups || item.consent || item.agentSettings || item.grokCopy);
     putBack(entry.targets, copies, (item) => !changed(item) || settings(item));
     putBack(entry.targets, copies, (item) => !changed(item) || item.consent !== true, (item, copy) => {
       if (item.before === "-") return undefined;
@@ -865,6 +887,17 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       watchPluginCopy(copy, item.before);
       effects.push(...host.refreshUndoPlugins(path.dirname(copy)));
       return copy;
+    });
+    // A Grok Build folder is a copy of its generated plugin, so it comes back only while that copy still matches the
+    // generated plugin Undo has just checked or rebuilt from the yeses now standing: a folder that held a hook or tool
+    // server whose yes was taken back since is never put back, and the whole Undo is refused.
+    putBack(entry.targets, copies, (item) => !changed(item) || item.grokCopy !== true, (item, copy) => {
+      if (item.before === "-") return undefined;
+      const generated = path.join(home, "generated", "marketplace", "plugins", path.basename(item.path));
+      if (digest(generated) !== digest(copy)) {
+        throw new PackdeckError(`Undo is refused and nothing changed: the Grok Build plugin at ${item.path} no longer matches the plugin Packdeck would generate now, which can happen when a yes for a hook or tool server was taken back; switch the profile off and on instead`);
+      }
+      return undefined;
     });
     putBack(entry.targets, copies, (item) => !changed(item) || !item.agentSettings, (item, copy, staged) => {
       const checked = host.safeUndoAgentSettings(item.agentSettings!, item.path, item.before === "-" ? "" : fs.readFileSync(copy, "utf8"));
@@ -879,7 +912,9 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     });
     putBack(entry.targets, copies, (item) => !changed(item) || !(item.journal || item.backups), (item, copy, staged) => {
       if (item.journal) {
-        const text = restoreJournal(item.before === "-" ? null : copy, ownership);
+        const restored = restoreJournal(item.before === "-" ? null : copy, ownership);
+        const base = restored ?? (item.before === "-" ? null : fs.readFileSync(copy, "utf8"));
+        const text = withGrokCustody(base, entry.targets.filter((target) => changed(target) && target.grokCopy === true && target.before !== "-"), host) ?? restored;
         if (text === undefined) return undefined;
         fs.writeFileSync(staged, text, { flag: "wx" });
         return staged;

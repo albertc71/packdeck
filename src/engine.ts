@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { activeCopies, activeLine, apply, clashes, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsChecker, profileSettingsFiles, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { activeCopies, activeLine, apply, clashes, grokConfigFile, grokCustodyOf, grokPluginTargets, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsChecker, profileSettingsFiles, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
@@ -196,6 +196,12 @@ export function openEngine(options: EngineOptions) {
       add(path.join(options.home, "generated"), { consent: true });
       add(path.join(options.home, "backups"), { backups: true });
       for (const { file, agent } of profileSettingsFiles(options.homes)) agentFile(file, agent);
+      // Grok Build and Pi are written by the same profile changes, so their settings and Grok's published folders are
+      // part of the set: a late refusal puts them back, and Undo restores them.
+      agentFile(grokConfigFile(options));
+      if (options.homes.pi) agentFile(path.join(options.homes.pi, "settings.json"));
+      const names = [...loadProfiles(options.home).map((profile) => profile.name), ...operations.flatMap((op) => (op.op === "add" || op.op === "switch") && op.id.startsWith("profile:") ? [op.id.slice("profile:".length)] : [])];
+      for (const dest of grokPluginTargets(options, loadState(options.home), names)) add(dest, { grokCopy: true });
     }
     return [...targets.values()];
   };
@@ -239,6 +245,7 @@ export function openEngine(options: EngineOptions) {
       return saved.cleanupWarning ? [saved.cleanupWarning] : [];
     },
     refreshUndoPlugins: (output) => refreshUndoPlugins(options.home, output),
+    grokCustody: grokCustodyOf,
     undoOwnership: (reverting) => undoNativeOwnership(options.home, reverting),
     safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, options.homes, agent, file, text),
     confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(options.home, file, text),
