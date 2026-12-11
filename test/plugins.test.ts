@@ -793,6 +793,24 @@ test("Check refuses malformed Claude settings before an earlier operation can wr
 });
 
 // Check runs the plugin and applicable skill settings editors, not an unconditional parse of skills.json.
+// Intent: the whole-set check (the plugin list's approved spec) reaches Grok Build's settings editor too.
+test("Check refuses a Grok Build config its editor would refuse, naming the operation and writing nothing", (t) => {
+  const { dir, config, engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  const change = { operations: [{ op: "add", id: "profile:Earlier" }, { op: "switch", id: "profile:Daily", enabled: true }] };
+  fs.mkdirSync(config.homes.grok, { recursive: true });
+  fs.writeFileSync(path.join(config.homes.grok, "config.toml"), '[plugins]\nenabled = "yes"\n');
+  const before = tree(dir);
+  const check = engine.plugins.check(change);
+  assert.deepEqual(check.refusals.map(({ n }) => n), [2]);
+  assert.match(check.refusals[0].text, /config\.toml/);
+  refusal(() => engine.plugins.apply(change), /refused and nothing changed/);
+  assert.deepEqual(tree(dir), before);
+  assert.equal(fs.existsSync(path.join(config.homes.grok, "plugins")), false, "Check publishes nothing");
+});
+
 test("Check refuses malformed non-Claude settings only when their editor is needed", (t) => {
   const { dir, config, engine } = scratch(t);
   addPack(engine, "matt");
