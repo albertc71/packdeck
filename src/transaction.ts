@@ -68,7 +68,12 @@ function recoverDeadWriter(home: string, lock: string): boolean {
 
 // A write that finished keeps its result when releasing the lock fails afterwards: onReleaseTrouble then reports the
 // trouble beside the result. Without it, the release failure is thrown.
-export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T): T {
+//
+// onRecoveryTrouble is for taking back a yes or restoring settings: when finishing an interrupted plugin write fails,
+// the write that named it carries on and learns why, since the recovery records stay for a later write. A later
+// recovery restores a file only while it still holds the bytes the set wrote, so it cannot bring back what the
+// carried-on write changed.
+export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T, onRecoveryTrouble?: (error: unknown) => void): T {
   const lock = path.join(home, ".write-lock");
   const candidate = fs.mkdtempSync(path.join(home, ".lock-"));
   // Set when a write that finishes leaves its lock, or a dead writer's retired lock, for the next write to remove.
@@ -91,7 +96,12 @@ export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrou
     let result: T;
     held += 1;
     try {
-      recoverPluginWrites(home);
+      try {
+        recoverPluginWrites(home);
+      } catch (error) {
+        if (!onRecoveryTrouble) throw error;
+        onRecoveryTrouble(error);
+      }
       for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
         if (entry.isDirectory() && /^\.(?:import|publish)-[A-Za-z0-9]{6}$/.test(entry.name)) removeTree(path.join(home, entry.name), true);
         // A released lock whose removal failed. Another process retiring its own lock may be removing it too.

@@ -568,6 +568,27 @@ test("a failed rollback holds later writes until Packdeck can put the earlier fi
 });
 
 // A setting the write guard leaves alone is not an Apply write and must not be rolled back.
+// Intent: Restore and the yes stay untouched (the approved plan): an interrupted write that cannot be finished never stops them.
+test("Restore and taking back a yes still run while an interrupted plugin write cannot be finished", (t) => {
+  const { home, engine } = scratch(t, { beforeWrite() { throw new PackdeckError("Settings could not be written"); } });
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  const profiles = path.join(home, "profiles.json");
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === profiles && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back profiles.json");
+    return rename(from, to);
+  });
+  assert.throws(() => engine.plugins.apply({ operations: [{ op: "add", id: "profile:Late" }, { op: "switch", id: "profile:Daily", enabled: true }] }), /plugin recovery is pending/);
+  const pending = path.join(home, ".plugin-write.json");
+  const before = fs.readFileSync(pending, "utf8");
+  const notices = engine.restore();
+  assert.ok(notices.some((line) => /could not finish an interrupted plugin write.*could not put back profiles\.json/.test(line)), notices.join("\n"));
+  assert.equal(fs.readFileSync(pending, "utf8"), before, "its recovery copies are kept");
+  assert.throws(() => engine.createProfile("Must wait"), /could not put back profiles\.json/);
+});
+
 test("rollback preserves agent settings an external edit changed before the guarded write", (t) => {
   const edited = '# Owned by Codex, edited while Packdeck was preparing its change\nmodel = "gpt-5"\n';
   const { dir, engine, config } = scratch(t, { beforeWrite(file) {
