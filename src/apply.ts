@@ -2571,7 +2571,7 @@ function releasePlugins(
 // left as it is. The profile's plugin also reaches Grok through Claude Code's enabledPlugins; Grok loads the user-local
 // folder in place of that copy of the same name, so the plugin is not loaded twice. A skill the plugin carries that a
 // root Grok reads also holds is not checked for here.
-const grokConfigFile = (options: ApplyOptions): string => path.join(options.homes.grok, "config.toml");
+export const grokConfigFile = (options: ApplyOptions): string => path.join(options.homes.grok, "config.toml");
 
 // A journal for Grok's config.toml holding only the entries Packdeck's Grok edits make.
 function grokOwnJournal(journal: FileJournal, options: ApplyOptions): boolean {
@@ -2624,6 +2624,20 @@ function grokPluginsFolder(options: ApplyOptions): { folder: string } | { refusa
   return { folder };
 }
 
+export function grokCustodyOf(dest: string): { key: string; custody: Custody | null } {
+  return { key: copyKey(dest), custody: pathExists(dest) ? antigravityCopy(dest) : null };
+}
+
+// The Grok Build plugin folders a profile change can publish or take away: one per profile, and every one Packdeck
+// published. A folder Packdeck did not publish is no target, so an edit of a person's own plugin never blocks Undo.
+export function grokPluginTargets(options: ApplyOptions, state: StateFile, profileNames: string[]): string[] {
+  const checked = grokPluginsFolder(options);
+  if ("refusal" in checked) return [];
+  const dests = new Set(profileNames.map((name) => path.join(checked.folder, pluginSlug(name))));
+  for (const recorded of Object.keys(state.grokPlugins ?? {})) if (path.dirname(recorded) === checked.folder) dests.add(recorded);
+  return [...dests].filter((dest) => pathExists(dest) ? state.grokPlugins?.[copyKey(dest)] !== undefined : true);
+}
+
 // Throws when dest no longer lies where the checked plugins folder put it, or, given what it should hold, is no longer
 // that very folder with those very contents.
 function assertGrokDest(options: ApplyOptions, dest: string, expect?: Custody): void {
@@ -2653,7 +2667,8 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
   if ("refusal" in checked) return `Packdeck did not publish ${slug} for Grok Build: ${checked.refusal}`;
   const folder = checked.folder;
   try {
-    fs.mkdirSync(folder, { recursive: true });
+    if (pluginWriteActive()) ensurePluginDirectory(folder);
+    else fs.mkdirSync(folder, { recursive: true });
   } catch (error) {
     return `Packdeck did not publish ${slug} for Grok Build: ${folder} cannot be made (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`;
   }
@@ -2682,7 +2697,10 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
     const previous = state.grokPlugins?.[key];
     let moved = false;
     let placed = false;
-    changes.undo.push(() => {
+    // Inside a plugin set the set's own recovery parks the earlier folder and puts it back, so a later refusal or a
+    // History write that fails leaves every Grok folder as it was; the undo and settle steps below are for a plain switch.
+    const inSet = pluginWriteActive();
+    if (!inSet) changes.undo.push(() => {
       if (pathExists(dest)) {
         if (!placed) return moved ? `Packdeck left ${dest}: something else is there, so the earlier copy stays at ${aside}` : null;
         if (!sameCustody(antigravityCopy(dest), staged)) return `Packdeck left ${dest}: it is no longer the plugin this switch published${moved ? `, so the earlier copy stays at ${aside}` : ""}`;
@@ -2696,12 +2714,16 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
       state.grokPlugins = previous ? { ...rest, [key]: previous } : rest;
       return null;
     });
-    if (before) {
-      fs.renameSync(dest, aside);
-      moved = true;
-      changes.settle.push(() => (sameCustody(antigravityCopy(aside), before) ? (removeTree(aside, true), null) : `Packdeck left ${aside}: it is no longer the earlier copy it set aside`));
+    if (inSet) {
+      replacePluginPath(dest, stage, { expected: writeDigest(dest) });
+    } else {
+      if (before) {
+        fs.renameSync(dest, aside);
+        moved = true;
+        changes.settle.push(() => (sameCustody(antigravityCopy(aside), before) ? (removeTree(aside, true), null) : `Packdeck left ${aside}: it is no longer the earlier copy it set aside`));
+      }
+      fs.renameSync(stage, dest);
     }
-    fs.renameSync(stage, dest);
     placed = true;
     changes.changed = true;
     const record = antigravityCopy(dest);
@@ -2745,7 +2767,10 @@ function removeGrokPlugin(options: ApplyOptions, state: StateFile, dest: string,
   }
   if (!sameCustody(antigravityCopy(dest), recorded)) return { gone: false, notice: `Packdeck left ${dest} in Grok Build's plugins: it is no longer exactly what Packdeck published there` };
   assertGrokDest(options, dest, recorded);
-  if (changes) {
+  if (changes && pluginWriteActive()) {
+    replacePluginPath(dest, undefined, { expected: writeDigest(dest) });
+    changes.changed = true;
+  } else if (changes) {
     const aside = path.join(checked.folder, `.${path.basename(dest)}.packdeck-${randomBytes(6).toString("hex")}.old`);
     fs.renameSync(dest, aside);
     changes.changed = true;

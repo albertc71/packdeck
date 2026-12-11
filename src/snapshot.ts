@@ -14,6 +14,8 @@ export interface Target {
   allowsLink?: boolean;
   pack?: string;
   consent?: boolean;
+  // A folder Packdeck published for Grok Build, copied from the generated plugin of the same name.
+  grokCopy?: boolean;
 }
 
 export interface Saved extends Target {
