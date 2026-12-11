@@ -2898,9 +2898,10 @@ export function grokSkillsOff(home: string, options: ApplyOptions): Array<{ name
   return [...off].map(([name, packdeck]) => ({ name, packdeck }));
 }
 
-function grokSettings(home: string, state: StateFile, options: ApplyOptions, enabled: Map<string, boolean>, wanted: { off: string[]; on: string[]; library: string[] }, changes: GrokChanges): void {
+// Without changes, only the settings text is drafted (a whole-set Check): no folder is read or written.
+function grokSettings(edit: EditAgentSettings, state: StateFile, options: ApplyOptions, enabled: Map<string, boolean>, wanted: { off: string[]; on: string[]; library: string[] }, changes?: GrokChanges): void {
   if (enabled.size === 0 && wanted.off.length === 0 && wanted.on.length === 0) return;
-  editOwned(home, state, grokConfigFile(options), options, (text, place) => {
+  edit(grokConfigFile(options), (text, place) => {
     // Leftovers go before this edit can mark the list changed, after which they could no longer be told from
     // Packdeck's own entries.
     const book = journal(state, place);
@@ -2928,9 +2929,9 @@ function grokSettings(home: string, state: StateFile, options: ApplyOptions, ena
       const snapshot = kept.find((entry) => entry.pointer === "tarr-raw:skills/disabled");
       if (snapshot && snapshot.wrote !== assignmentValue(next, "[skills]", "disabled")) snapshot.wrote = DIVERGED_LIST;
     }
-    if (next !== text) changes.changed = true;
+    if (changes && next !== text) changes.changed = true;
     return next;
-  }, () => confirmGrokFolders(options, state, enabled));
+  }, changes ? () => confirmGrokFolders(options, state, enabled) : undefined);
 }
 
 // Run just before Grok's settings are written, and again before they are undone: each plugin the settings name is still
@@ -2958,6 +2959,18 @@ function confirmGrokFolders(options: ApplyOptions, state: StateFile, enabled: Ma
     const ok = on ? sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null) : !pathExists(dest);
     if (!ok) throw new PackdeckError(`${dest} changed while Grok Build's settings were being written, so they were not changed`);
   }
+}
+
+// The slugs syncGrokPlugins would list as enabled or disabled if every publish and removal went through.
+function draftGrokEnabled(options: ApplyOptions, state: StateFile, profiles: Profile[]): Map<string, boolean> {
+  const folder = resolvedPlace(path.join(options.homes.grok, "plugins")) ?? path.resolve(options.homes.grok, "plugins");
+  const enabled = new Map<string, boolean>();
+  for (const profile of profiles) {
+    const slug = pluginSlug(profile.name);
+    if (profile.on) enabled.set(slug, true);
+    else if (state.grokPlugins?.[copyKey(path.join(folder, slug))]) enabled.set(slug, false);
+  }
+  return enabled;
 }
 
 function piSkillEntries(text: string): string[] {
@@ -3069,10 +3082,12 @@ function writeAgentSettings(
   const grokWanted = grokHere
     ? routed.grok
     : { ...routed.grok, off: routed.grok.off.filter((name) => !routed.grok.library.includes(name)), on: routed.grok.on.filter((name) => !routed.grok.library.includes(name)) };
-  if (grok && (grokHere || grokWanted.off.length > 0 || grokWanted.on.length > 0)) {
-    const synced = grokHere ? syncGrokPlugins(home, options, state, profiles, grok) : { enabled: new Map<string, boolean>(), notices: [] as string[] };
-    grok.notices.push(...synced.notices);
-    grokSettings(home, state, options, synced.enabled, grokWanted, grok);
+  if (grokHere || grokWanted.off.length > 0 || grokWanted.on.length > 0) {
+    // A whole-set Check has no changes to keep: it drafts Grok's settings text from what a publish or removal would list.
+    const synced = !grokHere ? { enabled: new Map<string, boolean>(), notices: [] as string[] }
+      : grok ? syncGrokPlugins(home, options, state, profiles, grok) : { enabled: draftGrokEnabled(options, state, profiles), notices: [] as string[] };
+    grok?.notices.push(...synced.notices);
+    grokSettings(edit, state, options, synced.enabled, grokWanted, grok);
   }
   return codexPlace;
 }
