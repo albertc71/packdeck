@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { removeTree } from "./remove-tree.ts";
-import { checkWriteRoute, recoverPluginWrites, replacePluginPath, pluginWriteActive, takeRecoveryNotes } from "./plugin-writes.ts";
+import { checkWriteRoute, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
 
 // The lock is named within the Packdeck folder, never by its full path: a refused AI request prints this message as
 // it stands, and requests never carry the person's own folders.
@@ -97,9 +97,8 @@ export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrou
     held += 1;
     try {
       try {
+        // What recovery left alone stays for the operation's own result to report, through takeRecoveryNotes.
         recoverPluginWrites(home);
-        const notes = takeRecoveryNotes();
-        if (notes.length > 0) onRecoveryTrouble?.(new Error(notes.join("; ")));
       } catch (error) {
         if (!onRecoveryTrouble) throw error;
         onRecoveryTrouble(error);

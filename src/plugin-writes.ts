@@ -46,7 +46,7 @@ export function checkWriteRoute(file: string): void {
   }
 }
 
-type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; withdrawn?: string[] | "all"; merged?: true; returnTo?: string; disposing?: Partial<Record<"backup" | "discard", string>> };
+type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; withdrawn?: string[] | "all"; merged?: string; returnTo?: string; disposing?: Partial<Record<"backup" | "discard", string>> };
 
 function node(file: string): string | null {
   const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
@@ -231,7 +231,8 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
   let marked = false;
   for (const step of pending.steps ?? []) {
     if (path.resolve(step.file) !== target) continue;
-    const held = new Set((readLedger(step.backup)?.approvals ?? []).map((approval) => approval.id));
+    // Once the write's ledger is merged its recovery copy may be gone, so the yeses on record now are what can be withdrawn.
+    const held = new Set([...(step.merged === undefined ? [] : readLedger(step.file)?.approvals ?? []), ...(readLedger(step.backup)?.approvals ?? [])].map((approval) => approval.id));
     const wanted = ids === "all" ? "all" : ids.filter((id) => held.has(id));
     if (wanted !== "all" && wanted.length === 0) continue;
     step.withdrawn = wanted === "all" || step.withdrawn === "all" ? "all" : [...new Set([...(step.withdrawn ?? []), ...wanted])];
@@ -247,7 +248,9 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
 // be verified or the ledger changes before the result replaces it. The step is marked done before its recovery copy goes,
 // so a stop in between cannot leave a later run asking for a copy already removed.
 function restoreLedger(step: Step, record: () => void): void {
-  if (step.merged) return;
+  // What this merge applied, so a yes withdrawn after an earlier merge still gets taken out on the next run.
+  const applied = step.withdrawn === "all" ? "all" : [...(step.withdrawn ?? [])].sort().join(",");
+  if (step.merged === applied) return;
   checkWriteRoute(step.file);
   checkWriteRoute(step.backup);
   const sum = (bytes: Buffer) => `f:${createHash("sha256").update(bytes).digest("hex")}`;
@@ -259,7 +262,7 @@ function restoreLedger(step: Step, record: () => void): void {
     throw new Error(`${what} ${step.file} cannot be read as a list of yeses; it and the recovery copy were kept`);
   };
   let saved: { id: string }[] = [];
-  if (step.old !== ABSENT) {
+  if (step.old !== ABSENT && step.merged === undefined) {
     const info = stat(step.backup);
     const bytes = info?.isFile() ? fs.readFileSync(step.backup) : undefined;
     if (!bytes || sum(bytes) !== step.old) throw new Error(`the recovery copy for ${step.file} is missing or changed; it and the ledger were kept`);
@@ -280,7 +283,7 @@ function restoreLedger(step: Step, record: () => void): void {
   } finally {
     fs.rmSync(staged, { force: true });
   }
-  step.merged = true;
+  step.merged = applied;
   record();
 }
 
@@ -405,8 +408,10 @@ export function recoverPluginWrites(home: string): boolean {
   current = { home, pending, expected: new Map(), afterCommit };
   try {
     recoveryNotes.push(...refresh());
+    // The flag stays on the record a rollback would save until the committed one is durable.
+    const { refresh: _owed, ...done } = pending;
+    save(home, { ...done, phase: "committed" });
     delete pending.refresh;
-    save(home, { ...pending, phase: "committed" });
   } catch (error) {
     current = undefined;
     try {
