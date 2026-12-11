@@ -12,6 +12,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
@@ -142,10 +143,16 @@ async function freePort(): Promise<number> {
 
 type App = { page: Page; process: ChildProcess; exited: Promise<unknown>; userData: string };
 
+// How an app a test opened ended, for the test's diagnostics, and whether that was a normal exit.
+type Ended = { ended: string; normal: boolean };
+
+// How long a test's cleanup waits for an app it asked to quit before it stops all of the app's processes at once.
+const CLEANUP_QUIT_MS = 60_000;
+
 // How to stop each app launched on a scratch folder, in launch order. The folder's one cleanup stops them all before it
 // removes the folder: an app still running holds its profile there, so removing the folder first fails on Windows, and a
 // cleanup that throws skips every later one, which would leave a restarted test's second app running.
-const launched = new Map<string, Array<() => Promise<void>>>();
+const launched = new Map<string, Array<() => Promise<Ended>>>();
 
 // Makes a test's scratch folder and registers its cleanup before anything that can fail, so a test that fails while it
 // sets up its folders or launches the app still removes the folder.
@@ -157,11 +164,18 @@ function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desk
     launched.delete(root);
     // A stuck git or stalled login shell ignores SIGTERM; without its marker it ends by itself, even when the test failed.
     for (const marker of ["hang", "stall-shell"]) fs.rmSync(path.join(root, marker), { force: true });
-    for (const stop of stops) await stop();
+    const abnormal: string[] = [];
+    for (const stop of stops) {
+      const { ended, normal } = await stop();
+      t.diagnostic(ended);
+      if (!normal) abnormal.push(ended);
+    }
     // On Windows, files in Electron's profile can stay locked for a few seconds after the app exits, even with no Electron process left.
     // fs.rmSync's retries do not wait there (Node 25 sleeps a thousandth of the intended delay between them), so it gives up at once;
     // fs.promises.rm waits 100 ms longer before each retry, about 5.5 s in all.
     await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10 });
+    // A test whose own checks passed still fails when its app crashed or would not quit.
+    assert.deepEqual(abnormal, [], "every app the test opened exited normally");
   });
   return root;
 }
@@ -182,18 +196,31 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   });
   const exited = child.exitCode === null ? once(child, "exit") : Promise.resolve();
   let browser: Browser | undefined;
+  let main: number | undefined;
   stops.push(async () => {
     await browser?.close().catch(() => undefined);
-    if (child.exitCode === null && child.signalCode === null) {
-      // On Windows, stopping only the main process leaves the processes it started (the engine's utility process and the
-      // commands the engine runs) able to write into the scratch folder after it is removed, so taskkill /T stops them too.
-      // child.kill() runs only if taskkill could not run, so `exited` still comes. After taskkill it is not called: while the
-      // main process is still terminating, killing it again can fail with EPERM, which rejects `exited`.
-      if (windows) {
-        if (spawnSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" }).error) child.kill();
-      } else process.kill(-child.pid!);
+    if (child.exitCode !== null || child.signalCode !== null) return { ended: `the app had exited ${exitOf(child)} before the cleanup`, normal: windows || exitedNormally(child) };
+    // On Windows, stopping only the main process leaves the processes it started (the engine's utility process and the
+    // commands the engine runs) able to write into the scratch folder after it is removed, so taskkill /T stops them too.
+    // child.kill() runs only if taskkill could not run, so `exited` still comes. After taskkill it is not called: while the
+    // main process is still terminating, killing it again can fail with EPERM, which rejects `exited`.
+    if (windows) {
+      if (spawnSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" }).error) child.kill();
+      await exited;
+      return { ended: "the cleanup stopped the app and the processes it started with taskkill", normal: true };
     }
+    // A signal to the whole process group also reaches Electron's GPU process, which ends while the main process is still
+    // quitting; the main process then aborts with "GPU process isn't usable" (SIGTRAP). So only the main process is asked
+    // to quit, which ends its own children, and the group is signalled after it exits, for anything left. The main process
+    // is the debugger's browser process, since a packaged AppImage runs it as a child of its own runtime.
+    const askedAt = Date.now();
+    signal(main ?? child.pid!, "SIGTERM");
+    const timer = new AbortController();
+    const quitInTime = await Promise.race([exited.then(() => true), delay(CLEANUP_QUIT_MS, false, { signal: timer.signal })]).finally(() => timer.abort());
+    signal(-child.pid!, quitInTime ? "SIGTERM" : "SIGKILL");
     await exited;
+    if (!quitInTime) return { ended: `the app did not quit within ${CLEANUP_QUIT_MS} ms of the cleanup's SIGTERM, so the cleanup stopped its processes with SIGKILL`, normal: false };
+    return { ended: `the app exited ${exitOf(child)} ${Date.now() - askedAt} ms after the cleanup's SIGTERM`, normal: exitedNormally(child) };
   });
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; ; tries++) {
@@ -203,12 +230,33 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   browser = await chromium.connectOverCDP(endpoint);
+  main = await browserPid(browser);
   const context = browser.contexts()[0];
   // The debugger can answer before the window has created or loaded its page.
   const page = context.pages()[0] ?? (await context.waitForEvent("page"));
   await page.waitForURL(/panel\.html$/);
   await page.waitForSelector("#content button");
   return { page, process: child, exited, userData };
+}
+
+// A process already gone is what the signal was for.
+function signal(pid: number, name: NodeJS.Signals): void {
+  try { process.kill(pid, name); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+}
+
+function exitOf(child: ChildProcess): string {
+  return child.signalCode ? `on ${child.signalCode}` : `with code ${child.exitCode}`;
+}
+
+function exitedNormally(child: ChildProcess): boolean {
+  return child.signalCode === null && child.exitCode === 0;
+}
+
+// The Electron main process, read from the debugger, since a packaged AppImage runs it as a child.
+async function browserPid(browser: Browser): Promise<number> {
+  const cdp = await browser.newBrowserCDPSession();
+  const { processInfo } = (await cdp.send("SystemInfo.getProcessInfo")) as { processInfo: Array<{ type: string; id: number }> };
+  return processInfo.find((info) => info.type === "browser")!.id;
 }
 
 // On a busy Windows PC a screenshot of the window, which usually takes under a second, once did not finish within
@@ -543,11 +591,8 @@ function running(pid: number, started: string | null): boolean {
   return started !== null && startTime(pid) === started;
 }
 
-// The Electron main process, read from the debugger, since a packaged AppImage runs it as a child.
 async function mainPid(app: App): Promise<number> {
-  const cdp = await app.page.context().browser()!.newBrowserCDPSession();
-  const { processInfo } = (await cdp.send("SystemInfo.getProcessInfo")) as { processInfo: Array<{ type: string; id: number }> };
-  return processInfo.find((info) => info.type === "browser")!.id;
+  return browserPid(app.page.context().browser()!);
 }
 
 // Starts a GitHub-backed add with git in the given mode, then asks the app to quit while git runs.
