@@ -231,6 +231,15 @@ test("an agent that is off is left out of a build and refused by name", (t) => {
   assert.deepEqual(draft.agents, ["codex", "antigravity", "grok"]);
 });
 
+// Intent: the nine built-in agents, which PACK-93 completed (the eight Infinitary harnesses and Cursor).
+test("the list holds the nine agents, each Packdeck harness but the custom folders", (t) => {
+  const { engine } = scratch(t);
+  const agents = engine.plugins.list().filter((plugin) => plugin.kind === "agent").map((plugin) => plugin.id);
+  assert.deepEqual(agents, ["claude", "codex", "antigravity", "grok", "pi", "copilot", "kimi", "opencode", "cursor"].map((id) => `agent:${id}`));
+  engine.plugins.apply({ operations: [{ op: "switch", id: "agent:opencode", enabled: false }] });
+  assert.equal(engine.plugins.list().find((plugin) => plugin.id === "agent:opencode")!.enabled, false);
+});
+
 // Intent: "your copy of a prompt is a new version".
 test("a kept copy of a prompt is a new version that builds requests, and clearing it brings back the built-in text", (t) => {
   const { engine } = scratch(t);

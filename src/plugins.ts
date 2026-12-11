@@ -4,6 +4,7 @@ import path from "node:path";
 import type { Finding } from "./checks.ts";
 import { assertCommandsStopped } from "./command-records.ts";
 import { credentialIn } from "./draft-requests.ts";
+import { HARNESSES } from "./harnesses.ts";
 import { pluginSlug } from "./paths.ts";
 import { checkWriteRoute, pluginExpectedDigest, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
@@ -38,14 +39,8 @@ export const MAX_OPERATIONS = 200;
 
 type Registered = Omit<Plugin, "enabled" | "settings" | "origin" | "locked"> & { locked?: boolean };
 
-const AGENTS: Array<[string, string]> = [
-  ["claude", "Claude Code"],
-  ["codex", "Codex"],
-  ["antigravity", "Antigravity"],
-  ["grok", "Grok Build"],
-  ["cursor", "Cursor"],
-  ["pi", "Pi"],
-];
+// Every harness Packdeck lists, from the shared registry; the folder-only "custom" entry is no agent.
+const AGENTS: Array<[string, string]> = HARNESSES.filter((spec) => spec.id !== "custom").map((spec) => [spec.id, spec.label]);
 
 const LINK_SOURCES: Array<[string, string, string]> = [
   ["github", "GitHub repository", "github.com repositories, folders and SKILL.md links, and owner/repo"],
