@@ -1707,7 +1707,8 @@ test("desktop provider lookup prefers the scratch programs over home and PATH in
   }
 });
 
-// Windows starts only .exe files, so the same .NET Framework launcher dispatches both stand-ins.
+// Both stand-ins need a compiled launcher on Windows: a .cmd shim cannot preserve Claude Code's
+// arguments in Packdeck's job, and findAgy looks for agy.exe.
 function installProgramStandIns(root: string) {
   const tools = programFolder(root);
   fs.mkdirSync(tools, { recursive: true });
