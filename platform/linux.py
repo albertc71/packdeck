@@ -69,6 +69,10 @@ def command(work, node, kind, mode):
             args.extend(['--ro-bind', str(rust / 'bin' / tool), '/opt/rust/bin/' + tool])
         for tool in ('cc', 'ld', 'as'):
             args.extend(['--ro-bind', str((Path('/usr/bin') / tool).resolve()), '/usr/bin/' + tool])
+        # Debian and Ubuntu keep GCC's collect2 and LTO linker plugin here and only link to them from
+        # /usr/lib/gcc. Without them every link fails: "-fuse-linker-plugin, but liblto_plugin.so not found".
+        if Path('/usr/libexec/gcc').is_dir():
+            args.extend(['--ro-bind', '/usr/libexec/gcc', '/usr/libexec/gcc'])
     if kind == 'deb':
         args.extend(['--ro-bind', '/opt/Packdeck', '/opt/Packdeck'])
     if kind == 'AppImage':
