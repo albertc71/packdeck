@@ -778,23 +778,29 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
         const stat = seen.get(target)!;
         if (stat.ino === 0n || !(target === home || target === folder ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n)) throw changed(label);
       }
-      const verify = () => {
-        assertPlainFolder();
-        for (const [target, label] of items) {
-          if (!unchanged(seen.get(target)!, plainStat(target))) throw changed(label);
-        }
-      };
       const sameHome = (now: fs.BigIntStats | undefined) => {
         const prior = seen.get(home)!;
         if (!now?.isDirectory() || !sameObject(prior, now) || prior.mode !== now.mode || prior.uid !== now.uid) throw changed(parents[0][1]);
         return now;
+      };
+      // Linux checks access by owner and mode. A sibling lock claim changes the directory's
+      // timestamps and link count, not its privacy. Keep full stamps for files and transcript scans.
+      const accountHome = process.platform === "linux" && folder === home;
+      const verify = () => {
+        assertPlainFolder();
+        for (const [target, label] of items) {
+          const now = plainStat(target);
+          if (accountHome && target === home) {
+            if ((sameHome(now).mode & 0o077n) !== 0n) throw changed(label);
+          } else if (!unchanged(seen.get(target)!, now)) throw changed(label);
+        }
       };
       let descriptors: string[];
       for (let retry = 0; ; retry++) {
         descriptors = await assertPrivateYielding(items, hooks, signal);
         assertPlainFolder();
         const now = plainStat(home);
-        if (unchanged(seen.get(home)!, now)) break;
+        if (accountHome || unchanged(seen.get(home)!, now)) break;
         // A competing lock claim changes the accounts directory. Re-read privacy instead of inferring it from file times.
         if (retry === 2) throw changed(parents[0][1]);
         seen.set(home, sameHome(now));
