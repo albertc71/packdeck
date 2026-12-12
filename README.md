@@ -59,7 +59,7 @@ Each clip was recorded in the desktop app with sample skills, profiles and packs
 
   <img src="docs/media/clip-skills-hub.webp" alt="The Skills hub switching between All Skills, By Harness / Pack and the compact list, then back to the card grid" width="760">
 
-- **Switch a skill for one agent.** On a skill installed for an agent, its agent chip switches it for that agent alone, such as Claude Code. A library skill shows each agent's state as a read-only chip. Packdeck then says which agent needs a reload.
+- **Switch a skill for one agent.** On a skill installed for an agent, its agent chip switches it for that agent alone, such as Claude Code. A chip marked with a warning is the exception: its switch moves a shared folder, which also turns the skill off for the other agents that read that folder. A library skill shows each agent's state as a read-only chip. Packdeck then says which agent needs a reload.
 
   <img src="docs/media/clip-switch-agent.webp" alt="A skill's Claude Code chip switched off and back on, with the reload notice above the skill cards" width="760">
 
