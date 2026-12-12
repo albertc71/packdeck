@@ -85,17 +85,31 @@ test('Finite recursion at 128 frames succeeds and one more frame traps', async (
 test('Cancel after dispatch: no result, no automatic replay', async () => {
   const controller = new AbortController();
   const launches = [];
+  let cancelledAt;
   const events = channel('child_process');
   function observe({ process: child }) {
     launches.push(child);
-    child.once('spawn', () => child.stdin.once('finish', () => controller.abort()));
+    child.once('spawn', () => {
+      // Write the complete request to the real pipe but withhold EOF. The
+      // worker must still be waiting when the cancellation reaches the client.
+      child.stdin.end = bytes => {
+        child.stdin.write(bytes, error => {
+          if (error) return;
+          cancelledAt = performance.now();
+          controller.abort();
+        });
+        return child.stdin;
+      };
+    });
   }
   events.subscribe(observe);
   try {
     await assert.rejects(call(guest(), input, controller.signal));
     assert.equal(controller.signal.aborted, true);
     assert.equal(launches.length, 1);
-    assert.ok(launches[0].exitCode !== null || launches[0].signalCode !== null);
+    assert.ok(performance.now() - cancelledAt < 1500, 'cancellation waited for the wall deadline');
+    assert.ok(launches[0].signalCode === 'SIGKILL' || launches[0].exitCode === 73,
+      `expected termination, got ${launches[0].signalCode ?? launches[0].exitCode}`);
   } finally { events.unsubscribe(observe); }
 });
 
@@ -205,5 +219,20 @@ if (linux) {
       assert.equal(result.status, 0, `${name}: native confinement unverified`);
       assert.equal(readFileSync(canary, 'utf8'), 'disposable');
     }
+  });
+}
+
+if (process.platform === 'win32') {
+  test('Windows broker stops a stalled worker when its reply reader disconnects', async () => {
+    const hash = createHash('sha256').update(readFileSync(worker)).digest('hex');
+    const child = spawn(worker, [String(process.pid), hash], { env: {}, timeout: 4500, windowsHide: true });
+    const exit = once(child, 'exit');
+    await ready(child);
+    // Leave stdin open and the broker parent alive. Only the reader disappears.
+    child.stdin.write(Buffer.of(1));
+    const disconnected = performance.now();
+    child.stdout.destroy();
+    assert.deepEqual(await exit, [73, null]);
+    assert.ok(performance.now() - disconnected < 1500);
   });
 }

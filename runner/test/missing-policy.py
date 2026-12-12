@@ -25,9 +25,11 @@ def deny(number):
 
 
 lease = os.open(sys.argv[1], os.O_RDONLY)
-assert lease == 3
+if lease != 3:
+    raise RuntimeError('expected executable lease on descriptor 3')
 for name, number in [('descriptor closure', 436), ('wall timer', 38), ('Landlock ruleset', 444), ('Landlock restrict', 446), ('seccomp', 317)]:
     result = subprocess.run([sys.argv[1], str(os.getpid())], preexec_fn=deny(number),
                             pass_fds=(lease,), env={}, input=b'', capture_output=True, timeout=4)
-    assert result.returncode == 70 and not result.stdout, (name, result)
+    if result.returncode != 70 or result.stdout:
+        raise RuntimeError(f'{name}: unexpected exit or readiness: {result}')
     print(name, 'unavailable: no readiness')
