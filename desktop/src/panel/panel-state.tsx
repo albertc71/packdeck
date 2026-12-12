@@ -6,6 +6,7 @@ import { flushSync } from "react-dom"
 
 import { frontMatter, grokOnly, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 import { indexSkillSwitches } from "./skill-switches"
+import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
 import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type OrganizerSelections, type TagPick } from "./organizer-review"
 
@@ -102,7 +103,7 @@ export type ChangeOperation =
   | { op: "remove-member"; profile: string; pack: string; skill?: string }
 export type ChangeSet = { title?: string; operations: ChangeOperation[] }
 // What the plugin list's check says about a set; digest names exactly what was checked, and Apply binds to it.
-export type Checked = { ok: boolean; steps: Array<{ op: ChangeOperation; text: string }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; digest: string }
+export type Checked = { ok: boolean; steps: Array<{ op: ChangeOperation; text: string; agent?: AgentStep }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; digest: string }
 export type PlanRecord = {
   set: ChangeSet
   checked: { ok: boolean; steps: string[]; refusals: Array<{ n: number; text: string }>; note?: string; touchesSettings: boolean }

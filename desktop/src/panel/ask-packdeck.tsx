@@ -13,7 +13,7 @@ import { Textarea } from "@/components/ui/textarea"
 
 import { count, request } from "./model"
 import { usePanel, type ChangeOperation, type Checked, type PlanMessage, type PlanRecord } from "./panel-state"
-import { Cap, Note } from "./parts"
+import { AgentStepDetail, Cap, Note, type AgentStep } from "./parts"
 import { SendControls } from "./send-controls"
 import { SendProgress } from "./send-progress"
 
@@ -59,6 +59,9 @@ function ChangeCard({ conversation, index, message, plan }: { conversation: stri
   const refusals = open ? shown?.refusals ?? [] : plan.checked.refusals
   const ok = open ? shown?.ok === true : plan.checked.ok
   const refusedAt = new Map(refusals.filter((item) => item.n > 0).map((item) => [item.n, item.text]))
+  // A passed check lists its own steps: an open card those of the check its Apply binds, a decided one those kept when
+  // the answer arrived. A refused or unchecked set has none, so the card lists the set's operations instead.
+  const steps: Array<{ text: string; agent?: AgentStep }> | null = ok ? (open ? shown!.steps : plan.checked.steps.map((text) => ({ text }))) : null
   const decide = (decision: "apply" | "discard") => void run(async () => {
     const result = await request("packdeck.plan.decide", { conversation, message: index, decision, ...(decision === "apply" ? { digest: shown!.digest } : {}) })
     actions.updatePlan({ current: result.conversation })
@@ -76,7 +79,12 @@ function ChangeCard({ conversation, index, message, plan }: { conversation: stri
         {plan.decision ? <Badge variant={plan.decision === "applied" ? "success" : "secondary"}>{plan.decision === "unconfirmed" ? "Not recorded" : OUTCOME[plan.decision]}</Badge> : null}
       </div>
       <ol aria-label="Operations" className="flex list-decimal flex-col gap-1 pl-4 text-xs">
-        {plan.set.operations.map((op, i) => (
+        {steps ? steps.map((step, i) => (
+          <li key={i} className="[overflow-wrap:anywhere]">
+            {step.text}
+            {step.agent ? <AgentStepDetail agent={step.agent} /> : null}
+          </li>
+        )) : plan.set.operations.map((op, i) => (
           <li key={i} className="[overflow-wrap:anywhere]">
             {operationText(op)}
             {refusedAt.has(i + 1) ? <span className="text-destructive-foreground">{` · refused: ${refusedAt.get(i + 1)}`}</span> : null}
