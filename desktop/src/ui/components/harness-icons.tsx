@@ -1,5 +1,6 @@
 import * as React from "react"
 import { cn } from "cn"
+import { SquareTerminalIcon } from "lucide-react"
 
 export type HarnessIconKey =
   | "claude"
@@ -11,11 +12,17 @@ export type HarnessIconKey =
   | "cursor"
   | "cursor-system"
   | "pi"
+  | "copilot"
+  | "kimi"
+  | "opencode"
   | "custom"
 
 export function harnessIconKeyFromPackId(packId: string): HarnessIconKey | null {
   if (!packId.startsWith("installed:")) return null
   const rootId = packId.slice("installed:".length)
+  if (rootId === "kimi-code") return "kimi"
+  if (rootId === "config-agents") return "agents"
+  if (rootId === "copilot" || rootId === "kimi" || rootId === "opencode") return rootId
   if (rootId === "claude" || rootId === "codex" || rootId === "gemini" || rootId === "grok" || rootId === "agents" || rootId === "cursor" || rootId === "cursor-system" || rootId === "pi") {
     return rootId
   }
@@ -34,6 +41,10 @@ export function HarnessIcon({
   const key = harness ?? (packId ? harnessIconKeyFromPackId(packId) : null) ?? "custom"
   const gradId = React.useId()
   const base = cn("size-4 shrink-0", className)
+
+  if (key === "copilot" || key === "kimi" || key === "opencode") {
+    return <SquareTerminalIcon className={base} aria-hidden="true" />
+  }
 
   if (key === "claude") {
     return (

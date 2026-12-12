@@ -2,6 +2,7 @@ import * as React from "react"
 import { flushSync } from "react-dom"
 
 import { frontMatter, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
+import { indexSkillSwitches } from "./skill-switches"
 import type { SendRoute } from "./send-rule"
 
 export type View = "profiles" | "skills" | "studio" | "settings"
@@ -41,6 +42,7 @@ export type State = {
   reload: Reload[]
   busy: boolean
   confirmPack: string
+  confirmOff: "skills" | "profiles" | null
   confirmRestore: boolean
   fingerprints: unknown
   // A draft's files open in the same reader, read from the draft instead of the library.
@@ -74,12 +76,19 @@ const initial: State = {
   installedSearch: "", installedHarness: "all", installedStatus: "all",
   skillsSource: "all", skillsTag: "all", selectedKeys: [], paletteOpen: false, customRootInput: "",
   create: false,
-  name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmRestore: false,
+  name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmOff: null, confirmRestore: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
   routes: null, routesError: "", sending: {}, signIn: null,
 }
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
+
+type DescriptionRequest = { pack: string; skill: string; relativePath?: string }
+
+// Installed skills can share a name within a pack. Keep the cache and listeners scoped to the file.
+function descriptionKey({ pack, skill, relativePath }: DescriptionRequest) {
+  return JSON.stringify([pack, skill, relativePath])
+}
 
 function usePanelState() {
   const [state, setState] = React.useState(initial)
@@ -99,33 +108,40 @@ function usePanelState() {
   // started before that is dropped. A failed read shows nothing.
   // Each answer redraws only the description cells that show it, not the panel (useDescription).
   const descriptions = React.useRef(new Map<string, string>())
-  const listeners = React.useRef(new Set<() => void>())
-  const subscribeDescriptions = React.useCallback((listener: () => void) => {
-    listeners.current.add(listener)
-    return () => { listeners.current.delete(listener) }
+  const listeners = React.useRef(new Map<string, Set<() => void>>())
+  const subscribeDescriptions = React.useCallback((id: string, listener: () => void) => {
+    const group = listeners.current.get(id) ?? new Set<() => void>()
+    listeners.current.set(id, group)
+    group.add(listener)
+    return () => {
+      group.delete(listener)
+      if (!group.size) listeners.current.delete(id)
+    }
   }, [])
-  const reader = React.useRef({ wanted: [] as Array<{ pack: string; skill: string; relativePath?: string }>, reading: false, generation: 0 })
-  const key = (pack: string, skill: string) => `${pack}\n${skill}`
+  const reader = React.useRef({ wanted: [] as DescriptionRequest[], next: 0, reading: false, generation: 0 })
   const readDescription = React.useCallback(async () => {
     const r = reader.current
     // A skill whose read was in flight when its pack was queued again is skipped once its answer is in.
-    while (r.wanted.length && descriptions.current.has(key(r.wanted[0].pack, r.wanted[0].skill))) r.wanted.shift()
-    if (r.reading || busy.current || !r.wanted.length) return
-    const { pack, skill, relativePath } = r.wanted.shift()!, at = r.generation
+    if (r.reading || busy.current) return
+    while (r.next < r.wanted.length && descriptions.current.has(descriptionKey(r.wanted[r.next]))) r.next++
+    if (r.next === r.wanted.length) return
+    const { pack, skill, relativePath } = r.wanted[r.next++], at = r.generation
     r.reading = true
     let description = ""
     try { description = frontMatter((await request("packdeck.read", { pack, skill, ...(relativePath ? { relativePath } : {}), file: "SKILL.md" }))?.text ?? "").description } catch {}
     // A read started before descriptions were last forgotten is stale, so its skill stays unread and is read afresh.
-    if (at === r.generation) { descriptions.current.set(key(pack, skill), description); flushSync(() => listeners.current.forEach((listener) => listener())) }
+    if (at === r.generation) {
+      const id = descriptionKey({ pack, skill, relativePath })
+      descriptions.current.set(id, description)
+      const group = listeners.current.get(id)
+      if (group) flushSync(() => group.forEach((listener) => listener()))
+    }
     r.reading = false
     void readDescription()
   }, [])
-  const want = React.useCallback((pack: string, skills: string[]) => {
-    reader.current.wanted = skills.filter((skill) => !descriptions.current.has(key(pack, skill))).map((skill) => ({ pack, skill }))
-    void readDescription()
-  }, [readDescription])
-  const wantMany = React.useCallback((items: Array<{ pack: string; skill: string; relativePath?: string }>) => {
-    reader.current.wanted = items.filter((item) => !descriptions.current.has(key(item.pack, item.skill)))
+  const wantMany = React.useCallback((items: DescriptionRequest[]) => {
+    reader.current.wanted = items
+    reader.current.next = 0
     void readDescription()
   }, [readDescription])
   // Screens that show descriptions ask for them again when the generation moves on.
@@ -197,22 +213,15 @@ function usePanelState() {
 
   const profiles = state.data?.profiles ?? []
   const packs = state.data?.packs ?? []
-  const installed = state.data?.installed ?? []
-  const packFor = (id: string) => packs.find((p) => p.id === id)
+  const installed = React.useMemo(() => state.data?.installed ?? [], [state.data])
+  const packMap = React.useMemo(() => new Map(packs.map((pack) => [pack.id, pack])), [packs])
+  const packFor = (id: string) => packMap.get(id)
   const profileFor = (name: string) => profiles.find((p) => p.name === name)
   // The profile Library and the Reader add to: the chosen one, else the selected one, else the first.
   const target = profileFor(state.target) ?? profileFor(state.selected) ?? profiles[0]
   const memberSkills = (p: Profile) => p.members.flatMap((m) => (packFor(m.packId)?.skills ?? []).filter((s) => !m.skillName || m.skillName === s.name))
-  const enabled = (pack: string, name: string) => {
-    if (pack.startsWith("installed:")) {
-      const matches = installed.filter((item) => item.packId === pack && item.name === name)
-      if (matches.length > 0) {
-        return !matches.some((item) => item.states.some((s) => s.status === "off-packdeck" || s.status === "quarantined"))
-      }
-    }
-    return state.data?.switches.find((s) => s.packId === pack && s.name === name && !s.harness)?.enabled !== false
-  }
-  const tags = state.data?.tags ?? {}
+  const enabled = React.useMemo(() => indexSkillSwitches(state.data), [state.data])
+  const tags = React.useMemo(() => state.data?.tags ?? {}, [state.data])
   const clashes = state.data?.clashes ?? []
 
   const actions = {
@@ -238,8 +247,8 @@ function usePanelState() {
       void run(() => request("packdeck.skill.switch", { name, pack, enabled: !enabled(pack, name) }))
     },
     togglePack: (pack: string, nextEnabled: boolean) => void run(() => request("packdeck.pack.switch", { pack, enabled: nextEnabled })),
-    allPacksOff: () => void run(() => request("packdeck.pack.allOff")),
-    allProfilesOff: () => void run(() => request("packdeck.profile.allOff")),
+    allPacksOff: () => set({ confirmOff: "skills" }),
+    allProfilesOff: () => set({ confirmOff: "profiles" }),
     toggleInstalled: (pack: string, path: string, enabled: boolean, harness?: HarnessId | "all") =>
       void run(() => request("packdeck.installed.toggle", { pack, path, enabled, ...(harness ? { harness } : {}) })),
     toggleSkillsBatch: (
@@ -410,8 +419,12 @@ function usePanelState() {
       if (!session) return
       void request("packdeck.account.connect.paste", { session, address: address.trim() }).catch((error) => set({ error: (error as Error)?.message || String(error) }))
     },
-    // The new profile field takes focus as it appears (autoFocus); Add from link opens AI Studio's Review composer.
+    // The new profile field takes focus as it appears (autoFocus); Add link or folder opens AI Studio's Review composer.
     startCreate: () => set({ view: "profiles", reader: null, create: true }),
+    cancelCreate: () => {
+      set({ create: false, name: "", ...(state.error === "Enter a profile name." ? { error: "" } : {}) })
+      document.querySelector<HTMLElement>('[data-focus-key="first-profile"], [data-focus-key="new-profile"]')?.focus()
+    },
     startAdd: () => set({ view: "studio", thread: "", compose: "review", reader: null }),
     scan: () => void run(async () => { const result = await request("packdeck.scan"); forgetDescriptions(); set({ view: "skills", reader: null }); return result }),
     refresh: () => void run(async () => { forgetDescriptions() }),
@@ -419,7 +432,7 @@ function usePanelState() {
   }
 
   return {
-    state, set, keep, run, actions, want, wantMany, forgetDescriptions, generation, descriptions: descriptions.current, descriptionKey: key, subscribeDescriptions,
+    state, set, keep, run, actions, wantMany, forgetDescriptions, generation, descriptions: descriptions.current, subscribeDescriptions,
     profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes,
   }
 }
@@ -443,9 +456,11 @@ export function useKeepShown(field: "pack" | "selected", shown: string | undefin
 }
 
 // The description a Library row shows for a skill, once its read has answered.
-export function useDescription(pack: string, skill: string): string | undefined {
-  const { descriptions, descriptionKey, subscribeDescriptions } = usePanel()
-  return React.useSyncExternalStore(subscribeDescriptions, () => descriptions.get(descriptionKey(pack, skill)))
+export function useDescription(pack: string, skill: string, relativePath?: string): string | undefined {
+  const { descriptions, subscribeDescriptions } = usePanel()
+  const id = descriptionKey({ pack, skill, relativePath })
+  const subscribe = React.useCallback((listener: () => void) => subscribeDescriptions(id, listener), [subscribeDescriptions, id])
+  return React.useSyncExternalStore(subscribe, () => descriptions.get(id))
 }
 
 export function usePanel(): Panel {

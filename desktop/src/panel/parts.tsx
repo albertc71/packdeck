@@ -1,7 +1,7 @@
 // Small pieces the panel's screens share, all drawn from the design system.
 import * as React from "react"
 
-import { LayersIcon, LibraryIcon, LinkIcon, PlusIcon, ScanLineIcon } from "@/components/icons"
+import { LibraryIcon, LinkIcon, ScanLineIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
@@ -14,7 +14,7 @@ import { usePanel } from "./panel-state"
 
 // A section's small upper-case heading, such as "Whole packs".
 export function Cap({ children, className = "" }: { children: React.ReactNode; className?: string }) {
-  return <div className={`text-[10.5px] font-semibold tracking-[.06em] text-muted-foreground uppercase ${className}`}>{children}</div>
+  return <div className={`text-[11px] font-semibold tracking-[.06em] text-muted-foreground uppercase ${className}`}>{children}</div>
 }
 
 export function PackBadge({ pack }: { pack: Pack }) {
@@ -49,7 +49,7 @@ export function PanelSwitch({ checked, label, disabled, onChange }: { checked: b
 // The left pane of Profiles and Library: a head with its controls over the rows.
 export function ListPane({ head, children }: { head: React.ReactNode; children?: React.ReactNode }) {
   return (
-    <div className="list flex min-h-0 w-[290px] shrink-0 flex-col border-r bg-surface max-[900px]:w-[236px]">
+    <div className="list flex min-h-0 w-[290px] shrink-0 flex-col border-r bg-surface max-[1000px]:w-[236px] max-[680px]:w-[38%]">
       <div className="list-head flex flex-col gap-2 border-b px-3 py-2.5">{head}</div>
       {children}
     </div>
@@ -59,7 +59,7 @@ export function ListPane({ head, children }: { head: React.ReactNode; children?:
 // shows names the rows on screen: rows for another view, search or filter are a new list that starts at the top,
 // while picking a row keeps the list where it was scrolled.
 export function Rows({ label, shows, children }: { label: string; shows: string; children: React.ReactNode }) {
-  return <ul key={shows} aria-label={label} className="rows m-0 flex min-h-0 flex-1 list-none flex-col gap-0.5 overflow-auto p-1.5">{children}</ul>
+  return <ul key={shows} aria-label={label} className="rows m-0 flex min-h-0 flex-1 list-none flex-col gap-1 overflow-auto p-2">{children}</ul>
 }
 
 export function Row({ selected, title, sub, icon, focusKey, disabled, onSelect, children }: {
@@ -69,11 +69,12 @@ export function Row({ selected, title, sub, icon, focusKey, disabled, onSelect, 
     <Item
       render={<li />}
       size="xs"
-      className={`flex-nowrap gap-2 py-0 pr-2.5 pl-0 hover:bg-muted ${selected ? "selected border-border bg-card hover:bg-card" : ""}`}
+      className={`flex-nowrap gap-2 py-0 pr-2.5 pl-0 ${selected ? "selected border-brand-border bg-brand-soft" : "hover:bg-muted"}`}
     >
       <button
         type="button"
-        className="row-main flex min-w-0 flex-1 flex-col items-start rounded-lg py-2 pl-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-foreground/25 disabled:cursor-not-allowed"
+        className="row-main flex min-w-0 flex-1 flex-col items-start gap-0.5 rounded-lg py-2.5 pl-2.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed"
+        title={title + " · " + sub}
         aria-current={selected ? "true" : undefined}
         data-focus-key={focusKey}
         disabled={disabled}
@@ -81,7 +82,7 @@ export function Row({ selected, title, sub, icon, focusKey, disabled, onSelect, 
       >
         <span className="flex max-w-full min-w-0 items-center gap-1.5">
           {icon}
-          <b className="max-w-full truncate font-semibold">{title}</b>
+          <b className={`min-w-0 truncate font-semibold ${selected ? "text-brand-foreground" : ""}`}>{title}</b>
         </span>
         <span className="sub max-w-full truncate text-xs text-muted-foreground">{sub}</span>
       </button>
@@ -90,29 +91,20 @@ export function Row({ selected, title, sub, icon, focusKey, disabled, onSelect, 
   )
 }
 
-export function EmptyView({ kind }: { kind: "profiles" | "library" }) {
-  const { state, packs, actions } = usePanel()
-  const library = kind === "library", busy = state.busy
-  const first = <Button variant="outline" disabled={busy} onClick={actions.startCreate}>Create first profile</Button>
+export function EmptyView() {
+  const { state, actions } = usePanel()
   return (
-    <Empty className="m-auto max-w-[380px] flex-none">
+    <Empty className="m-auto max-w-md flex-none">
       <EmptyHeader>
-        <EmptyMedia variant="icon" className="size-11 rounded-xl bg-brand-soft text-brand-foreground [&_svg:not([class*='size-'])]:size-[22px]">
-          {library ? <LibraryIcon /> : <LayersIcon />}
+        <EmptyMedia variant="icon" className="size-11 rounded-xl bg-brand-soft text-brand-foreground">
+          <LibraryIcon />
         </EmptyMedia>
-        <EmptyTitle className="text-[15px] font-semibold">{library ? "Your library is empty" : "No profiles yet"}</EmptyTitle>
-        <EmptyDescription>
-          {library ? "Add a GitHub link or a folder, or scan the skills your agents already have." : packs.length ? "Create a profile to stack whole packs or single skills." : "Add a pack to your library, then build a profile from its skills."}
-        </EmptyDescription>
+        <EmptyTitle className="text-lg font-semibold">Your library is empty</EmptyTitle>
+        <EmptyDescription>Add a link or folder, or scan the skills your agents already have.</EmptyDescription>
       </EmptyHeader>
       <EmptyContent className="flex-row flex-wrap justify-center">
-        {!library && packs.length ? (
-          <Button disabled={busy} onClick={actions.startCreate}><PlusIcon data-icon="inline-start" />Create first profile</Button>
-        ) : (
-          <Button disabled={busy} onClick={actions.startAdd}><LinkIcon data-icon="inline-start" />Add from link</Button>
-        )}
-        <Button variant="outline" disabled={busy} onClick={actions.scan}><ScanLineIcon data-icon="inline-start" />Scan installed skills</Button>
-        {!library && !packs.length ? first : null}
+        <Button variant="brand" disabled={state.busy} onClick={actions.startAdd}><LinkIcon />Add link or folder</Button>
+        <Button variant="outline" disabled={state.busy} onClick={actions.scan}><ScanLineIcon />Scan installed skills</Button>
       </EmptyContent>
     </Empty>
   )
