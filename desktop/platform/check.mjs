@@ -57,7 +57,7 @@ async function isolate() {
   Object.assign(process.env, {
     PACKDECK_REGISTER_CLI: '0', PACKDECK_HOME: path.join(home, 'library'), PACKDECK_ACCOUNTS_HOME: path.join(home, 'accounts'),
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'), GIT_TERMINAL_PROMPT: '0',
-    npm_config_offline: 'true', npm_config_cache: path.join(cache, 'npm'), npm_config_audit: 'false', npm_config_fund: 'false',
+    npm_config_offline: 'true', npm_config_update_notifier: 'false', npm_config_cache: path.join(cache, 'npm'), npm_config_audit: 'false', npm_config_fund: 'false',
     electron_config_cache: path.join(cache, 'electron'), ELECTRON_BUILDER_CACHE: path.join(cache, 'builder'), CSC_IDENTITY_AUTO_DISCOVERY: 'false',
   });
   for (const agent of ['CLAUDE', 'CODEX', 'GEMINI', 'GROK', 'PI']) {
@@ -90,9 +90,16 @@ async function main() {
   const node = process.execPath;
   const npm = (...args) => ['npm', '--prefix', 'desktop', ...args];
   const display = args => linux ? ['sh', 'desktop/scripts/with-xvfb.sh', ...args] : args;
-  run('guards', [node, '--test', 'desktop/platform/guards.test.mjs']);
+  report(run('guards', [node, '--test', '--test-reporter=tap', 'desktop/platform/guards.test.mjs']), 'guards');
   const routes = deniedRoutes();
-  if (mode === 'guards') return checkDecoys();
+  async function finish() {
+    phase = 'cleanup';
+    await requireDrained();
+    checkDecoys();
+    requireNoAttempts(routes + localLookups);
+    console.log('CHECK workers-drained');
+  }
+  if (mode === 'guards') return finish();
   for (const tool of ['npm', 'git']) {
     const version = run(tool, [tool, '--version']).match(/\b\d+\.\d+\.\d+/)[0];
     console.log(`CHECK ${tool} ${version}`);
@@ -101,10 +108,7 @@ async function main() {
   fs.writeFileSync(path.join(home, 'boundary.json'), JSON.stringify({ contained: true, port, revision }));
   if (mode === 'cli') {
     journey();
-    checkDecoys();
-    await requireDrained();
-    requireNoAttempts(routes + localLookups);
-    return;
+    return finish();
   }
   run('desktop-install', npm('ci'));
   const electron = JSON.parse(fs.readFileSync('desktop/node_modules/electron/package.json')).version;
@@ -150,10 +154,6 @@ async function main() {
     suite('e2e', npm('run', linux ? 'test:e2e:xvfb' : 'test:e2e'), candidate.exe);
     verify(candidate.file, candidate.sha256);
   }
-  phase = 'cleanup';
-  checkDecoys();
-  await requireDrained();
-  requireNoAttempts(routes + localLookups);
-  console.log('CHECK workers-drained');
+  await finish();
 }
 main().then(() => console.log('CHECK complete'), () => { console.log(`CHECK failed ${phase}`); process.exitCode = 1; });

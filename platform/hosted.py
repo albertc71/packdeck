@@ -42,9 +42,9 @@ def main(out):
         inputs = Path(tmp) / 'inputs'
         (inputs / 'desktop').mkdir(parents=True)
         for folder in ([''] if mode == 'cli' else ['', 'desktop/']):
-            for file in ('package.json', 'package-lock.json'):
-                blob = subprocess.check_output(['git', 'cat-file', 'blob', tree + ':' + folder + file])
-                (inputs / folder / file).write_bytes(blob)
+            file = folder + 'package-lock.json'
+            blob = subprocess.check_output(['git', 'cat-file', 'blob', tree + ':' + file])
+            (inputs / file).write_bytes(blob)
         prepare(inputs, cache, mode in ('broad', 'unpacked'), mode == 'cli')
         result = subprocess.run([sys.executable, '-I', '-B', Path(__file__).with_name('check.py'), cache, mode], capture_output=True, text=True)
         for line in result.stdout.splitlines():

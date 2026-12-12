@@ -45,6 +45,9 @@ test('ignored denied request is visible outside the child', async () => {
   const before = deniedRoutes();
   execFileSync(process.execPath, ['-e', `require('node:net').connect(80, '192.0.2.1').on('error', () => {})`]);
   assert.throws(() => requireNoAttempts(before), /unexpected network attempt/);
+  const beforeLookup = deniedRoutes();
+  execFileSync(process.execPath, ['-e', `require('node:dns').lookup('blocked.invalid', () => {})`]);
+  assert.throws(() => requireNoAttempts(beforeLookup), /unexpected network attempt/);
 });
 
 test('a new sibling in a protected tree fails even with intact decoys', async t => {
