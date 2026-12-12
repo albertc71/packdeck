@@ -124,6 +124,7 @@ async function main() {
     suite('root', ['npm', 'test']);
     suite('icons', display(npm('run', 'test:icons')));
     suite('ui', display(npm('run', 'test:ui')));
+    if (linux) run('build-runner', npm('run', 'build:runner'));
     suite('e2e', npm('run', linux ? 'test:e2e:xvfb' : 'test:e2e'));
   }
   run('build', npm('run', 'build'));

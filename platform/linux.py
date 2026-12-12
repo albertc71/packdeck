@@ -55,7 +55,7 @@ def command(work, node, kind, mode):
             args.extend(['--setenv', 'PACKDECK_TIMEOUT_BACKPORT', '1'])
     if (work / 'candidate').is_dir():
         args.extend(['--ro-bind', str(work / 'candidate'), '/trial/candidate'])
-    if mode in ('broad', 'unpacked'):
+    if mode in ('full', 'broad', 'unpacked'):
         rust = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], cwd=work, text=True).strip())
         # A distro sysroot can be /usr. Never remount the unmasked system library tree.
         lib = rust / 'lib'

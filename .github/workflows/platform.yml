@@ -89,8 +89,8 @@ jobs:
           cd "$GITHUB_WORKSPACE/proposed"
           # Never import a proposed controller. For the introducing change only, pin the reviewed bootstrap tree.
           revision=$BASE_REVISION
-          if ! git cat-file -e "$revision:platform/hosted.py"; then
-            test "$(git rev-parse HEAD:platform)" = 'a4e86d2e876d0d22ad27b1f8c2942f72f134fe40'
+          if ! git cat-file -e "$revision:platform/hosted.py" 2>/dev/null; then
+            test "$(git rev-parse HEAD:platform)" = '44545bd1badea22ed182395760875dc1a6f2ad4f'
             revision=HEAD
           fi
           for file in hosted check prepare linux output candidate; do
