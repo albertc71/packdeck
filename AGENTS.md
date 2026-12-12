@@ -1,0 +1,16 @@
+# Desktop proof drivers
+
+Prefer the existing `desktop/test/desktop.e2e.test.ts` launcher, including for Windows and packaged apps. For a one-off Linux or macOS proof that launches Electron directly, import `runElectronProof` from `desktop/test/electron-cleanup.ts` in the checkout under test. Use Node 22.18 or newer, a disposable home and profile, local agent stand-ins and an isolated debugging port.
+
+```js
+await runElectronProof(electron, [desktop, `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`], { env }, async (app, connected) => {
+  await waitForDebugger(app, port);
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+  connected(browser);
+  await checkPanel(browser);
+});
+```
+
+Supply the debugger wait and panel assertions in the driver. Register the connection immediately. Let failures propagate, including every error in an `AggregateError`. Report success and remove scratch data only after the helper settles (remove data in `finally`).
+
+Never send SIGTERM to the process group first: losing GPU helpers while Electron is running can cause SIGTRAP. The helper disconnects Playwright, asks the main process to quit, then sweeps its group after exit. A missed deadline forces a group stop and fails the proof. A signal or nonzero exit fails even when all UI checks passed.

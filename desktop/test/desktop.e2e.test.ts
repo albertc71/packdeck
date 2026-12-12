@@ -1,6 +1,7 @@
 // End-to-end journey for the desktop app the approved Packdeck plan asks for:
 // every panel action, driven through the desktop window, its bridge and its engine process.
 // Set PACKDECK_DESKTOP_EXE to drive a packaged app; otherwise it runs the built dist folder.
+import { exitOf, signal, stopElectron, terminate, type Stop } from "./electron-cleanup.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -141,13 +142,6 @@ async function freePort(): Promise<number> {
 
 type App = { page: Page; process: ChildProcess; exited: Promise<unknown>; userData: string; main: number };
 
-// How an app a test opened ended, for the test's diagnostics, and whether that was a normal exit.
-type Ended = { ended: string; normal: boolean };
-type Stop = () => Promise<Ended>;
-
-// How long a test's cleanup waits for an app it asked to quit before it stops all of the app's processes at once.
-const CLEANUP_QUIT_MS = 60_000;
-
 // How to stop each app launched on a scratch folder, in launch order. The folder's one cleanup stops them all before it
 // removes the folder: an app still running holds its profile there, so removing the folder first fails on Windows, and a
 // cleanup that throws skips every later one, which would leave a restarted test's second app running.
@@ -199,33 +193,7 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   let main = packaged ? undefined : child.pid;
   stops.push(async () => {
     await browser?.close().catch(() => undefined);
-    // Only a launched Electron's exit is judged: an AppImage's runtime exits on its own terms, so for it, or for a
-    // packaged app the debugger never named, the cleanup reports only how the launched process exited.
-    const judged = main === child.pid;
-    const who = judged ? "the app" : "the launched process, whose exit is not read as Electron's,";
-    // Only the cleanup's own taskkill may end the app with a failing exit code; an app that ended before the cleanup, as
-    // a test's Quit ends it, must have exited normally.
-    if (child.exitCode !== null || child.signalCode !== null) return { ended: `${who} had exited ${exitOf(child)} before the cleanup`, normal: !judged || exitedNormally(child) };
-    // On Windows, stopping only the main process leaves the processes it started (the engine's utility process and the
-    // commands the engine runs) able to write into the scratch folder after it is removed, so taskkill /T stops them too.
-    // child.kill() runs only if taskkill could not run, so `exited` still comes. After taskkill it is not called: while the
-    // main process is still terminating, killing it again can fail with EPERM, which rejects `exited`.
-    if (windows) {
-      if (spawnSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" }).error) child.kill();
-      await exited;
-      return { ended: "the cleanup stopped the app and the processes it started with taskkill", normal: true };
-    }
-    // A signal to the whole process group also reaches Electron's GPU process, which ends while the main process still
-    // quits, and the main process then aborts with "GPU process isn't usable" (SIGTRAP). So the main process alone is asked
-    // to quit, which ends its own children, and the group is signalled after it exits, for anything left.
-    const askedAt = Date.now();
-    terminate(child, main);
-    const timer = new AbortController();
-    const quitInTime = await Promise.race([exited.then(() => true), delay(CLEANUP_QUIT_MS, false, { signal: timer.signal })]).finally(() => timer.abort());
-    signal(-child.pid!, quitInTime ? "SIGTERM" : "SIGKILL");
-    await exited;
-    if (!quitInTime) return { ended: `${who} did not quit within ${CLEANUP_QUIT_MS} ms of the cleanup's SIGTERM, so the cleanup stopped its processes with SIGKILL`, normal: !judged };
-    return { ended: `${who} exited ${exitOf(child)} ${Date.now() - askedAt} ms after the cleanup's SIGTERM`, normal: !judged || exitedNormally(child) };
+    return stopElectron(child, main, exited);
   });
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; ; tries++) {
@@ -246,19 +214,6 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   return { page, process: child, exited, userData, main };
 }
 
-// A process already gone is what the signal was for.
-function signal(pid: number, name: NodeJS.Signals): void {
-  try { process.kill(pid, name); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-}
-
-function exitOf(child: ChildProcess): string {
-  return child.signalCode ? `on ${child.signalCode}` : `with code ${child.exitCode}`;
-}
-
-function exitedNormally(child: ChildProcess): boolean {
-  return child.signalCode === null && child.exitCode === 0;
-}
-
 // The Electron main process, read from the debugger, since a packaged AppImage runs it as a child.
 async function browserPid(browser: Browser): Promise<number> {
   const cdp = await browser.newBrowserCDPSession();
@@ -270,12 +225,6 @@ async function browserPid(browser: Browser): Promise<number> {
 // same number can stand in for; only an Electron an AppImage's runtime started is followed by its number.
 function electronEnded(child: ChildProcess, main: number): boolean {
   return main === child.pid ? child.exitCode !== null || child.signalCode !== null : !alive(main);
-}
-
-// SIGTERM, which Electron treats as its menu's Quit, to Electron's main process.
-function terminate(child: ChildProcess, main: number | undefined): void {
-  if (main === undefined || main === child.pid) child.kill("SIGTERM");
-  else signal(main, "SIGTERM");
 }
 
 // On a busy Windows PC a screenshot of the window, which usually takes under a second, once did not finish within
