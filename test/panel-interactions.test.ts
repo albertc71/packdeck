@@ -27,9 +27,45 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 // assert.equal inspects its actual value in depth, and a rendered element reaches the whole React tree through its
 // fiber, so the process grows until memory runs out instead of reporting the failure.
 
-async function setup(t: import('node:test').TestContext, answer: (name: string, result: any, input: any) => any = (_name, result) => result, engine: (dir: string) => Partial<EngineOptions> = () => ({})) {
+function panelWindow(t: import('node:test').TestContext) {
+  const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
+  if (!dom.window.requestAnimationFrame) {
+    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+    dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
+  }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-dom-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pending = new Set<Promise<unknown>>();
+  const errors: unknown[] = [];
+  // React reports uncaught render failures to the window instead of rejecting the bridge call.
+  dom.window.reportError = (error: unknown) => { errors.push(error); };
+  dom.window.addEventListener('error', event => errors.push(event.error ?? event.message));
+  t.after(async () => {
+    try {
+      // Route discovery can outlive the last assertion. Closing JSDOM first removes document,
+      // making Base UI skip its client-only ref hooks during the final render.
+      while (pending.size) {
+        await Promise.allSettled(pending);
+        await tick();
+      }
+    } finally {
+      dom.window.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    if (errors.length) throw new AggregateError(errors, 'Uncaught panel errors');
+  });
+  const mount = (dispatch: (name: keyof ReturnType<typeof createPanelRequests>, input: never) => Promise<unknown>) => {
+    dom.window.packdeckRequest = (name: Parameters<typeof dispatch>[0], input: never) => {
+      const call = dispatch(name, input);
+      pending.add(call);
+      return call.finally(() => pending.delete(call));
+    };
+    dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
+  };
+  return { dir, dom, mount };
+}
+
+async function setup(t: import('node:test').TestContext, answer: (name: string, result: any, input: any) => any = (_name, result) => result, engine: (dir: string) => Partial<EngineOptions> = () => ({})) {
+  const { dir, dom, mount } = panelWindow(t);
   const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
   for (const [home, file, fixture] of [[homes.claude, 'settings.json', 'claude-settings.json'], [homes.codex, 'config.toml', 'codex-config.toml'], [homes.gemini, 'config.json', 'gemini-config.json'], [homes.gemini, 'skills.json', 'gemini-skills.json'], [homes.grok, 'config.toml', 'grok-config.toml']]) {
     fs.mkdirSync(home, { recursive: true }); fs.copyFileSync(path.join(fixtures, 'settings', fixture), path.join(home, file));
@@ -40,20 +76,14 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   const requests = createPanelRequests(service);
   requests['packdeck.add']({ source: pack, folders: [] });
   requests['packdeck.add']({ source: path.join(fixtures, 'pstack'), folders: [] });
-  const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
-  if (!dom.window.requestAnimationFrame) {
-    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
-    dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
-  }
-  t.after(() => dom.window.close());
   let snapshotGate: Promise<void> | undefined;
-  dom.window.packdeckRequest = async (name: keyof typeof requests, input: never) => {
+  const dispatch = async (name: keyof typeof requests, input: never) => {
     const result = answer(name, requests[name](input), input);
     if (name === 'packdeck.snapshot' && snapshotGate) await snapshotGate;
     return result;
   };
   const holdSnapshot = () => { let release!: () => void; snapshotGate = new Promise<void>(resolve => { release = resolve; }); return () => { snapshotGate = undefined; release(); }; };
-  dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
+  mount(dispatch);
   const doc = dom.window.document;
   // React draws the first screen on a timer, then asks for the first snapshot.
   for (let i = 0; !doc.querySelector('#app[aria-busy=false] #content button'); i++) {
@@ -1150,8 +1180,7 @@ for (const action of ['Scan', 'Add'] as const) {
 // Intent: PACK-81 Part 1 — remove purple border/halo, show harness SVG icons beside clean names, search by harness/dot-folder/id,
 // master switches on Library rows/header/All off and Profiles All profiles off/per-pack switches, and unlock Grok's settings switch.
 test('Library shows harness icons without purple stripe or Installed badge, matches dot-folders, and toggles packs and profiles', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-part1-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { dir, dom, mount } = panelWindow(t);
   const skillRoots = [
     { id: 'claude', path: path.join(dir, 'skills', 'claude'), harnesses: ['claude', 'grok'] as const, configHarnesses: ['claude', 'grok'] as const },
     { id: 'codex', path: path.join(dir, 'skills', 'codex'), harnesses: ['codex'] as const, configHarnesses: ['codex'] as const },
@@ -1189,14 +1218,8 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
   engine.on('Daily');
   const requests = createPanelRequests(engine);
 
-  const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
-  if (!dom.window.requestAnimationFrame) {
-    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
-    dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
-  }
-  t.after(() => dom.window.close());
-  dom.window.packdeckRequest = async (name: keyof typeof requests, input: never) => requests[name](input);
-  dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
+  const dispatch = async (name: keyof typeof requests, input: never) => requests[name](input);
+  mount(dispatch);
   const doc = dom.window.document;
   for (let i = 0; !doc.querySelector('#app[aria-busy=false] #content button'); i++) {
     assert.ok(i < 500, 'panel draws');
