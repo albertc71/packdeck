@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 import { engineFromEnv, openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { tomlStringArrayItems } from "../src/toml-edit.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
 
 // Intent (review of the Grok part): Packdeck changes Grok's settings only for plugin folders and list entries it owns,
 // keeps a person's edit across switches and restore, offers a switch only where its own entry decides the skill, and
@@ -91,6 +92,24 @@ test("switching a library skill on takes out only the entry Packdeck made, never
   assert.deepEqual(listed(read(), "skills", "disabled"), ["tdd"]);
   engine.restore();
   assert.deepEqual(listed(read(), "skills", "disabled"), ["tdd"]);
+});
+
+// Intent (review of the skill switches): the panel reads which names Grok's settings switch off, and which of those
+// entries switching a library skill on takes out, so a switch the engine holds shows as those settings leave it.
+test("the panel's snapshot names each skill Grok's settings switch off, and marks only the entries Packdeck wrote", (t) => {
+  const { engine, pack, agents, homes } = setup(t, `${CONFIG}\n[skills]\ndisabled = ["kept-by-hand"]\nignore = ["left-alone"]\n`);
+  const snapshot = () => createPanelRequests(engine)["packdeck.snapshot"]().grokSkillsOff;
+  engine.on(profile);
+  engine.skillSwitch("tdd", false, pack.id);
+  assert.deepEqual(snapshot(), [{ name: "kept-by-hand", packdeck: false }, { name: "tdd", packdeck: true }, { name: "left-alone", packdeck: false }]);
+  // Once another Grok folder holds tdd, the switch is held and the entry Packdeck wrote stays, still Packdeck's.
+  fs.cpSync(skillFixture, path.join(agents, "tdd"), { recursive: true });
+  engine.skillSwitch("tdd", false, pack.id);
+  assert.deepEqual(snapshot().find((entry: { name: string }) => entry.name === "tdd"), { name: "tdd", packdeck: true });
+  engine.skillSwitch("tdd", true, pack.id);
+  assert.deepEqual(snapshot(), [{ name: "kept-by-hand", packdeck: false }, { name: "left-alone", packdeck: false }]);
+  fs.rmSync(path.join(homes.grok, "config.toml"));
+  assert.deepEqual(snapshot(), []);
 });
 
 test("a library switch creates no Grok home or config when Grok is not installed", (t) => {

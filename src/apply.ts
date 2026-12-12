@@ -2781,13 +2781,30 @@ function undoTomlArray(text: string, pointer: string, before: string): string {
     : editTomlStringArray(text, section, key, [{ value: item, literal: false }], []);
 }
 
+// An entry in Grok's [skills].disabled that Packdeck's switch added where the name was not listed.
+function ownGrokEntry(book: FileJournal | undefined, name: string): boolean {
+  return Boolean(book?.entries.some((entry) => entry.pointer === `tarr:skills.disabled/${name}` && entry.before === "absent"));
+}
+
+// The names Grok Build's settings switch off, read now. packdeck is true for an entry that switching a library skill on
+// takes out again (grokSettings): Packdeck's own entry in disabled, while no ignore entry also keeps the name off.
+export function grokSkillsOff(home: string, options: ApplyOptions): Array<{ name: string; packdeck: boolean }> {
+  const file = grokConfigFile(options);
+  const text = readIf(file);
+  const book = Object.values(loadState(home).files).find((journal) => sameFile(journal.path, file));
+  const ignored = new Set(tomlStringArrayItems(text, "skills", "ignore").map((item) => item.value));
+  const off = new Map<string, boolean>();
+  for (const { value } of tomlStringArrayItems(text, "skills", "disabled")) off.set(value, !ignored.has(value) && ownGrokEntry(book, value));
+  for (const name of ignored) off.set(name, false);
+  return [...off].map(([name, packdeck]) => ({ name, packdeck }));
+}
+
 function grokSettings(home: string, state: StateFile, options: ApplyOptions, enabled: Map<string, boolean>, wanted: { off: string[]; on: string[]; library: string[] }, changes: GrokChanges): void {
   if (enabled.size === 0 && wanted.off.length === 0 && wanted.on.length === 0) return;
   editOwned(home, state, grokConfigFile(options), options, (text, place) => {
     // A name Packdeck's own switch put in the list may be taken out again; one already there, or put there by the
     // person, stays for a library skill, whose switch has no say over it.
-    const ownEntry = (name: string) => journal(state, place).entries.some((entry) => entry.pointer === `tarr:skills.disabled/${name}` && entry.before === "absent");
-    const skills = { off: wanted.off, on: wanted.on.filter((name) => !wanted.library.includes(name) || ownEntry(name)) };
+    const skills = { off: wanted.off, on: wanted.on.filter((name) => !wanted.library.includes(name) || ownGrokEntry(journal(state, place), name)) };
     let next = text;
     for (const [slug, on] of enabled) {
       next = rememberTomlArray(state, place, next, "plugins", "enabled", on ? [slug] : [], on ? [] : [slug]);
