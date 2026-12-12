@@ -144,8 +144,9 @@ export function Reader() {
   const allLibraryTags = [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b))
   const info = p ? installedPackInfo(p) : null
   const librarySkill = Boolean(p && !r.draft && !p.libraryOnly && !p.id.startsWith("installed:"))
-  const reach = librarySkill ? enabled.reach(r.pack, r.skill, LIBRARY_AGENTS) : []
+  const reach = librarySkill ? enabled.reach(r.pack, r.skill, LIBRARY_AGENTS, !enabled(r.pack, r.skill, undefined, r.relativePath)) : []
   const kept = librarySkill ? enabled.kept(r.pack, r.skill) : []
+  const grokSettings = librarySkill ? enabled.grokSettingsOff(r.pack, r.skill) : undefined
   const elsewhere = librarySkill ? enabled.offElsewhere(r.pack, r.skill, r.relativePath) : []
 
   const copy = async () => {
@@ -208,10 +209,10 @@ export function Reader() {
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            {r.draft ? null : <SharedSwitchBadge name={r.skill} copies={switchedCopies(p, r.skill)} reach={reach} />}
+            {r.draft ? null : <SharedSwitchBadge pack={r.pack} name={r.skill} copies={switchedCopies(p, r.skill)} reach={reach} />}
             {r.draft ? null : <PanelSwitch
               checked={enabled(r.pack, r.skill, undefined, r.relativePath)}
-              label={switchLabel(`Switch ${r.skill}`, switchedCopies(p, r.skill), r.skill, reach)}
+              label={switchLabel(`Switch ${r.skill}`, switchedCopies(p, r.skill), r.pack, reach)}
               disabled={busy || Boolean(installedMatch?.system)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
             />}
@@ -339,11 +340,13 @@ export function Reader() {
                         : override && kept.length ? "Packdeck's switch is not applied: profiles decide"
                         : "No Packdeck switch: profiles decide"}
                     </div>
-                    {kept.length || elsewhere.length ? (
+                    {kept.length || grokSettings || elsewhere.length ? (
                       <div className="inspector-switch-notes mt-1 text-foreground">
                         {[
-                          ...elsewhere.map((where) => `${agentList(where.agents)} ${where.agents.length === 1 ? "stays" : "stay"} off while ${packName(where.packId)} switches ${r.skill} off: switching it on here leaves ${where.agents.length === 1 ? "it" : "them"} off.`),
+                          ...elsewhere.map((where) => `${agentList(where.agents)} ${where.agents.length === 1 ? "stays" : "stay"} off while ${packName(where.packId)} switches ${where.name} off: switching ${r.skill} on here leaves ${where.agents.length === 1 ? "it" : "them"} off.`),
                           ...(kept.length ? [`Kept on for ${agentList(kept)}: another skill named ${r.skill} is in a folder ${agentList(kept)} reads, so Packdeck did not switch it off there.`] : []),
+                          ...(grokSettings === "off-external" ? [`Grok stays off: its own settings switch ${r.skill} off, and switching it on here leaves them as they are.`] : []),
+                          ...(grokSettings === "off-packdeck" ? [`Off for Grok by an entry Packdeck wrote in its settings, which switching ${r.skill} on here takes out.`] : []),
                         ].join(" ")}
                       </div>
                     ) : null}

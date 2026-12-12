@@ -9,8 +9,8 @@ import { Item } from "@/components/ui/item"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
-import { agentList, count, packName, type HarnessId, type Pack } from "./model"
-import type { PackAgents } from "./skill-switches"
+import { agentList, count, skillIn, type Pack } from "./model"
+import { LIBRARY_AGENTS, type Reached } from "./skill-switches"
 import { usePanel } from "./panel-state"
 
 // A section's small upper-case heading, such as "Whole packs".
@@ -42,27 +42,32 @@ export function Note({ children, brand = false }: { children: React.ReactNode; b
   return <div className={`note flex flex-wrap items-center gap-2 rounded-lg px-3 py-2 text-xs text-sidebar-foreground [&_svg]:size-3.5 ${brand ? "target bg-brand-soft" : "bg-muted"}`}>{children}</div>
 }
 
-const agentsIn = (reach: PackAgents[]) => [...new Set(reach.flatMap((where) => where.agents))] as HarnessId[]
+const agentsIn = (reach: Reached[]) => LIBRARY_AGENTS.filter((agent) => reach.some((where) => where.agents.includes(agent)))
 
 // Shown beside a library skill's main switch when the switch reaches more than this copy, whether or not the rest is
-// selected or shown: the other copies of its name in its pack, and skills in other packs that agents switching by name
-// or folder switch with it.
-export function SharedSwitchBadge({ name, copies, reach = [] }: { name: string; copies: number; reach?: PackAgents[] }) {
+// selected or shown: the other copies of its name in its pack, and other skills that agents switching by name or folder
+// switch with it, which are in other packs unless a folder shares its name with one in this pack.
+export function SharedSwitchBadge({ pack, name, copies, reach = [] }: { pack: string; name: string; copies: number; reach?: Reached[] }) {
   if (copies < 2 && reach.length === 0) return null
-  const text = [copies > 1 ? `All ${copies} copies` : "", reach.length ? `${copies > 1 ? "" : "Also in "}${count(reach.length, "other pack")}` : ""]
+  const samePack = reach.some((where) => where.packId === pack)
+  const more = !reach.length ? "" : samePack ? count(reach.length, "other skill") : count(new Set(reach.map((where) => where.packId)).size, "other pack")
+  const text = [copies > 1 ? `All ${copies} copies` : "", more ? `${copies > 1 ? "" : samePack ? "Also " : "Also in "}${more}` : ""]
   const title = [
     copies > 1 ? `This switch turns all ${copies} copies of ${name} in this pack on or off together.` : "",
-    reach.length ? `It also switches ${name} in ${reach.map((where) => `${packName(where.packId)} for ${agentList(where.agents)}`).join("; ")}, which switch by skill name or folder.` : "",
+    reach.length ? `It also switches ${reach.map((where) => `${skillIn(where)} for ${agentList(where.agents)}`).join("; ")}, which switch by skill name or folder.` : "",
   ]
   return <Badge variant="warning" className="shrink-0" title={title.filter(Boolean).join(" ")}>{text.filter(Boolean).join(" + ")}</Badge>
 }
 
-export const switchLabel = (label: string, copies: number, name = "", reach: PackAgents[] = []) =>
-  [
-    label,
-    copies > 1 ? `all ${copies} copies in this pack` : "",
-    reach.length ? `also ${name} in ${reach.length === 1 ? packName(reach[0]!.packId) : count(reach.length, "other pack")} for ${agentList(agentsIn(reach))}` : "",
-  ].filter(Boolean).join(", ")
+export const switchLabel = (label: string, copies: number, pack = "", reach: Reached[] = []) => {
+  const names = [...new Set(reach.map((where) => where.name))]
+  const packs = [...new Set(reach.map((where) => where.packId))]
+  const reached = reach.length === 1 ? skillIn(reach[0]!)
+    : names.length === 1 && !packs.includes(pack) ? `${names[0]} in ${count(packs.length, "other pack")}`
+    : count(reach.length, "other skill")
+  return [label, copies > 1 ? `all ${copies} copies in this pack` : "", reach.length ? `also ${reached} for ${agentList(agentsIn(reach))}` : ""]
+    .filter(Boolean).join(", ")
+}
 
 // Switches are native buttons, as before the design system, so a busy panel disables them like its other buttons.
 export function PanelSwitch({ checked, label, disabled, onChange }: { checked: boolean; label: string; disabled?: boolean; onChange: () => void }) {

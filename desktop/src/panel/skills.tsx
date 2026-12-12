@@ -279,24 +279,34 @@ function BatchToolbar({
   const otherCopies = targetedNames.size
     ? catalog.filter((item) => !item.installed && !selected.has(item.key) && targetedNames.has(JSON.stringify([item.packId, item.name]))).length
     : 0
-  // Claude and Grok switch by skill name and Antigravity by folder name, so a target also reaches skills in other packs,
-  // and a switch saved in another pack keeps a target off for them after Enable.
+  // Claude and Grok switch by skill name and Antigravity by folder name, so a target also reaches other skills, and
+  // another skill's saved switch, or Grok's own settings, keep a target off for them after Enable. The reach counted is
+  // Enable's, which holds Disable's: a Grok entry Packdeck wrote comes out on Enable only.
   const batchAgents = activeHarness ? [activeHarness] : LIBRARY_AGENTS
   const reached = new Set<string>()
   const reachedAgents = new Set<HarnessId>()
   const heldAgents = new Set<HarnessId>()
+  const heldBy = new Set<"switch" | "settings">()
   let heldOff = 0
   for (const item of activeLibraryItems) {
-    for (const where of enabled.reach(item.packId, item.name, batchAgents)) {
-      const other = JSON.stringify([where.packId, item.name])
-      if (targetedNames.has(other)) continue
-      reached.add(other)
+    for (const where of enabled.reach(item.packId, item.name, batchAgents, true)) {
+      if (targetedNames.has(JSON.stringify([where.packId, where.name]))) continue
+      for (const copy of where.copies) reached.add(JSON.stringify([where.packId, where.name, copy]))
       for (const agent of where.agents) reachedAgents.add(agent)
     }
-    const holding = enabled.offElsewhere(item.packId, item.name, item.relativePath).flatMap((where) => where.agents).filter((agent) => batchAgents.includes(agent))
-    if (holding.length) heldOff++
-    for (const agent of holding) heldAgents.add(agent)
+    // Enable clears every saved switch of a skill it targets, so only another skill's switch holds a target off after it.
+    const holding = enabled.offElsewhere(item.packId, item.name, item.relativePath)
+      .filter((where) => !targetedNames.has(JSON.stringify([where.packId, where.name])))
+      .flatMap((where) => where.agents).filter((agent) => batchAgents.includes(agent))
+    const settings: HarnessId[] = batchAgents.includes("grok") && enabled.grokSettingsOff(item.packId, item.name) === "off-external" ? ["grok"] : []
+    if (holding.length) heldBy.add("switch")
+    if (settings.length) heldBy.add("settings")
+    if (holding.length || settings.length) heldOff++
+    for (const agent of [...holding, ...settings]) heldAgents.add(agent)
   }
+  const heldReason = heldBy.size === 2 ? "a switch saved for another skill, or Grok's own settings, keep"
+    : heldBy.has("switch") ? "a switch saved for another skill keeps"
+    : "Grok's own settings keep"
   const sharedFolders = activeHarness
     ? selectedItems.filter((item) => item.installed && !item.system && item.states.some((s) => s.harness === activeHarness && s.canToggle && switchesSharedFolder(s))).length
     : 0
@@ -354,13 +364,13 @@ function BatchToolbar({
       {reached.size ? (
         <span className="flex items-center gap-1 text-[11px] text-warning-foreground">
           <TriangleAlertIcon className="size-3 shrink-0" />
-          {`Also switches ${count(reached.size, "skill")} with the same name in other packs for ${agentList(LIBRARY_AGENTS.filter((agent) => reachedAgents.has(agent)))}, which switch by skill name or folder.`}
+          {`Also switches ${count(reached.size, "other skill")} for ${agentList(LIBRARY_AGENTS.filter((agent) => reachedAgents.has(agent)))}, which switch by skill name or folder.`}
         </span>
       ) : null}
       {heldOff ? (
         <span className="flex items-center gap-1 text-[11px] text-warning-foreground">
           <TriangleAlertIcon className="size-3 shrink-0" />
-          {`${count(heldOff, "selected skill")} ${heldOff === 1 ? "stays" : "stay"} off for ${agentList(LIBRARY_AGENTS.filter((agent) => heldAgents.has(agent)))} after Enable: a switch saved in another pack keeps ${heldOff === 1 ? "it" : "them"} off.`}
+          {`${count(heldOff, "selected skill")} ${heldOff === 1 ? "stays" : "stay"} off for ${agentList(LIBRARY_AGENTS.filter((agent) => heldAgents.has(agent)))} after Enable: ${heldReason} ${heldOff === 1 ? "it" : "them"} off.`}
         </span>
       ) : null}
       {skippedLibraryCount > 0 ? (
@@ -462,7 +472,7 @@ function SkillSwitch({ item, busy, onToggleMaster }: SkillProps) {
       </span>
       <PanelSwitch
         checked={item.isOn}
-        label={item.canToggle ? switchLabel(`Toggle ${item.name}`, item.copies, item.name, item.reach) : `Toggle ${item.name}`}
+        label={item.canToggle ? switchLabel(`Toggle ${item.name}`, item.copies, item.packId, item.reach) : `Toggle ${item.name}`}
         disabled={busy || !item.canToggle}
         onChange={() => onToggleMaster(!item.isOn)}
       />
@@ -478,7 +488,7 @@ function SkillSource({ item }: { item: CatalogSkill }) {
         <span className="truncate">{item.sourceLabel}</span>
       </span>
       {item.system ? <Badge variant="secondary">System</Badge> : null}
-      {item.canToggle ? <SharedSwitchBadge name={item.name} copies={item.copies} reach={item.reach} /> : null}
+      {item.canToggle ? <SharedSwitchBadge pack={item.packId} name={item.name} copies={item.copies} reach={item.reach} /> : null}
       {item.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
       {item.isSymlink ? <Badge variant="secondary">Linked</Badge> : null}
       {item.pack.builtWithAi ? <Badge variant="brand">Built with AI</Badge> : null}
