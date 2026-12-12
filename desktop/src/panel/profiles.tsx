@@ -2,51 +2,125 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { FileIcon, PlusIcon, XIcon } from "@/components/icons"
+import { FileIcon, LayersIcon, LibraryIcon, LinkIcon, PlusIcon, ScanLineIcon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { count, installedPackInfo, packSwitchState, packTitle, request, type Member, type Profile } from "./model"
 import { useKeepShown, usePanel } from "./panel-state"
-import { Cap, EmptyView, IconButton, ListPane, Note, PackBadge, PanelSwitch, Row, Rows } from "./parts"
+import { Cap, IconButton, ListPane, PackBadge, PanelSwitch, Row, Rows } from "./parts"
 
-export function Profiles() {
-  const { state, set, run, profiles, installed, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
-  const busy = state.busy
-  const summary = (p: Profile) => `${count(memberSkills(p).length, "skill")} · ${count(p.members.filter((m) => !m.skillName).length, "whole pack")}`
-  const clashIn = (profile: string, skill: string) => clashes.some((c) => c.name === skill && c.profiles.includes(profile))
-  const toggle = (p: Profile) => void run(() => request("packdeck.profile.switch", { name: p.name, enabled: !p.on }))
+function ProfileForm() {
+  const { state, set, run, actions } = usePanel()
   const create = () => void run(async () => {
     const name = state.name.trim()
     if (!name) throw new Error("Enter a profile name.")
     await request("packdeck.profile.create", { name })
     set({ name: "", create: false, selected: name, target: name })
   })
-  const createRow = state.create ? (
-    <form className="flex items-center gap-1.5" onSubmit={(e) => { e.preventDefault(); create() }}>
-      <Input id="input-name" className="h-7 text-[12.5px]" placeholder="New profile name" aria-label="New profile name" autoFocus value={state.name} onChange={(e) => set({ name: e.target.value })} />
-      <Button type="submit" size="sm" disabled={busy}>Create</Button>
+  const missingName = state.error === "Enter a profile name."
+  return (
+    <form
+      aria-label="Create profile"
+      className="flex w-full flex-col gap-2 text-left"
+      onSubmit={(e) => { e.preventDefault(); create() }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && !e.nativeEvent.isComposing && !state.busy) actions.cancelCreate()
+      }}
+    >
+      <label htmlFor="input-name" className="text-xs font-medium">New profile name</label>
+      <Input
+        id="input-name"
+        placeholder="e.g. Code review"
+        autoFocus
+        aria-invalid={missingName}
+        disabled={state.busy}
+        value={state.name}
+        onChange={(e) => set({ name: e.target.value, ...(missingName ? { error: "" } : {}) })}
+      />
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button type="button" variant="ghost" disabled={state.busy} onClick={actions.cancelCreate}>Cancel</Button>
+        <Button type="submit" variant="brand" disabled={state.busy}>Create</Button>
+      </div>
     </form>
-  ) : null
+  )
+}
+
+function FirstProfile() {
+  const { state, packs, actions } = usePanel()
+  const skills = packs.reduce((total, p) => total + p.skills.length, 0)
+  return (
+    <div className="flex w-full overflow-auto">
+      <Empty className="m-auto max-w-md flex-none gap-5">
+        <EmptyHeader>
+          <EmptyMedia variant="icon" className="size-14 rounded-2xl bg-brand-soft text-brand-foreground">
+            <LayersIcon className="size-7" />
+          </EmptyMedia>
+          <EmptyTitle className="text-xl font-semibold">{state.create ? "Name your first profile" : "Group skills into profiles"}</EmptyTitle>
+          <EmptyDescription>
+            {state.create ? "Choose skills after you create the profile. You decide when to turn it on." : "Keep skills for a task together. Turn them all on or off with one switch."}
+          </EmptyDescription>
+        </EmptyHeader>
+        <EmptyContent className="max-w-xs">
+          {state.create ? <ProfileForm /> : (
+            <>
+              <Button variant="brand" size="lg" disabled={state.busy} data-focus-key="first-profile" onClick={actions.startCreate}>
+                <PlusIcon />Create first profile
+              </Button>
+              {skills ? (
+                <Button variant="ghost" disabled={state.busy} onClick={() => actions.go("skills", "all")}>
+                  <LibraryIcon />Browse {count(skills, "skill")}
+                </Button>
+              ) : (
+                <Button variant="ghost" disabled={state.busy} onClick={actions.scan}><ScanLineIcon />Scan installed skills</Button>
+              )}
+            </>
+          )}
+        </EmptyContent>
+      </Empty>
+    </div>
+  )
+}
+
+export function Profiles() {
+  const { state, set, run, profiles, packs, installed, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
+  const busy = state.busy
+  const summary = (p: Profile) => `${count(memberSkills(p).length, "skill")} · ${count(p.members.filter((m) => !m.skillName).length, "whole pack")}`
+  const clashIn = (profile: string, skill: string) => clashes.some((c) => c.name === skill && c.profiles.includes(profile))
+  const toggle = (p: Profile) => void run(() => request("packdeck.profile.switch", { name: p.name, enabled: !p.on }))
   useKeepShown("selected", (profileFor(state.selected) ?? profiles[0])?.name, Boolean(profileFor(state.selected)))
-  if (!profiles.length) {
-    if (!state.create) return <EmptyView kind="profiles" />
-    return (
-      <>
-        <ListPane head={<><Cap>0 profiles</Cap>{createRow}</>} />
-        <div className="detail flex min-w-0 flex-1"><EmptyView kind="profiles" /></div>
-      </>
-    )
-  }
+  if (!profiles.length) return <FirstProfile />
   const p = profileFor(state.selected) ?? profiles[0]
   const remove = (m: Member) => () => void run(() => request("packdeck.profile.remove", { name: p.name, pack: m.packId, ...(m.skillName ? { skill: m.skillName } : {}) }))
   const whole = p.members.filter((m) => !m.skillName), single = p.members.filter((m) => m.skillName)
+  const addSkills = (
+    <Button
+      variant={p.members.length ? "outline" : "brand"}
+      disabled={busy}
+      onClick={() => {
+        set({ target: p.name, search: "", filter: "all" })
+        actions.go("skills", "packs")
+      }}
+    >
+      <PlusIcon />Add skills
+    </Button>
+  )
+  const active = profiles.filter((q) => q.on).length
   return (
     <>
-      <ListPane head={<><div className="flex items-center gap-2"><Cap>{count(profiles.length, "profile")}</Cap><Button variant="outline" size="sm" data-focus-key="profiles-all-off" disabled={busy || !profiles.some((q) => q.on)} onClick={actions.allProfilesOff} className="ml-auto h-6 px-2 text-[11.5px]">All profiles off</Button></div>{createRow}</>}>
+      <ListPane head={
+        <>
+          <div className="flex flex-wrap items-center gap-2">
+            <Cap>{active} of {profiles.length} on</Cap>
+            <Button variant="outline" size="xs" data-focus-key="profiles-all-off" disabled={busy || !active} onClick={actions.allProfilesOff} className="ml-auto">Turn all off</Button>
+          </div>
+          {state.create ? <ProfileForm /> : null}
+        </>
+      }>
         <Rows label="Profiles" shows={`profiles\n${profiles.map((q) => q.name).join("\n")}`}>
           {profiles.map((q) => (
             <Row
@@ -64,14 +138,15 @@ export function Profiles() {
           ))}
         </Rows>
       </ListPane>
-      <div key={`profiles\n${p.name}`} className="detail flex min-w-0 flex-1 flex-col gap-4 overflow-auto px-5 pt-4 pb-5 *:shrink-0">
-        <div className="detail-head flex items-start gap-2.5">
-          <div className="min-w-0">
-            <h2 className="text-[17px] font-semibold tracking-tight [overflow-wrap:anywhere]">{p.name}</h2>
+      <div key={`profiles\n${p.name}`} className="detail flex min-w-0 flex-1 flex-col gap-5 overflow-auto p-5 max-[900px]:p-4 *:shrink-0">
+        <div className="detail-head flex flex-wrap items-center gap-3 border-b pb-4">
+          <div className="min-w-0 flex-[1_1_9rem]">
+            <h2 className="text-lg font-semibold tracking-tight [overflow-wrap:anywhere]">{p.name}</h2>
             <div className="sub text-xs text-muted-foreground">{summary(p)}</div>
           </div>
-          <div className="ml-auto flex shrink-0 items-center gap-2">
-            <Badge variant={p.on ? "success" : "secondary"}>{p.on ? "On" : "Off"}</Badge>
+          <div className="ml-auto flex items-center gap-2">
+            {p.members.length ? addSkills : null}
+            <span className={`ml-1 text-xs font-medium ${p.on ? "text-success-foreground" : "text-muted-foreground"}`}>{p.on ? "On" : "Off"}</span>
             <PanelSwitch checked={p.on} label={`Switch ${p.name}`} disabled={busy} onChange={() => toggle(p)} />
           </div>
         </div>
@@ -82,27 +157,30 @@ export function Profiles() {
               const pack = packFor(m.packId)
               const info = pack ? installedPackInfo(pack) : null
               const title = pack ? packTitle(pack) : m.packId
-              const sw = pack ? packSwitchState(pack, installed, enabled) : { total: 0, checked: false }
+              const sw = pack ? packSwitchState(pack, installed, enabled) : { total: 0, checked: false, statusText: "" }
               return (
                 <Card key={m.packId} size="sm" className="gap-0 py-0">
-                  <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-2 border-b bg-surface px-3.5 py-2.5">
                     {pack?.id.startsWith("installed:") ? <HarnessIcon packId={pack.id} className="size-4 text-muted-foreground" /> : null}
                     <b className="min-w-0 font-semibold [overflow-wrap:anywhere]">{title}</b>
-                    <span className="text-xs text-muted-foreground">{info ? info.compactPath : (pack?.author ?? "")}</span>
+                    <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{info ? info.compactPath : (pack?.author ?? "")}</span>
                     {pack ? <PackBadge pack={pack} /> : null}
                     <span className="flex-1" />
                     {sw.total > 0 && pack ? (
-                      <PanelSwitch checked={sw.checked} label={`Switch ${title} folder`} disabled={busy} onChange={() => actions.togglePack(pack.id, !sw.checked)} />
+                      <div className="flex items-center gap-2" title="Switch this pack across all profiles">
+                        <span className="text-xs text-muted-foreground">{sw.statusText}</span>
+                        <PanelSwitch checked={sw.checked} label={`Switch ${title} folder`} disabled={busy} onChange={() => actions.togglePack(pack.id, !sw.checked)} />
+                      </div>
                     ) : null}
-                    <Button variant="ghost" size="sm" aria-label={`Remove ${m.packId} from ${p.name}`} data-focus-key={`member-remove:${p.name}:${m.packId}:`} disabled={busy} onClick={remove(m)}>Remove</Button>
+                    <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-destructive-foreground" aria-label={`Remove ${m.packId} from ${p.name}`} data-focus-key={`member-remove:${p.name}:${m.packId}:`} disabled={busy} onClick={remove(m)}>Remove</Button>
                   </div>
-                  <div className="flex flex-wrap gap-1.5 px-3 pb-2.5">
+                  <div className="flex flex-wrap gap-2 p-3.5">
                     {(pack?.skills ?? []).map((s) => (
                       <Button
                         key={s.name}
                         variant="outline"
                         size="xs"
-                        className={`h-auto min-h-6 max-w-full font-normal whitespace-normal [overflow-wrap:anywhere] text-left ${clashIn(p.name, s.name) ? "border-warning-border text-warning-foreground" : ""}`}
+                        className={`h-auto min-h-7 max-w-full font-normal whitespace-normal [overflow-wrap:anywhere] text-left ${clashIn(p.name, s.name) ? "border-warning-border text-warning-foreground" : ""}`}
                         aria-label={`Read ${s.name}`}
                         data-focus-key={`profile-reader:${p.name}:${s.packId}:${s.name}`}
                         disabled={busy}
@@ -142,12 +220,23 @@ export function Profiles() {
             </Card>
           </section>
         ) : null}
-        {!p.members.length ? <Note>No packs or skills in this profile yet.</Note> : null}
-        <div>
-          <Button variant="outline" disabled={busy} onClick={() => { set({ target: p.name }); actions.go("skills", "packs") }}>
-            <PlusIcon data-icon="inline-start" />Add skills from Library
-          </Button>
-        </div>
+        {!p.members.length ? (
+          <Empty className="border bg-surface py-10">
+            <EmptyHeader>
+              <EmptyMedia variant="icon" className="size-10 bg-brand-soft text-brand-foreground"><LibraryIcon className="size-5" /></EmptyMedia>
+              <EmptyTitle className="text-base font-semibold">No packs or skills in this profile yet.</EmptyTitle>
+              <EmptyDescription>
+                {packs.length ? "Choose a whole pack or pick individual skills from your library." : "Scan your agents’ skill folders or add a pack from a link or folder."}
+              </EmptyDescription>
+            </EmptyHeader>
+            {packs.length ? addSkills : (
+              <EmptyContent className="flex-row flex-wrap justify-center">
+                <Button variant="brand" disabled={busy} onClick={actions.scan}><ScanLineIcon />Scan installed skills</Button>
+                <Button variant="outline" disabled={busy} onClick={actions.startAdd}><LinkIcon />Add pack</Button>
+              </EmptyContent>
+            )}
+          </Empty>
+        ) : null}
       </div>
     </>
   )

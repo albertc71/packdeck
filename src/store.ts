@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
-import { harnessesForRoot, libraryRoot, packDir, reachedThroughLink, skillLinkName } from "./paths.ts";
+import { encodePackId, harnessesForRoot, libraryRoot, packDir, reachedThroughLink, skillLinkName } from "./paths.ts";
 import { discoverSkills } from "./skills.ts";
 import { atomicWrite } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -59,6 +59,21 @@ export function loadPacks(home: string): PackRecord[] {
     .map((name) => readJson<PackRecord>(path.join(root, name, "pack.json")))
     .filter((pack): pack is PackRecord => pack !== null)
     .sort((left, right) => left.id.localeCompare(right.id));
+}
+
+// Description reads visit every visible skill. Look up its saved pack directly, checking the same
+// links as loadPacks on every read. Fall back to the inventory for older or renamed pack folders.
+export function loadPack(home: string, packId: string): PackRecord | undefined {
+  const name = typeof packId === "string" ? encodePackId(packId) : "";
+  if (name && name !== "." && name !== ".." && !name.includes("\\")) {
+    const root = libraryRoot(home);
+    const file = path.join(root, name, "pack.json");
+    if (!reachedThroughLink(file, root)) {
+      const pack = readJson<PackRecord>(file);
+      if (pack?.id === packId) return pack;
+    }
+  }
+  return loadPacks(home).find((pack) => pack.id === packId);
 }
 
 export function savePack(home: string, pack: PackRecord): void {

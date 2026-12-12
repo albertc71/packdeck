@@ -72,7 +72,7 @@ export function Studio() {
             <Button variant="outline" size="sm" className="ml-auto" data-focus-key="new-thread" disabled={busy} onClick={() => actions.studio()}><PlusIcon data-icon="inline-start" />New thread</Button>
           </div>
         }>
-          {rows.length ? <Rows label="Threads" shows="threads">{rows}</Rows> : <div className="p-3"><Note>No threads yet. Start one on the right.</Note></div>}
+          {rows.length ? <Rows label="Threads" shows="threads">{rows}</Rows> : <div className="p-3"><Note>Your drafts and replies will appear here.</Note></div>}
         </ListPane>
       </div>
       <div className="detail flex min-h-0 min-w-0 flex-1 flex-col overflow-auto px-[18px] py-3.5">
@@ -138,10 +138,10 @@ function Composer() {
   }
   const building = mode === "build-skill" || mode === "build-plugin"
   return (
-    <form aria-label="New thread" className="flex max-w-[760px] flex-col gap-3.5" onSubmit={(e) => { e.preventDefault(); submit() }}>
+    <form aria-label="New thread" className="flex max-w-[760px] flex-col gap-4" onSubmit={(e) => { e.preventDefault(); submit() }}>
       <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
         {COMPOSE.map(([id, label, Icon]) => (
-          <Button key={id} type="button" variant={mode === id ? "secondary" : "outline"} size="sm" aria-pressed={mode === id} data-focus-key={`compose:${id}`} disabled={busy} onClick={() => set({ compose: id })}>
+          <Button key={id} type="button" variant="outline" size="sm" className="aria-pressed:border-brand-border aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground" aria-pressed={mode === id} data-focus-key={`compose:${id}`} disabled={busy} onClick={() => set({ compose: id })}>
             <Icon data-icon="inline-start" />{label}
           </Button>
         ))}
@@ -150,7 +150,7 @@ function Composer() {
         <label className="flex flex-col gap-1.5 text-xs font-medium">
           Link or folder
           <Input id="input-source" autoFocus placeholder="GitHub link, archive link or local folder" value={source} disabled={busy} onChange={(e) => setSource(e.target.value)} />
-          <span className="font-normal text-muted-foreground">Packdeck downloads the files itself, pinned to one version, without npm or npx, and checks them before anything is saved.</span>
+          <span className="font-normal text-muted-foreground">Packdeck downloads linked files or reads a local folder. Review the checks and choose what to save to your library.</span>
         </label>
       ) : null}
       {mode === "mix" ? (
@@ -172,9 +172,9 @@ function Composer() {
       ) : null}
       {mode !== "review" ? (
         <label className="flex flex-col gap-1.5 text-xs font-medium">
-          {building ? "What should it do?" : "What should the new profile be for? (optional; the request is made when you start)"}
+          {building ? "What should it do?" : "What should the new profile be for? (optional)"}
           <Textarea autoFocus={building} rows={5} value={words} disabled={busy} onChange={(e) => setWords(e.target.value)}
-            placeholder={building ? "Describe the skill or plugin you need" : "Describe the work the profile is for"} />
+            placeholder={building ? "Describe the task and the result you want" : "Describe the work the profile is for"} />
         </label>
       ) : null}
       {building ? (
@@ -188,7 +188,7 @@ function Composer() {
         </fieldset>
       ) : null}
       <div className="flex gap-2">
-        <Button type="submit" data-focus-key="start-thread" disabled={busy}>{mode === "review" ? "Stage for review" : building ? "Make request" : "Stage mix"}</Button>
+        <Button type="submit" variant="brand" data-focus-key="start-thread" disabled={busy}>{mode === "review" ? "Stage for review" : building ? "Make request" : "Stage mix"}</Button>
       </div>
       {catalog ? (
         <Card size="sm" className="gap-2 px-3.5 py-3">
@@ -201,7 +201,7 @@ function Composer() {
           ))}
         </Card>
       ) : null}
-      {mode === "mix" ? null : <Note>Nothing leaves this computer until you copy a request you have read in full.</Note>}
+      {building ? <Note>Review the request before you send it to an agent, or copy it and paste the reply here.</Note> : null}
     </form>
   )
 }

@@ -73,7 +73,7 @@ function scratch(root: string): NodeJS.ProcessEnv {
     fs.copyFileSync(path.join(fixtures, "settings", fixture), path.join(home, file));
     env[`PACKDECK_${name}_HOME`] = home;
   }
-  for (const name of ["CLAUDE", "AGENTS", "GROK", "CODEX", "GEMINI", "CURSOR", "CURSOR_SYSTEM", "PI"]) {
+  for (const name of ["CLAUDE", "AGENTS", "GROK", "CODEX", "GEMINI", "CURSOR", "CURSOR_SYSTEM", "PI", "COPILOT", "KIMI", "KIMI_CODE", "CONFIG_AGENTS", "OPENCODE"]) {
     env[`PACKDECK_${name}_SKILLS`] = path.join(root, "skills", name.toLowerCase());
     fs.mkdirSync(env[`PACKDECK_${name}_SKILLS`]!, { recursive: true });
   }
@@ -286,9 +286,9 @@ async function shot(page: Page, name: string): Promise<void> {
   if (shots) await page.screenshot({ path: path.join(shots, `${name}.png`), timeout: SHOT_ROOM_MS });
 }
 
-// While a request runs the panel disables every button it draws; each view always draws one that is otherwise enabled.
+// Search and view controls can stay usable while the engine finishes a request.
 async function idle(page: Page): Promise<void> {
-  await page.waitForFunction(() => document.querySelector("#content button:not([disabled])") !== null);
+  await page.waitForFunction(() => document.querySelector("#app")?.getAttribute("aria-busy") === "false");
 }
 
 async function errorText(page: Page): Promise<string> {
@@ -325,9 +325,9 @@ async function addGitHubPack(page: Page, root: string, link: string): Promise<vo
   await tab(page, "Library");
 }
 
-// A local folder goes through Add from link as a person would: stage, check the choices, save, back to the Library.
+// A local folder goes through Add link or folder as a person would: stage, check the choices, save, back to the Library.
 async function addPack(page: Page, source: string): Promise<void> {
-  // Add from link sits in the top bar of every view but AI Studio itself, where a failed staging leaves the panel.
+  // Add link or folder sits in the top bar of every view but AI Studio itself, where a failed staging leaves the panel.
   await tab(page, "Library");
   await page.click("#open-add");
   await page.locator("#input-source").fill(source);
@@ -417,7 +417,7 @@ test("desktop window drives every panel action through the shared engine", { tim
   // Profiles: a single skill in one, a whole pack in another, each with its own switch.
   await tab(page, "Profiles");
   for (const name of ["Daily", "Review"]) {
-    if (!(await page.getByLabel("New profile name").isVisible())) await page.getByRole("button", { name: "New profile", exact: true }).click();
+    if (!(await page.getByLabel("New profile name").isVisible())) await page.getByRole("button", { name: /^(Create first profile|New profile)$/ }).click();
     await page.getByLabel("New profile name").fill(name);
     await click(page, "Create");
   }
@@ -533,6 +533,7 @@ test("the reader shows a file rendered and raw, and Copy copies its exact text",
     await page.locator("#messages").getByText("Copied", { exact: true }).waitFor();
     await page.locator(".inspector-drawer").evaluate((dialog) => { const box = document.createElement("textarea"); box.id = "paste-check"; dialog.append(box); box.focus(); });
     await page.keyboard.press("Control+V");
+    assert.ok(await page.locator(".inspector-drawer").getByRole("button", { name: "Copied", exact: true }).isVisible());
     assert.equal(await page.locator("#paste-check").inputValue(), file, "the pasted text is the file's exact text");
     t.diagnostic(`Copy's clipboard check passed on X display ${testDisplay}`);
   } else {
@@ -1441,7 +1442,7 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await click(page, "Scan installed agent skills");
   await tab(page, "Profiles");
   for (const name of ["Daily", "Review"]) {
-    if (!(await page.getByLabel("New profile name").isVisible())) await page.getByRole("button", { name: "New profile", exact: true }).click();
+    if (!(await page.getByLabel("New profile name").isVisible())) await page.getByRole("button", { name: /^(Create first profile|New profile)$/ }).click();
     await page.getByLabel("New profile name").fill(name);
     await click(page, "Create");
     await idle(page);
@@ -1470,8 +1471,16 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await page.getByRole("button", { name: "Card Grid" }).click();
 
   // Search + slide-over Inspector drawer across all 5 tabs
-  await page.locator("#skills-search").fill("ub-mode");
+  await page.keyboard.press("Control+f");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "skills-search");
+  await page.keyboard.type("ub-mode");
   assert.equal(await page.locator(".skill-card").count(), 1);
+  await page.getByRole("button", { name: "Turn off all skills" }).click();
+  await page.getByRole("dialog", { name: "Turn off all skills?" }).waitFor();
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({ state: "detached" });
+  assert.equal(await page.locator("#skills-search").inputValue(), "ub-mode");
+  assert.equal(await page.getByRole("switch", { name: "Toggle ub-mode" }).getAttribute("aria-checked"), "true");
   await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
   await idle(page);
   assert.ok(await page.locator(".inspector-drawer").isVisible());
@@ -1538,6 +1547,14 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await page.keyboard.press("Control+k");
   assert.ok(await page.locator(".command-palette").isVisible());
   await shot(page, "skills-hub-command-palette");
+  // Arrow keys must bring results beyond the first screen into view.
+  await page.keyboard.press("ArrowUp");
+  const highlighted = page.locator('.command-palette [aria-selected="true"]');
+  assert.ok(await highlighted.evaluate(node => {
+    const list = node.parentElement!.getBoundingClientRect();
+    const option = node.getBoundingClientRect();
+    return option.top >= list.top && option.bottom <= list.bottom;
+  }));
   await page.getByLabel("Command palette search").fill("By Harness");
   await page.keyboard.press("Enter");
   assert.equal(await page.locator(".command-palette").count(), 0);
@@ -1548,8 +1565,9 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   // Restart and confirm tags survived
   const app2 = await launch(root, env);
   await tab(app2.page, "Installed");
-  assert.ok(await app2.page.locator('[data-focus-key="skills-tag:workflow"]').isVisible());
-  await app2.page.locator('[data-focus-key="skills-tag:workflow"]').click();
+  const tagFilter = app2.page.getByLabel("Filter by tag");
+  assert.ok(await tagFilter.isVisible());
+  await tagFilter.selectOption("workflow");
   assert.equal(await app2.page.locator(".skill-card").count(), 1);
   await quit(t, app2);
 });

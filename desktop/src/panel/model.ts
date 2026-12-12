@@ -1,5 +1,6 @@
 // What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
 
+import { LIBRARY_AGENTS, type Reached, type SwitchIndex } from "./skill-switches"
 import { harnessIconKeyFromPackId, type HarnessIconKey } from "@/components/harness-icons"
 
 export type HarnessId = "claude" | "codex" | "antigravity" | "grok" | "cursor" | "pi" | "copilot" | "kimi" | "opencode" | "custom"
@@ -50,6 +51,8 @@ export type Snapshot = {
   batchLibrarySwitch?: "on" | "off"
   agentDraftSave?: "app" | "typed-name"
   customSkillRoots?: CustomSkillRoot[]
+  // The names Grok Build's settings switch off; packdeck is true for an entry switching a library skill on takes out.
+  grokSkillsOff?: Array<{ name: string; packdeck: boolean }>
 }
 export type Reload = { agent: string; step: string }
 
@@ -136,6 +139,11 @@ const INSTALLED_PACK_META: Record<string, { title: string; dotFolder: string; al
   "installed:agents": { title: "Shared agents", dotFolder: "~/.agents/skills", aliases: "agents shared .agents .agents/skills" },
   "installed:cursor": { title: "Cursor", dotFolder: "~/.cursor/skills", aliases: "cursor .cursor .cursor/skills" },
   "installed:cursor-system": { title: "Cursor (system)", dotFolder: "~/.cursor/skills-cursor", aliases: "cursor system .cursor .cursor/skills-cursor" },
+  "installed:copilot": { title: "GitHub Copilot CLI", dotFolder: "~/.copilot/skills", aliases: "copilot github" },
+  "installed:kimi": { title: "Kimi Code CLI", dotFolder: "~/.kimi/skills", aliases: "kimi" },
+  "installed:kimi-code": { title: "Kimi Code CLI", dotFolder: "~/.kimi-code/skills", aliases: "kimi" },
+  "installed:config-agents": { title: "Shared agents", dotFolder: "~/.config/agents/skills", aliases: "agents shared .config/agents" },
+  "installed:opencode": { title: "OpenCode", dotFolder: "~/.config/opencode/skills", aliases: "opencode" },
   "installed:pi": { title: "Pi", dotFolder: "~/.pi/agent/skills", aliases: "pi .pi .pi/agent/skills" },
 }
 
@@ -164,7 +172,7 @@ export function installedPackInfo(pack: Pick<Pack, "id" | "author" | "source">):
 export function packSwitchState(
   p: Pack,
   installed: InstalledSkill[],
-  enabled: (pack: string, name: string) => boolean,
+  enabled: (pack: string, name: string, harness?: HarnessId, relativePath?: string) => boolean,
 ): { total: number; onCount: number; systemCount: number; checked: boolean; statusText: string } {
   if (p.id.startsWith("installed:")) {
     const items = installed.filter((item) => item.packId === p.id)
@@ -184,7 +192,7 @@ export function packSwitchState(
   }
   if (p.libraryOnly) return { total: 0, onCount: 0, systemCount: 0, checked: false, statusText: "" }
   const toggleable = p.skills.filter((s) => !s.system)
-  const onCount = toggleable.filter((s) => enabled(p.id, s.name)).length
+  const onCount = toggleable.filter((s) => enabled(p.id, s.name, undefined, s.relativePath)).length
   const total = toggleable.length
   return {
     total,
@@ -195,9 +203,36 @@ export function packSwitchState(
   }
 }
 
+const copyCounts = new WeakMap<Pack, Map<string, number>>()
+// A library skill's switch is saved by skill name in its pack, so it turns every copy of that name in the pack on or
+// off together. An installed folder switches on its own, and a library-only pack has no switch.
+export function switchedCopies(pack: Pack | undefined, name: string): number {
+  if (!pack || pack.libraryOnly || pack.id.startsWith("installed:")) return 1
+  let counts = copyCounts.get(pack)
+  if (!counts) {
+    counts = new Map()
+    for (const skill of pack.skills) counts.set(skill.name, (counts.get(skill.name) ?? 0) + 1)
+    copyCounts.set(pack, counts)
+  }
+  return counts.get(name) ?? 1
+}
+
 export function packTitle(pack: Pick<Pack, "id" | "author" | "source">): string {
   return installedPackInfo(pack)?.title ?? pack.id
 }
+
+// How the panel names a pack in a sentence: an installed folder by its agent's title.
+export function packName(packId: string): string {
+  return installedPackInfo({ id: packId, author: "", source: "" })?.title ?? packId
+}
+
+const wordList = (words: string[]) =>
+  words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}` : words.join("")
+
+export const agentList = (agents: HarnessId[]) => wordList(agents.map((agent) => HARNESS_LABELS[agent]))
+
+// Another skill as a person reads it: its name and the pack it is in.
+export const skillIn = (where: { packId: string; name: string }) => `${where.name} in ${packName(where.packId)}`
 
 export function packSearchHaystack(pack: Pick<Pack, "id" | "author" | "source">): string {
   const info = installedPackInfo(pack)
@@ -251,6 +286,12 @@ export type CatalogSkill = {
   isOn: boolean
   hasExternalOff: boolean
   tags: string[]
+  // How many copies the main switch turns on or off: see switchedCopies.
+  copies: number
+  // Other skills the main switch also reaches, by the name or folder some agents switch.
+  reach: Reached[]
+  // Agents a switch asked to turn this skill off for that kept it on.
+  kept: HarnessId[]
   installed?: InstalledSkill
   pack: Pack
   skill: Skill
@@ -278,7 +319,7 @@ export function tagBadgeClass(tag: string): string {
 export function buildCatalogSkills(
   packs: Pack[],
   installed: InstalledSkill[],
-  enabled: (pack: string, name: string) => boolean,
+  enabled: SwitchIndex,
   tagsMap: Record<string, string[]>,
 ): CatalogSkill[] {
   const out: CatalogSkill[] = []
@@ -316,6 +357,9 @@ export function buildCatalogSkills(
       isOn,
       hasExternalOff: item.states.some((s) => s.status === "off-external"),
       tags: tagsMap[item.key] ?? [],
+      copies: 1,
+      reach: [],
+      kept: [],
       installed: item,
       pack,
       skill: { name: item.name, packId: item.packId, relativePath: item.relativePath, folderName: item.folderName, system: item.system, isSymlink: item.isSymlink },
@@ -327,14 +371,26 @@ export function buildCatalogSkills(
     const isGithub = Boolean(pack.commit)
     for (const skill of pack.skills) {
       const key = skillTagKey(pack.id, skill.name, skill.relativePath)
-      const isOn = !pack.libraryOnly && enabled(pack.id, skill.name)
-      const harnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok"]
-      const states: HarnessSkillState[] = harnesses.map((h) => ({
-        harness: h,
-        status: pack.libraryOnly ? "read-only" : isOn ? "on" : "off-packdeck",
-        canToggle: !pack.libraryOnly && !skill.system,
-        mode: "config",
-      }))
+      const isOn = !pack.libraryOnly && enabled(pack.id, skill.name, undefined, skill.relativePath)
+      const kept = pack.libraryOnly ? [] : enabled.kept(pack.id, skill.name)
+      const grokSettings = pack.libraryOnly ? undefined : enabled.grokSettingsOff(pack.id, skill.name)
+      const elsewhere = pack.libraryOnly ? [] : enabled.offElsewhere(pack.id, skill.name, skill.relativePath)
+      const states: HarnessSkillState[] = LIBRARY_AGENTS.map((h) => {
+        const on = enabled(pack.id, skill.name, h, skill.relativePath)
+        const holders = elsewhere.filter((where) => where.agents.includes(h)).map(skillIn)
+        const settings = h === "grok" && !holders.length ? grokSettings : undefined
+        return {
+          harness: h,
+          status: pack.libraryOnly ? "read-only" : on ? "on" : settings ?? "off-packdeck",
+          ...(!on && holders.length ? { detail: `Off by the switch of ${holders.join(", ")}: switching ${skill.name} on here leaves it off for ${HARNESS_LABELS[h]}` }
+            : settings === "off-external" ? { detail: `Off in ${HARNESS_LABELS[h]}'s own settings, which Packdeck leaves as they are: switching ${skill.name} on here leaves it off` }
+            : settings === "off-packdeck" ? { detail: `Off by an entry Packdeck wrote in ${HARNESS_LABELS[h]}'s settings, which switching ${skill.name} on here takes out` }
+            : kept.includes(h) ? { detail: `Kept on: another skill named ${skill.name} is in a folder ${HARNESS_LABELS[h]} reads, and ${HARNESS_LABELS[h]} switches by name` }
+            : {}),
+          canToggle: !pack.libraryOnly && !skill.system,
+          mode: "config",
+        }
+      })
       out.push({
         key,
         name: skill.name,
@@ -346,15 +402,18 @@ export function buildCatalogSkills(
         sourceLabel: isGithub ? pack.author : "Local",
         sourceHarness: null,
         compactPath: `${pack.id}/${skill.relativePath ?? skill.name}`,
-        harnesses,
+        harnesses: LIBRARY_AGENTS,
         states,
         system: Boolean(skill.system),
         quarantined: false,
         isSymlink: Boolean(skill.isSymlink),
         canToggle: !pack.libraryOnly && !skill.system,
         isOn,
-        hasExternalOff: false,
+        hasExternalOff: grokSettings === "off-external",
         tags: tagsMap[key] ?? [],
+        copies: switchedCopies(pack, skill.name),
+        reach: pack.libraryOnly ? [] : enabled.reach(pack.id, skill.name, LIBRARY_AGENTS, !isOn),
+        kept,
         pack,
         skill,
       })
