@@ -20,7 +20,7 @@ npm run test:icons # check deterministic icon generation and build/manifest wiri
 npm run dist       # build installers for this system
 ```
 
-For headless Linux runs, including Bubblewrap sandboxes, use `npm run test:e2e:xvfb` with `Xvfb` and `xauth` installed. The command starts an X display of its own that admits only clients holding its cookie, runs the clipboard check there and stops the display when the tests finish. If Xvfb cannot start that display, the command stops before any test runs. Without `/dev/dri`, it selects Mesa for this run or disables Xvfb's GLX extension if the Mesa vendor file is unavailable. This avoids a crash in NVIDIA's EGL driver during Xvfb startup.
+For headless Linux runs, including Bubblewrap sandboxes, use `npm run test:e2e:xvfb` with `Xvfb`, `xauth` and util-linux's `setpriv` installed. The command starts an X display of its own that admits only clients holding its cookie, runs the clipboard check there and stops the display when the tests finish. If Xvfb cannot start that display, the command stops before any test runs. Without `/dev/dri`, it selects Mesa for this run or disables Xvfb's GLX extension if the Mesa vendor file is unavailable. This avoids a crash in NVIDIA's EGL driver during Xvfb startup.
 
 `npm run dist` builds an NSIS installer on Windows, a dmg on macOS, and an AppImage and a deb on Linux, in `release`. A dmg builds only on macOS. The installers are not code signed and nothing is published: Windows signing is turned off, the macOS signing identity is set to none so no certificate is looked up, the macOS app keeps only the ad hoc signature written after its fuses are set, and the app does not update itself.
 
