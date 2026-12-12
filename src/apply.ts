@@ -10,7 +10,7 @@ import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
-import { assignmentValue, editTomlStringArray, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
+import { assignmentValue, editTomlStringArray, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export const EFFECTS = [
@@ -746,6 +746,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           const [section, key] = entry.pointer.slice("tarr-raw:".length).split("/");
           if (assignmentValue(next, `[${section}]`, key) === entry.wrote) listRestored.add(`${section}/${key}`);
         }
+        if (grokJournal && leftoverGrokEntry(journal, entry)) continue;
         next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
         // The record of a table or list Packdeck made stays only while that table or list is still there to take out.
         if (grokJournal && foreign.size > 0) {
@@ -2781,10 +2782,21 @@ function undoTomlArray(text: string, pointer: string, before: string): string {
     : editTomlStringArray(text, section, key, [{ value: item, literal: false }], []);
 }
 
+// An entry in Grok's [skills].disabled that Packdeck's switch added where the name was not listed, left over from an
+// earlier version: those kept the entry after their own switch on took the name out (grokSettings now drops it then),
+// so an entry whose name the list as Packdeck last wrote it leaves out is no longer Packdeck's. While that list is
+// unknown, or the person has changed it since, a leftover cannot be told from Packdeck's own entry.
+function leftoverGrokEntry(book: FileJournal, entry: FileJournal["entries"][number]): boolean {
+  const name = /^tarr:skills\.disabled\/(.+)$/.exec(entry.pointer)?.[1];
+  if (name === undefined || entry.before !== "absent") return false;
+  const last = book.entries.find((item) => item.pointer === "tarr-raw:skills/disabled")?.wrote;
+  return last !== undefined && last !== DIVERGED_LIST && !tomlArrayValueItems(last).includes(name);
+}
+
 // An entry in Grok's [skills].disabled that Packdeck's switch added where the name was not listed, and that no switch
 // on has found out of the list since (grokSettings).
 function ownGrokEntry(book: FileJournal | undefined, name: string): boolean {
-  return Boolean(book?.entries.some((entry) => entry.pointer === `tarr:skills.disabled/${name}` && entry.before === "absent"));
+  return Boolean(book?.entries.some((entry) => entry.pointer === `tarr:skills.disabled/${name}` && entry.before === "absent" && !leftoverGrokEntry(book, entry)));
 }
 
 // The names Grok Build's settings switch off, read now. packdeck is true for an entry that switching a library skill on
@@ -2804,21 +2816,23 @@ export function grokSkillsOff(home: string, options: ApplyOptions): Array<{ name
 function grokSettings(home: string, state: StateFile, options: ApplyOptions, enabled: Map<string, boolean>, wanted: { off: string[]; on: string[]; library: string[] }, changes: GrokChanges): void {
   if (enabled.size === 0 && wanted.off.length === 0 && wanted.on.length === 0) return;
   editOwned(home, state, grokConfigFile(options), options, (text, place) => {
+    // Leftovers go before this edit can mark the list changed, after which they could no longer be told from
+    // Packdeck's own entries.
+    const book = journal(state, place);
+    book.entries = book.entries.filter((entry) => !leftoverGrokEntry(book, entry));
     // A name Packdeck's own switch put in the list may be taken out again; one already there, or put there by the
     // person, stays for a library skill, whose switch has no say over it.
-    const skills = { off: wanted.off, on: wanted.on.filter((name) => !wanted.library.includes(name) || ownGrokEntry(journal(state, place), name)) };
+    const skills = { off: wanted.off, on: wanted.on.filter((name) => !wanted.library.includes(name) || ownGrokEntry(book, name)) };
     let next = text;
     for (const [slug, on] of enabled) {
       next = rememberTomlArray(state, place, next, "plugins", "enabled", on ? [slug] : [], on ? [] : [slug]);
       next = rememberTomlArray(state, place, next, "plugins", "disabled", on ? [] : [slug], on ? [slug] : []);
     }
     if (skills.off.length > 0 || skills.on.length > 0) next = rememberTomlArray(state, place, next, "skills", "disabled", skills.off, skills.on);
-    // A name switched on that is now out of the list, taken out here or already by the person, has no entry of
-    // Packdeck's left, so its record goes: an entry the person writes for that name later is theirs, which neither a
-    // later switch nor restore takes out.
-    const listed = new Set(tomlStringArrayItems(next, "skills", "disabled").map((item) => item.value));
-    const gone = new Set(skills.on.filter((name) => !listed.has(name)).map((name) => `tarr:skills.disabled/${name}`));
-    const book = journal(state, place);
+    // A name switched on is out of the list now, taken out here or already by the person, so no entry of Packdeck's is
+    // left and its record goes: an entry the person writes for that name later is theirs, which neither a later switch
+    // nor restore takes out.
+    const gone = new Set(skills.on.map((name) => `tarr:skills.disabled/${name}`));
     const kept = book.entries.filter((entry) => !(entry.before === "absent" && gone.has(entry.pointer)));
     if (kept.length < book.entries.length) {
       book.entries = kept;
