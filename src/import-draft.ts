@@ -1176,14 +1176,14 @@ function importRecord(draft: ImportDraft, dir: string, target: string) {
   return { ...described, ...(draft.version && draft.version !== draft.commit ? { version: draft.version } : {}), ...(draft.provenance ? { provenance: draft.provenance } : {}), skills: selected.map((choice) => ({ packId: draft.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: draft.choices.length === 0 && (draft.pluginParts?.kept.length ?? 0) === 0 };
 }
 
-export function confirmImport(home: string, id: string, roots: Parameters<typeof checkImportSlot>[1] = () => []) {
+export function confirmImport(home: string, id: string, roots: () => Iterable<string>) {
   const draft = read(home, id);
   if (!draft.selection) throw new PackdeckError("validate the draft first");
   const { draft: valid, retained: keptParts } = validated(home, id, { selection: draft.selection });
   if (valid.checks!.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(valid.checks!)}`);
   const dir = directory(home, id);
   const sourceFiles = path.join(dir, "files");
-  checkImportSlot(valid.packId, roots);
+  checkImportSlot(home, valid.packId, roots);
   const target = packDir(home, valid.packId);
   // Pack IDs come from links, so the saved pack is checked to land directly inside the library.
   if (path.dirname(target) !== path.join(home, "library")) throw new PackdeckError("invalid pack id");

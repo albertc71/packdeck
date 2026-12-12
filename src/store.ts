@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
-import { encodePackId, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
+import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
 import { discoverSkills } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -80,10 +80,19 @@ export function checkPackSlot(home: string, id: string, inventory = id.startsWit
   if (!owner || owner.id !== id || packStorage(home, owner) !== (inventory ? "inventory" : "copy")) throw new PackdeckError(`${id} conflicts with an existing library folder`);
 }
 
+// Neither slot need exist yet. Ask the volume about case using the library's own name,
+// without writing a probe during Review or assuming a platform-wide spelling rule.
+export function samePackSlot(home: string, left: string, right: string): boolean {
+  const a = encodePackId(left);
+  const b = encodePackId(right);
+  return a === b || (a.toLowerCase() === b.toLowerCase() && folderSpelling(path.join(home, "LIBRARY"), libraryRoot(home)) !== "different");
+}
+
 // An empty inventory has no pack.json yet, but the next scan will still need its slot.
-export function checkImportSlot(id: string, roots: () => Homes["skillRoots"]): void {
-  const name = encodePackId(id);
-  if (id.startsWith("installed:") || (name.startsWith("installed--") && roots().some((root) => encodePackId(`installed:${root.id}`) === name))) {
+export function checkImportSlot(home: string, id: string, roots: () => Iterable<string>): void {
+  if (!encodePackId(id).toLowerCase().startsWith("installed--")) return;
+  const reserved = [...roots(), ...(loadSettings(home).customSkillRoots ?? []).map((root) => root.id)];
+  if (id.startsWith("installed:") || reserved.some((root) => samePackSlot(home, id, `installed:${root}`))) {
     throw new PackdeckError(`${id} conflicts with an installed inventory`);
   }
 }

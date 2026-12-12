@@ -1,5 +1,5 @@
 import { HARNESSES, type HarnessSpec } from "./harnesses.ts";
-import { parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
+import { manifestRootId, parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { checkedLogo, fetchLogo, logoHash, readLogo } from "./agent-logo.ts";
 import type { NetworkOptions } from "./net-guard.ts";
 import type { ChangeSet, Plugin } from "./plugins.ts";
@@ -35,8 +35,9 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false, ca
   const records = new Map(plugins.filter((plugin) => plugin.kind === "agent").map((plugin) => [plugin.id.slice(6), plugin]));
   const inactive = new Set([...records].filter(([, plugin]) => !plugin.enabled).map(([id]) => id));
   const roots = new Map(base.skillRoots.map((root) => [root.id, root]));
+  const unavailable = new Map<string, string[]>();
   const specs = HARNESSES.filter((spec) => spec.id !== "custom" && !records.get(spec.id)?.removed);
-  for (const plugin of records.values()) {
+  for (const [id, plugin] of records) {
     if (!plugin.manifest) continue;
     try {
       const resolved = cache.get(plugin.manifest) ?? resolveManifest(plugin.manifest, base, [...roots.values()]);
@@ -47,7 +48,8 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false, ca
         roots.set(root.id, shared ? { ...shared, harnesses: [...(shared.harnesses ?? []), resolved.spec.id] } : root);
       }
     } catch (error) {
-      // A moved or linked folder must never be scanned. Its Agent stays visible for removal or repair.
+      // Keep names for collision checks and removal, never paths for scanning or Restore.
+      unavailable.set(plugin.id, plugin.manifest.skills.map((_, index) => manifestRootId(id, index)));
       plugin.detail = error instanceof Error ? error.message : String(error);
     }
   }
@@ -60,7 +62,8 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false, ca
   });
   const agentNames = new Map(specs.map((spec) => [spec.id, spec.short]));
   const homes = { ...base, skillRoots, inactiveAgents: [...inactive], agentNames };
-  return { homes, all, resolved: cache, specs: images ? specs.map((spec) => agentSpec(base.packdeck, spec, records.get(spec.id))) : specs };
+  const reserved = new Set([...roots.keys(), ...[...unavailable.values()].flat()]);
+  return { homes, all, unavailable, reserved, resolved: cache, specs: images ? specs.map((spec) => agentSpec(base.packdeck, spec, records.get(spec.id))) : specs };
 }
 
 // The desktop applies the reviewed bytes; the CLI prepares the file anew and can pin the review digest.

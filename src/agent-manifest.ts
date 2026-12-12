@@ -49,6 +49,8 @@ export function parseManifest(value: unknown): Manifest {
   return { id, name: text(record.name, "name", 80), reload: text(record.reload, "reload hint", 240), skills: folders("skills"), hooks: folders("hooks"), agents: folders("agents"), ...(typeof logo === "string" ? { logo } : {}) };
 }
 
+export const manifestRootId = (id: string, index: number) => `agent-${id}-${index}`;
+
 // Validate on every use, not just on registration. A previously safe folder can become a link between launches.
 export function resolveManifest(manifest: Manifest, homes: Homes, existing: SkillRoot[]) {
   const home = path.resolve(homes.userHome ?? os.homedir());
@@ -75,7 +77,7 @@ export function resolveManifest(manifest: Manifest, homes: Homes, existing: Skil
       if (path.resolve(shared.path) !== dir || shared.system || shared.custom || shared.manifest) throw new PackdeckError(`${dir} overlaps another skill folder`);
       return { ...shared, harnesses: [...(shared.harnesses ?? []), manifest.id] };
     }
-    return { id: `agent-${manifest.id}-${index}`, path: dir, harnesses: [manifest.id], configHarnesses: [], manifest: true, manifestHome: home };
+    return { id: manifestRootId(manifest.id, index), path: dir, harnesses: [manifest.id], configHarnesses: [], manifest: true, manifestHome: home };
   });
   const reads = roots.map((root) => root.id);
   const spec: HarnessSpec = {

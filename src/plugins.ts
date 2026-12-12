@@ -8,11 +8,11 @@ import { agentRegistry, manifestPlugin, storedAgent } from "./agent-plugins.ts";
 import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-logo.ts";
 import { parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { HARNESSES } from "./harnesses.ts";
-import { encodePackId, packDir, pluginSlug } from "./paths.ts";
+import { packDir, pluginSlug } from "./paths.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertUniqueNames, checkImportSlot, checkPackSlot, loadSwitches, PackdeckError, retireInventory, profileSkills, rootSkills, scanRoot } from "./store.ts";
+import { assertUniqueNames, checkImportSlot, checkPackSlot, loadSwitches, PackdeckError, retireInventory, profileSkills, rootSkills, samePackSlot, scanRoot } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, StateFile } from "./types.ts";
 
@@ -500,7 +500,9 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
           for (const root of roots) {
             const pack = `installed:${root.id}`;
             checkInventorySlot(library.homes, root.id);
-            if (world.packs.has(encodePackId(pack))) throw new PackdeckError(`${pack} conflicts with a library pack`);
+            if (steps.some(({ op }) => op.op === "add" && op.draft && samePackSlot(library.homes.packdeck, op.id.slice(5), pack))) {
+              throw new PackdeckError(`${pack} conflicts with a library pack`);
+            }
           }
           const skills = skillPreview(roots.flatMap((root) => rootSkills(root, library.held)));
           const record = manifestPlugin(op.manifest);
@@ -530,7 +532,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
           return;
         }
         const spec = before.specs.find((item) => item.id === key);
-        const roots = spec?.reads ?? known.manifest?.skills.map((_, index) => `agent-${key}-${index}`) ?? [];
+        const roots = spec?.reads ?? before.unavailable.get(id) ?? [];
         for (const root of roots) checkInventorySlot(library.homes, root);
         const remove = op.op === "remove";
         const held = library.held.filter((entry) => {
@@ -596,8 +598,10 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
       const pack = packIdOf(id);
       if (pack === null) return refuse(n, `${id} is not a pack id`);
       if (world.packs.has(pack)) return refuse(n, `${id} is already in the library`);
-      try { checkImportSlot(pack, () => registry().all); }
-      catch (error) { return refuse(n, error instanceof Error ? error.message : String(error)); }
+      try {
+        // Even a removed reader still needs its slot for retirement at the end of this set.
+        checkImportSlot(library.homes.packdeck, pack, () => [...registry().reserved, ...steps.flatMap((step) => step.agent?.roots ?? [])]);
+      } catch (error) { return refuse(n, error instanceof Error ? error.message : String(error)); }
       if (op.draft === undefined) return refuse(n, `${id}: a pack comes through a staged import draft; add it with the draft's id`);
       if (drafts.has(op.draft)) return refuse(n, `draft ${op.draft} was already saved earlier in this set`);
       const draft = library.draft(op.draft);
@@ -843,7 +847,8 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
       }
     }
   }
-  const previousRoots = new Set(refresh.size ? agentRegistry(library.homes, loaded.plugins).homes.skillRoots.map((root) => root.id) : []);
+  const previous = refresh.size ? agentRegistry(library.homes, loaded.plugins) : undefined;
+  const previousRoots = new Set(previous?.homes.skillRoots.map((root) => root.id));
   const after = structuredClone(loaded.plugins);
   const byId = new Map(after.map((plugin) => [plugin.id, plugin]));
   try {
@@ -908,16 +913,15 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
     }
     const records = [...byId.values()];
     if (refresh.size) {
-      const { homes, resolved } = agentRegistry(library.homes, records);
+      const { homes, resolved, reserved } = agentRegistry(library.homes, records);
       const scanned = new Map<string, SkillRecord[]>();
       const referenced = new Set(host.profiles().flatMap((profile) => profile.members.map((member) => member.packId)));
       for (const rootId of refresh) {
         const root = homes.skillRoots.find((item) => item.id === rootId);
+        const target = saved.find((item) => item.pack === `installed:${rootId}`)!;
+        if (previous?.reserved.has(rootId) && !reserved.has(rootId)) target.releasedRoot = true;
         if (root) {
-          if (!previousRoots.has(rootId)) {
-            const target = saved.find((item) => item.pack === `installed:${rootId}`)!;
-            target.addedRoot = true;
-          }
+          if (!previousRoots.has(rootId)) target.addedRoot = true;
           scanned.set(rootId, scanRoot(home, root, referenced));
         } else {
           checkInventorySlot(library.homes, rootId);
@@ -1055,6 +1059,8 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
       const notOwned = grokNotOwned(host, item);
       if (notOwned) return notOwned;
     }
+    // Re-registering a reader must not claim a slot filled outside History, even when it was empty.
+    if (item.releasedRoot && item.pack) checkPackSlot(home, item.pack);
     // An empty new root may have gained a skill and a dependent after Apply, without
     // having had an inventory file on either side of this set.
     if (!changed(item)) {
@@ -1082,9 +1088,9 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
   if (dependency) return dependency;
   // Name a dependency first. Even without one, unregistering a root would orphan a later scan.
   for (const item of entry.targets) {
-    if (!item.addedRoot || changed(item)) continue;
+    if ((!item.addedRoot && !item.releasedRoot) || changed(item)) continue;
     checkWriteRoute(item.path);
-    if (digest(item.path) !== item.after) return `pack.json changed after this set (${item.path}); Undo would leave the later scan without its Agent`;
+    if (digest(item.path) !== item.after) return `pack.json changed after this set (${item.path}); Undo would conflict with the later inventory`;
   }
   return null;
 }
@@ -1313,7 +1319,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       const unchanged = JSON.stringify(usable) === JSON.stringify(file.sets);
       atomicWrite(historyPath, unchanged ? earlier : JSON.stringify({ ...file, sets: usable }, null, 2) + "\n", guardHistory);
     }
-  }, entry.targets.filter((item) => changed(item) || item.addedRoot).map((item) => [item.path, item.after!] as const));
+  }, entry.targets.filter((item) => changed(item) || item.addedRoot || item.releasedRoot).map((item) => [item.path, item.after!] as const));
   if (pluginRecoveryPending(home)) effects.push("Undo finished; the next Packdeck write will retry recovery cleanup.");
   else try {
     fs.rmSync(folder, { recursive: true, force: true });
