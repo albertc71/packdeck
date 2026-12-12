@@ -231,7 +231,7 @@ function Panel() {
       <div className="relative flex h-svh w-full min-w-0 flex-1 flex-col bg-background">
         <TopBar />
         <Notices />
-        <div className="flex min-h-0 flex-1 border-t">
+        <div className="relative flex min-h-0 flex-1 border-t">
           <main id="content" className="flex min-h-0 min-w-0 flex-1">
             {state.busy && !state.data ? (
               <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>

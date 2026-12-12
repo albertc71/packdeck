@@ -607,7 +607,7 @@ Ask is a private conversation that remembers: each request shows the conversatio
 
 ### Ask Packdeck
 
-Ask Packdeck changes the [plugin list](#plugins) by talking. Ctrl+J (Command+J on macOS) or the top bar's **Ask Packdeck** button opens it docked beside every view, and closes it again; with Settings' **Talk panel** set to **Thread in AI Studio**, it opens as a thread in AI Studio instead. Its conversations are kept with Ask's, in the same private folder, and each lists only its own.
+Ask Packdeck changes the [plugin list](#plugins) by talking. Ctrl+J (Command+J on macOS) or the top bar's **Ask Packdeck** button opens it docked beside every view, and closes it again; in a window 1100 px wide or less it floats over the right of the view instead; with Settings' **Talk panel** set to **Thread in AI Studio**, it opens as a thread in AI Studio instead. Its conversations are kept with Ask's, in the same private folder, and each lists only its own.
 
 Each message is a request you read whole before Copy prompt or Send. The request, prompt `change-plan` version 1, holds your message, the conversation so far, each plugin's id, kind, state and one-line description, and the change-set format; it holds no skill file, and local paths are screened out and possible credentials refused as in Ask. The reply is an answer in plain text and at most one change set, within 64 KB; any other reply is refused and nothing is kept.
 
