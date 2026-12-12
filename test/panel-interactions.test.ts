@@ -371,7 +371,7 @@ test('different installed folders with the same skill name keep their own descri
 // of a library skill shows off on that copy for Codex and on every copy for Claude. The main switch saves its switch by
 // name for the pack, so each copy says that it switches every copy, and so does a batch that leaves one unselected.
 test('a library skill copy shows each agent switch at the scope the agent applies it, and its switch says it switches every copy', async t => {
-  const { dir, requests, doc, button, nav, tick } = await setup(t);
+  const { dir, requests, doc, button, nav, tick, type } = await setup(t);
   const pack = path.join(dir, 'everyday');
   for (const rel of ['skills/plan-first', 'extra/plan-first']) {
     fs.mkdirSync(path.join(pack, rel), { recursive: true });
@@ -403,10 +403,15 @@ test('a library skill copy shows each agent switch at the scope the agent applie
   };
   assert.equal(await inspect('extra/plan-first'), 'Off for Codex. Profiles decide for other agents.');
   assert.equal(await inspect('skills/plan-first'), 'No Packdeck switch: profiles decide');
-  // Only the first copy is selected, so the batch also reaches the second copy, which shares its name.
+  // Only the first copy is selected, so the batch also reaches the second copy, which shares its name, also once a
+  // search hides it.
   card('skills/plan-first').querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   const batchNote = 'Also switches 1 copy not selected: library skills switch every copy with their name in their pack.';
   assert.ok(doc.querySelector('.batch-toolbar')!.textContent!.includes(batchNote));
+  type(doc.querySelector<HTMLInputElement>('#skills-search')!, 'skills/plan-first'); await tick();
+  assert.ok(!card('extra/plan-first'), 'the search hides the second copy');
+  assert.ok(doc.querySelector('.batch-toolbar')!.textContent!.includes(batchNote));
+  type(doc.querySelector<HTMLInputElement>('#skills-search')!, ''); await tick();
   card('extra/plan-first').querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   assert.ok(!doc.querySelector('.batch-toolbar')!.textContent!.includes('Also switches'));
   button('Clear').click();
