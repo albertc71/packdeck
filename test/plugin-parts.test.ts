@@ -3172,11 +3172,18 @@ test("a copy's manifest naming more places than the reading limit asks the file 
   fs.writeFileSync(path.join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "copy", commands: places }));
   const asked = new Set<string>();
   const lstat = fs.lstatSync;
-  t.mock.method(fs, "lstatSync", (file: string, ...rest: []) => {
+  // The distinct names are the observation, not a mock history of all the
+  // route checks along the way to each missing file.
+  fs.lstatSync = ((file: fs.PathLike, ...rest: []) => {
     if (/[\\/]c\d+\.md$/.test(String(file))) asked.add(path.basename(String(file)));
     return lstat(file, ...rest);
-  });
-  const payload = readPayload(folderSource(root));
+  }) as typeof fs.lstatSync;
+  let payload: ReturnType<typeof readPayload>;
+  try {
+    payload = readPayload(folderSource(root));
+  } finally {
+    fs.lstatSync = lstat;
+  }
   assert.ok(asked.size <= SOURCE_LIMITS.files, `${asked.size} places asked about`);
   assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")), [{ what: "the commands route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" }]);
 });
@@ -6187,7 +6194,7 @@ test("restore reads and changes a plugin only after an accepted route check, and
       for (const where of places) {
         let sight: fs.BigIntStats | "absent";
         try {
-          sight = lstat(where, { bigint: true });
+          sight = lstat(where, { bigint: true, throwIfNoEntry: false }) ?? "absent";
         } catch {
           sight = "absent";
         }

@@ -94,14 +94,6 @@ function earlierRecord(home: string, grokFile: string, name = "tdd"): void {
   fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
 }
 
-function* orders(depth: number): Generator<Step[]> {
-  if (depth === 0) return;
-  for (const step of ["off", "on", "other", "hand"] as Step[]) {
-    yield [step];
-    for (const rest of orders(depth - 1)) yield [step, ...rest];
-  }
-}
-
 const sorted = <T>(items: T[], key: (item: T) => string) => [...items].sort((a, b) => key(a).localeCompare(key(b)));
 
 for (const start of starts) {
@@ -121,20 +113,21 @@ for (const start of starts) {
       setup.skillSwitch("tdd", true, pack.id);
       earlierRecord(homes.packdeck, file);
     }
-    // The journal names absolute paths. Recreate the entire starting home at the same
-    // address, then run every step and restore on a fresh engine for this order.
-    const saved = path.join(dir, "saved");
-    fs.renameSync(root, saved);
+    const read = () => fs.readFileSync(file, "utf8");
+    const listed = () => tomlStringArrayItems(read(), "skills", "disabled").map((item) => item.value).sort();
+    const otherOwn = !start.items.includes("blast-radius");
     let cases = 0;
-    for (const order of orders(DEPTH)) {
-      fs.cpSync(saved, root, { recursive: true });
-      const engine = open();
-      const read = () => fs.readFileSync(file, "utf8");
-      const listed = () => tomlStringArrayItems(read(), "skills", "disabled").map((item) => item.value).sort();
-      let model: Model = { listed: start.tdd, mine: false, off: false, ghost: false, other: false, edited: false };
-      const otherOwn = !start.items.includes("blast-radius");
-      for (const [index, step] of order.entries()) {
-        const where = `${start.name}, after ${order.slice(0, index + 1).join(", ")}`;
+    // Every nonempty prefix is itself a case. Branch from its checked home
+    // before Restore, always at the same address the journal names. Moving
+    // it back keeps the original files for that prefix's own Restore.
+    const visit = (prefix: Step[], model: Model) => {
+      const saved = path.join(dir, `depth-${prefix.length}`);
+      fs.renameSync(root, saved);
+      for (const step of ["off", "on", "other", "hand"] as const) {
+        fs.cpSync(saved, root, { recursive: true, verbatimSymlinks: true });
+        const engine = open();
+        const order = [...prefix, step];
+        const where = `${start.name}, after ${order.join(", ")}`;
         if (step === "off") engine.skillSwitch("tdd", false, pack.id);
         if (step === "on") engine.skillSwitch("tdd", true, pack.id);
         if (step === "other") engine.skillSwitch("blast-radius", false, pack.id);
@@ -144,15 +137,17 @@ for (const start of starts) {
         const tdd = next.listed ? [{ name: "tdd", packdeck: next.mine }] : [];
         assert.deepEqual(listed(), [...others, ...tdd].map((item) => item.name).sort(), where);
         assert.deepEqual(sorted(engine.grokSkillsOff(), (item) => item.name), sorted([...others, ...tdd], (item) => item.name), `the panel's read, ${where}`);
-        model = next;
+        if (order.length < DEPTH) visit(order, next);
+        const restored = `${start.name}, restore after ${order.join(", ")}`;
+        engine.restore();
+        assert.deepEqual(listed(), [...start.items, ...(next.listed && !next.mine ? ["tdd"] : [])].sort(), restored);
+        if (!next.edited) assert.equal(read(), start.text, `bytes as before Packdeck, ${restored}`);
+        cases += 1;
+        fs.rmSync(root, { recursive: true });
       }
-      const where = `${start.name}, restore after ${order.join(", ")}`;
-      engine.restore();
-      assert.deepEqual(listed(), [...start.items, ...(model.listed && !model.mine ? ["tdd"] : [])].sort(), where);
-      if (!model.edited) assert.equal(read(), start.text, `bytes as before Packdeck, ${where}`);
-      cases += 1;
-      fs.rmSync(root, { recursive: true });
-    }
+      fs.renameSync(saved, root);
+    };
+    visit([], { listed: start.tdd, mine: false, off: false, ghost: false, other: false, edited: false });
     assert.equal(cases, (4 ** (DEPTH + 1) - 4) / 3);
   });
 }
