@@ -80,19 +80,35 @@ export function checkPackSlot(home: string, id: string, inventory = id.startsWit
   if (!owner || owner.id !== id || packStorage(home, owner) !== (inventory ? "inventory" : "copy")) throw new PackdeckError(`${id} conflicts with an existing library folder`);
 }
 
-// Neither slot need exist yet. Ask the volume about case using the library's own name,
-// without writing a probe during Review or assuming a platform-wide spelling rule.
-export function samePackSlot(home: string, left: string, right: string): boolean {
+// Case rules can differ from the parent's. With no child name to observe, Review must
+// defer the comparison; only a locked writer can create a temporary child to check it.
+export type SlotCheck = "locked" | { deferred: boolean };
+export function samePackSlot(home: string, left: string, right: string, check: SlotCheck): boolean {
   const a = encodePackId(left);
   const b = encodePackId(right);
-  return a === b || (a.toLowerCase() === b.toLowerCase() && folderSpelling(path.join(home, "LIBRARY"), libraryRoot(home)) !== "different");
+  if (a === b) return true;
+  if (a.toLowerCase() !== b.toLowerCase()) return false;
+  const library = libraryRoot(home);
+  if (!fs.lstatSync(library).isDirectory()) throw new PackdeckError("the library must be a plain folder");
+  const child = fs.readdirSync(library, { withFileTypes: true }).find((item) => item.isDirectory() && /[a-z]/i.test(item.name));
+  if (!child && check !== "locked") {
+    check.deferred = true;
+    return false;
+  }
+  const folder = child ? path.join(library, child.name) : fs.mkdtempSync(path.join(library, ".case-"));
+  try {
+    const alias = path.basename(folder).replace(/[a-z]/i, (c) => c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase());
+    return folderSpelling(path.join(library, alias), folder) !== "different";
+  } finally {
+    if (!child) fs.rmdirSync(folder);
+  }
 }
 
 // An empty inventory has no pack.json yet, but the next scan will still need its slot.
-export function checkImportSlot(home: string, id: string, roots: () => Iterable<string>): void {
+export function checkImportSlot(home: string, id: string, roots: () => Iterable<string>, check: SlotCheck): void {
   if (!encodePackId(id).toLowerCase().startsWith("installed--")) return;
   const reserved = [...roots(), ...(loadSettings(home).customSkillRoots ?? []).map((root) => root.id)];
-  if (id.startsWith("installed:") || reserved.some((root) => samePackSlot(home, id, `installed:${root}`))) {
+  if (id.startsWith("installed:") || reserved.some((root) => samePackSlot(home, id, `installed:${root}`, check))) {
     throw new PackdeckError(`${id} conflicts with an installed inventory`);
   }
 }

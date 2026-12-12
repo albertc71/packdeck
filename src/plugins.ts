@@ -12,7 +12,7 @@ import { packDir, pluginSlug } from "./paths.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertUniqueNames, checkImportSlot, checkPackSlot, loadSwitches, PackdeckError, retireInventory, profileSkills, rootSkills, samePackSlot, scanRoot } from "./store.ts";
+import { assertUniqueNames, checkImportSlot, checkPackSlot, loadSwitches, PackdeckError, retireInventory, profileSkills, rootSkills, samePackSlot, scanRoot, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, StateFile } from "./types.ts";
 
@@ -415,7 +415,12 @@ const nextVersion = (settings: Record<string, string>, prompt: string): number =
 // Reads every operation against a copy of the list, in order, so a name an earlier operation added is known to a later
 // one. Every refusal is collected: one refusal refuses the set, and the person sees them all at once.
 export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Library): Checked {
-  return inspectChangeSet(set, loaded, library, new Map());
+  const slots = { deferred: false };
+  const checked = inspectChangeSet(set, loaded, library, new Map(), slots);
+  if (checked.ok && slots.deferred) {
+    checked.note = [checked.note, "Two folder names differ only by case. Before saving, Apply will check that the library can keep them separate."].filter(Boolean).join(" ");
+  }
+  return checked;
 }
 
 function checkInventorySlot(base: Homes, root: string): void {
@@ -426,7 +431,7 @@ function skillPreview(skills: SkillRecord[]) {
   return skills.map(({ name, directory }) => ({ name, folder: directory }));
 }
 
-function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, restores: Map<Operation, string[]>, readers = new Map<Operation, Homes>(), recipients = new Set<string>()): Checked {
+function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, restores: Map<Operation, string[]>, slots: SlotCheck, readers = new Map<Operation, Homes>(), recipients = new Set<string>()): Checked {
   const world = virtualWorld(loaded, library);
   // Removal must not free an ID for a different Restore destination within this set.
   const agentIds = new Set(loaded.filter((plugin) => plugin.kind === "agent").map((plugin) => plugin.id));
@@ -500,7 +505,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
           for (const root of roots) {
             const pack = `installed:${root.id}`;
             checkInventorySlot(library.homes, root.id);
-            if (steps.some(({ op }) => op.op === "add" && op.draft && samePackSlot(library.homes.packdeck, op.id.slice(5), pack))) {
+            if (steps.some(({ op }) => op.op === "add" && op.draft && samePackSlot(library.homes.packdeck, op.id.slice(5), pack, slots))) {
               throw new PackdeckError(`${pack} conflicts with a library pack`);
             }
           }
@@ -600,7 +605,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
       if (world.packs.has(pack)) return refuse(n, `${id} is already in the library`);
       try {
         // Even a removed reader still needs its slot for retirement at the end of this set.
-        checkImportSlot(library.homes.packdeck, pack, () => [...registry().reserved, ...steps.flatMap((step) => step.agent?.roots ?? [])]);
+        checkImportSlot(library.homes.packdeck, pack, () => [...registry().reserved, ...steps.flatMap((step) => step.agent?.roots ?? [])], slots);
       } catch (error) { return refuse(n, error instanceof Error ? error.message : String(error)); }
       if (op.draft === undefined) return refuse(n, `${id}: a pack comes through a staged import draft; add it with the draft's id`);
       if (drafts.has(op.draft)) return refuse(n, `draft ${op.draft} was already saved earlier in this set`);
@@ -754,7 +759,7 @@ export interface Host {
   confirmUndoAntigravitySettings(file: string, text: string): void;
   // Why taking some packs away, bringing others back and putting this older profiles.json in place would break something
   // made since the set, or null.
-  undoTrouble(removed: string[], restored: string[], profiles: string | null | undefined, existingQuarantine: Set<string>, existingSwitches: Set<string>): string | null;
+  undoTrouble(removed: string[], restored: ReadonlyMap<string, string>, profiles: string | null | undefined, existingQuarantine: Set<string>, existingSwitches: Set<string>): string | null;
   // What a person should do or know after agent settings went back.
   notices(): string[];
 }
@@ -812,7 +817,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const restores = new Map<Operation, string[]>();
   const readers = new Map<Operation, Homes>();
   const recipients = new Set<string>();
-  const checked = inspectChangeSet(set, loaded.plugins, library, restores, readers, recipients);
+  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, recipients);
   if (!checked.ok) throw new PackdeckError(`the set is refused and nothing changed: ${checked.refusals.map((item) => `operation ${item.n}: ${item.text}`).join("; ")}`);
   if (expected !== undefined && expected !== checked.digest) throw new PackdeckError("what this set would do differs from what was shown, so nothing changed; review it again");
   const id = newId();
@@ -1050,7 +1055,7 @@ function journalView(file: string): { digest: string; reversible: string } | nul
 function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | null {
   const copies = path.join(saves(home, entry.id), "before");
   const removed: string[] = [];
-  const restored: string[] = [];
+  const restored = new Map<string, string>();
   let profiles: string | null | undefined;
   for (const [index, item] of entry.targets.entries()) {
     // A Grok folder a set switched off and on again can hold its old bytes under a new identity: Undo leaves its contents
@@ -1079,7 +1084,10 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
     if (item.before !== "-" && item.link === undefined && digest(copy) !== item.before) return `the saved copy of ${item.path} is gone or changed`;
     const notOwned = item.grokCopy === true ? grokNotOwned(host, item) : null;
     if (notOwned) return notOwned;
-    if (item.pack !== undefined) (item.before === "-" ? removed : restored).push(item.pack);
+    if (item.pack !== undefined) {
+      if (item.before === "-") removed.push(item.pack);
+      else restored.set(item.pack, item.path);
+    }
     if (path.resolve(item.path) === path.resolve(home, "profiles.json")) profiles = item.before === "-" ? null : fs.readFileSync(copy, "utf8");
   }
   const dependency = host.undoTrouble(removed, restored, profiles,
