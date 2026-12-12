@@ -12,13 +12,13 @@ export function unavailable(platform = process.platform, arch = process.arch) {
   if (platform === 'win32') return 'Code off: Windows LPAC, handles and job enforcement are unverified.';
   if (platform === 'darwin') return 'Code off: macOS XPC signing and sandbox enforcement are unverified.';
   if (platform !== 'linux' || arch !== 'x64') return 'Code off: unsupported worker platform.';
-  return 'Code off: plugin approval and revocation are not installed.';
+  return 'Code requires desktop approval and a verified Linux worker.';
 }
 
 let active = false;
 
 // Internal transport only. No CLI command, engine method or renderer request exposes it.
-export async function invoke(module: Uint8Array, point: Point, generation: bigint, input: Uint8Array, signal: AbortSignal) {
+export async function invoke(module: Uint8Array, point: Point, generation: bigint, input: Uint8Array, signal: AbortSignal, dispatch: (send: () => void) => void = send => send()) {
   if (WORKER_HOST !== `${process.platform}-${process.arch}` || !WORKER_SHA256) throw Error(unavailable());
   const start = performance.now();
   const scope = header(point, generation);
@@ -95,7 +95,12 @@ export async function invoke(module: Uint8Array, point: Point, generation: bigin
             if (!Buffer.concat(chunks).equals(Buffer.from('PDL1')) || signal.aborted || performance.now() - start >= 2000) return stop();
             ready = true;
             chunks.length = size = 0;
-            child.stdin!.end(request);
+            try {
+              dispatch(() => {
+                if (signal.aborted || performance.now() - start >= 2000) return stop();
+                child.stdin!.end(request);
+              });
+            } catch { stop(); }
           }
         });
       });
