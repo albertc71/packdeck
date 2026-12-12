@@ -11,7 +11,7 @@ import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type O
 
 export type View = "profiles" | "skills" | "studio" | "plugins" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
-export type Compose = "build-skill" | "build-plugin" | "review" | "mix" | "organize" | "ask"
+export type Compose = "build-skill" | "build-plugin" | "review" | "mix" | "organize" | "ask" | "plan"
 
 // Whether a part of the app is switched on in Plugins.
 export const viewOn = (data: { pluginsOff?: string[] } | null | undefined, name: string) => !data?.pluginsOff?.includes(`view:${name}`)
@@ -79,15 +79,40 @@ export type State = {
   organizer: { shown: OrganizerRequest; reply: OrganizerReply | null; picked: TagPick[] } | null
   organizerSelections: OrganizerSelections
   ask: AskState
+  // Ask Packdeck: its conversation and request, kept here so closing the dock or leaving AI Studio keeps them, and
+  // whether the dock is open beside the view.
+  plan: PlanState
+  askDock: boolean
   routeHistory: RouteUse[] | null
 }
 
 export type AskMessage = { role: "you" | "ai"; at: number; text: string; route?: string; suggestions?: Array<{ id: string; name: string; harness: HarnessId; location?: string; decision?: "switch-off" | "keep" | "unconfirmed" }> }
 export type AskConversation = { id: string; title: string; leftOut?: number; messages: AskMessage[] }
 type RouteUse = { at: number; route: string }
-type AskSummary = { id: string; title: string; updatedAt: number; messages: number }
+type AskSummary = { id: string; title: string; updatedAt: number; messages: number; kind?: "plan" }
 export type AskRequest = { sha256: string; bytes: number; history: number; dropped: number; library: number; sendable: string[]; sendSystem?: { version: number; text: string }; prompt: { id: string; version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
 type AskState = { current: AskConversation | null; list: AskSummary[]; text: string; library: boolean; attachment: string; shown: AskRequest | null; pasted: string; refused: string }
+
+export type ChangeOperation =
+  | { op: "add"; id: string; draft?: string }
+  | { op: "remove"; id: string }
+  | { op: "switch"; id: string; enabled: boolean }
+  | { op: "set"; id: string; key: string; value: string | null }
+  | { op: "add-member"; profile: string; pack: string; skill?: string; relativePath?: string }
+  | { op: "remove-member"; profile: string; pack: string; skill?: string }
+export type ChangeSet = { title?: string; operations: ChangeOperation[] }
+// What the plugin list's check says about a set; digest names exactly what was checked, and Apply binds to it.
+export type Checked = { ok: boolean; steps: Array<{ op: ChangeOperation; text: string }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; digest: string }
+export type PlanRecord = {
+  set: ChangeSet
+  checked: { ok: boolean; steps: string[]; refusals: Array<{ n: number; text: string }>; note?: string; touchesSettings: boolean }
+  decision?: "applied" | "discarded" | "undone" | "unconfirmed"
+  history?: string
+}
+export type PlanMessage = { role: "you" | "ai"; at: number; text: string; route?: string; reply?: string; plan?: PlanRecord }
+export type PlanConversation = { id: string; title: string; leftOut?: number; kind?: "plan"; messages: PlanMessage[] }
+export type PlanRequest = { sha256: string; bytes: number; history: number; dropped: number; plugins: number; leftOut: number; sendable: string[]; sendSystem?: { version: number; text: string }; prompt: { id: string; version: number; text: string } }
+type PlanState = { current: PlanConversation | null; list: AskSummary[]; text: string; shown: PlanRequest | null; pasted: string; refused: string }
 
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
 export type Sending = { send: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null }
@@ -107,6 +132,7 @@ const initial: State = {
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
   routes: null, routesError: "", sending: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
+  plan: { current: null, list: [], text: "", shown: null, pasted: "", refused: "" }, askDock: false,
 }
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
@@ -261,10 +287,16 @@ function usePanelState() {
   const signInCancelled = React.useRef(new Set<string>())
   const sendCount = React.useRef(0)
   const updateAsk = React.useCallback((patch: Partial<AskState>) => set((s) => ({ ask: { ...s.ask, ...patch } })), [set])
+  // Ask and Ask Packdeck share the private conversations; each lists only its own.
   const refreshAsk = React.useCallback(async () => {
-    try { updateAsk({ list: await request("packdeck.ask.list"), refused: "" }) }
+    try { updateAsk({ list: (await request("packdeck.ask.list") as AskSummary[]).filter((item) => item.kind !== "plan"), refused: "" }) }
     catch (error) { updateAsk({ list: [], current: null, shown: null, refused: (error as Error)?.message || String(error) }) }
   }, [updateAsk])
+  const updatePlan = React.useCallback((patch: Partial<PlanState>) => set((s) => ({ plan: { ...s.plan, ...patch } })), [set])
+  const refreshPlan = React.useCallback(async () => {
+    try { updatePlan({ list: (await request("packdeck.ask.list") as AskSummary[]).filter((item) => item.kind === "plan"), refused: "" }) }
+    catch (error) { updatePlan({ list: [], current: null, shown: null, refused: (error as Error)?.message || String(error) }) }
+  }, [updatePlan])
 
   const beginSend = (id: string, route: SendRoute) => {
     const send = `send-${Date.now()}-${++sendCount.current}`
@@ -278,7 +310,8 @@ function usePanelState() {
   }
 
   const recentRoutes = [...new Set([...(state.routeHistory ?? []), ...state.drafts.flatMap((d) => d.routeUses ?? (d.sentAt === null ? [] : [{ at: d.sentAt, route: d.route }])),
-    ...(state.ask.current?.messages ?? []).flatMap((m) => m.route ? [{ at: m.at, route: m.route }] : [])]
+    ...(state.ask.current?.messages ?? []).flatMap((m) => m.route ? [{ at: m.at, route: m.route }] : []),
+    ...(state.plan.current?.messages ?? []).flatMap((m) => m.route ? [{ at: m.at, route: m.route }] : [])]
     .sort((a, b) => b.at - a.at).map(({ route }) => route))]
   const profiles = state.data?.profiles ?? []
   const agents = React.useMemo(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data])
@@ -425,6 +458,59 @@ function usePanelState() {
     updateAsk,
     refreshAsk,
     refreshSendHistory,
+    updatePlan,
+    refreshPlan,
+    // Ctrl+J and the top bar's button: the dock beside the view, or AI Studio's Ask Packdeck thread, as Settings chose.
+    toggleAskPackdeck: () => {
+      if (!viewOn(state.data, "ask-packdeck")) {
+        set({ notice: "Ask Packdeck is switched off in Plugins; switch view:ask-packdeck on to use it" })
+        return
+      }
+      if (state.data?.askPanel === "studio") {
+        if (!viewOn(state.data, "studio")) {
+          set({ notice: "AI Studio is switched off in Plugins; switch view:studio on, or dock Ask Packdeck in Settings" })
+          return
+        }
+        set({ view: "studio", thread: "", compose: "plan", reader: null, confirmPack: "", confirmRestore: false, askDock: false })
+        return
+      }
+      set((s) => ({ askDock: !s.askDock }))
+    },
+    keepPlan: async (current: PlanConversation) => {
+      updatePlan({ current, shown: null, text: "", pasted: "" })
+      await refreshPlan()
+    },
+    sendPlan: async (route: SendRoute) => {
+      const { current, shown, text } = state.plan
+      if (!shown || state.sending.plan) return
+      const { send, stopPolling } = beginSend("plan", route)
+      const done: Partial<State> = {}
+      let conversation: PlanConversation | undefined
+      let stale = false
+      try {
+        const result = await request("packdeck.plan.send", { agent: route.agent, conversation: current?.id ?? null, text, request: shown.sha256, send })
+        if (result.status === "stale-preview") {
+          stale = true
+          done.error = result.message
+        } else {
+          conversation = result.conversation
+          done.notice = `Sent to ${route.label}. The answer was kept in this conversation; nothing changes until you press Apply.`
+        }
+      } catch (error) {
+        const message = (error as Error)?.message || String(error)
+        if (cancelled.current.has(send) && /^Send cancelled\b/.test(message)) done.notice = `Send to ${route.label} cancelled. Nothing was kept.`
+        else done.error = message
+      } finally {
+        stopPolling()
+        set((s) => {
+          const { plan: _, ...rest } = s.sending
+          const kept = conversation ? { plan: { ...s.plan, current: conversation, shown: null, text: "", pasted: "" } }
+            : stale && s.plan.shown === shown ? { plan: { ...s.plan, shown: null, pasted: "" } } : {}
+          return { ...done, ...kept, sending: rest }
+        })
+      }
+      if (conversation) { await refreshPlan(); await refreshSendHistory() }
+    },
     keepAsk: async (current: AskConversation) => {
       updateAsk({ current, shown: null, text: "", attachment: "", pasted: "" })
       await refreshAsk()

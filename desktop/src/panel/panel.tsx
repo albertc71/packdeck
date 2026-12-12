@@ -59,6 +59,7 @@ function ReaderPending() {
 const Studio = onFirstOpen(() => import("./ai-studio").then((m) => m.Studio))
 const Settings = onFirstOpen(() => import("./settings").then((m) => m.Settings))
 const Reader = onFirstOpen(() => import("./reader").then((m) => m.Reader), { reader: null }, ReaderPending)
+const AskDock = onFirstOpen(() => import("./ask-packdeck").then((m) => m.AskDock), { askDock: false })
 // Memoized: the results tell the dialog which one is highlighted, and drawing that must not rank them all again.
 const PaletteResults = React.memo(onFirstOpen(() => import("./command-palette").then((m) => m.PaletteResults), { paletteOpen: false }))
 
@@ -128,6 +129,23 @@ function CommandPalette() {
   }, [set, state.view, state.confirmOff, state.reader, state.paletteOpen, on])
 
   return state.paletteOpen && on ? <PaletteDialog /> : null
+}
+
+// Ctrl+J (Command+J on a Mac) opens and closes Ask Packdeck from every view, except while a confirmation is open.
+function useAskShortcut() {
+  const { state, actions } = usePanel()
+  const toggle = React.useRef(actions.toggleAskPackdeck)
+  toggle.current = actions.toggleAskPackdeck
+  const blocked = Boolean(state.confirmOff)
+  React.useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || blocked || event.key.toLowerCase() !== "j") return
+      event.preventDefault()
+      toggle.current()
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [blocked])
 }
 
 // A window near its 760 px minimum keeps both panes and shrinks the sidebar to its icon rail.
@@ -203,6 +221,8 @@ function Panel() {
   const { state } = usePanel()
   const narrow = useNarrow()
   const shown = shownView(state)
+  useAskShortcut()
+  const docked = state.askDock && state.data?.askPanel !== "studio" && viewOn(state.data, "ask-packdeck")
   return (
     <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={state.busy} className="h-svh min-h-0 overflow-hidden">
       <PanelSidebar />
@@ -211,11 +231,14 @@ function Panel() {
       <div className="relative flex h-svh w-full min-w-0 flex-1 flex-col bg-background">
         <TopBar />
         <Notices />
-        <main id="content" className="flex min-h-0 flex-1 border-t">
-          {state.busy && !state.data ? (
-            <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
-          ) : shown === "profiles" ? <Profiles /> : shown === "skills" ? <Skills /> : shown === "studio" ? <Studio /> : shown === "plugins" ? <Plugins /> : <Settings />}
-        </main>
+        <div className="flex min-h-0 flex-1 border-t">
+          <main id="content" className="flex min-h-0 min-w-0 flex-1">
+            {state.busy && !state.data ? (
+              <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
+            ) : shown === "profiles" ? <Profiles /> : shown === "skills" ? <Skills /> : shown === "studio" ? <Studio /> : shown === "plugins" ? <Plugins /> : <Settings />}
+          </main>
+          {docked && state.data ? <AskDock /> : null}
+        </div>
         <Reader open={!!state.reader} />
         <CommandPalette />
         {state.confirmOff ? <ConfirmOff /> : null}

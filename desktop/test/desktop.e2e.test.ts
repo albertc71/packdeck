@@ -2016,6 +2016,108 @@ test("Organizer refreshes an audit-only library and restores a checked reply and
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME!, "tags.json")), false);
 });
 
+// Intent: Ask Packdeck changes plugins by talking. Ctrl+J docks it beside every view, a Send through Claude Code keeps
+// the answer and shows its change set on a change card (each operation, the checks, the raw reply folded), Apply
+// changes the plugin list and Undo takes it back, a refused set names its reason, and Settings' Talk panel moves it
+// into an AI Studio thread. Claude Code is the local stand-in.
+test("Ask Packdeck docks on Ctrl+J, sends through Claude Code, applies and undoes its change card, and moves to AI Studio", { timeout: 240_000 + 2 * CLAUDE_CHECK_MS + 14 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const replyFile = path.join(root, "plan-answer.json");
+  const env: NodeJS.ProcessEnv = { ...scratch(root), CLAUDE_STAND_IN_REPLY_FILE: replyFile };
+  programStandIns(root).claude("signed-in");
+  fs.appendFileSync(path.join(programFolder(root), "claude.env"), `CLAUDE_STAND_IN_REPLY_FILE=${windows ? replyFile : shellQuote(replyFile)}\n`);
+  const engine = engineFromEnv(env);
+  const imported = engine.stageFolder(path.join(root, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
+  engine.confirmDraft(imported.id);
+  const grokOff = () => engine.plugins.off().includes("route:grok");
+  const { page } = await launch(root, env);
+  const dock = page.locator('[aria-label="Ask Packdeck dock"]');
+  const card = dock.locator('[data-testid="ask-change-card"]');
+  const size = page.viewportSize() ?? { width: 1180, height: 760 };
+  const sweep = async (name: string) => {
+    for (const theme of ["light", "dark"] as const) {
+      for (const width of [1040, 760]) {
+        await page.emulateMedia({ colorScheme: theme });
+        await page.setViewportSize({ width, height: 760 });
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${name} ${theme} ${width} does not scroll sideways`);
+        await shot(page, `${name}-${theme}-${width}`);
+      }
+    }
+    await page.emulateMedia({ colorScheme: null });
+    await page.setViewportSize(size);
+  };
+
+  await tab(page, "Library");
+  await idle(page);
+  await sweep("ask-before-skills");
+  await page.keyboard.press("Control+j");
+  await dock.waitFor();
+  for (const view of ["Profiles", "Plugins", "Settings", "AI Studio", "Library"]) {
+    await tab(page, view);
+    assert.equal(await dock.isVisible(), true, `the dock stays beside ${view}`);
+  }
+  await dock.getByLabel("Your message").fill("Stop sending through Grok Build");
+  await dock.getByRole("button", { name: "Show request", exact: true }).click();
+  const request = dock.locator('[aria-label="Request text"]');
+  await request.waitFor();
+  const text = await request.innerText();
+  assert.match(text, /^route:grok \| route \| on \| Grok Build: Send a request through this AI$/m);
+  assert.doesNotMatch(text, /Write a failing test first/, "no skill file leaves");
+  await dock.getByRole("button", { name: "Send to Claude Code", exact: true }).waitFor({ timeout: ROUTES_CHECK_MS });
+  await sweep("ask-dock-request");
+  const reply = JSON.stringify({ answer: "Switching off the Grok Build route stops Send through it; copy and paste still work.", changeSet: { title: "Stop sending through Grok Build", operations: [{ op: "switch", id: "route:grok", enabled: false }] } });
+  fs.writeFileSync(replyFile, reply);
+  await dock.getByRole("button", { name: "Send to Claude Code", exact: true }).click();
+  await card.getByRole("button", { name: "Apply", exact: true }).and(page.locator(":not([disabled])")).waitFor({ timeout: ROUTES_CHECK_MS });
+  assert.equal(JSON.parse(fs.readFileSync(programStandIns(root).record, "utf8")).stdin, text, "Claude Code was given the request on screen");
+  assert.deepEqual(await card.locator('[aria-label="Operations"] li').allInnerTexts(), ["Switch route:grok off"]);
+  assert.match(await card.locator('[aria-label="Checks"]').innerText(), /check passed/);
+  assert.equal(await card.locator("details").getAttribute("open"), null, "the raw reply starts folded");
+  assert.equal(grokOff(), false, "an answer changes nothing");
+  await sweep("ask-dock-change-card");
+  await card.getByRole("button", { name: "Apply", exact: true }).click();
+  await card.getByRole("button", { name: "Undo" }).waitFor();
+  await idle(page);
+  assert.equal(grokOff(), true);
+  await shot(page, "ask-dock-applied");
+  await card.getByRole("button", { name: "Undo" }).click();
+  await card.getByText("Applied, then undone").waitFor();
+  await idle(page);
+  assert.equal(grokOff(), false);
+  await shot(page, "ask-dock-undone");
+
+  // A refused set: its reason, no Apply, and nothing changes.
+  const plugins = JSON.stringify(engine.plugins.list());
+  await dock.getByLabel("Your message").fill("Switch the library off");
+  await dock.getByRole("button", { name: "Show request", exact: true }).click();
+  await dock.locator('[aria-label="Request"] textarea').fill(JSON.stringify({ answer: "This set switches the library off.", changeSet: { title: "Switch the library off", operations: [{ op: "switch", id: "core:library", enabled: false }] } }));
+  await dock.getByRole("button", { name: "Keep reply", exact: true }).click();
+  const refused = dock.locator('[data-testid="ask-change-card"]').last();
+  await refused.locator('[aria-label="Checks"] [role="alert"]').waitFor();
+  assert.equal(await refused.locator('[aria-label="Checks"] [role="alert"]').innerText(), "Refused: operation 1: core:library is locked and is never changed by a set. Nothing changes.");
+  assert.equal(await refused.getByRole("button", { name: "Apply", exact: true }).isDisabled(), true);
+  await refused.scrollIntoViewIfNeeded();
+  await sweep("ask-dock-refused");
+  assert.equal(JSON.stringify(engine.plugins.list()), plugins);
+  await page.keyboard.press("Control+j");
+  await dock.waitFor({ state: "detached" });
+
+  // Settings' Talk panel moves Ask Packdeck into an AI Studio thread.
+  await tab(page, "Settings");
+  await idle(page);
+  await sweep("ask-settings");
+  await page.getByLabel("Talk panel").selectOption("studio");
+  await idle(page);
+  await tab(page, "Library");
+  await page.keyboard.press("Control+j");
+  const thread = page.locator('#content [aria-label="Ask Packdeck"]');
+  await thread.waitFor();
+  assert.equal(await dock.count(), 0);
+  await idle(page);
+  await sweep("ask-studio-thread");
+});
+
 // Intent: the AI Studio plan's "quitting stops AI work", for a Send started from the request card: quitting while
 // Claude Code is working on the request ends it and every program it started, and applies nothing.
 // Its two Claude Code checks, the routes' and the Send's, may each wait out Claude Code's own check limit and its stop

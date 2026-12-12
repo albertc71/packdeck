@@ -93,7 +93,7 @@ test("the built-in registry holds the core of four and every part kind", () => {
   // Three: the standing rule keeps Antigravity out of the list, so no switch can reach its Send.
   assert.equal(count("route"), 3);
   assert.equal(all.some((plugin) => plugin.id === "route:antigravity"), false);
-  const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send", "organize", "converse"];
+  const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send", "organize", "converse", "change-plan"];
   assert.deepEqual(all.filter((plugin) => plugin.kind === "prompt").map((plugin) => plugin.id).sort(), prompts.map((id) => `prompt:${id}`).sort());
   assert.equal(count("agent"), 9);
   assert.equal(new Set(all.map((plugin) => plugin.id)).size, all.length);

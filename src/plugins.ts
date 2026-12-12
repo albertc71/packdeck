@@ -89,6 +89,7 @@ const VIEWS: Array<[string, string]> = [
   ["settings", "Settings"],
   ["mix-with-ai", "Mix with AI"],
   ["command-palette", "Command palette"],
+  ["ask-packdeck", "Ask Packdeck"],
   ["inspector", "Inspector drawer"],
   // The way back to everything switched off, so it is never switched off itself.
   ["plugins", "Plugins"],
