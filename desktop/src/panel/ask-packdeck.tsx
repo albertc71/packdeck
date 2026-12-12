@@ -218,10 +218,11 @@ export function AskPackdeck({ docked = false }: { docked?: boolean }) {
 }
 
 // The dock beside every view. It stays mounted only while open; the conversation and request live in the panel's
-// state, so closing and opening it again keeps them.
+// state, so closing and opening it again keeps them. At 1100 px wide or less the views' own two columns have no room
+// for it, so it floats over the right of the view instead of squeezing them; Ctrl+J or its close button hides it.
 export function AskDock() {
   return (
-    <aside aria-label="Ask Packdeck dock" data-testid="ask-dock" className="flex w-[360px] shrink-0 flex-col overflow-auto border-l p-4 max-[900px]:w-[300px]">
+    <aside aria-label="Ask Packdeck dock" data-testid="ask-dock" className="flex w-[360px] shrink-0 flex-col overflow-auto border-l bg-background p-4 max-[1100px]:absolute max-[1100px]:inset-y-0 max-[1100px]:right-0 max-[1100px]:z-20 max-[1100px]:shadow-xl max-[900px]:w-[320px]">
       <AskPackdeck docked />
     </aside>
   )
