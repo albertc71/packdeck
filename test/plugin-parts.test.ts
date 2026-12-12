@@ -2184,7 +2184,8 @@ test("a server's Codex-form headers reach every agent, and a field Packdeck does
 const success = { code: 0, stdout: "", stderr: "" };
 
 function withRunner(t: test.TestContext, run: (homes: ReturnType<typeof defaultHomes>, agent: string, args: string[]) => void) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  // Packdeck keys what it owns by where a path resolves, so the fixtures are spelled that way from the start.
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const runner: CommandRunner = { run: (agent, args) => (run(homes, agent, args), success) };
@@ -2738,7 +2739,9 @@ function earlierCopy(home: string, agentHome: string): string {
   const copy = path.join(agentHome, "plugins", "pd-work");
   fs.cpSync(path.join(home, "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
   const state = loadState(home);
-  state.antigravityCopies = { ...state.antigravityCopies, [copy]: grokCustodyOf(home, copy).custody! };
+  const { key, custody } = grokCustodyOf(home, copy);
+  assert.ok(custody, "the seeded copy can be identified");
+  state.antigravityCopies = { ...state.antigravityCopies, [key]: custody };
   saveState(home, state);
   return copy;
 }
