@@ -165,8 +165,9 @@ test("a logo link in a reply is fetched once when the reply arrives, and Apply s
   const first = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
   const checked = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
   assert.equal(checked.digest, first.digest);
+  assert.equal(network.reads, 1, "the card's checks use the kept image");
   await engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest: checked.digest });
-  assert.equal(network.reads, 1, "checks and Apply use the kept image");
+  assert.equal(network.reads, 1, "Apply uses the kept image");
   assert.deepEqual(fs.readFileSync(path.join(homes.packdeck, "agents", "deepseek", "logo")), icon);
   assert.equal(engine.harnesses().find((spec) => spec.id === "deepseek")?.label, "DeepSeek Harness");
 
