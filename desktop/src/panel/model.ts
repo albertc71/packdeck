@@ -1,5 +1,6 @@
 // What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
 
+import { LIBRARY_AGENTS } from "./skill-switches"
 import { harnessIconKeyFromPackId, type HarnessIconKey } from "@/components/harness-icons"
 
 export type HarnessId = "claude" | "codex" | "antigravity" | "grok" | "cursor" | "pi" | "copilot" | "kimi" | "opencode" | "custom"
@@ -136,6 +137,11 @@ const INSTALLED_PACK_META: Record<string, { title: string; dotFolder: string; al
   "installed:agents": { title: "Shared agents", dotFolder: "~/.agents/skills", aliases: "agents shared .agents .agents/skills" },
   "installed:cursor": { title: "Cursor", dotFolder: "~/.cursor/skills", aliases: "cursor .cursor .cursor/skills" },
   "installed:cursor-system": { title: "Cursor (system)", dotFolder: "~/.cursor/skills-cursor", aliases: "cursor system .cursor .cursor/skills-cursor" },
+  "installed:copilot": { title: "GitHub Copilot CLI", dotFolder: "~/.copilot/skills", aliases: "copilot github" },
+  "installed:kimi": { title: "Kimi Code CLI", dotFolder: "~/.kimi/skills", aliases: "kimi" },
+  "installed:kimi-code": { title: "Kimi Code CLI", dotFolder: "~/.kimi-code/skills", aliases: "kimi" },
+  "installed:config-agents": { title: "Shared agents", dotFolder: "~/.config/agents/skills", aliases: "agents shared .config/agents" },
+  "installed:opencode": { title: "OpenCode", dotFolder: "~/.config/opencode/skills", aliases: "opencode" },
   "installed:pi": { title: "Pi", dotFolder: "~/.pi/agent/skills", aliases: "pi .pi .pi/agent/skills" },
 }
 
@@ -278,7 +284,7 @@ export function tagBadgeClass(tag: string): string {
 export function buildCatalogSkills(
   packs: Pack[],
   installed: InstalledSkill[],
-  enabled: (pack: string, name: string) => boolean,
+  enabled: (pack: string, name: string, harness?: HarnessId) => boolean,
   tagsMap: Record<string, string[]>,
 ): CatalogSkill[] {
   const out: CatalogSkill[] = []
@@ -328,10 +334,9 @@ export function buildCatalogSkills(
     for (const skill of pack.skills) {
       const key = skillTagKey(pack.id, skill.name, skill.relativePath)
       const isOn = !pack.libraryOnly && enabled(pack.id, skill.name)
-      const harnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok"]
-      const states: HarnessSkillState[] = harnesses.map((h) => ({
+      const states: HarnessSkillState[] = LIBRARY_AGENTS.map((h) => ({
         harness: h,
-        status: pack.libraryOnly ? "read-only" : isOn ? "on" : "off-packdeck",
+        status: pack.libraryOnly ? "read-only" : enabled(pack.id, skill.name, h) ? "on" : "off-packdeck",
         canToggle: !pack.libraryOnly && !skill.system,
         mode: "config",
       }))
@@ -346,7 +351,7 @@ export function buildCatalogSkills(
         sourceLabel: isGithub ? pack.author : "Local",
         sourceHarness: null,
         compactPath: `${pack.id}/${skill.relativePath ?? skill.name}`,
-        harnesses,
+        harnesses: LIBRARY_AGENTS,
         states,
         system: Boolean(skill.system),
         quarantined: false,

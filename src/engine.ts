@@ -21,6 +21,7 @@ import {
   assertUniqueNames,
   ensureHome,
   fileStep,
+  loadPack,
   loadPacks,
   loadProfiles,
   profilesVersion,
@@ -1677,7 +1678,7 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
 }
 
 function findSkill(home: string, packId: string, skillName: string, relativePath?: string): SkillRecord {
-  const pack = loadPacks(home).find((item) => item.id === packId);
+  const pack = loadPack(home, packId);
   if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
   const skill = pack.skills.find((item) => item.name === skillName && (!relativePath || item.relativePath === relativePath));
   if (!skill) throw new PackdeckError(`no skill ${skillName} in ${packId}`);

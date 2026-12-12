@@ -87,15 +87,83 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   const until = async (what: string, ready: () => unknown) => {
     for (const end = Date.now() + CHECK_TIMEOUT_MS + 2 * STOP_CONFIRM_MS; !ready();) { assert.ok(Date.now() < end, what); await new Promise(resolve => setTimeout(resolve, 2)); }
   };
-  // Add from link with a folder: the Review composer stages it, and its checks are ready once Save is drawn.
+  // Add link or folder with a folder: the Review composer stages it, and its checks are ready once Save is drawn.
   const stage = async (source: string) => {
-    button('Add from link').click();
+    button('Add link or folder').click();
     type(doc.querySelector<HTMLInputElement>('#input-source')!, source);
     button('Stage for review').click();
     await until('the staged folder shows its review', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Save to library'));
   };
   return { dir, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until, stage };
 }
+
+function chooseFilter(doc: Document, label: string, value: string) {
+  const select = doc.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
+  assert.ok(select && !select.disabled, `${label} is available`);
+  select.focus();
+  select.value = value;
+  assert.equal(select.value, value, `${label} offers ${value}`);
+  select.dispatchEvent(new doc.defaultView!.Event('change', { bubbles: true }));
+  return select;
+}
+
+test('first profile is a single keyboard-cancellable form and Add skills opens the full library for it', async t => {
+  const { doc, nav, button, type, tick } = await setup(t);
+  button('Create first profile').click();
+  assert.equal(doc.querySelector('[data-focus-key="first-profile"]'), null);
+  const name = doc.querySelector<HTMLInputElement>('#input-name')!;
+  assert.ok(doc.activeElement === name);
+  type(name, 'Discarded');
+  name.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(doc.querySelector('#input-name'), null);
+  assert.ok(doc.activeElement === button('Create first profile'));
+  nav('library');
+  chooseFilter(doc, 'Filter packs', 'installed');
+  type(doc.querySelector<HTMLInputElement>('#input-search')!, 'missing');
+  nav('profiles');
+  button('Create first profile').click();
+  const fresh = doc.querySelector<HTMLInputElement>('#input-name')!;
+  assert.equal(fresh.value, '');
+  type(fresh, 'Daily');
+  button('Create').click(); await tick();
+  button('Add skills').click();
+  assert.equal(doc.querySelector<HTMLSelectElement>('[aria-label="Profile to add to"]')?.value, 'Daily');
+  assert.equal(doc.querySelectorAll('.row-main').length, 2);
+  button('Add tdd to Daily').click(); await tick();
+  button('View profile').click();
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'Daily');
+  assert.equal(doc.querySelector('.detail .link')?.textContent, 'tdd');
+});
+
+test('clear filters resets search and every skill filter, and the palette can open a filtered-out pack', async t => {
+  const { doc, nav, button, type } = await setup(t);
+  nav('skills');
+  const total = doc.querySelectorAll('.skill-card').length;
+  const search = doc.querySelector<HTMLInputElement>('#skills-search')!;
+  const find = new doc.defaultView!.KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true, cancelable: true });
+  doc.body.dispatchEvent(find);
+  assert.ok(find.defaultPrevented && doc.activeElement === search);
+  type(search, 'missing');
+  chooseFilter(doc, 'Filter by agent', 'claude');
+  chooseFilter(doc, 'Filter by status', 'off');
+  chooseFilter(doc, 'Filter by source', 'github');
+  chooseFilter(doc, 'Filter by tag', '__untagged__');
+  assert.equal(doc.querySelectorAll('.skill-card').length, 0);
+  button('Clear filters').click();
+  assert.equal(search.value, '');
+  assert.ok(total > 0);
+  assert.equal(doc.querySelectorAll('.skill-card').length, total);
+  for (const select of doc.querySelectorAll<HTMLSelectElement>('.filters select')) assert.equal(select.value, 'all');
+  nav('library');
+  chooseFilter(doc, 'Filter packs', 'installed');
+  type(doc.querySelector<HTMLInputElement>('#input-search')!, 'missing');
+  button('Open command palette').click();
+  type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, 'pstack');
+  const pack = [...doc.querySelectorAll<HTMLButtonElement>('.command-palette [role=option] button')].find(node => node.textContent?.startsWith('pstack'));
+  assert.ok(pack);
+  pack.click();
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'pstack');
+});
 
 test('sidebar groups collisions from multiple shared skills', async t => {
   const { requests, doc, button, tick } = await setup(t);
@@ -137,8 +205,8 @@ test('sidebar retains keyboard focus and does not reannounce unchanged clashes d
   const { requests, doc, button, nav, tick, type } = await setup(t);
   for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
   button('Refresh').click(); await tick(); nav('library');
-  const filter = button('Installed'); filter.focus(); filter.click();
-  assert.equal(doc.activeElement?.textContent, 'Installed');
+  const filter = chooseFilter(doc, 'Filter packs', 'installed');
+  assert.ok(doc.activeElement === filter, 'the pack filter keeps focus');
   const message = doc.querySelector('#messages .warn'); assert.ok(message);
   const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.focus(); type(search, 'tdd');
   assert.equal(doc.activeElement?.getAttribute('aria-label'), 'Search packs and skills');
@@ -196,14 +264,13 @@ test('restore shows the reload guidance', async t => {
   assert.ok(!doc.querySelector('#messages .info'), 'no reload notice');
 });
 
-// Restore also forgets every yes given to hooks and tool servers, so Settings says so before it is pressed, beside its
-// promise to put quarantined skill folders back.
-test('restore says it takes hooks and tool servers out, forgets their yeses and restores quarantined folders', async t => {
+test('restore explains what happens to quarantined folders, hooks, tool servers and their approvals', async t => {
   const { doc, nav } = await setup(t);
   nav('settings');
   const text = doc.body.textContent ?? '';
-  assert.ok(text.includes('restores quarantined folders'), text);
-  assert.ok(text.includes('takes hooks and tool servers out of generated plugins, forgets every yes given to them'), text);
+  assert.ok(text.includes('return quarantined folders'), text);
+  assert.ok(text.includes('removes hooks and tool servers from generated plugins and clears their approvals'), text);
+  assert.ok(text.includes('Your library stays intact'), text);
 });
 
 // Removing a pack names each agent copy that still holds a hook or tool server, and the panel shows those lines as its
@@ -261,6 +328,32 @@ const libraryFile = (dir: string, pack: string, file: string) => {
   return path.join(dir, 'packdeck', 'library', found[0]);
 };
 const descriptionOf = (doc: Document, skill: string) => [...doc.querySelectorAll('.detail tr')].find(tr => tr.querySelector('.link')?.textContent === skill)?.querySelector('.sub')?.textContent;
+
+test('different installed folders with the same skill name keep their own descriptions in both views', async t => {
+  const reads: string[] = [];
+  const { doc, button, nav, until } = await setup(t, (name, result, input) => {
+    if (name === 'packdeck.read' && input.pack === 'installed:codex') reads.push(input.relativePath);
+    return result;
+  }, dir => {
+    const root = path.join(dir, 'codex', 'skills');
+    for (const folder of ['first', 'second']) {
+      fs.mkdirSync(path.join(root, folder), { recursive: true });
+      fs.writeFileSync(path.join(root, folder, 'SKILL.md'), `---\nname: shared-name\ndescription: From ${folder} folder\n---\n`);
+    }
+    return { homes: {
+      packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'),
+      gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
+      skillRoots: [{ id: 'codex', path: root, harnesses: ['codex'], configHarnesses: ['codex'] }],
+    } };
+  });
+  button('Scan installed agent skills').click();
+  await until('both descriptions are visible', () => doc.querySelector('.skill-results')?.textContent?.includes('From second folder'));
+  assert.deepEqual([...doc.querySelectorAll('.skill-card[data-skill-key^="installed:codex:"] p')].map(n => n.textContent), ['From first folder', 'From second folder']);
+  nav('library');
+  chooseFilter(doc, 'Filter packs', 'installed');
+  assert.deepEqual([...doc.querySelectorAll('.detail tr .sub')].map(n => n.textContent), ['From first folder', 'From second folder']);
+  assert.deepEqual(reads, ['first', 'second'], 'switching views reuses each file’s description');
+});
 
 // Skill authors write long descriptions as YAML > or | blocks; the row shows the text, never the block marker.
 test('library rows read folded and literal descriptions', async t => {
@@ -376,12 +469,13 @@ test('clearing a search while Refresh waits keeps the pack shown', async t => {
   assert.equal(doc.querySelector('.detail h2')?.textContent, 'matt');
 });
 
-// In SCR-290's panel each Library filter and each Reader mode button was a plain button, so Tab reached every one.
-test('every Library filter and Reader mode button is its own Tab stop', async t => {
+test('the Library filter and Reader mode buttons are in the Tab order', async t => {
   const { doc, button, nav, row, tick } = await setup(t);
   const stops = (names: string[]) => names.map(name => button(name)).filter(node => node.tabIndex < 0 || node.disabled).map(node => node.textContent);
   nav('library'); row('matt').click(); await tick();
-  assert.deepEqual(stops(['All', 'GitHub', 'Installed', 'Overrides']), [], 'filters taken out of the Tab order');
+  const filter = doc.querySelector<HTMLSelectElement>('select[aria-label="Filter packs"]')!;
+  assert.ok(filter.tabIndex >= 0 && !filter.disabled);
+  assert.deepEqual([...filter.options].map(option => option.value), ['all', 'github', 'installed', 'overrides']);
   button('tdd').click(); await tick();
   assert.deepEqual(stops(['Rendered', 'Raw']), [], 'mode buttons taken out of the Tab order');
   button('Raw').click(); await tick();
@@ -459,8 +553,8 @@ test('description reads follow the Library and never show a reply from before Re
   }
 });
 
-// SCR-290's panel showed what Add (now Save after Add from link) and Create made, once their request's snapshot was in.
-test('Save after Add from link and Create profile show what they made after a slow snapshot', async t => {
+// SCR-290's panel showed what Add (now Save after Add link or folder) and Create made, once their request's snapshot was in.
+test('Save after Add link or folder and Create profile show what they made after a slow snapshot', async t => {
   const { requests, doc, button, nav, row, tick, holdSnapshot, type, until, stage } = await setup(t);
   nav('library'); row('pstack').click();
   await stage(path.join(fixtures, 'lauren'));
@@ -549,7 +643,10 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
 
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });
   engine.scan();
-  engine.add(path.join(fixtures, 'matt'), []);
+  // Source paths participate in search. Keep the checkout's own folder names out of the .codex query.
+  const localPack = path.join(dir, 'matt');
+  fs.cpSync(path.join(fixtures, 'matt'), localPack, { recursive: true });
+  engine.add(localPack, []);
   engine.createProfile('Daily');
   engine.addToProfile('Daily', 'matt');
   engine.on('Daily');
@@ -586,6 +683,9 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
   assert.ok(doc.querySelector('[data-focus-key="profiles-all-off"]'));
   assert.ok(doc.querySelector('[aria-label="Switch matt folder"]'));
   doc.querySelector<HTMLButtonElement>('[data-focus-key="profiles-all-off"]')!.click();
+  assert.equal(engine.status().profiles[0].on, true, 'opening the confirmation has no effects');
+  const dialogButton = (text: string) => [...doc.querySelectorAll<HTMLButtonElement>('[role=dialog] button')].find(b => b.textContent === text)!;
+  dialogButton('Turn off profiles').click();
   await tick();
   assert.equal(engine.status().profiles[0].on, false);
 
@@ -628,6 +728,12 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
 
   // Library All off turns off remaining non-system skills while protecting .system
   doc.querySelector<HTMLButtonElement>('[data-focus-key="library-all-off"]')!.click();
+  assert.match(doc.querySelector('[role=dialog]')!.textContent!, /hidden by filters/);
+  dialogButton('Cancel').click();
+  await tick();
+  assert.equal(engine.installed({ harness: 'codex' }).find(i => i.name === 'codex-skill')!.states[0].status, 'on');
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="library-all-off"]')!.click();
+  dialogButton('Turn off skills').click();
   await tick();
   assert.equal(engine.installed({ harness: 'codex' }).find(i => i.name === 'sys-keep')!.states[0].status, 'on');
   assert.equal(engine.installed({ harness: 'codex' }).find(i => i.name === 'codex-skill')!.states[0].status, 'off-packdeck');
@@ -671,7 +777,7 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
   const tagInput = doc.querySelector<HTMLInputElement>('input[aria-label="Add tag"]')!;
   type(tagInput, 'testing, core');
   button('Add tag').click(); await tick();
-  assert.ok(doc.querySelector('[data-focus-key="skills-tag:testing"]'), 'colored tag filter pill appears');
+  assert.ok(doc.querySelector('[aria-label="Filter by tag"] option[value="testing"]'), 'the tag appears in the filter');
 
   // Close Inspector and verify search query is still intact
   button('Close inspector').click();
@@ -680,11 +786,11 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
   type(search, '');
 
   // Filter by Untagged vs tagged
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-tag:testing"]')!.click();
+  chooseFilter(doc, 'Filter by tag', 'testing');
   assert.equal(doc.querySelectorAll('.skill-card').length, 1);
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-tag:untagged"]')!.click();
+  chooseFilter(doc, 'Filter by tag', '__untagged__');
   assert.ok(doc.querySelectorAll('.skill-card').length >= 1);
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-tag:all"]')!.click();
+  chooseFilter(doc, 'Filter by tag', 'all');
 
   // Multi-select batch toolbar
   const checkboxes = [...doc.querySelectorAll<HTMLButtonElement>('.skill-card [role="checkbox"]')];
@@ -698,7 +804,7 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
   type(batchTagInput, 'batch-qa');
   batchBar.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
   await tick();
-  assert.ok(doc.querySelector('[data-focus-key="skills-tag:batch-qa"]'));
+  assert.ok(doc.querySelector('[aria-label="Filter by tag"] option[value="batch-qa"]'));
   button('Clear').click();
   assert.ok(!doc.querySelector('.batch-toolbar'));
 
@@ -721,18 +827,33 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
   assert.equal(tddCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'true', 'batch Enable switches library skill back on');
   button('Clear').click();
 
-  // Harness-scoped batch disable: under the Claude pill, Disable switches library skill only for Claude
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-harness:claude"]')!.click();
+  // Disabling under the Claude filter must change both the saved override and the displayed agent status.
+  chooseFilter(doc, 'Filter by agent', 'claude');
   const tddClaudeCard = [...doc.querySelectorAll<HTMLElement>('.skill-card')].find(c => c.getAttribute('data-skill-key')?.startsWith('matt:') && c.textContent?.includes('tdd'))!;
   tddClaudeCard.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   ;[...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Disable')!.click();
   await tick();
   const tddSwitches = requests['packdeck.snapshot']().switches.filter((s: any) => s.packId === 'matt' && s.name === 'tdd');
   assert.deepEqual(tddSwitches.map((s: any) => ({ harness: s.harness, enabled: s.enabled })), [{ harness: 'claude', enabled: false }], 'harness-scoped batch Disable writes only Claude override');
+  assert.match(tddClaudeCard.textContent!, /3\/4 on/);
+  assert.match(tddClaudeCard.textContent!, /Claude off/);
+  chooseFilter(doc, 'Filter by status', 'off');
+  assert.equal(doc.querySelectorAll('.skill-card').length, 1);
+  chooseFilter(doc, 'Filter by status', 'on');
+  assert.match(doc.querySelector('.batch-toolbar')!.textContent!, /including 1 hidden/);
+  chooseFilter(doc, 'Filter by status', 'all');
+  button('tdd').click(); await tick();
+  button('Agents & Security').click();
+  assert.match(doc.querySelector('.inspector-override-status')!.textContent!, /Off for Claude\./);
+  button('Close inspector').click();
+  nav('library');
+  chooseFilter(doc, 'Filter packs', 'overrides');
+  assert.match(doc.querySelector('.detail tr')!.textContent!, /1 agent off/);
+  nav('installed');
   ;[...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Enable')!.click();
   await tick();
   button('Clear').click();
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-harness:all"]')!.click();
+  chooseFilter(doc, 'Filter by agent', 'all');
 
   // Re-select both library cards for add-to-profile dedupe without relativePath
   const cards2 = [...doc.querySelectorAll<HTMLElement>('.skill-card')];
@@ -885,7 +1006,7 @@ test('AI Studio shows the request of a build the packdeck command staged, then c
   assert.deepEqual(requests['packdeck.thread.get']({ id: draft.id }).messages.map((message: { role: string }) => message.role), ['request', 'reply', 'event']);
 });
 
-test('Add from link reviews a folder: source, version, license, findings by file and line, a works-in row, files in the reader, choices, then Save', async t => {
+test('Add link or folder reviews a folder: source, version, license, findings by file and line, a works-in row, files in the reader, choices, then Save', async t => {
   const { dir, requests, doc, button, nav, tick, until, stage } = await setup(t);
   const folder = path.join(dir, 'review-me');
   fs.cpSync(path.join(dir, 'matt'), folder, { recursive: true });
@@ -960,7 +1081,7 @@ test('Settings says the subscription routes are being checked until the routes c
 
 test('Ctrl+K offers the AI Studio entries, each opening its composer, and Settings lists each agent route', async t => {
   const { requests, doc, button, nav, type, until } = await setup(t);
-  for (const [title, pressed] of [['Ask AI: build a skill', 'Build skill'], ['Ask AI: build a plugin', 'Build plugin'], ['Add from link', 'Review link or folder'], ['Mix profile with AI', 'Mix profile']]) {
+  for (const [title, pressed] of [['Ask AI: build a skill', 'Build skill'], ['Ask AI: build a plugin', 'Build plugin'], ['Add link or folder', 'Review link or folder'], ['Mix profile with AI', 'Mix profile']]) {
     doc.defaultView!.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }));
     type(doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!, title);
     const item = [...doc.querySelectorAll<HTMLElement>('.command-palette [role=option] button')].find(node => node.textContent?.includes(title));
@@ -969,7 +1090,10 @@ test('Ctrl+K offers the AI Studio entries, each opening its composer, and Settin
     assert.equal(doc.querySelector('#nav [aria-current=page]')?.getAttribute('data-focus-key'), 'nav:studio');
     assert.equal(button(pressed).getAttribute('aria-pressed'), 'true', `${title} opens ${pressed}`);
   }
-  nav('settings');
+  button('Open command palette').click();
+  type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, 'AI connections');
+  doc.querySelector<HTMLButtonElement>('.command-palette [role=option] button')!.click();
+  assert.ok(doc.activeElement === doc.getElementById('ai-connections'));
   await until('the routes are read', () => doc.querySelectorAll('[aria-label="AI connections"] tr').length > 1 && !doc.querySelector('[aria-label="AI connections"] [role=status]'));
   const routes = doc.querySelector('[aria-label="AI connections"]')!;
   assert.match(routes.querySelector('tr')!.textContent!, /Copy and paste.*ready/);

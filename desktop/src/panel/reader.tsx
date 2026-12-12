@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
+import { CheckIcon, CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -22,6 +22,7 @@ import {
 } from "./model"
 import { usePanel, type InspectorTab } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
+import { LIBRARY_AGENTS } from "./skill-switches"
 
 // Inline Markdown: code, bold, italic, and links shown as text with their address, since the panel opens no pages.
 function inline(value: string): React.ReactNode[] {
@@ -106,6 +107,13 @@ export function Reader() {
   const { state, set, packFor, installed, tags, target, memberSkills, enabled, profiles, actions } = usePanel()
   const r = state.reader
   const [tagDraft, setTagDraft] = React.useState("")
+  const [copyStatus, setCopyStatus] = React.useState<"idle" | "copied" | "failed">("idle")
+  React.useEffect(() => setCopyStatus("idle"), [r, state.file])
+  React.useEffect(() => {
+    if (copyStatus !== "copied") return
+    const timer = window.setTimeout(() => setCopyStatus("idle"), 2000)
+    return () => window.clearTimeout(timer)
+  }, [copyStatus])
 
   if (!r) return null
 
@@ -116,6 +124,7 @@ export function Reader() {
   const raw = state.inspectorTab === "raw" || !isMarkdown
   const holders = profiles.filter((q) => inProfile(q, r.pack, r.skill))
   const override = state.data?.switches.find((item) => item.packId === r.pack && item.name === r.skill)
+  const offFor = LIBRARY_AGENTS.filter((agent) => !enabled(r.pack, r.skill, agent))
   const installedMatch = installed.find((item) => item.packId === r.pack && item.name === r.skill && (!r.relativePath || item.relativePath === r.relativePath))
   const packSkillRel = p?.skills.find((s) => s.name === r.skill)?.relativePath
   const key = r.key ?? installedMatch?.key ?? skillTagKey(r.pack, r.skill, r.relativePath ?? packSkillRel)
@@ -127,8 +136,10 @@ export function Reader() {
     try {
       await navigator.clipboard.writeText(state.text ?? "")
       set({ notice: "Copied" })
-    } catch (error) {
-      set({ error: (error as Error)?.message || String(error) })
+      setCopyStatus("copied")
+    } catch {
+      set({ notice: "" })
+      setCopyStatus("failed")
     }
   }
 
@@ -183,7 +194,8 @@ export function Reader() {
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
             />}
             <Button variant="outline" size="sm" disabled={busy || state.text === null || Boolean(state.readerError)} onClick={copy}>
-              <CopyIcon data-icon="inline-start" />Copy
+              {copyStatus === "copied" ? <CheckIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
+              <span aria-live="polite">{copyStatus === "copied" ? "Copied" : "Copy"}</span>
             </Button>
             <Button variant="ghost" size="icon-sm" aria-label="Close inspector" data-focus-key="close-inspector" onClick={actions.closeReader}>
               <XIcon />
@@ -191,6 +203,7 @@ export function Reader() {
           </div>
         </div>
 
+        {copyStatus === "failed" && <p role="alert" className="px-4 py-2 text-sm text-destructive">Couldn’t copy to the clipboard. Select the text in Raw and copy it manually.</p>}
         <div role="tablist" aria-label="Inspector sections" className="flex flex-wrap items-center gap-1 border-b bg-surface px-4 py-1.5">
           {TABS.filter(([id]) => !r.draft || DRAFT_TABS.includes(id)).map(([id, label]) => {
             const active = state.inspectorTab === id
@@ -298,9 +311,10 @@ export function Reader() {
                     <div className="inspector-override-status font-medium text-foreground">
                       {grok
                         ? "Grok Build: switched in its config.toml"
-                        : override
-                          ? (override.enabled ? "Packdeck switched it on" : "Packdeck switched it off")
-                          : "No Packdeck switch: profiles decide"}
+                        : offFor.length === LIBRARY_AGENTS.length ? "Packdeck switched it off"
+                        : offFor.length ? `Off for ${offFor.map((id) => HARNESS_LABELS[id]).join(", ")}. Profiles decide for other agents.`
+                        : override?.enabled ? "Packdeck switched it on"
+                        : "No Packdeck switch: profiles decide"}
                     </div>
                     <div className="mt-1">
                       {p?.libraryOnly

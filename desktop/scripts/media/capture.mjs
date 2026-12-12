@@ -76,7 +76,7 @@ async function record(page) {
   };
   const theme = async (colorScheme) => { await page.emulateMedia({ colorScheme }); await page.waitForTimeout(300); };
   const wait = (ms) => page.waitForTimeout(ms);
-  const idle = () => page.waitForFunction(() => document.querySelector("#content button:not([disabled])") !== null);
+  const idle = () => page.waitForFunction(() => document.querySelector("#app")?.getAttribute("aria-busy") === "false");
 
   // A drawn pointer, since a screencast shows no system cursor; it follows the page's own mouse events.
   await page.evaluate(() => {
@@ -240,9 +240,11 @@ async function record(page) {
     await wait(1600);
     await moveTo(page.locator(".skill-card").nth(1));
     await wait(700);
-    await press(page.getByRole("group", { name: "Harness filter" }).getByRole("button", { name: "Codex" }));
+    const agentFilter = page.getByLabel("Filter by agent");
+    await moveTo(agentFilter);
+    await agentFilter.selectOption("codex");
     await wait(900);
-    await press(page.getByRole("group", { name: "Harness filter" }).getByRole("button", { name: /^All/ }));
+    await agentFilter.selectOption("all");
     await wait(300);
     await press(page.locator('[data-focus-key^="skill-inspect:"]', { hasText: "commit-message" }));
     await page.locator(".inspector-drawer").waitFor();
@@ -279,7 +281,7 @@ async function record(page) {
 
   await recordScene("add-a-pack", async () => {
     const started = Date.now();
-    // Add from link opens AI Studio's review composer: the folder is staged and checked, then saved to the library.
+    // Add link or folder opens AI Studio to review and save the folder.
     await press(page.locator("#open-add"));
     const field = page.locator("#input-source");
     await field.waitFor();

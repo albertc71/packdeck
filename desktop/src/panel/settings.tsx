@@ -71,7 +71,7 @@ function AiConnections() {
   const routes = state.routes
   const busy = state.busy || Boolean(signIn)
   return (
-    <section aria-label="AI connections" className="flex flex-col gap-2">
+    <section id="ai-connections" aria-label="AI connections" tabIndex={-1} className="flex scroll-mt-4 flex-col gap-2 rounded-lg focus-visible:outline-2 focus-visible:outline-brand">
       <Cap>AI connections</Cap>
       <Card size="sm" className="py-0">
         <Table>
@@ -79,7 +79,7 @@ function AiConnections() {
             <TableRow className="hover:bg-transparent">
               <TableCell className="px-3"><b className="font-semibold">Copy and paste</b></TableCell>
               <TableCell className="px-3"><Badge variant="success">ready</Badge></TableCell>
-              <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground">Every agent, no sign-in: you read each request, copy it and paste the reply back.</TableCell>
+              <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground">Copy the request and paste the reply back. Works without signing in.</TableCell>
               <TableCell className="px-3" />
             </TableRow>
             {routes === null && !state.routesError ? (
@@ -165,13 +165,17 @@ export function Settings() {
     void window.packdeckZoom?.set(action).then((factor) => setZoom(factor))
   }
   const zoomPct = Math.round(zoom * 100)
+  const restore = React.useRef<HTMLElement>(null)
+  React.useLayoutEffect(() => {
+    if (state.confirmRestore) restore.current?.scrollIntoView?.({ block: "nearest" })
+  }, [state.confirmRestore])
   return (
     <div key="settings" className="settings min-h-0 flex-1 overflow-auto px-[18px] pt-1 pb-5">
       <div className="flex max-w-[720px] flex-col gap-[18px] pt-3.5">
         <section className="flex flex-col gap-2">
           <Cap>Display</Cap>
           <Card size="sm" className="gap-0 py-0">
-            <Setting title="Zoom" detail="Scale the interface between 75% and 150% (Ctrl + / - / 0).">
+            <Setting title="Zoom" detail="Use Ctrl + or Ctrl − to zoom. Press Ctrl 0 to reset.">
               <Button variant="outline" size="sm" aria-label="Zoom out" disabled={busy || !window.packdeckZoom || zoomPct <= 75} onClick={() => changeZoom("out")}>-</Button>
               <Button variant="outline" size="sm" aria-label="Reset zoom" disabled={busy || !window.packdeckZoom} onClick={() => changeZoom("reset")} className="min-w-[54px] font-mono text-xs">{`${zoomPct}%`}</Button>
               <Button variant="outline" size="sm" aria-label="Zoom in" disabled={busy || !window.packdeckZoom || zoomPct >= 150} onClick={() => changeZoom("in")}>+</Button>
@@ -181,13 +185,13 @@ export function Settings() {
         <section className="flex flex-col gap-2">
           <Cap>Switching</Cap>
           <Card size="sm" className="gap-0 py-0">
-            <Setting title="Single-skill plugin takeover" detail="Switch an installed plugin off when a profile holds one of its skills on its own.">
+            <Setting title="Single-skill plugin takeover" detail="Turn off the original plugin when a profile uses one of its skills separately.">
               <PanelSwitch checked={takeover} label="Single-skill plugin takeover" disabled={busy} onChange={() => void run(() => request("packdeck.setting", { enabled: !takeover }))} />
             </Setting>
-            <Setting title="Batch switch library skills" detail="Allow the multi-select toolbar in Skills to enable or disable library pack skills alongside installed skills.">
+            <Setting title="Batch switch library skills" detail="Include skills from library packs when you enable or disable a selection in Skills.">
               <PanelSwitch checked={batchLibrary} label="Batch switch library skills" disabled={busy} onChange={() => void run(() => request("packdeck.setting.batchLibrary", { enabled: !batchLibrary }))} />
             </Setting>
-            <Setting title="Save agent drafts from your terminal" detail="A build draft made with packdeck commands, as your agent makes them, is saved with Save in this app. On, you can also save one by running packdeck confirm in your own terminal and typing its name.">
+            <Setting title="Save agent drafts from your terminal" detail="Allow packdeck confirm in your terminal to save an agent’s build draft after you type its name. You can always save drafts in this app.">
               <PanelSwitch checked={typedName} label="Save agent drafts from your terminal" disabled={busy} onChange={() => void run(() => request("packdeck.setting.agentDraftSave", { mode: typedName ? "app" : "typed-name" }))} />
             </Setting>
           </Card>
@@ -271,10 +275,10 @@ export function Settings() {
             ) : null}
           </Card>
         </section>
-        <section className="flex flex-col gap-2">
+        <section ref={restore} className="flex flex-col gap-2">
           <Cap>Danger zone</Cap>
           <Card size="sm" className="gap-0 py-0 ring-destructive/30">
-            <Setting title="Restore agent settings" detail="Turns profiles off, releases skill switches, restores quarantined folders, takes hooks and tool servers out of generated plugins, forgets every yes given to them and puts back the settings Packdeck changed. Your library stays.">
+            <Setting title="Restore agent settings" detail="Restore the settings Packdeck changed, turn off profiles, reset skill switches and return quarantined folders. This also removes hooks and tool servers from generated plugins and clears their approvals. Your library stays intact.">
               {state.confirmRestore ? (
                 <>
                   <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { const result = await request("packdeck.restore"); set({ confirmRestore: false }); return result })}>Confirm restore</Button>
