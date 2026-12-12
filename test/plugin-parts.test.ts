@@ -8425,16 +8425,17 @@ test("recovery of a whole generated tree keeps an edited saved plugin that lists
   });
   const watch = observer(homes, plugin, [id], { [id]: "notes" });
   watch.sample();
-  engine.denyPart(id);
-  watch.sample();
-  block.retire = false;
-  block.history = false;
-  live.length = 0;
+  // Sampling starts before the deny so every rename inside it, the durable withdrawal included, is judged.
   const renameWatched = fs.renameSync;
   t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
     (renameWatched as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
     watch.sample();
   });
+  engine.denyPart(id);
+  watch.sample();
+  block.retire = false;
+  block.history = false;
+  live.length = 0;
   engine.createProfile("Other");
   t.mock.restoreAll();
   assert.equal(fs.existsSync(pending), false);
@@ -8458,6 +8459,12 @@ test("recovery keeps an edited saved plugin off its live path when the withdrawa
   const watch = observer(homes, plugin, [id], { [id]: "notes" });
   const ledger = path.join(homes.packdeck, "approvals.json");
   const before = fs.readFileSync(ledger);
+  watch.sample();
+  const renameWatched = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    (renameWatched as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+    watch.sample();
+  });
   engine.denyPart(id);
   fs.writeFileSync(ledger, before);
   watch.sample();
@@ -8465,11 +8472,6 @@ test("recovery keeps an edited saved plugin off its live path when the withdrawa
   block.retire = false;
   block.history = false;
   live.length = 0;
-  const renameWatched = fs.renameSync;
-  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-    (renameWatched as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
-    watch.sample();
-  });
   try { engine.createProfile("Other"); } catch { /* the approvals list is not the one the record expects; the edit must still be kept */ }
   watch.sample();
   t.mock.restoreAll();
@@ -8847,12 +8849,15 @@ test("the output check fails on a transient republication after the withdrawal a
   assert.doesNotThrow(() => assertOnlyFalls(series, ["ledger", "grok"], 1));
 });
 
-// Intent: a yes coming back in one output is caught even while another yes in that output is gone, which the summed series hides.
-test("the per-yes output check catches one yes returning behind another that fell", () => {
-  const fell = { ledger: [true, false, false], generated: [true, false, false], grok: [true, false, false] };
-  const returns = { ledger: [true, false, false], generated: [true, false, true], grok: [true, false, false] };
-  assert.doesNotThrow(() => assertEachFalls({ each: { a: fell, b: fell } } as unknown as ReturnType<typeof observer>));
-  assert.throws(() => assertEachFalls({ each: { a: fell, b: returns } } as unknown as ReturnType<typeof observer>), /yes b: generated only falls/);
+// Intent: a yes coming back in one output is caught even when the summed series stays monotone because another yes stays reachable.
+test("the per-yes output check catches one yes returning while another stays, which the summed series hides", () => {
+  const stays = { ledger: [true, true, true], generated: [true, true, true], grok: [true, true, true] };
+  const returns = { ledger: [true, true, true], generated: [true, false, true], grok: [true, true, true] };
+  const sum = { ledger: [true, true, true], generated: [true, true, true], grok: [true, true, true] };
+  const watch = { series: sum, each: { a: stays, b: returns } } as unknown as ReturnType<typeof observer>;
+  assert.doesNotThrow(() => assertNeverRises(watch.series, ["generated"]), "the summed series looks monotone");
+  assert.throws(() => assertEachNeverRises(watch, ["generated"]), /yes b: generated never rises/);
+  assert.doesNotThrow(() => assertEachNeverRises({ each: { a: stays } } as unknown as ReturnType<typeof observer>, ["generated"]));
 });
 
 // servers names the server each yes covers in a plugin's .mcp.json, so a yes is observed in every output by itself and one yes
@@ -8863,7 +8868,10 @@ function observer(homes: ReturnType<typeof defaultHomes>, plugin: string, ids: s
   const series = { ledger: [] as boolean[], generated: [] as boolean[], grok: [] as boolean[] };
   const each: Record<string, typeof series> = Object.fromEntries(ids.map((id) => [id, { ledger: [], generated: [], grok: [] }]));
   const serversIn = (dir: string): string[] => {
-    try { return Object.keys(JSON.parse(fs.readFileSync(path.join(dir, ".mcp.json"), "utf8")).mcpServers ?? {}); } catch { return []; }
+    const file = path.join(dir, ".mcp.json");
+    // Only a missing file is absence; a file that cannot be read or parsed is a failed observation, never "the part is gone".
+    if (!fs.existsSync(file)) return [];
+    return Object.keys(JSON.parse(fs.readFileSync(file, "utf8")).mcpServers ?? {});
   };
   const sample = () => {
     const text = fs.existsSync(ledger) ? fs.readFileSync(ledger, "utf8") : "";
@@ -8885,6 +8893,12 @@ function observer(homes: ReturnType<typeof defaultHomes>, plugin: string, ids: s
 function assertEachFalls(watch: ReturnType<typeof observer>, from = 0) {
   for (const [id, series] of Object.entries(watch.each)) {
     try { assertOnlyFalls(series, ["ledger", "generated", "grok"], from); } catch (error) { throw new Error(`yes ${id}: ${(error as Error).message}`); }
+  }
+}
+
+function assertEachNeverRises(watch: ReturnType<typeof observer>, outputs: ("ledger" | "generated" | "grok")[], from = 0) {
+  for (const [id, series] of Object.entries(watch.each)) {
+    try { assertNeverRises(series, outputs, from); } catch (error) { throw new Error(`yes ${id}: ${(error as Error).message}`); }
   }
 }
 
@@ -9242,7 +9256,8 @@ test("a recovery leaves an unverifiable approval list byte for byte and keeps th
   t.mock.restoreAll();
   assert.equal(fs.readFileSync(ledger, "utf8"), damaged, "the unverifiable list is untouched");
   assert.deepEqual(outputs(), before, "the generated plugin and the Grok Build copy are as they were");
-  assertNeverRises(watch.each[id]!, ["ledger", "generated", "grok"], watch.each[id]!.ledger.length - 3);
+  // Judged over every sample taken since the part was approved, so the refusal's own boundary cannot be dropped from the tail.
+  assertNeverRises(watch.each[id]!, ["ledger", "generated", "grok"]);
   const record = JSON.parse(fs.readFileSync(path.join(homes.packdeck, ".plugin-write.json"), "utf8"));
   const owed = [record.revoked?.ids, ...record.steps.map((step: { withdrawn?: string[] }) => step.withdrawn)].flat().filter(Boolean);
   assert.deepEqual([...new Set(owed)], [id], "the withdrawal of exactly this yes stays owed");
