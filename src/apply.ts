@@ -1778,14 +1778,18 @@ export function savedPluginUnsafe(home: string, saved: string, slug: string, fol
   try {
     const source = folderSource(folder);
     const record = source.read(PARTS_RECORD);
+    const payload = () => unexpectedPayload(readPayload(source), readPayload(filesSource(new Map()))).length > 0;
     // Without a parts list, any hook or tool server in the folder is unverified payload.
-    if (record === null) return unexpectedPayload(readPayload(source), readPayload(filesSource(new Map()))).length > 0;
+    if (record === null) return payload();
     if (record === "unreadable") return true;
     const { parts } = JSON.parse(record.toString("utf8")) as { parts?: { id: string; hash: string }[] };
     if (!Array.isArray(parts)) return true;
     // The yeses standing now, less the ones the interrupted write's record says were taken back, even if the ledger was not written.
     const standing = new Set(loadApprovals(home).filter(({ id }) => withdrawn !== "all" && !withdrawn.includes(id)).map(({ id, hash }) => `${id}\0${hash}`));
-    return !parts.every((part) => standing.has(`${part.id}\0${part.hash}`));
+    if (!parts.every((part) => standing.has(`${part.id}\0${part.hash}`))) return true;
+    // A parts list says which yeses the plugin was made from, not that its hooks and tool servers are still those: an edited
+    // folder with executable content stays unverified. A bare manifest has none.
+    return payload();
   } catch { return true; }
 }
 
@@ -1870,6 +1874,11 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
     if (managedOnly) {
       try {
         seen = { digest: writeDigest(folder), node: writeNode(folder) };
+        // Custody was decided before this read, so it must still hold for the bytes and folder this read saw.
+        if (!publishedAsWritten(output, slot.name, folder, check) || writeDigest(folder) !== seen.digest || writeNode(folder) !== seen.node) {
+          effects.push(`Packdeck left ${folder} as it is: it changed while it was checked`);
+          continue;
+        }
       } catch (error) {
         effects.push(`Packdeck left ${folder} as it is: ${errorMessage(error)}`);
         continue;
@@ -1893,7 +1902,8 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       const before = writeDigest(folder);
       // A rebuilt folder must hold what the transaction wrote, as it tracked it, not whatever a fresh read finds.
       let wrote: string | undefined;
-      if (rebuilt) { try { wrote = pluginExpectedDigest(folder); } catch { /* not tracked by this write; stability below */ } }
+      // The digest the write recorded for it is the only source: a fresh scan would accept whatever is there now.
+      if (rebuilt) { try { wrote = pluginExpectedDigest(folder); } catch { return; } }
       if (wrote !== undefined && before !== wrote) return;
       const hash = wholeCopyHash(folder);
       // The hash handed to the Grok Build copy is of bytes that did not move while it was taken.

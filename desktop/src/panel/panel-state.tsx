@@ -1,4 +1,5 @@
 import * as React from "react"
+import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
 import { frontMatter, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
@@ -184,7 +185,7 @@ function usePanelState() {
       if (said.length) done.notice = [done.notice ?? "", ...said].filter(Boolean).join("\n")
       busy.current = false
       // A notice a background read added while the action ran is kept beside the action's own.
-      set((s) => ({ ...done, notice: [done.notice ?? "", s.notice].filter(Boolean).join("\n") }))
+      set((s) => ({ ...done, notice: joinNotices(done.notice, s.notice) }))
     }
   }, [set])
   React.useLayoutEffect(() => {

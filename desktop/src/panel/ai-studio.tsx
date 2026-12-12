@@ -1,6 +1,7 @@
 // AI Studio: threads that build a skill or plugin with AI, review a link or folder, or mix profiles. Every request is
 // shown whole before it is copied, every reply is pasted back and checked by the engine, and nothing is saved while a
 // blocker stands. The panel itself reaches no network: a link is fetched by the engine through the request table.
+import { joinNotices } from "./notice-rule"
 import * as React from "react"
 
 import { ChevronDownIcon, CopyIcon, FileIcon, LinkIcon, PlusIcon, SendIcon, ShuffleIcon, SparklesIcon, Trash2Icon, XIcon } from "@/components/icons"
@@ -231,7 +232,7 @@ function ThreadView({ id }: { id: string }) {
       if (open && summary?.status !== "staging" && summary?.status !== "cancelling") {
         // What a recovery that this background read ran left alone is shown even when the view has changed since.
         const answer = await (window.packdeckRequestWithNotes?.("packdeck.draft.inspect", { id }) ?? request("packdeck.draft.inspect", { id }).then((value) => ({ ok: true, value, notes: [] as string[] }))).catch(() => null)
-        if (answer?.notes?.length) set((s) => ({ notice: [s.notice, ...answer.notes].filter(Boolean).join("\n") }))
+        if (answer?.notes?.length) set((s) => ({ notice: joinNotices(s.notice, ...answer.notes) }))
         d = answer?.ok ? answer.value : null
       }
       if (live) { setThread(t); setDraft(d) }
