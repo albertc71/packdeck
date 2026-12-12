@@ -21,8 +21,9 @@ import { usePanel, type Compose, type Sending, viewOn } from "./panel-state"
 import { saveAllowed } from "./save-rule"
 import { routeLabel, sendMenu, sendRoutes, type MenuRoute, type SendRoute } from "./send-rule"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
+import { HARNESSES } from "../../../src/harness-registry"
 
-export const AGENT_CHOICES = [["claude", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"], ["grok", "Grok Build"]] as const
+export const AGENT_CHOICES = HARNESSES.filter((agent) => agent.profile !== "none").map((agent) => [agent.id, agent.display] as const)
 const KIND_LABEL: Record<DraftSummary["kind"], string> = { build: "Build", import: "Review", mix: "Mix" }
 const STATUS_LABEL: Record<DraftSummary["status"], string> = {
   staging: "Staging", cancelling: "Cancelling", failed: "Failed", waiting: "Waiting for reply", ready: "Ready to save",

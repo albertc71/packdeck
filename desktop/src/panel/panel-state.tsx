@@ -1,8 +1,10 @@
 import * as React from "react"
+import { AgentContext, harnessIconKeyFromPackId } from "@/components/harness-icons"
+import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { frontMatter, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
+import { frontMatter, grokOnly, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { SendRoute } from "./send-rule"
 
@@ -172,10 +174,13 @@ function usePanelState() {
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false }
     try {
-      const result = report(await action())
+      const result = report(await action(), state.data?.agents)
       done.notice = result.notice
       if (result.reload.length) done.reload = result.reload
       done.data = await request("packdeck.snapshot")
+      const selected = ({ id }: { id: string }) => id === state.installedHarness
+      const removed = state.data?.agents?.some(selected) && !done.data?.agents?.some(selected)
+      if (removed || done.data?.pluginsOff?.includes(`agent:${state.installedHarness}`)) done.installedHarness = "all"
       done.drafts = await request("packdeck.draft.list")
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
@@ -187,7 +192,7 @@ function usePanelState() {
       // A notice a background read added while the action ran is kept beside the action's own.
       set((s) => ({ ...done, notice: joinNotices(done.notice, s.notice) }))
     }
-  }, [set])
+  }, [set, state.data, state.installedHarness])
   React.useLayoutEffect(() => {
     if (state.busy || !focus.current) return
     const { node, key } = focus.current
@@ -232,7 +237,13 @@ function usePanelState() {
   const sendCount = React.useRef(0)
 
   const profiles = state.data?.profiles ?? []
-  const packs = state.data?.packs ?? []
+  const agents = React.useMemo(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data])
+  const labels = React.useMemo(() => Object.fromEntries([...HARNESSES, ...agents].map((agent) => [agent.id, agent.short])), [agents])
+  const packs = React.useMemo(() => (state.data?.packs ?? []).map((pack) => {
+    const id = harnessIconKeyFromPackId(pack.id, agents)
+    const agent = id && agents.find((agent) => agent.id === id)
+    return id ? { ...pack, sourceHarness: id, agent: agent || undefined } : pack
+  }), [state.data, agents])
   const installed = React.useMemo(() => state.data?.installed ?? [], [state.data])
   const packMap = React.useMemo(() => new Map(packs.map((pack) => [pack.id, pack])), [packs])
   const packFor = (id: string) => packMap.get(id)
@@ -240,7 +251,7 @@ function usePanelState() {
   // The profile Library and the Reader add to: the chosen one, else the selected one, else the first.
   const target = profileFor(state.target) ?? profileFor(state.selected) ?? profiles[0]
   const memberSkills = (p: Profile) => p.members.flatMap((m) => (packFor(m.packId)?.skills ?? []).filter((s) => !m.skillName || m.skillName === s.name))
-  const enabled = React.useMemo(() => indexSkillSwitches(state.data), [state.data])
+  const enabled = React.useMemo(() => indexSkillSwitches(state.data, packMap), [state.data, packMap])
   const tags = React.useMemo(() => state.data?.tags ?? {}, [state.data])
   const clashes = state.data?.clashes ?? []
 
@@ -258,7 +269,7 @@ function usePanelState() {
     batchTags: (keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) =>
       void run(() => request("packdeck.tags.batch", { keys, ...ops })),
     toggleSkill: (pack: string, name: string, relativePath?: string) => {
-      if (pack === "installed:grok") {
+      if (grokOnly(packFor(pack))) {
         const match = installed.find((item) => item.packId === pack && item.name === name && (!relativePath || item.relativePath === relativePath))
         const rel = relativePath ?? match?.relativePath ?? name
         void run(() => request("packdeck.installed.toggle", { pack, path: rel, harness: "grok", enabled: !enabled(pack, name) }))
@@ -457,7 +468,7 @@ function usePanelState() {
 
   return {
     state, set, keep, run, actions, wantMany, forgetDescriptions, generation, descriptions: descriptions.current, subscribeDescriptions,
-    profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes,
+    agents, labels, profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes,
   }
 }
 
@@ -467,7 +478,7 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
   const panel = usePanelState()
   // The first snapshot is asked for after the first drawing, outside the effect, because run draws as it goes.
   React.useEffect(() => { const timer = setTimeout(() => void panel.run(async () => undefined)); return () => clearTimeout(timer) }, [])
-  return <PanelContext.Provider value={panel}>{children}</PanelContext.Provider>
+  return <PanelContext.Provider value={panel}><AgentContext.Provider value={panel.agents}>{children}</AgentContext.Provider></PanelContext.Provider>
 }
 // A list that shows its first row because the chosen one is hidden or gone makes that row the choice, as the
 // hand-built panel did, so clearing a search or filter later does not jump back to the hidden one. A choice missing

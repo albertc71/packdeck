@@ -27,8 +27,8 @@ import { Library } from "./library"
 import {
   agentList,
   buildCatalogSkills,
+  grokOnly,
   count,
-  HARNESS_LABELS,
   packSwitchState,
   tagBadgeClass,
   type CatalogSkill,
@@ -38,7 +38,7 @@ import {
 import { useDescription, usePanel, viewOn } from "./panel-state"
 import { PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, SkillFilters, useSkillFilters } from "./skill-filters"
-import { LIBRARY_AGENTS, type Holder } from "./skill-switches"
+import type { Holder } from "./skill-switches"
 
 function QuickProfileBar() {
   const { state, profiles, clashes, actions } = usePanel()
@@ -257,7 +257,7 @@ function BatchToolbar({
   catalog: CatalogSkill[]
   filtered: CatalogSkill[]
 }) {
-  const { state, set, profiles, target, actions, enabled } = usePanel()
+  const { state, set, profiles, target, actions, enabled, labels } = usePanel()
   const [batchTag, setBatchTag] = React.useState("")
   const [profileName, setProfileName] = React.useState(target?.name ?? profiles[0]?.name ?? "")
   const busy = state.busy
@@ -283,7 +283,7 @@ function BatchToolbar({
   // Claude and Grok switch by skill name and Antigravity by folder name, so a target also reaches other skills, and
   // another skill's saved switch, or Grok's own settings, keep a target off for them after Enable. The reach counted is
   // Enable's, which holds Disable's: a Grok entry Packdeck wrote comes out on Enable only.
-  const batchAgents = activeHarness ? [activeHarness] : LIBRARY_AGENTS
+  const batchAgents = activeHarness ? [activeHarness] : enabled.agents
   const reached = new Set<string>()
   const reachedAgents = new Set<HarnessId>()
   const heldAgents = new Set<HarnessId>()
@@ -320,7 +320,7 @@ function BatchToolbar({
     : 0
   const skippedLibraryCount = batchLibraryOn ? 0 : libraryTargets.length
   const profileTargets = selectedItems
-    .filter((item) => item.packId !== "installed:grok" && !item.pack.libraryOnly && !item.system)
+    .filter((item) => !grokOnly(item.pack) && !item.pack.libraryOnly && !item.system)
     .map((item) => ({ packId: item.packId, skillName: item.name, ...(item.relativePath ? { relativePath: item.relativePath } : {}) }))
 
   const activeProfile = profiles.some((p) => p.name === profileName) ? profileName : target?.name ?? ""
@@ -337,7 +337,7 @@ function BatchToolbar({
         Clear
       </Button>
       <div className="flex items-center gap-1 border-l border-brand-border pl-2">
-        {activeHarness ? <span className="text-xs">{HARNESS_LABELS[activeHarness]}{sharedFolders ? "" : " only"}</span> : null}
+        {activeHarness ? <span className="text-xs">{labels[activeHarness]}{sharedFolders ? "" : " only"}</span> : null}
         <Button
           type="button"
           variant="outline"
@@ -372,13 +372,13 @@ function BatchToolbar({
       {reached.size ? (
         <span className="flex items-center gap-1 text-[11px] text-warning-foreground">
           <TriangleAlertIcon className="size-3 shrink-0" />
-          {`Also switches ${count(reached.size, "other skill")} for ${agentList(LIBRARY_AGENTS.filter((agent) => reachedAgents.has(agent)))}, which switch by skill name or folder.`}
+          {`Also switches ${count(reached.size, "other skill")} for ${agentList(enabled.agents.filter((agent) => reachedAgents.has(agent)))}, which switch by skill name or folder.`}
         </span>
       ) : null}
       {heldOff ? (
         <span className="flex items-center gap-1 text-[11px] text-warning-foreground">
           <TriangleAlertIcon className="size-3 shrink-0" />
-          {`${count(heldOff, "selected skill")} ${heldOff === 1 ? "stays" : "stay"} off for ${agentList(LIBRARY_AGENTS.filter((agent) => heldAgents.has(agent)))} after Enable: ${heldReason} ${heldOff === 1 ? "it" : "them"} off.`}
+          {`${count(heldOff, "selected skill")} ${heldOff === 1 ? "stays" : "stay"} off for ${agentList(enabled.agents.filter((agent) => heldAgents.has(agent)))} after Enable: ${heldReason} ${heldOff === 1 ? "it" : "them"} off.`}
         </span>
       ) : null}
       {skippedLibraryCount > 0 ? (
@@ -583,10 +583,11 @@ function switchesSharedFolder(state: HarnessSkillState) {
 }
 
 function AgentBadges({ item, busy, onToggleHarness }: SkillProps) {
+  const { labels } = usePanel()
   return (
     <div className="flex flex-wrap items-center gap-1">
       {item.states.map((state) => {
-        const name = HARNESS_LABELS[state.harness]
+        const name = labels[state.harness] ?? state.harness
         const shared = movesSharedFolder(state)
         const on = state.status === "on" || state.status === "custom-external"
         const status =
@@ -599,10 +600,10 @@ function AgentBadges({ item, busy, onToggleHarness }: SkillProps) {
         if (!item.installed || !state.canToggle) {
           const kept = item.kept.includes(state.harness)
           return (
-            <Badge key={state.harness} variant="secondary" title={state.detail ?? text} className="gap-1 px-1 text-[11px] font-normal text-muted-foreground">
+            <Badge key={state.harness} variant="secondary" title={state.detail ?? text} className="max-w-full gap-1 px-1 text-[11px] font-normal text-muted-foreground">
               <HarnessIcon harness={state.harness} className="size-3" />
               {!state.canToggle ? <LockIcon className="size-3" /> : null}
-              {name}<span className={state.status === "on" && !kept ? "sr-only" : ""}> {kept ? "kept on" : status}</span>
+              <span className="truncate">{name}</span><span className={state.status === "on" && !kept ? "sr-only" : ""}> {kept ? "kept on" : status}</span>
             </Badge>
           )
         }
@@ -621,10 +622,10 @@ function AgentBadges({ item, busy, onToggleHarness }: SkillProps) {
             aria-pressed={on}
             disabled={busy}
             onClick={() => onToggleHarness(state.harness, !on)}
-            className={`gap-1 rounded-md px-1.5 text-[11px] ${style}`}
+            className={`max-w-full gap-1 rounded-md px-1.5 text-[11px] ${style}`}
           >
-            {shared ? <TriangleAlertIcon /> : <HarnessIcon harness={state.harness} className="size-3" />}
-            {state.status === "on" ? name : text}
+            {shared ? <TriangleAlertIcon /> : null}<HarnessIcon harness={state.harness} className="size-3" />
+            <span className="truncate">{state.status === "on" ? name : text}</span>
           </Button>
         )
       })}
