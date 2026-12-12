@@ -138,7 +138,7 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-type App = { page: Page; process: ChildProcess; exited: Promise<unknown>; userData: string };
+type App = { page: Page; process: ChildProcess; exited: Promise<unknown>; userData: string; main: number };
 
 // How an app a test opened ended, for the test's diagnostics, and whether that was a normal exit.
 type Ended = { ended: string; normal: boolean };
@@ -196,9 +196,13 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   let main: number | undefined;
   stops.push(async () => {
     await browser?.close().catch(() => undefined);
+    // Only a launched Electron's exit is judged: an AppImage's runtime exits on its own terms, so for it, or when the
+    // debugger never named Electron, the cleanup reports only how the launched process exited.
+    const judged = main === child.pid;
+    const who = judged ? "the app" : "the launched process, whose exit is not read as Electron's,";
     // Only the cleanup's own taskkill may end the app with a failing exit code; an app that ended before the cleanup, as
     // a test's Quit ends it, must have exited normally.
-    if (child.exitCode !== null || child.signalCode !== null) return { ended: `the app had exited ${exitOf(child)} before the cleanup`, normal: exitedNormally(child) };
+    if (child.exitCode !== null || child.signalCode !== null) return { ended: `${who} had exited ${exitOf(child)} before the cleanup`, normal: !judged || exitedNormally(child) };
     // On Windows, stopping only the main process leaves the processes it started (the engine's utility process and the
     // commands the engine runs) able to write into the scratch folder after it is removed, so taskkill /T stops them too.
     // child.kill() runs only if taskkill could not run, so `exited` still comes. After taskkill it is not called: while the
@@ -212,13 +216,13 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
     // quits, and the main process then aborts with "GPU process isn't usable" (SIGTRAP). So the main process alone is asked
     // to quit, which ends its own children, and the group is signalled after it exits, for anything left.
     const askedAt = Date.now();
-    signal(main ?? child.pid!, "SIGTERM");
+    terminate(child, main);
     const timer = new AbortController();
     const quitInTime = await Promise.race([exited.then(() => true), delay(CLEANUP_QUIT_MS, false, { signal: timer.signal })]).finally(() => timer.abort());
     signal(-child.pid!, quitInTime ? "SIGTERM" : "SIGKILL");
     await exited;
-    if (!quitInTime) return { ended: `the app did not quit within ${CLEANUP_QUIT_MS} ms of the cleanup's SIGTERM, so the cleanup stopped its processes with SIGKILL`, normal: false };
-    return { ended: `the app exited ${exitOf(child)} ${Date.now() - askedAt} ms after the cleanup's SIGTERM`, normal: exitedNormally(child) };
+    if (!quitInTime) return { ended: `${who} did not quit within ${CLEANUP_QUIT_MS} ms of the cleanup's SIGTERM, so the cleanup stopped its processes with SIGKILL`, normal: !judged };
+    return { ended: `${who} exited ${exitOf(child)} ${Date.now() - askedAt} ms after the cleanup's SIGTERM`, normal: !judged || exitedNormally(child) };
   });
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; ; tries++) {
@@ -234,7 +238,7 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   const page = context.pages()[0] ?? (await context.waitForEvent("page"));
   await page.waitForURL(/panel\.html$/);
   await page.waitForSelector("#content button");
-  return { page, process: child, exited, userData };
+  return { page, process: child, exited, userData, main };
 }
 
 // A process already gone is what the signal was for.
@@ -255,6 +259,18 @@ async function browserPid(browser: Browser): Promise<number> {
   const cdp = await browser.newBrowserCDPSession();
   const { processInfo } = (await cdp.send("SystemInfo.getProcessInfo")) as { processInfo: Array<{ type: string; id: number }> };
   return processInfo.find((info) => info.type === "browser")!.id;
+}
+
+// A launched Electron is followed through the test's own handle on its process, whose exit no later process with the
+// same number can stand in for; only an Electron an AppImage's runtime started is followed by its number.
+function electronEnded(child: ChildProcess, main: number): boolean {
+  return main === child.pid ? child.exitCode !== null || child.signalCode !== null : !alive(main);
+}
+
+// SIGTERM, which Electron treats as its menu's Quit, to Electron's main process.
+function terminate(child: ChildProcess, main: number | undefined): void {
+  if (main === undefined || main === child.pid) child.kill("SIGTERM");
+  else signal(main, "SIGTERM");
 }
 
 // On a busy Windows PC a screenshot of the window, which usually takes under a second, once did not finish within
@@ -594,22 +610,17 @@ function running(pid: number, started: string | null): boolean {
   return started !== null && startTime(pid) === started;
 }
 
-async function mainPid(app: App): Promise<number> {
-  return browserPid(app.page.context().browser()!);
-}
-
 // Starts a GitHub-backed add with git in the given mode, then asks the app to quit while git runs.
 // SIGTERM asks Electron to quit the same way the app menu's Quit does, so it runs the before-quit wait.
 async function quitDuringGit(t: import("node:test").TestContext, mode: "slow" | "hang", env: NodeJS.ProcessEnv = {}): Promise<string> {
   const root = scratchRoot(t);
   const app = await launch(root, { ...scratch(root), ...env });
-  const main = await mainPid(app);
   fs.writeFileSync(path.join(root, mode), "");
   const added = app.page.evaluate(() => (window as any).packdeckRequest("packdeck.add", { source: "https://github.com/example/ponytail", folders: [] })).catch(() => undefined);
   await until("the engine to start git", Date.now() + 20_000, () => fs.existsSync(path.join(root, "git.log")) || app.process.exitCode !== null);
   assert.equal(app.process.exitCode, null, "the app was still open when git started");
-  process.kill(main, "SIGTERM");
-  await until("the app to quit", Date.now() + 30_000, () => !alive(main));
+  terminate(app.process, app.main);
+  await until("the app to quit", Date.now() + 30_000, () => electronEnded(app.process, app.main));
   await added;
   return root;
 }
@@ -642,9 +653,8 @@ test("a stalled login shell gives way at its deadline and the app still quits", 
   assert.equal(await app.page.locator("#messages .error").count(), 0, await app.page.locator("#messages").innerText());
   assert.ok((await rows(app.page)).includes("matt"));
   assert.equal(alive(recordedPid(root, "shell.pid")), false, "the stalled shell was stopped at the deadline");
-  const main = await mainPid(app);
-  process.kill(main, "SIGTERM");
-  await until("the app to quit", Date.now() + 30_000, () => !alive(main));
+  terminate(app.process, app.main);
+  await until("the app to quit", Date.now() + 30_000, () => electronEnded(app.process, app.main));
 });
 
 // A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
@@ -1248,12 +1258,11 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
   fs.mkdirSync(lock);
   fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.pid, token: "held-by-the-test" }));
   const app = await launch(root, env);
-  const main = await mainPid(app);
   const sending = app.page.evaluate(([id, sha256]) => (window as any).packdeckRequest("packdeck.send", { id, agent: "codex", request: sha256, text: "Only testing skills" }), [mix.id, shown.sha256!]).catch(() => undefined);
   // The Send's own claim on the lock, waiting beside the test's, shows it reached the refresh. On a busy Windows PC
   // the app took a minute to start and the Send then more than 20 s to reach the lock.
   await until("the Send to wait for the sign-in's lock", Date.now() + 60_000, () => fs.readdirSync(env.PACKDECK_ACCOUNTS_HOME!).some((name) => name.startsWith(".codex-claim-")), t.signal);
-  await quit(t, app, main);
+  await quit(t, app);
   await sending;
   const ended = engine.threads.get(mix.id)?.messages.flatMap((message) => (message.role === "event" ? [message.text] : []));
   assert.deepEqual(ended, ["Send to Codex stopped: Send cancelled"], "the quit cancelled the Send");
@@ -1274,7 +1283,6 @@ test("quitting during a sign-in the panel is not waiting on stops it at once, cl
   const root = scratchRoot(t);
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const app = await launch(root, env);
-  const main = await mainPid(app);
   const request = app.page.evaluate(() => (window as any).packdeckRequest("packdeck.account.connect", { route: "codex" }));
   const takenMeanwhile = await answeredDuring(1455, request, t.signal);
   const started = await request;
@@ -1284,10 +1292,10 @@ test("quitting during a sign-in the panel is not waiting on stops it at once, cl
   if (started.portBusy && takenMeanwhile) return t.skip("another program took the ChatGPT return port 1455 while the app started");
   assert.equal(started.portBusy, false);
   assert.equal(await answers(1455, t.signal), true, "the sign-in opened its return address");
-  const askedAt = askToQuit(app, main);
+  const askedAt = askToQuit(app);
   while (await answers(1455, t.signal)) await delay(50, undefined, { signal: t.signal });
   t.diagnostic(`the sign-in closed its return address ${Date.now() - askedAt} ms after the quit was asked`);
-  await waitForQuit(t, main, askedAt);
+  await waitForQuit(t, app, askedAt);
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false);
 });
 
@@ -1322,23 +1330,23 @@ async function answeredDuring(port: number, work: Promise<unknown>, signal: Abor
 
 // Asks the app to quit as each system's Quit does: closing the last window on Windows, and on macOS and Linux the
 // SIGTERM Electron treats as its menu's Quit, since closing the window does not quit on macOS. Answers when it asked.
-function askToQuit(app: App, main: number): number {
-  assert.equal(alive(main), true, "the app was running when asked to quit");
+function askToQuit(app: App): number {
+  assert.equal(electronEnded(app.process, app.main), false, "the app was running when asked to quit");
   if (windows) app.page.evaluate(() => window.close()).catch(() => undefined);
-  else process.kill(main, "SIGTERM");
+  else terminate(app.process, app.main);
   return Date.now();
 }
 
 // Waits for the app to exit with no bound of its own: on a Windows PC under heavy load a quit took 2 s to 3 minutes,
 // even when Packdeck stopped its work at once. A test checks that its quit stopped the work by the work's own signs, and
 // an app that never exits fails at the test's time limit, which allows QUIT_ROOM_MS for each quit.
-async function waitForQuit(t: import("node:test").TestContext, main: number, askedAt: number): Promise<void> {
-  await until("the app to quit", Infinity, () => !alive(main), t.signal);
+async function waitForQuit(t: import("node:test").TestContext, app: App, askedAt: number): Promise<void> {
+  await until("the app to quit", Infinity, () => electronEnded(app.process, app.main), t.signal);
   t.diagnostic(`the app quit ${Date.now() - askedAt} ms after it was asked`);
 }
 
-async function quit(t: import("node:test").TestContext, app: App, main: number): Promise<void> {
-  await waitForQuit(t, main, askToQuit(app, main));
+async function quit(t: import("node:test").TestContext, app: App): Promise<void> {
+  await waitForQuit(t, app, askToQuit(app));
 }
 
 // The packaging config's fuses must be what the packaged app carries.
@@ -1398,14 +1406,14 @@ test("Settings Display zoom controls clamp between 75% and 150%, step on 10% gri
   await page.getByRole("button", { name: "Zoom in" }).click();
   await waitZoom(1.1);
 
-  await quit(t, app1, await mainPid(app1));
+  await quit(t, app1);
 
   const app2 = await launch(root, env);
   assert.equal(await app2.page.evaluate(() => (window as any).packdeckZoom.get()), 1.1);
   await tab(app2.page, "Settings");
   await app2.page.getByRole("button", { name: "Reset zoom" }).click();
   await app2.page.waitForFunction(async () => (await (window as any).packdeckZoom.get()) === 1, { timeout: 5000 });
-  await quit(t, app2, await mainPid(app2));
+  await quit(t, app2);
 });
 
 test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
@@ -1520,7 +1528,7 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   assert.equal(await page.locator(".command-palette").count(), 0);
   assert.ok(await page.locator(".list").isVisible());
 
-  await quit(t, app1, await mainPid(app1));
+  await quit(t, app1);
 
   // Restart and confirm tags survived
   const app2 = await launch(root, env);
@@ -1528,7 +1536,7 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   assert.ok(await app2.page.locator('[data-focus-key="skills-tag:workflow"]').isVisible());
   await app2.page.locator('[data-focus-key="skills-tag:workflow"]').click();
   assert.equal(await app2.page.locator(".skill-card").count(), 1);
-  await quit(t, app2, await mainPid(app2));
+  await quit(t, app2);
 });
 
 // Stand-ins for the installed Claude Code and Antigravity programs, first in the order the app looks for them, so the
@@ -1620,10 +1628,13 @@ async function stageMixInWindow(page: Page): Promise<void> {
 // Its two Claude Code checks, the routes' and the Send's, may each wait out Claude Code's own check limit and its stop
 // on a busy PC.
 test("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 180_000 + 2 * CLAUDE_CHECK_MS + QUIT_ROOM_MS }, async (t) => {
-  // Before the scratch folder's cleanup, which fails when the app exited abnormally and so skips later cleanups.
+  // Before the scratch folder's cleanup, which fails when the app exited abnormally and so skips later cleanups. A
+  // stand-in that cannot be stopped is reported only after the folder's cleanup, so it cannot skip that either.
   const stand: { pid: number; started: string | null }[] = [];
-  t.after(() => { for (const { pid, started } of stand) if (running(pid, started)) process.kill(pid); });
+  const unstopped: unknown[] = [];
+  t.after(() => { for (const { pid, started } of stand) try { if (running(pid, started)) signal(pid, "SIGTERM"); } catch (error) { unstopped.push(error); t.diagnostic(`could not stop the stand-in's process ${pid}: ${error}`); } });
   const root = scratchRoot(t);
+  t.after(() => { if (unstopped.length) throw new AggregateError(unstopped, "the cleanup could not stop every stand-in process"); });
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const programs = programStandIns(root, env);
   programs.claude("hang");
@@ -1634,7 +1645,6 @@ test("quitting during a Send to Claude Code started from the request card stops 
   engine.createProfile("Source");
   engine.addToProfile("Source", "matt");
   const app = await launch(root, env);
-  const main = await mainPid(app);
   const { page } = app;
   await stageMixInWindow(page);
   const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
@@ -1646,7 +1656,7 @@ test("quitting during a Send to Claude Code started from the request card stops 
   stand.push(...[hung.pid, hung.descendant].map((pid) => ({ pid, started: startTime(pid) })));
   for (const { pid, started } of stand) assert.notEqual(started, null, `the stand-in's process ${pid} was running when the app was asked to quit`);
   // A quit that waited for the Send would take its 10-minute limit, past this test's own time limit.
-  await quit(t, app, main);
+  await quit(t, app);
   for (const { pid, started } of stand) assert.equal(running(pid, started), false, `the stand-in's process ${pid} was stopped by the quit`);
   assert.equal(engine.inspectDraft(mix.id).selection, null, "the quit applied nothing");
 });
