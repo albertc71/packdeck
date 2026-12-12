@@ -1687,13 +1687,11 @@ test('a mix request offers Send to Claude Code beside Copy prompt, shows its pro
   const text = doc.querySelector('[aria-label=Request] pre')!.textContent!;
   assert.deepEqual(sendButtons(), ['Send to Claude Code']);
   assert.ok(button('Copy prompt'));
-  // Codex and Grok Build have no Packdeck sign-in and no Antigravity program is found, so only Claude Code can be
-  // picked; the menu still lists each of them with its state.
+  // Codex and Grok Build have no Packdeck sign-in, so only Claude Code can be picked.
   assert.deepEqual(await menu(), [
     'Send to Claude Code: Ready · sonnet',
     'Send to Codex: Off: see AI connections in Settings (off)',
     'Send to Grok Build: Off: see AI connections in Settings (off)',
-    'Send to Antigravity: Off: see AI connections in Settings (off)',
     'Copy prompt instead',
   ]);
 
@@ -1791,7 +1789,7 @@ test('after Cancel, a stop Packdeck could not confirm shows as an error, not as 
   assert.doesNotMatch(doc.querySelector('#messages')!.textContent!, /Nothing was applied/);
 });
 
-test('Antigravity is offered for a build request but never for its AI reviews, and a revise request has no Send', async t => {
+test('Antigravity is never offered and a revise request has no Send', async t => {
   const { doc, dir, button, until, type, nav, sendButtons, menu } = await studioWith(t, undefined, (dir) => {
     const { program } = agyIn(dir, true);
     return { ...claudeIn('signed-in')(dir), agy: () => program };
@@ -1802,7 +1800,7 @@ test('Antigravity is offered for a build request but never for its AI reviews, a
   await until('Send is offered for the build request', () => sendButtons().length);
   assert.deepEqual(sendButtons(), ['Send to Claude Code']);
   const off = ['Send to Codex: Off: see AI connections in Settings (off)', 'Send to Grok Build: Off: see AI connections in Settings (off)'];
-  assert.deepEqual(await menu(), ['Send to Claude Code: Ready · sonnet', 'Send to Antigravity: Ready · Antigravity chooses the model', ...off, 'Copy prompt instead']);
+  assert.deepEqual(await menu(), ['Send to Claude Code: Ready · sonnet', ...off, 'Copy prompt instead']);
 
   type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify(RELEASE_NOTES));
   button('Check reply').click();
@@ -1810,7 +1808,7 @@ test('Antigravity is offered for a build request but never for its AI reviews, a
   for (const [ask, prompt] of [['AI security review', 'security-review'], ['AI compatibility review', 'compatibility-review']]) {
     button(ask).click();
     await until(`the ${prompt} request shows`, () => new RegExp(`${prompt} v\\d`).test(doc.querySelector('[aria-label=Request]')?.textContent ?? '') && sendButtons().length);
-    assert.deepEqual(await menu(), ['Send to Claude Code: Ready · sonnet', ...off, 'Send to Antigravity: Not offered for this request (off)', 'Copy prompt instead'], `${prompt} offers no Antigravity Send`);
+    assert.deepEqual(await menu(), ['Send to Claude Code: Ready · sonnet', ...off, 'Copy prompt instead'], `${prompt} offers no Antigravity Send`);
     assert.ok(button('Copy prompt'));
   }
   type(doc.querySelector<HTMLInputElement>('input[aria-label="What to change"]')!, 'Add a step that runs the tests');
@@ -1819,12 +1817,11 @@ test('Antigravity is offered for a build request but never for its AI reviews, a
   assert.deepEqual(sendButtons(), []);
   assert.equal([...doc.querySelectorAll('button')].some(node => node.getAttribute('aria-label') === 'Other ways to send'), false);
   assert.ok(button('Copy prompt'));
-  assert.equal(fs.existsSync(path.join(dir, 'agy.log')), false, 'offering Antigravity did not start it');
+  assert.equal(fs.existsSync(path.join(dir, 'agy.log')), false, 'no Antigravity program started');
 });
 
-// Intent: part 4's Settings lists each agent's route, with Connect and Disconnect for Codex and Grok Build showing the
-// sign-in link or device code, and for Claude Code and Antigravity whether the program is found and signed in and
-// where to sign in. The xAI and ChatGPT answers come from the recorded provider stand-in; the panel opens no page.
+// Intent: Settings keeps Codex, Grok Build and Claude Code connections while PACK-233 removes Antigravity.
+// The xAI and ChatGPT answers come from the recorded provider stand-in; the panel opens no page.
 test('Settings connects Grok Build with its device code, keeps a Codex sign-in across leaving Settings, cancels it, disconnects, finishes a Codex sign-in from a pasted address, and says Claude Code is signed in and Antigravity not found', async t => {
   let polls = 0;
   const provider = await providerStandIn({
@@ -1837,10 +1834,10 @@ test('Settings connects Grok Build with its device code, keeps a Codex sign-in a
   nav('settings');
   const row = (label: string) => doc.querySelector(`[aria-label="AI connections"] tr[aria-label="${label}"]`);
   const rowButtons = (label: string) => [...row(label)?.querySelectorAll('button') ?? []].map(node => node.textContent);
-  await until('the routes are read', () => row('Antigravity'));
+  await until('the routes are read', () => row('Claude Code'));
   assert.match(row('Claude Code')!.textContent!, /readyFound and signed in as person@example\.com/);
-  assert.match(row('Antigravity')!.textContent!, /offThe Antigravity program \(agy\) was not found/);
-  assert.deepEqual([rowButtons('Codex'), rowButtons('Grok Build'), rowButtons('Claude Code'), rowButtons('Antigravity')], [['Connect'], ['Connect'], [], []]);
+  assert.equal(row('Antigravity'), null);
+  assert.deepEqual([rowButtons('Codex'), rowButtons('Grok Build'), rowButtons('Claude Code')], [['Connect'], ['Connect'], []]);
 
   assert.match(row('Codex')!.querySelectorAll('td')[2].textContent!, /No Packdeck sign-in; press Connect$/, 'the row points at its own Connect button');
   row('Codex')!.querySelector('button')!.click();
@@ -1888,31 +1885,22 @@ test('Settings connects Grok Build with its device code, keeps a Codex sign-in a
   assert.deepEqual(requests['packdeck.account.list']().map((account: { route: string }) => account.route), ['codex']);
 });
 
-test('Settings says where to sign in when Claude Code is signed out, and asks a found Antigravity whether it is signed in only on Check sign-in', async t => {
-  let signedInFile = '', log = '';
+test('Settings says where to sign in for Claude Code and omits Antigravity', async t => {
+  let log = '';
   let claude!: Partial<EngineOptions>;
   const { doc, nav, button, until } = await setup(t, undefined, (dir) => {
     const agy = agyIn(dir, false);
-    signedInFile = agy.signedInFile;
     log = path.join(dir, 'agy.log');
     claude = claudeIn('signed-out')(dir);
     return { ...claude, accountsHome: path.join(dir, 'accounts'), agy: () => agy.program };
   });
   const row = (label: string) => doc.querySelector(`[aria-label="AI connections"] tr[aria-label="${label}"]`);
-  const antigravity = () => row('Antigravity')!.textContent!;
   nav('settings');
-  await until('the routes are read', () => row('Antigravity'));
+  await until('the routes are read', () => row('Claude Code'));
   assert.match(row('Claude Code')!.textContent!, /off.*Claude Code is not signed in; open Claude Code and sign in there with your Claude account \(\/login\)/);
   assert.equal(row('Claude Code')!.querySelectorAll('button').length, 0, 'no Connect for Claude Code');
-  assert.match(antigravity(), /readyFound; press Check sign-in to ask whether it is signed in/);
-  assert.deepEqual([...row('Antigravity')!.querySelectorAll('button')].map(node => node.textContent), ['Check sign-in'], 'no Connect for Antigravity');
+  assert.equal(row('Antigravity'), null);
   assert.equal(fs.existsSync(log), false, 'opening Settings did not start Antigravity');
-  button('Check sign-in').click();
-  await until('Antigravity answers', () => !/press Check sign-in|asking whether/.test(antigravity()));
-  assert.match(antigravity(), /Found, not signed in: sign in inside Antigravity, or run packdeck account connect antigravity in a terminal/);
-  fs.writeFileSync(signedInFile, 'yes');
-  button('Check sign-in').click();
-  await until('Antigravity answers again', () => /Found and signed in/.test(antigravity()));
 
   // Signing in inside Claude Code while the app runs shows the next time Settings opens, which checks the routes again.
   claude.claude!.env!.CLAUDE_STAND_IN = 'signed-in';

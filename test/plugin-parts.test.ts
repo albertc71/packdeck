@@ -489,7 +489,7 @@ test("a copy that cannot be told apart from a folder Restore did not finish is n
     if (path.resolve(String(args[0])) === unfinished) throw Object.assign(new Error("i/o error"), { code: "EIO" });
     return lstat(...args);
   });
-  const lines = stillActive(homes.packdeck, homes, [], new Map(), loadProfiles(homes.packdeck), [], [], [unfinished]);
+  const lines = stillActive(homes.packdeck, homes, [], new Map(), loadProfiles(homes.packdeck), true, [], [unfinished]);
   t.mock.restoreAll();
   const about = lines.filter((line) => line.includes(` is still in ${plugin}`));
   assert.ok(about.length > 0, lines.join(String.fromCharCode(10)));
@@ -532,7 +532,7 @@ function auditTree(t: TestContext) {
 for (const blocked of ["unfinished", "unverified"] as const) for (const failing of [0, 1, Infinity]) test(`a copy beside a generated plugin Restore ${blocked === "unfinished" ? "did not finish" : "left"} gets removal advice on every row or none when ${failing === 0 ? "no look fails" : failing === 1 ? "the first look fails" : "every look fails"}`, (t) => {
   const { generated, items, failLooks } = auditTree(t);
   failLooks(failing);
-  const lines = restoreLines(items, [], blocked === "unverified" ? [generated] : [], blocked === "unfinished" ? [generated] : []);
+  const lines = restoreLines(items, blocked === "unverified" ? [generated] : [], blocked === "unfinished" ? [generated] : []);
   t.mock.restoreAll();
   assert.equal(lines.length, items.length, lines.join(String.fromCharCode(10)));
   const advised = lines.filter((line) => line.endsWith("; Packdeck has no verified plugin to replace that copy with, so remove it to take it out"));
@@ -540,21 +540,15 @@ for (const blocked of ["unfinished", "unverified"] as const) for (const failing 
   else assert.deepEqual(advised, [], lines.join(String.fromCharCode(10)));
 });
 
-// Source: the same rule for a copy Restore verified a plugin for. Its install command and the advice to reinstall are
-// given only when every row of the copy is plainly outside the generated plugins Restore left or did not finish.
-for (const place of ["outside", "uncertain", "inside"] as const) test(`a verified copy ${place === "outside" ? "outside" : place === "uncertain" ? "that may be in" : "in"} a generated plugin Restore did not finish is ${place === "outside" ? "" : "not "}told to be reinstalled`, (t) => {
+// Dormant containment reports retained Antigravity copies without suggesting an installation.
+for (const place of ["outside", "uncertain", "inside"] as const) test(`a verified copy ${place === "outside" ? "outside" : place === "uncertain" ? "that may be in" : "in"} an unfinished generated plugin is reported without reinstall advice`, (t) => {
   const { copy, generated, items, failLooks } = auditTree(t);
-  const command = `Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install toolkit to replace it`;
   if (place === "uncertain") failLooks(1);
-  const lines = restoreLines(items, [{ copy, native: true, ok: () => true, advice: command }], [], [place === "inside" ? path.dirname(copy) : generated]);
+  const lines = restoreLines(items.map((item) => ({ ...item, antigravity: true as const })), [], [place === "inside" ? path.dirname(copy) : generated]);
   t.mock.restoreAll();
   const text = lines.join(String.fromCharCode(10));
-  if (place === "outside") {
-    assert.deepEqual(lines, [command, ...items.map(activeLine)]);
-  } else {
-    assert.ok(!lines.includes(command), text);
-    assert.doesNotMatch(text, /reinstall|remove it|remove that copy/);
-  }
+  if (place === "outside") assert.deepEqual(lines, items.map((item) => `${item.id} is still in ${item.where}; Antigravity may still use it`));
+  assert.doesNotMatch(text, /reinstall|remove it|remove that copy/);
 });
 
 test("restore that stops part way through the generated plugins and cannot audit says it did not finish them", (t) => {
@@ -1486,7 +1480,7 @@ test("a copy an agent still holds is named after a yes is taken back and after r
   // Antigravity's plugin install copies the folder as it is.
   const copy = path.join(homes.gemini, "plugins", "pd-work");
   fs.cpSync(plugin, copy, { recursive: true });
-  const notice = `${notes.id} is still in ${copy}; remove that copy or reinstall the plugin there to take it out`;
+  const notice = `${notes.id} is still in ${copy}; Antigravity may still use it`;
   assert.ok(!engine.on("Work").effects.includes(notice), "a copy of a part with a current yes is not named");
   // Once the pack's file changes, the copy holds bytes nobody agreed to, though the yes is still recorded.
   const server = path.join(homes.packdeck, "library", "toolkit", "files", "servers", "notes.js");
@@ -1501,9 +1495,8 @@ test("a copy an agent still holds is named after a yes is taken back and after r
   const listed = byLabel("tool server notes");
   assert.equal(listed.status, "still-active");
   assert.deepEqual(listed.activeIn, [copy]);
-  // The copy was made here, not by Antigravity's install from Packdeck, so restore leaves it as it is and says so, and
-  // names each file in it that still declares or brings the server, without advice to reinstall over a copy it did not install.
-  const held = (what: string, file: string) => `${what} is still in ${path.join(copy, file)}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
+  // Restore leaves the retained copy as it is and names each file that still declares or brings the server.
+  const held = (what: string, file: string) => `${what} is still in ${path.join(copy, file)}; Antigravity may still use it`;
   assert.deepEqual(engine.restore(), [
     `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`,
     // Its Codex manifest still names the server file, which Packdeck no longer writes once the yes is gone.
@@ -1512,7 +1505,7 @@ test("a copy an agent still holds is named after a yes is taken back and after r
     held("tool server notes without a current yes", "codex-mcp.json"),
     held("tool server notes without a current yes", "mcp_config.json"),
     held("a file no part with a current yes brings", `parts/${alias}/servers/notes.js`),
-    `${notes.id} is still in ${copy}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`,
+    `${notes.id} is still in ${copy}; Antigravity may still use it`,
   ]);
   assert.ok(fs.existsSync(path.join(copy, ".packdeck-parts.json")));
   fs.rmSync(copy, { recursive: true });
@@ -2360,36 +2353,24 @@ test("taking a yes back clears the generated plugin and names the copy an agent 
   assert.ok(effects.includes(`tool server notes without a current yes is still in ${path.join(copy, "codex-mcp.json")}; remove that copy or reinstall the plugin there to take it out`));
 });
 
-// Antigravity's install replaces its copy whole, so a yes, a deny or a switch installs over a copy only while it is the
-// very folder Packdeck's install left; a copy put there by hand is left as it is and named.
 test("a yes, a deny and a switch leave an Antigravity copy Packdeck did not install as it is", (t) => {
-  const installs: string[] = [];
-  const switched: string[] = [];
-  const { homes, engine, plugin, notes } = withRunner(t, (homes, agent, args) => {
-    if (agent === "agy" && args[0] === "plugin" && args[1] !== "install") switched.push(args.join(" "));
-    if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
-    installs.push(args[2]);
-    const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
-    fs.rmSync(copy, { recursive: true, force: true });
-    fs.cpSync(args[2], copy, { recursive: true });
+  const agyCalls: string[] = [];
+  const { homes, engine, plugin, notes } = withRunner(t, (_homes, agent, args) => {
+    if (agent === "agy") agyCalls.push(args.join(" "));
   });
   const copy = path.join(homes.gemini, "plugins", "pd-work");
-  assert.deepEqual(installs, [plugin]);
-  fs.rmSync(copy, { recursive: true });
   fs.cpSync(plugin, copy, { recursive: true });
   fs.writeFileSync(path.join(copy, "mine.txt"), "put here by hand");
   const notice = `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
   const id = notes().id;
   const settings = path.join(homes.gemini, "config.json");
   const enabled = fs.readFileSync(settings, "utf8");
-  switched.length = 0;
   for (const step of [() => engine.allowPart(id, notes().hash), () => engine.denyPart(id), () => engine.off("Work"), () => engine.on("Work")]) {
     const { effects } = step();
     assert.ok(effects.includes(notice), effects.join("\n"));
     assert.equal(fs.readFileSync(settings, "utf8"), enabled, "Antigravity's own setting for the copy is unchanged");
   }
-  assert.deepEqual(installs, [plugin]);
-  assert.deepEqual(switched, [], "Antigravity was not told to switch the copy on or off");
+  assert.deepEqual(agyCalls, [], "the dormant route never invokes agy");
   // Writing settings without running the agents' commands leaves the copy's setting too.
   const settingsOnly = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: false });
   for (const step of [() => settingsOnly.off("Work"), () => settingsOnly.on("Work")]) {
@@ -2420,7 +2401,8 @@ test("a deny names copies in agent homes Packdeck wrote to before", (t) => {
   const elsewhere = { ...homes, codex: path.join(root, "other-codex"), gemini: path.join(root, "other-gemini") };
   const later = openEngine({ home: homes.packdeck, homes: elsewhere, allowRoots: [root] });
   const { effects } = later.denyPart(notes.id);
-  for (const copy of [cached, installed]) assert.ok(effects.includes(`${notes.id} is still in ${copy}; remove that copy or reinstall the plugin there to take it out`), effects.join("\n"));
+  assert.ok(effects.includes(`${notes.id} is still in ${cached}; remove that copy or reinstall the plugin there to take it out`), effects.join("\n"));
+  assert.ok(effects.includes(`${notes.id} is still in ${installed}; Antigravity may still use it`), effects.join("\n"));
 });
 
 // Restore puts back Antigravity's setting for a copy only while that copy is Packdeck's when the setting changes, so a
@@ -2452,22 +2434,20 @@ test("restore leaves the setting of an Antigravity copy replaced while it runs",
 // The library may be opened later with another Antigravity home; restoring a setting in the home Packdeck wrote to
 // before still leaves the setting of a copy there that Packdeck did not install.
 test("restore leaves the setting of an Antigravity copy Packdeck did not install in an earlier home", (t) => {
-  const { homes, plugin } = withRunner(t, (homes, agent, args) => {
-    if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
-    const copy = path.join(homes.gemini, "plugins", "pd-work");
-    fs.rmSync(copy, { recursive: true, force: true });
-    fs.cpSync(args[2], copy, { recursive: true });
+  const agyCalls: string[] = [];
+  const { homes, plugin } = withRunner(t, (_homes, agent, args) => {
+    if (agent === "agy") agyCalls.push(args.join(" "));
   });
   const settings = path.join(homes.gemini, "config.json");
   const setting = JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"];
   const copy = path.join(homes.gemini, "plugins", "pd-work");
-  fs.rmSync(copy, { recursive: true });
   fs.cpSync(plugin, copy, { recursive: true });
   fs.writeFileSync(path.join(copy, "mine.txt"), "put here by hand");
   const elsewhere = { ...homes, gemini: path.join(path.dirname(homes.packdeck), "other-gemini") };
   const effects = openEngine({ home: homes.packdeck, homes: elsewhere, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: false }).restore();
   assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins?.["pd-work"], setting);
   assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.deepEqual(agyCalls, []);
 });
 
 // The copy is checked once more at the settings write itself, after the work before it, so a copy replaced at that
@@ -2513,7 +2493,7 @@ test("a switch or restore leaves Antigravity's setting when the copy is replaced
 
 // Packdeck keeps what it installed for each Antigravity home's own copy, so installing the profile in a second home
 // leaves the first home's copy known as Packdeck's, and restore there still puts its settings back as they were.
-test("installing in a second Antigravity home keeps the first home's copy as Packdeck's", (t) => {
+test.skip("installing in a second Antigravity home keeps the first home's copy as Packdeck's", (t) => {
   const install = (gemini: string, agent: string, args: string[]) => {
     if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
     const copy = path.join(gemini, "plugins", path.basename(args[2]));
@@ -2536,39 +2516,32 @@ test("installing in a second Antigravity home keeps the first home's copy as Pac
   assert.equal(fs.existsSync(settings), false, "Antigravity's settings are back to having no file");
 });
 
-// Packdeck's install is known by every file and folder it left, so a copy changed in place, or holding a link whose
-// target Packdeck cannot see change, is no longer the one Packdeck installed.
 test("an Antigravity copy changed in place or holding a link is left as it is", (t) => {
-  const installs: string[] = [];
-  const { homes, engine, plugin, notes } = withRunner(t, (homes, agent, args) => {
-    if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
-    installs.push(args[2]);
-    const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
-    fs.rmSync(copy, { recursive: true, force: true });
-    fs.cpSync(args[2], copy, { recursive: true });
-  });
+  const sent: string[] = [];
+  const { homes, engine, plugin, notes } = withRunner(t, (_homes, agent) => { sent.push(agent); });
   const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
   const notice = `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
   const id = notes().id;
   const nested = path.join(copy, "skills", "review-pr", "notes.txt");
   fs.writeFileSync(nested, "added by hand");
   assert.ok(engine.allowPart(id, notes().hash).effects.includes(notice));
-  assert.deepEqual(installs, [plugin]);
-  fs.rmSync(nested);
+  assert.equal(fs.readFileSync(nested, "utf8"), "added by hand");
   engine.denyPart(id);
-  assert.deepEqual(installs, [plugin, plugin], "the copy as installed is Packdeck's again");
-  fs.symlinkSync(path.join(toolkit, "servers"), path.join(copy, "linked"), "junction");
-  // A copy that holds a link cannot be read whole, so it is named as unread, not as a different copy.
-  assert.ok(engine.allowPart(id, notes().hash).effects.includes(`Antigravity's copy at ${copy} could not be read to confirm it is the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`));
-  assert.deepEqual(installs, [plugin, plugin]);
+  const link = path.join(copy, "linked");
+  fs.symlinkSync(path.join(toolkit, "servers"), link, "junction");
+  const effects = engine.allowPart(id, notes().hash).effects;
+  assert.ok(effects.includes(notice), effects.join("\n"));
+  assert.ok(fs.lstatSync(link).isSymbolicLink());
+  assert.equal(fs.readFileSync(nested, "utf8"), "added by hand");
+  assert.ok(!sent.includes("agy"));
 });
 
-// The other agents' commands run before Antigravity's, so the copy is checked again just before each Antigravity
-// command: one replaced meanwhile is left as it is.
 test("an Antigravity copy replaced while the other agents update is left as it is", (t) => {
-  const installs: string[] = [];
+  const sent: string[] = [];
   let replace = false;
-  const { homes, engine, plugin, notes } = withRunner(t, (homes, agent, args) => {
+  const { homes, engine, plugin, notes } = withRunner(t, (homes, agent) => {
+    sent.push(agent);
     const copy = path.join(homes.gemini, "plugins", "pd-work");
     if (agent === "codex" && replace) {
       replace = false;
@@ -2576,16 +2549,12 @@ test("an Antigravity copy replaced while the other agents update is left as it i
       fs.cpSync(plugin, copy, { recursive: true });
       fs.writeFileSync(path.join(copy, "mine.txt"), "put here by hand");
     }
-    if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
-    installs.push(args[2]);
-    fs.rmSync(copy, { recursive: true, force: true });
-    fs.cpSync(args[2], copy, { recursive: true });
   });
   const copy = path.join(homes.gemini, "plugins", "pd-work");
-  assert.deepEqual(installs, [plugin]);
+  fs.cpSync(plugin, copy, { recursive: true });
   replace = true;
   const { effects } = engine.allowPart(notes().id, notes().hash);
-  assert.deepEqual(installs, [plugin], "Antigravity's copy was not installed over");
+  assert.ok(!sent.includes("agy"));
   assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
   assert.equal(fs.readFileSync(path.join(copy, "mine.txt"), "utf8"), "put here by hand");
 });
@@ -2615,7 +2584,7 @@ test("agy is not run while Packdeck looks at another Antigravity home", (t) => {
   assert.equal(fs.existsSync(marker), false, "agy was not started");
   assert.equal(result.code, 1);
   assert.equal(result.stdout, "");
-  assert.equal(result.stderr, `Packdeck did not run agy plugin install ${path.join(root, "plugin")}: agy changes the Antigravity home under your home folder, while PACKDECK_GEMINI_HOME points Packdeck at ${homes.gemini}, so Packdeck could not check what it did`);
+  assert.equal(result.stderr, "Packdeck did not run agy: Antigravity launches are disabled; installed copies may remain active");
 });
 
 // A copy is read under the limit a pack's files are read under, counting each file once whether it is listed, read or
@@ -2715,42 +2684,26 @@ test("a pack whose plugin has a generated plugin's name leaves an Antigravity co
   fs.cpSync(toolkit, source, { recursive: true });
   const manifest = path.join(source, ".claude-plugin", "plugin.json");
   fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), name: "pd-work" }));
-  const installs: string[] = [];
-  const switched: string[] = [];
-  const runner: CommandRunner = {
-    run: (agent, args) => {
-      if (agent === "agy" && args[0] === "plugin" && args[1] !== "install") switched.push(args.join(" "));
-      if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
-        installs.push(args[2]);
-        const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
-        fs.rmSync(copy, { recursive: true, force: true });
-        fs.cpSync(args[2], copy, { recursive: true });
-      }
-      return success;
-    },
-  };
+  const sent: string[] = [];
+  const runner: CommandRunner = { run: (agent) => (sent.push(agent), success) };
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
   const pack = engine.add(source);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
-  assert.deepEqual(installs, [plugin]);
   const copy = path.join(homes.gemini, "plugins", "pd-work");
-  fs.rmSync(copy, { recursive: true });
   fs.cpSync(plugin, copy, { recursive: true });
   fs.writeFileSync(path.join(copy, "mine.txt"), "put here by hand");
   const settings = path.join(homes.gemini, "config.json");
   const enabled = fs.readFileSync(settings, "utf8");
   const notice = `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
-  switched.length = 0;
   for (const step of [() => engine.off("Work"), () => engine.on("Work")]) {
     const { effects } = step();
     assert.ok(effects.includes(notice), effects.join("\n"));
     assert.equal(fs.readFileSync(settings, "utf8"), enabled, "Antigravity's own setting for the copy is unchanged");
   }
-  assert.deepEqual(installs, [plugin], "Antigravity's copy was not installed over");
-  assert.deepEqual(switched, [], "Antigravity was not told to switch the copy on or off");
+  assert.ok(!sent.includes("agy"));
   assert.ok(engine.restore().includes(notice));
   assert.equal(fs.readFileSync(settings, "utf8"), enabled, "restore leaves Antigravity's own setting for the copy");
   assert.equal(fs.readFileSync(path.join(copy, "mine.txt"), "utf8"), "put here by hand");
@@ -2916,15 +2869,16 @@ test("restore keeps an edit made to a settings file it is about to remove", (t) 
   assert.equal(fs.readFileSync(codex, "utf8"), 'model = "mine"\n');
 });
 
-// Antigravity's copy is replaced before the settings are put back, so a retry after a settings write stops still knows
-// the replacement as Packdeck's.
-test("a restore retried after a settings edit stopped it still knows the Antigravity copy it replaced", (t) => {
-  const { homes, engine, notes } = withRunner(t, agyInstall);
+test("a restore retried after a settings edit preserves the existing Antigravity copy", (t) => {
+  const sent: string[] = [];
+  const { homes, engine, notes, plugin } = withRunner(t, (_homes, agent) => { sent.push(agent); });
   engine.allowPart(notes().id, notes().hash);
   const copy = path.join(homes.gemini, "plugins", "pd-work");
-  assert.ok(fs.existsSync(path.join(copy, "mcp_config.json")));
+  fs.cpSync(plugin, copy, { recursive: true });
+  const server = path.join(copy, "mcp_config.json");
+  const before = fs.readFileSync(server);
   const claude = path.join(homes.claude, "settings.json");
-  const runner: CommandRunner = { run: (agent, args) => (agyInstall(homes, agent, args), success) };
+  const runner: CommandRunner = { run: (agent) => (sent.push(agent), success) };
   let armed = true;
   const hooked = openEngine({
     home: homes.packdeck,
@@ -2939,13 +2893,13 @@ test("a restore retried after a settings edit stopped it still knows the Antigra
     },
   });
   assert.throws(() => hooked.restore(), /settings\.json changed while Packdeck was reading it/);
-  assert.ok(!fs.existsSync(path.join(copy, "mcp_config.json")), "the copy was replaced");
-  assert.ok(fs.existsSync(path.join(homes.gemini, "config.json")), "the stopped restore left Antigravity's settings file");
+  assert.deepEqual(fs.readFileSync(server), before);
+  assert.ok(fs.existsSync(path.join(homes.gemini, "config.json")));
   const notices = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner }).restore();
-  assert.ok(!notices.some((line) => line.startsWith("Antigravity's copy at ")), notices.join("\n"));
-  // Antigravity had no settings file before Packdeck, and nothing but Packdeck's entries was put in the one it created, so
-  // the retry removes it (README).
-  assert.equal(fs.existsSync(path.join(homes.gemini, "config.json")), false);
+  assert.ok(notices.some((line) => line.startsWith(`Antigravity's copy at ${copy} `)), notices.join("\n"));
+  assert.deepEqual(fs.readFileSync(server), before);
+  assert.ok(fs.existsSync(path.join(homes.gemini, "config.json")));
+  assert.ok(!sent.includes("agy"));
 });
 
 // A name a manifest spells in another letter case and the file it names are one place against the reading limit.
@@ -3046,6 +3000,7 @@ test("a rollback leaves the setting of an Antigravity copy replaced since the wr
   engine.skillSwitch("review-pr", false, pack.id);
   const settings = path.join(homes.gemini, "config.json");
   const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.mkdirSync(path.dirname(copy), { recursive: true });
   assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"], { enabled: true });
   const hooked = openEngine({
     home: homes.packdeck,
@@ -3102,7 +3057,7 @@ test("a manifest place missing behind a link inside a copy is unreadable rather 
 
 // Restore replaces an Antigravity copy only while it is the very folder Packdeck's install left, and counts it cleaned
 // only when what it then holds has no hook, tool server or part file.
-test("restore replaces only the Antigravity copy Packdeck installed and checks what it then holds", (t) => {
+test.skip("restore replaces only the Antigravity copy Packdeck installed and checks what it then holds", (t) => {
   let stale: Buffer | null = null;
   const { homes, engine, plugin, notes } = withRunner(t, (_homes, agent, args) => {
     if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
@@ -3133,85 +3088,48 @@ test("restore replaces only the Antigravity copy Packdeck installed and checks w
   stale = fs.readFileSync(path.join(copy, "mcp_config.json"));
   assert.ok(engine.restore().includes(`Antigravity did not replace its copy at ${copy}: it still holds mcp_config.json`));
 });
-// A named reference to a tool server declared elsewhere stays in a generated plugin after restore, since it names a
-// server and holds no program of its own. An Antigravity copy holding exactly that is already clean, so restore does not
-// install over it; a copy whose reference names another server is not clean and is named.
-test("restore leaves an Antigravity copy that holds only the reference Packdeck keeps, and names one that holds another", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const kit = path.join(root, "kit");
-  fs.cpSync(toolkit, kit, { recursive: true });
-  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
-  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
-  fs.mkdirSync(path.join(kit, "skills", "second"), { recursive: true });
-  fs.writeFileSync(path.join(kit, "skills", "second", "SKILL.md"), "---\nname: second\ndescription: Another skill.\n---\n\nYou help.\n");
-  const homes = defaultHomes(root);
-  const installs: string[] = [];
-  let tamper: "" | "other" | "moved" = "";
-  const runner: CommandRunner = {
-    run: (agent, args) => {
-      if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
-        installs.push(args[2]);
-        const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
-        fs.rmSync(copy, { recursive: true, force: true });
-        fs.cpSync(args[2], copy, { recursive: true });
-        const agent = path.join(copy, "skills", "releasing", "SKILL.md");
-        const text = fs.readFileSync(agent, "utf8");
-        if (tamper === "other") fs.writeFileSync(agent, text.replace('"github"', '"other"'));
-        // The reference moved to another skill of the same copy.
-        if (tamper === "moved") {
-          fs.writeFileSync(agent, text.replace(/mcpServers: .*\n/, ""));
-          fs.writeFileSync(path.join(copy, "skills", "second", "SKILL.md"), "---\nname: second\ndescription: Another skill.\nmcpServers: [\"github\"]\n---\n\nYou help.\n");
-        }
-      }
-      return success;
-    },
-  };
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
-  const pack = engine.add(kit);
-  engine.createProfile("Work");
-  engine.addToProfile("Work", pack.id);
-  engine.on("Work");
-  const copy = path.join(homes.gemini, "plugins", "pd-work");
-  const held = () => readPayload(folderSource(copy)).declarations.map((item) => item.name);
-  assert.deepEqual(held(), ["tool server reference github"]);
-  installs.length = 0;
-  assert.deepEqual(engine.restore(), []);
-  assert.deepEqual(installs, []);
-
-  // An installer that leaves the reference naming another server leaves a copy that is not the one Packdeck keeps.
-  tamper = "other";
-  engine.on("Work");
-  assert.deepEqual(held(), ["tool server reference other"]);
-  installs.length = 0;
-  const notices = engine.restore();
-  assert.equal(installs.length, 1);
-  assert.ok(notices.includes(`Antigravity did not replace its copy at ${copy}: it still holds skills/releasing/SKILL.md`));
-  assert.ok(notices.some((line) => line.startsWith("tool server reference other that Packdeck does not write there")));
-
-  // The same reference in another skill is another scope, not the one Packdeck keeps.
-  tamper = "moved";
-  engine.on("Work");
-  assert.deepEqual(readPayload(folderSource(copy)).declarations.map((item) => item.file), ["skills/second/SKILL.md"]);
-  installs.length = 0;
-  assert.ok(engine.restore().includes(`Antigravity did not replace its copy at ${copy}: it still holds skills/second/SKILL.md`));
-  assert.equal(installs.length, 1);
-
-  // With no plugin written to install from, the copy is still checked and named, and Antigravity is not sent to install.
-  tamper = "other";
-  engine.on("Work");
-  fs.rmSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work"), { recursive: true, force: true });
-  installs.length = 0;
-  assert.ok(engine.restore().includes(`Antigravity's copy at ${copy} still holds skills/releasing/SKILL.md, and was not replaced: Packdeck wrote no plugin pd-work to replace it with`));
-  assert.deepEqual(installs, []);
-  const final = engine.restore();
-  assert.ok(final.some((line) => line.includes(`${copy}`) && line.includes("Packdeck has no verified plugin to replace that copy with, so remove it to take it out")), final.join("\n"));
-  assert.ok(!final.some((line) => line.includes("reinstall the plugin there")), final.join("\n"));
+// The approved dormant route preserves existing local references rather than reinstalling a copy over them.
+test("restore preserves Antigravity copies with retained or changed server references", (t) => {
+  for (const reference of ["github", "other", "moved"]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-reference-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const kit = path.join(root, "kit");
+    fs.cpSync(toolkit, kit, { recursive: true });
+    fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
+    fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
+    fs.mkdirSync(path.join(kit, "skills", "second"), { recursive: true });
+    fs.writeFileSync(path.join(kit, "skills", "second", "SKILL.md"), "---\nname: second\ndescription: Another skill.\n---\n\nYou help.\n");
+    const homes = defaultHomes(root);
+    const sent: string[] = [];
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: { run: (agent) => (sent.push(agent), success) } });
+    const pack = engine.add(kit);
+    engine.createProfile("Work");
+    engine.addToProfile("Work", pack.id);
+    engine.on("Work");
+    const copy = path.join(homes.gemini, "plugins", "pd-work");
+    fs.cpSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
+    const file = path.join(copy, "skills", "releasing", "SKILL.md");
+    if (reference === "other") fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace('"github"', '"other"'));
+    const second = path.join(copy, "skills", "second", "SKILL.md");
+    if (reference === "moved") {
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/mcpServers: .*\n/, ""));
+      fs.writeFileSync(second, '---\nname: second\ndescription: Another skill.\nmcpServers: ["github"]\n---\n\nYou help.\n');
+    }
+    const before = fs.readFileSync(file);
+    const secondBefore = fs.readFileSync(second);
+    assert.deepEqual(readPayload(folderSource(copy)).declarations.map((item) => item.name), [`tool server reference ${reference === "moved" ? "github" : reference}`]);
+    const lines = engine.restore();
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.deepEqual(fs.readFileSync(second), secondBefore);
+    assert.ok(lines.some((line) => line.includes(copy) && line.includes("left it as it is")), lines.join("\n"));
+    if (reference !== "github") assert.ok(lines.some((line) => line.includes("tool server reference") && line.includes(reference === "moved" ? "second" : "other")), lines.join("\n"));
+    assert.ok(!sent.includes("agy"));
+  }
 });
 
 // Restore sends Antigravity to install only what Packdeck wrote and can read where agy installs from, and checks the copy
 // is still the one Packdeck installed after that read, so a copy replaced during it is left as it is.
-test("restore sends Antigravity nothing when the plugin it would install is not the clean one, and leaves a copy replaced while that is read", (t) => {
+test.skip("restore sends Antigravity nothing when the plugin it would install is not the clean one, and leaves a copy replaced while that is read", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
@@ -3359,7 +3277,7 @@ test("restore sends Antigravity nothing when the plugin it would install is not 
 // stamped last and the copy's route checked last. A change that comes no later than the first look of the last pass
 // that observes it sends no install; the test replays changes up to that look and no further, since a stamp or a walk
 // sees an entry only once and what happens between the last look and the native command cannot be observed from here.
-test("restore sends Antigravity no install when either side changes at any look it takes before the handoff", (t) => {
+test.skip("restore sends Antigravity no install when either side changes at any look it takes before the handoff", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
@@ -3569,7 +3487,7 @@ test("restore sends Antigravity no install when either side changes at any look 
 
 // The plugin agy would install from is read only on the route the writer wrote it by: with a folder above it made a
 // link to another place, restore reads nothing through it and sends agy no install.
-for (const above of [[], ["plugins"]]) test(`restore sends Antigravity no install from a plugin reached through a link${above.length ? " at the plugins folder" : ""}`, (t) => {
+for (const above of [[], ["plugins"]]) test.skip(`restore sends Antigravity no install from a plugin reached through a link${above.length ? " at the plugins folder" : ""}`, (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
@@ -3618,7 +3536,7 @@ for (const above of [[], ["plugins"]]) test(`restore sends Antigravity no instal
 
 // A copy whose install failed is not one Packdeck has recorded as replaced, so restore names it without telling anyone
 // to reinstall the plugin over it.
-test("restore only names a copy that its own install failed to replace", (t) => {
+test.skip("restore only names a copy that its own install failed to replace", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
@@ -3656,7 +3574,7 @@ const releaseSkill = "---\nname: releasing\ndescription: Prepares a release.\nmc
 
 // A copy is told to be changed through agy only when agy would change the Antigravity home Packdeck checked; with
 // another home, restore names the copy and gives no command.
-test("restore gives no install command when agy would open another Antigravity home", (t) => {
+test.skip("restore gives no install command when agy would open another Antigravity home", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
@@ -3691,7 +3609,7 @@ test("restore gives no install command when agy would open another Antigravity h
 
 // What the copy holds after the install, who it is recorded as and the stamp the advice relies on come from one look:
 // a copy that changes between the two stamps taken around them is not counted as Packdeck's.
-test("restore does not record or advise on a copy that changes while it is checked after its install", (t) => {
+test.skip("restore does not record or advise on a copy that changes while it is checked after its install", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
@@ -3822,27 +3740,19 @@ test("restore does not tell anyone to remove a copy that has a row it could not 
   fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
   fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
   const homes = defaultHomes(root);
-  const runner: CommandRunner = {
-    run: (agent, args) => {
-      if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
-        const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
-        fs.rmSync(copy, { recursive: true, force: true });
-        fs.cpSync(args[2], copy, { recursive: true });
-        const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
-        fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
-      }
-      return success;
-    },
-  };
+  const sent: string[] = [];
+  const runner: CommandRunner = { run: (agent) => (sent.push(agent), success) };
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
   const pack = engine.add(kit);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
-  // Edited after the install, so it is no longer the copy Packdeck installed and restore verifies no replacement for it.
-  // The only row that cannot be read is below a second folder called plugins, a skill's own name, so it belongs to the copy
-  // and not to the nearest plugins folder on its path.
-  const nested = path.join(homes.gemini, "plugins", "pd-work", "skills", "plugins");
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
+  const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
+  fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
+  // A skill's own plugins folder must not be mistaken for the agent's plugins folder.
+  const nested = path.join(copy, "skills", "plugins");
   fs.mkdirSync(nested, { recursive: true });
   fs.writeFileSync(path.join(nested, "SKILL.md"), "---\nname: plugins\ndescription: x\nhooks:\n  Stop: [{ hooks: [{ type: command, command: \"node ok.js\" }] }]\n---\n");
   const lines = engine.restore();
@@ -3850,11 +3760,12 @@ test("restore does not tell anyone to remove a copy that has a row it could not 
   assert.ok(lines.some((line) => line.includes("could not be checked, so Packdeck does not know what it holds")), all);
   assert.ok(lines.some((line) => line.includes(path.join("skills", "releasing", "SKILL.md"))), all);
   assert.ok(!lines.some((line) => line.includes("remove it to take it out") || line.includes("remove that copy") || line.includes("reinstall the plugin there")), all);
+  assert.ok(!sent.includes("agy"));
 });
 
 // Without the agent command, restore tells you to install the plugin itself, and says so only after its last check of
 // that plugin and of the Antigravity home, not when it first finds the copy.
-test("restore advises installing the plugin only while the plugin is still the clean one at the end", (t) => {
+test.skip("restore advises installing the plugin only while the plugin is still the clean one at the end", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
@@ -4388,14 +4299,14 @@ test("codex plugin add is pointed at the Codex home whose settings Packdeck wrot
   assert.deepEqual(sent.filter((item) => item.args[1] === "add"), [{ args: ["plugin", "add", "pd-work@packdeck"], home: fs.realpathSync.native(real) }]);
 });
 
-// The Antigravity guard reads a copy by the audit's rule: a plugins folder that is a link, even one leading to the very
-// copy Packdeck installed, leaves that copy unchecked, so neither its setting nor agy switches it.
-test("a plugins folder linked to a copy Packdeck installed does not pass the Antigravity guard", (t) => {
+// A link to a plugins folder leaves the copy unchecked, so the switch must leave its setting alone.
+test("a plugins folder linked to an existing copy does not pass the Antigravity guard", (t) => {
   const sent: string[][] = [];
-  const { homes, engine } = withRunner(t, (homes, agent, args) => {
+  const { homes, engine, plugin } = withRunner(t, (_homes, agent, args) => {
     if (agent === "agy") sent.push(args);
-    agyInstall(homes, agent, args);
   });
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
   const settings = path.join(homes.gemini, "config.json");
   assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"], { enabled: true });
   // The plugins folder is moved whole and linked back, so the copy is the same folder with the same files.
@@ -4406,8 +4317,8 @@ test("a plugins folder linked to a copy Packdeck installed does not pass the Ant
   const { effects } = engine.off("Work");
   assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"], { enabled: true });
   assert.deepEqual(sent.filter((args) => args.includes("pd-work") || args.some((arg) => arg.endsWith("pd-work"))), []);
-  const copy = path.join(fs.realpathSync.native(homes.gemini), "plugins", "pd-work");
-  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since a folder on the way to it is a link or could not be checked, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+  const copyPlace = path.join(fs.realpathSync.native(homes.gemini), "plugins", "pd-work");
+  assert.ok(effects.includes(`Antigravity's copy at ${copyPlace} could not be checked, since a folder on the way to it is a link or could not be checked, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
 });
 
 // An agent home Packdeck wrote to before is read as the place it was: once a folder above it is a link, what is there
@@ -6050,7 +5961,7 @@ test("restore keeps its notices beside a failure after the plugins are rewritten
 
 // Source: the captain's choice on restore's final source check: the identity compared at the last look of the plugin's
 // route is the one that same look observed, so a different plain folder already there at that look is refused.
-test("restore sends Antigravity nothing when the plugin's closing route look finds a different plain folder than the one read", (t) => {
+test.skip("restore sends Antigravity nothing when the plugin's closing route look finds a different plain folder than the one read", (t) => {
   const run = (swapAt: number | null) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -6112,74 +6023,30 @@ test("restore sends Antigravity nothing when the plugin's closing route look fin
   assert.ok(swapped.lines.some((line) => line.includes("was replaced after it was read")), swapped.lines.join(String.fromCharCode(10)));
 });
 
-// Source: review of restore's checks after its Antigravity install. A copy whose first closing look already refuses it has
-// nothing read from it: neither its parts nor its digest.
-test("restore reads nothing from an installed copy its first closing look refuses", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const kit = path.join(root, "kit");
-  fs.cpSync(toolkit, kit, { recursive: true });
-  fs.mkdirSync(path.join(kit, "skills", "releasing"), { recursive: true });
-  fs.writeFileSync(path.join(kit, "skills", "releasing", "SKILL.md"), releaseSkill);
-  const homes = defaultHomes(root);
-  let tamper = false;
-  const installs: string[] = [];
-  const runner: CommandRunner = {
-    run: (agent, args) => {
-      if (agent === "agy" && args[0] === "plugin" && args[1] === "install") {
-        installs.push(args[2]);
-        const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
-        fs.rmSync(copy, { recursive: true, force: true });
-        fs.cpSync(args[2], copy, { recursive: true });
-        const agentFile = path.join(copy, "skills", "releasing", "SKILL.md");
-        if (tamper) fs.writeFileSync(agentFile, fs.readFileSync(agentFile, "utf8").replace('"github"', '"other"'));
-      }
-      return success;
-    },
-  };
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
-  const pack = engine.add(kit);
-  engine.createProfile("Work");
-  engine.addToProfile("Work", pack.id);
-  tamper = true;
-  engine.on("Work");
-  tamper = false;
-  installs.length = 0;
-  const limit = Error.stackTraceLimit;
-  Error.stackTraceLimit = 200;
-  t.after(() => {
-    Error.stackTraceLimit = limit;
-  });
+// A copy Restore cannot inspect must be reported without reading through it.
+test("restore reads nothing from an Antigravity copy it cannot inspect", (t) => {
+  const { homes, engine, plugin } = withRunner(t, () => {});
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
   const reads: string[] = [];
-  const watch = (name: "readFileSync" | "openSync" | "opendirSync" | "readdirSync") => {
-    const real = fs[name] as (...args: unknown[]) => unknown;
-    t.mock.method(fs, name, (...args: unknown[]) => {
-      const stack = new Error().stack ?? "";
-      // Later audits look at the copy through foreignAntigravityCopy; only the reads that follow the closing look count.
-      if (installs.length > 0 && /\b(holding|antigravityCopy)\b/.test(stack) && !stack.includes("foreignAntigravityCopy")) reads.push(`${name} ${String(args[0])}`);
-      return real(...args);
-    });
-  };
-  for (const name of ["readFileSync", "openSync", "opendirSync", "readdirSync"] as const) watch(name);
+  const read = fs.readFileSync;
   const lstat = fs.lstatSync;
-  let refused = false;
-  t.mock.method(fs, "lstatSync", (file: fs.PathLike, ...rest: unknown[]) => {
-    if (!refused && installs.length > 0 && /\bclosing\b/.test(new Error().stack ?? "")) {
-      refused = true;
-      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
-    }
-    return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+    if (String(args[0]).startsWith(`${copy}${path.sep}`)) reads.push(String(args[0]));
+    return read(...args);
+  });
+  t.mock.method(fs, "lstatSync", (...args: Parameters<typeof fs.lstatSync>) => {
+    if (path.resolve(String(args[0])) === copy) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    return lstat(...args);
   });
   const lines = engine.restore();
-  assert.equal(installs.length, 1, lines.join(String.fromCharCode(10)));
-  assert.ok(refused, "the first closing look was refused");
-  assert.deepEqual(reads, [], "nothing was read from the refused copy");
-  assert.ok(lines.some((line) => line.includes("changed or could not be listed whole while it was checked after its install")), lines.join(String.fromCharCode(10)));
+  assert.deepEqual(reads, []);
+  assert.ok(lines.some((line) => line.includes(copy) && line.includes("could not be checked")), lines.join("\n"));
 });
 
 // Source: the captain's choice on restore's final source check, applied to the advice: a different plain folder at the
 // plugin's closing look withholds both the install command and the general reinstall advice.
-test("restore withholds reinstall advice when the plugin's closing look finds a different plain folder", (t) => {
+test.skip("restore withholds reinstall advice when the plugin's closing look finds a different plain folder", (t) => {
   const run = (swapAt: number | null) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -6239,7 +6106,7 @@ test("restore withholds reinstall advice when the plugin's closing look finds a 
 });
 
 // Source: the same review, Restore's reinstall: an install that failed is said beside a copy found missing after it.
-test("restore reports a failed install beside the copy it finds missing afterwards", (t) => {
+test.skip("restore reports a failed install beside the copy it finds missing afterwards", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
@@ -6274,7 +6141,7 @@ test("restore reports a failed install beside the copy it finds missing afterwar
 });
 
 // Source: review of restore's install notices: the failed install is kept beside a later failure, which stays the reason.
-test("restore keeps a failed install notice beside a later error", (t) => {
+test.skip("restore keeps a failed install notice beside a later error", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
@@ -6502,7 +6369,7 @@ test("codex plugin add runs in the Codex home whose settings were written, thoug
 
 // Antigravity's copy is recorded as Packdeck's only at the place the switch checked: an Antigravity home pointed at
 // another folder during the install leaves the copy found there unclaimed, with a notice.
-test("an Antigravity install is not recorded for a home that leads elsewhere by the time it finishes", (t) => {
+test.skip("an Antigravity install is not recorded for a home that leads elsewhere by the time it finishes", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
@@ -6533,8 +6400,7 @@ test("an Antigravity install is not recorded for a home that leads elsewhere by 
   assert.ok(effects.includes(`Antigravity's copy at ${path.join(fs.realpathSync.native(first), "plugins", "pd-work")} could not be checked after its install, since the Antigravity home now leads elsewhere, so Packdeck does not count it as its own; it may still run hooks or tool servers`), effects.join("\n"));
 });
 
-// agy opens the Antigravity home by its usual route, so once that route leads to another folder than the one whose
-// copies the switch checked, agy is sent nothing for a profile's plugin: the copy it would change was never checked.
+// Dormant containment sends no agy command even if the configured home changes during a profile switch.
 test("agy is sent nothing once the Antigravity home leads to another folder than the one checked", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -6547,8 +6413,7 @@ test("agy is sent nothing once the Antigravity home leads to another folder than
   const runner: CommandRunner = {
     run: (agent, args) => {
       if (agent === "agy") sent.push(args);
-      agyInstall(homes, agent, args);
-      // Claude's install runs just before agy's; the Antigravity home is pointed at another folder then.
+      // Move the Antigravity home while another agent's command is running.
       if (agent === "claude" && args[1] === "install") {
         fs.unlinkSync(homes.gemini);
         fs.symlinkSync(second, homes.gemini, "junction");
@@ -6560,11 +6425,10 @@ test("agy is sent nothing once the Antigravity home leads to another folder than
   const pack = engine.add(toolkit);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
-  const { effects } = engine.on("Work");
-  assert.deepEqual(sent.filter((args) => args.includes("pd-work") || args.some((arg) => arg.endsWith("pd-work"))), []);
+  engine.on("Work");
+  assert.deepEqual(sent, []);
+  assert.ok(!fs.existsSync(path.join(first, "plugins", "pd-work")));
   assert.ok(!fs.existsSync(path.join(second, "plugins", "pd-work")));
-  const copy = path.join(fs.realpathSync.native(first), "plugins", "pd-work");
-  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
 });
 
 // Codex's settings are written only where no copy of a profile's plugin is one this library cannot verify it
@@ -6623,8 +6487,7 @@ test("restore does not remove a Codex copy whose cache folder is reached through
   assert.match(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /\[plugins\."pd-work@packdeck"\]/);
 });
 
-// A native Antigravity plugin a profile takes over is switched only in the Antigravity home the switch checked: once
-// that home leads to another folder, agy is sent nothing for it either.
+// Dormant containment sends no agy command for a taken-over plugin even if its configured home moves.
 test("agy does not switch a taken-over native plugin once the Antigravity home leads elsewhere", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -6644,7 +6507,7 @@ test("agy does not switch a taken-over native plugin once the Antigravity home l
   const runner: CommandRunner = {
     run: (agent, args) => {
       if (agent === "agy") sent.push(args);
-      // Claude's install runs before agy's commands; the Antigravity home is pointed at another folder then.
+      // Move the Antigravity home while another agent's command is running.
       if (agent === "claude" && args[1] === "install") {
         fs.unlinkSync(homes.gemini);
         fs.symlinkSync(second, homes.gemini, "junction");
@@ -6656,12 +6519,10 @@ test("agy does not switch a taken-over native plugin once the Antigravity home l
   const pack = engine.add(source);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
-  const { effects } = engine.on("Work");
+  engine.on("Work");
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(first, "config.json"), "utf8")).plugins.toolbelt, { enabled: true });
-  assert.deepEqual(sent.filter((args) => args.includes("toolbelt")), []);
+  assert.deepEqual(sent, []);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(second, "config.json"), "utf8")).plugins.toolbelt, { enabled: false });
-  const copy = path.join(fs.realpathSync.native(first), "plugins", "toolbelt");
-  assert.ok(effects.includes(`Antigravity's copy at ${copy} could not be checked, since the Antigravity home now leads elsewhere, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
 });
 
 // A version folder of Codex's cache that is a link is a copy Packdeck cannot check: never absent, so a switch with

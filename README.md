@@ -67,7 +67,7 @@ The rest of this file is the reference: every command, the built-in checks, the 
 | [Building with AI](docs/building-with-ai.md) | The reply format, fix replies and saving a build |
 | [Review requests](docs/review-requests.md) | What a review request shares, leaves out and hides |
 | [Built-in checks in full](docs/built-in-checks.md) | The longer blocker rules, tool servers, how a scan reads files, the prompts |
-| [AI routes and Send in detail](docs/ai-routes.md) | Send limits, accounts, and the Antigravity and Claude Code routes |
+| [AI routes and Send in detail](docs/ai-routes.md) | Send limits, accounts, and the Claude Code route |
 | [Agent commands and Codex plugins](docs/agent-commands.md) | How agent commands are held and stopped, and which Codex plugins are Packdeck's |
 | [Plugin parts](docs/plugin-parts.md) | What each agent gets of a plugin's commands, subagents, hooks and tool servers, each part's yes, and how Restore removes them |
 
@@ -79,7 +79,7 @@ The `packdeck` command and the desktop app share the same engine.
 | --- | --- | --- |
 | Claude Code | Yes | Yes |
 | Codex | Yes | Yes |
-| Antigravity | Yes | Yes |
+| Antigravity | Yes | Existing skills and installed-plugin settings only |
 | Grok Build CLI | Yes | Yes |
 | Pi | Yes | Skills only |
 | GitHub Copilot CLI | Yes | Skills only |
@@ -191,12 +191,12 @@ Save keeps only the build on screen: if another reply was checked into the draft
 
 A thread stays until you delete it; its draft expires after 24 hours.
 
-Beside Copy prompt, Send takes the request on screen to an agent whose route is ready; its button names the route used last, and its menu lists every route with its state. While it runs it shows the route, model, elapsed time, stage and Cancel, and the reply is kept on the thread and checked as a pasted one. Revise requests are copied only, and Antigravity is never offered for a review.
+Beside Copy prompt, Send takes the request on screen to an agent whose route is ready; its button names the route used last, and its menu lists every route with its state. While it runs it shows the route, model, elapsed time, stage and Cancel, and the reply is kept on the thread and checked as a pasted one. Revise requests are copied only. Antigravity is not a Send route.
 
 Settings lists each agent's route under AI connections:
 
 - Codex and Grok Build: Connect and Disconnect, showing the sign-in link or device code to open in your own browser;
-- Claude Code and Antigravity: whether the installed program is found and signed in, checked again each time Settings opens, and where to sign in. Antigravity's sign-in is asked only when you press Check sign-in, as asking starts the program.
+- Claude Code: whether the installed program is found and signed in, checked again each time Settings opens.
 
 See [AI routes and Send](#ai-routes-and-send).
 
@@ -258,7 +258,7 @@ packdeck inspect <draft-id>
 packdeck check <draft-id> [--review security|compatibility --reply <json-file>]
 packdeck prompts [<prompt-id>]
 packdeck request <draft-id> [--text <request> | --fix | --review security|compatibility]
-packdeck send <draft-id> --agent codex|grok|claude|antigravity --request <sha256> [--text <request> | --fix | --review security|compatibility] [--model <model>]
+packdeck send <draft-id> --agent codex|grok|claude --request <sha256> [--text <request> | --fix | --review security|compatibility] [--model <model>]
 packdeck validate <draft-id> --draft <json-file>
 packdeck validate <draft-id> --folder <folder>
 packdeck confirm <draft-id>
@@ -269,7 +269,7 @@ AI accounts:
 
 ```text
 packdeck routes
-packdeck account connect codex|grok|antigravity
+packdeck account connect codex|grok
 packdeck account list
 packdeck account disconnect codex|grok
 ```
@@ -371,7 +371,7 @@ The reply is one JSON object with a `name`, a `description` and `files`: at most
 
 ## Build with your own agent
 
-Packdeck ships a built-in pack, `builtin:packdeck-tools`, with one skill, `packdeck-build`. It lets your own Claude Code, Codex or Antigravity, on your own AI subscription, build a skill or plugin as a Packdeck build draft. Packdeck carries the pack's text in its own code: adding it uses no network and no package manager.
+Packdeck ships a built-in pack, `builtin:packdeck-tools`, with one skill, `packdeck-build`. It lets your own Claude Code or Codex, on your own AI subscription, build a skill or plugin as a Packdeck build draft. Packdeck carries the pack's text in its own code: adding it uses no network and no package manager.
 
 ```text
 packdeck add builtin:packdeck-tools
@@ -380,7 +380,7 @@ packdeck profile add "Agent tools" --pack builtin:packdeck-tools
 packdeck on "Agent tools"
 ```
 
-The pack is then on like any other profile's, and the agents load `packdeck-build` once they reload.
+The pack is then on like any other profile's, and Claude Code and Codex load `packdeck-build` once they reload. Packdeck does not deliver it to Antigravity.
 
 - Adding it again leaves an up-to-date copy alone and replaces a copy an older Packdeck added; turn its profile off and on to load the new text.
 - Grok Build gets the skill through a switched-on profile that holds it, like Claude Code does.
@@ -443,11 +443,11 @@ This mark keeps an agent from saving its own draft as one of its ordinary steps;
 
 ## Plugin parts
 
-A profile that holds a pack whole also carries the pack's plugin parts. One generated plugin folder serves every agent, and each agent reads the parts it knows:
+A profile that holds a pack whole also carries the pack's plugin parts. Packdeck delivers its generated plugin to Claude Code, Codex and Grok Build, but not Antigravity:
 
-- Commands go to Claude Code as commands; Codex and Antigravity get each command as a skill.
-- Subagents go to Claude Code, Antigravity and Grok Build.
-- Hooks and tool servers go to Claude Code, Codex, Antigravity and Grok Build only after their own yes, typed in a terminal with `packdeck parts allow <part-id>`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts, so a change to any of them needs a new yes.
+- Commands go to Claude Code as commands; Codex gets each command as a skill.
+- Subagents go to Claude Code and Grok Build.
+- Hooks and tool servers go to Claude Code, Codex and Grok Build only after their own yes, typed in a terminal with `packdeck parts allow <part-id>`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts, so a change to any of them needs a new yes.
 - Packdeck refuses a part that starts through a package runner or runs a program that is neither inside the pack nor installed on this computer.
 
 A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify.
@@ -535,7 +535,6 @@ A tool server started through a package runner such as `npx` or `uvx` is listed 
 3. **Packdeck sends it and applies the reply.**
    - On Codex and Grok Build, Packdeck makes one streamed call with no tools, with the built-in Send prompt as its system prompt.
    - On Claude Code, it starts the program you installed once for one prompt, with its tools off.
-   - On Antigravity, it starts the program you installed for one prompt and stops the Send at the first tool the program reports using.
    - The reply goes through the same step as a pasted one: `validate` for a mix, build or fix reply and `check --review` for a review reply.
    - Packdeck first renders the request again, so a reply is applied only while the draft still shows the request it answers; a reply refused there changes nothing.
 
@@ -550,11 +549,11 @@ A Send is limited to ten minutes, and each reply to the size its paste step take
 | Codex | Your ChatGPT plan, through `chatgpt.com/backend-api/codex/responses` | `gpt-6.1-terra` |
 | Grok Build | Your SuperGrok or X plan, through `api.x.ai/v1/responses` | `grok-4.7` |
 | Claude Code | Your Claude plan, through the Claude Code program you installed and its own sign-in | `sonnet` |
-| Antigravity | Your Google AI plan, through the Antigravity program you installed (`agy acp`); builds, fixes and mixes, never reviews | The program's own |
 
 - `--model` asks for another model on the same route.
 - The Codex and Grok Build routes are off until you connect an account with Packdeck's own sign-in.
-- The Claude Code and Antigravity routes use the sign-in of the program you installed.
+- The Claude Code route uses the sign-in of the program you installed.
+- Antigravity Send and sign-in checks are disabled. Existing local files, drafts, history and sign-in data are retained.
 - There is no paid fallback.
 - Packdeck never reads the Codex or Grok programs' logins, `~/.pi`, or API-key variables such as `OPENAI_API_KEY` or `XAI_API_KEY`.
 
@@ -564,11 +563,10 @@ A Send is limited to ten minutes, and each reply to the size its paste step take
 | --- | --- |
 | `packdeck account connect codex` | Signs in to ChatGPT the way the Codex program does, through the browser |
 | `packdeck account connect grok` | Signs in to xAI with a device code |
-| `packdeck account connect antigravity` | Checks the installed Antigravity program's sign-in, and runs its own sign-in if needed |
 | `packdeck account list` | Shows each connected account's email and expiry, never a token |
 | `packdeck account disconnect <id>` | Removes a connected account |
 
-[AI routes and Send in detail](docs/ai-routes.md) covers each sign-in, where accounts are kept, and exactly how the Antigravity and Claude Code programs are run.
+[AI routes and Send in detail](docs/ai-routes.md) covers each sign-in, where accounts are kept, and exactly how the Claude Code program is run.
 
 ## Homes
 
@@ -583,14 +581,14 @@ These variables point Packdeck at other folders:
 | Accounts | `PACKDECK_ACCOUNTS_HOME` |
 
 - Packdeck changes the home passed to Claude Code commands only when you set `PACKDECK_CLAUDE_HOME`. Codex's plugin install and removal, the only Codex commands Packdeck runs, always run with `CODEX_HOME` set to the Codex home whose settings Packdeck wrote, as that home resolves, whether or not `PACKDECK_CODEX_HOME` is set.
-- `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits, not the `agy` executable’s home, so while it points anywhere but the Antigravity home under your home folder, Packdeck does not run `agy` and reports each command it left out as a failure.
+- `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits. Packdeck does not run `agy`; existing copies may remain active.
 - `PACKDECK_GROK_HOME` (or `GROK_HOME`) selects the Grok home: its `skills` folder is scanned, its `plugins` folder receives the profile plugins and its `config.toml` is edited. `PACKDECK_PI_HOME` (or `PI_CODING_AGENT_DIR`) selects Pi's agent folder.
 - Extra folders added in Settings are stored in `customSkillRoots` and scanned alongside the built-in harness folders.
 - Use `PACKDECK_REGISTER_CLI=0` to apply settings without invoking the agents.
 
 ### Command time limits
 
-Each `git` command Packdeck runs to add a GitHub pack, and each `claude`, `codex` or `agy` plugin command it runs when it applies or restores settings, is stopped after five minutes and reported as a failure.
+Each `git` command Packdeck runs to add a GitHub pack, and each `claude` or `codex` plugin command it runs when it applies or restores settings, is stopped after five minutes and reported as a failure.
 
 - `PACKDECK_COMMAND_TIMEOUT_MS` sets another limit as a whole number of milliseconds above zero; any other value stops Packdeck with an error before it does anything.
 - `packdeck stage import` keeps its own two-minute limit for its git commands.
@@ -608,7 +606,7 @@ Packdeck switches an installed plugin in Claude Code, Codex, and Antigravity whe
 - Turning it off restores the previous installed-plugin setting in Claude Code, Codex, and Antigravity when no whole-pack profile still manages it.
 - Removing a profile member also restores that setting when no profile still switches the pack; a JSON setting changed since Packdeck wrote it is left alone.
 
-These ask Claude Code and Antigravity to enable or disable plugins: turning a profile on or off, adding a skill to a profile that is on, removing a profile member, switching a skill, and setting `single-skill-switch`.
+These ask Claude Code to enable or disable plugins; Packdeck does not run Antigravity commands: turning a profile on or off, adding a skill to a profile that is on, removing a profile member, switching a skill, and setting `single-skill-switch`.
 
 For Codex:
 
