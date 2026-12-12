@@ -212,7 +212,9 @@ const AllSkills = React.memo(function AllSkills({ search, setSearch }: { search:
       {selected.size > 0 ? <BatchToolbar selected={selected} catalog={catalog} filtered={filtered} /> : null}
       <SkillResults
         catalog={catalog} items={filtered} filters={filters} selected={selected} grid={state.skillsLayout === "grid"}
-        readerKey={state.reader?.key} busy={state.busy && !state.reader}
+        readerKey={state.reader?.key}
+        // The inspector is modal. Its reads leave covered controls alone, and run also rejects concurrent writes.
+        busy={state.busy && !state.reader}
         set={set} latestActions={latestActions} labels={labels} wantMany={wantMany} generation={generation}
       >
         {!filtered.length ? (
@@ -240,7 +242,6 @@ type ResultsProps = Pick<Panel, "set" | "latestActions" | "labels" | "wantMany" 
 const SkillResults = React.memo(function SkillResults({
   catalog, items, filters, selected, grid, readerKey, busy, set, latestActions, labels, wantMany, generation, children,
 }: ResultsProps) {
-  // The inspector is modal. Its reads leave covered controls alone, and run also rejects concurrent writes.
   const { ref, measure, rows, count, columns, height, stride, total, switchWidth } = useVirtualRows(catalog, items, grid, filters, labels, readerKey)
   React.useLayoutEffect(() => {
     const mounted = rows.flatMap((row) => items.slice(row * columns, (row + 1) * columns))
