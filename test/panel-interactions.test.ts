@@ -2112,3 +2112,40 @@ test('a notice a background read adds while an action runs stays beside the acti
   assert.ok(shown.includes('.plugin-kept-2') && shown.includes('.plugin-kept-1'), shown);
   assert.ok(shown.indexOf('.plugin-kept-2') < shown.indexOf('.plugin-kept-1'), shown);
 });
+
+// The Agent manifest preview must precede Apply; both the skill source and its switch use the saved Agent identity.
+test('Agent manifest preview and skill cards show the selected name and image', async t => {
+  const { dir, doc, button, nav, until, type, service } = await setup(t, undefined, (dir) => ({
+    homes: { userHome: dir, packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] },
+  }));
+  fs.cpSync(path.join(fixtures, 'matt/skills/tdd'), path.join(dir, '.deepseek/skills/tdd'), { recursive: true });
+  const logo = `data:image/png;base64,${fs.readFileSync(path.join(root, 'desktop/assets/icon-256.png')).toString('base64')}`;
+  const manifest = { id: 'deepseek', name: 'DeepSeek Harness', skills: [{ path: '~/.deepseek/skills', switch: 'quarantine' }], reload: 'open a fresh session', logo };
+  nav('plugins');
+  await until('the list is drawn', () => doc.querySelector('[data-plugin="agent:claude"]'));
+  button('Paste a change set').click();
+  await until('the paste box opens', () => doc.querySelector('textarea[aria-label="Change set"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Change set"]')!, JSON.stringify({ operations: [{ op: 'add', id: 'agent:deepseek', manifest }] }));
+  button('Review set').click();
+  await until('the preview shows the discovered skill', () => doc.querySelector('[data-testid=change-card] ul li')?.textContent === 'tdd');
+  assert.equal(doc.querySelector('[data-testid=change-card] img')?.getAttribute('src'), logo);
+  assert.equal(service.harnesses().some(({ id }) => id === 'deepseek'), false);
+  button('Apply').click();
+  await until('the Agent is in Plugins', () => doc.querySelector('[data-plugin="agent:deepseek"] img'));
+  nav('installed');
+  await until('the skill cards are drawn', () => doc.querySelector('.skill-card'));
+  const control = doc.querySelector('button[aria-label^="Toggle tdd for DeepSeek Harness:"]');
+  assert.ok(control);
+  assert.equal(control.querySelector('img')?.getAttribute('src'), logo);
+  const source = control.closest('.skill-card')?.querySelector('[title="DeepSeek Harness"]');
+  assert.equal(source?.textContent, 'DeepSeek Harness');
+  assert.equal(source?.querySelector('img')?.getAttribute('src'), logo);
+  nav('plugins');
+  await until('the saved Agent can be removed', () => doc.querySelector('[data-plugin="agent:deepseek"] img'));
+  button('Remove DeepSeek Harness').click();
+  await until('the removal preview is ready', () => doc.querySelector('[data-testid=change-card] li')?.textContent?.includes('keep its files'));
+  button('Apply').click();
+  await until('the Agent is no longer listed', () => !doc.querySelector('[data-plugin="agent:deepseek"]'));
+  assert.equal(doc.querySelector('[role=complementary]')?.textContent?.includes('DeepSeek Harness'), false);
+  assert.ok(fs.existsSync(path.join(dir, '.deepseek/skills/tdd/SKILL.md')));
+});

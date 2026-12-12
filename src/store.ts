@@ -4,7 +4,7 @@ import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { encodePackId, harnessesForRoot, libraryRoot, packDir, reachedThroughLink, skillLinkName } from "./paths.ts";
 import { discoverSkills } from "./skills.ts";
-import { replacePluginPath } from "./plugin-writes.ts";
+import { ensurePluginDirectory, pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 export { removeTree } from "./remove-tree.ts";
@@ -610,52 +610,59 @@ export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
     }
   }
   const found: SkillRecord[] = [];
-  for (const root of homes.skillRoots) {
-    const packId = `installed:${root.id}`;
-    const harnesses = root.harnesses ?? harnessesForRoot(root.id);
-    const onDisk = discoverSkills(root.path, packId, INSTALLED_AUTHOR, true, undefined, {
-      rootId: root.id,
-      systemRoot: root.system,
-      harnesses,
-    });
-    const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
-    const quarantinedForRoot: SkillRecord[] = quarantine
-      .filter((entry) => entry.rootId === root.id && !seenRel.has(entry.relativePath))
-      .map((entry) => ({
-        packId,
-        name: entry.name,
-        author: INSTALLED_AUTHOR,
-        directory: entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : entry.quarantinePath,
-        rootId: entry.rootId,
-        relativePath: entry.relativePath,
-        folderName: path.basename(entry.relativePath),
-        isSymlink: entry.isSymlink,
-        ...(entry.symlinkTarget ? { symlinkTarget: entry.symlinkTarget } : {}),
-        harnesses,
-      }));
-    const skills = [...onDisk, ...quarantinedForRoot].sort(
-      (left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory),
-    );
-    found.push(...skills);
-    if (skills.length === 0 && !referenced.has(packId)) {
-      const dir = packDir(home, packId);
-      if (fs.existsSync(dir)) removeTree(dir, true);
-      continue;
-    }
-    const pack: PackRecord = {
-      id: packId,
-      source: root.path,
-      author: INSTALLED_AUTHOR,
-      commit: null,
-      branch: null,
-      defaultBranch: null,
-      skills,
-      installedPluginNames: [],
-      origin: "installed",
-    };
-    savePack(home, pack);
-  }
+  for (const root of homes.skillRoots) found.push(...scanRoot(home, root, referenced, quarantine));
   return found;
+}
+
+export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home)): SkillRecord[] {
+  const packId = `installed:${root.id}`;
+  const harnesses = root.harnesses ?? harnessesForRoot(root.id);
+  const onDisk = discoverSkills(root.path, packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
+    rootId: root.id,
+    systemRoot: root.system,
+    harnesses,
+  });
+  const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
+  const quarantinedForRoot: SkillRecord[] = quarantine
+    .filter((entry) => entry.rootId === root.id && !seenRel.has(entry.relativePath))
+    .map((entry) => ({
+      packId,
+      name: entry.name,
+      author: INSTALLED_AUTHOR,
+      directory: entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : entry.quarantinePath,
+      rootId: entry.rootId,
+      relativePath: entry.relativePath,
+      folderName: path.basename(entry.relativePath),
+      isSymlink: entry.isSymlink,
+      ...(entry.symlinkTarget ? { symlinkTarget: entry.symlinkTarget } : {}),
+      harnesses,
+    }));
+  const skills = [...onDisk, ...quarantinedForRoot].sort(
+    (left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory),
+  );
+
+  if (skills.length === 0 && !referenced.has(packId)) {
+    const dir = packDir(home, packId);
+    if (pluginWriteActive()) {
+      const file = path.join(dir, "pack.json");
+      if (fs.existsSync(file)) replacePluginPath(file);
+    } else if (fs.existsSync(dir)) removeTree(dir, true);
+    return [];
+  }
+  const pack: PackRecord = {
+    id: packId,
+    source: root.path,
+    author: INSTALLED_AUTHOR,
+    commit: null,
+    branch: null,
+    defaultBranch: null,
+    skills,
+    installedPluginNames: [],
+    origin: "installed",
+  };
+  if (pluginWriteActive()) ensurePluginDirectory(packDir(home, packId));
+  savePack(home, pack);
+  return skills;
 }
 
 // With within, a copy reached through a link from its pack's boundary is never read to compare duplicates; it

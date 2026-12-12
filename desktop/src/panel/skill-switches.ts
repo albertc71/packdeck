@@ -1,6 +1,7 @@
 import type { HarnessId, Skill, Snapshot } from "./model"
+import { HARNESSES } from "../../../src/harness-registry.ts"
 
-export const LIBRARY_AGENTS: HarnessId[] = ["claude", "codex", "antigravity", "grok"]
+export const LIBRARY_AGENTS = HARNESSES.filter((agent) => agent.profile !== "none").map((agent) => agent.id)
 
 const folderOf = (skill: Pick<Skill, "name" | "relativePath" | "folderName">) =>
   skill.folderName ?? skill.relativePath?.split(/[\\/]/).filter(Boolean).pop() ?? skill.name
@@ -11,6 +12,7 @@ export type SkillAgents = { packId: string; name: string; agents: HarnessId[] }
 export type Reached = SkillAgents & { copies: string[] }
 
 export type SwitchIndex = {
+  agents: HarnessId[]
   (pack: string, name: string, harness?: HarnessId, relativePath?: string): boolean
   // Agents a library switch asked to switch this skill off for that the engine kept on, and whose settings leave it on.
   kept: (pack: string, name: string) => HarnessId[]
@@ -72,6 +74,7 @@ function bySkill<T extends Holder>(entries: Array<{ skill: T; agent: HarnessId; 
 //   Switching the library skill on takes out an entry Packdeck wrote, never one it did not (grokSettings).
 // A lookup without a path stands for the first copy of that name in the pack, as the inspector opens it.
 export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
+  const active = LIBRARY_AGENTS.filter((id) => !data?.pluginsOff?.includes(`agent:${id}`))
   const installed = new Map<string, Map<string, boolean>>()
   for (const item of data?.installed ?? []) {
     if (!item.packId.startsWith("installed:")) continue
@@ -111,7 +114,7 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
     const key = identity(item.packId, item.name)
     const holder = { packId: item.packId, name: item.name, ...(item.relativePath ? { path: item.relativePath } : {}) }
     if (!library && !item.harness) installedOff.set(key, [...(installedOff.get(key) ?? []), item.relativePath])
-    const targets = item.harness ? [item.harness] : library ? LIBRARY_AGENTS : [...(settingsAgents.get(item.packId) ?? [])]
+    const targets = item.harness ? [item.harness] : library ? active : [...(settingsAgents.get(item.packId) ?? [])]
     if (targets.includes("claude")) addHolder(offBy.claude, item.name, holder)
     if (targets.includes("grok")) {
       if (library && grokReads.has(item.name)) heldGrok.add(item.name)
@@ -173,7 +176,7 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
     if (harness) return !off.get(harness)?.length && !(harness === "grok" && grokSettingsOff(pack, name))
     // The main switch shows Packdeck's own switch: on while some agent has the skill on that no switch asked to turn
     // off, so an agent the engine kept on does not hold it on.
-    return LIBRARY_AGENTS.some((agent) => !off.get(agent)?.length && !(agent === "grok" && grokOff))
+    return active.some((agent) => !off.get(agent)?.length && !(agent === "grok" && grokOff))
   }
 
   const offElsewhere = (pack: string, name: string, relativePath?: string, cleared?: (holder: Holder, agent: HarnessId) => boolean) =>
@@ -199,5 +202,5 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
     return bySkill(reached)
   }
 
-  return Object.assign(lookup, { kept, grokSettingsOff, offElsewhere, reach })
+  return Object.assign(lookup, { agents: active, kept, grokSettingsOff, offElsewhere, reach })
 }

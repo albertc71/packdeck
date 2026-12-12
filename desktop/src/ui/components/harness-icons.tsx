@@ -1,50 +1,40 @@
 import * as React from "react"
 import { cn } from "cn"
-import { SquareTerminalIcon } from "lucide-react"
+import { HARNESSES, type HarnessSpec } from "../../../../src/harness-registry"
 
-export type HarnessIconKey =
-  | "claude"
-  | "codex"
-  | "antigravity"
-  | "gemini"
-  | "grok"
-  | "agents"
-  | "cursor"
-  | "cursor-system"
-  | "pi"
-  | "copilot"
-  | "kimi"
-  | "opencode"
-  | "custom"
+export type HarnessIconKey = string
+export type AgentIdentity = Pick<HarnessSpec, "id" | "display" | "short" | "own" | "manifest" | "mark" | "logo" | "reload" | "profile">
+const defaults = HARNESSES.filter((agent) => agent.id !== "custom")
+export const AgentContext = React.createContext<AgentIdentity[]>(defaults)
+export const useAgents = () => React.useContext(AgentContext)
 
-export function harnessIconKeyFromPackId(packId: string): HarnessIconKey | null {
+export function harnessIconKeyFromPackId(packId: string, agents: AgentIdentity[] = defaults): string | null {
   if (!packId.startsWith("installed:")) return null
-  const rootId = packId.slice("installed:".length)
-  if (rootId === "kimi-code") return "kimi"
-  if (rootId === "config-agents") return "agents"
-  if (rootId === "copilot" || rootId === "kimi" || rootId === "opencode") return rootId
-  if (rootId === "claude" || rootId === "codex" || rootId === "gemini" || rootId === "grok" || rootId === "agents" || rootId === "cursor" || rootId === "cursor-system" || rootId === "pi") {
-    return rootId
-  }
-  return "custom"
+  const id = packId.slice("installed:".length)
+  if (id === "agents" || id === "config-agents") return "agents"
+  return agents.find((agent) => agent.own.includes(id))?.id ?? "custom"
 }
 
-export function HarnessIcon({
-  harness,
-  packId,
-  className,
-}: {
-  harness?: HarnessIconKey
-  packId?: string
-  className?: string
-}) {
-  const key = harness ?? (packId ? harnessIconKeyFromPackId(packId) : null) ?? "custom"
+export function AgentImage({ name, logo, className }: { name: string; logo?: string; className?: string }) {
+  const [failed, setFailed] = React.useState<string>()
+  if (logo && logo !== failed) {
+    return <img alt="" aria-hidden="true" className={cn("size-4 shrink-0 rounded-sm object-contain", className)} src={logo} onError={() => setFailed(logo)} />
+  }
+  return <span aria-hidden="true" className={cn("inline-grid size-4 shrink-0 place-items-center rounded-sm bg-brand-soft text-[10px] leading-none font-semibold text-brand-foreground", className)}>{Array.from(name.trim())[0]?.toUpperCase()}</span>
+}
+
+export function HarnessIcon({ harness, packId, className }: { harness?: string; packId?: string; className?: string }) {
+  const agents = useAgents()
+  const id = harness ?? harnessIconKeyFromPackId(packId ?? "", agents)
+  const agent = agents.find((item) => item.id === id)
+  if (agent && !agent.mark) return <AgentImage name={agent.display} logo={agent.logo} className={className} />
+  return <BrandMark name={agent?.mark ?? (id === "agents" ? "agents" : "custom")} className={className} />
+}
+
+// Only the packaged drawings use inline SVG. An Agent's own logo is always a decoded image.
+function BrandMark({ name: key, className }: { name: string; className?: string }) {
   const gradId = React.useId()
   const base = cn("size-4 shrink-0", className)
-
-  if (key === "copilot" || key === "kimi" || key === "opencode") {
-    return <SquareTerminalIcon className={base} aria-hidden="true" />
-  }
 
   if (key === "claude") {
     return (
@@ -63,7 +53,7 @@ export function HarnessIcon({
     )
   }
 
-  if (key === "antigravity" || key === "gemini") {
+  if (key === "antigravity") {
     return (
       <svg viewBox="0 0 28 28" fill="none" aria-hidden="true" className={base}>
         <path
@@ -102,7 +92,7 @@ export function HarnessIcon({
     )
   }
 
-  if (key === "cursor" || key === "cursor-system") {
+  if (key === "cursor") {
     return (
       <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={base}>
         <path d="M11.925 24c.542 0 1.076-.14 1.548-.41l7.958-4.588c.95-.548 1.535-1.561 1.535-2.658V7.656c0-1.097-.585-2.11-1.535-2.658L13.473.41A3.11 3.11 0 0011.925 0c-.542 0-1.076.14-1.548.41L2.419 4.998C1.469 5.546.884 6.559.884 7.656v8.688c0 1.097.585 2.11 1.535 2.658l7.958 4.588c.472.27 1.006.41 1.548.41zm0-2.062V12l8.976-5.176-8.976 15.114z" />

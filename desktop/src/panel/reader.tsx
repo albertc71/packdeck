@@ -14,7 +14,6 @@ import {
   frontMatter,
   grokOnly,
   agentList,
-  HARNESS_LABELS,
   inProfile,
   installedPackInfo,
   packName,
@@ -26,7 +25,6 @@ import {
 } from "./model"
 import { usePanel, type InspectorTab } from "./panel-state"
 import { Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
-import { LIBRARY_AGENTS } from "./skill-switches"
 
 // Inline Markdown: code, bold, italic, and links shown as text with their address, since the panel opens no pages.
 function inline(value: string): React.ReactNode[] {
@@ -108,6 +106,7 @@ const TABS: Array<[InspectorTab, string]> = [
 const DRAFT_TABS: InspectorTab[] = ["rendered", "raw", "files"]
 
 export function Reader() {
+  const { labels } = usePanel()
   const { state, set, packFor, installed, tags, target, memberSkills, enabled, profiles, actions } = usePanel()
   const r = state.reader
   const [tagDraft, setTagDraft] = React.useState("")
@@ -136,7 +135,7 @@ export function Reader() {
   const raw = state.inspectorTab === "raw" || !isMarkdown
   const holders = profiles.filter((q) => inProfile(q, r.pack, r.skill))
   const override = state.data?.switches.find((item) => item.packId === r.pack && item.name === r.skill && (!item.relativePath || item.relativePath === r.relativePath))
-  const offFor = LIBRARY_AGENTS.filter((agent) => !enabled(r.pack, r.skill, agent, r.relativePath))
+  const offFor = enabled.agents.filter((agent) => !enabled(r.pack, r.skill, agent, r.relativePath))
   const installedMatch = installed.find((item) => item.packId === r.pack && item.name === r.skill && (!r.relativePath || item.relativePath === r.relativePath))
   const packSkillRel = p?.skills.find((s) => s.name === r.skill)?.relativePath
   const key = r.key ?? installedMatch?.key ?? skillTagKey(r.pack, r.skill, r.relativePath ?? packSkillRel)
@@ -144,7 +143,7 @@ export function Reader() {
   const allLibraryTags = [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b))
   const info = p ? installedPackInfo(p) : null
   const librarySkill = Boolean(p && !r.draft && !p.libraryOnly && !p.id.startsWith("installed:"))
-  const reach = librarySkill ? enabled.reach(r.pack, r.skill, LIBRARY_AGENTS, !enabled(r.pack, r.skill, undefined, r.relativePath)) : []
+  const reach = librarySkill ? enabled.reach(r.pack, r.skill, enabled.agents, !enabled(r.pack, r.skill, undefined, r.relativePath)) : []
   const kept = librarySkill ? enabled.kept(r.pack, r.skill) : []
   const grokSettings = librarySkill ? enabled.grokSettingsOff(r.pack, r.skill) : undefined
   const elsewhere = librarySkill ? enabled.offElsewhere(r.pack, r.skill, r.relativePath) : []
@@ -304,7 +303,7 @@ export function Reader() {
                 {installedMatch ? (
                   <div className="flex flex-col gap-1.5">
                     {installedMatch.states.map((st) => {
-                      const label = HARNESS_LABELS[st.harness] ?? st.harness
+                      const label = labels[st.harness] ?? st.harness
                       const isOn = st.status === "on" || st.status === "custom-external"
                       return (
                         <div key={st.harness} className="flex items-center gap-2.5 rounded-lg border bg-card px-3 py-2">
@@ -334,8 +333,8 @@ export function Reader() {
                     <div className="inspector-override-status font-medium text-foreground">
                       {grok
                         ? "Grok Build: switched in its config.toml"
-                        : offFor.length === LIBRARY_AGENTS.length ? "Packdeck switched it off"
-                        : offFor.length ? `Off for ${offFor.map((id) => HARNESS_LABELS[id]).join(", ")}. Profiles decide for other agents.`
+                        : offFor.length === enabled.agents.length ? "Packdeck switched it off"
+                        : offFor.length ? `Off for ${offFor.map((id) => labels[id]).join(", ")}. Profiles decide for other agents.`
                         : override?.enabled ? "Packdeck switched it on"
                         : override && kept.length ? "Packdeck's switch is not applied: profiles decide"
                         : "No Packdeck switch: profiles decide"}

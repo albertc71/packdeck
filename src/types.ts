@@ -1,4 +1,4 @@
-export type HarnessId = AgentId | "cursor" | "pi" | "copilot" | "kimi" | "opencode" | "custom";
+export type HarnessId = string;
 
 export interface SkillRecord {
   packId: string;
@@ -74,6 +74,8 @@ export interface HarnessSkillState {
 }
 
 export interface QuarantineEntry {
+  // Removing one reader of a shared folder must not turn another reader’s skills back on.
+  harness?: HarnessId;
   id: string;
   rootId: string;
   packId: string;
@@ -131,10 +133,14 @@ export interface SkillRoot {
   harnesses?: HarnessId[];
   configHarnesses?: HarnessId[];
   custom?: boolean;
+  manifest?: boolean;
   system?: boolean;
 }
 
 export interface Homes {
+  userHome?: string;
+  inactiveAgents?: string[];
+  agentNames?: Map<HarnessId, string>;
   packdeck: string;
   claude: string;
   codex: string;

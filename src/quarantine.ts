@@ -14,6 +14,7 @@ export function quarantineSkill(
   skill: SkillRecord,
   allSkills: SkillRecord[],
   allowRoots: string[],
+  harness?: string,
 ): QuarantineEntry {
   if (skill.system) {
     throw new PackdeckError(`Built-in system skill ${skill.name} cannot be quarantined`);
@@ -56,6 +57,7 @@ export function quarantineSkill(
   const sha256 = hashSkill(skill.directory);
   const entry: QuarantineEntry = {
     id: `${skill.packId}:${rel}`,
+    ...(harness ? { harness } : {}),
     rootId,
     packId: skill.packId,
     relativePath: rel,

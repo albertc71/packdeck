@@ -5,6 +5,7 @@ import { assertCommandsStopped } from "./command-records.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
+import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { readersOfRoot } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
@@ -15,12 +16,10 @@ import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, editTomlStringArray, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
-export const EFFECTS = [
-  "Claude Code: run /reload-plugins",
-  "Codex: start a new session",
-  "Antigravity: start a new conversation",
-];
-export const GROK_EFFECT = "Grok Build: start a new session";
+const active = (homes: Homes, spec: HarnessSpec) => !homes.inactiveAgents?.includes(spec.id);
+const profileAgents = HARNESSES.filter((spec) => spec.profile !== "none" && spec.profile !== "grok-copy");
+export const EFFECTS = profileAgents.map(reloadLine);
+export const GROK_EFFECT = reloadLine(HARNESSES.find((spec) => spec.profile === "grok-copy")!);
 
 const writes = Symbol("agent settings writes");
 // confirm is the check the write passed just before it, run again before the write is undone, so rollback writes a
@@ -138,7 +137,7 @@ export function apply(
       grok.notices.push(`Packdeck could not remove a Grok Build plugin folder it set aside: ${errorMessage(settleError)}`);
     }
   }
-  const report: ApplyReport = { clashes: clashes(home, profiles), effects: [...EFFECTS, ...(grok.changed ? [GROK_EFFECT] : []), ...notices, ...foreignNotices, ...grok.notices], commands: [] };
+  const report: ApplyReport = { clashes: clashes(home, profiles), effects: [...profileAgents.filter((spec) => active(options.homes, spec)).map(reloadLine), ...(grok.changed ? [GROK_EFFECT] : []), ...notices, ...foreignNotices, ...grok.notices], commands: [] };
   const audit = (final = false) => report.effects.push(...stillActive(home, options.homes,
     final ? loadApprovals(home) : approvals, final ? undefined : inventory, final ? loadProfiles(home) : profiles));
   const { runner } = options;
@@ -159,8 +158,11 @@ export function apply(
       if (deferred) guard();
       const written = new Set(profiles.map((profile) => JSON.stringify(profile)));
       const ready = deferred ? loadProfiles(home).filter((profile) => written.has(JSON.stringify(profile))) : profiles;
-      report.commands.push(...registerCodex(codexPlace, state, runner, ready, singleSkillSwitch, notices, options.allowRoots, marketplace, save));
-      report.commands.push(...registerWithAgents(runner, marketplace, ready, state.takeovers, singleSkillSwitch));
+      for (const spec of [...profileAgents].reverse()) {
+        if (!active(options.homes, spec)) continue;
+        if (spec.profile === "codex-marketplace") report.commands.push(...registerCodex(codexPlace, state, runner, ready, singleSkillSwitch, notices, options.allowRoots, marketplace, save));
+        if (spec.profile === "claude-marketplace") report.commands.push(...registerWithAgents(runner, marketplace, ready, state.takeovers, singleSkillSwitch));
+      }
       rememberHomes(state, options.homes);
       if (!deferred) save();
     };
@@ -591,7 +593,13 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         continue;
       }
       // A journal holding Codex installs is Codex's by its own verified record, whatever the Codex home leads to now.
-      const codexJournal = journal.codexInstalls !== undefined || sameFile(journal.path, path.join(options.homes.codex, "config.toml"));
+      // Recovery uses the original contracts, including Agents later removed from the scan list.
+      const ownsCopies = (profile: HarnessSpec["profile"]) => HARNESSES.some((spec) => {
+        if (spec.restore !== "journal-and-copies" || spec.profile !== profile || !spec.settings) return false;
+        const folder = options.homes[spec.settings.home];
+        return folder !== undefined && sameFile(journal.path, path.join(folder, spec.settings.file));
+      });
+      const codexJournal = journal.codexInstalls !== undefined || ownsCopies("codex-marketplace");
       const kept = codexJournal ? keptCodexTables(path.dirname(journal.path), journal, deferred) : [];
       const antigravityHome = path.basename(journal.path) === "config.json" ? path.dirname(journal.path) : null;
       const read = fs.readFileSync(journal.path, "utf8");
@@ -600,7 +608,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       const listRestored = new Set<string>();
       // A plugin's activation in Grok's settings is undone only while the folder at its name is still the one Packdeck
       // published or is gone; one that is another folder keeps its setting, and so does the list holding it.
-      const grokJournal = sameFile(journal.path, grokConfigFile(options));
+      const grokJournal = ownsCopies("grok-copy");
       const foreign = new Set<string>();
       if (grokJournal) {
         for (const entry of journal.entries) {
@@ -760,10 +768,11 @@ export function profileSettingsFiles(homes: Homes): { file: string; agent?: "cod
 
 // The change-set checker can preview several edits before any are written. Keep the simulated texts and journal
 // together so a later operation reads what an earlier one would have written, never a file made by Check.
-export function profileSettingsChecker(home: string, options: ApplyOptions, switches: SkillSwitch[]) {
+export function profileSettingsChecker(home: string, base: ApplyOptions, switches: SkillSwitch[]) {
   let journal: StateFile | undefined;
   let texts = new Map<string, string>();
-  return (profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): void => {
+  return (homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): void => {
+    const options = { ...base, homes };
     assertCommandsStopped(home, { readOnly: true });
     for (const { file } of profileSettingsFiles(options.homes)) settingsPlace(file, options.allowRoots);
     const state = journal === undefined ? loadState(home) : structuredClone(journal);
@@ -2688,6 +2697,7 @@ function releasePlugins(
 ): { command: string; id: string; enabled: boolean }[] {
   const commands: { command: string; id: string; enabled: boolean }[] = [];
   for (const taken of takeovers) {
+    if (homes.inactiveAgents?.includes(taken.agent)) continue;
     const before = desiredPlugins(taken.agent, previousProfiles, takeovers, previousSingleSkillSwitch);
     const after = desiredPlugins(taken.agent, profiles, takeovers, singleSkillSwitch);
     if (!before.has(taken.pluginId) || after.has(taken.pluginId)) continue;
@@ -3200,97 +3210,107 @@ function writeAgentSettings(
   // Absent when a whole-set check only drafts the settings: Grok Build publishes plugin folders on disk, which a check never does.
   grok?: GrokChanges,
 ): string {
-  const claudeSettings = path.join(options.homes.claude, "settings.json");
-  const codex = path.join(options.homes.codex, "config.toml");
-  const gemini = path.join(options.homes.gemini, "config.json");
-  const geminiSkills = path.join(options.homes.gemini, "skills.json");
   const routed = routeSwitches(switches, packs, options.homes);
   grok?.notices.push(...routed.grok.held.map((name) => `Packdeck did not switch ${name} off for Grok Build: another skill with that name is in a folder Grok Build reads, and Grok Build's switch is by name`));
 
-  edit(claudeSettings, (text, place) => {
-    let next = rememberClaudeMarketplace(state, place, text, marketplace);
-    for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers, singleSkillSwitch)) {
-      next = rememberJsonKey(state, place, next, ["enabledPlugins"], id, enabled);
-    }
-    for (const name of routed.claude.off) next = rememberJsonKey(state, place, next, ["skillOverrides"], name, "off");
-    for (const name of routed.claude.on) next = restoreClaudeOverride(state, place, next, name);
-    return next;
-  });
-
-  const codexPlace = edit(codex, (text, place) => {
-    let next = rememberTomlTable(state, place, text, CODEX_MARKETPLACE, codexMarketplace(marketplace));
-    for (const [id, enabled] of desiredPlugins("codex", profiles, takeovers, singleSkillSwitch)) {
-      next = rememberTomlTable(state, place, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
-    }
-    for (const { skillMd, enabled } of routed.codex) {
-      if (!enabled) {
-        next = rememberSkillsConfig(state, place, next, skillMd, false);
-      } else {
-        next = restoreCodexSkillConfig(state, place, next, skillMd);
-      }
-    }
-    return next;
-  }, (place) => assertCodexCopiesOwned(options, state, place, profiles));
-
-  const changed: string[] = [];
-  edit(gemini, (text, place) => {
-    let next = text.trim() === "" ? "{}\n" : text;
-    for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
-      const slug = id.split("@")[0];
-      if (!mayChange(slug)) continue;
-      changed.push(slug);
-      next = rememberJsonKey(state, place, next, ["plugins"], slug, { enabled });
-    }
-    return next;
-  }, (place) => confirmAntigravity(path.dirname(place), state, changed));
-
-  if (routed.antigravity.off.length > 0 || routed.antigravity.on.length > 0) {
-    edit(geminiSkills, (text, place) => {
-      let next = text.trim() === "" ? "{}\n" : text;
-      next = rememberJsonArray(state, place, next, [], "exclude", routed.antigravity.off, routed.antigravity.on);
-      for (const folder of routed.antigravity.on) {
-        const book = state.files[place];
-        if (book) {
-          book.entries = book.entries.filter((entry) => !(entry.pointer === `jarray:exclude/${folder}` && entry.before === "absent"));
+  let codexPlace = "";
+  const editors: Record<NonNullable<HarnessSpec["settings"]>["home"], (file: string) => void> = {
+    claude: (file) => {
+      edit(file, (text, place) => {
+        let next = rememberClaudeMarketplace(state, place, text, marketplace);
+        for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers, singleSkillSwitch)) {
+          next = rememberJsonKey(state, place, next, ["enabledPlugins"], id, enabled);
         }
-      }
-      if (routed.antigravity.off.length === 0 && jsonArray(next, [], "exclude").length === 0) {
-        const book = state.files[place];
-        const excludeEntry = book?.entries.find((entry) => entry.pointer === "json:exclude");
-        if (excludeEntry?.before === "absent") {
-          next = setJsonKey(next, [], "exclude", undefined);
-          book!.entries = book!.entries.filter((entry) => entry !== excludeEntry);
+        for (const name of routed.claude.off) next = rememberJsonKey(state, place, next, ["skillOverrides"], name, "off");
+        for (const name of routed.claude.on) next = restoreClaudeOverride(state, place, next, name);
+        return next;
+      });
+    },
+    codex: (file) => {
+      codexPlace = edit(file, (text, place) => {
+        let next = rememberTomlTable(state, place, text, CODEX_MARKETPLACE, codexMarketplace(marketplace));
+        for (const [id, enabled] of desiredPlugins("codex", profiles, takeovers, singleSkillSwitch)) {
+          next = rememberTomlTable(state, place, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
         }
+        for (const { skillMd, enabled } of routed.codex) {
+          if (!enabled) {
+            next = rememberSkillsConfig(state, place, next, skillMd, false);
+          } else {
+            next = restoreCodexSkillConfig(state, place, next, skillMd);
+          }
+        }
+        return next;
+      }, (place) => assertCodexCopiesOwned(options, state, place, profiles));
+    },
+    gemini: (file) => {
+      const changed: string[] = [];
+      edit(path.join(options.homes.gemini, "config.json"), (text, place) => {
+        let next = text.trim() === "" ? "{}\n" : text;
+        for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
+          const slug = id.split("@")[0];
+          if (!mayChange(slug)) continue;
+          changed.push(slug);
+          next = rememberJsonKey(state, place, next, ["plugins"], slug, { enabled });
+        }
+        return next;
+      }, (place) => confirmAntigravity(path.dirname(place), state, changed));
+
+      if (routed.antigravity.off.length > 0 || routed.antigravity.on.length > 0) {
+        edit(file, (text, place) => {
+          let next = text.trim() === "" ? "{}\n" : text;
+          next = rememberJsonArray(state, place, next, [], "exclude", routed.antigravity.off, routed.antigravity.on);
+          for (const folder of routed.antigravity.on) {
+            const book = state.files[place];
+            if (book) {
+              book.entries = book.entries.filter((entry) => !(entry.pointer === `jarray:exclude/${folder}` && entry.before === "absent"));
+            }
+          }
+          if (routed.antigravity.off.length === 0 && jsonArray(next, [], "exclude").length === 0) {
+            const book = state.files[place];
+            const excludeEntry = book?.entries.find((entry) => entry.pointer === "json:exclude");
+            if (excludeEntry?.before === "absent") {
+              next = setJsonKey(next, [], "exclude", undefined);
+              book!.entries = book!.entries.filter((entry) => entry !== excludeEntry);
+            }
+          }
+          return next;
+        });
       }
-      return next;
-    });
-  }
-
-  // Pi switches a skill off with a "-<folder>" entry in its settings.json skills list.
-  const piSettings = options.homes.pi ? path.join(options.homes.pi, "settings.json") : null;
-  if (piSettings && (routed.pi.off.length > 0 || routed.pi.on.length > 0)) {
-    edit(piSettings, (text, place) => {
-      // The reader matches a folder however its entry is spelled, so switching on removes the spelling it matched.
-      const entries = piSkillEntries(text);
-      const spelled = (dir: string) => entries.filter((entry) => entry.startsWith("-") && normalizePath(entry.slice(1)) === normalizePath(dir));
-      const add = routed.pi.off.filter((dir) => spelled(dir).length === 0).map((dir) => `-${dir}`);
-      const remove = routed.pi.on.flatMap((dir) => [`-${dir}`, ...spelled(dir)]);
-      return rememberJsonArray(state, place, text, [], "skills", add, [...new Set(remove)], true);
-    });
-  }
-
-  // Grok Build takes part once its home exists; before then only a skill the person switched for Grok itself, never a
-  // library switch, creates its folder and config.
-  const grokHere = fs.existsSync(options.homes.grok);
-  const grokWanted = grokHere
-    ? routed.grok
-    : { ...routed.grok, off: routed.grok.off.filter((name) => !routed.grok.library.includes(name)), on: routed.grok.on.filter((name) => !routed.grok.library.includes(name)) };
-  if (grokHere || grokWanted.off.length > 0 || grokWanted.on.length > 0) {
-    // A whole-set Check has no changes to keep: it drafts Grok's settings text from what a publish or removal would list.
-    const synced = !grokHere ? { enabled: new Map<string, boolean>(), notices: [] as string[] }
-      : grok ? syncGrokPlugins(home, options, state, profiles, grok) : { enabled: draftGrokEnabled(options, state, profiles), notices: [] as string[] };
-    grok?.notices.push(...synced.notices);
-    grokSettings(edit, state, options, synced.enabled, grokWanted, grok);
+    },
+    pi: (file) => {
+      // Pi switches a skill off with a "-<folder>" entry in its settings.json skills list.
+      if (routed.pi.off.length > 0 || routed.pi.on.length > 0) {
+        edit(file, (text, place) => {
+          // The reader matches a folder however its entry is spelled, so switching on removes the spelling it matched.
+          const entries = piSkillEntries(text);
+          const spelled = (dir: string) => entries.filter((entry) => entry.startsWith("-") && normalizePath(entry.slice(1)) === normalizePath(dir));
+          const add = routed.pi.off.filter((dir) => spelled(dir).length === 0).map((dir) => `-${dir}`);
+          const remove = routed.pi.on.flatMap((dir) => [`-${dir}`, ...spelled(dir)]);
+          return rememberJsonArray(state, place, text, [], "skills", add, [...new Set(remove)], true);
+        });
+      }
+    },
+    grok: () => {
+      // Grok Build takes part once its home exists; before then only a skill the person switched for Grok itself, never a
+      // library switch, creates its folder and config.
+      const grokHere = fs.existsSync(options.homes.grok);
+      const grokWanted = grokHere
+        ? routed.grok
+        : { ...routed.grok, off: routed.grok.off.filter((name) => !routed.grok.library.includes(name)), on: routed.grok.on.filter((name) => !routed.grok.library.includes(name)) };
+      if (grokHere || grokWanted.off.length > 0 || grokWanted.on.length > 0) {
+        // A whole-set Check has no changes to keep: it drafts Grok's settings text from what a publish or removal would list.
+        const synced = !grokHere ? { enabled: new Map<string, boolean>(), notices: [] as string[] }
+          : grok ? syncGrokPlugins(home, options, state, profiles, grok) : { enabled: draftGrokEnabled(options, state, profiles), notices: [] as string[] };
+        grok?.notices.push(...synced.notices);
+        grokSettings(edit, state, options, synced.enabled, grokWanted, grok);
+      }
+    },
+  };
+  for (const spec of HARNESSES) {
+    if (!spec.settings || !active(options.homes, spec)) continue;
+    const { home: key, file } = spec.settings;
+    const directory = options.homes[key];
+    if (directory) editors[key](path.join(directory, file));
   }
   return codexPlace;
 }
@@ -4302,7 +4322,7 @@ function routeSwitches(switches: SkillSwitch[], packs: PackRecord[], homes: Home
   const agyStates = new Map<string, boolean>();
 
   for (const sw of switches) {
-    const allowed = configHarnessesForRoot(sw.packId);
+    const allowed = configHarnessesForRoot(sw.packId).filter((id) => !homes.inactiveAgents?.includes(id));
     const library = !sw.packId.startsWith("installed:");
     const targets: HarnessId[] = sw.harness ? (allowed.includes(sw.harness) ? [sw.harness] : []) : allowed;
     const records: SkillRecord[] = packs

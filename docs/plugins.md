@@ -35,7 +35,7 @@ Treat `.code-views` as private local state, not a portable backup. Approvals are
 | --- | --- | --- |
 | `core` | `core:library`, `core:journal`, `core:blockers`, `core:consent` | Locked: always on. The library and write lock, the settings journal and Restore, the blocking checks, and your yes and Save. |
 | `view` | `view:profiles`, `view:skills`, `view:studio`, `view:settings`, `view:mix-with-ai`, `view:command-palette`, `view:inspector`, `view:plugins` | The desktop app hides it: a view leaves the sidebar, Mix with AI and the command palette lose their buttons (and Ctrl+K), with AI Studio off the buttons that add a link or folder go too, since the review opens there, and with the inspector off a skill does not open. `view:plugins` is locked, since it is the way back. Restore stays reachable from the Plugins view and the command palette when Settings is off. |
-| `agent` | one per harness in `packdeck harnesses`: `agent:claude`, `agent:codex`, `agent:antigravity`, `agent:grok`, `agent:pi`, `agent:copilot`, `agent:kimi`, `agent:opencode`, `agent:cursor` | A build request no longer names that agent, a request that names it is refused, and, for the four agents the desktop sidebar lists (Claude Code, Codex, Antigravity and Grok Build), the sidebar hides it. Build requests can name Claude Code, Codex, Antigravity and Grok Build; switching another agent off only changes what the list shows. The list has no Antigravity route, and switching `agent:antigravity` never sends to it, signs in or starts `agy`. Switching skills for the agent is unchanged. |
+| `agent` | one per harness in `packdeck harnesses`, including your own Agents | Off pauses scans and switches for this reader and hides it from the sidebar. Other readers still see shared folders. Off does not reverse past settings changes; Restore remains available. Only Claude Code, Codex, Antigravity and Grok Build are build targets. Switching an Agent on cannot enable an AI route, sign in or run it. |
 | `link-source` | `github`, `git`, `archive`, `skill-file`, `skills-sh`, `well-known`, `marketplace`, `folder` | Packdeck refuses links of that kind, with the plugin's id in the message. |
 | `warning` | the 11 warnings in [built-in checks](built-in-checks.md) | A muted warning is left out of the draft's shown report and its count. `warning:hook` and `warning:tool-server` are locked, since they belong to the typed yes. |
 | `route` | `route:codex`, `route:grok`, `route:claude-code` | The route's Send is off; copy and paste still works. |
@@ -45,6 +45,34 @@ Treat `.code-views` as private local state, not a portable backup. Approvals are
 Nothing locked can be switched off, removed or changed: editing `plugins.json` by hand to unlock a record has no effect.
 
 A request that uses your edited Send system prompt shows that text separately. The Send digest covers both shown texts, so a later edit requires making and reading the request again. Copy prompt still copies only the request text.
+
+## Adding an Agent
+
+In Plugins choose **Paste a change set**, paste a proposal like this one and choose **Review set**. Replace the example folders with existing folders in your home. Omit `hooks` or `agents` if you do not use them.
+
+```json
+{
+  "title": "Add DeepSeek Harness",
+  "operations": [{
+    "op": "add",
+    "id": "agent:deepseek",
+    "manifest": {
+      "id": "deepseek",
+      "name": "DeepSeek Harness",
+      "skills": [{ "path": "~/.deepseek/skills", "switch": "quarantine" }],
+      "hooks": [{ "path": "~/.deepseek/hooks", "switch": "quarantine" }],
+      "agents": [{ "path": "~/.deepseek/agents", "switch": "quarantine" }],
+      "reload": "open a fresh session"
+    }
+  }]
+}
+```
+
+- The id is new, begins with a lowercase letter and uses up to 48 lowercase letters, digits or hyphens. Built-in ids stay reserved. Folders must be plain directories below your home, outside Packdeck's home. Use `~/` or an absolute path. Links and overlapping roots are refused; an exact existing non-system built-in skills folder may be shared.
+- A manifest is data, never a command. It records hook and agent folders without installing or running their contents. It cannot edit settings or install a profile plugin. Skill switches move folders to quarantine; this affects every reader of a shared folder. The reload hint is text only.
+- Check the list of folders and skills before **Apply**. If the folders or the list change, review the proposal again. Nothing registers on review alone.
+- A proposal can include `"logo": "https://…"` in `manifest`. Review downloads public HTTPS links only. **Choose logo** selects a local file instead, both in the preview and later on the Agent row. Packdeck accepts PNG, WebP and SVG up to 256 KiB. It rebuilds SVG from static shapes without scripts or outside references. Missing or failed images give a letter tile. Apply saves the checked image under `~/.packdeck/agents/<id>/logo`, not the link. To change one by proposal use `{"op":"set","id":"agent:deepseek","key":"logo","value":"https://…"}` in `operations`, or `null` for a letter tile.
+- **Remove** stages removal. Apply returns the Agent's quarantined skills before dropping its scans. It leaves the harness and its original files in place. A blocked destination or a profile that would lose its source stops the set. Undo on the newest set brings back the registration, logo, inventory and previous quarantine. Switching an Agent off instead keeps its registration.
 
 ## Change sets
 
@@ -62,7 +90,7 @@ A change set is a JSON file:
 }
 ```
 
-Operations are `add` (a profile, or a pack from a ready draft with `draft`), `remove`, `switch`, `set` (a prompt's `text`, or `null` to drop your copy), `add-member` and `remove-member`. A set holds at most 200 operations, and an unknown field is refused.
+Operations are `add` (an Agent with a `manifest`, a profile, or a pack from a ready draft with `draft`), `remove`, `switch`, `set` (an Agent’s `logo`, a prompt’s `text`, or `null` to drop your copy), `add-member` and `remove-member`. A set holds at most 200 operations, and an unknown field is refused.
 
 Packdeck checks the whole set before it writes anything:
 
@@ -107,7 +135,7 @@ packdeck plugins history
 packdeck plugins undo
 ```
 
-For `code:` IDs, `on` and `off` resume or pause an existing approval without a change set. For other IDs they apply a set of one switch. `check` prints the checked set and exits with 1 when it is refused. Change set files over 512 KB are refused.
+For `code:` IDs, `on` and `off` resume or pause an existing approval without a change set. For other IDs they apply a set of one switch. `check` prints the checked set and exits with 1 when it is refused. Change set files over 512 KB are refused. To bind a command-line Apply to a preview, pass its `digest` as `packdeck plugins apply <file> --digest <digest>`. The command checks links again and refuses a different result. The desktop reuses the image from Review without another download.
 
 ## What this does not change
 

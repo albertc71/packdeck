@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { HARNESSES } from "./harness-registry.ts";
 import { skillRootMeta } from "./paths.ts";
 import { loadQuarantine, loadSwitches } from "./store.ts";
 import { skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
@@ -24,18 +25,7 @@ export interface InstalledSkillView extends SkillRecord {
   hasNested?: boolean;
 }
 
-const HARNESS_DISPLAY: Record<HarnessId, string> = {
-  claude: "Claude",
-  codex: "Codex",
-  antigravity: "Antigravity",
-  grok: "Grok",
-  cursor: "Cursor",
-  pi: "Pi",
-  copilot: "Copilot",
-  kimi: "Kimi",
-  opencode: "OpenCode",
-  custom: "Custom",
-};
+const HARNESS_DISPLAY = new Map(HARNESSES.map((spec) => [spec.id, spec.short]));
 
 export function skillKey(packId: string, relativePath: string): string {
   return `${packId}:${relativePath}`;
@@ -103,6 +93,7 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
       evaluateHarnessState({
         harness,
         harnesses,
+        names: homes.agentNames ?? HARNESS_DISPLAY,
         usesConfig: configHarnesses.includes(harness),
         skill,
         relativePath: rel,
@@ -137,6 +128,7 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
 function evaluateHarnessState(ctx: {
   harness: HarnessId;
   harnesses: HarnessId[];
+  names: Map<HarnessId, string>;
   usesConfig: boolean;
   skill: SkillRecord;
   relativePath: string;
@@ -272,7 +264,7 @@ function evaluateHarnessState(ctx: {
     return { harness, status: "on", canToggle: true, mode: "config" };
   }
 
-  return quarantineState(harness, harnesses, skill, linkedBy, hasNested);
+  return quarantineState(harness, harnesses, skill, linkedBy, hasNested, ctx.names);
 }
 
 function quarantineState(
@@ -281,6 +273,7 @@ function quarantineState(
   skill: SkillRecord,
   linkedBy: string[] | undefined,
   hasNested: boolean,
+  names: Map<HarnessId, string>,
 ): HarnessSkillState {
   if (skill.system) {
     return {
@@ -306,7 +299,7 @@ function quarantineState(
       canToggle: false,
     };
   }
-  const others = harnesses.filter((h) => h !== harness).map((h) => HARNESS_DISPLAY[h] ?? h);
+  const others = harnesses.filter((h) => h !== harness).map((h) => names.get(h) ?? h);
   const detail = others.length > 0
     ? `Moves shared folder; also turns off ${others.join(", ")}`
     : "Uses safe quarantine";
