@@ -657,14 +657,16 @@ function retireStrip(step: Step, pending: Pending, record: () => void): void {
   announce(place, step.file);
 }
 
-// The places the record says were kept aside beside this step's folder, said again by a run that did not move them: the first
-// run's notice was lost with its process, or a stop fell after the move and before it was said. A place that is not there yet,
-// or holds nothing, is not named; the step that makes it names it.
-function announceRecorded(step: Step, pending: Pending): void {
+// The places the record says were kept aside, said again by a run that did not move them: the first run's notice was lost with
+// its process, or a stop fell after the move and before it was said, or no step is left to retry. A place that is not there
+// yet, holds nothing, or cannot be looked at is not named, and never stops the recovery: only a place seen holding something is
+// claimed as kept.
+function announceRecorded(pending: Pending): void {
   for (const place of pending.keptAside ?? []) {
-    if (!samePath(path.dirname(place), path.dirname(step.file))) continue;
-    const found = stat(place);
-    if (found && (!found.isDirectory() || fs.readdirSync(place).length > 0)) announce(place, step.file);
+    try {
+      const found = stat(place);
+      if (found && (!found.isDirectory() || fs.readdirSync(place).length > 0)) announce(place);
+    } catch { /* not confirmed, so not named */ }
   }
 }
 
@@ -678,7 +680,7 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
     const ordinary = /^\.plugin-backup-[0-9a-f-]{36}$/.test(path.basename(step.backup)) && [home, path.dirname(step.file)].some((root) => samePath(path.dirname(step.backup), root));
     if (!path.isAbsolute(step.file) || !(step.retain ? historyCopy(step.backup) : ordinary) || (step.returnTo !== undefined && !historyCopy(step.returnTo))) throw new Error("Packdeck cannot locate a pending plugin recovery copy");
     const record = () => save(home, pending);
-    announceRecorded(step, pending);
+    announceRecorded(pending);
     const holding = pending.phase === "writing" && kept !== undefined;
     // Whole-tree: a step on a folder that holds the generated plugins, which an earlier step of the set replaced as one tree.
     const wholeTree = holding && inside(step.file, kept!.plugins);
@@ -771,6 +773,7 @@ export function recoverPluginWrites(home: string): boolean {
   if (!info.isFile()) throw new Error("the pending plugin write record is not a plain file");
   const pending = JSON.parse(fs.readFileSync(file, "utf8")) as Pending;
   if (pending.version !== 1 || !["writing", "committed"].includes(pending.phase) || !Array.isArray(pending.steps)) throw new Error("Packdeck cannot read its pending plugin writes");
+  announceRecorded(pending);
   finishSteps(home, pending, refreshers.has(home) && (pending.refresh === true || pending.steps.some((step) => step.withdrawn !== undefined)));
   const refresh = pending.refresh ? refreshers.get(home)?.refresh : undefined;
   if (!refresh) {

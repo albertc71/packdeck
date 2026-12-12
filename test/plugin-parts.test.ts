@@ -8579,9 +8579,13 @@ test("a recovery stopped after it moved an edited saved plugin aside still names
 // Intent: "report the kept location" through a restart, whichever step the first run stopped after: the files an edited saved
 // plugin left in storage, or an edited saved plugin kept beside the live folder once the saved tree is back, are named by the
 // fresh engine that finishes the recovery.
-for (const [name, editedPlugin, edit, stopAt] of [
-  ["strip cleanup moved what was left aside", false, (aside: string) => fs.writeFileSync(path.join(aside, "stray.txt"), "left by someone\n"), (from: string, to: string) => /\.strip$/.test(from) && /\.plugin-kept-[^\\/]+$/.test(to)],
-  ["the saved tree was put back with an edited plugin kept", true, null, (from: string, to: string, generated: string) => to === generated && /plugin-history/.test(from)],
+const strayAside = (aside: string) => fs.writeFileSync(path.join(aside, "stray.txt"), "left by someone\n");
+const afterStripCleanup = (from: string, to: string) => /\.strip$/.test(from) && /\.plugin-kept-[^\\/]+$/.test(to);
+for (const [name, editedPlugin, edit, stopAt, journalEdit] of [
+  ["strip cleanup moved what was left aside", false, strayAside, afterStripCleanup, undefined],
+  ["strip cleanup moved what was left aside and the last step was saved as done", false, strayAside, afterStripCleanup, "no steps"],
+  ["strip cleanup moved what was left aside and another recorded place cannot be read", false, strayAside, afterStripCleanup, "unreadable place"],
+  ["the saved tree was put back with an edited plugin kept", true, null, (from: string, to: string, generated: string) => to === generated && /plugin-history/.test(from), undefined],
 ] as const) {
   test(`a recovery stopped after ${name} still names the kept place when a fresh engine finishes it`, (t) => {
     const { homes, engine, id, block, pending, generated } = interruptedApply(t, (homes) => {
@@ -8600,6 +8604,20 @@ for (const [name, editedPlugin, edit, stopAt] of [
     assert.throws(() => engine.createProfile("Other"), /stopped by the test/);
     stop.on = false;
     const handlers = createPanelRequests(engine) as unknown as Record<string, (input?: unknown) => unknown>;
+    handlers["packdeck.recoveryNotes"]();
+    const locked = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-locked-"));
+    t.after(() => { fs.chmodSync(locked, 0o700); fs.rmSync(locked, { recursive: true, force: true }); });
+    if (journalEdit !== undefined) {
+      const held = JSON.parse(fs.readFileSync(pending, "utf8"));
+      // The last save left nothing to redo and no rebuild owed: the record only waits to be removed.
+      if (journalEdit === "no steps") { held.steps = []; delete held.refresh; delete held.withheld; delete held.revoked; delete held.rebound; }
+      else {
+        fs.chmodSync(locked, 0);
+        held.keptAside = [path.join(locked, "x", ".plugin-kept-0"), ...(held.keptAside ?? [])];
+      }
+      fs.writeFileSync(pending, JSON.stringify(held));
+    }
+    // Nothing the first engine said may be left to be read: the fresh engine's own recovery must say it.
     handlers["packdeck.recoveryNotes"]();
     const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
     again.createProfile("Another");
