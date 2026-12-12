@@ -92,7 +92,7 @@ export function githubCertificate() {
 // http-backend. Git's file transport starts upload-pack through sh.exe on Windows, which fails
 // now and then before it runs; http-backend starts upload-pack as Git itself, with no shell, on
 // every platform.
-export type FixtureServer = { sent: number; oldProtocol?: boolean; atStart?: (draft: string) => void; hold?: () => boolean; held?: number; heldExpired?: number; beforeTeardown?: () => Promise<void>; beforeTeardownError?: string; openAtTeardown?: number; dials?: { address: ResolvedAddress; port: number; servername: string | undefined }[] };
+export type FixtureServer = { sent: number; connections?: net.Socket[]; oldProtocol?: boolean; atStart?: (draft: string) => void; hold?: () => boolean; held?: number; heldExpired?: number; beforeTeardown?: () => Promise<void>; beforeTeardownError?: string; openAtTeardown?: number; dials?: { address: ResolvedAddress; port: number; servername: string | undefined }[] };
 
 function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: number; errors: string[]; close: () => Promise<void> }> {
   const errors: string[] = [];
@@ -245,7 +245,8 @@ export function gitTrace(dir: string): { commands: string[]; started: string[] }
 // connects to the fixture's server rather than github.com's address, trusting the fixture's
 // certificate on that connection alone; Packdeck's own settings stay as they are. `config` adds
 // settings to the draft's own Git home, which nothing else writes, standing in for a person's Git
-// configuration. `seen.sent` counts the bytes the fixture's server has sent, and
+// configuration. `seen.sent` counts the bytes the fixture's server has sent.
+// `seen.connections` keeps the forwarder's sockets so tests can measure what it read.
 // `seen.oldProtocol` makes it answer as a host that speaks only version 0 of Git's protocol.
 // `seen.atStart` is given the draft's folder before Git runs. Each request for which `seen.hold`
 // answers true is left unanswered for twenty seconds and then ended: `seen.held` counts them,
@@ -265,7 +266,9 @@ export async function stageLocalGithub(env: NodeJS.ProcessEnv, repo: string, sou
     lookup: async () => [githubAddress],
     connect: (address, port, servername) => {
       seen.dials?.push({ address, port, servername });
-      return tls.connect({ host: "127.0.0.1", port: served.port, servername, ca: githubCertificate().cert });
+      const socket = tls.connect({ host: "127.0.0.1", port: served.port, servername, ca: githubCertificate().cert });
+      seen.connections?.push(socket);
+      return socket;
     },
     ...options.network,
     transport: async (url, address, signal) => url.href === refList ? answer(200) : options.network?.transport ? options.network.transport(url, address, signal) : answer(404),
