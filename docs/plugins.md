@@ -2,6 +2,8 @@
 
 Packdeck keeps one list of what it is made of. Each entry is a plugin with an id (`kind:name`), a kind, where it came from, whether it is on, its settings and whether it is locked. Parts of Packdeck are changed by applying a set of operations to this list, never by editing a file by hand.
 
+Code plugins remain off. Ordinary packs cannot start the [isolated WebAssembly worker](plugin-worker.md).
+
 ## The list
 
 `packdeck plugins` prints it; the desktop app shows it in Plugins. The built-in parts are kept in `plugins.json` in the Packdeck home. A home that never changed one has no such file; the first change writes a record for every built-in part. Packs and profiles are read from the library and are not stored there.
