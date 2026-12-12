@@ -3,7 +3,17 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { createRequests, type Answer } from "../desktop/src/requests.ts";
+import { createRequests, shellLimit, type Answer } from "../desktop/src/requests.ts";
+
+test("the login shell has five seconds unless its deadline is set to 1 through 60000 milliseconds", () => {
+  assert.equal(shellLimit({}), 5000);
+  for (const ms of [1, 2000, 60_000]) {
+    assert.equal(shellLimit({ PACKDECK_SHELL_TIMEOUT_MS: String(ms) }), ms);
+  }
+  for (const value of ["", "0", "-1", "1.5", "2e3", " 1", "2ms", "60001", "Infinity"]) {
+    assert.equal(shellLimit({ PACKDECK_SHELL_TIMEOUT_MS: value }), 5000, JSON.stringify(value));
+  }
+});
 
 class Engine extends EventEmitter {
   sent: { id: number; name: string; input: unknown }[] = [];

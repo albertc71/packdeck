@@ -39,6 +39,7 @@ const QUIT_ROOM_MS = 300_000;
 // every inherited GIT_ variable (a repository, inline -c settings, a template folder) is dropped,
 // and global and system configuration are replaced by an empty file.
 const inherited: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_")));
+delete inherited.PACKDECK_SHELL_TIMEOUT_MS;
 
 function gitIsolation(root: string): NodeJS.ProcessEnv {
   const config = path.join(root, "gitconfig");
@@ -125,7 +126,8 @@ function loginShell(root: string): NodeJS.ProcessEnv {
   fs.mkdirSync(tools);
   const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   const stuckGit = stuckWhile(path.join(root, "hang"), path.join(root, "git.pid"));
-  fs.writeFileSync(path.join(tools, "git"), `#!/bin/sh\necho "$1" >> '${root}/git.log'\n${stuckGit}\n[ -e '${root}/slow' ] && sleep 3\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  const slowGit = `n=0; while [ -e '${root}/slow' ] && [ $n -lt 3000 ]; do sleep 0.2; n=$((n+1)); done`;
+  fs.writeFileSync(path.join(tools, "git"), `#!/bin/sh\necho "$1" >> '${root}/git.log'\n${stuckGit}\n${slowGit}\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
   const shell = path.join(root, "login-shell");
   // While the stalled-shell marker exists, startup does not finish and ignores SIGTERM.
   const stall = stuckWhile(path.join(root, "stall-shell"), path.join(root, "shell.pid"));
@@ -157,7 +159,7 @@ function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desk
   t.after(async () => {
     launched.delete(root);
     // A stuck git or stalled login shell ignores SIGTERM; without its marker it ends by itself, even when the test failed.
-    for (const marker of ["hang", "stall-shell"]) fs.rmSync(path.join(root, marker), { force: true });
+    for (const marker of ["hang", "slow", "stall-shell"]) fs.rmSync(path.join(root, marker), { force: true });
     const abnormal: string[] = [];
     for (const stop of stops) {
       const { ended, normal } = await stop();
@@ -637,6 +639,11 @@ async function quitDuringGit(t: import("node:test").TestContext, mode: "slow" | 
   await until("the engine to start git", Date.now() + 20_000, () => fs.existsSync(path.join(root, "git.log")) || app.process.exitCode !== null);
   assert.equal(app.process.exitCode, null, "the app was still open when git started");
   terminate(app.process, app.main);
+  if (mode === "slow") {
+    await delay(1000, undefined, { signal: t.signal });
+    assert.equal(electronEnded(app.process, app.main), false, "the app waits for the pending add");
+    fs.rmSync(path.join(root, "slow"));
+  }
   await until("the app to quit", Date.now() + 30_000, () => electronEnded(app.process, app.main));
   await added;
   return root;
@@ -665,7 +672,7 @@ test("a stalled login shell gives way at its deadline and the app still quits", 
   const root = scratchRoot(t);
   const env = scratch(root);
   fs.writeFileSync(path.join(root, "stall-shell"), "");
-  const app = await launch(root, env);
+  const app = await launch(root, { ...env, PACKDECK_SHELL_TIMEOUT_MS: "2000" });
   await addPack(app.page, path.join(root, "matt"));
   assert.equal(await app.page.locator("#messages .error").count(), 0, await app.page.locator("#messages").innerText());
   assert.ok((await rows(app.page)).includes("matt"));

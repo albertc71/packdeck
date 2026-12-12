@@ -1,5 +1,11 @@
 import { startsProgram } from "../../src/ai-programs.ts";
 
+export function shellLimit(env: NodeJS.ProcessEnv): number {
+  const text = env.PACKDECK_SHELL_TIMEOUT_MS ?? "";
+  const ms = Number(text);
+  return /^[1-9][0-9]*$/.test(text) && ms <= 60_000 ? ms : 5000;
+}
+
 export type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: false; message: string; notes?: string[] };
 
 // What the engine process sends: an answer to a request, or, whenever it changes, whether a program its AI work
