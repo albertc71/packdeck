@@ -2143,7 +2143,9 @@ test("Ask Packdeck docks on Ctrl+J, sends through Claude Code, applies and undoe
   const cards = kept.locator('[data-testid="ask-change-card"]');
   await cards.nth(1).waitFor();
   assert.match(await cards.nth(0).innerText(), /Applied, then undone/);
-  assert.match(await cards.nth(1).locator('[aria-label="Checks"]').innerText(), /Refused: operation 1: core:library is locked/);
+  // The undecided set is checked again on opening, and its refusal shows when that check answers.
+  await cards.nth(1).locator('[aria-label="Checks"] [role="alert"]').waitFor();
+  assert.equal(await cards.nth(1).locator('[aria-label="Checks"] [role="alert"]').innerText(), "Refused: operation 1: core:library is locked and is never changed by a set. Nothing changes.");
   assert.equal(grokOff(), false);
   await idle(reopened.page);
   await shot(reopened.page, "ask-restart-thread");
