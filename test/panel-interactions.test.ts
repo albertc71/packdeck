@@ -111,7 +111,7 @@ test('first profile is a single keyboard-cancellable form and Add skills opens t
   const { requests, doc, nav, button, row, type, tick } = await setup(t);
   button('Create first profile').click();
   // Compare presence, not the element: a failing assert.equal inspects its actual value, and a rendered element
-  // reaches the whole React tree through its fiber, which filled 25 GB of memory before the computer stopped it.
+  // reaches the whole React tree through its fiber, so that inspection uses memory without limit.
   assert.ok(!doc.querySelector('[data-focus-key="first-profile"]'));
   const name = doc.querySelector<HTMLInputElement>('#input-name')!;
   assert.ok(doc.activeElement === name);
@@ -367,7 +367,10 @@ test('different installed folders with the same skill name keep their own descri
 
 // `packdeck skill off --path` saves a switch for one copy of a skill, and the engine applies it to that copy only, so
 // each view shows the other copy of the same name as it is.
-test('a switch saved for one copy of a library skill shows on that copy only, in cards, filters, pack rows and the inspector', async t => {
+// The engine writes Codex's switch for one SKILL.md file and Claude's for the skill name, so a switch saved for one copy
+// of a library skill shows off on that copy for Codex and on every copy for Claude. The main switch saves its switch by
+// name for the pack, so each copy says that it switches every copy, and so does a batch that leaves one unselected.
+test('a library skill copy shows each agent switch at the scope the agent applies it, and its switch says it switches every copy', async t => {
   const { dir, requests, doc, button, nav, tick } = await setup(t);
   const pack = path.join(dir, 'everyday');
   for (const rel of ['skills/plan-first', 'extra/plan-first']) {
@@ -382,11 +385,17 @@ test('a switch saved for one copy of a library skill shows on that copy only, in
   assert.match(card('extra/plan-first').textContent!, /3\/4 on/);
   assert.match(card('extra/plan-first').textContent!, /Codex off/);
   assert.doesNotMatch(card('skills/plan-first').textContent!, /Codex off|\d\/4 on/);
+  for (const rel of ['skills/plan-first', 'extra/plan-first']) {
+    assert.match(card(rel).textContent!, /All 2 copies/);
+    assert.ok(card(rel).querySelector('[aria-label="Toggle plan-first, all 2 copies in this pack"]'), `the ${rel} switch names both copies`);
+  }
   chooseFilter(doc, 'Filter by status', 'off');
   assert.deepEqual([...doc.querySelectorAll('.skill-card')].map(node => node.getAttribute('data-skill-key')).filter(key => key?.startsWith(`${added.id}:`)), [`${added.id}:extra/plan-first`]);
   chooseFilter(doc, 'Filter by status', 'all');
   const inspect = async (rel: string) => {
     [...card(rel).querySelectorAll('button')].find(node => node.textContent?.trim() === 'plan-first')!.click(); await tick();
+    assert.match(doc.querySelector('.inspector-drawer')!.textContent!, /All 2 copies/);
+    assert.ok(doc.querySelector('[aria-label="Switch plan-first, all 2 copies in this pack"]'), 'the inspector switch names both copies');
     button('Agents & Security').click();
     const status = doc.querySelector('.inspector-override-status')!.textContent;
     button('Close inspector').click(); await tick();
@@ -394,10 +403,34 @@ test('a switch saved for one copy of a library skill shows on that copy only, in
   };
   assert.equal(await inspect('extra/plan-first'), 'Off for Codex. Profiles decide for other agents.');
   assert.equal(await inspect('skills/plan-first'), 'No Packdeck switch: profiles decide');
+  // Only the first copy is selected, so the batch also reaches the second copy, which shares its name.
+  card('skills/plan-first').querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  const batchNote = 'Also switches 1 copy not selected: library skills switch every copy with their name in their pack.';
+  assert.ok(doc.querySelector('.batch-toolbar')!.textContent!.includes(batchNote));
+  card('extra/plan-first').querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  assert.ok(!doc.querySelector('.batch-toolbar')!.textContent!.includes('Also switches'));
+  button('Clear').click();
+  requests['packdeck.skill.switchMany']({ items: [{ packId: added.id, name: 'plan-first', relativePath: 'skills/plan-first', harness: 'claude', enabled: false }] });
+  button('Refresh').click(); await tick();
+  assert.match(card('skills/plan-first').textContent!, /3\/4 on/);
+  assert.match(card('skills/plan-first').textContent!, /Claude off/);
+  assert.doesNotMatch(card('skills/plan-first').textContent!, /Codex off/);
+  assert.match(card('extra/plan-first').textContent!, /2\/4 on/);
+  assert.match(card('extra/plan-first').textContent!, /Claude off/);
+  assert.match(card('extra/plan-first').textContent!, /Codex off/);
+  assert.equal(await inspect('extra/plan-first'), 'Off for Claude, Codex. Profiles decide for other agents.');
+  assert.equal(await inspect('skills/plan-first'), 'Off for Claude. Profiles decide for other agents.');
   nav('library');
   chooseFilter(doc, 'Filter packs', 'overrides');
   assert.equal(doc.querySelector('.detail h2')?.textContent, added.id);
-  assert.deepEqual([...doc.querySelectorAll('.detail tr')].map(node => /1 agent off/.test(node.textContent!)), [true]);
+  // Each row shows its copy's folder in the description its SKILL.md gives.
+  await tick();
+  assert.deepEqual(Object.fromEntries([...doc.querySelectorAll('.detail tr')].map(node => [node.textContent!.match(/\((\S+)\)/)?.[1], node.textContent!.match(/\d agents? off/)?.[0]])),
+    { 'skills/plan-first': '1 agent off', 'extra/plan-first': '2 agents off' });
+  for (const node of doc.querySelectorAll('.detail tr')) {
+    assert.match(node.textContent!, /All 2 copies/);
+    assert.ok(node.querySelector('[aria-label="Switch plan-first, all 2 copies in this pack"]'), 'each pack row switch names both copies');
+  }
   chooseFilter(doc, 'Filter packs', 'all');
 });
 
@@ -462,6 +495,39 @@ test('a Copy that finishes after the inspector moved to another skill shows its 
   writes[2]!.finish(); for (let i = 0; i < 3; i++) await tick();
   assert.ok(button('Copied'), 'a Copy that finishes on its own file shows Copied');
   assert.match(writes[2]!.text, /^---\nname: tdd/);
+});
+
+// Only the latest Copy shows a result, so an earlier Copy that finishes later cannot replace it, on its own file or on
+// the file the inspector moved to.
+test('an earlier Copy that finishes after a later one leaves the later result shown', async t => {
+  const { dom, doc, button, nav, row, tick } = await setup(t);
+  const writes: Array<{ finish: () => void; fail: () => void }> = [];
+  Object.defineProperty(dom.window.navigator, 'clipboard', { configurable: true, value: {
+    writeText: () => new Promise<void>((resolve, reject) => { writes.push({ finish: resolve, fail: () => reject(new Error('denied')) }); }),
+  } });
+  const alert = () => [...doc.querySelectorAll('[role=alert]')].some(node => node.textContent?.includes('Couldn’t copy'));
+  const settle = async () => { for (let i = 0; i < 3; i++) await tick(); };
+  const open = async (skill: string) => { button(skill).click(); await settle(); };
+  nav('library'); row('matt').click(); await tick();
+  await open('tdd');
+  button('Copy').click(); await tick();
+  button('Copy').click(); await tick();
+  writes[1]!.finish(); await settle();
+  assert.ok(button('Copied'));
+  writes[0]!.fail(); await settle();
+  assert.equal(alert(), false, 'the earlier Copy of the same file shows no failure');
+  assert.ok(button('Copied'), 'the later Copy still shows Copied');
+  button('Close inspector').click(); await tick();
+  await open('grill-with-docs');
+  button('Copy').click(); await tick();
+  button('Close inspector').click(); await tick();
+  await open('tdd');
+  button('Copy').click(); await tick();
+  writes[3]!.finish(); await settle();
+  assert.ok(button('Copied'));
+  writes[2]!.fail(); await settle();
+  assert.equal(alert(), false, 'a Copy of another skill that fails later shows nothing here');
+  assert.ok(button('Copied'), 'a Copy of another skill that fails later leaves Copied');
 });
 
 // Skill authors write long descriptions as YAML > or | blocks; the row shows the text, never the block marker.

@@ -41,6 +41,15 @@ export function Note({ children, brand = false }: { children: React.ReactNode; b
   return <div className={`note flex flex-wrap items-center gap-2 rounded-lg px-3 py-2 text-xs text-sidebar-foreground [&_svg]:size-3.5 ${brand ? "target bg-brand-soft" : "bg-muted"}`}>{children}</div>
 }
 
+// Shown beside a library skill's main switch when other copies in its pack share its name, since the switch reaches
+// them too, whether or not they are selected or shown.
+export function SharedSwitchBadge({ name, copies }: { name: string; copies: number }) {
+  if (copies < 2) return null
+  return <Badge variant="warning" className="shrink-0" title={`This switch turns all ${copies} copies of ${name} in this pack on or off together.`}>{`All ${copies} copies`}</Badge>
+}
+
+export const switchLabel = (label: string, copies: number) => copies > 1 ? `${label}, all ${copies} copies in this pack` : label
+
 // Switches are native buttons, as before the design system, so a busy panel disables them like its other buttons.
 export function PanelSwitch({ checked, label, disabled, onChange }: { checked: boolean; label: string; disabled?: boolean; onChange: () => void }) {
   return <Switch nativeButton render={<button type="button" />} checked={checked} aria-label={label} disabled={disabled} onCheckedChange={() => onChange()} />

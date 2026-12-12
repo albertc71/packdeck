@@ -9,9 +9,9 @@ import { Card } from "@/components/ui/card"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
-import { count, grokOnly, inProfile, installedPackInfo, packSearchHaystack, packSwitchState, packTitle, request, type Pack, type Skill } from "./model"
+import { count, grokOnly, inProfile, installedPackInfo, packSearchHaystack, packSwitchState, packTitle, request, switchedCopies, type Pack, type Skill } from "./model"
 import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
-import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows } from "./parts"
+import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, FilterSelect } from "./skill-filters"
 import { LIBRARY_AGENTS } from "./skill-switches"
 
@@ -198,7 +198,10 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                       )}
                     </TableCell>
                     <TableCell className="w-px px-2 text-right max-[680px]:px-1">
-                      <PanelSwitch checked={enabled(p.id, s.name, undefined, s.relativePath)} label={`Switch ${s.name}`} disabled={busy} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
+                      <div className="flex items-center justify-end gap-1.5">
+                        <SharedSwitchBadge name={s.name} copies={switchedCopies(p, s.name)} />
+                        <PanelSwitch checked={enabled(p.id, s.name, undefined, s.relativePath)} label={switchLabel(`Switch ${s.name}`, switchedCopies(p, s.name))} disabled={busy} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
+                      </div>
                     </TableCell>
                   </TableRow>
                 )
