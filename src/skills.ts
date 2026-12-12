@@ -110,11 +110,12 @@ export function readSkillFile(directory: string, relative: string): string {
   return bytes.toString("utf8");
 }
 
-export function fingerprint(roots: string[]): { hash: string; files: number } {
+export function fingerprint(roots: (string | { path: string; manifest?: boolean })[]): { hash: string; files: number } {
   const lines: string[] = [];
-  for (const root of roots) {
+  for (const source of roots) {
+    const root = typeof source === "string" ? source : source.path;
     if (!fs.existsSync(root)) continue;
-    for (const file of walk(root, true)) {
+    for (const file of walk(root, typeof source === "string" || !source.manifest)) {
       const hash = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
       lines.push(`${hash}  ${path.relative(root, file).replaceAll("\\", "/")}`);
     }

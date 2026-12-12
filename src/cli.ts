@@ -405,9 +405,11 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "check" || action === "apply") {
       const file = required(rest[1], `plugins ${action} needs a change set file`);
-      const set = readChangeSetFile(file);
+      const digest = flag(rest, "--digest");
+      if (action === "apply" && rest.includes("--digest") && !digest?.trim()) throw new PackdeckError("--digest needs a review digest");
+      const set = await engine.plugins.prepare(readChangeSetFile(file));
       if (action === "apply") {
-        const applied = engine.plugins.apply(set);
+        const applied = engine.plugins.apply(set, digest);
         emit(applied);
         printReport(applied);
         return;
